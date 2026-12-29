@@ -24,7 +24,9 @@ import {
   DEFAULT_MAX_POLL_MS,
   evaluateChildToolEmission,
   formatToolActionSummary,
+  isStoppedSwarmMember,
   isTerminalState,
+  isTerminalToolStatus,
   mapToolKind,
   MAX_CHILD_TOOLS_PER_DELEGATION,
   MAX_DRAIN_CATCHUP_PASSES,
@@ -293,12 +295,15 @@ export function createAntigravitySubagentTail(
       delegation.model = model;
       changed = true;
     }
+    let sawNonBookkeepingActivity = false;
     for (let index = 0; index < toolCalls.length; index += 1) {
       const call = toolCalls[index]!;
+      const isBookkeeping = SWARM_BOOKKEEPING_TOOLS.has(call.name.toLowerCase());
       if (emitChildToolFromArtifact(delegation, call, index)) {
         changed = true;
+        if (!isBookkeeping) sawNonBookkeepingActivity = true;
       }
-      if (!SWARM_BOOKKEEPING_TOOLS.has(call.name.toLowerCase())) {
+      if (!isBookkeeping) {
         const actionLine = formatToolActionSummary(call.name, call.summary, call.target);
         if (actionLine && actionLine !== delegation.progress && !isTerminalState(delegation.state)) {
           delegation.progress = actionLine;
@@ -306,9 +311,33 @@ export function createAntigravitySubagentTail(
         }
       }
     }
+    if (
+      !terminalState &&
+      sawNonBookkeepingActivity &&
+      delegation.kind === "swarm" &&
+      delegation.state === "waiting"
+    ) {
+      delegation.state = "running";
+      changed = true;
+    }
     if (terminalState && !isTerminalState(delegation.state)) {
-      delegation.state = terminalState;
-      if (latestText) delegation.result = latestText;
+      if (delegation.kind === "swarm" && terminalState === "completed") {
+        if (delegation.state !== "waiting") {
+          delegation.state = "waiting";
+          if (!delegation.progress) delegation.progress = "Standing by on board";
+          changed = true;
+        }
+        if (latestText && latestText !== delegation.result) {
+          delegation.result = latestText;
+          changed = true;
+        }
+      } else {
+        delegation.state = terminalState;
+        if (latestText) delegation.result = latestText;
+        changed = true;
+      }
+    } else if (latestText && !isTerminalState(delegation.state) && latestText !== delegation.result) {
+      delegation.result = latestText;
       changed = true;
     } else if (
       latestText &&
@@ -400,6 +429,10 @@ export function createAntigravitySubagentTail(
 
     const membersSnapshot = await readSwarmMembersSnapshot(sandboxRoot, options.sessionId, signal);
     if (isCancelled()) return { changed, hasMore: false };
+    const stoppedMembers: Array<{
+      delegation: TrackedDelegation;
+      member: NonNullable<typeof membersSnapshot>["members"][number];
+    }> = [];
     if (membersSnapshot) {
       for (const member of membersSnapshot.members) {
         const helperKey = member.name.toLowerCase();
@@ -409,6 +442,14 @@ export function createAntigravitySubagentTail(
         if (!delegation) continue;
         if (member.conversationId) {
           linkChildConversation(delegation, member.conversationId);
+        }
+        if (isStoppedSwarmMember(member)) {
+          if (member.model && member.model !== delegation.model) {
+            delegation.model = member.model;
+            changed = true;
+          }
+          stoppedMembers.push({ delegation, member });
+          continue;
         }
         if (applySwarmMemberSnapshot(delegation, member)) {
           changed = true;
@@ -429,29 +470,6 @@ export function createAntigravitySubagentTail(
         if (cleanTask && cleanTask !== delegation.summary) {
           delegation.summary = cleanTask;
           if (emitProgressIfChanged(delegation)) changed = true;
-        }
-      }
-    }
-
-    const boardRead = await readSwarmBoardIncremental(
-      sandboxRoot,
-      options.sessionId,
-      boardOffset,
-      workspaceVariants,
-      signal,
-    );
-    if (isCancelled()) return { changed, hasMore: false };
-    if (boardRead) {
-      boardOffset = boardRead.nextOffset;
-      if (boardRead.hasMore) hasMore = true;
-      for (const post of boardRead.entries) {
-        if (post.kind === "brief") continue;
-        const delegationId = helperToDelegation.get(post.agent.toLowerCase());
-        if (!delegationId) continue;
-        const delegation = delegations.get(delegationId);
-        if (!delegation) continue;
-        if (applySwarmBoardPost(delegation, post) && emitProgressIfChanged(delegation)) {
-          changed = true;
         }
       }
     }
@@ -585,6 +603,36 @@ export function createAntigravitySubagentTail(
       }
     }
 
+    const boardRead = await readSwarmBoardIncremental(
+      sandboxRoot,
+      options.sessionId,
+      boardOffset,
+      workspaceVariants,
+      signal,
+    );
+    if (isCancelled()) return { changed, hasMore: false };
+    if (boardRead) {
+      boardOffset = boardRead.nextOffset;
+      if (boardRead.hasMore) hasMore = true;
+      for (const post of boardRead.entries) {
+        if (post.kind === "brief") continue;
+        const delegationId = helperToDelegation.get(post.agent.toLowerCase());
+        if (!delegationId) continue;
+        const delegation = delegations.get(delegationId);
+        if (!delegation) continue;
+        if (applySwarmBoardPost(delegation, post) && emitProgressIfChanged(delegation)) {
+          changed = true;
+        }
+      }
+    }
+
+    for (const { delegation, member } of stoppedMembers) {
+      if (applySwarmMemberSnapshot(delegation, member)) {
+        changed = true;
+      }
+      if (emitProgressIfChanged(delegation)) changed = true;
+    }
+
     return { changed, hasMore };
   };
 
@@ -674,6 +722,7 @@ export function createAntigravitySubagentTail(
     }
     delegations.set(entry.delegationId, {
       ...entry,
+      lastMemberWakeMode: null,
       lastEmittedSignature: "",
       emittedChildTools: new Map(),
     });
@@ -698,7 +747,7 @@ export function createAntigravitySubagentTail(
     const delegationId = helperToDelegation.get(parsed.helperKey);
     if (!delegationId) return;
     const delegation = delegations.get(delegationId);
-    if (delegation) {
+    if (delegation && !isTerminalState(delegation.state)) {
       delegation.state = "completed";
     }
     if (!hasActiveWork()) {
@@ -789,6 +838,13 @@ export function createAntigravitySubagentTail(
           delegation?.emittedChildTools.set(parsedChild.callId, decision.nextState);
 
           if (delegation && !isTerminalState(delegation.state)) {
+            if (
+              delegation.kind === "swarm" &&
+              delegation.state === "waiting" &&
+              (!prev || !isTerminalToolStatus(decision.effectiveStatus))
+            ) {
+              delegation.state = "running";
+            }
             delegation.progress = subject;
             emitProgressIfChanged(delegation);
           }

@@ -716,9 +716,16 @@ export function parseAntigravityTranscriptEntries(
       latestText = sanitizeAntigravityArtifactText(rawText, workspaceVariants, MAX_TEXT_CHARS);
     }
 
+    const entryHadTools = rawToolCalls.length > 0 || Boolean(directTool);
     if (!directTool) {
       const terminal = extractTerminalStatusFromEntry(entry, false);
-      if (terminal) terminalState = terminal;
+      if (terminal) {
+        terminalState = terminal;
+      } else if (entryHadTools && terminalState === "completed") {
+        terminalState = null;
+      }
+    } else if (terminalState === "completed") {
+      terminalState = null;
     }
   }
 

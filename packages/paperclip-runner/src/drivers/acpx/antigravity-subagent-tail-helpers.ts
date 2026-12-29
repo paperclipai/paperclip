@@ -69,13 +69,14 @@ export interface TrackedDelegation {
   progress: string | null;
   state: AcpxSubagentState;
   result: string | null;
+  lastMemberWakeMode: string | null;
   lastEmittedSignature: string;
   emittedChildTools: Map<string, EmittedChildToolState>;
 }
 
 export type TrackedDelegationSeed = Omit<
   TrackedDelegation,
-  "lastEmittedSignature" | "emittedChildTools"
+  "lastMemberWakeMode" | "lastEmittedSignature" | "emittedChildTools"
 >;
 
 export type DelegationUpdateAction =
@@ -310,6 +311,18 @@ export function evaluateChildToolEmission(
   };
 }
 
+export function isStoppedSwarmMember(member: AntigravitySwarmMemberSnapshot): boolean {
+  if (member.killed) return true;
+  const wake = member.wakeMode?.toLowerCase();
+  const phase = member.phase?.toLowerCase();
+  return (
+    wake === "killed" ||
+    wake === "stopped" ||
+    phase === "killed" ||
+    phase === "stopped"
+  );
+}
+
 export function applySwarmMemberSnapshot(
   delegation: TrackedDelegation,
   member: AntigravitySwarmMemberSnapshot,
@@ -319,20 +332,26 @@ export function applySwarmMemberSnapshot(
     delegation.model = member.model;
     changed = true;
   }
-  if (member.killed && !isTerminalState(delegation.state)) {
-    delegation.state = "completed";
-    changed = true;
+  if (isStoppedSwarmMember(member)) {
+    if (!isTerminalState(delegation.state)) {
+      delegation.state = "completed";
+      changed = true;
+    }
     return changed;
   }
   if (!isTerminalState(delegation.state)) {
-    const wake = member.wakeMode?.toLowerCase();
+    const wake = member.wakeMode?.toLowerCase() ?? null;
+    const prevWake = delegation.lastMemberWakeMode;
+    if (wake !== null) {
+      delegation.lastMemberWakeMode = wake;
+    }
     if (wake === "mentions" || wake === "waiting" || wake === "idle") {
       if (delegation.state !== "waiting") {
         delegation.state = "waiting";
         if (!delegation.progress) delegation.progress = "Standing by on board";
         changed = true;
       }
-    } else if (wake === "working" || wake === "running") {
+    } else if ((wake === "working" || wake === "running") && prevWake !== wake) {
       if (delegation.state !== "running") {
         delegation.state = "running";
         changed = true;
