@@ -114,11 +114,16 @@ function buildCanonicalizedHeaders(headers: Record<string, string>): string {
     .join("");
 }
 
-function buildCanonicalizedResource(accountName: string, url: URL): string {
+function buildCanonicalizedResource(
+  accountName: string,
+  url: URL,
+  hasAccountPathPrefix: boolean,
+): string {
   const pathPrefix = `/${accountName}/`;
-  const resourcePath = url.pathname.startsWith(pathPrefix)
-    ? url.pathname
-    : `/${accountName}${url.pathname}`;
+  const resourcePath =
+    hasAccountPathPrefix && (url.pathname === `/${accountName}` || url.pathname.startsWith(pathPrefix))
+      ? url.pathname
+      : `/${accountName}${url.pathname}`;
 
   const groupedParams = new Map<string, string[]>();
   for (const [key, value] of url.searchParams.entries()) {
@@ -141,6 +146,7 @@ export function signSharedKeyAuthorization(input: {
   method: string;
   url: URL;
   headers: Record<string, string>;
+  hasAccountPathPrefix?: boolean;
 }): string {
   const getHeader = (target: string): string => {
     const found = Object.entries(input.headers).find(
@@ -164,7 +170,7 @@ export function signSharedKeyAuthorization(input: {
     getHeader("if-none-match"),
     getHeader("if-unmodified-since"),
     getHeader("range"),
-    `${buildCanonicalizedHeaders(input.headers)}${buildCanonicalizedResource(input.accountName, input.url)}`,
+    `${buildCanonicalizedHeaders(input.headers)}${buildCanonicalizedResource(input.accountName, input.url, Boolean(input.hasAccountPathPrefix))}`,
   ].join("\n");
 
   const signature = createHmac("sha256", input.accountKeyBytes)

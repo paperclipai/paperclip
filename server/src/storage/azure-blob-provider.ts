@@ -275,6 +275,7 @@ export function createAzureBlobStorageProvider(
         method: input.method,
         url: input.url,
         headers,
+        hasAccountPathPrefix: Boolean(endpoint.serviceBasePath),
       });
     } else {
       const bearer = await resolveEntraBearerToken();

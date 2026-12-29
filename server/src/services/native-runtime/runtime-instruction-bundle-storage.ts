@@ -4,6 +4,8 @@ import { assets, type Db } from "@paperclipai/db";
 import type { NativeRuntimeAssetReference } from "../../vendor/paperclip-runner/index.js";
 import {
   isCompanyStorageRouter,
+  onCompanyStorageRouterInvalidated,
+  resolveEffectiveStorageDestinationNamespace,
   resolveEffectiveStorageProvider,
 } from "../../storage/company-storage-router.js";
 import { getStorageService } from "../../storage/index.js";
@@ -33,6 +35,17 @@ export function maxDurableInstructionBundleEncodedBytes(
 
 const persistedInstructionBundles = new Set<string>();
 
+onCompanyStorageRouterInvalidated((companyId) => {
+  if (!companyId) {
+    persistedInstructionBundles.clear();
+    return;
+  }
+  const prefix = `${companyId}:`;
+  for (const key of persistedInstructionBundles) {
+    if (key.startsWith(prefix)) persistedInstructionBundles.delete(key);
+  }
+});
+
 function sha256(value: Buffer): string {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -40,7 +53,11 @@ function sha256(value: Buffer): string {
 async function resolveRemoteInstructionBundleStorage(
   companyId: string,
   override?: StorageService | null,
-): Promise<{ storage: StorageService; effectiveProvider: "s3" | "azure_blob" } | null> {
+): Promise<{
+  storage: StorageService;
+  effectiveProvider: "s3" | "azure_blob";
+  destinationNamespace: string;
+} | null> {
   const candidate =
     override !== undefined
       ? override
@@ -55,11 +72,14 @@ async function resolveRemoteInstructionBundleStorage(
   if (!isRemoteObjectStorageProvider(candidate.provider) && !isCompanyStorageRouter(candidate)) {
     return null;
   }
-  const effectiveProvider = await resolveEffectiveStorageProvider(candidate, companyId);
+  const [effectiveProvider, destinationNamespace] = await Promise.all([
+    resolveEffectiveStorageProvider(candidate, companyId),
+    resolveEffectiveStorageDestinationNamespace(candidate, companyId),
+  ]);
   if (!isRemoteObjectStorageProvider(effectiveProvider)) {
     return null;
   }
-  return { storage: candidate, effectiveProvider };
+  return { storage: candidate, effectiveProvider, destinationNamespace };
 }
 
 export function durableInstructionBundleObjectKey(companyId: string, digest: string): string {
@@ -137,8 +157,8 @@ export async function persistDurableInstructionBundle(
     options.storage,
   );
   if (!resolvedStorage) return false;
-  const { storage, effectiveProvider } = resolvedStorage;
-  const cacheKey = `${owner.companyId}:${effectiveProvider}:${bundle.digest}`;
+  const { storage, effectiveProvider, destinationNamespace } = resolvedStorage;
+  const cacheKey = `${owner.companyId}:${destinationNamespace}:${bundle.digest}`;
   if (persistedInstructionBundles.has(cacheKey)) return true;
 
   const payload = Buffer.from(

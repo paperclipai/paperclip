@@ -4,6 +4,7 @@ import { Readable } from "node:stream";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { EntraTokenCache } from "../services/microsoft-foundry/entra-token-cache.js";
 import { createAzureBlobStorageProvider } from "./azure-blob-provider.js";
+import { signSharedKeyAuthorization } from "./azure-blob-sas.js";
 
 interface StoredBlob {
   bytes: Buffer;
@@ -648,5 +649,39 @@ describe("createAzureBlobStorageProvider", () => {
         accountKey,
       }),
     ).toThrow(/blob\.core\.windows\.net/i);
+  });
+
+  it("signs production SharedKey requests with /<account>/<container>/... even when containerName equals accountName", () => {
+    const keyBytes = Buffer.from(accountKey, "base64");
+    const prodUrl = new URL(`https://${accountName}.blob.core.windows.net/${accountName}/company-1/probe.bin`);
+    const headers = {
+      "x-ms-date": "Mon, 28 Dec 2026 00:00:00 GMT",
+      "x-ms-version": "2023-11-03",
+    };
+    const actualAuth = signSharedKeyAuthorization({
+      accountName,
+      accountKeyBytes: keyBytes,
+      method: "HEAD",
+      url: prodUrl,
+      headers,
+      hasAccountPathPrefix: false,
+    });
+    const expectedStringToSign = [
+      "HEAD",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      `x-ms-date:Mon, 28 Dec 2026 00:00:00 GMT\nx-ms-version:2023-11-03\n/${accountName}/${accountName}/company-1/probe.bin`,
+    ].join("\n");
+    const expectedSig = createHmac("sha256", keyBytes).update(expectedStringToSign, "utf8").digest("base64");
+    expect(actualAuth).toBe(`SharedKey ${accountName}:${expectedSig}`);
   });
 });

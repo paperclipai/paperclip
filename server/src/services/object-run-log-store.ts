@@ -99,17 +99,118 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       readPriority,
     });
   }
-  async function resolveWriteJournal(
-    companyId: string,
+  async function claimWriteJournal(
+    input: RunLogBeginInput,
     logRef: string,
-  ): Promise<ReturnType<typeof createObjectByteJournal>> {
+  ): Promise<{
+    store: ReturnType<typeof createObjectByteJournal>;
+    writer: ObjectJournalWriter;
+    sourcePrefixVerified: boolean;
+  }> {
     const custom = options.resolveCompanyBackend
-      ? await options.resolveCompanyBackend(companyId)
+      ? await options.resolveCompanyBackend(input.companyId)
       : null;
-    if (custom) {
-      return companyByoJournal(custom.provider, companyId, logRef);
+    if (!custom) {
+      const store = defaultJournal(logRef);
+      const writer = await store.claim({
+        assertAuthority: () => options.assertWriterAuthority(input),
+        newRun: input.newRun,
+        signal: input.signal,
+      });
+      const sourcePrefixVerified =
+        writer.head.generation > 1 && (await store.hasVerifiedSourcePrefix(writer.head, input.signal));
+      return { store, writer, sourcePrefixVerified };
     }
-    return defaultJournal(logRef);
+
+    const primaryStore = companyByoJournal(custom.provider, input.companyId, logRef);
+    if (input.newRun === true) {
+      const writer = await primaryStore.claim({
+        assertAuthority: () => options.assertWriterAuthority(input),
+        newRun: true,
+        signal: input.signal,
+      });
+      return { store: primaryStore, writer, sourcePrefixVerified: false };
+    }
+
+    // Resumed/retried run: if BYO storage was activated between attempts, check whether the
+    // earlier attempt began in defaultJournal and copy + verify its prefix into primaryStore
+    // so earlier log output is preserved even when fallbackReadDefault is false!
+    const existingPrimaryHead = await primaryStore.head(input.signal);
+    if (!existingPrimaryHead || existingPrimaryHead.head.deleted) {
+      const fallbackStore = defaultJournal(logRef);
+      const existingFallbackHead = await fallbackStore.head(input.signal);
+      if (existingFallbackHead && !existingFallbackHead.head.deleted) {
+        // Fence any prior writer on the default bucket before migrating its committed prefix.
+        const fencedLegacy = await fallbackStore.claim({
+          assertAuthority: () => options.assertWriterAuthority(input),
+          newRun: false,
+          signal: input.signal,
+        });
+        const legacyPrefixVerified =
+          fencedLegacy.head.generation > 1 &&
+          (await fallbackStore.hasVerifiedSourcePrefix(fencedLegacy.head, input.signal));
+        let migratedWriter = await primaryStore.claim({
+          assertAuthority: () => options.assertWriterAuthority(input),
+          newRun: false,
+          signal: input.signal,
+        });
+        if (migratedWriter.head.end === 0 && fencedLegacy.head.end > 0) {
+          for (let start = 0; start < fencedLegacy.head.end; start += segmentBytes) {
+            const length = Math.min(segmentBytes, fencedLegacy.head.end - start);
+            const isLast = start + length >= fencedLegacy.head.end;
+            const chunk = await fallbackStore.readRange(
+              fencedLegacy.head,
+              start,
+              length,
+              input.signal,
+            );
+            if (chunk.byteLength !== length) {
+              throw new Error("Incomplete prefix read while migrating resumed run log to company BYO storage");
+            }
+            migratedWriter = await primaryStore.append(
+              migratedWriter,
+              chunk,
+              input.signal,
+              isLast ? fencedLegacy.head.sequence : 0,
+              isLast ? fencedLegacy.head.sourceCursor : 0,
+            );
+          }
+          if (
+            migratedWriter.head.end !== fencedLegacy.head.end ||
+            migratedWriter.head.sequence !== fencedLegacy.head.sequence ||
+            migratedWriter.head.sourceCursor !== fencedLegacy.head.sourceCursor
+          ) {
+            throw new Error("Migrated run log prefix metadata mismatch");
+          }
+          if (legacyPrefixVerified) {
+            migratedWriter = await primaryStore.recordVerifiedSourcePrefix(
+              migratedWriter,
+              fencedLegacy.head.sourceCursor,
+              input.signal,
+            );
+          }
+          return {
+            store: primaryStore,
+            writer: migratedWriter,
+            sourcePrefixVerified: legacyPrefixVerified,
+          };
+        }
+        const sourcePrefixVerified =
+          migratedWriter.head.generation > 1 &&
+          (await primaryStore.hasVerifiedSourcePrefix(migratedWriter.head, input.signal));
+        return { store: primaryStore, writer: migratedWriter, sourcePrefixVerified };
+      }
+    }
+
+    const writer = await primaryStore.claim({
+      assertAuthority: () => options.assertWriterAuthority(input),
+      newRun: input.newRun,
+      signal: input.signal,
+    });
+    const sourcePrefixVerified =
+      writer.head.generation > 1 &&
+      (await primaryStore.hasVerifiedSourcePrefix(writer.head, input.signal));
+    return { store: primaryStore, writer, sourcePrefixVerified };
   }
   async function resolveReadSnapshot(
     handle: RunLogHandle,
@@ -297,13 +398,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
   return {
     async begin(input) {
       const logRef = `${input.companyId}/${input.agentId}/${input.runId}`;
-      const store = await resolveWriteJournal(input.companyId, logRef);
-      const writer = await store.claim({
-        assertAuthority: () => options.assertWriterAuthority(input),
-        newRun: input.newRun,
-        signal: input.signal,
-      });
-      const sourcePrefixVerified = writer.head.generation > 1 && await store.hasVerifiedSourcePrefix(writer.head, input.signal);
+      const { store, writer, sourcePrefixVerified } = await claimWriteJournal(input, logRef);
       const handle: RunLogHandle = {
         store: "s3_segments",
         logRef,

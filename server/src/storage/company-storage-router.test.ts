@@ -13,7 +13,7 @@ import type { StorageProvider } from "./types.js";
 
 function createMemoryStorageProvider(
   id: "local_disk" | "s3" | "azure_blob",
-  options: { failPuts?: boolean } = {},
+  options: { failPuts?: boolean; namespace?: string } = {},
 ): StorageProvider & { objects: Map<string, { bytes: Buffer; contentType: string; etag: string }> } {
   const objects = new Map<string, { bytes: Buffer; contentType: string; etag: string }>();
   const readBytes = async (body: Buffer | Readable): Promise<Buffer> => {
@@ -27,7 +27,7 @@ function createMemoryStorageProvider(
   return {
     id,
     objects,
-    immutableObjectNamespace: `${id}-ns`,
+    immutableObjectNamespace: options.namespace ?? `${id}-ns`,
     async putObject(input) {
       if (options.failPuts) {
         throw new Error(`${id} bucket unreachable`);
@@ -383,6 +383,54 @@ describe("createCompanyStorageRouter", () => {
 
     expect((await objectStore.read(byoHandle)).content).toContain("post-byo-segment");
     expect((await objectStore.read(historicalHandle)).content).toContain("pre-byo-segment");
+
+    // 3. Mid-run BYO activation between retry attempts preserves attempt #1's log prefix
+    // even when fallbackReadDefault is false!
+    companyAByoActive = false;
+    const retryAttempt1 = await objectStore.begin({
+      companyId: companyA,
+      agentId: "agent-1",
+      runId: "run-mid-flight-byo",
+      newRun: true,
+      assertWriterAuthority: async () => {},
+    });
+    await objectStore.append(retryAttempt1, {
+      stream: "stdout",
+      chunk: "attempt-1-before-byo\n",
+      ts: "2026-12-28T00:02:00.000Z",
+      seq: 1,
+    });
+    await objectStore.flush!(retryAttempt1);
+
+    let fallbackReadsEnabled = false;
+    const strictByoStore = createObjectRunLogStore({
+      provider: defaultObjProvider,
+      keyPrefix: "run-logs",
+      resolveCompanyBackend: async (cid) =>
+        cid === companyA
+          ? { provider: companyAByoObjProvider, fallbackReadDefault: fallbackReadsEnabled }
+          : null,
+      assertWriterAuthority: async () => {},
+    });
+    const retryAttempt2 = await strictByoStore.begin({
+      companyId: companyA,
+      agentId: "agent-1",
+      runId: "run-mid-flight-byo",
+      newRun: false,
+      assertWriterAuthority: async () => {},
+    });
+    expect(retryAttempt2.initialBytes).toBeGreaterThan(0);
+    expect(retryAttempt2.initialSequence).toBe(1);
+    await strictByoStore.append(retryAttempt2, {
+      stream: "stdout",
+      chunk: "attempt-2-after-byo\n",
+      ts: "2026-12-28T00:02:05.000Z",
+      seq: 2,
+    });
+    await strictByoStore.finalize(retryAttempt2);
+    const mergedLog = (await strictByoStore.read(retryAttempt2)).content;
+    expect(mergedLog).toContain("attempt-1-before-byo");
+    expect(mergedLog).toContain("attempt-2-after-byo");
   });
 
   it("prevents invalidated in-flight lookups from refilling stale results, switches immediately on durable generation change, and skips local_disk instruction bundle writes when disabled", async () => {
@@ -500,5 +548,59 @@ describe("createCompanyStorageRouter", () => {
     expect(persisted).toBe(false);
     expect(fakeDb.insert).not.toHaveBeenCalled();
     expect(defaultProvider.objects.size).toBe(0);
+
+    // 4. Switching between two S3 buckets (distinct immutableObjectNamespace) uploads the instruction bundle to the new bucket!
+    const s3BucketA = createMemoryStorageProvider("s3", { namespace: "s3-bucket-a-ns" });
+    const s3BucketB = createMemoryStorageProvider("s3", { namespace: "s3-bucket-b-ns" });
+    let activeS3Bucket = "a";
+    const s3SwitchRouter = createCompanyStorageRouter({
+      defaultStorage: createStorageService(defaultProvider),
+      loadCompanyBackendGeneration: async (cid) =>
+        cid === companyA
+          ? {
+              generationKey: `s3-${activeS3Bucket}`,
+              providerId: "s3",
+              fallbackReadDefault: false,
+              buildProvider: async () => (activeS3Bucket === "a" ? s3BucketA : s3BucketB),
+            }
+          : null,
+    });
+    const noopInsertDb = {
+      insert: () => ({
+        values: () => ({
+          onConflictDoNothing: async () => {},
+        }),
+      }),
+    };
+    const bundleRef = {
+      digest: "c".repeat(64),
+      manifestDigest: "d".repeat(64),
+      fileCount: 1,
+      totalBytes: 5,
+    } as never;
+    const bundleFiles = [{ path: "AGENTS.md", content: Buffer.from("hello"), mode: 0o444 }];
+    expect(
+      await persistDurableInstructionBundle(
+        noopInsertDb as never,
+        { companyId: companyA, agentId: "agent-1" },
+        bundleRef,
+        bundleFiles,
+        { maxEncodedBytes: 65_536, storage: s3SwitchRouter },
+      ),
+    ).toBe(true);
+    expect(s3BucketA.objects.size).toBe(1);
+    expect(s3BucketB.objects.size).toBe(0);
+
+    activeS3Bucket = "b";
+    expect(
+      await persistDurableInstructionBundle(
+        noopInsertDb as never,
+        { companyId: companyA, agentId: "agent-1" },
+        bundleRef,
+        bundleFiles,
+        { maxEncodedBytes: 65_536, storage: s3SwitchRouter },
+      ),
+    ).toBe(true);
+    expect(s3BucketB.objects.size).toBe(1);
   });
 });

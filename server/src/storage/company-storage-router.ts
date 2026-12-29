@@ -35,6 +35,7 @@ export interface CompanyStorageRouter extends StorageService {
   invalidateCompany(companyId?: string): void;
   resolveProviderForCompany(companyId: string): Promise<ResolvedCompanyStorageBackend | null>;
   effectiveProviderIdForCompany(companyId: string): Promise<StorageProviderId>;
+  effectiveDestinationNamespaceForCompany(companyId: string): Promise<string>;
 }
 
 export interface CreateCompanyStorageRouterOptions {
@@ -59,10 +60,23 @@ export interface CreateCompanyStorageRouterOptions {
 }
 
 const activeRouters = new Set<CompanyStorageRouter>();
+const invalidationListeners = new Set<(companyId?: string) => void>();
+
+export function onCompanyStorageRouterInvalidated(
+  listener: (companyId?: string) => void,
+): () => void {
+  invalidationListeners.add(listener);
+  return () => {
+    invalidationListeners.delete(listener);
+  };
+}
 
 export function invalidateCompanyStorageRouterCache(companyId?: string): void {
   for (const router of activeRouters) {
     router.invalidateCompany(companyId);
+  }
+  for (const listener of invalidationListeners) {
+    listener(companyId);
   }
 }
 
@@ -77,6 +91,15 @@ export async function resolveEffectiveStorageProvider(
   return isCompanyStorageRouter(service)
     ? service.effectiveProviderIdForCompany(companyId)
     : service.provider;
+}
+
+export async function resolveEffectiveStorageDestinationNamespace(
+  service: StorageService,
+  companyId: string,
+): Promise<string> {
+  return isCompanyStorageRouter(service)
+    ? service.effectiveDestinationNamespaceForCompany(companyId)
+    : `${service.provider}:${service.immutableObjectNamespace ?? "default"}`;
 }
 
 function ensureCompanyPrefix(companyId: string, objectKey: string): void {
@@ -296,6 +319,14 @@ export function createCompanyStorageRouter(
       }
       const entry = await resolveForCompany(companyId);
       return entry ? entry.provider.id : defaultStorage.provider;
+    },
+
+    async effectiveDestinationNamespaceForCompany(companyId: string): Promise<string> {
+      const entry = await resolveForCompany(companyId);
+      if (entry) {
+        return `${entry.provider.id}:${entry.provider.immutableObjectNamespace ?? "custom"}`;
+      }
+      return `${defaultStorage.provider}:${defaultStorage.immutableObjectNamespace ?? "default"}`;
     },
 
     async putFile(input: PutFileInput): Promise<PutFileResult> {
