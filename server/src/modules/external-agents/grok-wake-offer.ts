@@ -10,6 +10,7 @@ import {
   parseNativeExecutionInput,
 } from "../../vendor/paperclip-runner/index.js";
 import { McpOAuthError } from "../../services/public-mcp/oauth.js";
+import { directChatReplyReportSchema } from "./direct-chat-reply.js";
 
 type GrokWakeReceipt = {
   assignmentId?: string | null;
@@ -103,42 +104,13 @@ export const grokShortReplyArguments = z.object({
   feedbackCursor: z.uuid().optional(),
 }).strict();
 
-export const compactGrokReplyReportSchema = z.object({
-  name: z.literal("paperclip_finish"),
-  arguments: z.object({
-    reportedWorkDisposition: z.literal("completed"),
-    summary: z.string().min(1).refine(value => value.trim().length > 0),
-    completionClaim: z.object({
-      contractRevision: z.string(),
-      objectiveSatisfied: z.literal(true),
-      criteria: z.array(z.object({
-        criterionId: z.string(), status: z.enum(["passed", "satisfied"]), evidenceRefs: z.array(z.string()).length(0),
-      }).strict()),
-      remainingWork: z.array(z.unknown()).length(0),
-    }).strict(),
-    evidence: z.array(z.unknown()).length(0),
-    verification: z.array(z.unknown()).length(0),
-  }).strict(),
-}).strict();
-
-export function isCompactGrokReplyReport(
-  report: z.infer<typeof compactGrokReplyReportSchema>, completionContract: unknown,
-) {
-  if (!completionContract || typeof completionContract !== "object") return false;
-  const contract = completionContract as { revision?: unknown; criterionIds?: unknown };
-  return typeof contract.revision === "string" && Array.isArray(contract.criterionIds) &&
-    report.arguments.completionClaim.contractRevision === contract.revision &&
-    report.arguments.completionClaim.criteria.length === contract.criterionIds.length &&
-    contract.criterionIds.every((id, index) => report.arguments.completionClaim.criteria[index]?.criterionId === id);
-}
-
 export function expandGrokShortReply(
   input: z.infer<typeof grokShortReplyArguments>,
   template: NonNullable<ReturnType<typeof compactGrokChatOffer>>["replyReport"],
 ) {
   const { completionClaim } = template.arguments;
   if (input.satisfiedContract !== completionClaim.contractRevision) return undefined;
-  return compactGrokReplyReportSchema.parse({
+  return directChatReplyReportSchema.parse({
     name: "paperclip_finish",
     arguments: {
       ...template.arguments, summary: input.summary, reportedWorkDisposition: "completed",
