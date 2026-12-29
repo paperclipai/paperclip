@@ -1,6 +1,6 @@
 import { RUN_STARTUP_STAGES, type HeartbeatRunStartupStageEvent, type RunStartupStage } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
-import { shouldResetTaskSessionForWake } from "./heartbeat/run-state.js";
+import { shouldResetTaskSessionForWake } from "./heartbeat/task-session-reset.js";
 import { publishLiveEvent } from "./live-events.js";
 
 /**
