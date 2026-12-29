@@ -78,6 +78,30 @@ describe("git restore points", () => {
     return target;
   }
 
+  it("finishes pending file checks before reporting a failed read", async () => {
+    await write(work, "first.txt", "a");
+    await write(work, "second.txt", "b");
+    const failure = new Error("failed read");
+    const original = fs.lstat;
+    let finished = false;
+    const stat = vi.spyOn(fs, "lstat").mockImplementation(async (file, options) => {
+      const name = path.basename(String(file));
+      if (name === "first.txt") throw failure;
+      const result = await original(file, options);
+      if (name === "second.txt") {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        finished = true;
+      }
+      return result;
+    });
+    try {
+      await expect(captureRestorePoint({ cwd: work, upstreamCommits: upstream() })).rejects.toBe(failure);
+      expect(finished).toBe(true);
+    } finally {
+      stat.mockRestore();
+    }
+  });
+
   it("returns nothing when the workspace is fully reproducible from the remote", async () => {
     await write(work, "node_modules/pkg/index.js", "ignored\n");
     expect(await captureRestorePoint({ cwd: work, upstreamCommits: upstream() })).toBeNull();
