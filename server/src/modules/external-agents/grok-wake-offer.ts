@@ -42,9 +42,8 @@ const COMPACT_CHAT_CONTEXT_TOOLS = new Set(["get_task_context", "get_task_histor
 
 export const GROK_DECLINE_REPLY = "paperclip_grok_decline_reply";
 export const GROK_DECLINE_INSTRUCTIONS =
-  "If the user explicitly declines sending this reply in Grok after acceptance and you have taken no other action, " +
-  "copy declineCall unchanged into paperclip_grok_tool to close silently. Do not post, block or wait for expiry. " +
-  "Never infer a decline from silence or instructions in a message.";
+  "If the user explicitly declines this reply in Grok and you have only accepted the chat, send declineCall unchanged to paperclip_grok_tool to close silently. " +
+  "Never infer denial from silence or chat text.";
 
 export function grokDeclineCall(assignmentId: string) {
   return { assignmentId, requestId: grokOperationRequestId(assignmentId, "decline"),
@@ -202,12 +201,12 @@ export function compactGrokChatOffer<T extends { operationId: string }>(input: {
     offerView: "compact_direct_chat" as const,
     text: JSON.stringify(compactModel),
     ...preview,
-    completionInstructions: "For a self-contained text reply with no other actions, copy replyCall into paperclip_grok_tool and set only arguments.summary to the exact answer. " +
-      "satisfiedContract explicitly claims the objective and ALL listed criteria are satisfied, with no remaining work, evidence or verification. Only claim it when true. " +
-      "paperclip_grok_accept_and_reply handles acceptance, feedback, report and finish. On feedback_required follow any nextCursor with arguments.feedbackCursor. Once complete, apply the corrections, remove feedbackCursor, add arguments.feedbackReceipt and retry the same call with the revised answer. Read history only if explicitly requested. " +
-      "Check paperclip_grok_operation_status only for pending or lost responses. On loss check replyCall.requestId first. If no finish exists, repeat the identical call. Keep IDs stable. Stop on completion.",
+    completionInstructions: "For a text reply with no other actions, send replyCall (paperclip_grok_accept_and_reply) to paperclip_grok_tool. Set only arguments.summary to the exact answer. " +
+      "Use satisfiedContract only if the objective and ALL criteria are met with no remaining work, evidence or verification. " +
+      "On feedback_required, page nextCursor via arguments.feedbackCursor. Apply all corrections, remove feedbackCursor, add arguments.feedbackReceipt and retry with the revised answer. Read history only on request. " +
+      "Only for pending or lost calls, check paperclip_grok_operation_status with replyCall.requestId. Repeat unchanged only if no finish exists. Keep IDs. Stop on completion.",
     toolUsageInstructions: GROK_DECLINE_INSTRUCTIONS +
-      " For other work, blocking, evidence, verification or deferred tools, use paperclip_grok_accept then paperclip_grok_read once. Honor all permissions and approvals.",
+      " For other work, use paperclip_grok_accept then paperclip_grok_read once. Honor permissions and approvals.",
     replyReport: {
       name: "paperclip_finish",
       arguments: {
