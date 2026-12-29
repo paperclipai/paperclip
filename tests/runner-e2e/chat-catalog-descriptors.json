@@ -4925,6 +4925,7 @@
       "chat-catalog-domains/external-secret-setup-link.ts",
       "../../ui/src/pages/secrets/MyUserSecretsTab.tsx",
       "chat-catalog-domains/external-personal-secret-confirmation.ts",
+      "chat-catalog-domains/external-company-secret-confirmation.ts",
       "chat-catalog-contract.ts",
       "chat-catalog-flow.ts",
       "chat-catalog-domains/external-secret-question.ts",
@@ -4952,7 +4953,7 @@
       "../../ui/src/pages/secrets/SetMyUserSecretDialog.tsx",
       "chat-scenarios/secrets.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.personal-secret.v21",
+    "oracleVersion": "paperclip.chat-catalog.personal-secret.v22",
     "expectedRunCount": 3,
     "expectedHumanMessageCount": 2,
     "minimumRunCount": 3,
