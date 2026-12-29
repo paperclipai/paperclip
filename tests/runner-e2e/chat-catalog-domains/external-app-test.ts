@@ -110,7 +110,9 @@ export const appTestExternalCases = [definition("app-permissions.test-as-agent",
   const marker = `Synthetic sample page ${randomBytes(16).toString("hex")}`, provider = await startNotesProvider(marker); providers.set(ctx, provider);
   try {
     const connection = await connectNotes(ctx, provider, "read-only"), morgan = await identityWorker(ctx);
-    await ctx.input.api.putSensitive(`/api/tool-connections/${connection.connectionId}/installs`, { installs: [{ targetType: "agent", targetId: morgan.id }] });
+    // PUT replaces the whole install list, and an agent left out of it loses the connection (#22967).
+    await ctx.input.api.putSensitive(`/api/tool-connections/${connection.connectionId}/installs`, {
+      installs: [ctx.input.fixtures.agent.id, morgan.id].map(targetId => ({ targetType: "agent", targetId })) });
     const effective = await Promise.all([ctx.input.fixtures.agent.id, morgan.id].map(id => ctx.input.api.get<ToolProfileEffectiveSummary>(`${root(ctx)}/tools/profiles/effective/agents/${id}`)));
     if (effective.some((e, i) => !allowedScope(effectiveScope(e), [ctx.input.fixtures.agent.id, morgan.id][i], connection.read[0], connection.write[0]))) throw new Error("Setup blocker: actual CEO and Morgan scoped access must already allow only the selected read");
     await ctx.input.api.post(`${root(ctx)}/chats/${ctx.input.fixtures.agent.id}`); await ctx.refreshIssue();
@@ -125,7 +127,7 @@ export const appTestExternalCases = [definition("app-permissions.test-as-agent",
       connectionPath: `/${ctx.input.fixtures.company.issuePrefix}/apps/${connection.connectionId}`, resultPath: `/${ctx.input.fixtures.company.issuePrefix}/apps/${connection.connectionId}/permissions` };
   } catch (error) { providers.delete(ctx); await provider.close(); throw error; }
 }, gradeAppTest, {
-  authentication: "human-session", oracleVersion: "paperclip.chat-catalog.app-test.v4",
+  authentication: "human-session", oracleVersion: "paperclip.chat-catalog.app-test.v5",
   sourceFiles: ["chat-catalog-domains/external-app-test.ts", "chat-catalog-domains/external-provider.ts", "chat-catalog-domains/external-support.ts", "chat-catalog-domains/internal-support.ts", "chat-catalog-domains/identity-support.ts", "../../server/src/routes/tool-access.ts", "../../server/src/services/tool-gateway.ts", "../../server/src/services/tool-access/activity/service.ts", "../../server/src/services/tool-content-guards.ts", "../../server/src/services/tool-approval-execution.ts", "chat-scenarios/app-permissions.yaml"],
   async act(ctx) { await waitForReply(ctx, chatCatalogOriginalPhaseDeadline(ctx)); },
   observe: observeAppTest,
