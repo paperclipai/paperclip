@@ -10,6 +10,32 @@ import { TaskPanelPeekContext, type TaskPanelPeek } from "@/context/TaskPanelPee
 import { TaskPanelIndex, type TaskPanelIndexProps } from "./TaskPanelIndex";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+const work = vi.hoisted(() => ({
+  tasksIndexed: 0,
+  tasksClassified: 0,
+  indexLimit: Number.POSITIVE_INFINITY,
+  classifyLimit: Number.POSITIVE_INFINITY,
+}));
+vi.mock("@/lib/task-panel-browse", async (importActual) => {
+  const actual = await importActual<typeof import("@/lib/task-panel-browse")>();
+  return {
+    ...actual,
+    buildPanelTaskSearchIndex: ((tasks, assigneeName) => {
+      work.tasksIndexed += tasks.length;
+      if (work.tasksIndexed > work.indexLimit) {
+        throw new Error(`Indexed ${work.tasksIndexed} tasks; the limit is ${work.indexLimit}`);
+      }
+      return actual.buildPanelTaskSearchIndex(tasks, assigneeName);
+    }) as typeof actual.buildPanelTaskSearchIndex,
+    classifyRelatedTaskGroup: ((task, viewerUserId) => {
+      work.tasksClassified += 1;
+      if (work.tasksClassified > work.classifyLimit) {
+        throw new Error(`Classified ${work.tasksClassified} tasks; the limit is ${work.classifyLimit}`);
+      }
+      return actual.classifyRelatedTaskGroup(task, viewerUserId);
+    }) as typeof actual.classifyRelatedTaskGroup,
+  };
+});
 vi.mock("@/lib/router", () => ({
   Link: ({ to, children, disableIssueQuicklook: _quicklook, issuePrefetch: _prefetch, state: _state, ...props }: ComponentProps<"a"> & {
     to: string; children?: ReactNode; disableIssueQuicklook?: boolean; issuePrefetch?: unknown; state?: unknown;
@@ -34,10 +60,28 @@ function task(id: string, overrides: Partial<Issue> = {}): Issue {
   } as Issue;
 }
 
+const runningRun = {
+  id: "run-1",
+  status: "running",
+  agentId: "ada",
+  invocationSource: "assignment",
+  triggerDetail: null,
+  startedAt: new Date(now - 30_000).toISOString(),
+  finishedAt: null,
+  createdAt: new Date(now - 30_000).toISOString(),
+};
+
 const parent = task("acm-1", { title: "Launch the store" });
 const subtasks = [
   task("acm-2", { parentId: parent.id, status: "done", title: "Write the copy", updatedAt: new Date(now - 180_000) }),
-  task("acm-3", { parentId: parent.id, status: "in_progress", title: "Build the page", assigneeAgentId: "ada", updatedAt: new Date(now - 30_000) }),
+  task("acm-3", {
+    parentId: parent.id,
+    status: "in_progress",
+    activeRun: runningRun,
+    title: "Build the page",
+    assigneeAgentId: "ada",
+    updatedAt: new Date(now - 30_000),
+  }),
   task("acm-4", { parentId: parent.id, status: "todo", title: "Price the hats", updatedAt: new Date(now - 90_000) }),
 ];
 const createdTasks = [
@@ -79,6 +123,10 @@ function rowTitles(label: string) {
 }
 
 beforeEach(() => {
+  work.tasksIndexed = 0;
+  work.tasksClassified = 0;
+  work.indexLimit = Number.POSITIVE_INFINITY;
+  work.classifyLimit = Number.POSITIVE_INFINITY;
   vi.mocked(peek.open).mockClear();
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   container = document.createElement("div");
@@ -131,7 +179,7 @@ it("keeps Created from and Ancestors at the top and deduplicates them from statu
   await render({
     createdFrom: { issue: sourceIssue, agent: { id: "ada", name: "Ada" } } as Issue["createdFrom"],
     ancestors: [ancestorIssue, sourceIssue] as NonNullable<Issue["ancestors"]>,
-    createdTasks: [task("anc-1", { title: "Parent epic", status: "in_progress" }), ...createdTasks],
+    createdTasks: [task("anc-1", { title: "Parent epic", status: "in_progress", activeRun: runningRun }), ...createdTasks],
   });
 
   expect(container.querySelector('section[aria-label="Created from"]')).not.toBeNull();
@@ -163,6 +211,56 @@ it("shows a clean empty state when no related tasks exist", async () => {
   await render({ subtasks: [], createdTasks: [], ancestors: [], createdFrom: null });
   expect(container.textContent).toContain("No related tasks yet.");
   expect(container.textContent).not.toContain("All tasks");
+});
+
+it("indexes and classifies a 200-task related list once across searches and repeated renders", async () => {
+  const statuses = ["todo", "in_progress", "in_review", "blocked", "backlog", "done", "cancelled"] as const;
+  const largeSubtasks = Array.from({ length: 120 }, (_, i) =>
+    task(`acm-${1000 + i}`, {
+      parentId: parent.id,
+      title: `Subtask ${i} ${i % 2 === 0 ? "even" : "odd"}`,
+      status: statuses[i % statuses.length],
+      activeRun: statuses[i % statuses.length] === "in_progress" ? runningRun : null,
+      assigneeAgentId: i % 3 === 0 ? "ada" : null,
+      updatedAt: new Date(now - i * 60_000),
+    }),
+  );
+  const largeCreated = Array.from({ length: 80 }, (_, i) =>
+    task(`acm-${2000 + i}`, {
+      title: `Created ${i} ${i % 2 === 0 ? "even" : "odd"}`,
+      status: statuses[i % statuses.length],
+      activeRun: statuses[i % statuses.length] === "in_progress" ? runningRun : null,
+      assigneeAgentId: i % 3 === 0 ? "ada" : null,
+      updatedAt: new Date(now - (120 + i) * 60_000),
+    }),
+  );
+
+  work.indexLimit = 200 * 3;
+  work.classifyLimit = 200 * 2;
+  await render({ subtasks: largeSubtasks, createdTasks: largeCreated });
+
+  const indexedAfterLoad = work.tasksIndexed;
+  const classifiedAfterLoad = work.tasksClassified;
+  expect(indexedAfterLoad).toBeGreaterThanOrEqual(200);
+  expect(classifiedAfterLoad).toBe(200);
+
+  // Lock work limits so search typing, group toggles, and repeated renders do zero extra indexing/classification.
+  work.indexLimit = indexedAfterLoad;
+  work.classifyLimit = classifiedAfterLoad;
+
+  await act(async () => button((el) => el.getAttribute("aria-label") === "Search related tasks").click());
+  const input = container.querySelector<HTMLInputElement>('input[aria-label="Search related tasks"]')!;
+  for (const query of ["e", "ev", "even", "even ada", ""]) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, query);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+  await act(async () => button((el) => el.textContent?.includes("Not started") === true).click());
+  await render({ subtasks: largeSubtasks, createdTasks: largeCreated });
+
+  expect(work.tasksIndexed).toBe(indexedAfterLoad);
+  expect(work.tasksClassified).toBe(classifiedAfterLoad);
 });
 
 it("opens rows directly in the side panel when opensOnClick is true", async () => {

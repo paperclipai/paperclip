@@ -19,6 +19,7 @@ import { TaskBrowseRows } from "./TaskBrowseRow";
 type AssigneeName = (task: TaskPanelBrowseTask) => string;
 
 const COLLAPSED_GROUPS: ReadonlySet<TaskGroup> = new Set(["not_started", "resolved"]);
+const EMPTY_ANCESTORS: NonNullable<Issue["ancestors"]> = [];
 
 function StatusGroupSection({
   group,
@@ -67,6 +68,7 @@ export interface TaskPanelIndexProps {
   subtasks: Issue[];
   createdTasks: Issue[];
   projects?: Project[];
+  viewerUserId?: string | null;
   isLoading?: boolean;
   hasError?: boolean;
   onRetry?: () => void;
@@ -75,10 +77,11 @@ export interface TaskPanelIndexProps {
 
 export function TaskPanelIndex({
   task,
-  ancestors = [],
+  ancestors = EMPTY_ANCESTORS,
   createdFrom = null,
   subtasks,
   createdTasks,
+  viewerUserId = null,
   isLoading,
   hasError,
   onRetry,
@@ -114,15 +117,20 @@ export function TaskPanelIndex({
     [relatedTasks, assigneeName],
   );
 
-  const visibleTasks = useMemo(
-    () => searchPanelTaskIndex(searchIndex, needle).map((entry) => entry.task),
-    [searchIndex, needle],
+  const groupedRelatedTasks = useMemo(
+    () => relatedTasks.map((item) => ({ item, group: classifyRelatedTaskGroup(item, viewerUserId) })),
+    [relatedTasks, viewerUserId],
   );
+
+  const visibleIds = useMemo(() => {
+    if (!needle) return null;
+    return new Set(searchPanelTaskIndex(searchIndex, needle).map((entry) => entry.task.id));
+  }, [searchIndex, needle]);
 
   const statusGroups = useMemo(() => {
     const byGroup = new Map<TaskGroup, Issue[]>();
-    for (const item of visibleTasks) {
-      const group = classifyRelatedTaskGroup(item);
+    for (const { item, group } of groupedRelatedTasks) {
+      if (visibleIds && !visibleIds.has(item.id)) continue;
       const bucket = byGroup.get(group);
       if (bucket) bucket.push(item);
       else byGroup.set(group, [item]);
@@ -130,7 +138,7 @@ export function TaskPanelIndex({
     return TASK_GROUPS
       .map((group) => ({ group, tasks: byGroup.get(group) ?? [] }))
       .filter((entry) => entry.tasks.length > 0);
-  }, [visibleTasks]);
+  }, [groupedRelatedTasks, visibleIds]);
 
   const hasAnyProvenance = Boolean(createdFrom) || visibleAncestors.length > 0;
   const hasAnyRelated = hasAnyProvenance || relatedTasks.length > 0;

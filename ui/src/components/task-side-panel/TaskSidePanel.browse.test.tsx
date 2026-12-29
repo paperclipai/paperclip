@@ -168,6 +168,21 @@ it("hides Tasks and omits Recently updated tasks in the launcher when a task has
   expect(document.body.textContent).not.toContain("Recently updated tasks");
 });
 
+it("keeps a saved Tasks tab while related tasks are loading and closes it only after confirming 0 related tasks", async () => {
+  coordinatorFlag.enabled = true;
+  seed([taskPanelSubtasksTab(), taskPanelPropertiesTab()]);
+  await render({ tasksTab: { count: 0, isLoading: true, content: <div data-testid="tasks-index" /> } });
+  expect(tabs()).toEqual(["Tasks*", "Properties"]);
+
+  // Once related tasks arrive, the active Tasks tab remains intact.
+  await render({ tasksTab: { count: 2, isLoading: false, content: <div data-testid="tasks-index" /> } });
+  expect(tabs()).toEqual(["Tasks*", "Properties"]);
+
+  // If loading finishes with 0 related tasks, the empty Tasks tab is removed.
+  await render({ tasksTab: { count: 0, isLoading: false, content: <div data-testid="tasks-index" /> } });
+  expect(tabs()).toEqual(["Properties*"]);
+});
+
 it("hands its open tabs to a task opened on the page from inside the panel", async () => {
   seed([taskPanelPropertiesTab(), taskPanelSubtasksTab(), taskPanelTaskTab("TASK-2", "Other task"), taskPanelAttachmentTab("file-1", "notes.txt")]);
   await render();

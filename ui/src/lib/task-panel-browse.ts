@@ -1,4 +1,4 @@
-import { deriveTaskGroup, type Issue, type TaskGroup } from "@paperclipai/shared";
+import { deriveTaskGroup, type Issue, type TaskGroup, type TaskGroupState } from "@paperclipai/shared";
 
 export type TaskPanelBrowseTask = Pick<
   Issue,
@@ -12,19 +12,30 @@ export type TaskPanelBrowseTask = Pick<
   project?: Issue["project"];
 };
 
+export type RelatedTaskGroupInput = Pick<
+  Issue,
+  | "status"
+  | "displayStatus"
+  | "activeRun"
+  | "activeRecoveryAction"
+  | "scheduledRetry"
+  | "executionPolicy"
+  | "executionState"
+  | "monitorNextCheckAt"
+  | "executionRunId"
+  | "checkoutRunId"
+  | "assigneeAgentId"
+  | "assigneeUserId"
+  | "blockedBy"
+  | "blockerAttention"
+  | "liveDescendantCount"
+  | "runningDescendantCount"
+  | "startedAt"
+>;
+
 export function classifyRelatedTaskGroup(
-  task: Pick<
-    Issue,
-    | "status"
-    | "displayStatus"
-    | "executionRunId"
-    | "checkoutRunId"
-    | "assigneeAgentId"
-    | "assigneeUserId"
-    | "blockedBy"
-    | "blockerAttention"
-    | "startedAt"
-  >,
+  task: RelatedTaskGroupInput,
+  viewerUserId?: string | null,
 ): TaskGroup {
   const openBlockers = (task.blockedBy ?? [])
     .filter((blocker) => blocker.status !== "done")
@@ -32,26 +43,71 @@ export function classifyRelatedTaskGroup(
       identifier: blocker.identifier ?? null,
       cancelled: blocker.status === "cancelled",
     }));
-  const isMonitoring = task.status === "in_progress" && task.displayStatus === "monitoring";
-  const isRunning = Boolean(task.executionRunId || task.checkoutRunId || task.status === "in_progress");
-  const assignee = task.assigneeAgentId ? "agent" : task.assigneeUserId ? "viewer" : null;
-  const { group } = deriveTaskGroup({
-    status: task.status,
-    request: task.blockerAttention ? "decision" : null,
-    run: isRunning && !isMonitoring ? "running" : null,
-    stopped: false,
-    retrying: false,
-    nextCheckAt: isMonitoring ? "monitoring" : null,
-    agentReview: false,
-    openBlockers,
-    assignee,
-    everRan: Boolean(
-      task.startedAt ||
-        task.status === "in_progress" ||
-        task.status === "in_review" ||
-        task.status === "blocked",
-    ),
-  });
+
+  const runStatus = task.activeRun?.status;
+  const run = runStatus === "running" || runStatus === "queued" ? runStatus : null;
+
+  const recovery = task.activeRecoveryAction;
+  const recoveryActive = recovery?.status === "active" || recovery?.status === "escalated";
+  const stopped =
+    (recoveryActive && recovery?.ownerType === "board") ||
+    task.blockerAttention?.state === "needs_attention" ||
+    task.blockerAttention?.state === "stalled";
+  const retrying = Boolean(task.scheduledRetry) || (recoveryActive && recovery?.ownerType !== "board");
+
+  const hasScheduledMonitor =
+    (task.executionPolicy?.monitor != null &&
+      (task.executionState?.monitor?.status ?? "scheduled") === "scheduled" &&
+      task.monitorNextCheckAt != null) ||
+    (task.status === "in_progress" && task.displayStatus === "monitoring");
+  const nextCheckAt = hasScheduledMonitor
+    ? task.monitorNextCheckAt != null
+      ? new Date(task.monitorNextCheckAt).toISOString()
+      : "monitoring"
+    : null;
+
+  const agentReview =
+    task.executionState?.status === "pending" &&
+    task.executionState.currentParticipant?.type === "agent";
+
+  const assignee = task.assigneeUserId
+    ? viewerUserId && task.assigneeUserId === viewerUserId
+      ? "viewer"
+      : "other_person"
+    : task.assigneeAgentId
+      ? "agent"
+      : null;
+
+  const subtasks: TaskGroupState[] = [];
+  if ((task.runningDescendantCount ?? 0) > 0) {
+    subtasks.push({ group: "working", reason: "A subtask is running" });
+  } else if ((task.liveDescendantCount ?? 0) > 0) {
+    subtasks.push({ group: "working", reason: "Waits for a subtask" });
+  }
+
+  const { group } = deriveTaskGroup(
+    {
+      status: task.status,
+      request: null,
+      run,
+      stopped,
+      retrying,
+      nextCheckAt,
+      agentReview,
+      openBlockers,
+      assignee,
+      everRan: Boolean(
+        task.startedAt ||
+          task.activeRun ||
+          task.executionRunId ||
+          task.checkoutRunId ||
+          task.status === "in_progress" ||
+          task.status === "in_review" ||
+          task.status === "blocked",
+      ),
+    },
+    subtasks,
+  );
   return group;
 }
 

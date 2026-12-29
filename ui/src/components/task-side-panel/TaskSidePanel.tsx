@@ -167,6 +167,7 @@ export interface TaskSidePanelProps {
     count: number;
     content: ReactNode;
     hasError?: boolean;
+    isLoading?: boolean;
   };
   openTask?: { taskRef: string; title?: string | null; requestId: number } | null;
   onTaskOpened?: () => void;
@@ -377,7 +378,9 @@ function TaskSidePanelForScope({
   })());
   const taskCount = tasksTab?.count ?? childIssues.length;
   const taskLabel = tasksTab ? "Tasks" : "Subtasks";
+  const tasksLoading = showRelatedTasks && tasksTab?.isLoading === true;
   const initialSubtasksAvailableRef = useRef(showRelatedTasks && (taskCount > 0 || tasksTab?.hasError === true));
+  const initialTasksLoadingRef = useRef(tasksLoading);
   const subtasksDismissedRef = useRef(
     restoredRef.current?.userInteracted === true
       && restoredRef.current.state.tabs.length === 0,
@@ -413,7 +416,7 @@ function TaskSidePanelForScope({
       tabs = [taskPanelAgentTasksTab()];
     }
     if (!initialSubtasksAvailableRef.current) {
-      tabs = tabs.filter((tab) => tab.payload.kind !== "subtasks");
+      if (!initialTasksLoadingRef.current) tabs = tabs.filter((tab) => tab.payload.kind !== "subtasks");
     } else if (!coordinatorWorkspaceEnabled && !subtasksDismissedRef.current) {
       tabs = insertSubtasksAfterProperties(tabs);
     }
@@ -553,6 +556,7 @@ function TaskSidePanelForScope({
 
   useEffect(() => {
     if (!subtasksAvailable) {
+      if (tasksLoading) return;
       subtasksDismissedRef.current = false;
       if (hasSubtasksTab) controller.closeTab("subtasks");
       return;
@@ -570,6 +574,7 @@ function TaskSidePanelForScope({
     controller.tabs,
     hasSubtasksTab,
     subtasksAvailable,
+    tasksLoading,
     relatedTasksPresent,
     coordinatorWorkspaceEnabled,
   ]);
