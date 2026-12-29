@@ -69,7 +69,7 @@ export function scriptDefinitionWithTools(tools: readonly Record<string, unknown
     ...RUN_PAPERCLIP_SCRIPT_DEFINITION,
     description: RUN_PAPERCLIP_SCRIPT_DEFINITION.description
       + (names.includes("call_api")
-        ? " For JSON GETs use `const { data, pagination } = await paperclip.getApiJson({operationId, pathParams, query})`. It reads one complete response from a stable snapshot. Follow pagination.hasMore for further list pages. Never parse a partial responseText window. Use Promise.allSettled to keep successes and retry only incomplete reads in smaller batches within tool limits."
+        ? " For JSON GETs use `const { data, pagination } = await paperclip.getApiJson({operationId, pathParams, query})`. It reads one complete response from a stable snapshot. For company task lists (GET /api/companies/{companyId}/issues), use `query: { sortField: \"created\" }` for creation time. Allowed sortField values are updated, created, and id. Follow pagination.hasMore for further list pages. Never parse a partial responseText window. Use Promise.allSettled to keep successes and retry only incomplete reads in smaller batches within tool limits."
         : "")
       + (includeNames ? ` Script tools at launch: ${names.join(", ")}.` : ""),
   };

@@ -1,0 +1,213 @@
+import { useEffect, useId, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { DotPairing, DuetConnection } from "@paperclipai/shared";
+import { useAccountIdentity } from "@/api/companies-query";
+import { duetInvitationsApi } from "@/api/duetInvitations";
+import { describeError } from "@/api/errors";
+import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
+import { CLAUDE_CONNECTORS_URL, DUET_URL, duetPickupPrompt, duetVerificationPrompt } from "@/lib/duet-setup-prompt";
+import { queryKeys } from "@/lib/queryKeys";
+import { Link } from "@/lib/router";
+import { formatDateTime } from "@/lib/utils";
+import { agentDetailHref } from "@/pages/agent-detail-navigation";
+import { AdapterMark } from "./AdapterMark";
+import { AgentSetupPrompt } from "./AgentSetupPrompt";
+import { CopyText } from "./CopyText";
+import { Button, buttonVariants } from "./ui/button";
+import { DialogDescription, DialogTitle } from "./ui/dialog";
+import { Input } from "./ui/input";
+
+type Invite = { agentName: string; companyName: string; approvalId: string | null; onClose: () => void };
+
+const duet = { name: "Claude Duet", src: "/brands/claude-color.svg" };
+const openDuet = <a href={DUET_URL} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2">Claude Duet</a>;
+const connectors = <a href={CLAUDE_CONNECTORS_URL} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2">Claude Connectors</a>;
+
+function isReady(data: DuetConnection) {
+  return data.enabled && !!data.resourceUrl && data.canConfigureConnection && data.agentLifecycleState === "ready"
+    && data.binding?.connected && data.binding.status === "ready";
+}
+
+export function DuetRunnerConnection({ companyId, agentId }: { companyId?: string; agentId?: string }) {
+  if (!agentId || !companyId) return <p>Save this agent before connecting Claude Duet.</p>;
+  return <DuetSettings companyId={companyId} agentId={agentId} />;
+}
+
+function DuetSettings({ companyId, agentId }: { companyId: string; agentId: string }) {
+  const account = useAccountIdentity();
+  if (account.failed) return <p role="alert">Refresh to confirm your Paperclip account.</p>;
+  if (!account.current) return <p role="status">Checking your account…</p>;
+  return <DuetConnectionPanel key={`${companyId}:${agentId}:${account.userId}`} companyId={companyId} agentId={agentId} userId={account.userId} />;
+}
+
+/** The invite and Runtime settings share the same binding and lifecycle checks. */
+export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
+  companyId: string; agentId: string; userId: string | null; invite?: Invite;
+}) {
+  const cache = useQueryClient();
+  const [pairing, setPairing] = useState<DotPairing | null>(null);
+  const [confirmRevoke, setConfirmRevoke] = useState<string | null>(null);
+  const attempted = useRef(false);
+  const key = ["duet-binding", companyId, agentId, userId];
+  const state = useQuery({
+    queryKey: key,
+    queryFn: ({ signal }) => duetInvitationsApi.connection(companyId, agentId, signal),
+    staleTime: 0,
+    refetchIntervalInBackground: false,
+    refetchInterval: query => {
+      const data = query.state.data;
+      if (query.state.error || !data?.enabled || isReady(data)) return false;
+      if (data.agentStatus === "pending_approval") return invite ? 2500 : false;
+      if (!data.canManageBinding || !data.canConfigureConnection || !data.resourceUrl || !data.binding) return false;
+      return data.binding.connected || (data.binding.status === "pairing" && pairing?.bindingId === data.binding.id) ? 2500 : false;
+    },
+  });
+  const data = state.isFetchedAfterMount && state.isSuccess ? state.data : undefined;
+  const binding = data?.binding;
+  const ready = !!data && isReady(data);
+  const canPair = !!data?.enabled && data.canManageBinding && data.canConfigureConnection && !!data.resourceUrl
+    && data.agentStatus !== "pending_approval" && (!binding || binding.status === "pairing");
+  const refresh = () => cache.invalidateQueries({ queryKey: key });
+  const pair = useMutation({
+    mutationFn: async (replaceBindingId?: string) => {
+      // Never put the code in a query result, mutation result, persistent draft, or chat.
+      setPairing(await duetInvitationsApi.pair(companyId, agentId, replaceBindingId));
+    },
+    gcTime: 0,
+    onSettled: refresh,
+  });
+  const revoke = useMutation({
+    mutationFn: (bindingId: string) => duetInvitationsApi.revoke(companyId, agentId, bindingId),
+    onSuccess: () => {
+      setPairing(null);
+      setConfirmRevoke(null);
+      void cache.invalidateQueries({ queryKey: queryKeys.agents.detail(agentId) });
+    },
+    onSettled: refresh,
+  });
+  const busy = pair.isPending || revoke.isPending;
+  // Only a newly opened invitation auto-generates an initial code. Settings need a click.
+  useEffect(() => {
+    if (invite && canPair && !state.isFetching && !busy && !attempted.current) {
+      attempted.current = true;
+      pair.mutate(binding?.id);
+    }
+  }, [invite, canPair, state.isFetching, busy, pair.mutate, binding?.id]);
+  const currentCode = canPair && pairing && binding?.id === pairing.bindingId ? pairing : null;
+  useEffect(() => {
+    if (!currentCode || busy || confirmRevoke === currentCode.bindingId) return;
+    const timer = window.setTimeout(() => {
+      setPairing(null);
+      // The server applies the same binding guard if another tab paired in the meantime.
+      pair.mutate(currentCode.bindingId);
+    }, Math.max(0, Date.parse(currentCode.expiresAt) - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [currentCode, pair.mutate, busy, confirmRevoke]);
+  useEffect(() => {
+    if (binding?.connected) setPairing(null);
+  }, [binding?.connected]);
+  const wasWaiting = useRef(!!invite);
+  useEffect(() => {
+    if (ready && wasWaiting.current) {
+      void cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
+      void cache.invalidateQueries({ queryKey: queryKeys.agents.detail(agentId) });
+    }
+    if (data) wasWaiting.current = !ready;
+  }, [ready, cache, companyId, agentId, data]);
+
+  const error = state.error ?? revoke.error ?? (!binding?.connected && pair.error);
+  const pendingApproval = data?.agentStatus === "pending_approval";
+  const approvalId = pendingApproval && invite?.approvalId;
+  const recovery = invite
+    ? <>Open this agent’s <Link className="underline underline-offset-2" to={agentDetailHref(agentId, "runtime")} onClick={invite.onClose}>Runtime settings</Link> to revoke access and reconnect.</>
+    : <>Revoke access below, then reconnect.</>;
+  const body = <section aria-label="Claude Duet connection" className="space-y-4 text-sm leading-relaxed">
+    {error && <div role="alert" className="space-y-2 text-destructive">
+      <p>{describeError(error, { action: "update this connection" }).body}</p>
+      <Button type="button" variant="outline" disabled={busy} onClick={() => {
+        pair.reset(); revoke.reset(); void state.refetch();
+      }}>Refresh connection</Button>
+    </div>}
+    {!data ? !state.error && <p role="status">Checking connection…</p>
+      : !data.enabled ? <p role="status">Claude Duet is disabled. Ask an administrator to enable Claude Duet in experimental settings.</p>
+      : pendingApproval ? <p role="status">Waiting for an administrator to approve this hire. Setup will continue after approval.</p>
+      : !data.canConfigureConnection ? <p role="status">{["terminated", "rejected"].includes(data.agentLifecycleState)
+        ? "This agent is unavailable. Invite another Duet to connect."
+        : "Resume this agent in Paperclip to continue setup."}</p>
+      : !data.resourceUrl ? <p role="alert">Ask your administrator to configure a public HTTPS address on port 443, then refresh this page.</p>
+      : ready ? <>
+        <p role="status" className="font-medium">Connector verified</p>
+        <p>Ask questions and update tasks in {openDuet}. Messages and assignments wait until you ask Duet to check Paperclip. Automatic pickup is unavailable.</p>
+        <AgentSetupPrompt agent={duet} prompt={duetPickupPrompt(agentId)} label="Copy pickup prompt"
+          title="Collect Paperclip work" description="Send this in Duet to pick up queued work." />
+      </> : !data.canManageBinding ? <p role="status">Ask someone with permission to configure this agent to finish connecting Claude Duet.</p>
+      : binding?.connected && binding.status === "ready" ? <>
+        <p role="status">Connector verified. Paperclip is finishing agent setup…</p>
+        <AgentSetupPrompt agent={duet} prompt={duetVerificationPrompt(companyId, agentId)} label="Copy recheck prompt"
+          title="Recheck the connection" description="If setup stalls after access is restored, send this prompt in Duet." />
+      </>
+      : binding?.connected ? <>
+        <p role="status" className="font-medium">Access approved. Verify the connector in {openDuet}.</p>
+        <p>Send this prompt in Duet. It checks the connection without starting a task.</p>
+        <AgentSetupPrompt agent={duet} prompt={duetVerificationPrompt(companyId, agentId)} label="Copy verification prompt"
+          title="Verify Claude Duet" description="Paste this into Claude Duet to check the connected agent." />
+        <p className="text-xs text-muted-foreground">Missing tools? Check that this connector is enabled in {connectors}, then send the prompt again.</p>
+        <p className="text-xs text-muted-foreground">If authorization failed or the account or agent is wrong, stop here. {recovery}</p>
+      </> : currentCode ? <DuetPairingFields pairing={currentCode} url={data.resourceUrl} />
+      : canPair && (busy || (invite && !attempted.current)) ? <p role="status">Preparing a one-use code…</p>
+      : canPair ? <>
+        <p>{binding ? "Your code was replaced or expired. A new code will replace any pending code." : "Claude Duet is disconnected."}</p>
+        <Button type="button" variant="outline" disabled={busy || state.isFetching}
+          onClick={() => pair.mutate(binding?.id)}>{binding ? "Create new code" : "Reconnect Claude Duet"}</Button>
+      </> : <p role="status">Access ended. {recovery}</p>}
+    {!invite && <>
+      <p className="text-xs text-muted-foreground">Claude hosts Duet and doesn’t report usage or costs. Stopping a run or revoking access in Paperclip cannot confirm that work stopped in Claude. Check {openDuet} for active work and approvals.</p>
+      {data?.canManageBinding && binding && (confirmRevoke === binding.id ? <div className="space-y-2">
+        <p>Revoke this agent’s access across your Claude account? To reconnect, sign in again through {connectors}.</p>
+        <div className="flex items-center justify-between gap-2">
+          <Button type="button" variant="ghost" disabled={busy} onClick={() => setConfirmRevoke(null)}>Cancel</Button>
+          <Button type="button" variant="destructive" disabled={busy} onClick={() => revoke.mutate(binding.id)}>Confirm revoke</Button>
+        </div>
+      </div> : <Button type="button" variant="outline" disabled={busy} onClick={() => setConfirmRevoke(binding.id)}>Revoke access</Button>)}
+    </>}
+  </section>;
+  if (!invite) return body;
+  return <>
+    <div className="min-h-0 space-y-5 overflow-y-auto px-6 pb-6 pt-8 sm:px-8">
+      <div className="space-y-3 pr-5">
+        <AdapterMark type="claude_duet" className="size-10" />
+        <DialogTitle className="text-xl font-semibold tracking-tight">{ready ? "Claude Duet is connected" : "Connect Claude Duet"}</DialogTitle>
+        <DialogDescription>{invite.agentName} in {invite.companyName} · Shared across your Claude account</DialogDescription>
+      </div>
+      {body}
+    </div>
+    <div className="flex items-center justify-between gap-3 border-t px-6 py-4 sm:px-8">
+      {!ready && <Button variant="ghost" onClick={invite.onClose}>Save &amp; exit</Button>}
+      {ready ? <Button className="ml-auto" onClick={invite.onClose}>Done</Button>
+        : approvalId ? <Button asChild><Link to={`/approvals/${approvalId}`} onClick={invite.onClose}>Review approval</Link></Button>
+        : <Button variant="outline" disabled={state.isFetching || busy} onClick={() => void state.refetch()}>Check status</Button>}
+    </div>
+  </>;
+}
+
+function DuetPairingFields({ pairing, url }: { pairing: DotPairing; url: string }) {
+  const id = useId();
+  return <>
+    <div className="space-y-2">
+      <p>1. Open {connectors} and add a custom connector. Use OAuth with automatic registration. If this URL belongs to another agent, leave it connected and use a separate Claude account. Only reconnect this agent’s own connector.</p>
+      <div className="flex items-center gap-2">
+        <Input aria-label="Server URL" className="min-w-0 font-mono" value={url} readOnly onFocus={event => event.target.select()} />
+        <CopyText text={url} ariaLabel="Copy server URL" className={buttonVariants({ variant: "outline", size: "sm" })}>Copy URL</CopyText>
+      </div>
+    </div>
+    <div className="space-y-2">
+      <p>2. Paste the code only on the Paperclip consent page. Check the company, agent and permissions before approving. Keep it out of chat.</p>
+      <label htmlFor={id} className="text-xs text-muted-foreground">One-use pairing code · Expires {formatDateTime(pairing.expiresAt, { includeYear: false })}</label>
+      <div className={`flex items-center gap-2 ${ANALYTICS_NO_CAPTURE_CLASS}`}>
+        <Input id={id} type="password" readOnly autoComplete="off" value={pairing.pairingCode} onFocus={event => event.target.select()} />
+        <CopyText key={pairing.bindingId} text={pairing.pairingCode} ariaLabel="Copy pairing code" className={buttonVariants({ variant: "outline", size: "sm" })}>Copy code</CopyText>
+      </div>
+    </div>
+    <p role="status" className="text-muted-foreground">Waiting for authorization. Next you’ll verify the connector in Duet.</p>
+  </>;
+}

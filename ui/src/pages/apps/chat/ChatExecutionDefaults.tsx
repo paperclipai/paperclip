@@ -4,6 +4,7 @@ import { ChevronDown, Folder, Lock } from "lucide-react";
 import type { ChatExecutionDefaults as Defaults, Project, TaskWorkspaceSelection } from "@paperclipai/shared";
 import { executionWorkspacesApi } from "@/api/execution-workspaces";
 import { InlineEntitySelector, type InlineEntityOption } from "@/components/InlineEntitySelector";
+import { getProjectIcon } from "@/lib/project-icons";
 import { Button } from "@/components/ui/button";
 import { NativeSelect } from "@/components/ui/select";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
@@ -194,9 +195,10 @@ export function ChatExecutionDefaults({ companyId, value, resource = false, allo
             );
           }
           const project = projectsById.get(option.id);
+          const ProjectIcon = getProjectIcon(project?.icon);
           return (
             <>
-              <Folder
+              <ProjectIcon
                 className="size-4 shrink-0"
                 style={project ? { color: project.color ?? "var(--project-seed)" } : undefined}
                 aria-hidden
@@ -219,9 +221,10 @@ export function ChatExecutionDefaults({ companyId, value, resource = false, allo
             );
           }
           const project = projectsById.get(option.id);
+          const ProjectIcon = getProjectIcon(project?.icon);
           return (
             <>
-              <Folder
+              <ProjectIcon
                 className="size-4 shrink-0"
                 style={project ? { color: project.color ?? "var(--project-seed)" } : undefined}
                 aria-hidden

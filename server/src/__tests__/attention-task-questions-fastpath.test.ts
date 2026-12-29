@@ -130,9 +130,9 @@ describe.skipIf(!support.supported)("attentionService.taskQuestions fast-path", 
     expect(queries).toHaveLength(0);
   });
 
-  it("short-circuits to [] after a single interaction query when no active ask_user_questions exist", async () => {
+  it("short-circuits to [] after a single interaction query when no request is open", async () => {
     const emptyIssueId = randomUUID();
-    const confirmationOnlyIssueId = randomUUID();
+    const settledIssueId = randomUUID();
     const dashboardIssueId = randomUUID();
 
     await db.insert(issues).values([
@@ -145,9 +145,9 @@ describe.skipIf(!support.supported)("attentionService.taskQuestions fast-path", 
         createdByUserId: viewerUserId,
       },
       {
-        id: confirmationOnlyIssueId,
+        id: settledIssueId,
         companyId,
-        title: "Confirmation only task",
+        title: "Settled confirmation task",
         identifier: "TQ-2",
         status: "in_progress",
         createdByUserId: viewerUserId,
@@ -166,9 +166,9 @@ describe.skipIf(!support.supported)("attentionService.taskQuestions fast-path", 
       {
         id: randomUUID(),
         companyId,
-        issueId: confirmationOnlyIssueId,
+        issueId: settledIssueId,
         kind: "request_confirmation",
-        status: "pending",
+        status: "accepted",
         title: "Confirm change",
         payload: { version: 1 as const, prompt: "Confirm change?" },
         createdByAgentId: creatorAgentId,
@@ -187,7 +187,7 @@ describe.skipIf(!support.supported)("attentionService.taskQuestions fast-path", 
 
     const svc = attentionService(db, { now: () => FIXED_NOW_MS });
     const { result, queries } = await captureClientQueries(db, () =>
-      svc.taskQuestions(companyId, [emptyIssueId, confirmationOnlyIssueId, dashboardIssueId], {
+      svc.taskQuestions(companyId, [emptyIssueId, settledIssueId, dashboardIssueId], {
         actor,
         userId: viewerUserId,
         precomputedReadCondition: sql<boolean>`true`,
@@ -198,6 +198,18 @@ describe.skipIf(!support.supported)("attentionService.taskQuestions fast-path", 
     expect(queries).toHaveLength(1);
     expect(queries[0]!.query).toContain("issue_thread_interactions");
     expect(queries.some((q) => /"companies"|"inbox_dismissals"|"decision_queues"|"decision_triage"|"decision_retention"|"approvals"|"heartbeat_runs"|"issue_relations"/.test(q.query))).toBe(false);
+  });
+
+  it("returns a pending confirmation like a question", async () => {
+    const issueId = randomUUID(), interactionId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Confirmation task", identifier: "TQ-4",
+      status: "in_progress", createdByUserId: viewerUserId });
+    await db.insert(issueThreadInteractions).values({ id: interactionId, companyId, issueId, kind: "request_confirmation",
+      status: "pending", title: "Confirm change", payload: { version: 1 as const, prompt: "Confirm change?" }, createdByAgentId: creatorAgentId });
+    const result = await attentionService(db, { now: () => FIXED_NOW_MS }).taskQuestions(companyId, [issueId], {
+      actor, userId: viewerUserId, precomputedReadCondition: sql<boolean>`true` });
+    expect(result).toHaveLength(1);
+    expect(JSON.stringify(result)).toContain(interactionId);
   });
 
   it("matches attentionService.list output shape while skipping unrelated lanes and enforcing ACL", async () => {

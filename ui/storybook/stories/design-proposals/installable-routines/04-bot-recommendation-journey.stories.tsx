@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import { DesignPageShell } from "@/components/DesignPageShell";
+import { DesignPageShell } from "../../../support/DesignPageShell";
 import { DesignSidebar } from "@/components/DesignSidebar";
 import { RoutineTemplateOfferCard } from "@/components/routines/RoutineTemplateOfferCard";
 import { cn } from "@/lib/utils";

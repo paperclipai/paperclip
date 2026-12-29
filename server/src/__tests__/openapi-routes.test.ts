@@ -18,6 +18,7 @@ const apiPrefixes: Record<string, string> = {
   "activity.ts": "/api",
   "adapters.ts": "/api",
   "agents.ts": "/api",
+  "agent-access-members.ts": "/api",
   "agent-project-access.ts": "/api",
   "agent-permission-grants.ts": "/api",
   "agent-interaction-permissions.ts": "/api",
@@ -37,7 +38,6 @@ const apiPrefixes: Record<string, string> = {
   "approvals.ts": "/api",
   "assets.ts": "/api",
   "auth.ts": "/api/auth",
-  "board-chat.ts": "/api",
   "browser-use.ts": "/api",
   "mcp-apps.ts": "/api",
   "mcp-skills.ts": "/api",
@@ -60,6 +60,7 @@ const apiPrefixes: Record<string, string> = {
   "costs.ts": "/api",
   "dashboard.ts": "/api",
   "dot-runner.ts": "/api",
+  "claude-duet.ts": "/api",
   "muse.ts": "/api",
   "muse-qualification.ts": "/api",
   "grok-bot.ts": "/api",
@@ -67,6 +68,7 @@ const apiPrefixes: Record<string, string> = {
   "decisions.ts": "/api",
   "decision-training.ts": "/api",
   "environments.ts": "/api",
+  "storage-backends.ts": "/api",
   "execution-workspaces.ts": "/api",
   "task-workspaces.ts": "/api",
   "file-resources.ts": "/api",
@@ -323,7 +325,7 @@ function loadActualRoutes() {
         }
       }
     }
-    const variablePaths = file === "dot-runner.ts" ? ["path", "invitePath"]
+    const variablePaths = file === "dot-runner.ts" || file === "claude-duet.ts" ? ["path", "invitePath"]
       : file === "grok-bot.ts" ? ["path"]
       : file === "muse.ts" ? ["path", "invite"]
       : file === "muse-qualification.ts" ? ["path"] : [];
@@ -472,12 +474,11 @@ describe("openapi routes", () => {
     expect(spec.paths["/api/companies/{companyId}/mcp-skills/{skillId}/approve"].post["x-paperclip-authorization"]).toEqual({ actor: "board" });
   });
 
-  it.each(["summary", "tasks"])("documents the board-only compact attention %s contract", projection => {
+  it.each(["summary", "tasks"])("documents the compact attention %s contract for board and permitted agent reads", projection => {
     const spec = buildOpenApiSpec() as any;
     const operation = spec.paths[`/api/companies/{companyId}/attention/${projection}`].get;
-    expect(operation.security).toEqual([{ BoardSessionAuth: [] }, { BoardApiKeyAuth: [] }]);
-    expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board" });
-    expect(operation.parameters.filter((parameter: { in: string }) => parameter.in === "query")).toEqual([]);
+    expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board_or_agent" });
+    expect(operation.parameters.filter((parameter: { in: string }) => parameter.in === "query").map((parameter: { name: string }) => parameter.name)).toEqual(["userId"]);
     const response = operation.responses["200"].content["application/json"].schema;
     expect(response.properties.totalCount).toMatchObject({ type: "integer", minimum: 0 });
     expect(response.properties.generatedAt).toMatchObject({ format: "date-time" });
@@ -591,14 +592,19 @@ describe("openapi routes", () => {
       "/api/companies/{companyId}/attention/history",
     ]) {
       const operation = spec.paths[path].get;
-      expect(operation.security).toEqual(boardSecurity);
-      expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board" });
+      if (path.endsWith("/history")) {
+        expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board_or_agent" });
+      } else {
+        expect(operation.security).toEqual(boardSecurity);
+        expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board" });
+      }
       const query = Object.fromEntries(operation.parameters
         .filter((parameter: { in: string }) => parameter.in === "query")
         .map((parameter: { name: string; schema: unknown }) => [parameter.name, parameter.schema]));
       expect(query.cursor).toMatchObject({ type: "string", maxLength: 1000 });
       expect(query.limit).toMatchObject({ type: "integer", minimum: 1, maximum: 100 });
       if (path.endsWith("/history")) {
+        expect(query.userId).toMatchObject({ type: "string" });
         expect(query.search).toMatchObject({ maxLength: 200 });
         expect(query.outcome).toMatchObject({ maxLength: 40 });
         expect(query.agentId).toMatchObject({ format: "uuid" });
@@ -646,11 +652,17 @@ describe("openapi routes", () => {
   });
   it("documents only writable agent update fields and lifecycle status requests", () => {
     const document = buildOpenApiSpec() as any;
-    const properties = document.paths["/api/agents/{id}"].patch.requestBody.content["application/json"].schema.properties;
+    const patchOperation = document.paths["/api/agents/{id}"].patch;
+    const properties = patchOperation.requestBody.content["application/json"].schema.properties;
     expect(properties).not.toHaveProperty("spentMonthlyCents");
+    expect(properties).not.toHaveProperty("instructionsBundle");
     expect(properties.status.enum).toEqual(["paused", "idle", "terminated"]);
     expect(properties).toHaveProperty("name");
     expect(properties).toHaveProperty("budgetMonthlyCents");
+    expect(patchOperation.responses["409"]).toBeDefined();
+    const createProperties =
+      document.paths["/api/companies/{companyId}/agents"].post.requestBody.content["application/json"].schema.properties;
+    expect(createProperties).toHaveProperty("instructionsBundle");
   });
 
   it("documents public Dot pairing capabilities while ordinary consent keeps board authentication", () => {
@@ -1489,6 +1501,17 @@ describe("openapi routes", () => {
     for (const route of MUSE_PUBLIC_ROUTES) expect(spec.paths[route.path]).toBeUndefined();
   });
 
+  it("documents operator-only Duet setup and the binding required for disconnection", () => {
+    const { spec } = loadSpecRoutes();
+    const invitation = spec.paths["/api/companies/{companyId}/duet-invitations"];
+    const binding = spec.paths["/api/companies/{companyId}/agents/{agentId}/duet-binding"];
+    for (const method of [invitation.get, invitation.post, binding.get, binding.post, binding.delete]) {
+      expect(method["x-paperclip-authorization"]).toEqual({ actor: "board" });
+    }
+    expect(invitation.post.requestBody.content["application/json"].schema.required).toContain("name");
+    expect(binding.delete.requestBody.content["application/json"].schema.required).toContain("bindingId");
+  });
+
   it("documents operator Dot invitations and current pairing and event-test fields", () => {
     const { spec } = loadSpecRoutes();
     const invitations = spec.paths["/api/companies/{companyId}/dot-invitations"];
@@ -1903,4 +1926,27 @@ describe("GET /api/openapi.json deployment-mode authentication", () => {
       .get("/api/openapi.json")
       .expect(200);
   });
+
+  it("documents host-neutral /api/health contract fields in the OpenAPI schema", () => {
+    const doc = buildOpenApiDocument() as {
+      paths: Record<string, { get?: { responses?: Record<string, { content?: { "application/json"?: { schema?: { properties?: Record<string, unknown> } } } }> } }>;
+    };
+    const okProps = doc.paths["/api/health"]?.get?.responses?.["200"]?.content?.["application/json"]?.schema?.properties;
+    expect(okProps).toBeDefined();
+    expect(okProps).toHaveProperty("availableHarnesses");
+    expect(okProps).toHaveProperty("runtimeIdentity");
+    expect(okProps).toHaveProperty("auth");
+    expect(okProps).toHaveProperty("features");
+    expect(okProps).toHaveProperty("connectorPolicy");
+    const unavailableProps =
+      doc.paths["/api/health"]?.get?.responses?.["503"]?.content?.["application/json"]?.schema?.properties;
+    expect(unavailableProps).toHaveProperty("runtimeIdentity");
+  });
+});
+
+it("tells agents to name the webhook key control the routine page shows", () => {
+  // RoutineWebhookDialog.test.tsx proves that the dialog of a saved webhook shows this button.
+  const description = buildOpenApiSpec().paths["/api/routines/{id}/triggers"].post.description as string;
+  expect(description).toContain("then choose Replace key.");
+  expect(description).not.toMatch(/Edit webhook|Generate new key|triggerSetup/);
 });

@@ -12,6 +12,7 @@ import { deriveTaskKeyWithHeartbeatFallback } from "./run-state.js";
 import { infrastructureRetryDelayMs } from "../system-recovery-state.js";
 import { isProviderAccessActionRequired } from "../ai-auth-failure.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
+import { isProviderInputLimitError, PROVIDER_INPUT_LIMIT_ERROR_CODE } from "../provider-input-limit.js";
 import {
   WORKSPACE_VALIDATION_FAILURE_CODE,
   isWorkspaceValidationFailedRun,
@@ -110,6 +111,7 @@ import {
 } from "../native-runtime/native-staged-attachment-diagnostics.js";
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
+import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../continuation-cause.js";
 import type { createRunDispatch, PostCommitEffect } from "../../modules/run-dispatch/index.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
@@ -596,6 +598,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       forceFreshSession?: boolean;
     },
   ) {
+    if (isProviderInputLimitError(run.errorCode, run.error)) return { outcome: "not_scheduled" as const,
+      reason: "Reduce the input before retrying because it exceeded the provider's limit.",
+      errorCode: PROVIDER_INPUT_LIMIT_ERROR_CODE, issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
@@ -634,8 +639,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     // external work. Keep refusing all other outcomes and unconfirmed stops.
     const executionRecovery = parseObject(run.resultJson?.executionRecovery);
     const externalExecutionProvider =
-      ["openai_dot", "muse"].includes(String(parseObject(agent.adapterConfig).provider)) ||
-      ["openai_dot", "muse"].includes(
+      ["openai_dot", "claude_duet", "muse"].includes(String(parseObject(agent.adapterConfig).provider)) ||
+      ["openai_dot", "claude_duet", "muse"].includes(
         String(parseObject(parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput).provider).kind),
       );
     const preTurnRunnerRevisionWait =
@@ -683,6 +688,14 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       return {
         outcome: "not_scheduled" as const,
         reason: nativeAttachmentStagingRefusalAction(run.errorCode),
+        issueId: readNonEmptyString(run.contextSnapshot?.issueId),
+      };
+    }
+    if (run.errorCode && NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has(run.errorCode)) {
+      return {
+        outcome: "not_scheduled" as const,
+        reason: "This preflight failure requires fixing access or configuration before retrying.",
+        errorCode: "non_retryable_preflight_failure" as const,
         issueId: readNonEmptyString(run.contextSnapshot?.issueId),
       };
     }
@@ -983,6 +996,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     delete retryContextSnapshot.skillSelectionSnapshot;
     delete retryContextSnapshot.shadowedSkills;
     delete retryContextSnapshot.retryWorkspaceRefusal;
+    delete retryContextSnapshot.executionPolicy;
     if (retryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) delete retryContextSnapshot[ENVIRONMENT_PROVIDER_WAIT_KEY];
     const responsibleUserId = await resolveResponsibleUserIdForRunContext(
       run,

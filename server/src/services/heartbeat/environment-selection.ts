@@ -762,7 +762,6 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   // task directory instead of inheriting a default git_worktree strategy.
   const canReplaceTaskDirectory = Boolean(
     issueRef &&
-    issueContext?.assigneeAgentId === agent.id &&
     !executionProjectId &&
     !issueRef.projectWorkspaceId &&
     !taskWorkspaceIntent &&
@@ -774,6 +773,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   if (!controllerOnly && !detachedCrossStorageReview && selectedEnvironmentForConfig) {
     for (const workspace of [existingExecutionWorkspace, reusableExistingExecutionWorkspace]) {
       if (!workspace) continue;
+      const workspaceOwnerAgentId = parseObject(workspace.metadata?.runnerTaskWorkspaceOwner).agentId;
       if (
         evaluateRetainedPluginTaskWorkspaceOwnership({
           workspace,
@@ -781,7 +781,9 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
           adapterType: agent.adapterType,
           environment: selectedEnvironmentForConfig,
           allowDetachOnReassignment: !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput,
-          canReplaceTaskDirectory,
+          canReplaceTaskDirectory:
+            canReplaceTaskDirectory &&
+            (issueContext?.assigneeAgentId === agent.id || workspaceOwnerAgentId !== agent.id),
           issueId,
           issueExecutionWorkspaceId: issueRef?.executionWorkspaceId ?? null,
         }) === "detach_and_replace"

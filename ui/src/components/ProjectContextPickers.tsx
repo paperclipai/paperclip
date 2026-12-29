@@ -131,6 +131,7 @@ export function ProjectRepositorySearchList({
   refreshing,
   onRetry,
   onDone,
+  closeOnSelect = false,
 }: {
   available: ProjectRepository[];
   selectedIds: Set<string>;
@@ -142,6 +143,7 @@ export function ProjectRepositorySearchList({
   refreshing: boolean;
   onRetry: () => void;
   onDone?: () => void;
+  closeOnSelect?: boolean;
 }) {
   const [query, setQuery] = useState("");
   const [visibleUnselectedLimit, setVisibleUnselectedLimit] = useState(REPO_INITIAL_VISIBLE);
@@ -292,13 +294,29 @@ export function ProjectRepositorySearchList({
         ) : (
           <>
             {filtered.selected.map((repo) => (
-              <RepoOptionRow key={repo.id} repo={repo} selected onToggle={() => onToggleRepo(repo)} />
+              <RepoOptionRow
+                key={repo.id}
+                repo={repo}
+                selected
+                onToggle={() => {
+                  onToggleRepo(repo);
+                  if (closeOnSelect) onDone?.();
+                }}
+              />
             ))}
             {filtered.selected.length > 0 && filtered.unselected.length > 0 && (
               <div className="my-1 border-t border-border" role="separator" />
             )}
             {visibleUnselected.map((repo) => (
-              <RepoOptionRow key={repo.id} repo={repo} selected={false} onToggle={() => onToggleRepo(repo)} />
+              <RepoOptionRow
+                key={repo.id}
+                repo={repo}
+                selected={false}
+                onToggle={() => {
+                  onToggleRepo(repo);
+                  if (closeOnSelect) onDone?.();
+                }}
+              />
             ))}
             {remainingUnselectedCount > 0 && (
               <div className="p-1.5 text-center">
@@ -322,7 +340,7 @@ export function ProjectRepositorySearchList({
           <Plus className="size-3.5" />
           Connect GitHub account
         </Button>
-        {onDone && (
+        {onDone && !closeOnSelect && (
           <Button type="button" size="sm" onClick={onDone}>
             Done{selectedIds.size > 0 ? ` (${selectedIds.size})` : ""}
           </Button>

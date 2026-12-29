@@ -85,6 +85,13 @@ Paperclip supports several ways to run an agent's heartbeat:
 3. **Fire and forget a request** — Paperclip sends a webhook/API call to an externally running agent. The heartbeat is "notify this agent to wake up." OpenClaw-style hooks work this way.
 4. **External adapter plugins** — Paperclip loads adapter packages through the plugin/adapter flow so self-hosted installs can add runtimes without hardcoding them in core.
 
+People can also invite an existing personal agent into a company. From the
+agent's own conversation, supported lookups create no task or run. A direct
+task change records the requested effect and can wake its assignee. Delegating
+work to the agent uses normal admission, execution and reporting. See the
+[personal agent playbook](PERSONAL-AGENT-PLAYBOOK.md) for the capabilities of
+Dot, Grok Bot and Muse.
+
 Agent runs can use project and execution workspaces, managed runtime services such as preview/dev servers, adapter-specific session state, and HTTP/webhook-style execution. We provide sensible defaults, but the adapter is still the boundary: if a runtime can be invoked, observed, and authorized, Paperclip can coordinate it.
 
 When an assignee changes environments within a Runner plugin, an ordinary follow-up
@@ -638,12 +645,15 @@ decision request can bring a task back.
 
 ### Combined Inbox + Task List
 
-In the Classic workspace, an opt-in setting (`enableCombinedInboxTasks`, off by default)
-folds Inbox into Tasks. The Inbox nav row goes away and its unread badge moves
-to Tasks. A Views menu on the task list covers the inbox views (Mine, Unread,
-Blocked, Recent, Everything) and the task-status views (All, Active, Backlog,
-Done). Bare `/issues` opens the last-used view, defaulting to Mine; links that
-carry a task filter open All. Old `/inbox` links redirect to the matching view.
+In the Classic workspace, Combined Inbox + Task List is enabled by default
+(`enableCombinedInboxTasks`, on by default), folding Inbox into Tasks. The Inbox
+nav row goes away and its unread badge moves to Tasks. A Views menu on the task
+list covers the inbox views (Mine, Unread, Blocked, Recent, Everything) and the
+task-status views (All, Active, Backlog, Done). Bare `/issues` opens the
+last-used view, defaulting to Mine; links that carry a task filter open All. Old
+`/inbox` links redirect to the matching view. Instances that want the legacy
+separate Inbox nav item and pages can re-enable **Separate Inbox + Task List**
+under **Settings → Experimental → Legacy** (`enableCombinedInboxTasks: false`).
 
 ### CSV file previews
 

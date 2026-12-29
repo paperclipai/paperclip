@@ -71,7 +71,7 @@ interface AttentionQueueRowProps {
   /** "Snooze for me" in the Close… menu. */
   onSnooze?: (item: AttentionItem, snoozedUntil: string) => void;
   /** "Withdraw request" closes it for everyone; only cards whose `closeModes` allow it. */
-  onWithdraw?: (item: AttentionItem, reason: string) => void;
+  onWithdraw?: (item: AttentionItem) => void;
   /** "Transfer to @x" (interactions only). */
   onTransfer?: (item: AttentionItem, userId: string) => void;
   /** A close or transfer of this card is in flight. */
@@ -725,6 +725,7 @@ function InlineResolver({
     if (!issueId) {
       return <p className="text-xs text-muted-foreground">Missing issue reference for this decision.</p>;
     }
+    const isQuestion = item.subject.metadata?.kind === "ask_user_questions";
     return (
       <>
         <AttentionInteractionResolver
@@ -732,11 +733,13 @@ function InlineResolver({
           issueId={issueId}
           interactionId={item.subject.id}
           initialInteraction={item.interaction}
+          presentation={isQuestion ? "coordinator-decision" : undefined}
+          footerSlot={isQuestion ? toggle : undefined}
           agentMap={agentMap}
           currentUserId={currentUserId}
           userLabelMap={userLabelMap}
         />
-        {toggle && <div className="flex items-center">{toggle}</div>}
+        {!isQuestion && toggle && <div className="flex items-center">{toggle}</div>}
       </>
     );
   }

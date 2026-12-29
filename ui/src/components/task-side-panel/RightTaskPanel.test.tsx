@@ -221,7 +221,6 @@ vi.mock("@/pages/IssueDetail", () => ({
         browsersError: false,
         tasksTab: {
           count: 1,
-          browsable: true,
           content: <SubtasksPeekStub targetRef="PAP-303" targetTitle="Child task" />,
         },
         onCheckMonitorNow: vi.fn(),
@@ -397,6 +396,56 @@ describe("RightTaskPanel", () => {
     )!;
     await act(async () => rootCrumb.click());
     expect(container.querySelector('[data-testid="right-task-open-full"]')?.getAttribute("href")).toBe("/issues/PAP-302");
+  });
+
+  it("combines the back arrow and parent label into a single button on a one-step trail and splits when drilled deeper", async () => {
+    const onSelect = vi.fn();
+    await renderPanel({ parentCrumb: { label: "Tasks", onSelect } });
+    const topbar = () => container.querySelector('[data-testid="right-task-topbar"]')!;
+    const breadcrumb = () => container.querySelector('[data-testid="right-task-breadcrumb"]')!;
+    const back = () => container.querySelector<HTMLButtonElement>('button[aria-label^="Back to"]')!;
+    expect(breadcrumb().textContent).toBe("TasksPAP-302");
+
+    const trailContainer = breadcrumb().parentElement!;
+    const singleStepButtons = [...trailContainer.querySelectorAll<HTMLButtonElement>("button")];
+    expect(singleStepButtons).toHaveLength(1);
+    expect(singleStepButtons[0]).toBe(back());
+    expect(singleStepButtons[0]!.getAttribute("aria-label")).toBe("Back to Tasks");
+    expect(singleStepButtons[0]!.getAttribute("title")).toBe("Back to Tasks");
+    expect(singleStepButtons[0]!.textContent).toBe("Tasks");
+    expect(singleStepButtons[0]!.querySelector("svg")).not.toBeNull();
+    expect(topbar().querySelectorAll('button[aria-label="Back to Tasks"]')).toHaveLength(1);
+
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Artifacts"]')!.click());
+    expect(breadcrumb().textContent).toBe("TasksPAP-302Artifacts");
+    expect(back().getAttribute("aria-label")).toBe("Back to PAP-302");
+    expect(trailContainer.querySelectorAll("button")).toHaveLength(3);
+
+    await act(async () => back().click());
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(trailContainer.querySelectorAll("button")).toHaveLength(1);
+    expect(back().getAttribute("aria-label")).toBe("Back to Tasks");
+    expect(back().textContent).toBe("Tasks");
+    await act(async () => back().click());
+    expect(onSelect).toHaveBeenCalledTimes(1);
+  });
+
+  it("combines the back arrow and root task crumb into one button when drilled one level without a parent crumb", async () => {
+    await renderPanel();
+
+    const planBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Plan")!;
+    await act(async () => planBtn.click());
+
+    const breadcrumb = container.querySelector('[data-testid="right-task-breadcrumb"]')!;
+    const trailContainer = breadcrumb.parentElement!;
+    const buttons = [...trailContainer.querySelectorAll<HTMLButtonElement>("button")];
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]!.getAttribute("aria-label")).toBe("Back to PAP-302");
+    expect(buttons[0]!.textContent).toBe("PAP-302");
+    expect(buttons[0]!.querySelector("svg")).not.toBeNull();
+
+    await act(async () => buttons[0]!.click());
+    expect(container.querySelector('[data-testid="right-task-breadcrumb"]')).toBeNull();
   });
 
   it("drills from Artifacts into a document with a 3-level breadcrumb", async () => {

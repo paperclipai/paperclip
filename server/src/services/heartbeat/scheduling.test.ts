@@ -27,6 +27,7 @@ import { PaperclipRunnerToolAuthority } from "../native-runtime/paperclip-runner
 import { finalizeNativeRun } from "../native-runtime/native-run-finalizer.js";
 import { nativeCompletionFeedback } from "../native-runtime/native-completion-feedback.js";
 import type { PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
+import { resetTables } from "../../__tests__/helpers/reset-tables.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
 
@@ -107,7 +108,7 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
   });
   beforeEach(async () => {
     await reconcileDatabaseWork(db, DELIVERY_QUEUES.issueMonitors);
-    await db.execute(sql`truncate table companies restart identity cascade`);
+    await resetTables(db, "companies");
   });
 
   async function fixture(adapterType = "paperclip_runner") {
@@ -187,6 +188,34 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
     });
     expect(await f.scheduler.tickTimers(now)).toEqual({ checked: 1, enqueued: 1, skipped: 0 });
     expect(await readIssue(f.issue.id)).toMatchObject({ monitorNextCheckAt: replacement, monitorAttemptCount: 0 });
+  });
+
+  it("consumes an in_review conversation monitor even if the dispatched run activates the conversation to in_progress first", async () => {
+    const f = await fixture();
+    await db
+      .update(issues)
+      .set({
+        status: "in_review",
+        conversationAgentId: f.agent.id,
+        conversationUserId: "chat-user",
+        conversationState: "waiting",
+      })
+      .where(eq(issues.id, f.issue.id));
+    f.deps.enqueueWakeup.mockImplementationOnce(async () => {
+      // Simulate prepareConversationTurn activating the waiting chat before dispatch returns.
+      await db
+        .update(issues)
+        .set({ status: "in_progress", conversationState: "active" })
+        .where(eq(issues.id, f.issue.id));
+      return admitted;
+    });
+    expect(await f.scheduler.tickTimers(now)).toEqual({ checked: 1, enqueued: 1, skipped: 0 });
+    expect(await readIssue(f.issue.id)).toMatchObject({
+      status: "in_progress",
+      monitorNextCheckAt: null,
+      monitorWakeRequestedAt: null,
+      monitorAttemptCount: 1,
+    });
   });
 
   it("backs off non-hold deferred monitors exponentially without bumping updatedAt or starving tied monitors", async () => {

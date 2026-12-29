@@ -45,6 +45,7 @@ import { recordLegacyWorkspaceRestoreFailure } from "../legacy-execution-recover
 import { configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
 import { isRemoteSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
+import { resolveConfiguredRunnerPublicUrl } from "@paperclipai/adapter-utils/runner-connectivity";
 import { buildAgentIdentityEnv } from "@paperclipai/adapter-utils/server-utils";
 import { externalObjectService } from "../external-objects.js";
 import { isAgentDirectoryCopy } from "../agent-directory-working-copies.js";
@@ -82,6 +83,7 @@ import {
 import {
   buildNativeHeartbeatPreparationSpans,
   buildNativeWakeIngressSpan,
+  type NativeRunHistoricalSpan,
 } from "../native-runtime/native-run-trace.js";
 import { PROVIDER_TRACE_MAX_BYTES } from "../provider-trace-store.js";
 import type { AdapterExecutionResult } from "../../adapters/index.js";
@@ -294,6 +296,7 @@ export async function dispatchWithAdmissionTiming<T>(
   const providerDispatch = AsyncLocalStorage.bind<typeof dispatch>((markDispatchStarted) => {
     recordPreDispatchPhase(runId, {
       name: "execution.dispatch_admission",
+      dispatchBoundary: "callback",
       startedAtMs: admissionStartedAtMs,
       endedAtMs: Date.now(),
       outcome: "ok",
@@ -320,8 +323,18 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   const { nativeInstructionWorkingCopy, collectStoppedInstructions, nativeInstructionReservation, releaseInstructionCopy } = input.instructions;
   const { providerTraceCapture, nativeRunnerPreparationSpans, attestedQuestionResponseAtMs, attemptStartedAtMs, environmentAcquireStartedAtMs, environmentRealizeEndedAtMs } = input.trace;
   const { executionControl, executionPhaseContext, dispatchResolvedInteractionContinuationWithAtomicGate } = input.control;
+  let prestartedInteractionDeniedResult: PromiseSettledResult<boolean> | null = null;
   const dispatchWithTiming: HeartbeatRuntimeExecutionInput["control"]["dispatchResolvedInteractionContinuationWithAtomicGate"] = async dispatch => {
-    if (await preparedRunInteractionDeliveryDenied(db, run)) {
+    let denied: boolean;
+    if (prestartedInteractionDeniedResult) {
+      const settled = prestartedInteractionDeniedResult;
+      prestartedInteractionDeniedResult = null;
+      if (settled.status === "rejected") throw settled.reason;
+      denied = settled.value;
+    } else {
+      denied = await preparedRunInteractionDeliveryDenied(db, run);
+    }
+    if (denied) {
       await input.services.cancelRunInternal(run.id, "Queued agent input is no longer permitted.", {
         errorCode: INTERACTION_DELIVERY_DENIED, suppressImmediateRecovery: true,
       });
@@ -669,7 +682,12 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       }
       const outputSecretStore = createRunOutputSecretStore(db);
       const outputSecretSources = identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0);
-      const [usageRecorderResult, mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult] = await Promise.allSettled([
+      const canSkipEmptyOutputSecretStore =
+        outputSecretSources.length === 0 &&
+        !Array.isArray(context.paperclipOutputSecretRedactions) &&
+        !runOptions.nativeRestartRecovery &&
+        !runOptions.nativeLeaseOwner;
+      const [usageRecorderResult, mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult, interactionDeniedResult] = await Promise.allSettled([
         prepareUsageRecorder(),
         !needsLegacyGateway(nativeExecution)
           ? Promise.resolve([])
@@ -700,15 +718,19 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               sessionGoalControl.requestId,
             )
           : Promise.resolve(false),
-        measureRunPhase("execution.secret_store", () => outputSecretStore.registerAndResolveAll(
-          run.companyId,
-          run.id,
-          outputSecretSources,
-        )),
+        canSkipEmptyOutputSecretStore
+          ? Promise.resolve([] as string[])
+          : measureRunPhase("execution.secret_store", () => outputSecretStore.registerAndResolveAll(
+              run.companyId,
+              run.id,
+              outputSecretSources,
+            )),
         runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
           ? readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner)
           : Promise.resolve(false),
+        preparedRunInteractionDeliveryDenied(db, run),
       ]);
+      prestartedInteractionDeniedResult = interactionDeniedResult;
       if (usageRecorderResult.status === "rejected") throw usageRecorderResult.reason;
       const nativeUsageRecorder = usageRecorderResult.value;
       usageRecorder = nativeUsageRecorder;
@@ -782,7 +804,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         await dispatchWithTiming(
           (markDispatchStarted) => {
             const nativeDispatchAtMs = Date.now();
-            nativeRunnerPreparationSpans.push(...drainRunPreparationPhases(run.id).map(phase => ({
+            nativeRunnerPreparationSpans.push(...drainRunPreparationPhases(run.id).map<NativeRunHistoricalSpan>(phase => ({
+              preparationExport: phase.dispatchBoundary ?? "local",
               name: phase.name, startedAtMs: phase.startedAtMs, endedAtMs: phase.endedAtMs,
               ...(phase.outcome === "failed" ? { outcome: "failed" as const } : {}),
             })));
@@ -812,6 +835,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               runnerInstanceId: nativeRunnerInstanceId,
               brandNewNativeSession: input.runtime.brandNewNativeSession,
               pluginTaskDescription: input.runtime.pluginTaskDescription,
+              runContextSnapshot: context,
               leaseOwner: runOptions.nativeLeaseOwner,
               restartRecovery: runOptions.nativeRestartRecovery,
               onExecutionLeaseAcquired: runOptions.onNativeExecutionLeaseAcquired,
@@ -907,8 +931,19 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               runnerIngressAuthorized: isRunnerIngressAuthorized(
                 nativeRuntimeResolution,
               ),
-              runnerPublicUrl:
-                runtimeEnv.PAPERCLIP_RUNNER_PUBLIC_URL?.trim() || null,
+              runnerPublicUrl: resolveConfiguredRunnerPublicUrl({
+                env: {
+                  PAPERCLIP_RUNNER_PUBLIC_URL:
+                    "PAPERCLIP_RUNNER_PUBLIC_URL" in runtimeEnv
+                      ? runtimeEnv.PAPERCLIP_RUNNER_PUBLIC_URL
+                      : process.env.PAPERCLIP_RUNNER_PUBLIC_URL,
+                  PAPERCLIP_PUBLIC_URL:
+                    "PAPERCLIP_PUBLIC_URL" in runtimeEnv
+                      ? runtimeEnv.PAPERCLIP_PUBLIC_URL
+                      : process.env.PAPERCLIP_PUBLIC_URL,
+                },
+                target: executionTarget,
+              }),
               runnerCaBundlePath:
                 runtimeEnv.PAPERCLIP_RUNNER_CA_BUNDLE_PATH?.trim() ||
                 null,

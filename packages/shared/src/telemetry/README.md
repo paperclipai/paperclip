@@ -60,6 +60,12 @@ layer does not get that configuration, so it cannot derive the harness from
 `paperclip_runner`. The emitter sends the resolved value raw. It does not fall
 back to `other`.
 
+For a Claude Duet agent, `agent.task_run` and `agent.task_completed` use the
+fixed value `claude_duet` for `adapter_type`. This identifies the harness.
+Keep Claude account details, connector URLs, pairing codes, grant and binding
+identifiers, task content, prompts and replies out of telemetry. The existing
+telemetry opt-out applies to both events.
+
 For a Paperclip runner agent backed by a hired Microsoft Foundry Hosted Agent
 (`provider: "azure_foundry"`), `agentHarnessType()` resolves the closed literal
 `azure_foundry` on `agent.task_run` and `agent.task_completed`. Foundry project
