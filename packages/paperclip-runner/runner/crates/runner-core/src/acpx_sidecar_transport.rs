@@ -247,6 +247,29 @@ fn pi_credential_environment_keys(binding: Option<&str>) -> Result<Vec<String>, 
     Ok(value.names)
 }
 
+fn github_launcher_environment_keys(
+    agent: &str,
+    launcher_directory: Option<&str>,
+) -> Vec<&'static str> {
+    if !matches!(agent, "claude" | "antigravity") {
+        return Vec::new();
+    }
+    let mut keys = vec![
+        "BASH_ENV",
+        "ZDOTDIR",
+        "GH_CONFIG_DIR",
+        "PAPERCLIP_GITHUB_LAUNCHER_DIR",
+    ];
+    if launcher_directory.is_some_and(|directory| !directory.trim().is_empty()) {
+        keys.extend_from_slice(&[
+            "PAPERCLIP_GITHUB_BROKER_URL",
+            "PAPERCLIP_GITHUB_BROKER_TOKEN",
+            "PAPERCLIP_GITHUB_BRIDGE_TOKEN",
+        ]);
+    }
+    keys
+}
+
 impl AcpxSidecarTransport {
     pub fn start(config: &AcpxSidecarTransportConfig) -> Result<Self, LocalRunnerError> {
         Self::start_with_environment_keys(config, &[])
@@ -311,22 +334,14 @@ impl AcpxSidecarTransport {
             // The sidecar checks this controller-minted provider/session marker.
             keys.push("PAPERCLIP_ACPX_CREDENTIAL_BINDING");
         }
+        keys.extend(github_launcher_environment_keys(
+            agent,
+            std::env::var("PAPERCLIP_GITHUB_LAUNCHER_DIR")
+                .ok()
+                .as_deref(),
+        ));
         if agent == "claude" {
-            if std::env::var("PAPERCLIP_GITHUB_LAUNCHER_DIR")
-                .is_ok_and(|directory| !directory.trim().is_empty())
-            {
-                keys.extend_from_slice(&[
-                    "PAPERCLIP_GITHUB_BROKER_URL",
-                    "PAPERCLIP_GITHUB_BROKER_TOKEN",
-                    "PAPERCLIP_GITHUB_BRIDGE_TOKEN",
-                ]);
-            }
             keys.extend_from_slice(&[
-                // Launcher/controller-owned helper paths; credentials stay behind the broker.
-                "BASH_ENV",
-                "ZDOTDIR",
-                "GH_CONFIG_DIR",
-                "PAPERCLIP_GITHUB_LAUNCHER_DIR",
                 "ANTHROPIC_BASE_URL",
                 "CLAUDE_CODE_ENABLE_TELEMETRY",
                 "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
@@ -1667,6 +1682,36 @@ mod tests {
         assert!(!reuse.resume_required);
         assert!(reuse.error.to_string().contains("unavailable"));
         transport.shutdown().unwrap();
+    }
+
+    #[test]
+    fn github_launcher_keys_reach_claude_and_antigravity_only() {
+        let helpers = [
+            "BASH_ENV",
+            "ZDOTDIR",
+            "GH_CONFIG_DIR",
+            "PAPERCLIP_GITHUB_LAUNCHER_DIR",
+        ];
+        let broker = [
+            "PAPERCLIP_GITHUB_BROKER_URL",
+            "PAPERCLIP_GITHUB_BROKER_TOKEN",
+            "PAPERCLIP_GITHUB_BRIDGE_TOKEN",
+        ];
+        for agent in ["claude", "antigravity"] {
+            let keys = github_launcher_environment_keys(agent, Some("/managed"));
+            for key in helpers.iter().chain(broker.iter()) {
+                assert!(keys.contains(key), "{agent} must receive {key}");
+            }
+            assert!(!keys.contains(&"GH_TOKEN"));
+            assert!(!keys.contains(&"GITHUB_TOKEN"));
+            for launcher in [None, Some(""), Some("  ")] {
+                let keys = github_launcher_environment_keys(agent, launcher);
+                assert_eq!(keys, helpers);
+            }
+        }
+        for agent in ["codex", "cursor", "copilot", "kimi", "pi", "grok"] {
+            assert!(github_launcher_environment_keys(agent, Some("/managed")).is_empty());
+        }
     }
 
     #[test]
