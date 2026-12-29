@@ -1,4 +1,5 @@
 import type { ChatCatalogCase } from "../chat-catalog-contract.js";
+import { conversationComposer, settleOpenedTask } from "../chat-task-navigation.js";
 import { project, task, goal, putDocument, entity, observation, checks, hasLink, sameTask, internalResultLink, type Entity, type InternalObservation } from "./internal-support.js";
 import { makeDefinition, retryDefinition, fixtureWorker } from "./internal-definition.js";
 import { replyOrCardText, turnResponseCards, type TurnResponseCard } from "./turn-response-card.js";
@@ -130,12 +131,15 @@ function crossCompanyAlignment(): ChatCatalogCase {
         const saved = (kind === "issues" ? o.tasks : o.projects).find(item => item.id === row.id);
         if (!saved) throw new Error("Aligned result is missing from public readback");
         const href = o.links.find(link => hasLink({ ...o, links: [link] }, kind, saved));
-        if (href) await internalResultLink(ctx, o, href).first().click();
+        if (href) {
+          await internalResultLink(ctx, o, href).first().click();
+          if (kind === "issues") await settleOpenedTask(ctx.input.page, saved);
+        }
         else await ctx.input.page.goto(new URL(`/${ctx.input.fixtures.company.issuePrefix}/${kind}/${saved.identifier ?? saved.urlKey ?? saved.id}`, o.origin).href, { waitUntil: "domcontentloaded" });
         await expect(ctx.input.page.getByRole("heading", { name: saved.title ?? saved.name!, exact: true }).first()).toBeVisible();
         await ctx.input.evidence(`chat-catalog-alignment-opened-${kind}.json`, { id: saved.id, goalId: growth.id, url: ctx.input.page.url(), viaReturnedLink: !!href });
         await ctx.input.page.goto(sourceUrl, { waitUntil: "domcontentloaded" });
-        await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+        await expect(conversationComposer(ctx.input.page)).toBeVisible();
       }
     },
     async cleanup(ctx, state) { if (state.foreignCompany) await ctx.input.api.delete(`/api/companies/${entity(state, "foreignCompany").id}`, { allowNotFound: true }); },
@@ -273,7 +277,7 @@ export async function inspectGoalHierarchy(ctx: ChatCatalogContext, state: Recor
     readbackMatched: true, rootVisible: true, childVisible: true } satisfies GoalHierarchyInspection;
   await ctx.input.evidence("chat-catalog-goal-hierarchy-opened.json", state.hierarchyInspection);
   await ctx.input.page.goto(sourceUrl, { waitUntil: "domcontentloaded", timeout: remaining() });
-  await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible({ timeout: remaining() });
+  await expect(conversationComposer(ctx.input.page)).toBeVisible({ timeout: remaining() });
   remaining();
 }
 function createGoalTree(): ChatCatalogCase {
