@@ -116,7 +116,7 @@ export function AgentConversationSidebar({ agents, renderPeople, pickerPeople, p
       size="sm"
       data-desktop-contextual-nav="agent-chat"
       aria-label={activeAgent ? `Switch agent. Currently ${activeAgent.name}` : activePersonName ? `Switch chat. Currently ${activePersonName}` : "Choose an agent"}
-      className="h-11 max-w-full justify-between gap-2 rounded-nav px-2 text-left text-foreground hover:bg-accent/60"
+      className="-ml-1.5 sm:-ml-2 h-11 max-w-full justify-between gap-2 rounded-nav pl-1.5 pr-2 text-left text-foreground hover:bg-accent/60"
     >
       <span className="flex min-w-0 items-center gap-2">
         {activeAgent ? (

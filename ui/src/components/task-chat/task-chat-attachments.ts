@@ -163,7 +163,7 @@ export function attachmentIdFromUrl(url: string): string | null {
 
 export function hydrateAttachmentRefs(
   refs: AttachmentRef[],
-  attachments: AttachmentRecord[],
+  attachments: readonly AttachmentRecord[],
 ): AttachmentRef[] {
   const byId = new Map(attachments.map((attachment) => [attachment.id, attachment]));
   const byPath = new Map(
@@ -310,6 +310,14 @@ export interface ExtractedAttachmentRefs {
  * contains nothing but extracted links (the shape the composer inserts), so
  * links woven into prose keep their sentence.
  */
+function cleanAttachmentLinkLabel(raw: string): string {
+  return raw
+    .replace(/\\([[\]])/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .trim();
+}
+
 export function extractAttachmentRefs(body: string): ExtractedAttachmentRefs {
   const refs: AttachmentRef[] = [];
   const seen = new Set<string>();
@@ -317,7 +325,7 @@ export function extractAttachmentRefs(body: string): ExtractedAttachmentRefs {
     const [, name, url] = match;
     if (seen.has(url)) continue;
     seen.add(url);
-    refs.push({ name: name.replace(/\\([[\]])/g, "$1"), url });
+    refs.push({ name: cleanAttachmentLinkLabel(name), url });
   }
   if (refs.length === 0) return { refs, text: body };
 

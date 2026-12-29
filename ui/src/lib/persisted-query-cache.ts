@@ -5,6 +5,7 @@ import { markCachedSession, verifyCachedSession, hasUnverifiedSession } from "./
 import { isLiveReconciledQuery, LIVE_EVENT_FREE_STALE_TIME_MS } from "./live-reconcile";
 import { queryKeys } from "./queryKeys";
 import { createUuid } from "./uuid";
+import { subscribeToQueryState } from "./query-cache-events";
 
 export const QUERY_CACHE_PREFIX = "paperclip:query-cache:v1:";
 export const QUERY_CACHE_ACTIVE = `${QUERY_CACHE_PREFIX}active`;
@@ -689,7 +690,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       return storageKeys(storage).some(key => key.startsWith(prefix) && key !== recordKey(owner!, null) && !kept.has(key));
     } catch { return true; }
   };
-  const unsubscribe = client.getQueryCache().subscribe(event => {
+  const unsubscribe = subscribeToQueryState(client, event => {
     if (disposed) return;
     // Any answer or local write replaces what was restored.
     if (event.type === "updated" && event.action.type === "success") restoredReads.get(client)?.delete(event.query.queryHash);

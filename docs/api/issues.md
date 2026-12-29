@@ -352,6 +352,28 @@ Refusals:
 GET /api/issues/{issueId}/comments
 ```
 
+Comments returned by comment-read endpoints (`GET /api/issues/{issueId}/comments`, `GET /api/issues/{issueId}/recent-comments`, `GET /api/issues/{ref}/chat-bootstrap`, `GET /api/companies/{companyId}/agent-chats/bootstrap`, and `GET /api/companies/by-prefix/{prefix}/agent-chats/{agentRef}/bootstrap`) may include an optional `referencedAttachments` array when the comment body links to `/api/attachments/{attachmentId}/content` URLs (including attachments owned by other readable tasks in the same company):
+
+```json
+{
+  "referencedAttachments": [
+    {
+      "id": "2db7d97b-23ba-4015-a714-ef6881bc9926",
+      "contentType": "image/png",
+      "byteSize": 2048,
+      "originalFilename": "dark-mode.png",
+      "contentPath": "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content",
+      "openPath": "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content",
+      "downloadPath": "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content?download=1"
+    }
+  ]
+}
+```
+
+- Entries preserve first-seen document order in the comment body and are deduplicated by attachment ID.
+- Attachments that do not exist, belong to another company, or belong to a task the caller cannot read (`issue:read`) are omitted.
+- When a comment has no readable referenced attachments, the `referencedAttachments` field is omitted.
+
 ### Add Comment
 
 ```

@@ -369,6 +369,7 @@ function renderItem(
       const turn = attachedTurnItem ? (
         <TaskChatTurn
           item={attachedTurnItem}
+          attachments={attachments}
           hideHeader={Boolean(item.fastReplyText)}
           reportedTasks={item.reportedTasks}
           replyTo={item.replyTo}
@@ -496,6 +497,7 @@ function renderItem(
         <>
           <TaskChatTurn
             item={item}
+            attachments={attachments}
             renderChild={(child) =>
               renderItem(
                 child,

@@ -249,6 +249,7 @@ describe("Layout desktop Chat and Task detail top header alignment", () => {
     expect(leftColumn.contains(header)).toBe(true);
     expect(leftColumn.contains(main)).toBe(true);
     expect(leftColumn.classList.contains("flex-col")).toBe(true);
+    expect(main!.closest("[data-composer-drop-pane]")).toBe(main!.parentElement);
 
     // Chat header keeps top-nav switcher, kebab actions, and right-pane toggle in the left column
     expect(header.getAttribute("data-task-detail-layout")).toBe("false");
