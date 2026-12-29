@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, gte, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents, chatConversations, chatEndpoints, chatPublications, companies, createDb, heartbeatRuns,
   issues, toolApplications, toolConnections,
@@ -13,7 +13,7 @@ import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { chatRunAutomaticMilestoneSource, chatRunMilestoneSource } from "../services/chat-run-milestone-candidates.js";
 import { boundRunIssueIdSql } from "../services/run-task-binding.js";
-import { enqueueChatRunMilestones, loadChatRunLifecycleMilestoneScopes } from "../services/chat-run-publications.js";
+import * as publications from "../services/chat-run-publications.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("chat milestone candidate prefilter", () => {
@@ -69,6 +69,37 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   });
 
+  it("keeps a pending task when another run has no task in the same company", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Pending retry", issuePrefix: "RTRY" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Chat agent" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, scopeKind: "company", status: "succeeded" });
+    const scope = { companyId, issueId: randomUUID() };
+    const work = chatRunMilestoneWork(db);
+    const register = vi.fn<Parameters<typeof work.register>[0]["register"]>().mockReturnValue({
+      ready: Promise.resolve(null), wake: vi.fn(), reschedule: vi.fn(), stop: vi.fn(),
+    });
+    work.register({ register, nextWakeAt: vi.fn(), stop: vi.fn() }, () => true);
+    const task = register.mock.calls[0]![1];
+    const signal = new AbortController().signal;
+    try {
+      vi.spyOn(publications, "loadChatRunLifecycleMilestoneScopes").mockResolvedValueOnce([scope]);
+      const enqueue = vi.spyOn(publications, "enqueueChatRunLifecycleMilestones")
+        .mockResolvedValueOnce(100).mockResolvedValueOnce(0);
+      await task.run(signal); // A full batch keeps the task due for another pass.
+      expect(enqueue).toHaveBeenCalledTimes(1);
+
+      task.onSettled!(new Set([JSON.stringify({ companyId, runId })]));
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 2_000);
+      await task.run(signal);
+      expect(enqueue).toHaveBeenCalledTimes(2);
+      expect(enqueue.mock.calls[1]![1]?.scope).toEqual(scope);
+    } finally {
+      task.onStop?.();
+      vi.restoreAllMocks();
+    }
+  });
+
   it("does not fetch run result TOAST blocks for already published milestones", async () => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     const applicationId = randomUUID(), connectionId = randomUUID(), endpointId = randomUUID();
@@ -101,7 +132,7 @@ const support = await getEmbeddedPostgresTestSupport();
           return Number(rows[0].blocks);
         };
         const before = await fetched();
-        expect(await enqueueChatRunMilestones(tx as unknown as typeof db)).toBe(0);
+        expect(await publications.enqueueChatRunMilestones(tx as unknown as typeof db)).toBe(0);
         const after = await fetched();
         await tx.execute(sql`select result_json -> 'presentationDecision' from heartbeat_runs where id = ${runIds[0]}`);
         expect(await fetched()).toBeGreaterThan(after);
@@ -336,7 +367,7 @@ const support = await getEmbeddedPostgresTestSupport();
         return Reflect.get(target, prop, receiver);
       },
     });
-    await loadChatRunLifecycleMilestoneScopes(captureDb);
+    await publications.loadChatRunLifecycleMilestoneScopes(captureDb);
     expect(capturedLifecycleQuery).not.toBeNull();
     const lifecyclePlan = await explainGenericPlan(capturedLifecycleQuery!);
     expect(lifecyclePlan).not.toMatch(/Seq Scan on heartbeat_runs/);
