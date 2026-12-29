@@ -865,6 +865,8 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
 
 
 export interface WakeupOptions {
+  /** Optional preloaded agent row from the same request to avoid duplicate primary-key SELECTs. */
+  prefetchedAgent?: typeof agents.$inferSelect;
   /** Set only by authenticated board wake routes; never copied from caller payloads. */
   manualUserWake?: boolean;
   /** Optional observer called with the exact skip reason when this wake is skipped. */

@@ -715,9 +715,13 @@ export async function deliverConversationComments(
       requestedByActorId: string | null;
       payload: Record<string, unknown>;
       contextSnapshot: Record<string, unknown>;
+      prefetchedAgent?: typeof agents.$inferSelect;
     },
   ) => Promise<unknown>,
-  options: { onDeferredDeadline?: (at: number) => void } = {},
+  options: {
+    onDeferredDeadline?: (at: number) => void;
+    prefetchedAgent?: typeof agents.$inferSelect | null;
+  } = {},
 ) {
   if (!issue.conversationAgentId) return;
   const canDeliver = async (
@@ -749,19 +753,23 @@ export async function deliverConversationComments(
   };
   const attemptDelivery = (lockDb: Db) => {
     return lockDb.transaction(async (tx) => {
-      const locks = await tx.execute(
-        sql`select pg_try_advisory_xact_lock(hashtextextended(${"conversation-delivery:" + issue.id}, 0)) as acquired`,
-      );
-      if (!locks[0]?.acquired) return "retry" as const;
-      const [undelivered, [prefetchedAgent]] = await Promise.all([
+      const [locks, undelivered, loadedAgents] = await Promise.all([
+        tx.execute(
+          sql`select pg_try_advisory_xact_lock(hashtextextended(${"conversation-delivery:" + issue.id}, 0)) as acquired`,
+        ),
         undeliveredConversationComments(tx as unknown as Db, issue.companyId, issue.id),
-        tx.select().from(agents).where(and(
-          eq(agents.id, issue.conversationAgentId!), eq(agents.companyId, issue.companyId),
-        )),
+        options.prefetchedAgent !== undefined
+          ? Promise.resolve(options.prefetchedAgent ? [options.prefetchedAgent] : [])
+          : tx.select().from(agents).where(and(
+              eq(agents.id, issue.conversationAgentId!), eq(agents.companyId, issue.companyId),
+            )),
       ]);
+      if (!locks[0]?.acquired) return "retry" as const;
+      const prefetchedAgent = loadedAgents[0];
       for (let i = 0; i < undelivered.length; i += 1) {
         const comment = undelivered[i]!;
-        if (!(await canDeliver(tx as unknown as Db, i === 0 ? prefetchedAgent : undefined)).invokable) {
+        const currentAgent = i === 0 ? prefetchedAgent : undefined;
+        if (!(await canDeliver(tx as unknown as Db, currentAgent)).invokable) {
           return "deferred" as const;
         }
         await resumeConversationForReset(db, comment);
@@ -774,6 +782,7 @@ export async function deliverConversationComments(
             requestedByActorType: "user",
             requestedByActorId: comment.authorUserId,
             payload: { issueId: issue.id, commentId: comment.id },
+            ...(currentAgent ? { prefetchedAgent: currentAgent } : {}),
             contextSnapshot: {
               issueId: issue.id,
               ...(issue.projectId ? { projectId: issue.projectId } : {}),

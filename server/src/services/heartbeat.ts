@@ -856,6 +856,12 @@ export type HeartbeatEnvironmentRuntime = ReturnType<
 export interface HeartbeatServiceOptions {
   /** This server's run-start hand-over; defaults to the process's registered one. */
   runStartHandover?: Pick<RunStartHandover, "isYielding" | "refreshIfStale">;
+  /** Test seam invoked at the start of executeRunAttempt with attemptStartedAtMs, before prepare_before_environment begins. */
+  onExecuteRunAttemptStart?: (input: {
+    runId: string;
+    attemptStartedAtMs: number;
+    holdAsActiveExecution: (until: Promise<void>) => Promise<"stop_before_prepare">;
+  }) => Promise<"stop_before_prepare" | void> | "stop_before_prepare" | void;
   /** Test seam before the atomic native runtime handoff. */
   beforeNativeRuntimeSelection?: (runId: string) => Promise<void>;
   /** Test seam immediately before the durable chat-control admission check. */
@@ -2069,6 +2075,22 @@ export function heartbeatService(
       onNativeExecutionLeaseAcquired?: () => Promise<void> },
   ) {
     const attemptStartedAtMs = Date.now();
+    if (options.onExecuteRunAttemptStart) {
+      const directive = await options.onExecuteRunAttemptStart({
+        runId,
+        attemptStartedAtMs,
+        holdAsActiveExecution: async (until) => {
+          activeRunExecutions.add(runId);
+          try {
+            await until;
+          } finally {
+            activeRunExecutions.delete(runId);
+          }
+          return "stop_before_prepare";
+        },
+      });
+      if (directive === "stop_before_prepare") return;
+    }
     const timePreparation = createHeartbeatPreparationTiming(runId);
     let attestedQuestionResponseAtMs: number | null = null;
     let legacyAdapterEntered = false;
@@ -5278,6 +5300,11 @@ export function heartbeatService(
       }),
 
     wakeup: trackWakeup,
+    prefetchInteractiveCommentWake: heartbeatQueue.prefetchInteractiveCommentWake,
+    readInteractiveCommentDirectClaimWaveInTx:
+      heartbeatQueue.readInteractiveCommentDirectClaimWaveInTx,
+    buildInteractiveCommentDirectClaimWriteInTx:
+      heartbeatQueue.buildInteractiveCommentDirectClaimWriteInTx,
     resumeDeferredExecutionReceipts: heartbeatQueue.resumeDeferredExecutionReceipts,
     dispatchPendingNativeStatusWakeups,
     triggerIssueMonitor,

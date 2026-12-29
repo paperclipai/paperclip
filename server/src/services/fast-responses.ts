@@ -334,6 +334,79 @@ function isCloudManagedFastResponseRuntime(
   );
 }
 
+export async function prefetchBoardFastResponseEligibility(
+  db: Db,
+  input: {
+    companyId: string;
+    env?: CloudInstanceEnv;
+    pluginWorkerManager?: PluginWorkerManager;
+  },
+): Promise<{ eligible: boolean }> {
+  try {
+    const env = input.env ?? process.env;
+    const pluginWorkerManager =
+      input.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
+    const cloudManagedRuntime = isCloudManagedFastResponseRuntime(env);
+    const hasPluginProvider = pluginWorkerManager
+      ? await aiProviderPluginService(db, pluginWorkerManager, { env }).hasFastResponseRuntimeProvider(
+          input.companyId,
+        )
+      : false;
+    if (cloudManagedRuntime) {
+      return { eligible: Boolean(hasPluginProvider) };
+    }
+    const [config] = await db
+      .select({
+        enabled: companyFastResponses.enabled,
+        connectionId: companyFastResponses.connectionId,
+      })
+      .from(companyFastResponses)
+      .where(eq(companyFastResponses.companyId, input.companyId));
+    if (config) {
+      if (!config.enabled) return { eligible: false };
+      if (config.connectionId || hasPluginProvider) return { eligible: true };
+      const trialEligible = await (
+        await getCloudTrialController()
+      ).isCloudTrialFastResponseEligible(db, input.companyId);
+      return { eligible: trialEligible };
+    }
+    if (hasPluginProvider) return { eligible: true };
+    const trialEligible = await (
+      await getCloudTrialController()
+    ).isCloudTrialFastResponseEligible(db, input.companyId);
+    return { eligible: trialEligible };
+  } catch {
+    return { eligible: false };
+  }
+}
+
+export async function prepareVerifiedBoardFastResponseWrite(
+  tx: Db,
+  source: FastResponseSource,
+): Promise<{ executeInsert: () => Promise<void> }> {
+  if (
+    !source.issueId ||
+    !source.agentId ||
+    source.acceptedAt.getTime() + FAST_RESPONSE_DEADLINE_MS <= Date.now()
+  ) {
+    return { executeInsert: () => Promise.resolve() };
+  }
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.fastResponse);
+  const expiresAt = new Date(source.acceptedAt.getTime() + FAST_RESPONSE_DEADLINE_MS);
+  return {
+    executeInsert: () =>
+      tx
+        .insert(fastResponseRequests)
+        .values({
+          ...source,
+          expiresAt,
+        })
+        .onConflictDoNothing()
+        .execute()
+        .then(() => undefined),
+  };
+}
+
 export async function enqueueFastResponse(
   tx: Db,
   source: FastResponseSource,
