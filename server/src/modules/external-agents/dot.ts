@@ -7,7 +7,8 @@ import type { ApiDispatch } from "../../services/public-mcp/contracts.js";
 import { directTaskTools } from "./direct-task-tools.js";
 import { dotDirectTaskPolicy } from "./dot-direct.js";
 import { grokDirectTaskPolicy } from "./grok-direct.js";
-import { dotFeedbackComment, dotFeedbackRequired, dotFeedbackReceiptLimit } from "./dot-chat-feedback.js";
+import { dotFeedbackCursorPattern, dotFeedbackDeferredMessage, dotFeedbackNeedsNextTurn, dotFeedbackReceipt,
+  dotFeedbackReceiptLimit, dotFeedbackRequired, readDotFeedbackPage } from "./dot-chat-feedback.js";
 import { isActorLowTrustReview } from "../../services/low-trust-privacy.js";
 import { createGrokIntakeOfferWait, grokIntakeOfferSignals } from "./grok-intake-offer-wait.js";
 import { uploadSchema, type PublicMcpTransfers } from "../../services/public-mcp/file-transfers.js";
@@ -808,17 +809,19 @@ function createBroker(db: Db) {
       return outcome;
     },
     operation: nativeBroker.operation,
-    async readDotFeedback(principal: McpPrincipal, assignmentId: string, commentId: string) {
+    async readDotFeedback(principal: McpPrincipal, assignmentId: string, commentId: string, cursor?: string) {
       const current = await authorizeAssignment(principal, assignmentId);
       if (!current.issue || current.assignment.status !== "accepted" || !await canDeliverDotChatFeedback(current)) {
         throw fail("Feedback is unavailable for this assignment.");
       }
       await publishDotChatFeedback(principal, current.binding, assignmentId);
       const [feedback] = await unreadExternalChatFeedback(db, current.binding, assignmentId, current.issue, false, { commentId, limit: 1 });
-      const comment = feedback && dotFeedbackComment(assignmentId, feedback, 16 * 1024);
+      const page = feedback && readDotFeedbackPage(assignmentId, feedback, cursor);
       await authorizeAssignment(principal, assignmentId);
-      if (!comment) throw fail("Exact text feedback is unavailable. Leave the message unread and use the standard follow-up workflow.");
-      return { comment };
+      if (!page) throw fail(cursor
+        ? "This feedback page is unavailable or the correction changed. Read this correction again without a cursor."
+        : "Exact text feedback is unavailable. Leave the correction unread and submit the normal report for Paperclip to schedule the follow-up.");
+      return page;
     },
     async dotFeedbackAwareOperation(principal: McpPrincipal, assignmentId: string, requestId: string,
       action: "tool" | "finish" | "accept", input: Record<string, unknown>, feedbackReceipts: string[]) {
@@ -839,11 +842,14 @@ function createBroker(db: Db) {
         const feedback = await unreadExternalChatFeedback(db, current.binding, assignmentId, current.issue, false,
           { limit: dotFeedbackReceiptLimit + 1 });
         await authorizeAssignment(principal, assignmentId);
-        return feedback.length ? { ...accepted, feedback: dotFeedbackRequired(assignmentId, feedback) } : accepted;
+        if (!feedback.length) return accepted;
+        return { ...accepted, feedback: dotFeedbackNeedsNextTurn(feedback)
+          ? { status: "follow_up_pending", message: dotFeedbackDeferredMessage }
+          : dotFeedbackRequired(assignmentId, feedback) };
       }
 
       class UnreadFeedback extends Error {
-        constructor(readonly result: ReturnType<typeof dotFeedbackRequired>) { super("Reply requires current feedback."); }
+        constructor(readonly result: { status: string; message: string }) { super("Reply requires current feedback."); }
       }
       try {
         return await nativeBroker.operation(principal, assignmentId, requestId, action, input, undefined, {
@@ -857,15 +863,18 @@ function createBroker(db: Db) {
             const unread = await unreadExternalChatFeedback(query, live.binding, assignmentId, live.issue, report,
               { limit: dotFeedbackReceiptLimit + 1 });
             if (unread.length === 0) return;
-            if (!report) {
+            const needsNextTurn = report && dotFeedbackNeedsNextTurn(unread);
+            if (!report || needsNextTurn) {
               const original = deriveCommentId(live.run.contextSnapshot);
-              if (original) await deferRecordedExternalChatReply(query, live.binding, assignmentId, live.run, original, unread.map(comment => comment.id));
+              const deferred = original && await deferRecordedExternalChatReply(query, live.binding, assignmentId, live.run,
+                original, unread.map(comment => comment.id));
+              if (needsNextTurn && !deferred) throw new UnreadFeedback({ status: "follow_up_pending",
+                message: "Wait for Paperclip to queue the correction, then retry this report with the same request ID." });
               return;
             }
-            if (unread.length > dotFeedbackReceiptLimit || unread.some(comment => {
-              const exact = dotFeedbackComment(assignmentId, comment, 16 * 1024);
-              return !exact || !feedbackReceipts.includes(exact.receipt);
-            })) throw new UnreadFeedback(dotFeedbackRequired(assignmentId, unread));
+            if (unread.some(comment => !feedbackReceipts.includes(dotFeedbackReceipt(assignmentId, comment)))) {
+              throw new UnreadFeedback(dotFeedbackRequired(assignmentId, unread));
+            }
             await acknowledgeExternalChatFeedback(tx, live.binding, live.assignment, unread.map(comment => comment.id));
           },
         });
@@ -1263,13 +1272,13 @@ export function createDotRunnerMcpTools(
   ];
   const dotTools = definitions.map(definition => definition.name === "paperclip_dot_tool" ? {
     ...definition,
-    description: `${definition.description} If a direct chat report returns feedback_required, apply the exact corrections and retry the same request with their feedbackReceipts. Use paperclip_dot_read_feedback when only comment IDs are returned.`,
+    description: `${definition.description} If a direct chat report returns feedback_required, apply the exact corrections and retry the same request with their feedbackReceipts. Use paperclip_dot_read_feedback when only comment IDs are returned. Paperclip preserves corrections it cannot send exactly for the next assignment and withholds a stale reply.`,
     schema: toolSchema.extend({ feedbackReceipts: z.array(z.string().regex(/^[A-Za-z0-9_-]{43}$/)).max(dotFeedbackReceiptLimit).optional() }),
   } : definition);
   dotTools.push({
     name: "paperclip_dot_read_feedback",
-    description: "Read one exact correction referenced by feedback_required on your accepted direct chat. Echo the returned receipt on the corrected report. The read does not consume the correction.",
-    schema: z.object({ assignmentId: z.uuid(), commentId: z.uuid() }).strict(),
+    description: "Read one exact correction referenced by feedback_required on your accepted direct chat. Follow each nextCursor until you get the receipt. Incorporate the complete text and echo the receipt on the corrected report. Reading does not consume the correction.",
+    schema: z.object({ assignmentId: z.uuid(), commentId: z.uuid(), cursor: z.string().regex(dotFeedbackCursorPattern).optional() }).strict(),
   });
   async function connectionFor(principal: McpPrincipal) {
     if (principal.grant.purpose !== "agent") return null;
@@ -1402,7 +1411,7 @@ export function createDotRunnerMcpTools(
       else if (name === "paperclip_dot_confirm_event") result = await broker.confirmChallenge(principal, String(input.challenge));
       else if (name === "paperclip_dot_operation_status") result = await broker.operationStatus(principal, String(input.assignmentId), String(input.requestId));
       else if (name === "paperclip_dot_control_ack") result = await broker.controlAck(principal, String(input.assignmentId), String(input.requestId));
-      else if (name === "paperclip_dot_read_feedback") result = await broker.readDotFeedback(principal, String(input.assignmentId), String(input.commentId));
+      else if (name === "paperclip_dot_read_feedback") result = await broker.readDotFeedback(principal, String(input.assignmentId), String(input.commentId), input.cursor as string | undefined);
       else {
         const { assignmentId, requestId, ...args } = input;
         const action = name.replace("paperclip_dot_", "") as ExternalProviderOperation["action"];

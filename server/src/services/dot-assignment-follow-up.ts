@@ -56,7 +56,7 @@ export async function deferRecordedExternalChatReply(tx: Pick<Db, "select" | "up
     .from(agentWakeupRequests).where(and(linked, or(pending, consumed)))
     .orderBy(agentWakeupRequests.createdAt, agentWakeupRequests.id).for("update");
   const wake = wakes.find(row => !row.runId && queuedCommentIdsFromWakePayload(row.payload).some(id => unreadIds.includes(id)));
-  if (!wake) return;
+  if (!wake) return false;
   const prior = wakes.filter(row => row.runId === run.id).flatMap(row => queuedCommentIdsFromWakePayload(row.payload));
   const ids = [...new Set([originalId, ...prior, ...queuedCommentIdsFromWakePayload(wake.payload)])];
   await tx.update(agentWakeupRequests).set({
@@ -66,6 +66,7 @@ export async function deferRecordedExternalChatReply(tx: Pick<Db, "select" | "up
     contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"skipIssueComment":true}'::jsonb`,
   }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, binding.companyId),
     eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running")));
+  return true;
 }
 
 export function directChatCommentCondition(binding: Pick<ExternalChatBinding, "companyId" | "operatorId">,
