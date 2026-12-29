@@ -31,6 +31,7 @@ import { RouteErrorBoundary } from "./RouteErrorBoundary";
 import { AgentConversationsSidebar } from "./AgentConversationsSidebar";
 import { useAgentChatEnabled } from "../hooks/useAgentChatEnabled";
 import { useExperimentalDecChatLayout } from "@/lib/experimental-dec-chat-layout";
+import { useExperimentalProjectBasedChats } from "@/lib/experimental-project-based-chats";
 import { SidebarShell } from "./SidebarShell";
 import { SecondarySidebar } from "./SecondarySidebar";
 import { OverlayVisibilityProvider } from "./ui/overlay-visibility";
@@ -63,6 +64,7 @@ import { pinDocumentScrollToZero } from "../lib/pin-document-scroll";
 import {
   classifyShellRoute,
   getCompanyPathSegments,
+  isProjectChatShellRoute,
   rememberContextualSidebarOrigin,
   type ContextualSidebarSurface,
 } from "../lib/shell-navigation";
@@ -231,12 +233,17 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       : null;
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
   const experimentalDecChatLayout = useExperimentalDecChatLayout();
+  const experimentalProjectBasedChats = useExperimentalProjectBasedChats();
   const isAgentChatRoute = agentChatEnabled && companyPathSegments[0]?.toLowerCase() === "chats";
+  const isProjectChatRoute =
+    experimentalProjectBasedChats &&
+    agentChatEnabled &&
+    isProjectChatShellRoute(companyPathSegments, location.search);
   useLayoutEffect(() => {
     if (!coordinatorWorkspaceEnabled) return;
     if (resetCoordinatorPanel) resetCoordinatorPanel();
-    else if (!isAgentChatRoute) setPanelVisible(false);
-  }, [coordinatorWorkspaceEnabled, isAgentChatRoute, location.pathname, resetCoordinatorPanel, setPanelVisible]);
+    else if (!isAgentChatRoute && !isProjectChatRoute) setPanelVisible(false);
+  }, [coordinatorWorkspaceEnabled, isAgentChatRoute, isProjectChatRoute, location.pathname, resetCoordinatorPanel, setPanelVisible]);
   const desktopAgentChat = !isMobile && isAgentChatRoute;
   const useDecChatTopNav = desktopAgentChat && experimentalDecChatLayout;
   const showDesktopAgentChatSidebar = desktopAgentChat && !experimentalDecChatLayout;
@@ -258,9 +265,9 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     return () => observer?.disconnect();
   }, [measureChatSpace]);
 
-  // Desktop task detail and agent chat both keep their header inside the left
-  // column so the right-pane tab strip aligns at the very top of the viewport.
-  const useStreamlinedTaskDetailShell = streamlinedUiEnabled && (isTaskDetailRoute || isAgentChatRoute);
+  // Desktop task detail, agent chat, and project chat keep their header inside
+  // the left column so the right-pane tab strip aligns at the very top of the viewport.
+  const useStreamlinedTaskDetailShell = streamlinedUiEnabled && (isTaskDetailRoute || isAgentChatRoute || isProjectChatRoute);
   const useInsetTaskDetailHeader = !isMobile && useStreamlinedTaskDetailShell;
   const isToolsRoute = companyPathSegments[0]?.toLowerCase() === "tools";
   const isAppsRoute = companyPathSegments[0]?.toLowerCase() === "apps";
@@ -762,7 +769,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
             >
               <StandaloneBrowserControls mobile={isMobile} />
               <BreadcrumbBar
-                showPropertiesToggle={isAgentChatRoute}
+                showPropertiesToggle={isAgentChatRoute || isProjectChatRoute}
                 titleAddon={useDecChatTopNav ? <AgentConversationsSidebar topNavSwitcher /> : undefined}
                 toolbarAction={
                   useDecChatTopNav ? (
@@ -798,7 +805,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
                 <div className="app-breadcrumb shrink-0">
                   <StandaloneBrowserControls mobile={false} />
                   <BreadcrumbBar
-                    taskDetailLayout={isTaskDetailRoute && !isAgentChatRoute}
+                    taskDetailLayout={isTaskDetailRoute && !isAgentChatRoute && !isProjectChatRoute}
                     showPropertiesToggle
                     titleAddon={useDecChatTopNav ? <AgentConversationsSidebar topNavSwitcher /> : undefined}
                     toolbarAction={
