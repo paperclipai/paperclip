@@ -23289,8 +23289,10 @@ export function issueRoutes(
             dbOrTx,
           );
         const needsFastResponse = actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status);
-        comment = needsFastResponse || swarmRequested ? await db.transaction(async tx => {
+        const followsTask = resumeRequested && actor.actorType === "agent";
+        comment = needsFastResponse || swarmRequested || followsTask ? await db.transaction(async tx => {
           const saved = await add(tx as unknown as Db);
+          if (followsTask) await followTaskFromChat(tx, currentIssue, actor);
           // The swarm request commits with its comment or not at all.
           if (swarmRequested && actor.actorType === "user") {
             await recordAntigravitySwarmRequest(tx as unknown as Db, {
@@ -23304,11 +23306,6 @@ export function issueRoutes(
           }
           return saved;
         }) : await add();
-      }
-
-      if (resumeRequested && actor.actorType === "agent") {
-        await db.transaction(tx => followTaskFromChat(tx, currentIssue, actor))
-          .catch(err => logger.warn({ err, issueId: currentIssue.id }, "failed to follow a task from the chat that sent it a message"));
       }
 
       if (!fastResponseEnqueued && actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status)) {

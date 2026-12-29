@@ -54,6 +54,26 @@ describe("linkTasksToMessages", () => {
     expect(linked.map((item) => item.messagedTasks?.map((task) => task.issueId))).toEqual([undefined, undefined, ["earlier", "elsewhere"]]);
   });
 
+  it("reads each sent message and reply once in a chat with a long history", () => {
+    const size = 2_000, tasks = 100, limit = size * 12;
+    let reads = 0;
+    const counted = <T extends object>(value: T, key: keyof T) => {
+      const stored = value[key];
+      return Object.defineProperty(value, key, { enumerable: true, get() {
+        if (++reads > limit) throw new Error("repeated scan");
+        return stored;
+      } });
+    };
+    const runs = Array.from({ length: size }, (_, index) => `run-${index + 10}`);
+    const messaged = messagedTasksByRun(Array.from({ length: tasks }, (_, task) => handoff(`task-${task}`, {
+      sentMessages: runs.filter((_, index) => index % tasks === task).map((runId) => counted({ commentId: `note-${runId}`, runId }, "runId")),
+    })));
+    const linked = linkTasksToMessages(runs.map((runId) => counted(reply(runId, { sourceRunId: runId }) as TaskChatMessageItem, "sourceRunId")),
+      NONE, NONE, messaged) as TaskChatMessageItem[];
+    expect(linked.every((item) => item.messagedTasks?.length === 1)).toBe(true);
+    expect(reads).toBeGreaterThanOrEqual(size * 2);
+  });
+
   it("names the task that sent a message from elsewhere", () => {
     const chatMessage = { sourceTaskId: "digest", sourceTaskIdentifier: "PAP-1", sourceRunId: "run-9", contentHash: "x" };
     const sources = new Map([["digest", { id: "digest", issueId: "digest", identifier: "PAP-1", title: "Weekly digest" }]]);

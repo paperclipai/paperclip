@@ -26,12 +26,15 @@ export async function handoffSourceMessage(db: Connection, scope: { companyId: s
     ...(Array.isArray(batch) ? batch : []), ...(steered && typeof steered === "object" ? Object.keys(steered) : [])])]
     .filter((id): id is string => typeof id === "string" && isUuidLike(id));
   if (ids.length < 2) return findLiveComment(db, scope, current);
-  const messages = await db.select({ id: issueComments.id, body: issueComments.body }).from(issueComments)
-    .where(and(inArray(issueComments.id, ids), eq(issueComments.issueId, scope.issueId), eq(issueComments.companyId, scope.companyId),
-      eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt))).orderBy(issueComments.createdAt, issueComments.id);
+  const [messages, claims] = await Promise.all([
+    db.select({ id: issueComments.id, body: issueComments.body }).from(issueComments)
+      .where(and(inArray(issueComments.id, ids), eq(issueComments.issueId, scope.issueId), eq(issueComments.companyId, scope.companyId),
+        eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt))).orderBy(issueComments.createdAt, issueComments.id),
+    db.selectDistinct({ id: chatTaskHandoffs.sourceCommentId }).from(chatTaskHandoffs)
+      .where(and(eq(chatTaskHandoffs.companyId, scope.companyId), inArray(chatTaskHandoffs.sourceCommentId, ids))),
+  ]);
   const taskWords = words(`${task.title} ${task.description ?? ""}`), titleWords = words(task.title);
-  const claimed = new Set((await db.selectDistinct({ id: chatTaskHandoffs.sourceCommentId }).from(chatTaskHandoffs)
-    .where(and(eq(chatTaskHandoffs.companyId, scope.companyId), inArray(chatTaskHandoffs.sourceCommentId, ids)))).map(row => row.id));
+  const claimed = new Set(claims.map(row => row.id));
   const inOthers = (id: string, word: string) => messages.some(message => message.id !== id && words(message.body).has(word));
   const unclaimed = claimed.size ? messages.filter(message => !claimed.has(message.id)
     && [...words(message.body)].some(word => word.length > 3 && titleWords.has(word) && !inOthers(message.id, word))) : [];

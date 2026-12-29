@@ -27,7 +27,7 @@ async function loadMessagesFromChat(db: Db, input: { companyId: string; conversa
       eq(issueComments.authorAgentId, input.agentId), isNull(issueComments.deletedAt),
       eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
       or(eq(heartbeatRuns.nativeIssueId, input.conversationId),
-        and(isNull(heartbeatRuns.nativeIssueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.conversationId}`))))
+        sql`case when ${heartbeatRuns.nativeIssueId} is null then ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.conversationId} else false end`)))
     .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
   for (const { taskId, ...message } of rows) byTask.set(taskId, [...byTask.get(taskId) ?? [], message]);
   return byTask;
