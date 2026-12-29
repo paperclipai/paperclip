@@ -160,6 +160,25 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     }
   });
 
+  it("lists a Duet task after 50 policy-denied assignments without disclosing their titles", async () => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    const companyId = f.company.id, agentId = f.agent.id;
+    const principal = await f.oauth.authenticate((await connect(f)).access_token);
+    await createDotRunnerMcpTools(db).callTool(principal, "paperclip_duet_connect", { companyId, agentId });
+    const ids = Array.from({ length: 51 }, () => randomUUID()).sort();
+    // All pass the privacy filter. Low-trust tasks with no boundary fail the policy decision.
+    await db.insert(issues).values(ids.map((id, index) => ({
+      id, companyId, assigneeAgentId: agentId, status: "todo", visibility: "open",
+      title: index < 50 ? `Restricted assignment ${index}` : "Visible assignment",
+      executionPolicy: index < 50 ? { trustPreset: "low_trust_review" } : null,
+    })));
+    const broker = dotRunnerBroker(db);
+    const visible = [{ id: ids[50], identifier: null, title: "Visible assignment", status: "todo" }];
+    expect(await broker.tasks(principal)).toEqual(visible);
+    expect(await broker.tasks(principal, ids[49]!)).toEqual(visible);
+    expect(await broker.tasks(principal, ids[50]!)).toEqual([]);
+  });
+
   it("offers the next readable Duet run past a full page of collected runs still queued for dispatch", async () => {
     const f = await fixture(undefined, "ready", "claude_duet");
     const companyId = f.company.id, agentId = f.agent.id, bindingId = f.pairing.bindingId;

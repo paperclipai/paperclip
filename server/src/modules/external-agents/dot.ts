@@ -1040,11 +1040,26 @@ function createBroker(db: Db) {
     async tasks(principal: McpPrincipal, after: string | null = null) {
       const b = await principalBinding(principal);
       const scope = b.providerKind === "claude_duet" ? await duetTaskCondition(db, b) : eq(issues.companyId, b.companyId);
-      const candidates = await db.select({ id: issues.id, identifier: issues.identifier, title: issues.title, status: issues.status }).from(issues)
-        .where(and(scope, eq(issues.assigneeAgentId, b.agentId), inArray(issues.status, ["todo", "in_progress", "blocked"]), after ? gt(issues.id, after) : undefined)).orderBy(asc(issues.id)).limit(50);
+      const pageSize = 50;
+      const readPage = (cursor: string | null) => db
+        .select({ id: issues.id, identifier: issues.identifier, title: issues.title, status: issues.status }).from(issues)
+        .where(and(scope, eq(issues.assigneeAgentId, b.agentId), inArray(issues.status, ["todo", "in_progress", "blocked"]),
+          cursor ? gt(issues.id, cursor) : undefined)).orderBy(asc(issues.id)).limit(pageSize);
+      let candidates = await readPage(after);
       if (b.providerKind !== "claude_duet") return candidates;
-      const readable = await readableDuetTaskIds(db, b, candidates.map(task => task.id));
-      return candidates.filter(task => readable.has(task.id));
+      // The client's cursor is the last *visible* ID. Fill a page across any
+      // policy gaps without returning the ID or title of a rejected task.
+      const visible: typeof candidates = [];
+      while (candidates.length) {
+        const readable = await readableDuetTaskIds(db, b, candidates.map(task => task.id));
+        for (const task of candidates) {
+          if (readable.has(task.id)) visible.push(task);
+          if (visible.length === pageSize) return visible;
+        }
+        if (candidates.length < pageSize) break;
+        candidates = await readPage(candidates[candidates.length - 1]!.id);
+      }
+      return visible;
     },
     async setAvatar(principal: McpPrincipal, input: SetAgentAvatarInput) {
       const b = await principalBinding(principal, false);
