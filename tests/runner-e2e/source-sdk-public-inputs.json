@@ -13,7 +13,7 @@
     "packages/plugins/sdk/src/environment-stop-error.ts": "b0e03f8aa2b2170ba095da5c7138050fced3f3cb",
     "packages/plugins/sdk/src/environment-sync-error.ts": "7d6a51a95da49a7da4525aebbab6382dc5c44ae8",
     "packages/plugins/sdk/src/environment-task-error.ts": "98aae8a06743b38884b68cb9a3ec44c57b34c0e4",
-    "packages/plugins/sdk/src/environment-tasks.ts": "7b21bd1de863c7cb7423ee78b0ca9b1531429bc0",
+    "packages/plugins/sdk/src/environment-tasks.ts": "cf09b5376348896d8af0dd8108e6c87bf6a79084",
     "packages/plugins/sdk/src/host-call-refusal.ts": "ec8993cc189984d8ad4f093403160ecaccfafeb4",
     "packages/plugins/sdk/src/host-client-factory.ts": "d7bd54f0c210e69484257c76bc9d4f14fa285c22",
     "packages/plugins/sdk/src/idle-drain.test.ts": "cc59f7881e7d46c89395a1d93d74f6c6b9b0a64a",
