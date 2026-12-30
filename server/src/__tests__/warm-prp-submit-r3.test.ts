@@ -18,8 +18,15 @@ import {
   type NativeSession, type NativeSessionBackend, type PersistedNativeSession, type PrpEvent,
 } from "../vendor/paperclip-runner/index.js";
 import { executeEnvironmentTask } from "../services/environment-task-runtime.js";
+import {
+  attachCacheInvalidationPeerTransport,
+  cacheInvalidationBus,
+  receivePeerCacheInvalidation,
+  type PeerCacheInvalidationEnvelope,
+} from "../services/cache-invalidation-bus.js";
 import { companySkillService } from "../services/company-skills.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
+import { environmentService } from "../services/environments.js";
 import {
   clearWarmPreparedLeaseIdentitySynced,
   noteWarmPreparedLeaseIdentitySynced,
@@ -764,85 +771,34 @@ describeEmbedded("Round-3 warm PRP prepare & pre-submit fast paths (zero synthet
     expect(wakes).toEqual(["intent", "settled"]);
 
     // Verify warm prepared lease identity dedupe skips duplicate syncAttachedPluginTaskLeaseIdentity UPDATE (0 statements)
-    const identity = {
-      runnerInstanceId: f.runnerId,
-      environmentLeaseId: leaseId,
-      runId: f.runId,
-      normalizedSessionId: f.sessionId,
-      turnId: "turn-1",
-      itemId: "item-1",
-    };
+    const identity = { runnerInstanceId: f.runnerId, environmentLeaseId: leaseId, runId: f.runId, normalizedSessionId: f.sessionId, turnId: "turn-1", itemId: "item-1" };
+    const storedIdentity = { runnerId: f.runnerId, leaseId, runId: f.runId, sessionId: f.sessionId, turnId: "turn-1", itemId: "item-1" };
+    const binding = { companyId: f.companyId, leaseId, runId: f.runId, taskId: "task-r3-1" };
     const activeScope = new AbortController();
-    noteWarmPreparedLeaseIdentitySynced(
-      db as Db,
-      { companyId: f.companyId, leaseId, runId: f.runId, taskId: "task-r3-1" },
-      {
-        runnerId: f.runnerId,
-        leaseId,
-        runId: f.runId,
-        sessionId: f.sessionId,
-        turnId: "turn-1",
-        itemId: "item-1",
-      },
-      { signal: activeScope.signal },
-    );
+    noteWarmPreparedLeaseIdentitySynced(db as Db, binding, storedIdentity, { signal: activeScope.signal });
     const beforeSync = primaryMeter.read();
-    await syncAttachedPluginTaskLeaseIdentity(
-      db as Db,
-      { companyId: f.companyId, leaseId, runId: f.runId, taskId: "task-r3-1" },
-      identity,
-    );
+    await syncAttachedPluginTaskLeaseIdentity(db as Db, binding, identity);
     const afterSync = primaryMeter.read();
     expect(afterSync.statements - beforeSync.statements).toBe(0);
     expect(afterSync.waits - beforeSync.waits).toBe(0);
 
     // Proof is operation-scoped: aborting the signal or clearing on retirement prevents skipping lease checks.
     const abortController = new AbortController();
-    noteWarmPreparedLeaseIdentitySynced(
-      db as Db,
-      { companyId: f.companyId, leaseId, runId: f.runId, taskId: "task-r3-1" },
-      { runnerId: f.runnerId, leaseId, runId: f.runId, sessionId: f.sessionId, turnId: "turn-1", itemId: "item-1" },
-      { signal: abortController.signal },
-    );
+    noteWarmPreparedLeaseIdentitySynced(db as Db, binding, storedIdentity, { signal: abortController.signal });
     abortController.abort(new Error("lease_retiring"));
-    await expect(
-      syncAttachedPluginTaskLeaseIdentity(
-        db as Db,
-        { companyId: f.companyId, leaseId, runId: f.runId, taskId: "task-r3-1" },
-        identity,
-      ),
-    ).rejects.toThrow();
+    await expect(syncAttachedPluginTaskLeaseIdentity(db as Db, binding, identity)).rejects.toThrow();
 
     // Warm reuse without an active startup NativeExecutionContext (`scope: undefined`) also records and consumes once.
-    noteWarmPreparedLeaseIdentitySynced(
-      db as Db,
-      { companyId: f.companyId, leaseId, runId: f.runId, taskId: "task-r3-1" },
-      { runnerId: f.runnerId, leaseId, runId: f.runId, sessionId: f.sessionId, turnId: "turn-1", itemId: "item-1" },
-    );
+    noteWarmPreparedLeaseIdentitySynced(db as Db, binding, storedIdentity);
     const beforeNoCtxSync = primaryMeter.read();
-    await syncAttachedPluginTaskLeaseIdentity(
-      db as Db,
-      { companyId: f.companyId, leaseId, runId: f.runId, taskId: "task-r3-1" },
-      identity,
-    );
+    await syncAttachedPluginTaskLeaseIdentity(db as Db, binding, identity);
     const afterNoCtxSync = primaryMeter.read();
     expect(afterNoCtxSync.statements - beforeNoCtxSync.statements).toBe(0);
 
     const retireScope = new AbortController();
-    noteWarmPreparedLeaseIdentitySynced(
-      db as Db,
-      { companyId: f.companyId, leaseId, runId: f.runId, taskId: "task-r3-1" },
-      { runnerId: f.runnerId, leaseId, runId: f.runId, sessionId: f.sessionId, turnId: "turn-1", itemId: "item-1" },
-      { signal: retireScope.signal },
-    );
+    noteWarmPreparedLeaseIdentitySynced(db as Db, binding, storedIdentity, { signal: retireScope.signal });
     clearWarmPreparedLeaseIdentitySynced(db as Db, { companyId: f.companyId, leaseId });
-    await expect(
-      syncAttachedPluginTaskLeaseIdentity(
-        db as Db,
-        { companyId: f.companyId, leaseId, runId: f.runId, taskId: "task-r3-1" },
-        identity,
-      ),
-    ).rejects.toThrow();
+    await expect(syncAttachedPluginTaskLeaseIdentity(db as Db, binding, identity)).rejects.toThrow();
   });
 
   it.each(["detach", "abort"] as const)(
@@ -942,9 +898,12 @@ describeEmbedded("Round-3 warm PRP prepare & pre-submit fast paths (zero synthet
       approvalPolicy: "never" as const, readOnly: false, preparedConversation: true, includeCollaborationModeInstructions: true,
     });
     let failRpc = false;
+    let workerAvailable = true;
+    let midPrepareHook: (() => Promise<void>) | null = null;
     const workers = {
-      getWorker: () => ({ processToken: "tok-1", supportedMethods: ["environmentTask"] }),
+      getWorker: () => (workerAvailable ? { processToken: "tok-1", supportedMethods: ["environmentTask"] } : undefined),
       call: vi.fn(async (_id: string, _m: string, params: unknown) => {
+        if (midPrepareHook) await midPrepareHook();
         if (failRpc) throw new Error("rpc_failed");
         const reqs = ((params as { operation: { requirements: ReturnType<typeof makeReqs> } }).operation).requirements;
         return {
@@ -988,5 +947,71 @@ describeEmbedded("Round-3 warm PRP prepare & pre-submit fast paths (zero synthet
     })).rejects.toThrow();
     const [leaseAfterFail] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
     expect(leaseAfterFail?.metadata?.runnerTaskProjectAuthValidation).toBeUndefined();
+
+    // Fail-closed (Greptile P2): if the worker becomes unavailable right after WARM_ATTACHMENT_PREPARE_FAST_SQL preserves validation, cleanup strips it.
+    failRpc = false;
+    const reseedActiveValidation = async () => {
+      await db.update(environmentLeases).set({
+        status: "active", releasedAt: null, cleanupStatus: null, heartbeatRunId: run3Id,
+        metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
+          runnerTaskProjectAuthValidation: { configurationId: "cfg-r3", provider: "openai", projectIds: [projectId] },
+        })}::jsonb`,
+      }).where(eq(environmentLeases.id, leaseId));
+    };
+    await reseedActiveValidation();
+    workerAvailable = false;
+    await expect(executeEnvironmentTask(db as Db, workers as never, {
+      companyId: f.companyId, leaseId, expectedTaskId: taskId,
+      operation: { kind: "prepare", projectIds: [projectId], priorIdentity: r3Reqs.identity, requirements: r3Reqs },
+    })).rejects.toThrow("Plugin-provided Runner execution provider unavailable");
+    workerAvailable = true;
+    const [leaseAfterWorkerExit] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+    expect(leaseAfterWorkerExit?.metadata?.runnerTaskProjectAuthValidation).toBeUndefined();
+
+    // Cross-module & peer invalidation (Greptile P1): mid-prepare releaseLease, releaseLeasesForRun, and peer cache-invalidation revoke the proof so attachment re-queries Postgres and rejects.
+    const envsSvc = environmentService(db as Db);
+    const broadcasted: PeerCacheInvalidationEnvelope[] = [];
+    const detachPeer = attachCacheInvalidationPeerTransport({
+      localBootId: "boot-local-r4",
+      broadcast: (env) => { broadcasted.push(env); },
+    });
+    try {
+      let currentPrior = r3Reqs.identity;
+      for (const releaseMode of ["releaseLease", "releaseLeasesForRun", "peerInvalidation"] as const) {
+        await reseedActiveValidation();
+        const turnReqs = makeReqs(run3Id, `t-${releaseMode}`);
+        let statementsBeforeHook = 0;
+        const beforePrepare = primaryMeter.read();
+        midPrepareHook = async () => {
+          statementsBeforeHook = primaryMeter.read().statements - beforePrepare.statements;
+          if (releaseMode === "releaseLease") await envsSvc.releaseLease(leaseId);
+          else if (releaseMode === "releaseLeasesForRun") await envsSvc.releaseLeasesForRun(run3Id);
+          else {
+            await db.$client.unsafe(`update environment_leases set status = 'released', released_at = now() where id = $1::uuid`, [leaseId]);
+            const recv = receivePeerCacheInvalidation({
+              version: 1, originBootId: "boot-peer-r4", originSeq: 1, emittedAtMs: Date.now(),
+              scope: "environment_leases", companyId: f.companyId, reason: "releaseLease:released",
+            });
+            expect(recv.applied).toBe(true);
+          }
+        };
+        await executeEnvironmentTask(db as Db, workers as never, {
+          companyId: f.companyId, leaseId, expectedTaskId: taskId,
+          operation: { kind: "prepare", projectIds: [projectId], priorIdentity: currentPrior, requirements: turnReqs },
+        });
+        expect(statementsBeforeHook).toBe(1);
+        currentPrior = turnReqs.identity;
+        const beforeReleasedSync = primaryMeter.read();
+        await expect(
+          syncAttachedPluginTaskLeaseIdentity(db as Db, { companyId: f.companyId, leaseId, runId: run3Id, taskId }, turnReqs.identity as never),
+        ).rejects.toThrow(/native_portable_task_ownership_unverified/);
+        expect(primaryMeter.read().statements - beforeReleasedSync.statements).toBeGreaterThanOrEqual(1);
+      }
+      expect(broadcasted.some((e) => e.scope === "environment_leases" && e.companyId === f.companyId)).toBe(true);
+    } finally {
+      midPrepareHook = null;
+      detachPeer();
+      cacheInvalidationBus.resetForTests();
+    }
   });
 });

@@ -1,7 +1,14 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { environmentTaskOperationSchema, environmentTaskResultSchema, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult } from "@paperclipai/plugin-sdk";
+import {
+  cacheInvalidationBus,
+  installDrizzleTableSettlementHooks,
+  publishCacheInvalidation,
+} from "./cache-invalidation-bus.js";
+import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { lockSourceRecoveryCoordinators } from "./native-runtime/native-source-recovery-ownership.js";
 import { resolveReusableLeaseChainLatest, retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
@@ -602,13 +609,82 @@ export function buildRunnerTaskIdentityMetadata(
 }
 
 type WarmSyncedLeaseIdentityProof = {
+  companyId: string;
+  leaseId: string;
+  runId: string;
   dispose: () => void;
   signal?: AbortSignal;
   isActive?: () => boolean;
 };
 
+export type WarmSyncedLeaseIdentityFilter = {
+  companyId?: string;
+  leaseId?: string;
+  runId?: string;
+};
+
 const MAX_WARM_SYNCED_LEASE_IDENTITIES = 256;
+const WARM_SYNCED_LEASE_WATCHED_TABLES: ReadonlySet<unknown> = new Set([environmentLeases]);
 const warmSyncedLeaseIdentitiesByDb = new WeakMap<Db, Map<string, WarmSyncedLeaseIdentityProof>>();
+const activeWarmSyncedLeaseMaps = new Set<Map<string, WarmSyncedLeaseIdentityProof>>();
+const warmSyncedLeaseHookedDbs = new WeakSet<object>();
+const warmSyncedLeaseCleanupSubscribedDbs = new WeakSet<object>();
+
+function clearAllWarmPreparedLeaseIdentitiesSynced(filter?: WarmSyncedLeaseIdentityFilter): void {
+  if (activeWarmSyncedLeaseMaps.size === 0) return;
+  for (const entries of [...activeWarmSyncedLeaseMaps]) {
+    for (const [key, proof] of entries.entries()) {
+      if (filter?.companyId && proof.companyId !== filter.companyId) continue;
+      if (filter?.leaseId && proof.leaseId !== filter.leaseId) continue;
+      if (filter?.runId && proof.runId !== filter.runId) continue;
+      proof.dispose();
+      entries.delete(key);
+    }
+    if (entries.size === 0) {
+      activeWarmSyncedLeaseMaps.delete(entries);
+    }
+  }
+}
+
+cacheInvalidationBus.subscribe(
+  "environment_leases",
+  (event) => {
+    clearAllWarmPreparedLeaseIdentitiesSynced(
+      event.companyId ? { companyId: event.companyId } : undefined,
+    );
+  },
+  { includeLocal: false },
+);
+
+export function ensureWarmSyncedLeaseIdentityCacheHooks(db: Db): void {
+  if (!db || typeof db !== "object") return;
+  installDrizzleTableSettlementHooks(db, {
+    hookedDbs: warmSyncedLeaseHookedDbs,
+    watchedTables: WARM_SYNCED_LEASE_WATCHED_TABLES,
+    shouldIgnoreMutation: ({ method }) => method === "insert",
+    onSettled: ({ companyId, reason }) => {
+      clearAllWarmPreparedLeaseIdentitiesSynced(companyId ? { companyId } : undefined);
+      publishCacheInvalidation(
+        {
+          scope: "environment_leases",
+          ...(companyId ? { companyId } : {}),
+          ...(reason ? { reason } : {}),
+        },
+        { skipLocalSubscribers: true },
+      );
+    },
+  });
+  if (!warmSyncedLeaseCleanupSubscribedDbs.has(db)) {
+    warmSyncedLeaseCleanupSubscribedDbs.add(db);
+    try {
+      subscribeDatabaseWork(db, DELIVERY_QUEUES.environmentCleanup, () => {
+        clearAllWarmPreparedLeaseIdentitiesSynced();
+      });
+    } catch {
+      // Non-work-signal mock/test Db handles rely on Drizzle hooks and explicit clear calls.
+    }
+  }
+}
 
 function warmSyncedLeaseIdentityKey(
   binding: { companyId: string; leaseId: string; runId: string; taskId: string },
@@ -627,11 +703,12 @@ function warmSyncedLeaseIdentityKey(
 
 /**
  * Records a single-use proof that `WARM_ATTACHMENT_PREPARE_FAST_SQL` (or a
- * post-RPC `check_project_auth` lease update) has verified active non-retiring
- * lease ownership and persisted `runnerTaskIdentity` for this exact `(companyId,
+ * post-RPC project-auth lease update) has verified active non-retiring lease
+ * ownership and persisted `runnerTaskIdentity` for this exact `(companyId,
  * leaseId, runId, taskId)` attach operation. Uses no time-based TTL; cleared on
- * consumption, on `signal` abort, and by every lease error, stop, release,
- * resume, or retirement writer.
+ * consumption, on `signal` abort, on peer `cache-invalidation` / work-signal
+ * broadcasts, and by every `environment_leases` error, stop, release, cleanup,
+ * rotation, resume, or retirement writer.
  */
 export function noteWarmPreparedLeaseIdentitySynced(
   db: Db,
@@ -644,6 +721,7 @@ export function noteWarmPreparedLeaseIdentitySynced(
 ): void {
   const signal = scope?.signal;
   if (signal?.aborted || (scope?.isActive && !scope.isActive())) return;
+  ensureWarmSyncedLeaseIdentityCacheHooks(db);
   let entries = warmSyncedLeaseIdentitiesByDb.get(db);
   if (!entries) {
     entries = new Map();
@@ -666,10 +744,14 @@ export function noteWarmPreparedLeaseIdentitySynced(
     if (entries?.get(key) === proof) {
       proof.dispose();
       entries.delete(key);
+      if (entries.size === 0) activeWarmSyncedLeaseMaps.delete(entries);
     }
   };
   if (signal) signal.addEventListener("abort", revoke, { once: true });
   proof = {
+    companyId: binding.companyId,
+    leaseId: binding.leaseId,
+    runId: binding.runId,
     signal,
     isActive: scope?.isActive,
     dispose: () => {
@@ -677,20 +759,25 @@ export function noteWarmPreparedLeaseIdentitySynced(
     },
   };
   entries.set(key, proof);
+  activeWarmSyncedLeaseMaps.add(entries);
 }
 
 export function clearWarmPreparedLeaseIdentitySynced(
   db: Db,
-  binding: { companyId: string; leaseId: string },
+  binding?: WarmSyncedLeaseIdentityFilter,
+  options?: { publish?: boolean; reason?: string },
 ): void {
-  const entries = warmSyncedLeaseIdentitiesByDb.get(db);
-  if (!entries) return;
-  const prefix = `${binding.companyId}:${binding.leaseId}:`;
-  for (const [key, proof] of entries.entries()) {
-    if (key.startsWith(prefix)) {
-      proof.dispose();
-      entries.delete(key);
-    }
+  void db;
+  clearAllWarmPreparedLeaseIdentitiesSynced(binding);
+  if (options?.publish) {
+    publishCacheInvalidation(
+      {
+        scope: "environment_leases",
+        ...(binding?.companyId ? { companyId: binding.companyId } : {}),
+        ...(options.reason ? { reason: options.reason } : {}),
+      },
+      { skipLocalSubscribers: true },
+    );
   }
 }
 
@@ -706,6 +793,7 @@ function takeWarmPreparedLeaseIdentitySynced(
   if (!proof) return false;
   proof.dispose();
   entries.delete(key);
+  if (entries.size === 0) activeWarmSyncedLeaseMaps.delete(entries);
   return !proof.signal?.aborted && (!proof.isActive || proof.isActive());
 }
 
