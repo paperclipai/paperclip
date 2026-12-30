@@ -972,7 +972,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   };
   const status: StatusInfo = aiGrantRevoked ? { label: "Revoked", tone: "attention" } : statusFor(connection);
   const catalogAuthFailure = catalogView.kind === "error" && isCatalogAuthError(catalogView.error);
-  const needsReconnect = !isSetupIncomplete && (
+  const needsReconnect = !isSetupIncomplete && connection.status !== "archived" && (
     connection.requiresReauthorization
     ?? (
       (status.tone === "attention" && connection.healthStatus !== "unknown")
@@ -1555,6 +1555,7 @@ function isCatalogAuthError(error: unknown): boolean {
 type StatusInfo = { label: string; tone: "connected" | "attention" | "paused" };
 
 function statusFor(connection: ToolConnection): StatusInfo {
+  if (connection.status === "archived") return { label: "Archived", tone: "paused" };
   if (isFirstSignInDraft(connection)) {
     return { label: "Setup incomplete", tone: "attention" };
   }
