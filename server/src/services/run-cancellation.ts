@@ -2,7 +2,8 @@ import type { heartbeatRuns } from "@paperclipai/db";
 import { sql, type SQLWrapper } from "drizzle-orm";
 import { currentControllerBootId } from "./controller-process-identity.js";
 
-type Run = Pick<typeof heartbeatRuns.$inferSelect, "status" | "startedAt" | "finishedAt" | "runtimeMode" | "errorCode" | "error" | "resultJson" | "controllerBootId">;
+type Run = Pick<typeof heartbeatRuns.$inferSelect, "status" | "startedAt" | "finishedAt" | "runtimeMode" | "errorCode" | "error" | "resultJson" | "controllerBootId">
+  & Partial<Pick<typeof heartbeatRuns.$inferSelect, "runnerProfileJson">>;
 const SOURCES = ["operator", "queued_message", "shutdown", "provider", "transport", "control_plane", "controller_lease", "unknown"] as const;
 export type CancellationSource = typeof SOURCES[number];
 export interface RunCancellation {
@@ -149,6 +150,19 @@ function isRetryableCancellationSource(run: Run, cancellation: RunCancellation):
     isSameBootControllerLeaseLoss(run, cancellation);
 }
 
+function hasCompletedEmptyToolInventory(run: Run): boolean {
+  return run.resultJson?.acpToolInventoryComplete === true && run.resultJson?.acpPendingToolCount === 0;
+}
+
+/** The OpenClaw gateway adapter does not record ACP tool inventory. For a
+ * same-boot lease loss its own close-triggered settlement (no outstanding
+ * ACP tool state) is the recovery evidence; other adapters still require a
+ * complete, empty inventory. */
+function hasGatewaySafeRecovery(run: Run, cancellation: RunCancellation): boolean {
+  const dispatch = run.runnerProfileJson?.adapterDispatch as Record<string, unknown> | undefined;
+  return dispatch?.adapterType === "openclaw_gateway" && isSameBootControllerLeaseLoss(run, cancellation);
+}
+
 /** Eligibility only; admission still verifies process/lease shutdown and gates.
  * Historical ambiguous cancellations and outstanding tools stay held.
  */
@@ -156,7 +170,7 @@ export function canContinueCancelledRun(run: Run): boolean {
   const cancellation = readRunCancellation(run.resultJson);
   return run.status === "cancelled" && run.runtimeMode === "legacy" && Boolean(run.startedAt && run.finishedAt) &&
     cancellation?.expected === false && isRetryableCancellationSource(run, cancellation) &&
-    run.resultJson?.acpToolInventoryComplete === true && run.resultJson?.acpPendingToolCount === 0;
+    (hasCompletedEmptyToolInventory(run) || (cancellation !== null && hasGatewaySafeRecovery(run, cancellation)));
 }
 
 /** The user's recorded Stop or interrupt on a settled run. A stopped native

@@ -299,4 +299,38 @@ describe("openclaw_gateway execute dispatch boundary", () => {
     const settled = await Promise.all(results);
     expect(settled.every((result) => result.errorCode === "openclaw_gateway_request_failed")).toBe(true);
   });
+
+  it("rejects queued closes before pending request deadlines can time out", async () => {
+    vi.useFakeTimers();
+    websocketState.holdAgentRequests = true;
+    const results = Array.from({ length: 2 }, () => execute(createContext()));
+
+    for (
+      let i = 0;
+      i < 100 && websocketState.events.filter((event) => event === "send:agent").length < 2;
+      i++
+    ) {
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(websocketState.events.filter((event) => event === "send:agent")).toHaveLength(2);
+
+    // Close just before the 1000ms request deadline, while the failure is
+    // still waiting for its stagger turn.
+    await vi.advanceTimersByTimeAsync(998);
+    for (const socket of websocketState.sockets as Array<{
+      emit: (event: string, ...args: unknown[]) => void;
+    }>) {
+      socket.emit("close", 1006, Buffer.alloc(0));
+    }
+
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(GATEWAY_CLOSE_FAILURE_STAGGER_MS);
+    }
+    const settled = await Promise.all(results);
+    expect(settled.map((result) => result.errorCode)).toEqual([
+      "openclaw_gateway_request_failed",
+      "openclaw_gateway_request_failed",
+    ]);
+    expect(settled.every((result) => result.timedOut === false)).toBe(true);
+  });
 });

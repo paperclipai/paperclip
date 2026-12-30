@@ -725,6 +725,9 @@ class GatewayWsClient {
     ws.on("close", (code, reason) => {
       const reasonText = rawDataToString(reason);
       const err = new Error(`gateway closed (${code}): ${reasonText}`);
+      // Clear request deadlines now so a queued close failure cannot lose to
+      // a request timeout that happens to fall before its stagger turn.
+      this.clearPendingTimers();
       enqueueGatewayCloseFailure(() => {
         this.failPending(err);
         this.rejectChallenge(err);
@@ -824,6 +827,15 @@ class GatewayWsClient {
       pending.reject(err);
     }
     this.pending.clear();
+  }
+
+  private clearPendingTimers() {
+    for (const [, pending] of this.pending) {
+      if (pending.timer) {
+        clearTimeout(pending.timer);
+        pending.timer = null;
+      }
+    }
   }
 
   private handleMessage(raw: string) {

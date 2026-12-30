@@ -5,7 +5,7 @@ import { currentControllerBootId } from "./controller-process-identity.js";
 
 describe("cancellation provenance", () => {
   const run = { status: "cancelled", runtimeMode: "legacy" as const, startedAt: new Date(0), finishedAt: new Date(1),
-    error: "Cancelled", errorCode: "cancelled", resultJson: null };
+    error: "Cancelled", errorCode: "cancelled", resultJson: null, controllerBootId: null };
   it("preserves operator intent over adapter completion metadata", () => {
     const cancellation = requestedRunCancellation({ cancelledByUserId: "board", cancelledByActorType: "user" }, "Stop");
     const resultJson = cancellationResultJson({ ...run, resultJson: { cancellation } }, "cancelled", { status: "cancelled" });
@@ -79,5 +79,27 @@ describe("cancellation provenance", () => {
       cancellation: controllerLeaseLossCancellation("renewal_rejected"),
       acpToolInventoryComplete: true, acpPendingToolCount: 0 });
     expect(canContinueCancelledRun({ ...run, controllerBootId: currentControllerBootId(), resultJson: rejected })).toBe(false);
+  });
+  it("continues a same-boot lease loss for OpenClaw gateway runs without ACP inventory fields", () => {
+    const resultJson = cancellationResultJson(run, "cancelled", {
+      cancellation: controllerLeaseLossCancellation("renewal_deadline"),
+      errorCode: "openclaw_gateway_request_failed" });
+    const gatewayRun = { ...run, errorCode: "openclaw_gateway_request_failed",
+      controllerBootId: currentControllerBootId(),
+      runnerProfileJson: { adapterDispatch: { adapterType: "openclaw_gateway" } } };
+    // The gateway adapter never writes ACP tool inventory fields, so the
+    // same-boot lease-loss path must remain usable for gateway-shaped rows.
+    expect(canContinueCancelledRun({ ...gatewayRun, resultJson })).toBe(true);
+    // Other adapters without positive tool inventory evidence stay held.
+    expect(canContinueCancelledRun({ ...run, controllerBootId: currentControllerBootId(), resultJson })).toBe(false);
+    expect(canContinueCancelledRun({ ...gatewayRun,
+      runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } }, resultJson })).toBe(false);
+    expect(canContinueCancelledRun({ ...gatewayRun,
+      resultJson: { ...resultJson, acpPendingToolCount: 1,
+        acpToolInventoryComplete: false } })).toBe(true);
+    // A rejected renewal remains non-retryable for gateway runs too.
+    const rejected = cancellationResultJson(run, "cancelled", {
+      cancellation: controllerLeaseLossCancellation("renewal_rejected") });
+    expect(canContinueCancelledRun({ ...gatewayRun, resultJson: rejected })).toBe(false);
   });
 });
