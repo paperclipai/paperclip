@@ -194,6 +194,19 @@ function warmPrepareAuthProvider(operation: Extract<PluginEnvironmentTaskOperati
   return harness === "codex" ? "openai" : harness === "claude" ? "anthropic" : harness;
 }
 
+function matchesProjectAuthValidation(
+  existing: unknown,
+  expected: { configurationId: string; provider: string; projectIds: string[]; atSubmit?: boolean },
+): boolean {
+  if (!existing || typeof existing !== "object" || Array.isArray(existing)) return false;
+  const record = existing as Record<string, unknown>;
+  if (record.configurationId !== expected.configurationId) return false;
+  if (record.provider !== expected.provider) return false;
+  if (Boolean(record.atSubmit) !== Boolean(expected.atSubmit)) return false;
+  if (!Array.isArray(record.projectIds) || record.projectIds.length !== expected.projectIds.length) return false;
+  return record.projectIds.every((id, index) => id === expected.projectIds[index]);
+}
+
 const WARM_ATTACHMENT_PREPARE_FAST_SQL = `
   with candidate as (
     select
@@ -723,6 +736,18 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
               : {};
           const fastWorkspaceBinding = readWorkspaceProviderBinding(fastMeta);
           try {
+            if (context instanceof NativeExecutionContext) {
+              noteWarmPreparedLeaseIdentitySynced(
+                db,
+                { companyId: input.companyId, leaseId: fast.lease_id, runId: fast.run_id, taskId: fast.task_id },
+                targetJson,
+                {
+                  signal: context.signal,
+                  isActive: () => context.active,
+                  onFinish: (listener) => context.onFinish(listener),
+                },
+              );
+            }
             const fastExecutionContext = context?.pluginSupported
               ? await context.projection(
                   { pluginId: fast.plugin_id, leaseId: fast.lease_id, taskId: fast.task_id, environmentId: fast.environment_id },
@@ -843,42 +868,32 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
                 projectIds: [...operation.projectIds],
                 ...(parsedFast.projectAuthChecked ? {} : { atSubmit: true }),
               };
-              const saved = await db
-                .update(environmentLeases)
-                .set({
-                  metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
-                    runnerTaskProjectAuthValidation: nextValidation,
-                    runnerTaskDispatched: true,
-                    runnerTaskExecutionStopped: false,
-                    runnerTaskSessionRetained: false,
-                    runnerTaskIdentity: targetJson,
-                  })}::jsonb`,
-                  updatedAt: new Date(),
-                })
-                .where(
-                  and(
-                    eq(environmentLeases.id, fast.lease_id),
-                    eq(environmentLeases.companyId, input.companyId),
-                    eq(environmentLeases.heartbeatRunId, fast.run_id),
-                    eq(environmentLeases.providerLeaseId, fast.task_id),
-                    eq(environmentLeases.status, "active"),
-                    isNull(environmentLeases.releasedAt),
-                    sql`(${environmentLeases.provider} like 'plugin:%' or ${environmentLeases.metadata}->>'driver' = 'plugin') and coalesce(${environmentLeases.metadata}->>'runnerTaskRetiring', 'false') <> 'true'`,
-                  ),
-                )
-                .returning({ id: environmentLeases.id });
-              if (saved.length !== 1) throw new Error("Plugin Runner project validation lease expired");
-              if (context instanceof NativeExecutionContext) {
-                noteWarmPreparedLeaseIdentitySynced(
-                  db,
-                  { companyId: input.companyId, leaseId: fast.lease_id, runId: fast.run_id, taskId: fast.task_id },
-                  targetJson,
-                  {
-                    signal: context.signal,
-                    isActive: () => context.active,
-                    onFinish: (listener) => context.onFinish(listener),
-                  },
-                );
+              if (!matchesProjectAuthValidation(fastMeta.runnerTaskProjectAuthValidation, nextValidation)) {
+                const saved = await db
+                  .update(environmentLeases)
+                  .set({
+                    metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
+                      runnerTaskProjectAuthValidation: nextValidation,
+                      runnerTaskDispatched: true,
+                      runnerTaskExecutionStopped: false,
+                      runnerTaskSessionRetained: false,
+                      runnerTaskIdentity: targetJson,
+                    })}::jsonb`,
+                    updatedAt: new Date(),
+                  })
+                  .where(
+                    and(
+                      eq(environmentLeases.id, fast.lease_id),
+                      eq(environmentLeases.companyId, input.companyId),
+                      eq(environmentLeases.heartbeatRunId, fast.run_id),
+                      eq(environmentLeases.providerLeaseId, fast.task_id),
+                      eq(environmentLeases.status, "active"),
+                      isNull(environmentLeases.releasedAt),
+                      sql`(${environmentLeases.provider} like 'plugin:%' or ${environmentLeases.metadata}->>'driver' = 'plugin') and coalesce(${environmentLeases.metadata}->>'runnerTaskRetiring', 'false') <> 'true'`,
+                    ),
+                  )
+                  .returning({ id: environmentLeases.id });
+                if (saved.length !== 1) throw new Error("Plugin Runner project validation lease expired");
               }
               return parsedFast;
             }
@@ -1610,6 +1625,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     if (marked.length !== 1) throw new Error("Plugin warm task attachment lost authority");
   }
   async function recordTaskStop(result: Extract<ReturnType<typeof parseEnvironmentTaskResult>, {kind:"status" | "copilot_metadata"}>) {
+    clearWarmPreparedLeaseIdentitySynced(db, { companyId: input.companyId, leaseId: lease.id });
     const receipt = result.kind === "status" && result.executionStopped === true
       ? remoteTerminationReceipt(lease, { providerLeaseId: taskId, state: "stopped" })
       : undefined;
@@ -1916,6 +1932,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       await recordTaskStop(parsed);
     }
     if (operation.kind === "release" || operation.kind === "resume") {
+      clearWarmPreparedLeaseIdentitySynced(db, { companyId: input.companyId, leaseId: lease.id });
       await recordRetainedPluginTaskTransition(db, {
         companyId: input.companyId,
         lease,
