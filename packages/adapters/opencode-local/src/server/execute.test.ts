@@ -40,6 +40,7 @@ describe("OpenCode local skill injection", () => {
   beforeEach(async () => {
     configHome = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-test-config-"));
     vi.stubEnv("XDG_CONFIG_HOME", configHome);
+    vi.stubEnv("OPENCODE_CONFIG_DIR", "");
   });
 
   afterEach(async () => {
@@ -211,6 +212,75 @@ describe("OpenCode local skill injection", () => {
     } finally {
       if (previousHome === undefined) delete process.env.HOME;
       else process.env.HOME = previousHome;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("injects runtime skills into OPENCODE_CONFIG_DIR instead of the Claude skills home", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-config-dir-"));
+    const configuredHome = path.join(root, "configured-home");
+    const configDir = path.join(root, "opencode-config");
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "opencode");
+    const skillSource = await createSkillDir(path.join(root, "runtime-skills"), "paperclip");
+    await fs.mkdir(workspace, { recursive: true });
+    await fs.writeFile(commandPath, "#!/bin/sh\nexit 0\n", "utf8");
+    await fs.chmod(commandPath, 0o755);
+
+    runProcessMock.mockReset();
+    runProcessMock.mockResolvedValueOnce(probeResult({
+      stdout: JSON.stringify({
+        type: "text",
+        sessionID: "session-config-dir",
+        part: { text: "done" },
+      }),
+    }));
+
+    try {
+      const result = await execute({
+        runId: "run-config-dir",
+        agent: {
+          id: "agent-1",
+          companyId: "company-1",
+          name: "OpenCode Coder",
+          adapterType: "opencode_local",
+          adapterConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          model: "openai/gpt-5",
+          env: {
+            HOME: configuredHome,
+            OPENCODE_CONFIG_DIR: configDir,
+            OPENCODE_ALLOW_ALL_MODELS: "1",
+          },
+          paperclipRuntimeSkills: [{
+            key: "paperclipai/paperclip/paperclip",
+            runtimeName: "paperclip",
+            source: skillSource,
+          }],
+          promptTemplate: "Follow the paperclip heartbeat.",
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async () => {},
+      });
+
+      expect(result.exitCode).toBe(0);
+      const installedSkill = path.join(configDir, "skills", "paperclip");
+      expect((await fs.lstat(installedSkill)).isSymbolicLink()).toBe(true);
+      expect(await fs.realpath(installedSkill)).toBe(await fs.realpath(skillSource));
+      await expect(fs.lstat(path.join(configuredHome, ".claude"))).rejects.toThrow();
+      const childEnv = (runProcessMock.mock.calls[0]?.[4] as { env?: Record<string, string> } | undefined)?.env;
+      expect(childEnv?.OPENCODE_CONFIG_DIR).toBe(configDir);
+    } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
   });

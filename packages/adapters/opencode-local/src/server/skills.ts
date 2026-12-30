@@ -19,15 +19,44 @@ function asString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
+function readConfigEnv(config: Record<string, unknown>): Record<string, unknown> {
+  return typeof config.env === "object" && config.env !== null && !Array.isArray(config.env)
+    ? (config.env as Record<string, unknown>)
+    : {};
+}
+
+function resolveOpenCodeConfigDir(config: Record<string, unknown>): string | null {
+  const configDir =
+    asString(readConfigEnv(config).OPENCODE_CONFIG_DIR) ?? asString(process.env.OPENCODE_CONFIG_DIR);
+  return configDir ? path.resolve(configDir) : null;
+}
+
 export function resolveOpenCodeSkillsHome(config: Record<string, unknown>) {
-  const env =
-    typeof config.env === "object" && config.env !== null && !Array.isArray(config.env)
-      ? (config.env as Record<string, unknown>)
-      : {};
-  const configuredHome = asString(env.HOME);
+  const configDir = resolveOpenCodeConfigDir(config);
+  if (configDir) return path.join(configDir, "skills");
+  const configuredHome = asString(readConfigEnv(config).HOME);
   const home = configuredHome ? path.resolve(configuredHome) : os.homedir();
   return path.join(home, ".claude", "skills");
 }
+
+const SHARED_CLAUDE_SKILLS_HOME_LABELS = {
+  locationLabel: "~/.claude/skills",
+  installedDetail: "Installed in the shared Claude/OpenCode skills home.",
+  missingDetail: "Configured but not currently linked into the shared Claude/OpenCode skills home.",
+  externalConflictDetail: "Skill name is occupied by an external installation in the shared skills home.",
+  externalDetail: "Installed outside Paperclip management in the shared skills home.",
+  warnings: [
+    "OpenCode currently uses the shared Claude skills home (~/.claude/skills).",
+  ],
+};
+
+const CONFIG_DIR_SKILLS_HOME_LABELS = {
+  locationLabel: "$OPENCODE_CONFIG_DIR/skills",
+  installedDetail: "Installed in the OpenCode config directory skills home.",
+  missingDetail: "Configured but not currently linked into the OpenCode config directory skills home.",
+  externalConflictDetail: "Skill name is occupied by an external installation in the OpenCode config directory.",
+  externalDetail: "Installed outside Paperclip management in the OpenCode config directory.",
+};
 
 async function buildOpenCodeSkillSnapshot(config: Record<string, unknown>): Promise<AdapterSkillSnapshot> {
   const availableEntries = await readPaperclipRuntimeSkillEntries(config, __moduleDir);
@@ -40,14 +69,7 @@ async function buildOpenCodeSkillSnapshot(config: Record<string, unknown>): Prom
     desiredSkills,
     installed,
     skillsHome,
-    locationLabel: "~/.claude/skills",
-    installedDetail: "Installed in the shared Claude/OpenCode skills home.",
-    missingDetail: "Configured but not currently linked into the shared Claude/OpenCode skills home.",
-    externalConflictDetail: "Skill name is occupied by an external installation in the shared skills home.",
-    externalDetail: "Installed outside Paperclip management in the shared skills home.",
-    warnings: [
-      "OpenCode currently uses the shared Claude skills home (~/.claude/skills).",
-    ],
+    ...(resolveOpenCodeConfigDir(config) ? CONFIG_DIR_SKILLS_HOME_LABELS : SHARED_CLAUDE_SKILLS_HOME_LABELS),
   });
 }
 
