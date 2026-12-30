@@ -15,6 +15,7 @@ import {
   isAwsAgentCoreRuntimeAgentConfig,
   isProviderApiPlacementAgent,
 } from "@paperclipai/shared";
+import { forbidden } from "../errors.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { awsAgentCoreRoutes } from "../routes/aws-agentcore.js";
 import { foundryMcpRoutes } from "../routes/foundry-mcp.js";
@@ -28,6 +29,7 @@ import { resolvePaperclipRunnerProviderProfile } from "../services/native-runtim
 
 const logActivityMock = vi.fn();
 const listConnectionsMock = vi.fn();
+const authorizeConnectionMock = vi.fn();
 const resolveConnectionMock = vi.fn();
 
 vi.mock("../services/activity-log.js", () => ({
@@ -42,10 +44,21 @@ vi.mock("../services/aws-agentcore/connection-resolver.js", async (importOrigina
     ...actual,
     listCompanyAwsAgentCoreConnections: (...args: unknown[]) =>
       listConnectionsMock(...args),
+    authorizeCompanyAwsAgentCoreConnection: (...args: unknown[]) =>
+      authorizeConnectionMock(...args),
     resolveCompanyAwsAgentCoreConnection: (...args: unknown[]) =>
       resolveConnectionMock(...args),
   };
 });
+
+const signConnectionTokenMock = vi.fn(
+  async ({ connectionId }: { connectionId: string }) => ({
+    token: `jwt-for-${connectionId}`,
+    expiresAt: "2099-01-01T00:00:00.000Z",
+    issuer:
+      "https://paperclip.example.com/oidc/companies/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  }),
+);
 
 vi.mock("../services/workload-identity.js", async (importOriginal) => {
   const actual = await importOriginal<
@@ -61,11 +74,7 @@ vi.mock("../services/workload-identity.js", async (importOriginal) => {
       `${origin}/oidc/companies/${companyId}`,
     workloadIdentityService: () => ({
       ensureActiveKey: vi.fn(async () => undefined),
-      signConnectionToken: vi.fn(async ({ connectionId }: { connectionId: string }) => ({
-        token: `jwt-for-${connectionId}`,
-        expiresAt: "2099-01-01T00:00:00.000Z",
-        issuer: "https://paperclip.example.com/oidc/companies/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-      })),
+      signConnectionToken: signConnectionTokenMock,
     }),
   };
 });
@@ -330,7 +339,10 @@ describe("AWS Bedrock & AgentCore routes, experimental gates, ProviderApiPlaceme
   });
 
   it("generates Workload Identity OIDC CloudFormation role setup bound to connection:<connectionId>", async () => {
-    const { app } = buildApp(adminActor, { enableAwsAgentcore: true });
+    const { app } = buildApp(adminActor, {
+      enableAwsAgentcore: true,
+      hasExistingConnection: false,
+    });
     const preallocatedId = randomUUID();
     const res = await request(app)
       .post(`/api/companies/${COMPANY_A}/aws-agentcore/connections/role-setup`)
@@ -347,6 +359,44 @@ describe("AWS Bedrock & AgentCore routes, experimental gates, ProviderApiPlaceme
       `connection:${preallocatedId}`,
     );
     expect(res.body.agentSetupPrompt).toContain(preallocatedId);
+  });
+
+  it("blocks config preflight from assuming an existing connection's OIDC role without grant authorization", async () => {
+    const fetchMock = vi.fn();
+    authorizeConnectionMock.mockRejectedValueOnce(
+      forbidden(
+        "This AWS Bedrock & AgentCore connection is not shared with the acting user.",
+      ),
+    );
+    const { app } = buildApp(adminActor, {
+      enableAwsAgentcore: true,
+      hasExistingConnection: true,
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const denied = await request(app)
+      .post(`/api/companies/${COMPANY_A}/aws-agentcore/connections/preflight`)
+      .send({
+        connectionId: CONN_ID,
+        config: {
+          region: "us-east-1",
+          authMode: "iam_role_oidc",
+          roleArn: "arn:aws:iam::123456789012:role/victim-role",
+        },
+      });
+
+    expect(denied.status).toBe(403);
+    expect(authorizeConnectionMock).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        companyId: COMPANY_A,
+        connectionId: CONN_ID,
+        userId: "user-1",
+        allowInactiveForConfiguration: true,
+      }),
+    );
+    expect(signConnectionTokenMock).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("distinguishes C2 hired AgentCore Runtime (ProviderApiPlacement) from C1 InvokeHarness profiles", () => {

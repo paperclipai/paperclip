@@ -1,18 +1,20 @@
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { Router, type Request } from "express";
 import { z } from "zod";
-import type { Db } from "@paperclipai/db";
+import { toolConnections, type Db } from "@paperclipai/db";
 import {
   awsAgentCorePreflightRequestSchema,
   awsAgentCoreRoleSetupRequestSchema,
   buildAwsAgentCoreConsoleUrl,
 } from "@paperclipai/shared";
-import { forbidden, unprocessable } from "../errors.js";
+import { forbidden, notFound, unprocessable } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { logActivity } from "../services/activity-log.js";
 import {
   AwsAgentCoreClient,
   AwsAgentCoreClientError,
+  authorizeCompanyAwsAgentCoreConnection,
   buildAwsAgentCoreRoleSetup,
   listCompanyAwsAgentCoreConnections,
   resolveCompanyAwsAgentCoreConnection,
@@ -182,6 +184,26 @@ export function awsAgentCoreRoutes(
       }
 
       const body = awsAgentCoreRoleSetupRequestSchema.parse(req.body);
+      const [existingRoleSetupConn] = await db
+        .select({
+          id: toolConnections.id,
+          companyId: toolConnections.companyId,
+        })
+        .from(toolConnections)
+        .where(eq(toolConnections.id, body.connectionId))
+        .limit(1);
+      if (existingRoleSetupConn) {
+        if (existingRoleSetupConn.companyId !== companyId) {
+          throw notFound("AWS Bedrock & AgentCore connection not found");
+        }
+        await authorizeCompanyAwsAgentCoreConnection(db, {
+          companyId,
+          connectionId: body.connectionId,
+          userId,
+          agentId: req.actor.type === "agent" ? req.actor.agentId : null,
+          allowInactiveForConfiguration: true,
+        });
+      }
       // Ensure the company's OIDC signing key is published before AWS IAM fetches
       // `/.well-known/openid-configuration` and `/jwks.json`.
       await identitySvc.ensureActiveKey(companyId);
@@ -235,6 +257,7 @@ export function awsAgentCoreRoutes(
           companyId,
           connectionId: body.connectionId,
           userId,
+          agentId: req.actor.type === "agent" ? req.actor.agentId : null,
           clientOptions,
         });
         client = resolved.client;
@@ -242,6 +265,30 @@ export function awsAgentCoreRoutes(
         issuerForResult = resolved.config.workloadIdentityIssuer;
       } else {
         const preflightConnectionId = body.connectionId ?? randomUUID();
+        const [existingConnectionRow] = body.connectionId
+          ? await db
+              .select({
+                id: toolConnections.id,
+                companyId: toolConnections.companyId,
+              })
+              .from(toolConnections)
+              .where(eq(toolConnections.id, body.connectionId))
+              .limit(1)
+          : [];
+        if (existingConnectionRow) {
+          if (existingConnectionRow.companyId !== companyId) {
+            throw notFound("AWS Bedrock & AgentCore connection not found");
+          }
+          await authorizeCompanyAwsAgentCoreConnection(db, {
+            companyId,
+            connectionId: preflightConnectionId,
+            userId,
+            agentId: req.actor.type === "agent" ? req.actor.agentId : null,
+            allowInactiveForConfiguration: true,
+          });
+          entityId = existingConnectionRow.id;
+        }
+        const allowUnsavedPreflight = !existingConnectionRow;
         if (body.config.authMode === "iam_role_oidc") {
           const origin = workloadIdentityIssuerOrigin();
           if (origin.available) {
@@ -260,7 +307,7 @@ export function awsAgentCoreRoutes(
             {
               companyId,
               connectionId: preflightConnectionId,
-              allowUnsavedPreflight: true,
+              allowUnsavedPreflight,
               signConnectionToken: (signInput) =>
                 identitySvc.signConnectionToken(signInput),
             },
@@ -330,6 +377,7 @@ export function awsAgentCoreRoutes(
         companyId,
         connectionId,
         userId,
+        agentId: req.actor.type === "agent" ? req.actor.agentId : null,
         clientOptions,
       });
 
@@ -377,6 +425,7 @@ export function awsAgentCoreRoutes(
         companyId,
         connectionId,
         userId,
+        agentId: req.actor.type === "agent" ? req.actor.agentId : null,
         clientOptions,
       });
 

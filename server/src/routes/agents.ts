@@ -2286,6 +2286,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
         profile.managedProfileId,
       );
     } else if (profile.provider === "aws_agentcore" && profile.backend === "aws_agentcore_runtime_api") {
+      if ((await instanceSettings.getExperimental()).enableAwsAgentcore !== true) {
+        throw unprocessable(
+          "AWS Bedrock & AgentCore is experimental and disabled on this instance.",
+          { code: "paperclip_runner_aws_agentcore_disabled" },
+        );
+      }
       const req = foundryAccess?.req;
       const userId = req ? responsibleUserForAiRequest(req) : null;
       const mayInstall = Boolean(foundryAccess?.newAgent || foundryAccess?.allowInstall);
@@ -6897,7 +6903,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
         isAwsAgentCoreRuntimeAgentConfig(existingAdapterConfig);
       if (!changingAdapterType && requestedAdapterType === "paperclip_runner" && (
         rawEffectiveAdapterConfig.provider === "claude_duet" ||
-        nextIsAwsRuntime !== prevIsAwsRuntime ||
+        nextIsAwsRuntime ||
+        prevIsAwsRuntime ||
         (rawEffectiveAdapterConfig.provider !== existingRunnerProvider &&
           (["openai_dot", "muse", "azure_foundry"].includes(String(rawEffectiveAdapterConfig.provider)) || ["openai_dot", "muse", "azure_foundry"].includes(String(existingRunnerProvider)))))) {
         await assertSelectableAdapterType(requestedAdapterType, rawEffectiveAdapterConfig, existing.companyId);

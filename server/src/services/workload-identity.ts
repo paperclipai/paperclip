@@ -7,7 +7,7 @@ import {
   toolConnections,
   type Db,
 } from "@paperclipai/db";
-import { conflict, notFound, unprocessable } from "../errors.js";
+import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity, type LogActivityInput } from "./activity-log.js";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
@@ -268,10 +268,18 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date } = 
           code: "workload_identity_issuer_changed",
         });
       }
-      const [connection] = await db.select({ status: toolConnections.status, enabled: toolConnections.enabled })
-        .from(toolConnections).where(and(
-          eq(toolConnections.id, input.connectionId), eq(toolConnections.companyId, input.companyId),
-        ));
+      const [connection] = await db.select({
+        companyId: toolConnections.companyId,
+        status: toolConnections.status,
+        enabled: toolConnections.enabled,
+      })
+        .from(toolConnections).where(eq(toolConnections.id, input.connectionId));
+      if (connection && connection.companyId !== input.companyId) {
+        throw notFound("Connection not found");
+      }
+      if (connection && input.allowUnsavedPreflight) {
+        throw forbidden("Saved connections must be authorized before signing workload identity tokens.");
+      }
       if (!connection && !input.allowUnsavedPreflight) {
         throw notFound("Connection not found");
       }

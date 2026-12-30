@@ -63,6 +63,13 @@ export interface AuthorizeAwsAgentCoreConnectionInput {
   allowUninstalledPersonal?: boolean;
   allowUninstalledShared?: boolean;
   allowSystemSharedWithoutUser?: boolean;
+  /**
+   * When true, permits authorizing a draft or unhealthy saved connection for
+   * configuration preflight/edit checks by an actor who already owns or is in
+   * the audience of its grant, while still rejecting revoked/expired grants
+   * and unauthorized users or agents.
+   */
+  allowInactiveForConfiguration?: boolean;
   persistedEnvironmentBinding?: {
     allowBoundOrganizationGrant: boolean;
     boundByUserId?: string | null;
@@ -327,13 +334,23 @@ export async function authorizeCompanyAwsAgentCoreConnection(
     );
   }
 
-  const activeRows = visibleRows.filter(
-    (candidate) =>
+  const activeRows = visibleRows.filter((candidate) => {
+    if (input.allowInactiveForConfiguration) {
+      return (
+        candidate.grant.status !== "revoked" &&
+        candidate.grant.status !== "expired" &&
+        (candidate.connection.status === "draft" ||
+          (candidate.connection.status === "active" &&
+            candidate.connection.enabled))
+      );
+    }
+    return (
       candidate.grant.status === "active" &&
       candidate.connection.enabled &&
       candidate.connection.status === "active" &&
-      candidate.connection.healthStatus === "ok",
-  );
+      candidate.connection.healthStatus === "ok"
+    );
+  });
   const selected = activeRows[0];
   if (!selected) {
     throw unprocessable(
@@ -345,7 +362,7 @@ export async function authorizeCompanyAwsAgentCoreConnection(
   const credentialRef = selected.grant.credentialSecretRefs?.find(
     (ref) => ref.configPath === "ai.credential" && Boolean(ref.secretId),
   );
-  if (!credentialRef) {
+  if (!credentialRef && !input.allowInactiveForConfiguration) {
     throw unprocessable(
       "Reconnect this AWS Bedrock & AgentCore connection to restore its credential.",
       { code: "aws_agentcore_credential_missing" },
