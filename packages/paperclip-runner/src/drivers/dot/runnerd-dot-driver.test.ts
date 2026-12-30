@@ -10,6 +10,7 @@ import { describeRunnerdNativeSessionBackend } from "../../backends/codex-native
 import { createNativeSessionBackend } from "../../backends/native-backend-factory.js";
 import * as controlPlane from "../../control-plane/durable-prp-control-plane.js";
 import { externalOperationDigest, type ExternalProviderOperation } from "../../contracts/external-provider.js";
+import type { PrpEvent } from "../../protocol/replay-contract.js";
 import { buildNativeModelEnvelope, parseNativeExecutionInput, type NativeExecutionInputV6 } from "../../contracts/native-execution.js";
 import { NATIVE_RUNTIME_ASSET_SCHEMA, PAPERCLIP_EXECUTION_PROMPT, PAPERCLIP_EXECUTION_PROMPT_REVISION,
   nativeRuntimePromptDigest, canonicalNativeRuntimeContextDigest } from "../../contracts/runtime-context.js";
@@ -154,7 +155,7 @@ it.each([
   let spawned: { pid: number; processGroupId: number | null; startedAt: string } | undefined;
   let calls = 0;
   const settlements = new Map<string, unknown>();
-  const dispatches: unknown[] = [];
+  const dispatches: PrpEvent[] = [];
   let controllerPort = 0;
   const emptyController = launch.endsWith("empty controller");
   const legacy = launch.includes("legacy");
@@ -228,11 +229,17 @@ Authorization: Bearer synthetic-provider-secret
 Current request: Read the synthetic counter.`;
     await session.startTurn({ message: { role: "user", text: prompt } });
     await vi.waitFor(() => expect(dispatches).toHaveLength(1));
-    const offeredText = (dispatches[0] as { payload: { text: string } }).payload.text;
+    const offer = dispatches[0]!;
+    expect(offer.payload.binding).toEqual({
+      companyId: input.binding.companyId, agentId: input.binding.agentId, bindingId: input.provider.binding.bindingId,
+      bindingGeneration: 1, runId: options.identity.runId, normalizedSessionId: options.identity.normalizedSessionId,
+      turnId: options.identity.turnId, assignmentRevision: 1,
+    });
+    const offeredText = String(offer.payload.text);
     expect(offeredText.endsWith("Authorization: Bearer [REDACTED]\nCurrent request: Read the synthetic counter.")).toBe(true);
     expect(offeredText).not.toContain("synthetic-provider-secret");
     if (input.provider.kind === "claude_duet") {
-      const instructions = (dispatches[0] as { payload: { instructions: string } }).payload.instructions;
+      const instructions = String(offer.payload.instructions);
       expect(instructions).toContain("Use only the synthetic counter.");
       expect(instructions).toContain("paperclip_duet_tool");
       expect(instructions).toContain("paperclip_duet_finish");
@@ -290,15 +297,22 @@ Current request: Read the synthetic counter.`;
     }
     await send!(call);
     expect(calls).toBe(1);
-    expect(dispatches).toHaveLength(1);
+    expect(dispatches).toEqual([offer]);
     await session.interrupt!({ reason: "Synthetic test complete" });
+    await vi.waitFor(() => expect(dispatches).toHaveLength(2));
+    const revocation = dispatches[1]!;
+    expect(revocation.payload).toEqual({
+      binding: offer.payload.binding, kind: "authority_revoked", externalStopConfirmed: false,
+    });
+    expect(revocation.sourceEventId).not.toBe(offer.sourceEventId);
     await session.close({ reason: "Synthetic test complete" });
     await rm(join(runnerState, "dot-provider-state.json"));
     expect(await recoveredDriver.recoverSession(snapshot, { signal: new AbortController().signal })).toMatchObject({
       recovered: false, reason: `${codec.displayName} bridge checkpoint missing; external work requires reconciliation`,
     });
     expect(startupCommands()).toEqual([...initialStartup, ...initialStartup]);
-    expect(dispatches).toHaveLength(1);
+    expect(dispatches).toEqual([offer, revocation]);
+    expect(calls).toBe(1);
   } finally {
     commandSpy.mockRestore();
     await session?.close({ reason: "Test cleanup", force: true }).catch(() => {});
