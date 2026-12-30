@@ -643,6 +643,10 @@ describe("company portability", () => {
     expect(extension).not.toContain("budgetMonthlyCents: 0");
     expect(exported.warnings).toContain("Agent claudecoder command /Users/dotta/.local/bin/claude was omitted from export because it is system-dependent.");
     expect(exported.warnings).toContain("Agent claudecoder PATH override was omitted from export because it is system-dependent.");
+    expect(exported.warnings.filter((warning) => warning.includes(" secret "))).toEqual([
+      "Agent claudecoder secret ANTHROPIC_API_KEY was omitted from export. Provide it again after import.",
+      "Agent claudecoder secret GH_TOKEN was omitted from export. Provide it again after import.",
+    ]);
   });
 
   it("exports saved instructions for an agent whose managed files still need migration", async () => {
@@ -2438,6 +2442,11 @@ describe("company portability", () => {
             secretId: "11111111-1111-1111-1111-111111111111",
             version: "latest",
           },
+          LEGACY_PASSWORD: "/legacy-password-value",
+          EMPTY_TOKEN: {
+            type: "plain",
+            value: "",
+          },
         },
         executionWorkspacePolicy: null,
         workspaces: [],
@@ -2454,7 +2463,13 @@ describe("company portability", () => {
       },
     });
 
+    expect(exported.warnings).toEqual([
+      "Project launch secret OPENAI_API_KEY was omitted from export. Provide it again after import.",
+      "Project launch secret GITHUB_TOKEN was omitted from export. Provide it again after import.",
+      "Project launch secret LEGACY_PASSWORD was omitted from export. Provide it again after import.",
+    ]);
     const extension = asTextFile(exported.files[".paperclip.yaml"]);
+    expect(extension).not.toContain("legacy-password-value");
     expect(extension).toContain("OPENAI_API_KEY:");
     expect(extension).toContain("DOCS_MODE:");
     expect(extension).toContain("GITHUB_TOKEN:");
