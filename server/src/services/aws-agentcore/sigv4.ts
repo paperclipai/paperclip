@@ -184,6 +184,10 @@ const MAX_EVENTSTREAM_FRAME_BYTES = 16 * 1024 * 1024;
 export class AwsEventStreamDecoder {
   private buffer: Buffer = Buffer.alloc(0);
 
+  hasBufferedBytes(): boolean {
+    return this.buffer.length > 0;
+  }
+
   push(chunk: Uint8Array | Buffer): AwsEventStreamFrame[] {
     const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     this.buffer =

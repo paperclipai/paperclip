@@ -754,6 +754,29 @@ describe("AWS Bedrock & AgentCore core services — SigV4, EventStream, STS cach
         }
 
         if (urlStr.endsWith("/converse-stream")) {
+          const msgs = (parsed.messages as Array<{ content?: Array<{ text?: string }> }>) ?? [];
+          const promptText = msgs[0]?.content?.[0]?.text ?? "";
+          if (promptText.includes("TRUNCATE_BEFORE_STOP")) {
+            const partialFrames = Buffer.concat([
+              encodeAwsEventStreamFrame(
+                { ":message-type": "event", ":event-type": "messageStart" },
+                Buffer.from(JSON.stringify({ role: "assistant" })),
+              ),
+              encodeAwsEventStreamFrame(
+                { ":message-type": "event", ":event-type": "contentBlockDelta" },
+                Buffer.from(
+                  JSON.stringify({
+                    contentBlockIndex: 0,
+                    delta: { text: "Half answer..." },
+                  }),
+                ),
+              ),
+            ]);
+            return new Response(partialFrames, {
+              status: 200,
+              headers: { "content-type": "application/vnd.amazon.eventstream" },
+            });
+          }
           const frames = Buffer.concat([
             encodeAwsEventStreamFrame(
               { ":message-type": "event", ":event-type": "messageStart" },
@@ -968,6 +991,45 @@ describe("AWS Bedrock & AgentCore core services — SigV4, EventStream, STS cach
         }),
       });
       expect(remoteImageRes.status).toBe(400);
+
+      // 5. ConverseStream ending before messageStop emits stream failure instead of [DONE] / response.completed
+      const truncatedChatRes = await fetch(`${proxy.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${proxy.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "us.amazon.nova-2-lite-v1:0",
+          stream: true,
+          messages: [{ role: "user", content: "TRUNCATE_BEFORE_STOP" }],
+        }),
+      });
+      expect(truncatedChatRes.status).toBe(200);
+      const truncatedChatSse = await truncatedChatRes.text();
+      expect(truncatedChatSse).toContain('"content":"Half answer..."');
+      expect(truncatedChatSse).toContain("event: error");
+      expect(truncatedChatSse).toContain("stream_interrupted");
+      expect(truncatedChatSse).not.toContain("data: [DONE]");
+      expect(truncatedChatSse).not.toContain('"finish_reason":"stop"');
+
+      const truncatedResponsesRes = await fetch(`${proxy.baseUrl}/responses`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${proxy.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "us.amazon.nova-2-lite-v1:0",
+          stream: true,
+          input: "TRUNCATE_BEFORE_STOP",
+        }),
+      });
+      expect(truncatedResponsesRes.status).toBe(200);
+      const truncatedResponsesSse = await truncatedResponsesRes.text();
+      expect(truncatedResponsesSse).toContain("Half answer...");
+      expect(truncatedResponsesSse).toContain("event: response.failed");
+      expect(truncatedResponsesSse).not.toContain("event: response.completed");
     } finally {
       await proxy.release();
     }

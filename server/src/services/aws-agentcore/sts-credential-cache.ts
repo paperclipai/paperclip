@@ -1143,18 +1143,35 @@ async function forwardAnthropicMessagesToBedrock(input: {
     return;
   }
 
+  const reader = upstreamRes.body?.getReader();
+  if (!reader) {
+    input.res.off("close", onClose);
+    writeJsonProxyError(
+      input.res,
+      502,
+      "Amazon Bedrock returned an empty Anthropic stream body.",
+    );
+    return;
+  }
+
   input.res.writeHead(200, {
     "Content-Type": "text/event-stream; charset=utf-8",
     "Cache-Control": "no-store",
   });
 
-  const reader = upstreamRes.body?.getReader();
-  if (!reader) {
-    input.res.off("close", onClose);
-    input.res.end();
-    return;
-  }
   const decoder = new AwsEventStreamDecoder();
+  let sawMessageStop = false;
+  let sawErrorEvent = false;
+  const emitAnthropicErrorOnce = (type: string, message: string) => {
+    if (sawErrorEvent || input.res.destroyed) return;
+    sawErrorEvent = true;
+    input.res.write(
+      `event: error\ndata: ${JSON.stringify({
+        type: "error",
+        error: { type, message },
+      })}\n\n`,
+    );
+  };
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -1163,10 +1180,11 @@ async function forwardAnthropicMessagesToBedrock(input: {
       for (const frame of decoder.push(value)) {
         if (frame.headers[":message-type"] === "exception") {
           const errPayload = frame.payload.toString("utf8");
-          input.res.write(
-            `event: error\ndata: ${JSON.stringify({ type: "error", error: { type: frame.headers[":exception-type"] ?? "api_error", message: errPayload } })}\n\n`,
+          emitAnthropicErrorOnce(
+            frame.headers[":exception-type"] ?? "api_error",
+            errPayload || "Amazon Bedrock Anthropic stream exception.",
           );
-          continue;
+          break;
         }
         if (frame.headers[":event-type"] === "chunk") {
           const wrapper = JSON.parse(frame.payload.toString("utf8")) as {
@@ -1179,13 +1197,34 @@ async function forwardAnthropicMessagesToBedrock(input: {
             const inner = JSON.parse(innerJson) as { type?: string };
             const eventName =
               typeof inner.type === "string" ? inner.type : "message";
+            if (eventName === "message_stop") {
+              sawMessageStop = true;
+            } else if (eventName === "error") {
+              sawErrorEvent = true;
+            }
             input.res.write(`event: ${eventName}\ndata: ${innerJson}\n\n`);
           }
         }
       }
+      if (sawErrorEvent) break;
     }
-  } catch {
-    // Stream closed or malformed eventstream frame.
+    if (
+      !input.res.destroyed &&
+      !sawErrorEvent &&
+      (!sawMessageStop || decoder.hasBufferedBytes())
+    ) {
+      emitAnthropicErrorOnce(
+        "api_error",
+        "Amazon Bedrock Anthropic stream ended before terminal message_stop event.",
+      );
+    }
+  } catch (err) {
+    emitAnthropicErrorOnce(
+      "api_error",
+      err instanceof Error && err.message
+        ? err.message
+        : "Amazon Bedrock Anthropic stream terminated unexpectedly.",
+    );
   } finally {
     input.res.off("close", onClose);
     await reader.cancel().catch(() => {});
@@ -1783,21 +1822,29 @@ async function forwardOpenAiToBedrockConverse(input: {
   const createdUnix = Math.floor(Date.now() / 1000);
 
   if (stream) {
+    const reader = upstreamRes.body?.getReader();
+    if (!reader) {
+      input.res.off("close", onClose);
+      writeJsonProxyError(
+        input.res,
+        502,
+        "Amazon Bedrock returned an empty ConverseStream body.",
+      );
+      return;
+    }
+
     input.res.writeHead(200, {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-store",
     });
-    const reader = upstreamRes.body?.getReader();
-    if (!reader) {
-      input.res.off("close", onClose);
-      input.res.end();
-      return;
-    }
 
     const decoder = new AwsEventStreamDecoder();
     const messageItemId = `msg_${randomUUID().replace(/-/g, "")}`;
     let replyText = "";
+    let sawMessageStop = false;
     let stopReason: string | undefined;
+    let streamFailure: { type: string; message: string } | null = null;
+    let failureEmitted = false;
     let inputTokens = 0;
     let outputTokens = 0;
     let totalTokens = 0;
@@ -1807,6 +1854,40 @@ async function forwardOpenAiToBedrockConverse(input: {
       { toolCallIndex: number; id: string; name: string; argumentsText: string; outputIndex: number }
     >();
     let nextToolCallIndex = 0;
+
+    const emitConverseStreamFailureOnce = (type: string, message: string) => {
+      if (failureEmitted || input.res.destroyed) return;
+      failureEmitted = true;
+      if (input.endpointKind === "chat") {
+        input.res.write(
+          `event: error\ndata: ${JSON.stringify({
+            type: "error",
+            error: {
+              message,
+              type,
+              code: "stream_interrupted",
+            },
+          })}\n\n`,
+        );
+      } else {
+        input.res.write(
+          `event: response.failed\ndata: ${JSON.stringify({
+            type: "response.failed",
+            response: {
+              id: responseId,
+              object: "response",
+              created_at: createdUnix,
+              status: "failed",
+              model: input.modelId,
+              error: {
+                code: type,
+                message,
+              },
+            },
+          })}\n\n`,
+        );
+      }
+    };
 
     if (input.endpointKind === "responses") {
       input.res.write(
@@ -1846,16 +1927,11 @@ async function forwardOpenAiToBedrockConverse(input: {
         for (const frame of decoder.push(value)) {
           if (frame.headers[":message-type"] === "exception") {
             const errPayload = frame.payload.toString("utf8");
-            input.res.write(
-              `event: error\ndata: ${JSON.stringify({
-                type: "error",
-                error: {
-                  type: frame.headers[":exception-type"] ?? "api_error",
-                  message: errPayload,
-                },
-              })}\n\n`,
-            );
-            continue;
+            streamFailure = {
+              type: frame.headers[":exception-type"] ?? "api_error",
+              message: errPayload || "Amazon Bedrock ConverseStream exception.",
+            };
+            break;
           }
           const eventType = frame.headers[":event-type"];
           if (!eventType || frame.payload.byteLength === 0) continue;
@@ -2031,6 +2107,7 @@ async function forwardOpenAiToBedrockConverse(input: {
           }
 
           if (eventType === "messageStop") {
+            sawMessageStop = true;
             if (typeof payload.stopReason === "string") {
               stopReason = payload.stopReason;
             }
@@ -2058,90 +2135,108 @@ async function forwardOpenAiToBedrockConverse(input: {
             }
           }
         }
+        if (streamFailure) break;
       }
 
       if (!input.res.destroyed) {
-        const orderedTools = [...streamedToolCalls.values()].sort(
-          (a, b) => a.toolCallIndex - b.toolCallIndex,
-        );
-        if (input.endpointKind === "chat") {
-          ensureChatRoleSent();
-          const finishReason = mapBedrockStopReasonToChatFinishReason(
-            stopReason,
-            orderedTools.length > 0,
+        if (streamFailure) {
+          emitConverseStreamFailureOnce(
+            streamFailure.type,
+            streamFailure.message,
           );
-          input.res.write(
-            `data: ${JSON.stringify({
-              id: responseId,
-              object: "chat.completion.chunk",
-              created: createdUnix,
-              model: input.modelId,
-              choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
-              usage: {
-                prompt_tokens: inputTokens,
-                completion_tokens: outputTokens,
-                total_tokens: totalTokens || inputTokens + outputTokens,
-              },
-            })}\n\ndata: [DONE]\n\n`,
+        } else if (!sawMessageStop || decoder.hasBufferedBytes()) {
+          emitConverseStreamFailureOnce(
+            "stream_interrupted",
+            "Amazon Bedrock ConverseStream ended before terminal messageStop event.",
           );
         } else {
-          const outputItems: Array<Record<string, unknown>> = [];
-          if (replyText || orderedTools.length === 0) {
-            outputItems.push({
-              type: "message",
-              id: messageItemId,
-              status: "completed",
-              role: "assistant",
-              content: [{ type: "output_text", text: replyText, annotations: [] }],
-            });
-          }
-          for (const tc of orderedTools) {
-            const finalArgs = tc.argumentsText.trim() || "{}";
+          const orderedTools = [...streamedToolCalls.values()].sort(
+            (a, b) => a.toolCallIndex - b.toolCallIndex,
+          );
+          if (input.endpointKind === "chat") {
+            ensureChatRoleSent();
+            const finishReason = mapBedrockStopReasonToChatFinishReason(
+              stopReason,
+              orderedTools.length > 0,
+            );
             input.res.write(
-              `event: response.output_item.done\ndata: ${JSON.stringify({
-                type: "response.output_item.done",
-                output_index: outputItems.length,
-                item: {
-                  type: "function_call",
-                  id: `fc_${tc.id}`,
-                  call_id: tc.id,
-                  name: tc.name,
-                  arguments: finalArgs,
-                  status: "completed",
+              `data: ${JSON.stringify({
+                id: responseId,
+                object: "chat.completion.chunk",
+                created: createdUnix,
+                model: input.modelId,
+                choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
+                usage: {
+                  prompt_tokens: inputTokens,
+                  completion_tokens: outputTokens,
+                  total_tokens: totalTokens || inputTokens + outputTokens,
+                },
+              })}\n\ndata: [DONE]\n\n`,
+            );
+          } else {
+            const outputItems: Array<Record<string, unknown>> = [];
+            if (replyText || orderedTools.length === 0) {
+              outputItems.push({
+                type: "message",
+                id: messageItemId,
+                status: "completed",
+                role: "assistant",
+                content: [{ type: "output_text", text: replyText, annotations: [] }],
+              });
+            }
+            for (const tc of orderedTools) {
+              const finalArgs = tc.argumentsText.trim() || "{}";
+              input.res.write(
+                `event: response.output_item.done\ndata: ${JSON.stringify({
+                  type: "response.output_item.done",
+                  output_index: outputItems.length,
+                  item: {
+                    type: "function_call",
+                    id: `fc_${tc.id}`,
+                    call_id: tc.id,
+                    name: tc.name,
+                    arguments: finalArgs,
+                    status: "completed",
+                  },
+                })}\n\n`,
+              );
+              outputItems.push({
+                type: "function_call",
+                id: `fc_${tc.id}`,
+                call_id: tc.id,
+                name: tc.name,
+                arguments: finalArgs,
+                status: "completed",
+              });
+            }
+            input.res.write(
+              `event: response.completed\ndata: ${JSON.stringify({
+                type: "response.completed",
+                response: {
+                  id: responseId,
+                  object: "response",
+                  created_at: createdUnix,
+                  status: stopReason === "max_tokens" ? "incomplete" : "completed",
+                  model: input.modelId,
+                  output: outputItems,
+                  usage: {
+                    input_tokens: inputTokens,
+                    output_tokens: outputTokens,
+                    total_tokens: totalTokens || inputTokens + outputTokens,
+                  },
                 },
               })}\n\n`,
             );
-            outputItems.push({
-              type: "function_call",
-              id: `fc_${tc.id}`,
-              call_id: tc.id,
-              name: tc.name,
-              arguments: finalArgs,
-              status: "completed",
-            });
           }
-          input.res.write(
-            `event: response.completed\ndata: ${JSON.stringify({
-              type: "response.completed",
-              response: {
-                id: responseId,
-                object: "response",
-                created_at: createdUnix,
-                status: stopReason === "max_tokens" ? "incomplete" : "completed",
-                model: input.modelId,
-                output: outputItems,
-                usage: {
-                  input_tokens: inputTokens,
-                  output_tokens: outputTokens,
-                  total_tokens: totalTokens || inputTokens + outputTokens,
-                },
-              },
-            })}\n\n`,
-          );
         }
       }
-    } catch {
-      // Stream terminated early or malformed eventstream frame.
+    } catch (err) {
+      emitConverseStreamFailureOnce(
+        "stream_interrupted",
+        err instanceof Error && err.message
+          ? err.message
+          : "Amazon Bedrock ConverseStream terminated unexpectedly.",
+      );
     } finally {
       input.res.off("close", onClose);
       await reader.cancel().catch(() => {});
