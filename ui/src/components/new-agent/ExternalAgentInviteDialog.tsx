@@ -216,15 +216,16 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
   }, gcTime: 0 });
   const b = muse.binding;
   const stopProblem = museStopProblem(b);
+  const pendingPrompt = b?.status === "pairing" && !b.paired && b.credentialState === "pending";
   const canPrepare = !stopProblem && !!invitation && !(muse.state.status === "error") && muse.state.data?.enabled && muse.state.data.canConfigureConnection
-    && !!muse.state.data.publicOrigin && (!b || b.status === "pairing");
+    && !!muse.state.data.publicOrigin && (!b || (b.status === "pairing" && !b.paired));
   useEffect(() => {
     if (canPrepare && muse.state.isFetchedAfterMount && !muse.state.isFetching && !muse.pair.isPending
       && !muse.pairing && !attemptedAutomaticPairing.current) {
       attemptedAutomaticPairing.current = true;
-      muse.repair();
+      if (!b || b.credentialState === "expired") muse.repair();
     }
-  }, [canPrepare, muse.state.isFetchedAfterMount, muse.state.isFetching, muse.pair.isPending, muse.pairing, b?.id, b?.revision]);
+  }, [canPrepare, muse.state.isFetchedAfterMount, muse.state.isFetching, muse.pair.isPending, muse.pairing, b?.id, b?.revision, b?.credentialState]);
   useEffect(() => {
     if (!stopProblem && !(muse.state.status === "error") && b?.paired && b.credentialState === "active" && b.receiverDetected && !b.backgroundReplyVerified && !b.challengeExpiresAt
       && muse.state.data?.enabled && muse.state.data.canConfigureConnection
@@ -239,8 +240,7 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
   const pendingApproval = (muse.state.data?.agentStatus ?? invitation?.agent.status) === "pending_approval";
   const busy = create.isPending || muse.pair.isPending || muse.verify.isPending || (!invitation && (resume.isPending && !identity.failed || !identity.settled && !identity.failed))
     || (!!invitation && muse.state.isPending);
-  const promptUnavailable = canPrepare && !!b && !b.paired && b.status === "pairing" && !muse.pairing
-    && attemptedAutomaticPairing.current && !muse.pair.isPending && !muse.state.isFetching;
+  const promptUnavailable = canPrepare && pendingPrompt && muse.state.isFetchedAfterMount && !muse.pairing && !muse.pair.isPending;
   const connection = useMuseConnectionState(muse.state.data, { offline: (muse.state.status === "error"), promptUnavailable });
   const verifyError = muse.verify.error instanceof ApiError && muse.verify.error.status === 409 && b?.challengeExpiresAt
     && Date.parse(b.challengeExpiresAt) > Date.now() ? null : muse.verify.error;
@@ -258,6 +258,7 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
     onClose={() => { if (connection.ready) { clearMuseInvitationDraft(companyId, identity.userId); void cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) }); } onClose(); }}
     onCopied={() => { void muse.state.refetch(); }}
     onRetry={() => { if (identity.failed) { void cache.invalidateQueries({ queryKey: queryKeys.auth.session }); return; } if ((resume.status === "error")) { void resume.refetch(); return; } if (missingPublicOrigin) { void muse.state.refetch(); return; } if (create.error && !invitation) { create.mutate(draft); return; }
+      if (pendingPrompt) { muse.pair.reset(); void muse.state.refetch(); return; }
       if (stopProblem || muse.state.status === "error") { void muse.state.refetch(); return; } if (b?.paired) muse.verify.mutate(b); else muse.repair(); }}
     onNewPrompt={() => muse.repair()} />;
 }
