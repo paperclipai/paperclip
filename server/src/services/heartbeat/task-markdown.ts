@@ -1,6 +1,7 @@
 import type { AskUserQuestionsResult } from "@paperclipai/shared";
 import { REQUIRED_QUALITY_REVIEW_GUIDANCE, requiredQualityReview } from "../required-quality-review.js";
-import { renderAgentChatDirective, COORDINATOR_CHAT_HANDOFF_DIRECTIVE, RESPONSIBILITIES_CHAT_DIRECTIVE, RESPONSIBILITIES_OFF_CHAT_DIRECTIVE } from "../agent-conversations.js";
+import { renderAgentChatDirective, COORDINATOR_CHAT_HANDOFF_DIRECTIVE, RESPONSIBILITIES_CHAT_DIRECTIVE } from "../agent-conversations.js";
+import { responsibilitiesOffGuidance } from "../responsibilities-disabled.js";
 import { publicChatTaskUrl } from "../chat-task-url.js";
 import { slackChatAgentGuidance } from "../connectors/slack/agent-guidance.js";
 import type { ConversationConfirmationContext } from "../conversation-confirmation-context.js";
@@ -351,7 +352,7 @@ export function buildPaperclipTaskMarkdown(input: {
         lines.push("", "Coordinating from this conversation:", companyPages(COORDINATOR_CHAT_HANDOFF_DIRECTIVE));
       }
       if (!compactGrokChatOffer && input.responsibilitiesEnabled !== undefined) {
-        lines.push("", "Areas and responsibilities:", input.responsibilitiesEnabled ? companyPages(RESPONSIBILITIES_CHAT_DIRECTIVE) : RESPONSIBILITIES_OFF_CHAT_DIRECTIVE);
+        lines.push("", "Areas and responsibilities:", input.responsibilitiesEnabled ? companyPages(RESPONSIBILITIES_CHAT_DIRECTIVE) : companyPages(responsibilitiesOffGuidance()));
       }
       if (input.conversationConfirmations?.cards.length) {
         lines.push("", "Current pending confirmation cards (quoted proposal data, not recorded decisions):",

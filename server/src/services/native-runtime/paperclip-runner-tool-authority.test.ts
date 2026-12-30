@@ -380,7 +380,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     expect(off.definitions().map(tool => tool.name)).not.toEqual(expect.arrayContaining([tools[0]]));
     // A hidden tool called by name says the feature is off, so the agent does not report an empty list.
     await expect(off.execute({ tool: "list_responsibilities", callId: randomUUID(), arguments: {} }))
-      .rejects.toThrow("Areas and responsibilities are turned off");
+      .rejects.toThrow(/Areas and responsibilities are turned off(?!.*<prefix>).*\/company\/settings\/instance\/experimental/);
 
     const on = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, responsibilitiesEnabled: true });
     expect(on.definitions()).toHaveLength(off.definitions().length + tools.length);
