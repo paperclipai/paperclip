@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, IssueSummary, Project } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SIDEBAR_SHORTCUT_HINT_DELAY_MS } from "@/hooks/useSidebarNumberShortcuts";
+import { resetCoordinatorProjectVisitsForTests } from "@/lib/coordinator-recents";
 import { queryKeys } from "@/lib/queryKeys";
 import { CoordinatorSidebar } from "./CoordinatorSidebar";
 
@@ -129,12 +130,15 @@ describe("CoordinatorSidebar Cmd+number", () => {
     notifyManager.setScheduler((callback) => callback());
     container = document.createElement("div");
     document.body.appendChild(container);
+    localStorage.clear();
+    resetCoordinatorProjectVisitsForTests();
     vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
   });
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
     localStorage.clear();
+    resetCoordinatorProjectVisitsForTests();
     notifyManager.setScheduler(defaultScheduler);
     vi.useRealTimers();
     vi.restoreAllMocks();
