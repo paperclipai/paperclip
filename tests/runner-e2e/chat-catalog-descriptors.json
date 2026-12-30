@@ -4935,6 +4935,7 @@
       "chat-catalog-contract.ts",
       "chat-catalog-flow.ts",
       "chat-catalog-domains/external-secret-question.ts",
+      "chat-catalog-domains/identity-questions-and-approvals.ts",
       "chat-catalog-domains/external-secret-route.ts",
       "chat-catalog-domains/external-secret-endpoint.ts",
       "chat-catalog-domains/external-private-browser.ts",
