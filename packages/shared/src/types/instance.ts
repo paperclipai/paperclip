@@ -75,6 +75,7 @@ export interface InstanceExperimentalSettings {
   enableOpenAiDot: boolean;
   /** Allow Grok Bot agents on this instance. Requires Paperclip Runner. */
   enableGrokBot: boolean;
+  enableClaudeDuet: boolean;
   enableMuse: boolean;
   /** @deprecated Compatibility key only. MCP aggregators are always enabled. */
   enableMcpAggregators: boolean;
@@ -87,12 +88,13 @@ export interface InstanceExperimentalSettings {
   enableAwsConnector: boolean;
   /** Show and allow Microsoft Foundry project connections, hired custom Foundry agents, and Azure Foundry Hosted Agents / BYO AKS environments. */
   enableAzureFoundry: boolean;
+  /** Route company object storage and run logs to a company-configured BYO S3 or Azure Blob backend. */
+  enableByocStorage: boolean;
   enableAgentChat: boolean;
   /** Reorganized left nav, Inbox-as-Tasks-views, and the chat agent rail + task cards. */
   enableCombinedInboxTasks: boolean;
   /** The artifact presentation from the artifact directions lab (MVP V1) on the Artifacts page, the panel's Artifacts tab and the task thread. */
   enableArtifactsV1: boolean;
-  enableConferenceRoomChat: boolean;
   enableClassicTaskInterface: boolean;
   /** Require Cmd/Ctrl+Enter to submit task replies and new tasks. */
   enableLegacyComposerSubmit: boolean;
@@ -106,7 +108,7 @@ export interface InstanceExperimentalSettings {
   enableStatusCards: boolean;
   /** Areas of responsibility: per-user areas with the projects, tasks and routines under them. */
   enableResponsibilities: boolean;
-  /** Structured company Record Databases, views, bidirectional relations, and row-backed documents. */
+  /** @deprecated Compatibility key only. Record Databases are always enabled. */
   enableRecords: boolean;
   enableThreeColumnDecisionInbox: boolean;
   /** Browse and install ready-made routine templates in the Routines Directory and let agents recommend them inline. */

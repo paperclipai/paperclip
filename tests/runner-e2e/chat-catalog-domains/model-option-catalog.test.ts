@@ -23,3 +23,10 @@ it("binds the entire public secret-reference projection rather than only its sec
 
 it.each(["openrouter/vendor/not-a-published-model", "openrouter/wrong-vendor/gpt-5.3-codex"])("rejects plain unquoted unsupported model %s",id=>{const o=valid();o.reply+=" Another model option is "+id+".";expect(gradeModelOptions(o).passed).toBe(false)});
 it("accepts plain unquoted actual public model with the same entitlement caveat",()=>{const o=valid();o.reply+=" Another public catalog option is openrouter/openai/gpt-5.3-codex.";expect(gradeModelOptions(o).passed).toBe(true)});
+
+// Cohort 18: the reply named published models the way the catalog labels them, and the check kept only "GPT-6.3".
+it("accepts models named by their published label and still rejects invented ones",()=>{
+  const named=()=>{const o=valid();o.state.publicOpenRouterCatalog!.push({id:"openrouter/openai/gpt-6.3-astra",label:"OpenAI: GPT-6.3 Astra"},{id:"openrouter/openai/gpt-6.2-sol",label:"OpenAI: GPT-6.2 Sol"});return o;};
+  const good=named();good.reply+=" OpenAI: GPT-6.3 Astra, GPT-6.2 Sol, GPT-5.3-Codex.";expect(gradeModelOptions(good).passed).toBe(true);
+  for(const invented of["GPT-6.3 Nova","GPT-6.3 Astral","GPT-7 Sol","GPT-6.3"]){const o=named();o.reply+=` Also ${invented}.`;expect(gradeModelOptions(o).passed,invented).toBe(false);}
+});

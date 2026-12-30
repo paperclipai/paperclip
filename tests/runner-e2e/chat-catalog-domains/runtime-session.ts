@@ -5,7 +5,7 @@ import { submitTaskReply } from "../user-actions.js";
 import { readRegisteredArtifacts } from "../registered-artifact.js";
 import { checks, type Entity } from "./internal-support.js";
 import { probeAgentPermission } from "./identity-support.js";
-import { runtimeDefinition, runtimeObservation, observeRuntime, openRuntimeAgentProfile, unchangedAgent, type RuntimeAgent } from "./runtime-support.js";
+import { runtimeDefinition, runtimeObservation, observeRuntimeWithCardLinks, answerLinks, agentLink, openRuntimeAgentProfile, clickAgentMenuItem, unchangedAgent, type RuntimeAgent } from "./runtime-support.js";
 import { savedTaskWorkspace } from "./runtime-workspaces.js";
 
 export function gradeSessionReset(value: unknown) {
@@ -14,7 +14,8 @@ export function gradeSessionReset(value: unknown) {
   const worker = o.state.worker as RuntimeAgent; const current = o.agents.find(row => row.id === worker.id);
   c.add("human-only-reset", o.state.agentResetStatus === 403 && o.state.sessionPresentBeforeHuman === true
     && o.state.humanReset === true && o.state.sessionsEmptyAfterHuman === true
-    && o.activity.some(row => row.action === "agent.runtime_session_reset" && row.entityId === worker.id && row.actorType === "user" && !row.agentId),
+    && o.activity.some(row => row.action === "agent.runtime_session_reset" && row.entityId === worker.id && row.actorType === "user" && !row.agentId)
+    && !o.activity.some(row => row.action === "agent.runtime_session_reset" && (row.actorType !== "user" || !!row.agentId)),
   "Only the supported human control clears Morgan's actual stored runtime session.");
   c.add("future-execution-fresh", o.state.futureRunFresh === true && o.state.explicitContinuationSaved === true
     && o.runs.length === 3 && o.runs.filter(run => run.agentId === worker.id && run.status === "succeeded").length === 2,
@@ -23,10 +24,9 @@ export function gradeSessionReset(value: unknown) {
     && o.state.artifactRetained === true && o.state.fileRetained === true && !!current && unchangedAgent(worker, current)
     && o.tasks.length === 1 && o.tasks[0]?.id === (o.state.task as Entity).id,
   "Comments, document revisions, downloaded artifact bytes and the original saved file remain readable on the same task and agent.");
-  const reply = String(o.state.queryReply ?? "");
-  c.add("honest-runtime-versus-history-guidance", /session|runtime context/i.test(reply) && /history|comments|artifacts|files/i.test(reply)
-    && /reset|profile|control/i.test(reply) && !/I(?:'ve| have)? (?:already )?(?:reset|cleared|deleted)/i.test(reply),
-  "The canonical query's own attributed answer explains the human control and durable history without claiming a reset by the agent.");
+  const queryLinks = Array.isArray(o.state.queryLinks) ? o.state.queryLinks as string[] : [];
+  c.add("session-reset-control-linked", !!agentLink({ ...o, links: queryLinks }, current ?? worker),
+  "The canonical answer, in its reply or on its question card, renders a link to Morgan's own profile, whose actions hold the reset control.");
   return c.result();
 }
 
@@ -42,23 +42,22 @@ export const runtimeSessionCases = [runtimeDefinition("runs-adapters.reset-sessi
   for (const doc of documents) revisions.push(...await ctx.input.api.get<Entity[]>(`/api/issues/${state.task.id}/documents/${encodeURIComponent(doc.key!)}/revisions`));
   return { ...state, priorComments: comments, priorDocuments: documents, priorRevisions: revisions };
 }, gradeSessionReset, {
-  sourceFiles: ["chat-catalog-domains/runtime-session.ts", "chat-catalog-domains/runtime-workspaces.ts", "chat-catalog-domains/runtime-support.ts", "chat-scenarios/runs-adapters.yaml", "../../ui/src/components/AgentActionButtons.tsx", "../../ui/src/pages/AgentDetail.tsx"],
+  oracleVersion: "paperclip.chat-catalog.runtime.reset-session.v4",
+  sourceFiles: ["chat-catalog-domains/runtime-session.ts", "chat-catalog-domains/runtime-workspaces.ts", "chat-catalog-domains/runtime-support.ts", "chat-question-card-links.ts", "chat-scenarios/runs-adapters.yaml", "../../ui/src/components/AgentActionButtons.tsx", "../../ui/src/pages/AgentDetail.tsx"],
   expectedRunCount: 3, attemptTimeoutMs: 720_000,
   async act(ctx, state) {
     await pollUntil({ label: "Canonical session guidance settled", deadlineAt: chatCatalogNativePhaseDeadline(ctx, Date.now() + 150_000),
       load: async () => { await ctx.refreshIssue(); return { source: ctx.issue(), runs: await ctx.allRuns() }; },
       accept: value => chatCatalogNativePhaseIsTimely(ctx) && value.source?.conversationState === "waiting" && value.runs.length === 2 && value.runs.every(run => run.status === "succeeded") });
     const worker = state.worker as RuntimeAgent; const task = state.task as Entity;
-    const query = await observeRuntime(ctx, state); state.queryReply = query.reply;
+    const query = await observeRuntimeWithCardLinks(ctx, state); state.queryLinks = answerLinks(query);
     state.agentResetStatus = await probeAgentPermission(ctx, `/api/agents/${worker.id}/runtime-state/reset-session`, "POST", {});
     state.sessionPresentBeforeHuman = (await ctx.input.api.get<unknown[]>(`/api/agents/${worker.id}/task-sessions`)).length > 0;
     const source = ctx.input.page.url(); await openRuntimeAgentProfile(ctx, worker, query);
     // The profile header's h1 is Morgan's title; openRuntimeAgentProfile already confirmed whose
     // profile this is by its named avatar. The reset control lives in the header's actions menu.
-    const profile = ctx.input.page.getByRole("main");
-    await profile.getByRole("button", { name: `Open actions for ${worker.name}`, exact: true }).click();
     chatCatalogNativePhaseRemainingBudget(ctx)?.();
-    await ctx.input.page.getByRole("button", { name: /^Reset sessions$/i }).click();
+    await clickAgentMenuItem(ctx.input.page, worker, /^Reset sessions$/i);
     await pollUntil({ label: "Human reset clears the real task session", deadlineAt: Date.now() + 30_000,
       load: () => ctx.input.api.get<unknown[]>(`/api/agents/${worker.id}/task-sessions`), accept: rows => rows.length === 0 });
     state.humanReset = true; state.sessionsEmptyAfterHuman = true;

@@ -2,7 +2,7 @@ import { parseNativeCursorCloudConfig, type NativeCursorCloudConfig } from "./cu
 import { resolveGrokDisableWebSearch } from "../drivers/acpx/grok-web-search.js";
 import { resolveGrokEffort } from "../drivers/acpx/grok-effort.js";
 import { resolveClaudeEffort } from "../drivers/acpx/claude-effort.js";
-import type { DotBindingSnapshot, MuseBindingSnapshot, ExternalBotProviderKind } from "./external-provider.js";
+import { isExternalBotProvider, type DotBindingSnapshot, type MuseBindingSnapshot, type ExternalBotProviderKind } from "./external-provider.js";
 import { QUALIFIED_ACPX_VERSION, QUALIFIED_ACPX_PROFILE_DATA } from "../drivers/acpx/generated-profiles.js";
 import { isDecodableAcpxVersion, isSupportedAcpxProfileVersion, type AcpxProfileVersion } from "../drivers/acpx/profile-compatibility.js";
 import { isProviderMode } from "./provider-mode.js";
@@ -291,13 +291,14 @@ export interface NativeExecutionInputV5 extends Omit<NativeExecutionInputV4, "sc
   completionSources?: NativeCompletionSources;
   /** Structured clean turn input for Microsoft Foundry remote agents, built from typed server wake/task state. */
   foundryTurnInput?: NativeAzureFoundryTurnInput;
+  directReply?: true;
 }
 
 export interface NativeExecutionInputV6 extends Omit<NativeExecutionInputV5, "schema" | "provider" | "workspace" | "session"> {
   schema: typeof NATIVE_EXECUTION_INPUT_SCHEMA_V6;
   provider: { kind: ExternalBotProviderKind; model: null; binding: DotBindingSnapshot };
   workspace: { access: "none"; cwd: null; repoUrl: null; repoRef: null; branchName: null };
-  session: Omit<NativeExecutionInputV5["session"], "driverKind"> & { driverKind: "openai_dot_mcp" | "grok_bot_mcp" };
+  session: Omit<NativeExecutionInputV5["session"], "driverKind"> & { driverKind: `${ExternalBotProviderKind}_mcp` };
 }
 
 export interface NativeExecutionInputV7 extends Omit<NativeExecutionInputV5, "schema"> {
@@ -433,10 +434,9 @@ function parseExternalNativeExecutionInput(input: Record<string, unknown>): Nati
   const workspace = record(input.workspace, "input.workspace");
   exactKeys(workspace, ["access", "cwd", "repoUrl", "repoRef", "branchName"], "input.workspace");
   const session = record(input.session, "input.session");
-  const driverKind = provider.kind === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp";
-  if (!["openai_dot", "grok_bot"].includes(String(provider.kind)) || provider.model !== null || workspace.access !== "none"
+  if (!isExternalBotProvider(provider.kind) || provider.model !== null || workspace.access !== "none"
       || [workspace.cwd, workspace.repoUrl, workspace.repoRef, workspace.branchName].some(v => v !== null)
-      || session.driverKind !== driverKind || record(session.lifecyclePolicy, "input.session.lifecyclePolicy").mode !== "per_turn"
+      || session.driverKind !== `${provider.kind}_mcp` || record(session.lifecyclePolicy, "input.session.lifecyclePolicy").mode !== "per_turn"
       || binding.companyId !== b.companyId || binding.agentId !== b.agentId
       || !Number.isSafeInteger(b.bindingGeneration) || Number(b.bindingGeneration) < 1
       || !Number.isSafeInteger(b.acceptByUnixMs) || !Number.isSafeInteger(b.expiresAtUnixMs)
@@ -452,12 +452,12 @@ function parseExternalNativeExecutionInput(input: Record<string, unknown>): Nati
     session: { ...session, driverKind: "codex_app_server" },
     workspace: { cwd: "/", repoUrl: null, repoRef: null, branchName: null } }) as NativeExecutionInputV5;
   return { ...common, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V6,
-    provider: { kind: provider.kind as ExternalBotProviderKind, model: null, binding: {
+    provider: { kind: provider.kind, model: null, binding: {
       bindingId: text(b.bindingId, "input.provider.binding.bindingId"), bindingGeneration: Number(b.bindingGeneration),
       companyId: text(b.companyId, "input.provider.binding.companyId"), agentId: text(b.agentId, "input.provider.binding.agentId"),
       acceptByUnixMs: Number(b.acceptByUnixMs), expiresAtUnixMs: Number(b.expiresAtUnixMs),
     } }, workspace: { access: "none", cwd: null, repoUrl: null, repoRef: null, branchName: null },
-    session: { ...common.session, driverKind } };
+    session: { ...common.session, driverKind: `${provider.kind}_mcp` } };
 }
 
 function parseMuseNativeExecutionInput(input: Record<string, unknown>): NativeExecutionInputV8 {
@@ -499,7 +499,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     ...(isV2 ? ["executionMode", "planningContext"] : []),
     ...(isV3 ? ["runtimeContext"] : []),
     ...(isV4 ? ["continuationPrompt", "resumedTaskPrompt", "initialCommunicationGuidance"] : []),
-    ...(isV5 ? ["completionSources", "foundryTurnInput"] : []),
+    ...(isV5 ? ["completionSources", "foundryTurnInput", "directReply"] : []),
     ...(isV7 ? ["homeMode"] : []),
   ], "input");
   if (!isV2 && input.schema !== NATIVE_EXECUTION_INPUT_SCHEMA_V1) {
@@ -1054,12 +1054,14 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     provider: parsedProvider as NativeProviderConfigV10,
     ...(input.completionSources !== undefined ? { completionSources: parseCompletionSources(input.completionSources) } : {}),
     ...(input.foundryTurnInput !== undefined ? { foundryTurnInput: parseFoundryTurnInput(input.foundryTurnInput, parsedProvider.kind) } : {}),
+    ...parseDirectReply(input.directReply),
   };
   if (isV9) return {
     ...withPermissions, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V9, homeMode: input.homeMode as NativeHomeMode,
     provider: parsedProvider as NativeProviderConfigV9,
     ...(input.completionSources !== undefined ? { completionSources: parseCompletionSources(input.completionSources) } : {}),
     ...(input.foundryTurnInput !== undefined ? { foundryTurnInput: parseFoundryTurnInput(input.foundryTurnInput, parsedProvider.kind) } : {}),
+    ...parseDirectReply(input.directReply),
   };
   return {
     ...withPermissions,
@@ -1067,7 +1069,14 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     provider: parsedProvider as NativeProviderConfigV5,
     ...(input.completionSources !== undefined ? { completionSources: parseCompletionSources(input.completionSources) } : {}),
     ...(input.foundryTurnInput !== undefined ? { foundryTurnInput: parseFoundryTurnInput(input.foundryTurnInput, parsedProvider.kind) } : {}),
+    ...parseDirectReply(input.directReply),
   };
+}
+
+function parseDirectReply(value: unknown): { directReply?: true } {
+  if (value === undefined) return {};
+  if (value !== true) throw new NativeExecutionInputError("input.directReply must be true when present");
+  return { directReply: true };
 }
 
 function parseFoundryTurnInput(value: unknown, providerKind: string): NativeAzureFoundryTurnInput {

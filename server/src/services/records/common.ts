@@ -4,6 +4,7 @@ import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   agents,
   companyMemberships,
+  recordDatabaseNamespaces,
   recordDatabasePermissions,
   recordDatabases,
   teamMembers,
@@ -42,8 +43,7 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound, unprocessable } from "../../errors.js";
 import { authorizationService, type AuthorizationActor } from "../authorization.js";
-import { getActorTeamIds } from "../authorization-read-scope.js";
-import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../team-break-glass.js";
+import { getActorTeamIds, resolveActorResponsibleUserIds } from "../authorization-read-scope.js";
 import { teamService } from "../teams.js";
 import {
   areAgentsPositivelyLowTrust,
@@ -74,7 +74,6 @@ export interface RecordServiceActor {
   actorTeamIds?: readonly string[];
   responsibleUserTeamIds?: readonly string[];
   responsibleUserTeamsByUserId?: Readonly<Record<string, readonly string[]>>;
-  breakGlass?: boolean;
   authActor?: AuthorizationActor;
   trustPreset?: "standard" | "low_trust_review";
   isPositivelyLowTrust?: boolean;
@@ -696,9 +695,6 @@ export async function resolveRecordServiceActor(
       },
     );
   }
-  if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
-    resolved.breakGlass = true;
-  }
   return resolved;
 }
 
@@ -808,10 +804,8 @@ export function evaluateEffectivePermissions(
   const isPrivilegedBoardOwner =
     actor.actorType === "user" &&
     (Boolean(actor.isLocalImplicit) ||
-      Boolean(actor.isInstanceAdmin) ||
       (!isTeamOwnedRestricted &&
-        (actor.membershipRole === "owner" ||
-          Boolean(actor.userId && database.createdByUserId === actor.userId))));
+        Boolean(actor.userId && database.createdByUserId === actor.userId)));
 
   if (database.accessMode === "restricted" && isPrivilegedBoardOwner) {
     return finalize({ ...ALL_PERMS });
@@ -1242,21 +1236,6 @@ export async function assertDatabasePermission(
     preloadedRows ?? (await loadDatabasePermissionRows(tx, database.companyId, database.id));
   const effective = evaluateEffectivePermissions(actor, database, rows);
   if (!effective[action]) {
-    if (
-      action === "read" &&
-      actor?.breakGlass &&
-      actor.authActor &&
-      database.accessMode === "restricted"
-    ) {
-      await authorizeAndAuditTeamBreakGlass(tx as Db, {
-        companyId: database.companyId,
-        teamId: database.ownerTeamId ?? null,
-        actor: actor.authActor,
-        resourceType: "record_database",
-        resourceId: database.id,
-      });
-      return { ...effective, read: true };
-    }
     if (database.ownerTeamId && database.accessMode === "restricted" && !effective.read) {
       throw notFound(`Record database "${database.path}" not found`);
     }
@@ -1278,15 +1257,52 @@ export async function getPermissionsForDatabase(
   database: RecordDatabaseRow,
   actor?: RecordServiceActor,
 ): Promise<RecordDatabasePermissionsResponse> {
-  const rows = await loadDatabasePermissionRows(db, database.companyId, database.id);
+  const segments = database.path.split("/").filter(Boolean);
+  const ancestorPrefixes: string[] = [];
+  for (let i = segments.length - 1; i >= 1; i -= 1) {
+    ancestorPrefixes.push(segments.slice(0, i).join("/"));
+  }
+
+  const [rows, ancestorNamespaces] = await Promise.all([
+    loadDatabasePermissionRows(db, database.companyId, database.id),
+    ancestorPrefixes.length > 0
+      ? db
+          .select({
+            path: recordDatabaseNamespaces.path,
+            accessMode: recordDatabaseNamespaces.accessMode,
+          })
+          .from(recordDatabaseNamespaces)
+          .where(
+            and(
+              eq(recordDatabaseNamespaces.companyId, database.companyId),
+              inArray(recordDatabaseNamespaces.path, ancestorPrefixes),
+            ),
+          )
+      : Promise.resolve<Array<{ path: string; accessMode: RecordDatabaseRow["accessMode"] }>>([]),
+  ]);
   const effective = await assertDatabasePermission(db, database, actor, "read", rows);
   const lowTrustWriteLockWarning = await computeLowTrustWriteLockWarning(db, database, rows);
+
+  let nearestParent: { path: string; accessMode: RecordDatabaseRow["accessMode"] } | null = null;
+  if (ancestorNamespaces.length > 0) {
+    const byPath = new Map(ancestorNamespaces.map((ns) => [ns.path, ns]));
+    for (const prefix of ancestorPrefixes) {
+      const found = byPath.get(prefix);
+      if (found) {
+        nearestParent = found;
+        break;
+      }
+    }
+  }
+
   return {
     databaseId: database.id,
     accessMode: database.accessMode,
     permissions: rows.map(mapPermissionRow),
     effectivePermissions: effective,
     lowTrustWriteLockWarning,
+    parentNamespaceAccessMode: nearestParent?.accessMode ?? null,
+    parentNamespacePath: nearestParent?.path ?? null,
   };
 }
 
@@ -1360,6 +1376,7 @@ export async function putPermissionsForDatabase(
     }
 
     const now = new Date();
+    const prevAccessMode = lockedDatabase.accessMode;
     let nextAccessMode = lockedDatabase.accessMode;
     if (input.accessMode && input.accessMode !== lockedDatabase.accessMode) {
       nextAccessMode = input.accessMode;
@@ -1380,21 +1397,99 @@ export async function putPermissionsForDatabase(
 
     const grantsToInsert = [...input.permissions];
     if (
-      lockedDatabase.accessMode !== "restricted" &&
+      prevAccessMode !== "restricted" &&
+      nextAccessMode === "restricted" &&
+      actor?.actorType === "user" &&
+      actor.userId &&
+      !actor.isLocalImplicit &&
+      !seenPrincipals.has(`user:${actor.userId}`)
+    ) {
+      const candidateRows: EvaluableRecordDatabasePermission[] = grantsToInsert.map((grant) => ({
+        principalType: grant.principalType,
+        principalId: grant.principalId.trim(),
+        canRead: grant.canRead ?? true,
+        canCreate: grant.canCreate ?? true,
+        canUpdate: grant.canUpdate ?? true,
+        canDelete: grant.canDelete ?? true,
+        canManageSchema: grant.canManageSchema ?? false,
+      }));
+      const wouldLockOutSelf = !evaluateEffectivePermissions(
+        actor,
+        { ...lockedDatabase, accessMode: nextAccessMode },
+        candidateRows,
+      ).manage_schema;
+      if (wouldLockOutSelf) {
+        seenPrincipals.add(`user:${actor.userId}`);
+        grantsToInsert.push({
+          principalType: "user",
+          principalId: actor.userId,
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+          canDelete: true,
+          canManageSchema: true,
+        });
+      }
+    }
+    if (
       nextAccessMode === "restricted" &&
       actor?.actorType === "agent" &&
-      actor.agentId &&
-      !seenPrincipals.has(`agent:${actor.agentId}`)
+      actor.agentId
     ) {
-      grantsToInsert.push({
-        principalType: "agent",
-        principalId: actor.agentId,
-        canRead: true,
-        canCreate: true,
-        canUpdate: true,
-        canDelete: true,
-        canManageSchema: true,
-      });
+      if (!seenPrincipals.has(`agent:${actor.agentId}`)) {
+        seenPrincipals.add(`agent:${actor.agentId}`);
+        grantsToInsert.push({
+          principalType: "agent",
+          principalId: actor.agentId,
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+          canDelete: true,
+          canManageSchema: true,
+        });
+      }
+      const responsibleUserIds = resolveActorResponsibleUserIds(
+        toAuthorizationActorForRecords(actor, lockedDatabase.companyId),
+      );
+      if (responsibleUserIds.length > 0) {
+        const manageTeamIds = grantsToInsert
+          .filter((grant) => grant.principalType === "team" && grant.canManageSchema === true)
+          .map((grant) => grant.principalId.trim());
+        const coveredUsers = new Set<string>();
+        if (manageTeamIds.length > 0) {
+          const teamMemberRows = await tx
+            .select({ subjectId: teamMembers.subjectId })
+            .from(teamMembers)
+            .where(
+              and(
+                eq(teamMembers.companyId, lockedDatabase.companyId),
+                inArray(teamMembers.teamId, manageTeamIds),
+                eq(teamMembers.subjectType, "user"),
+                inArray(teamMembers.subjectId, responsibleUserIds),
+              ),
+            );
+          for (const row of teamMemberRows) coveredUsers.add(row.subjectId);
+        }
+        for (const userId of responsibleUserIds) {
+          if (
+            userId === lockedDatabase.createdByUserId ||
+            seenPrincipals.has(`user:${userId}`) ||
+            coveredUsers.has(userId)
+          ) {
+            continue;
+          }
+          seenPrincipals.add(`user:${userId}`);
+          grantsToInsert.push({
+            principalType: "user",
+            principalId: userId,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          });
+        }
+      }
     }
 
     let insertedRows: RecordDatabasePermissionRow[] = [];

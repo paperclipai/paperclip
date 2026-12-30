@@ -3,7 +3,7 @@ import { environmentTaskResultSchema, type PluginEnvironmentTaskResult } from "@
 
 const DEFAULT_RETIRE_STATUS_POLL_BACKOFF_MS = [50, 100, 200, 350, 500] as const;
 const DEFAULT_RETIRE_STOP_TIMEOUT_MS = 15_000;
-const SAME_TASK_RETIREMENT_OPERATIONS = new Set<string>(["stop", "status", "complete"]);
+const SAME_TASK_RETIREMENT_OPERATIONS = new Set<string>(["stop", "status", "read_state", "credentials", "complete"]);
 
 export type PluginRunnerTaskTransport = (
   operation: unknown,
@@ -46,6 +46,7 @@ export async function retireResumedPluginRunnerTask(
   options?: {
     expectedTaskId?: string;
     requireRetainedSession?: boolean;
+    onStoppedState?: (state: Extract<PluginEnvironmentTaskResult, { kind: "status" }>) => void;
     shouldContinue?: () => boolean;
     signal?: AbortSignal;
     pollMs?: number;
@@ -89,6 +90,7 @@ export async function retireResumedPluginRunnerTask(
         : "Plugin Runner status unavailable; reconcile the saved task",
     );
   }
+  options?.onStoppedState?.(stoppedState);
   if (options?.requireRetainedSession && stoppedState.sessionStateAvailable === false) {
     throw new Error("Plugin Runner retained session state is unavailable after stop");
   }

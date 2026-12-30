@@ -53,4 +53,21 @@ describe("mobile navigation scroll response", () => {
     expect(nav.update(940, 940)).toBe(false);
     expect(nav.update(924, 940)).toBe(true);
   });
+
+  it("never reveals on reverse scroll outside the resting zone when revealOnReverse is false", () => {
+    const nav = new MobileNavScrollTracker(
+      { topZone: 24, hideDistance: 32, showDistance: 16, revealOnReverse: false },
+      0,
+      1000,
+    );
+    expect(nav.update(56, 1000)).toBe(false);
+    // Scrolling back toward the resting edge mid-thread keeps chrome hidden so
+    // it never rises over the text being read.
+    expect(nav.update(400, 1000)).toBe(false);
+    expect(nav.update(350, 1000)).toBe(false);
+    expect(nav.update(100, 1000)).toBe(false);
+    expect(nav.update(25, 1000)).toBe(false);
+    // Reaching the resting zone (where bottom padding clears the chrome) reveals it.
+    expect(nav.update(24, 1000)).toBe(true);
+  });
 });

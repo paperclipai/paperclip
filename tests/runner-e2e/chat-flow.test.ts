@@ -307,6 +307,15 @@ If you only have the club name, audience, and tone, that is enough to begin; I c
       await expect(collectChatRunEvidence({ get, getRunObservation: get }, { ...suppressed, ...patch })).rejects.toThrow("Run log not found");
     }
   });
+  it("retains a skipped completion report without requesting a log it never had, and still requires every other log", async () => {
+    const get = vi.fn().mockResolvedValue([]);
+    const skipped = { ...run, status: "succeeded", logStore: null, logRef: null, resultJson: { chatCompletionAlreadyReported: true },
+      contextSnapshot: { issueId: "source", wakeReason: "chat_task_completed", wakeSource: "automation", chatCompletionDeliveryIds: [], chatCompletionAlreadyReported: ["delivery"] } };
+    expect(await collectChatRunEvidence({ get, getRunObservation: get }, skipped)).toMatchObject({ runId: run.id, log: null, logOmissionReason: "chat_completion_already_reported" });
+    get.mockRejectedValue(new Error("Run log not found"));
+    for (const patch of [{ resultJson: {} }, { logRef: "log" }, { status: "failed" }])
+      await expect(collectChatRunEvidence({ get, getRunObservation: get }, { ...skipped, ...patch })).rejects.toThrow("Run log not found");
+  });
   it("retains a wake retired by a terminal issue before admission without requesting a log it never had", async () => {
     const get = vi.fn().mockResolvedValue([{ seq: 1, eventType: "lifecycle" }]);
     const retired = { ...run, status: "cancelled", errorCode: "issue_terminal_status", startedAt: null, logStore: null, logRef: null };

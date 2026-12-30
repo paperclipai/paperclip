@@ -788,12 +788,12 @@ export function reconcileSegmentRuntimeRequests(
     const state = context.get(item.id);
     if (!state || (state.item.status === "pending" ? !carryPending : !owned.has(state.origin))) return [];
     retained.add(item.id);
-    return [state.item];
+    return [owned.has(state.origin) ? state.item : { ...state.item, carried: true }];
   });
   const carried: TaskChatItem[] = [];
   if (carryPending) {
     for (const { item } of context.values()) {
-      if (item.status === "pending" && !retained.has(item.id)) carried.push(item);
+      if (item.status === "pending" && !retained.has(item.id)) carried.push({ ...item, carried: true });
     }
   }
   // A carried request predates this section. Keep newer requests last so the
@@ -1532,13 +1532,16 @@ export function omitProgressRepeatedByResponseAcrossSegments(
  * joined by a blank line. The closing message is the response's own item, so
  * its progress is already gone; the earlier messages remain as progress. When
  * the latest progress messages make up the whole response, or its opening
- * paragraphs, the response bubble owns them. One backward walk, bounded by the
- * response length.
+ * lines, the response bubble owns them. Blank lines do not count, because an
+ * agent that repeats its messages in the response can space them differently.
+ * One backward walk, bounded by the response length.
  */
 function omitProgressComposingResponse(
   segments: readonly (readonly TaskChatItem[])[],
   normalizedResponse: string,
 ): readonly (readonly TaskChatItem[])[] {
+  const lines = (text: string) => text.trim().replace(/[ \t]*\n(?:[ \t]*\n)*/g, "\n");
+  const response = lines(normalizedResponse);
   let composed = "";
   let matched = 0;
   let count = 0;
@@ -1547,20 +1550,43 @@ function omitProgressComposingResponse(
     const items = segments[segmentIndex]!;
     for (let index = items.length - 1; index >= 0; index -= 1) {
       const item = items[index]!;
-      const text = item.kind === "message" && item.interstitial && item.channel === "progress" ? item.text.trim() : "";
+      const text = item.kind === "message" && item.interstitial && item.channel === "progress" ? lines(item.text) : "";
       if (!text) continue;
-      composed = composed ? `${text}\n\n${composed}` : text;
-      if (composed.length > normalizedResponse.length) break walk;
+      composed = composed ? `${text}\n${composed}` : text;
+      if (composed.length > response.length) break walk;
       count += 1;
       omitted.push(`${segmentIndex}:${index}`);
-      if ((count > 1 && composed === normalizedResponse) || normalizedResponse.startsWith(`${composed}\n\n`)) matched = count;
+      if (composed === response || response.startsWith(`${composed}\n`)) matched = count;
     }
   }
-  if (!matched) return segments;
-  const hidden = new Set(omitted.slice(0, matched));
+  const hidden = new Set(matched ? omitted.slice(0, matched) : interruptedProgressOfResponse(segments, response, lines));
+  if (!hidden.size) return segments;
   return segments.map((items, segmentIndex) =>
     items.filter((_, index) => !hidden.has(`${segmentIndex}:${index}`)),
   );
+}
+
+function interruptedProgressOfResponse(
+  segments: readonly (readonly TaskChatItem[])[],
+  response: string,
+  lines: (text: string) => string,
+): string[] {
+  const progressText = (item: TaskChatItem) =>
+    item.kind === "message" && item.interstitial && item.channel === "progress" ? lines(item.text) : "";
+  const segmentIndex = segments.findLastIndex((items) => items.some((item) => progressText(item)));
+  const items = segments[segmentIndex] ?? [];
+  const matched: string[] = [];
+  let remaining = response;
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const text = progressText(items[index]!);
+    if (!text) continue;
+    const complete = remaining === text || remaining.startsWith(`${text}\n`);
+    if (!complete && !remaining.endsWith(`\n${text}`)) continue;
+    matched.push(`${segmentIndex}:${index}`);
+    if (complete) return matched;
+    remaining = remaining.slice(0, -text.length - 1);
+  }
+  return [];
 }
 
 /**

@@ -22,6 +22,7 @@ import {
   type RecoveryLivenessContext,
 } from "../lib/recovery-lineage";
 import { StatusIcon, getStatusIconLabel } from "./StatusIcon";
+import { ChatChannelOriginIcon } from "./chat/ChatChannelOriginIcon";
 import { hasAssignedBacklogBlocker } from "../lib/issue-blockers";
 import { ExternalObjectStatusSummary } from "./ExternalObjectStatusSummary";
 import { Badge } from "@/components/ui/badge";
@@ -264,6 +265,10 @@ export function IssueRow({
       onArchive={archiveAction.onClick}
     />
   ) : null;
+  const externalChannelProvider = issue.externalChannelProvider ?? issue.externalChannelBinding?.provider ?? null;
+  const channelOriginIcon = externalChannelProvider ? (
+    <ChatChannelOriginIcon provider={externalChannelProvider} />
+  ) : null;
 
   if (presentation === "task") {
     const refreshed = appearance === "refreshed";
@@ -406,6 +411,7 @@ export function IssueRow({
               >
                 {issue.title}{titleSuffix}
               </span>}
+              {channelOriginIcon}
               {stableLayout && recoveryIndicator ? (
                 <span data-slot="task-row-recovery">
                   <span className="hidden sm:inline">{recoveryIndicator}</span>
@@ -530,6 +536,7 @@ export function IssueRow({
           >
             {issue.title}{titleSuffix}
           </span>
+          {channelOriginIcon}
           {recoveryIndicator}
         </span>
         {checklistDependencyChips ? (

@@ -9,18 +9,37 @@ import { HttpError, unprocessable } from "../errors.js";
 import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { and, eq } from "drizzle-orm";
-import { type Db, aiProviderDefaults, companySecrets, connectionGrants, environmentLeases } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import {
+  type Db,
+  agents,
+  aiProviderDefaults,
+  aiSubscriptionConnections,
+  aiSubscriptions,
+  companies,
+  companyMemberships,
+  companySecretVersions,
+  companySecrets,
+  connectionGrantMembers,
+  connectionGrants,
+  environmentLeases,
+  teamMembers,
+  teams,
+  toolConnectionInstalls,
+  toolConnections,
+} from "@paperclipai/db";
 import {
   AI_CONNECTION_CAPABILITIES,
   aiConnectionMetadataSchema,
   aiRoutingBaseUrl,
   aiRoutingHarness,
+  isToolConnectionAttentionHealth,
   parseMicrosoftFoundryProjectEndpoint,
   supportsYouComInference,
   type AiConnectionBinding,
 } from "@paperclipai/shared";
 import { managedProviderRouting } from "./ai-provider-routing.js";
+import { isPaidAiBillingMethod } from "./ai-billing-policy.js";
 import { resolveOpenCodeModelLimits } from "./opencode-model-limits.js";
 import { resolveOpenRouterModelLimits } from "./openrouter-models.js";
 import { aiConnectionService } from "./ai-connections.js";
@@ -40,6 +59,14 @@ import { quotaCredentialHash, quotaCredentialRecovery, RetiredCredentialRecovery
 import { bindRetainedAiCredentialHome, reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "./retained-ai-credential-cleanup.js";
 import { ManagedProjectAuthCheckUnavailableError } from "./managed-project-auth-check-unavailable-error.js";
 import type { ManagedAiRuntimeCleanupOptions } from "./plugin-ai-lease-handover.js";
+import {
+  cacheInvalidationBus,
+  installDrizzleTableSettlementHooks,
+} from "./cache-invalidation-bus.js";
+import {
+  actorHasTeamMembershipSql,
+  safeTeamUuidSql,
+} from "./authorization-read-scope.js";
 import {
   defaultEntraTokenCache,
   EntraTokenError,
@@ -274,6 +301,361 @@ done`,
   }
 }
 
+const MAX_CACHED_MANAGED_AI_CREDENTIALS = 256;
+const MANAGED_AI_CREDENTIAL_CACHE_TTL_MS = 60_000;
+
+type ManagedAiSelection = Awaited<ReturnType<ReturnType<typeof aiConnectionService>["select"]>>;
+
+interface CachedManagedAiCredentialEntry {
+  selection: ManagedAiSelection;
+  credentialRef: { secretId: string; versionSelector?: "latest" | number } | undefined;
+  noAuth: boolean;
+  value: string;
+  freshness: { epoch: number; version: number } | undefined;
+  aiBillingPolicy: string;
+  connectionUpdatedAtIso: string;
+  grantUpdatedAtIso: string;
+  subscriptionId?: string;
+  cachedAtMs: number;
+}
+
+const cachedManagedAiCredentialsByDb = new WeakMap<object, Map<string, CachedManagedAiCredentialEntry>>();
+const allManagedAiCredentialCaches = new Set<Map<string, CachedManagedAiCredentialEntry>>();
+const managedAiCredentialHookedDbs = new WeakSet<object>();
+let managedAiCredentialCacheGeneration = 0;
+
+const MANAGED_AI_CREDENTIAL_WATCHED_TABLES: ReadonlySet<unknown> = new Set([
+  agents,
+  aiProviderDefaults,
+  aiSubscriptionConnections,
+  aiSubscriptions,
+  companies,
+  companyMemberships,
+  companySecretVersions,
+  companySecrets,
+  connectionGrantMembers,
+  connectionGrants,
+  teamMembers,
+  teams,
+  toolConnectionInstalls,
+  toolConnections,
+]);
+
+function evictManagedAiCredentialCaches(companyId?: string) {
+  managedAiCredentialCacheGeneration += 1;
+  for (const map of allManagedAiCredentialCaches) {
+    if (!companyId) {
+      map.clear();
+      continue;
+    }
+    const prefix = `${companyId}:`;
+    for (const key of map.keys()) {
+      if (key.startsWith(prefix)) {
+        map.delete(key);
+      }
+    }
+  }
+}
+
+for (const scope of ["tool_connections", "company_secrets", "company_memberships"] as const) {
+  cacheInvalidationBus.subscribe(scope, (event) => {
+    evictManagedAiCredentialCaches(event.companyId);
+  });
+}
+
+function isRealManagedAiCacheDbHandle(db: Db): boolean {
+  return Boolean(
+    db &&
+      typeof db === "object" &&
+      typeof (db as { select?: unknown }).select === "function" &&
+      typeof (db as { transaction?: unknown }).transaction === "function" &&
+      typeof (db as { execute?: unknown }).execute === "function",
+  );
+}
+
+function managedAiCredentialCacheMap(db: Db): Map<string, CachedManagedAiCredentialEntry> {
+  let map = cachedManagedAiCredentialsByDb.get(db);
+  if (!map) {
+    map = new Map();
+    cachedManagedAiCredentialsByDb.set(db, map);
+    allManagedAiCredentialCaches.add(map);
+    installDrizzleTableSettlementHooks(db, {
+      hookedDbs: managedAiCredentialHookedDbs,
+      watchedTables: MANAGED_AI_CREDENTIAL_WATCHED_TABLES,
+      shouldIgnoreMutation: ({ method, table, payload }) => {
+        if (table === agents && method === "update" && payload && typeof payload === "object") {
+          const record = payload as Record<string, unknown>;
+          return (
+            !("runtimeConfig" in record) &&
+            !("adapterConfig" in record) &&
+            !("lifecycleState" in record) &&
+            record.status !== "terminated"
+          );
+        }
+        if (table === companies && method === "update" && payload && typeof payload === "object") {
+          const record = payload as Record<string, unknown>;
+          return !("aiBillingPolicy" in record) && !("status" in record);
+        }
+        return false;
+      },
+      onSettled: ({ companyId }) => {
+        evictManagedAiCredentialCaches(companyId);
+      },
+    });
+  }
+  return map;
+}
+
+function rememberManagedAiCredentialCacheEntry(
+  db: Db,
+  key: string,
+  entry: CachedManagedAiCredentialEntry,
+  expectedGeneration: number,
+) {
+  if (managedAiCredentialCacheGeneration !== expectedGeneration) return;
+  const map = managedAiCredentialCacheMap(db);
+  map.delete(key);
+  while (map.size >= MAX_CACHED_MANAGED_AI_CREDENTIALS) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(key, entry);
+}
+
+function isSelectionAllowedByAiBillingPolicy(
+  selection: ManagedAiSelection,
+  policy: string | null | undefined,
+): boolean {
+  if (policy !== "subscription_only") return true;
+  const parsed = aiConnectionMetadataSchema.safeParse(selection.connection.config.ai);
+  if (!parsed.success) return false;
+  return !isPaidAiBillingMethod({
+    method: parsed.data.method,
+    provider: parsed.data.provider,
+    routing: parsed.data.routing,
+    usePaidCredits: parsed.data.usePaidCredits,
+  });
+}
+
+async function verifyCachedManagedAiCredentialEntry(
+  db: Db,
+  input: {
+    companyId: string;
+    agentId: string;
+    responsibleUserId: string | null;
+    binding: AiConnectionBinding;
+  },
+  cached: CachedManagedAiCredentialEntry,
+): Promise<boolean> {
+  if (Date.now() - cached.cachedAtMs > MANAGED_AI_CREDENTIAL_CACHE_TTL_MS) {
+    return false;
+  }
+  if (cached.selection.attribution.method === "subscription") {
+    const pendingRecovery = await quotaCredentialRecovery(
+      input.companyId,
+      cached.selection.grant.id,
+    )
+      .read()
+      .catch(() => ({ pending: true }));
+    if (pendingRecovery !== null) return false;
+  }
+  const checkResponsibleDefault =
+    cached.selection.attribution.mode === "responsible_user" &&
+    Boolean(input.responsibleUserId);
+  const ownerUserId =
+    cached.selection.grant.kind === "user"
+      ? cached.selection.grant.subjectUserId
+      : null;
+
+  if (cached.credentialRef) {
+    const responsibleUserIdForSql = input.responsibleUserId ?? "";
+    const rows = await db.execute<{
+      grant_updated_at: Date | string;
+      conn_updated_at: Date | string;
+      billing_policy: string | null;
+      epoch: number;
+      version: number;
+      user_member_ok: boolean;
+      owner_member_ok: boolean;
+      default_ok: boolean;
+      user_audience_ok: boolean;
+      agent_audience_ok: boolean;
+      install_ok: boolean;
+    }>(sql`
+      SELECT
+        cg.updated_at AS grant_updated_at,
+        tc.updated_at AS conn_updated_at,
+        coalesce((SELECT c.ai_billing_policy FROM ${companies} c WHERE c.id = ${input.companyId}::uuid LIMIT 1), 'allow_paid') AS billing_policy,
+        cs.ai_session_epoch AS epoch,
+        cs.latest_version AS version,
+        ${
+          input.responsibleUserId
+            ? sql`EXISTS (
+                SELECT 1 FROM ${companyMemberships} cm
+                WHERE cm.company_id = ${input.companyId}::uuid
+                  AND cm.principal_type = 'user'
+                  AND cm.principal_id = ${input.responsibleUserId}
+                  AND cm.status = 'active'
+              )`
+            : sql`false`
+        } AS user_member_ok,
+        ${
+          ownerUserId && ownerUserId !== input.responsibleUserId
+            ? sql`EXISTS (
+                SELECT 1 FROM ${companyMemberships} cm
+                WHERE cm.company_id = ${input.companyId}::uuid
+                  AND cm.principal_type = 'user'
+                  AND cm.principal_id = ${ownerUserId}
+                  AND cm.status = 'active'
+              )`
+            : sql`true`
+        } AS owner_member_ok,
+        ${
+          checkResponsibleDefault
+            ? sql`coalesce((
+                SELECT apd.grant_id = ${cached.selection.grant.id}::uuid
+                FROM ${aiProviderDefaults} apd
+                WHERE apd.company_id = ${input.companyId}::uuid
+                  AND apd.user_id = ${input.responsibleUserId!}
+                  AND apd.provider = ${input.binding.provider}
+                LIMIT 1
+              ), false)`
+            : sql`true`
+        } AS default_ok,
+        ${
+          input.responsibleUserId
+            ? sql`CASE
+                WHEN cg.kind = 'user' THEN cg.subject_user_id = ${responsibleUserIdForSql}
+                WHEN cg.kind = 'team' THEN cg.subject_team_id IS NOT NULL AND ${actorHasTeamMembershipSql({
+                  companyIdColumn: sql`cg.company_id`,
+                  teamIdColumn: sql`cg.subject_team_id`,
+                  subjectType: "user",
+                  subjectId: responsibleUserIdForSql,
+                })}
+                WHEN cg.kind = 'organization' THEN (
+                  NOT EXISTS (
+                    SELECT 1 FROM ${connectionGrantMembers} cgm
+                    WHERE cgm.company_id = cg.company_id
+                      AND cgm.grant_id = cg.id
+                  )
+                  OR EXISTS (
+                    SELECT 1 FROM ${connectionGrantMembers} cgm
+                    WHERE cgm.company_id = cg.company_id
+                      AND cgm.grant_id = cg.id
+                      AND (
+                        (cgm.subject_type = 'user' AND cgm.subject_id = ${responsibleUserIdForSql})
+                        OR (
+                          cgm.subject_type = 'team'
+                          AND ${actorHasTeamMembershipSql({
+                            companyIdColumn: sql`cg.company_id`,
+                            teamIdColumn: safeTeamUuidSql(sql`cgm.subject_id`),
+                            subjectType: "user",
+                            subjectId: responsibleUserIdForSql,
+                          })}
+                        )
+                      )
+                  )
+                )
+                ELSE false
+              END`
+            : sql`false`
+        } AS user_audience_ok,
+        CASE
+          WHEN cg.kind = 'team' THEN cg.subject_team_id IS NOT NULL AND ${actorHasTeamMembershipSql({
+            companyIdColumn: sql`cg.company_id`,
+            teamIdColumn: sql`cg.subject_team_id`,
+            subjectType: "agent",
+            subjectId: input.agentId,
+          })}
+          WHEN NOT EXISTS (
+            SELECT 1 FROM ${connectionGrantMembers} cgm
+            WHERE cgm.company_id = cg.company_id
+              AND cgm.grant_id = cg.id
+              AND cgm.subject_type IN ('agent', 'team')
+          ) THEN true
+          ELSE EXISTS (
+            SELECT 1 FROM ${connectionGrantMembers} cgm
+            WHERE cgm.company_id = cg.company_id
+              AND cgm.grant_id = cg.id
+              AND (
+                (cgm.subject_type = 'agent' AND cgm.subject_id = ${input.agentId})
+                OR (
+                  cgm.subject_type = 'team'
+                  AND ${actorHasTeamMembershipSql({
+                    companyIdColumn: sql`cg.company_id`,
+                    teamIdColumn: safeTeamUuidSql(sql`cgm.subject_id`),
+                    subjectType: "agent",
+                    subjectId: input.agentId,
+                  })}
+                )
+              )
+          )
+        END AS agent_audience_ok,
+        EXISTS (
+          SELECT 1 FROM ${toolConnectionInstalls} tci
+          WHERE tci.company_id = cg.company_id
+            AND tci.connection_id = tc.id
+            AND (
+              (tci.target_type = 'company' AND tci.target_id = ${input.companyId})
+              OR (tci.target_type = 'agent' AND tci.target_id = ${input.agentId})
+              OR (
+                tci.target_type = 'team'
+                AND ${actorHasTeamMembershipSql({
+                  companyIdColumn: sql`cg.company_id`,
+                  teamIdColumn: safeTeamUuidSql(sql`tci.target_id`),
+                  subjectType: "agent",
+                  subjectId: input.agentId,
+                })}
+              )
+            )
+        ) AS install_ok
+      FROM ${connectionGrants} cg
+      INNER JOIN ${toolConnections} tc
+        ON tc.company_id = cg.company_id
+       AND tc.id = cg.connection_id
+      INNER JOIN ${companySecrets} cs
+        ON cs.company_id = cg.company_id
+       AND cs.id = ${cached.credentialRef.secretId}::uuid
+      WHERE cg.company_id = ${input.companyId}::uuid
+        AND cg.id = ${cached.selection.grant.id}::uuid
+        AND cg.status = 'active'
+        AND tc.id = ${cached.selection.connection.id}::uuid
+        AND tc.enabled = true
+        AND tc.status = 'active'
+        AND tc.health_status = ${cached.selection.connection.healthStatus}
+      FOR SHARE OF cs
+    `);
+    const row = rows[0];
+    if (!row || !cached.freshness) return false;
+    const grantIso =
+      row.grant_updated_at instanceof Date
+        ? row.grant_updated_at.toISOString()
+        : new Date(String(row.grant_updated_at)).toISOString();
+    const connIso =
+      row.conn_updated_at instanceof Date
+        ? row.conn_updated_at.toISOString()
+        : new Date(String(row.conn_updated_at)).toISOString();
+    return (
+      row.user_member_ok === true &&
+      row.owner_member_ok === true &&
+      row.default_ok === true &&
+      row.user_audience_ok === true &&
+      row.agent_audience_ok === true &&
+      row.install_ok === true &&
+      isSelectionAllowedByAiBillingPolicy(cached.selection, row.billing_policy) &&
+      (row.billing_policy === "subscription_only" ? "subscription_only" : "allow_paid") ===
+        cached.aiBillingPolicy &&
+      grantIso === cached.grantUpdatedAtIso &&
+      connIso === cached.connectionUpdatedAtIso &&
+      Number(row.epoch) === cached.freshness.epoch &&
+      Number(row.version) === cached.freshness.version
+    );
+  }
+
+  return false;
+}
+
 export async function prepareManagedAiRuntime(
   db: Db,
   input: {
@@ -317,22 +699,69 @@ export async function prepareManagedAiRuntime(
   }
   const harness = aiRoutingHarness(input.adapterType, input.config.provider, input.config.acpxAgent);
   const service = aiConnectionService(db);
-  const [projectAuthResult, selectionResult] = await Promise.allSettled([
-    assertManagedAiProjectAuth(
-      input.config,
-      harness === "claude_local" ? "anthropic" : harness === "codex_local" ? "openai" : input.binding.provider,
-    ),
-    service.select({
-      ...input,
-      userId: input.responsibleUserId,
-      model: input.config.model,
-      runnerProvider: input.config.provider,
-      acpxAgent: input.config.acpxAgent,
-    }),
-  ]);
-  if (projectAuthResult.status === "rejected") throw projectAuthResult.reason;
-  if (selectionResult.status === "rejected") throw selectionResult.reason;
-  const selection = selectionResult.value;
+  const projectAuthProvider =
+    harness === "claude_local" ? "anthropic" : harness === "codex_local" ? "openai" : input.binding.provider;
+  const canUseCredentialCache =
+    isRealManagedAiCacheDbHandle(db) &&
+    !("mock" in service.select) &&
+    !("mock" in service.runtimeCredential) &&
+    !input.allowUninstalledPersonal &&
+    !input.allowUninstalledShared &&
+    !input.allowLegacyValidation;
+  const credentialCacheKey = canUseCredentialCache
+    ? `${input.companyId}:${JSON.stringify([
+        input.agentId,
+        input.responsibleUserId ?? null,
+        input.adapterType,
+        input.binding,
+        input.config.model ?? null,
+        input.config.provider ?? null,
+        input.config.acpxAgent ?? null,
+      ])}`
+    : "";
+  const cachedEntry = canUseCredentialCache
+    ? managedAiCredentialCacheMap(db).get(credentialCacheKey)
+    : undefined;
+  let cacheGenerationBeforeRead = canUseCredentialCache ? managedAiCredentialCacheGeneration : 0;
+  let verifiedCachedEntry: CachedManagedAiCredentialEntry | undefined;
+  let selection: ManagedAiSelection;
+  if (cachedEntry) {
+    const [projectAuthResult, cacheVerifyResult] = await Promise.allSettled([
+      assertManagedAiProjectAuth(input.config, projectAuthProvider),
+      verifyCachedManagedAiCredentialEntry(db, input, cachedEntry),
+    ]);
+    if (projectAuthResult.status === "rejected") throw projectAuthResult.reason;
+    if (cacheVerifyResult.status === "fulfilled" && cacheVerifyResult.value) {
+      verifiedCachedEntry = cachedEntry;
+      selection = cachedEntry.selection;
+    } else {
+      managedAiCredentialCacheMap(db).delete(credentialCacheKey);
+      cacheGenerationBeforeRead = canUseCredentialCache ? managedAiCredentialCacheGeneration : 0;
+      selection = await service.select({
+        ...input,
+        userId: input.responsibleUserId,
+        model: input.config.model,
+        runnerProvider: input.config.provider,
+        acpxAgent: input.config.acpxAgent,
+        allowPersonalDefaultFallback: !input.allowUninstalledPersonal && !input.allowUninstalledShared,
+      });
+    }
+  } else {
+    const [projectAuthResult, selectionResult] = await Promise.allSettled([
+      assertManagedAiProjectAuth(input.config, projectAuthProvider),
+      service.select({
+        ...input,
+        userId: input.responsibleUserId,
+        model: input.config.model,
+        runnerProvider: input.config.provider,
+        acpxAgent: input.config.acpxAgent,
+        allowPersonalDefaultFallback: !input.allowUninstalledPersonal && !input.allowUninstalledShared,
+      }),
+    ]);
+    if (projectAuthResult.status === "rejected") throw projectAuthResult.reason;
+    if (selectionResult.status === "rejected") throw selectionResult.reason;
+    selection = selectionResult.value;
+  }
   const retainedCleanupScope = { companyId: input.companyId, accountKey: selection.grant.id };
   void reconcileRetainedAiCleanup(retainedCleanupScope).catch(() => undefined);
   const subscriptionFile =
@@ -348,7 +777,7 @@ export async function prepareManagedAiRuntime(
     const isPluginManaged = routing?.kind === "plugin";
     const noAuth = routing?.auth === "none";
     if (!noAuth && !isPluginManaged && !credentialRef) throw unprocessable("The selected AI credential is unavailable");
-    const checkResponsibleDefault = input.binding.mode === "responsible_user" && Boolean(input.responsibleUserId);
+    const checkResponsibleDefault = selection.attribution.mode === "responsible_user" && Boolean(input.responsibleUserId);
     const readFreshness = async () => {
       if (!credentialRef) return undefined;
       // The share lock waits behind a rotating writer, so the read after
@@ -459,6 +888,9 @@ export async function prepareManagedAiRuntime(
       }
     }
     const { value, freshness } = await (async () => {
+      if (verifiedCachedEntry) {
+        return { value: verifiedCachedEntry.value, freshness: verifiedCachedEntry.freshness };
+      }
       if (preparedPluginAi) {
         return { value: preparedPluginAi.apiKey, freshness: undefined };
       }
@@ -760,8 +1192,59 @@ export async function prepareManagedAiRuntime(
         ownerUserId: selection.grant.subjectUserId, credential: value,
         session: credentialRef && freshness ? { secretId: credentialRef.secretId, epoch: freshness.epoch } : null,
       };
-      attribution.subscriptionId = await subscriptionService(db).register(subscription);
-      void refreshSubscriptionConnection(db, subscription, attribution.subscriptionId);
+      attribution.subscriptionId = verifiedCachedEntry?.subscriptionId ?? await subscriptionService(db).register(subscription);
+      if (!verifiedCachedEntry) {
+        void refreshSubscriptionConnection(db, subscription, attribution.subscriptionId);
+      }
+    }
+    if (
+      canUseCredentialCache &&
+      !verifiedCachedEntry &&
+      !isPluginManaged &&
+      !noAuth &&
+      credentialRef &&
+      freshness &&
+      !isToolConnectionAttentionHealth(selection.connection.healthStatus)
+    ) {
+      const [policyRow] = await db
+        .select({ aiBillingPolicy: companies.aiBillingPolicy })
+        .from(companies)
+        .where(eq(companies.id, input.companyId))
+        .limit(1);
+      const effectiveBillingPolicy =
+        policyRow?.aiBillingPolicy === "subscription_only"
+          ? "subscription_only"
+          : "allow_paid";
+      if (isSelectionAllowedByAiBillingPolicy(selection, effectiveBillingPolicy)) {
+        rememberManagedAiCredentialCacheEntry(
+          db,
+          credentialCacheKey,
+          {
+            selection,
+            credentialRef: {
+              secretId: credentialRef.secretId,
+              ...(credentialRef.versionSelector !== undefined
+                ? { versionSelector: credentialRef.versionSelector }
+                : {}),
+            },
+            noAuth,
+            value,
+            freshness,
+            aiBillingPolicy: effectiveBillingPolicy,
+            connectionUpdatedAtIso:
+              selection.connection.updatedAt instanceof Date
+                ? selection.connection.updatedAt.toISOString()
+                : new Date(String(selection.connection.updatedAt)).toISOString(),
+            grantUpdatedAtIso:
+              selection.grant.updatedAt instanceof Date
+                ? selection.grant.updatedAt.toISOString()
+                : new Date(String(selection.grant.updatedAt)).toISOString(),
+            subscriptionId: attribution.subscriptionId,
+            cachedAtMs: Date.now(),
+          },
+          cacheGenerationBeforeRead,
+        );
+      }
     }
     const generation = createHash("sha256")
       .update(originalCredential)

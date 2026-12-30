@@ -2,6 +2,7 @@ import { useId } from "react";
 import { Loader2, Pause, Play } from "lucide-react";
 import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
+import { TaskPanelPeekContext } from "@/context/TaskPanelPeekContext";
 
 export interface TaskComposerPause {
   scope: "leaf" | "subtree";
@@ -54,9 +55,11 @@ export function TaskChatPausedTakeover({
           <p className="mr-auto text-xs text-muted-foreground">Your draft is saved.</p>
         ) : null}
         {resumeHref ? (
-          <Button asChild size="sm" className="bg-(--status-agent-paused) text-foreground hover:bg-(--status-agent-paused)/80 dark:text-background">
-            <Link to={resumeHref}><Play aria-hidden="true" />Resume subtree</Link>
-          </Button>
+          <TaskPanelPeekContext.Provider value={null}>
+            <Button asChild size="sm" className="bg-(--status-agent-paused) text-foreground hover:bg-(--status-agent-paused)/80 dark:text-background">
+              <Link to={resumeHref} disableIssueQuicklook><Play aria-hidden="true" />Resume subtree</Link>
+            </Button>
+          </TaskPanelPeekContext.Provider>
         ) : (
           <Button
             size="sm"

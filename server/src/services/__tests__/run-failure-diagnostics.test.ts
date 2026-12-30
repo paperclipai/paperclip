@@ -8,6 +8,8 @@ import { nativeSupervisorBusyError } from "../native-runtime/native-supervisor-b
 import { createUnconfirmedPluginCheckpointError } from "../environment-task-runtime.js";
 import { attachNativeHarnessRestoreProgress } from "../native-runtime/native-harness-restore-diagnostics.js";
 import { NATIVE_STAGED_ATTACHMENT_REFUSALS, nativeStagedAttachmentRefusal } from "../native-runtime/native-staged-attachment-diagnostics.js";
+import { NativePredecessorRetirementUnprovenError } from "../native-runtime/predecessor-retirement.js";
+import { NativeSessionCloseUnrecoverableError } from "../../vendor/paperclip-runner/index.js";
 import { collectRunFailureDiagnostics, collectRunFailureHostTokenSecrets, collectRunFailureSecretValues, redactRunFailureSecretValues, sanitizeRunFailureDiagnostics, sanitizeRunFailureText } from "../run-failure-diagnostics.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -476,6 +478,40 @@ describe("run failure diagnostics", () => {
     }) }).execution).toEqual({ closeSuspendCommandStatus: "not_queued", closeRunnerLifecycle: "unobserved", closeProviderState: "unreadable" });
   });
 
+  it("exports the close barrier of a predecessor whose retirement failed, from the reported error's cause", () => {
+    // The predecessor-retirement path reports the thrown error only; its close
+    // settlement is the cause of NativePredecessorRetirementUnprovenError.
+    const close = new NativeSessionCloseUnrecoverableError({
+      runnerSuspended: false,
+      runnerRetained: true,
+      providerDrained: true,
+      suspensionState: { commandStatus: "completed", runnerLifecycle: "ready", runnerIdentityMatches: true },
+      semanticTools: { persistenceFailed: false, failures: [], pending: [], deliveries: [] },
+      finalProviderState: null,
+      timings: { totalMs: 31_000 },
+      proofWindowEnd: "private-window",
+    });
+    const error = new NativePredecessorRetirementUnprovenError("private-run", "private-lease", close);
+    const result = sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(
+      run({ errorCode: "native_predecessor_retirement_unproven" }), { error, phase: "execute" },
+    ));
+    expect(result.execution).toEqual({
+      closeRunnerSuspended: false, closeProviderDrained: true,
+      closeSuspendCommandStatus: "completed", closeRunnerLifecycle: "ready", closeRunnerIdentityMatches: true,
+      closeProviderState: "not_local", closeSemanticResultPersistenceFailed: false,
+      closeSemanticToolsPending: 0, closeSemanticToolDeliveriesOpen: 0, closeSemanticResultFailures: 0,
+      failurePhase: "execute",
+    });
+    expect(JSON.stringify(result.execution)).not.toContain("private");
+
+    // The close and its retirement receipt both failed: the close error is an
+    // AggregateError member of the retirement cause.
+    const both = new NativePredecessorRetirementUnprovenError("private-run", "private-lease",
+      new AggregateError([close, new Error("private receipt failure")], "Warm instruction retirement and receipt both failed"));
+    expect(collectRunFailureDiagnostics(run({ errorCode: "native_predecessor_retirement_unproven" }), { error: both }).execution)
+      .toMatchObject({ closeRunnerSuspended: false, closeSuspendCommandStatus: "completed", closeProviderState: "not_local" });
+  });
+
   it("ignores unrelated errors and unknown or hostile native close settlement values", () => {
     expect(collectRunFailureDiagnostics(run(), { nativeCloseFailure: Object.assign(new Error("x"), {
       code: "provider_transport_failed", settlement: { runnerSuspended: false },
@@ -869,4 +905,84 @@ it("does not project transfer fields into an unrelated restore step", () => {
   expect(result.execution).not.toHaveProperty("workspaceRestoreTransferStep");
   expect(result.execution).not.toHaveProperty("workspaceRestoreTransferFailureKind");
   expect(result.execution).not.toHaveProperty("workspaceRestoreRpcCode");
+});
+
+it("revalidates persisted acpx stalled-tool diagnostics and strips untrusted fields", () => {
+  const result = collectRunFailureDiagnostics(run({
+    resultJson: {
+      nativeProviderFailure: {
+        provider: "acpx",
+        category: "stalled_tool",
+        agent: "grok",
+        toolKind: "other",
+        silentSeconds: 1800,
+        rawText: "private-untrusted-text",
+      },
+    },
+  }), {});
+  expect(result.provider).toMatchObject({
+    provider: "acpx",
+    category: "stalled_tool",
+    agent: "grok",
+    toolKind: "other",
+    silentSeconds: 1800,
+  });
+  expect(JSON.stringify(result)).not.toContain("private-untrusted-text");
+
+  const invalid = collectRunFailureDiagnostics(run({
+    resultJson: {
+      nativeProviderFailure: {
+        provider: "acpx",
+        category: "stalled_tool",
+        agent: "bad agent/path",
+        toolKind: "secret-kind",
+        silentSeconds: -5,
+      },
+    },
+  }), {});
+  expect(invalid.provider).toMatchObject({
+    provider: "acpx",
+    category: "stalled_tool",
+  });
+  expect(invalid.provider).not.toHaveProperty("agent");
+  expect(invalid.provider).not.toHaveProperty("toolKind");
+  expect(invalid.provider).not.toHaveProperty("silentSeconds");
+});
+
+it("revalidates persisted acpx retired-tool-call diagnostics and strips untrusted fields", () => {
+  const result = collectRunFailureDiagnostics(run({
+    resultJson: {
+      nativeProviderFailure: {
+        provider: "acpx",
+        category: "provider_tool_call_retired",
+        agent: "antigravity",
+        command: "tool.resolve",
+        rawText: "private-untrusted-text",
+      },
+    },
+  }), {});
+  expect(result.provider).toMatchObject({
+    provider: "acpx",
+    category: "provider_tool_call_retired",
+    agent: "antigravity",
+    command: "tool.resolve",
+  });
+  expect(JSON.stringify(result)).not.toContain("private-untrusted-text");
+
+  const invalid = collectRunFailureDiagnostics(run({
+    resultJson: {
+      nativeProviderFailure: {
+        provider: "acpx",
+        category: "provider_tool_call_retired",
+        agent: "bad agent/path",
+        command: "invalid/command!",
+      },
+    },
+  }), {});
+  expect(invalid.provider).toMatchObject({
+    provider: "acpx",
+    category: "provider_tool_call_retired",
+  });
+  expect(invalid.provider).not.toHaveProperty("agent");
+  expect(invalid.provider).not.toHaveProperty("command");
 });

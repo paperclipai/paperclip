@@ -72,12 +72,6 @@ test("records kanban board fills viewport height on desktop and mobile for spars
   test.setTimeout(90_000);
 
   const { company, base, db, boardView } = await seedBoardDatabase(request, "layout");
-  const experimental = await json(await request.get("/api/instance/settings/experimental"));
-  await page.route("**/api/instance/settings/experimental", (route) =>
-    route.fulfill({
-      json: { ...experimental, enableRecords: true },
-    }),
-  );
 
   const boardUrl = `/${company.issuePrefix}/records/dependabot-prs?view=${boardView.id}`;
 

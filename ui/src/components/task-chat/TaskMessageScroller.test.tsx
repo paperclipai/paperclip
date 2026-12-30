@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from "react";
+import { createPortal } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TaskMessageScroller, type ScrollingHistory } from "./TaskMessageScroller";
@@ -61,7 +62,7 @@ describe("task transcript focus", () => {
     render(true, undefined, { ...entry, ready: false });
     const scroller = render(true, undefined, { ...entry, ready: true });
     expect(scroller.scrollTop).toBe(0);
-    expect(container.querySelector('button[aria-label="Scroll to latest"]')).not.toBeNull();
+    expect(scroller.nextElementSibling?.getAttribute("aria-label")).toBe("Scroll to latest");
     act(() => root.render(null));
     const restored = render(true, undefined, { pathname: entry.pathname, ready: true, restore: true });
     expect(restored.scrollTop).toBe(0);
@@ -81,6 +82,21 @@ describe("task transcript focus", () => {
     vi.spyOn(target, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 320, 100, 20));
     render(true, undefined, { ...entry, ready: true });
     expect(scroller.scrollTop).toBe(320);
+  });
+
+  it("opens a chat from an Inbox card at the card, even with older history not loaded (PAP-15194)", () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(300);
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(2000);
+    const entry = { pathname: "/PAP/chats/agent-1", hash: "#interaction-int-1" };
+    const history = { hasMore: true, loading: false, load: vi.fn() };
+    const scroller = render(false, history, { ...entry, ready: false });
+    const target = scroller.querySelector("p")!;
+    target.id = "interaction-int-1";
+    scroller.scrollTop = 0;
+    vi.spyOn(target, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 540, 100, 20));
+    render(false, history, { ...entry, ready: true });
+    expect(scroller.scrollTop).toBe(540);
+    expect(history.load).not.toHaveBeenCalled();
   });
 
   it("exposes a stable named tab stop without pagination and keeps the existing chat semantics", () => {
@@ -235,6 +251,21 @@ describe("task transcript focus", () => {
     input.focus();
     click(scroller.querySelector("p")!);
     expect(document.activeElement).toBe(scroller);
+  });
+
+  it("loads earlier messages from a wheel over a row that another component renders into the transcript", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(100);
+    const load = vi.fn();
+    const row = document.createElement("div");
+    act(() => root.render(<>
+      <TaskMessageScroller contentKey="fixture" transcriptKind="agent" scrollingHistory={{ hasMore: true, loading: false, load }}>
+        <div ref={(host) => { host?.append(row); }} />
+      </TaskMessageScroller>
+      {createPortal(<p>Message of another conversation</p>, row)}
+    </>));
+    row.querySelector("p")!.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -80 }));
+    await act(async () => { await Promise.resolve(); });
+    expect(load).toHaveBeenCalledOnce();
   });
 
   it("keeps the transcript scroller free of focus-ring border classes across task and chat modes", () => {

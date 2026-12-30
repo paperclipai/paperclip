@@ -20,7 +20,12 @@ import {
 import { redactCurrentUserText } from "../log-redaction.js";
 import { storageFailureDiagnosticsFor } from "../storage/failure-diagnostics.js";
 import { redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
-import { readNativeModelRejectionDiagnostic, readNativeTurnFailureDiagnostic } from "./native-runtime/native-provider-failure.js";
+import {
+  readNativeAcpxStalledToolDiagnostic,
+  readNativeAcpxToolCallRetiredDiagnostic,
+  readNativeModelRejectionDiagnostic,
+  readNativeTurnFailureDiagnostic,
+} from "./native-runtime/native-provider-failure.js";
 import { readRemoteRunnerRecoveryDiagnostic, readRemoteRunnerRecoveryError } from "./native-runtime/remote-runner-recovery-diagnostics.js";
 import { readNativeSupervisorBusyError } from "./native-runtime/native-supervisor-busy-diagnostics.js";
 import { readPluginTaskCheckpointStatus, readUnconfirmedPluginCheckpointStatus } from "./plugin-checkpoint-status-diagnostics.js";
@@ -169,13 +174,25 @@ function boundedCount(value: unknown): number | undefined {
  * Which close-barrier condition failed. Tool identities, digests and provider
  * turn ids stay in the run log; only booleans, fixed labels and counts leave.
  */
-function readNativeCloseSettlement(error: unknown): Context | null {
-  let candidate = error;
-  for (let depth = 0; depth < 4 && candidate && typeof candidate === "object"; depth++) {
-    if (read(candidate, "code") === "native_session_close_unrecoverable") break;
-    candidate = read(candidate, "cause");
+function findNativeCloseUnrecoverable(error: unknown): unknown {
+  // Bounded walk over causes and AggregateError members: a failed retirement
+  // receipt aggregates the close error with its own failure.
+  const pending: unknown[] = [error];
+  for (let seen = 0; pending.length > 0 && seen < 16; seen++) {
+    const candidate = pending.shift();
+    if (!candidate || typeof candidate !== "object") continue;
+    if (read(candidate, "code") === "native_session_close_unrecoverable") return candidate;
+    const members = read(candidate, "errors");
+    if (Array.isArray(members)) pending.push(...members.slice(0, 8));
+    const cause = read(candidate, "cause");
+    if (cause !== undefined) pending.push(cause);
   }
-  if (read(candidate, "code") !== "native_session_close_unrecoverable") return null;
+  return null;
+}
+
+function readNativeCloseSettlement(error: unknown): Context | null {
+  const candidate = findNativeCloseUnrecoverable(error);
+  if (!candidate) return null;
   const settlement = read(candidate, "settlement");
   const result: Context = {};
   for (const [field, key] of [["runnerSuspended", "closeRunnerSuspended"], ["providerDrained", "closeProviderDrained"]] as const) {
@@ -468,7 +485,10 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     const value = read(result, field);
     if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) execution[field] = value;
   }
-  const closeSettlement = readNativeCloseSettlement(options.nativeCloseFailure);
+  // A failed predecessor retirement reports only its thrown error; the close
+  // settlement is that error's cause.
+  const closeSettlement = readNativeCloseSettlement(options.nativeCloseFailure)
+    ?? readNativeCloseSettlement(options.error);
   if (closeSettlement) Object.assign(execution, closeSettlement);
   Object.assign(execution, readAcpProcessTerminal(result));
   const pendingToolKinds = readAcpPendingToolKinds(read(result, "acpPendingToolKinds"));
@@ -504,7 +524,10 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     "stackPreview", "status", "statusCode", "requestId",
   ]);
   const provider = scalars(read(result, "terminalSessionFailure"), ["category", "title", "details"]);
-  const nativeProviderFailure = readNativeModelRejectionDiagnostic(read(result, "nativeProviderFailure"));
+  const nativeProviderFailure =
+    readNativeModelRejectionDiagnostic(read(result, "nativeProviderFailure")) ??
+    readNativeAcpxStalledToolDiagnostic(read(result, "nativeProviderFailure")) ??
+    readNativeAcpxToolCallRetiredDiagnostic(read(result, "nativeProviderFailure"));
   if (nativeProviderFailure) Object.assign(provider, nativeProviderFailure);
   const nativeTurnFailure = readNativeTurnFailureDiagnostic(read(result, "nativeTurnFailure"));
   if (nativeTurnFailure) Object.assign(provider, nativeTurnFailure);

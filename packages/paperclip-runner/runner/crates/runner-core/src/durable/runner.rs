@@ -311,6 +311,41 @@ fn apply_authority_rotation(
     }
 }
 
+fn complete_in_place_authority_rotation<E: CommandExecutor>(
+    state: &mut DurableState,
+    store: &DurableStateStore,
+    config: &mut DurableRunnerConfig,
+    endpoint: &mut RunnerTransportEndpoint,
+    executor: &mut E,
+    next: DurableRunnerConfig,
+    protocol_version: u64,
+) -> Result<(), DurableRunnerError> {
+    apply_authority_rotation(state, store, config, endpoint, next)?;
+    let mut activated = state.clone();
+    activated.warm_transition = None;
+    activated.schema = "paperclip.runner.durable.state.v1".to_owned();
+    activated.lifecycle = "ready".to_owned();
+    activated.recoverable_failure = None;
+    activated.last_connection_protocol_version = Some(protocol_version);
+    store.save(&activated)?;
+    *state = activated;
+    executor.rotate_authority(config);
+    Ok(())
+}
+
+fn command_requests_external_next_authority(command: &Command) -> bool {
+    command
+        .payload
+        .pointer("/paperclipNextAuthority/connection/mode")
+        .and_then(Value::as_str)
+        == Some("external")
+        && command
+            .payload
+            .pointer("/paperclipNextAuthority/staged")
+            .and_then(Value::as_bool)
+            != Some(true)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalDeliveryReconciliation {
     CleanupCompleted,
@@ -407,6 +442,10 @@ pub trait CommandExecutor {
 
     fn provider_poll_is_live(&self) -> bool {
         false
+    }
+
+    fn retained_output_command_seq(&self) -> Option<u64> {
+        None
     }
 
     /// Removes the prefix returned by `poll_events` after every event in that
@@ -928,6 +967,8 @@ fn run_durable_runner_session<E: CommandExecutor>(
                         DurableRunnerError::invalid("warm transition target disappeared")
                     })?;
                 let mut sent = state.acked_source_seq;
+                let allow_pipelined = welcome.warm_transition_in_place_version == Some(1)
+                    && command_requests_external_next_authority(&transition.command);
                 match deliver_warm_attachment(
                     &mut transport,
                     &mut state,
@@ -938,8 +979,24 @@ fn run_durable_runner_session<E: CommandExecutor>(
                     &transition.command,
                     &transition.result,
                     &mut sent,
+                    allow_pipelined,
                 ) {
-                    Ok(()) => {
+                    Ok(in_place) if in_place && allow_pipelined => {
+                        complete_in_place_authority_rotation(
+                            &mut state,
+                            &store,
+                            &mut config,
+                            &mut endpoint,
+                            &mut executor,
+                            next,
+                            connection.protocol_version,
+                        )?;
+                        #[cfg(unix)]
+                        if let Some(control) = host_control.as_mut() {
+                            control.finish_attachment();
+                        }
+                    }
+                    Ok(_) => {
                         apply_authority_rotation(
                             &mut state,
                             &store,
@@ -951,16 +1008,18 @@ fn run_durable_runner_session<E: CommandExecutor>(
                         if let Some(control) = host_control.as_mut() {
                             control.finish_attachment();
                         }
+                        disconnected_since = Some(Instant::now());
+                        continue;
                     }
                     Err(error) => {
                         state.record_diagnostic(format!(
                             "warm attachment receipt replay interrupted: {error}"
                         ));
                         store.save(&state)?;
+                        disconnected_since = Some(Instant::now());
+                        continue;
                     }
                 }
-                disconnected_since = Some(Instant::now());
-                continue;
             }
         }
         if state.pending_terminal_delivery.is_some() {
@@ -982,11 +1041,12 @@ fn run_durable_runner_session<E: CommandExecutor>(
             notifications.poll(&config, &mut state, &store);
         }
         let mut sent_source_seq = state.acked_source_seq;
-        let replayed_through_source_seq = state.highest_source_seq();
+        let mut replayed_through_source_seq = state.highest_source_seq();
+        let mut quiet_through_command_seq = state.last_controller_command_seq;
         let mut ack_persistence = CumulativeAckPersistence::default();
 
         let mut lifecycle_after_reply = CommandLifecycle::Continue;
-        let mut authority_rotation = None;
+        let mut authority_rotation: Option<(DurableRunnerConfig, bool)> = None;
         let mut disconnected = false;
         for command in welcome.pending_commands {
             let next_authority = next_authority_config(&command, &config)?;
@@ -997,9 +1057,21 @@ fn run_durable_runner_session<E: CommandExecutor>(
             )?;
             #[cfg(unix)]
             admit_host_claim(host_control.as_ref(), &command, next_authority.as_ref())?;
-            let (result, lifecycle) =
-                process_command(&mut state, &store, &config, &mut executor, &command)?;
+            let allow_pipelined = welcome.warm_transition_in_place_version == Some(1)
+                && command_requests_external_next_authority(&command);
+            let defer_save_to_warm_transition = allow_pipelined && next_authority.is_some();
+            let (result, lifecycle) = process_command_with_save(
+                &mut state,
+                &store,
+                &config,
+                &mut executor,
+                &command,
+                defer_save_to_warm_transition,
+            )?;
             let next_authority = next_authority.filter(|_| completed_attachment(&result));
+            if defer_save_to_warm_transition && next_authority.is_none() {
+                store.save(&state)?;
+            }
             if let Some(durable_lifecycle) = lifecycle.durable_state() {
                 persist_lifecycle_before_command_delivery(
                     &mut state,
@@ -1009,9 +1081,10 @@ fn run_durable_runner_session<E: CommandExecutor>(
                 )?;
             }
             lifecycle_after_reply = lifecycle_after_reply.merge(lifecycle);
+            let mut rotated_in_place = false;
             let delivery = (|| {
                 if let Some(next) = &next_authority {
-                    return deliver_warm_attachment(
+                    rotated_in_place = deliver_warm_attachment(
                         &mut transport,
                         &mut state,
                         &store,
@@ -1021,7 +1094,9 @@ fn run_durable_runner_session<E: CommandExecutor>(
                         &command,
                         &result,
                         &mut sent_source_seq,
-                    );
+                        allow_pipelined,
+                    )?;
+                    return Ok(());
                 } else if result.status == "failed" {
                     send_outbox(
                         &mut transport,
@@ -1065,19 +1140,39 @@ fn run_durable_runner_session<E: CommandExecutor>(
                 // then release the executor without observing later commands.
                 break;
             }
-            if next_authority.is_some() {
-                authority_rotation = next_authority;
+            if let Some(next) = next_authority {
+                authority_rotation = Some((next, rotated_in_place && allow_pipelined));
                 break;
             }
         }
-        if let Some(next) = authority_rotation {
-            apply_authority_rotation(&mut state, &store, &mut config, &mut endpoint, next)?;
-            #[cfg(unix)]
-            if let Some(control) = host_control.as_mut() {
-                control.finish_attachment();
+        if let Some((next, in_place)) = authority_rotation {
+            if in_place {
+                complete_in_place_authority_rotation(
+                    &mut state,
+                    &store,
+                    &mut config,
+                    &mut endpoint,
+                    &mut executor,
+                    next,
+                    connection.protocol_version,
+                )?;
+                #[cfg(unix)]
+                if let Some(control) = host_control.as_mut() {
+                    control.finish_attachment();
+                }
+                sent_source_seq = state.acked_source_seq;
+                replayed_through_source_seq = state.highest_source_seq();
+                quiet_through_command_seq = state.last_controller_command_seq;
+                ack_persistence = CumulativeAckPersistence::default();
+            } else {
+                apply_authority_rotation(&mut state, &store, &mut config, &mut endpoint, next)?;
+                #[cfg(unix)]
+                if let Some(control) = host_control.as_mut() {
+                    control.finish_attachment();
+                }
+                disconnected_since = Some(Instant::now());
+                continue;
             }
-            disconnected_since = Some(Instant::now());
-            continue;
         }
         if !disconnected {
             if let Err(error) = send_outbox(
@@ -1141,10 +1236,6 @@ fn run_durable_runner_session<E: CommandExecutor>(
         }
         let mut control_frame_consumed = false;
         let mut authority_rotated = false;
-        #[cfg(unix)]
-        let hosted = host_control.is_some();
-        #[cfg(not(unix))]
-        let hosted = false;
         let mut idle_preparation = IdlePreparation::default();
         let mut quiet_through_source_seq = replayed_through_source_seq;
         loop {
@@ -1241,19 +1332,23 @@ fn run_durable_runner_session<E: CommandExecutor>(
                     }
                 }
             }
-            let control_message = if control_frame_consumed
+            let live_output = control_frame_consumed
                 && state.highest_source_seq() > quiet_through_source_seq
-                && executor.provider_poll_is_live()
-            {
+                && executor.provider_poll_is_live();
+            let can_poll_provider = state.pending_provider_cleanup.is_none()
+                && state.acked_source_seq >= sent_source_seq;
+            let retained_output = can_poll_provider
+                && executor
+                    .retained_output_command_seq()
+                    .is_some_and(|seq| seq > quiet_through_command_seq);
+            let control_message = if live_output || retained_output {
                 transport.receive_queued_json()
             } else {
                 transport.receive_json()
             };
             control_frame_consumed = matches!(control_message, Ok(Some(_)));
             let source_seq_before_poll = state.highest_source_seq();
-            let polls_provider = matches!(control_message, Ok(None))
-                && state.pending_provider_cleanup.is_none()
-                && state.acked_source_seq >= sent_source_seq;
+            let polls_provider = can_poll_provider && matches!(control_message, Ok(None));
             poll_executor_events_when_control_idle(
                 &mut state,
                 &store,
@@ -1264,7 +1359,8 @@ fn run_durable_runner_session<E: CommandExecutor>(
             )?;
             if polls_provider {
                 quiet_through_source_seq = source_seq_before_poll;
-                if !config.turn_scoped && !hosted {
+                quiet_through_command_seq = state.last_controller_command_seq;
+                if !config.turn_scoped {
                     idle_preparation.poll(&mut state, &store, &mut executor)?;
                 }
             }
@@ -1321,9 +1417,21 @@ fn run_durable_runner_session<E: CommandExecutor>(
                     )?;
                     #[cfg(unix)]
                     admit_host_claim(host_control.as_ref(), &command, next_authority.as_ref())?;
-                    let (result, lifecycle) =
-                        process_command(&mut state, &store, &config, &mut executor, &command)?;
+                    let allow_pipelined = welcome.warm_transition_in_place_version == Some(1)
+                        && command_requests_external_next_authority(&command);
+                    let defer_save_to_warm_transition = allow_pipelined && next_authority.is_some();
+                    let (result, lifecycle) = process_command_with_save(
+                        &mut state,
+                        &store,
+                        &config,
+                        &mut executor,
+                        &command,
+                        defer_save_to_warm_transition,
+                    )?;
                     let next_authority = next_authority.filter(|_| completed_attachment(&result));
+                    if defer_save_to_warm_transition && next_authority.is_none() {
+                        store.save(&state)?;
+                    }
                     if let Some(durable_lifecycle) = lifecycle.durable_state() {
                         persist_lifecycle_before_command_delivery(
                             &mut state,
@@ -1332,9 +1440,10 @@ fn run_durable_runner_session<E: CommandExecutor>(
                             &result,
                         )?;
                     }
+                    let mut rotated_in_place = false;
                     let delivery = (|| {
                         if let Some(next) = &next_authority {
-                            return deliver_warm_attachment(
+                            rotated_in_place = deliver_warm_attachment(
                                 &mut transport,
                                 &mut state,
                                 &store,
@@ -1344,7 +1453,9 @@ fn run_durable_runner_session<E: CommandExecutor>(
                                 &command,
                                 &result,
                                 &mut sent_source_seq,
-                            );
+                                allow_pipelined,
+                            )?;
+                            return Ok(());
                         } else if result.status == "failed" {
                             send_outbox(
                                 &mut transport,
@@ -1389,6 +1500,27 @@ fn run_durable_runner_session<E: CommandExecutor>(
                         }
                     }
                     if let Some(next) = next_authority {
+                        if rotated_in_place && allow_pipelined {
+                            complete_in_place_authority_rotation(
+                                &mut state,
+                                &store,
+                                &mut config,
+                                &mut endpoint,
+                                &mut executor,
+                                next,
+                                connection.protocol_version,
+                            )?;
+                            #[cfg(unix)]
+                            if let Some(control) = host_control.as_mut() {
+                                control.finish_attachment();
+                            }
+                            sent_source_seq = state.acked_source_seq;
+                            quiet_through_source_seq = state.highest_source_seq();
+                            quiet_through_command_seq = state.last_controller_command_seq;
+                            ack_persistence = CumulativeAckPersistence::default();
+                            idle_preparation = IdlePreparation::default();
+                            continue;
+                        }
                         apply_authority_rotation(
                             &mut state,
                             &store,
@@ -2044,14 +2176,24 @@ fn deliver_warm_attachment(
     command: &Command,
     result: &StoredCommandResult,
     sent_source_seq: &mut u64,
-) -> Result<(), DurableRunnerError> {
-    wait_for_old_authority_outbox_ack(transport, state, store, connection, sent_source_seq)?;
+    allow_pipelined_outbox: bool,
+) -> Result<bool, DurableRunnerError> {
+    let target = state.highest_source_seq();
+    let use_pipelined_outbox = allow_pipelined_outbox && state.warm_transition.is_none();
+    if !use_pipelined_outbox {
+        wait_for_old_authority_outbox_ack(transport, state, store, connection, sent_source_seq)?;
+    }
+    let final_acked_seq = if use_pipelined_outbox {
+        target
+    } else {
+        state.acked_source_seq
+    };
     let receipt = WarmRunTransition::new(
         config,
         next,
         command,
         result,
-        state.acked_source_seq,
+        final_acked_seq,
         connection.lease_id.clone(),
         connection.expires_at_unix_ms,
         connection.revocation_epoch,
@@ -2083,6 +2225,14 @@ fn deliver_warm_attachment(
         store.save(&prepared)?;
         *state = prepared;
     }
+    if use_pipelined_outbox {
+        send_outbox(
+            transport,
+            state,
+            sent_source_seq,
+            connection.protocol_version,
+        )?;
+    }
     transport.send_json(&command_result_envelope(
         state,
         result,
@@ -2091,6 +2241,7 @@ fn deliver_warm_attachment(
     let expected = serde_json::to_value(&receipt)
         .map_err(|error| DurableRunnerError::invalid(error.to_string()))?;
     let deadline = Instant::now() + TERMINAL_RESULT_ACK_TIMEOUT;
+    let mut ack_persistence = CumulativeAckPersistence::default();
     loop {
         if Instant::now() >= deadline {
             return Err(DurableRunnerError::invalid(
@@ -2119,7 +2270,19 @@ fn deliver_warm_attachment(
                         == Some("completed")
                     && message.pointer("/payload/warmTransition") == Some(&expected) =>
             {
-                return Ok(())
+                if state.acked_source_seq < target {
+                    return Err(DurableRunnerError::invalid(
+                        "warm attachment result acknowledged before old authority outbox",
+                    ));
+                }
+                let in_place = message
+                    .pointer("/payload/inPlaceActivated")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                if use_pipelined_outbox && !in_place {
+                    store.save(state)?;
+                }
+                return Ok(in_place);
             }
             Some("ping") => transport.send_json(&control_envelope(
                 state,
@@ -2127,11 +2290,19 @@ fn deliver_warm_attachment(
                 "pong",
                 json!({"warmTransitionId": receipt.transition_id}),
             ))?,
-            Some("ack")
-                if message
+            Some("ack") => {
+                let acked = message
                     .pointer("/payload/ackedSourceSeq")
                     .and_then(Value::as_u64)
-                    == Some(state.acked_source_seq) => {}
+                    .ok_or_else(|| DurableRunnerError::invalid("ACK cursor is required"))?;
+                if use_pipelined_outbox && state.acked_source_seq < target {
+                    ack_persistence.apply(state, store, acked, connection.protocol_version)?;
+                } else if acked != state.acked_source_seq {
+                    return Err(DurableRunnerError::invalid(
+                        "warm attachment result fence received unexpected ACK cursor",
+                    ));
+                }
+            }
             _ => {
                 return Err(DurableRunnerError::invalid(
                     "warm attachment result fence received unrelated control",
@@ -2516,6 +2687,17 @@ fn process_command<E: CommandExecutor>(
     executor: &mut E,
     command: &Command,
 ) -> Result<(StoredCommandResult, CommandLifecycle), DurableRunnerError> {
+    process_command_with_save(state, store, config, executor, command, false)
+}
+
+fn process_command_with_save<E: CommandExecutor>(
+    state: &mut DurableState,
+    store: &DurableStateStore,
+    config: &DurableRunnerConfig,
+    executor: &mut E,
+    command: &Command,
+    defer_completion_save: bool,
+) -> Result<(StoredCommandResult, CommandLifecycle), DurableRunnerError> {
     if let Some(pending) = state.pending_provider_cleanup.as_ref() {
         let fresh_stop =
             command.command_type == "turn.stop" && command.controller_seq > pending.controller_seq;
@@ -2674,7 +2856,9 @@ fn process_command<E: CommandExecutor>(
     if cleanup_proven {
         state.pending_provider_cleanup = None;
     }
-    store.save(state)?;
+    if !defer_completion_save {
+        store.save(state)?;
+    }
     Ok((result, CommandLifecycle::for_terminal(command)))
 }
 

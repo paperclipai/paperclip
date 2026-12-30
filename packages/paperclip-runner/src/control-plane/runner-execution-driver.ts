@@ -38,6 +38,10 @@ export interface RunnerExecutionDriver {
    * Adoption with this hook requires prepareLaunch and its retained configuration binding.
    */
   authorizeRunnerAdoption?: (configurationId: string, identity: DurableRecoveryIdentity) => Promise<void>;
+  /** True when a live warm external owner has unchanged host launch inputs and
+   * negotiated in-place socket rotation, allowing host identity preparation and
+   * control-plane registration to overlap with `run.attach`. */
+  canOverlapWarmHostPrepareWithAttach?: (authority: DurablePrpControlPlane) => boolean;
   /** Prepare resources and register or acquire the connection before launch. */
   controlPlaneRegistration?: (
     authority: DurablePrpControlPlane,

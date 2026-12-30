@@ -1,4 +1,4 @@
-import type { Issue, IssueComment } from "@paperclipai/shared";
+import type { Issue, IssueComment, MinichatPageContextPayload } from "@paperclipai/shared";
 
 /**
  * First-page size for the issue-detail comment feed. Single source of truth so
@@ -58,6 +58,8 @@ export function createOptimisticIssueComment(params: {
   authorUserId: string | null;
   clientStatus?: OptimisticIssueComment["clientStatus"];
   queueTargetRunId?: string | null;
+  replyToCommentId?: string | null;
+  pageContext?: MinichatPageContextPayload | null;
 }): OptimisticIssueComment {
   const now = new Date();
   const clientId = createOptimisticCommentId();
@@ -70,8 +72,11 @@ export function createOptimisticIssueComment(params: {
     authorAgentId: null,
     authorUserId: params.authorUserId,
     body: params.body,
+    replyToCommentId: params.replyToCommentId ?? null,
     presentation: null,
-    metadata: null,
+    metadata: params.pageContext
+      ? { version: 1, pageContext: params.pageContext, sections: [] }
+      : null,
     clientStatus: params.clientStatus ?? "pending",
     queueTargetRunId: params.queueTargetRunId ?? null,
     createdAt: now,
