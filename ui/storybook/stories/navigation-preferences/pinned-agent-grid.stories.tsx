@@ -293,6 +293,14 @@ async function holdCommandKey(canvasElement: HTMLElement) {
       Array.from(canvasElement.querySelectorAll('[data-slot="sidebar-shortcut-hint"]')).map((hint) => hint.textContent),
     ).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"]),
   );
+  // The pinned task is unread: its number covers the dot, in line with the project rows above.
+  const rowHints = Array.from(
+    canvasElement.querySelectorAll('.design-sidebar-pinned-row [data-slot="sidebar-shortcut-hint"]'),
+  );
+  await expect(canvasElement.querySelector('.design-sidebar-pinned-row [aria-label="Unread"]')).toContainElement(
+    rowHints.at(-1) as HTMLElement,
+  );
+  await expect(new Set(rowHints.map((hint) => Math.round(hint.getBoundingClientRect().right))).size).toBe(1);
 }
 
 export const CommandHeldDark: Story = {

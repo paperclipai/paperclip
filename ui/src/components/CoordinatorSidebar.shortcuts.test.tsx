@@ -31,6 +31,7 @@ const PROJECTS = [makeProject("alpha", "Alpha Project"), makeProject("beta", "Be
 const PINNED_TASK = makeTask(TASK_PINNED_ID, "PAP-101", "Set up hourly pull request follow-ups");
 const RECENT_TASK = makeTask("22222222-2222-4222-8222-222222222222", "PAP-102", "Investigate and fix failed tests");
 let mockAgents: Agent[] = AGENTS;
+let mockPinnedTask: IssueSummary = PINNED_TASK;
 
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({
@@ -69,7 +70,7 @@ vi.mock("@/hooks/useRecentTasks", () => ({
     entries: [{ ...RECENT_TASK, recordedAt: 2_000 }],
     hasMore: false,
     loadMore: vi.fn(),
-    pinnedTasks: [PINNED_TASK].filter((task) => pinnedTaskIds.includes(task.id)),
+    pinnedTasks: [mockPinnedTask].filter((task) => pinnedTaskIds.includes(task.id)),
   }),
 }));
 vi.mock("@/hooks/useRecentTaskOpenWarmup", () => ({ useRecentTaskOpenWarmup: () => {} }));
@@ -137,6 +138,7 @@ describe("CoordinatorSidebar Cmd+number", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    mockPinnedTask = PINNED_TASK;
     localStorage.clear();
     resetCoordinatorProjectVisitsForTests();
     notifyManager.setScheduler(defaultScheduler);
@@ -179,6 +181,24 @@ describe("CoordinatorSidebar Cmd+number", () => {
     expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/routines"] kbd')).toBeNull();
     act(() => void document.body.dispatchEvent(new KeyboardEvent("keyup", { key: "Meta", bubbles: true })));
     expect(hints()).toEqual([]);
+  });
+
+  it("lays the number over a task's unread dot instead of beside it", () => {
+    mockPinnedTask = { ...PINNED_TASK, isUnreadForMe: true };
+    renderSidebar([projectPin("alpha"), taskPin]);
+    vi.useFakeTimers();
+    keydown({ key: "Meta" });
+    act(() => void vi.advanceTimersByTime(SIDEBAR_SHORTCUT_HINT_DELAY_MS));
+
+    const row = container.querySelector('a[href="/PAP/issues/PAP-101"]')!;
+    const hints = row.querySelectorAll('[data-slot="sidebar-shortcut-hint"]');
+    expect(Array.from(hints, (hint) => hint.textContent)).toEqual(["2"]);
+    // Out of flow inside the dot's own box, so neither the dot nor the title moves.
+    expect(row.querySelector('[aria-label="Unread"]')?.contains(hints[0]!)).toBe(true);
+    expect(hints[0]!.classList.contains("absolute")).toBe(true);
+    // A row without a dot keeps its number in the row.
+    const readHint = container.querySelector('a[href="/PAP/projects/alpha/issues"] [data-slot="sidebar-shortcut-hint"]');
+    expect(readHint?.classList.contains("absolute")).toBe(false);
   });
 
   it("follows the new order after an unpin", () => {

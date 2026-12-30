@@ -133,7 +133,6 @@ function PinnedItem({
     iconNode: item.icon,
     className: rowClassName,
     shortcutNumber,
-    trailing: <SidebarShortcutHint number={shortcutNumber} />,
     end: item.end,
     active: item.active,
   };
@@ -165,7 +164,7 @@ function PinnedItem({
         }
       }}
     >
-      {item.task ? <RecentTaskNavItem {...link} task={item.task} /> : <SidebarNavItem {...link} />}
+      {item.task ? <RecentTaskNavItem {...link} task={item.task} /> : <SidebarNavItem {...link} trailing={<SidebarShortcutHint number={shortcutNumber} />} />}
       {item.quickAction && <button
         type="button"
         data-sidebar-quick-action="true"
