@@ -63,6 +63,7 @@ import {
   persistLastRecordDatabaseView,
   readLastRecordDatabaseView,
   recordFilterClauseKey,
+  resolveDefaultBoardCardPreview,
   resolveRecordDatabaseView,
   resolveVisibleColumnsForView,
   serializeRecordFilterClause,
@@ -369,12 +370,11 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const boardGroupColOverride =
     activeOverrides?.boardGroupColOverride ?? (activeSavedView?.groupByColumnId ?? "");
 
-  const effectiveViewSettings = useMemo(
-    () =>
-      normalizeRecordViewSettings({
-        ...(activeSavedView?.settings ?? {}),
-        ...(activeOverrides?.settings ?? {}),
-      }),
+  const rawViewSettings = useMemo<RecordViewSettings>(
+    () => ({
+      ...(activeSavedView?.settings ?? {}),
+      ...(activeOverrides?.settings ?? {}),
+    }),
     [activeOverrides?.settings, activeSavedView?.settings],
   );
 
@@ -418,7 +418,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   );
 
   const includeBodyForPreview =
-    currentLayout === "board" && effectiveViewSettings.cardPreview === "document";
+    currentLayout === "board" && rawViewSettings.cardPreview === "document";
 
   const queryPayload = useMemo(
     () => ({
@@ -477,6 +477,20 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     }
     return out;
   }, [recordsQuery.data?.pages]);
+
+  const effectiveViewSettings = useMemo(
+    () =>
+      normalizeRecordViewSettings(rawViewSettings, {
+        defaultCardPreview:
+          currentLayout === "board"
+            ? resolveDefaultBoardCardPreview({
+                columns: activeColumns,
+                records: combinedRecords,
+              })
+            : "none",
+      }),
+    [activeColumns, combinedRecords, currentLayout, rawViewSettings],
+  );
 
   const recordLabels = useMemo(() => {
     const map = new Map<string, string>();

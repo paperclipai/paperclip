@@ -437,8 +437,12 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
       };
       views.set(tableView.id, tableView);
 
-      const firstStatus = getDbColumns(db.id, false).find((c) => c.kind === "status");
+      const activeDbCols = getDbColumns(db.id, false);
+      const firstStatus = activeDbCols.find((c) => c.kind === "status");
       if (firstStatus) {
+        const hasImageFilesCol = activeDbCols.some(
+          (c) => c.archivedAt == null && c.kind === "files" && c.config?.accept === "images",
+        );
         const boardView: RecordView = {
           id: ctx.nextUuid(),
           companyId: ctx.companyId,
@@ -449,6 +453,7 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
           filters: [],
           sorts: [],
           visibleColumnIds: null,
+          settings: hasImageFilesCol ? { cardPreview: "files" } : {},
           position: 1,
           isDefault: false,
           createdAt: ts,
@@ -784,6 +789,13 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
         if (input.isDefault) {
           for (const v of existingViews) v.isDefault = false;
         }
+        const hasImageFilesCol = dbCols.some(
+          (c) => c.archivedAt == null && c.kind === "files" && c.config?.accept === "images",
+        );
+        const resolvedSettings =
+          input.layout === "board" && input.settings?.cardPreview === undefined && hasImageFilesCol
+            ? { ...(input.settings ?? {}), cardPreview: "files" as const }
+            : (input.settings ?? {});
         const created: RecordView = {
           id: ctx.nextUuid(),
           companyId: ctx.companyId,
@@ -794,7 +806,7 @@ export function createInMemoryRecordsStore(ctx: MemoryRecordsContext): InMemoryR
           filters: canonFilters.filters,
           sorts: canonSorts.sorts,
           visibleColumnIds: input.visibleColumnIds ?? null,
-          settings: input.settings ?? {},
+          settings: resolvedSettings,
           position: input.position ?? existingViews.length,
           isDefault: input.isDefault ?? false,
           createdAt: ts,

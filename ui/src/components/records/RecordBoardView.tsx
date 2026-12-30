@@ -37,6 +37,7 @@ import {
   recordBoardGroupPillStyle,
   recordBoardLaneSurfaceStyle,
   recordOptionCssVar,
+  resolveDefaultBoardCardPreview,
   resolveIndexedOption,
   type ColumnOptionsMap,
   type IndexedRecordOption,
@@ -81,13 +82,25 @@ function renderCardPropertyValue(params: {
   col: RecordColumn;
   optionsByColumnId: ColumnOptionsMap;
   wrapContent: boolean;
+  coverAttachment?: RecordHydratedAttachment | null;
   userLabels?: ReadonlyMap<string, string>;
   agentLabels?: ReadonlyMap<string, string>;
 }) {
-  const { record, col, optionsByColumnId, wrapContent, userLabels, agentLabels } = params;
+  const {
+    record,
+    col,
+    optionsByColumnId,
+    wrapContent,
+    coverAttachment,
+    userLabels,
+    agentLabels,
+  } = params;
 
   if (col.kind === "files") {
-    const attachments = getRecordAttachmentItems(record, col);
+    const rawAttachments = getRecordAttachmentItems(record, col);
+    const attachments = coverAttachment
+      ? rawAttachments.filter((att) => att.assetId !== coverAttachment.assetId)
+      : rawAttachments;
     if (attachments.length === 0) return null;
     const shown = wrapContent ? attachments : attachments.slice(0, 2);
     const overflow = attachments.length - shown.length;
@@ -352,6 +365,7 @@ const RecordBoardCard = memo(function RecordBoardCard({
         col,
         optionsByColumnId,
         wrapContent: settings.wrapContent,
+        coverAttachment,
         userLabels,
         agentLabels,
       }),
@@ -433,11 +447,6 @@ export function RecordBoardView({
   onOpenRecord,
   onMoveRecord,
 }: RecordBoardViewProps) {
-  const settings = useMemo(
-    () => normalizeRecordViewSettings(viewSettings),
-    [viewSettings],
-  );
-
   const [dragOverLaneId, setDragOverLaneId] = useState<string | null>(null);
 
   const visibleColumns = useMemo(
@@ -450,6 +459,16 @@ export function RecordBoardView({
     const seen = new Set(visibleColumns.map((c) => c.id));
     return [...visibleColumns, ...activeAll.filter((c) => !seen.has(c.id))];
   }, [allColumns, columns, visibleColumns]);
+
+  const defaultCardPreview = useMemo(
+    () => resolveDefaultBoardCardPreview({ columns: previewColumns, records }),
+    [previewColumns, records],
+  );
+
+  const settings = useMemo(
+    () => normalizeRecordViewSettings(viewSettings, { defaultCardPreview }),
+    [defaultCardPreview, viewSettings],
+  );
 
   const allColumnsForIndex = useMemo(
     () =>
