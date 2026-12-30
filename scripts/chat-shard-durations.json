@@ -6,11 +6,12 @@
     "github-actions:50250299599@3bc3cb20a5f6"
   ],
   "coverage": {
-    "measured": 34,
-    "inventory": 34
+    "measured": 35,
+    "inventory": 35
   },
   "durations": {
     "server/src/__tests__/chat-channels/board-and-shared-core.integration.test.ts": 62795,
+    "server/src/__tests__/chat-channels/discord-agent-tools.integration.test.ts": 18000,
     "server/src/__tests__/chat-channels/discord-command-registration.integration.test.ts": 12500,
     "server/src/__tests__/chat-channels/discord-gateway-lease.integration.test.ts": 7200,
     "server/src/__tests__/chat-channels/discord-gateway-shutdown-lease.integration.test.ts": 1200,
