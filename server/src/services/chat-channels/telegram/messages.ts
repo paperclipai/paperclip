@@ -394,6 +394,5 @@ export function telegramMessageMentionedBot(
   if (!text) return null;
   const matches = [...text.matchAll(/(?:^|[^a-zA-Z0-9_])@([a-zA-Z0-9_]+)(?=$|[^a-zA-Z0-9_])/g)]
     .map((m) => m[1]!.toLowerCase());
-  if (matches.length === 0) return null;
-  return matches.includes(cleanBot);
+  return matches.includes(cleanBot) ? true : null;
 }

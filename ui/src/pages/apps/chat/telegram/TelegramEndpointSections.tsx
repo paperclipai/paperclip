@@ -167,7 +167,7 @@ export function TelegramSettingsSection({
         </p>
         {endpointId && (
           <div className="border-t border-border pt-3">
-            <TelegramTestMessageButton endpointId={endpointId} />
+            <TelegramTestMessageButton key={endpointId} endpointId={endpointId} />
           </div>
         )}
       </div>
