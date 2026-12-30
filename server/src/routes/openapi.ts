@@ -5998,7 +5998,7 @@ registry.registerPath({
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
-const PROJECT_ACCESS_PAGE = "The project owner, their team lead or an administrator changes who can see a private project on its Configuration page at /<prefix>/projects/<projectId>/configuration. When you cannot make the change, give the person that page as a Markdown link, in your reply or in the card you post.";
+const PROJECT_ACCESS_PAGE = "The project's owner or an administrator changes who can see a private project on its Configuration page at /<prefix>/projects/<projectId>/configuration. When you cannot make the change, give the person that page as a Markdown link, in your reply or in the card you post.";
 registry.registerPath({
   method: "get",
   path: "/api/projects/{id}/access-members",
@@ -6312,7 +6312,7 @@ registry.registerPath({
   path: "/api/routines/{id}",
   tags: ["routines"],
   summary: "Update a routine",
-  description: `Agents can update routines assigned to them, routines the person they work for is responsible for, routines their shared team owns, and routines of agents that report directly to them when that person may assign tasks. Reassigning a routine also needs that person to be allowed to assign tasks. After a change, link the routine at /<prefix>/routines/<routineId>. ${PLUGIN_MANAGED_ROUTINE_GUIDANCE}`,
+  description: `Agents can update routines assigned to them, routines the person they work for is responsible for, routines their shared team owns, and routines of agents that report directly to them when that person may assign tasks. On a routine another agent runs, turning it on, changing its schedule or changing who runs it also needs that person to be allowed to assign tasks. After a change, link the routine at /<prefix>/routines/<routineId>. ${PLUGIN_MANAGED_ROUTINE_GUIDANCE}`,
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(updateRoutineSchema),

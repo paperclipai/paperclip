@@ -596,6 +596,7 @@ describe("openapi routes", () => {
       expect(spec.paths[path][method].description, `${method} ${path}`).toContain(page);
     }
     expect(spec.paths["/api/routines/{id}"].patch.description).toContain("agents that report directly to them");
+    expect(spec.paths["/api/routines/{id}"].patch.description).toContain("turning it on, changing its schedule or changing who runs it");
   });
 
   it("documents owned conversation reads and exact revision access separately", () => {
