@@ -375,13 +375,15 @@ export function telegramMessageMentionedBot(
     return true;
   }
   const text = typeof message.text === "string" ? message.text : "";
+  const trimmedText = text.trim();
   if (
     isTelegramUnwrappedTaskMessage({
       text,
       raw: message.raw,
       botUsername: endpoint.botUsername,
     }) ||
-    telegramCommandForThisBot(text, endpoint.botUsername) !== null
+    (trimmedText.startsWith("/") &&
+      telegramCommandForThisBot(trimmedText, endpoint.botUsername) !== null)
   ) {
     return true;
   }

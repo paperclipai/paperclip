@@ -37,7 +37,7 @@ import type {
 
 import type { EndpointRecord } from "../runtime-types.js";
 
-function telegramCommandForThisBot(
+export function telegramCommandForThisBot(
   text: string,
   botUsername?: string | null,
 ): string | null {

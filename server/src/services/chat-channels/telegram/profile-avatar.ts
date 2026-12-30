@@ -36,7 +36,11 @@ export async function renderTelegramBotAvatarPng(
   const appearance = {
     ...resolveAgentAppearance(agent?.appearance ?? null, endpoint.assignedAgentId),
   };
-  delete appearance.customAvatarAssetId;
+  if (appearance.customAvatarAssetId) {
+    throw unprocessable(
+      "This agent uses a custom uploaded avatar. Download it and upload it via @BotFather /setuserpic instead.",
+    );
+  }
   const render =
     renderAvatar ??
     ((request: AgentAvatarRequest) =>
