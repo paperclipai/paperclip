@@ -165,7 +165,7 @@ it("reads joined Discord threads through the assigned gateway and refuses stale 
     await toolAccess.bindProfile(profileId,{targetType:"agent",targetId:agentId,priority:100},actor);
     const tools=await list();
     expect(tools).toHaveLength(1);
-    const call=()=>gateway.executeTool({sessionToken:token,tool:tools[0]!.name,parameters:{channelId,threadId,limit:1}});
+    const call=(idempotencyKey?:string)=>gateway.executeTool({idempotencyKey,sessionToken:token,tool:tools[0]!.name,parameters:{channelId,threadId,limit:1}});
     // Even an existing gateway session must lose the reader when its run
     // no longer owns the task. Discovery and execution both fail closed.
     resolve.mockClear(); fetch.mockClear();
@@ -174,8 +174,17 @@ it("reads joined Discord threads through the assigned gateway and refuses stale 
     await expect(call()).rejects.toThrow();
     expect(resolve).not.toHaveBeenCalled(); expect(fetch).not.toHaveBeenCalled();
     await db.update(issues).set({executionRunId:runId}).where(eq(issues.id,issueId));
-    const result=await call();
+    const key = randomUUID();
+    const result=await call(key);
     expect(result).toMatchObject({result:{data:{name:thread.name,messages:[{authorId:requester,content:"earlier text"}]}}});
+    // A saved summary must never substitute for a current Discord permission check.
+    access.permission_overwrites = [{id:requester,type:1,deny:"1024",allow:"0"}];
+    fetch.mockClear();
+    await expect(call(key)).rejects.toMatchObject({status:409,reasonCode:"discord_read_key_used",details:{}});
+    expect(fetch).not.toHaveBeenCalled();
+    await expect(call(randomUUID())).rejects.toMatchObject({reasonCode:"discord_unavailable"});
+    expect(fetch).toHaveBeenCalled();
+    access.permission_overwrites = [];
     // Simulate the Runner transport between the wired public MCP broker and
     // this run's gateway. Neither the session token nor the endpoint is an input.
     const normalizedSessionId=randomUUID();
@@ -309,6 +318,10 @@ it("reads joined Discord threads through the assigned gateway and refuses stale 
     fetch.mockClear();
     await raceApproval(call,{name:thread.name,messages:[{authorId:requester,content:"earlier text"}]});
     expect(fetch.mock.calls.filter(([url])=>String(url).endsWith(child+"/messages?limit=1"))).toHaveLength(1);
+    // A completed approval cannot supply history or authorize another read.
+    fetch.mockClear();
+    await expect(call(randomUUID())).rejects.toMatchObject({reasonCode:"approval_required"});
+    expect(fetch).not.toHaveBeenCalled();
     expect(await list()).toHaveLength(1);
     await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId,connectionId));
     expect(await list()).toHaveLength(0);

@@ -211,3 +211,17 @@ The caller needs company access and `connections:profiles`. Returns the effectiv
 - `full` (default, or when `view` is omitted): hydrates full `ToolCatalogEntry` records for `allowedTools`, including `description`, `inputSchema`, `outputSchema`, `annotations`, and `icons`.
 - `summary` (`?view=summary`): returns compact `ToolCatalogSummaryEntry` rows (`id`, `connectionId`, `toolName`, `title`, `riskLevel`, `isReadOnly`, `isWrite`, `isDestructive`) and stripped profile `entries`/`bindings` so Permissions UI callers avoid transferring large tool schemas.
 - `connections` (`?view=connections`): skips per-tool catalog hydration and returns only four fields — `agentId`, `profileIds` (effective active profile IDs), `allowedConnectionIds` (sorted distinct connection IDs with at least one allowed active tool under the effective profile rules and install boundaries), and `installedConnections` — for surfaces such as Agent Identity widgets that do not render individual tools.
+
+## Discord thread reader review
+
+Use `POST /api/tool-connections/:connectionId/catalog/discord-thread/review` from an active Board session with company membership, connection manager access and `connections:configure`. MCP OAuth cannot perform these operations. Send the assigned agent UUID as `agentId` with exactly one of the following operations.
+
+| Operation | Additional JSON fields | Response |
+| --- | --- | --- |
+| Check | `"check": "discord_thread"` | Returns `endpointId`, `versionHash`, `canReview` and `canWithdraw` without changing the catalog. |
+| Review | `"allow": "discord_thread"` | Save the receipt with `endpointId`, `catalogEntryId` and `versionHash`. Review alone does not install the connection or grant access. |
+| Withdraw | `"withdraw": "discord_thread"` and all three receipt fields | Returns `catalogEntryId` and status `disabled`. Existing chat resources and installs remain intact. |
+
+Use the original connection and agent for withdrawal. A stale receipt or disabled entry returns 409. Check current state before continuing. Review cannot reactivate a disabled entry. Withdrawal blocks subsequent calls and does not cancel an in-flight read.
+
+Use a new idempotency key for each fresh read. Reusing a recorded read key returns 409 instead of cached history. Each new read follows current policy and may require a new approval.

@@ -6,7 +6,7 @@ import { toolConnections, chatEndpoints as e, chatEndpointResources as r, toolCa
 import type { ToolGatewayDescriptor, ToolGatewaySession } from "../tool-gateway.js";
 import type { discordTaskService } from "../chat-discord-task.js";
 import { instanceSettingsService } from "../instance-settings.js";
-import { directDiscordScope } from "./discord-scope.js";
+import { discoverDiscordScopes } from "./discord-scope.js";
 
 export type DiscordReader = ReturnType<typeof discordTaskService>["readDiscordThread"];
 const id = {type:"string", pattern:"^[1-9][0-9]{16,19}$"};
@@ -91,10 +91,11 @@ async function candidates(db: Db, s: Pick<ToolGatewaySession,"companyId"|"agentI
     .where(and(eq(e.companyId,companyId),eq(e.assignedAgentId,agentId),
       eq(e.provider,"discord"),eq(e.status,"active")));
 
-  for (const {endpointId,connectionId,applicationId,catalogEntryId,channelId,annotations} of rows) {
+  const scopes = await discoverDiscordScopes(db,{companyId,agentId,runId,issueId,identityContextId},rows);
+  for (const {endpointId,connectionId,applicationId,catalogEntryId,annotations} of rows) {
     if (annotations.discordAgentId !== agentId || annotations.discordEndpointId !== endpointId) continue;
     const binding = {companyId,agentId,runId,issueId,identityContextId,endpointId};
-    try { await directDiscordScope(db,binding,channelId); } catch { continue; }
+    if (!scopes.has(endpointId)) continue;
     const tool: ToolGatewayDescriptor = {
       name:`discord-bot.${endpointId}:${spec.toolName}`, displayName:spec.toolName,
       pluginId:`discord-bot:${endpointId}`, providerType:"paperclip_discord_chat", risk:"read",

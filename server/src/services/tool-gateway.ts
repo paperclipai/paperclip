@@ -2023,7 +2023,13 @@ export function createToolGatewayService(
       );
     }
     try {
-      return await policyService.recordInvocation(input, decision, recordOptions);
+      const recorded = await policyService.recordInvocation(input, decision, recordOptions);
+      // Keys can collide across tools. Neither side may replay Discord history.
+      if (recorded.replayed && (input.request.providerType === "paperclip_discord_chat" ||
+          recorded.invocation.providerType === "paperclip_discord_chat")) {
+        throw new ToolGatewayHttpError(409, "Use a new key for a fresh read.", "discord_read_key_used");
+      }
+      return recorded;
     } catch (error) {
       const details = error instanceof HttpError ? asRecord(error.details) : null;
       if (error instanceof HttpError && error.status === 409 && details?.reasonCode === "legacy_tool_idempotency_unverifiable") {
@@ -13554,7 +13560,9 @@ export function createToolGatewayService(
     }
     // Stored Discord receipts and history have no fresh destination checks.
     // Never expose them through the generic approved-action cache or waiter.
-    if (input.discord && (actionRequest.status === "executed" || actionRequest.status === "executing")) {
+    // A fresh read must go through policy again, including a new approval if needed.
+    if (input.discord && actionRequest.status === "executed") return null;
+    if (input.discord && actionRequest.status === "executing") {
       rejectDiscordApprovalReplay();
     }
     if (actionRequest.status === "executed") {
@@ -16677,7 +16685,8 @@ export function createToolGatewayService(
           })
           .where(eq(toolInvocations.id, invocationId));
       } else {
-        const savedRead = completedRead?.policyDecision === "allow" ? completedRead : null;
+        const savedRead = tool.providerType !== "paperclip_discord_chat" &&
+          completedRead?.policyDecision === "allow" ? completedRead : null;
         const teamsGatewayBinding = session.agentId && session.runId && session.issueId
           ? { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId }
           : null;
