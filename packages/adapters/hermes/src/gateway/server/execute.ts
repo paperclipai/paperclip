@@ -891,6 +891,7 @@ export function mapFinalResultForTest(input: {
   const classifiedQuotaRetryNotBefore =
     !quotaOverride && terminalClassification.errorFamily === "provider_quota" && !terminalClassification.retryNotBefore
       ? extractQuotaRetryHint(rawErrorMessage)
+        ?? toSafeIsoTimestamp(Date.now() + HERMES_GATEWAY_QUOTA_FALLBACK_SEC * 1000)
       : null;
   const effectiveRetryNotBefore = terminalClassification.retryNotBefore
     ?? quotaOverride?.retryNotBefore

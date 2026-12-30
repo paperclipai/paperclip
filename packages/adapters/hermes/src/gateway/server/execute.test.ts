@@ -1458,7 +1458,7 @@ describe("mapFinalResultForTest", () => {
     expect(result.retryNotBefore).toBe(new Date(now + 4825 * 1000).toISOString());
   });
 
-  it("ignores a message retry-after more than 45 days out", () => {
+  it("replaces a message retry-after more than 45 days out with the fallback cool-down", () => {
     const now = new Date("2026-09-04T00:00:00Z").getTime();
     vi.spyOn(Date, "now").mockReturnValue(now);
     const map = (runId: string, error: string) => mapFinalResultForTest({
@@ -1472,7 +1472,7 @@ describe("mapFinalResultForTest", () => {
     expect(overridden.retryNotBefore).toBe(new Date(now + 60 * 1000).toISOString());
     const classified = map("run-classified-far", "usage limit reached; retry after 3888001s");
     expect(classified.errorFamily).toBe("provider_quota");
-    expect(classified.retryNotBefore).toBeUndefined();
+    expect(classified.retryNotBefore).toBe(new Date(now + 60 * 1000).toISOString());
   });
 
   it("leaves unrelated terminal failures untouched", () => {
