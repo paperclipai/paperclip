@@ -85,10 +85,20 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
   const [azureKeyPrefix, setAzureKeyPrefix] = useState("");
   const [azureAccountKey, setAzureAccountKey] = useState("");
   const [azureClientSecret, setAzureClientSecret] = useState("");
+  const [confirmingReset, setConfirmingReset] = useState(false);
 
   const savedBackend = statusQuery.data?.backend ?? null;
+  const hasAnyS3CredentialInput = Boolean(
+    s3AccessKeyId.trim() || s3SecretAccessKey.trim() || s3SessionToken.trim(),
+  );
+  const hasFullS3CredentialInput = Boolean(
+    s3AccessKeyId.trim() && s3SecretAccessKey.trim(),
+  );
+  const hasIncompleteS3Credentials =
+    provider === "s3" && hasAnyS3CredentialInput && !hasFullS3CredentialInput;
 
   function resetDraftFields() {
+    setConfirmingReset(false);
     setProvider("s3");
     setFallbackReadDefault(true);
     setS3Bucket("");
@@ -110,8 +120,12 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
 
   function buildPayload(): UpsertCompanyStorageBackendInput {
     if (provider === "s3") {
-      const hasInlineCreds =
-        s3AccessKeyId.trim().length > 0 && s3SecretAccessKey.trim().length > 0;
+      if (hasIncompleteS3Credentials) {
+        throw new Error(
+          "Enter both Access Key ID and Secret Access Key to replace saved S3 credentials, or leave all credential fields blank.",
+        );
+      }
+      const hasInlineCreds = hasFullS3CredentialInput;
       return {
         provider: "s3",
         status: "active",
@@ -170,12 +184,16 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
 
   const probeMutation = useMutation<CompanyStorageBackendProbeResult, Error>({
     mutationFn: () => {
+      if (hasIncompleteS3Credentials) {
+        throw new Error(
+          "Enter both Access Key ID and Secret Access Key to test updated S3 credentials, or leave all credential fields blank.",
+        );
+      }
       const hasDraft =
         provider === "s3"
           ? Boolean(s3Bucket.trim()) &&
             (Boolean(savedBackend && savedBackend.provider === "s3") ||
-              (Boolean(s3AccessKeyId.trim()) &&
-                Boolean(s3SecretAccessKey.trim())))
+              hasFullS3CredentialInput)
           : Boolean(azureContainerUrl.trim()) &&
             (azureAuthMode === "shared_key"
               ? Boolean(savedBackend?.provider === "azure_blob") ||
@@ -196,6 +214,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
   const saveMutation = useMutation({
     mutationFn: () => storageBackendsApi.upsert(companyId, buildPayload()),
     onSuccess: () => {
+      setConfirmingReset(false);
       setS3AccessKeyId("");
       setS3SecretAccessKey("");
       setS3SessionToken("");
@@ -210,6 +229,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
   const removeMutation = useMutation({
     mutationFn: () => storageBackendsApi.remove(companyId),
     onSuccess: () => {
+      setConfirmingReset(false);
       probeMutation.reset();
       void queryClient.invalidateQueries({
         queryKey: ["company-storage-backend", companyId],
@@ -295,10 +315,10 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
 
   const canSave =
     provider === "s3"
-      ? Boolean(s3Bucket.trim()) &&
+      ? !hasIncompleteS3Credentials &&
+        Boolean(s3Bucket.trim()) &&
         Boolean(s3Region.trim()) &&
-        (Boolean(savedBackend?.provider === "s3") ||
-          (Boolean(s3AccessKeyId.trim()) && Boolean(s3SecretAccessKey.trim())))
+        (Boolean(savedBackend?.provider === "s3") || hasFullS3CredentialInput)
       : Boolean(azureContainerUrl.trim()) &&
         (azureAuthMode === "shared_key"
           ? Boolean(savedBackend?.provider === "azure_blob") ||
@@ -340,6 +360,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
           <Select
             value={provider}
             onValueChange={(val) => {
+              setConfirmingReset(false);
               probeMutation.reset();
               saveMutation.reset();
               setProvider(val as CompanyStorageProvider);
@@ -431,6 +452,12 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
                   onChange={(e) => setS3SessionToken(e.target.value)}
                 />
               </Field>
+              {hasIncompleteS3Credentials && (
+                <p role="alert" className="mt-2 text-xs text-destructive">
+                  Enter both Access Key ID and Secret Access Key to replace saved
+                  credentials, or clear all credential fields to keep existing keys.
+                </p>
+              )}
             </div>
           </div>
         ) : (
@@ -541,6 +568,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
             size="sm"
             variant="outline"
             disabled={
+              hasIncompleteS3Credentials ||
               (!canSave && !savedBackend) ||
               probeMutation.isPending ||
               saveMutation.isPending
@@ -549,20 +577,58 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
           >
             {probeMutation.isPending ? "Testing storage…" : "Test storage"}
           </Button>
-          {savedBackend && (
+          {savedBackend && !confirmingReset && (
             <Button
               type="button"
               size="sm"
               variant="ghost"
               disabled={removeMutation.isPending || saveMutation.isPending}
-              onClick={() => removeMutation.mutate()}
+              onClick={() => setConfirmingReset(true)}
             >
-              {removeMutation.isPending
-                ? "Removing…"
-                : "Reset to default storage"}
+              Reset to default storage
             </Button>
           )}
         </div>
+
+        {savedBackend && confirmingReset && (
+          <div
+            role="alert"
+            className="space-y-3 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-foreground"
+          >
+            <p className="font-medium text-destructive">
+              Existing files in BYO storage are not migrated automatically
+            </p>
+            <p className="text-muted-foreground">
+              Removing this storage backend switches new and historical reads back
+              to default storage without copying objects already written to your{" "}
+              {savedBackend.provider === "s3" ? "S3 bucket" : "Azure Blob container"}.
+              Attachments, run logs, skill packages, and computer snapshots stored
+              there will stop loading unless migrated first.
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                disabled={removeMutation.isPending}
+                onClick={() => removeMutation.mutate()}
+              >
+                {removeMutation.isPending
+                  ? "Removing…"
+                  : "Confirm reset to default storage"}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={removeMutation.isPending}
+                onClick={() => setConfirmingReset(false)}
+              >
+                Cancel
+              </Button>
+            </div>
+          </div>
+        )}
 
         {probeMutation.isSuccess && (
           <p role="status" className="text-xs text-foreground">

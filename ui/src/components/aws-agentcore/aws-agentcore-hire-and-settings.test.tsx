@@ -508,6 +508,50 @@ describe("AWS Bedrock & AgentCore UI — Hire flow, Step 1 cleanliness, roster p
       expect(container.textContent).toContain("Verified read/write round-trip");
     });
 
+    // Entering only one S3 credential field disables Save/Test and warns instead of silently discarding
+    const accessKeyInput = container.querySelector(
+      'input[aria-label="S3 Access Key ID"]',
+    ) as HTMLInputElement;
+    await act(async () => {
+      nativeSetter?.call(accessKeyInput, "AKIA_PARTIAL_ONLY");
+      accessKeyInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(container.textContent).toContain(
+      "Enter both Access Key ID and Secret Access Key",
+    );
+    const saveBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Save storage"),
+    )!;
+    expect(saveBtn.disabled).toBe(true);
+    await act(async () => {
+      nativeSetter?.call(accessKeyInput, "");
+      accessKeyInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    // Clicking "Reset to default storage" requires explicit warning confirmation before removing
+    const removeSpy = vi
+      .spyOn(storageBackendsApi, "remove")
+      .mockResolvedValue({ deleted: true });
+    const resetBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Reset to default storage",
+    )!;
+    await act(async () => {
+      resetBtn.click();
+    });
+    expect(removeSpy).not.toHaveBeenCalled();
+    expect(container.textContent).toContain(
+      "Existing files in BYO storage are not migrated automatically",
+    );
+    const confirmResetBtn = Array.from(
+      container.querySelectorAll("button"),
+    ).find((b) => b.textContent?.trim() === "Confirm reset to default storage")!;
+    await act(async () => {
+      confirmResetBtn.click();
+    });
+    await vi.waitFor(() => {
+      expect(removeSpy).toHaveBeenCalledWith(COMPANY_ID);
+    });
+
     // Switch companyId to OTHER_COMPANY_ID (no saved backend) -> drafts and probe status reset!
     await renderForCompany(OTHER_COMPANY_ID);
     await vi.waitFor(() => {
