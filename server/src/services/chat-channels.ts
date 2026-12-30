@@ -56,6 +56,7 @@ import { createSlackTaskStartResolution } from "./chat-channels/slack/task-start
 import { createSlackBoardMessages } from "./chat-channels/slack/board-messages.js";
 import { createTeamsBoardMessages } from "./chat-channels/microsoft-teams/board-messages.js";
 import { createTelegramBoardMessages } from "./chat-channels/telegram/board-messages.js";
+import { createDiscordBoardMessages } from "./chat-channels/discord/board-messages.js";
 import { PROVIDER_LABELS, CAPABILITIES } from "./chat-channels/provider-catalog.js";
 import { createMessageResourceAdmission } from "./chat-channels/inbound/resource-admission.js";
 import type { DiscordGatewayOwnership } from "./chat-channels/runtime-types.js";
@@ -162,6 +163,11 @@ import {
   teamsInboundControls,
   teamsNativeThreadControlResponse,
 } from "./chat-channels/microsoft-teams/messages.js";
+import {
+  discordInboundControls,
+  discordMessageMeetsMentionRequirement,
+  discordNativeThreadControlResponse,
+} from "./chat-channels/discord/messages.js";
 import {
   githubSupplementalLifecycleFromRequest,
 } from "./chat-channels/github/messages.js";
@@ -1049,12 +1055,13 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { handleTelegramGenerationStopped, reserveTelegramPublicationDraft } = createTelegramPublicationDrafts(db, { runtimeCallbackRecord, runtimeCallbackEndpoint, runtimeFor, runtime, runtimeContexts, credentialFingerprint, authorizeRetainedChatSourcePublication });
   const { recordSlackFileUploadReceipt, stageSlackFilePublicationSuccess, processPendingSlackFileUploadReceipts, nextSlackReceiptAt } = createSlackFileReceipts(db, { endpointRecord, withCredentialMutationLease, runtimeCallbackEndpoint, nonDirectDestinationAllowed, runtimeFor, isExplicitOperatorPublication, recordExactOutboundPublicationLink });
   const { processPendingSlackSessionSyncs } = createSlackSessionStatus(db, { endpointRecord, withCredentialMutationLease, runtimeCallbackEndpoint, nonDirectDestinationAllowed, runIdFromMilestonePublication, resolveCredentials, fetchImpl, redactError, get slackSessionSyncSelectionBarrier() { return options.slackSessionSyncSelectionBarrier; } });
-  const { reconcileDiscordCommands, handleDiscordNativeCommand } = createDiscordCommands(db, { endpointRecord, runtimeContextForRecord, runtimeGeneration, credentialFingerprint, resolveCredentialRefs, fetchImpl, withCredentialMutationLease, runtimeCallbackRecord, ensurePrincipal, runtimeCallbackEndpoint, nonDirectDestinationAllowed, lockCurrentPrincipalAuthorization, getDiscordGatewayOwnership: (endpointId) => discordGatewayOwnerships.get(endpointId), discordGatewayRuntimeIsCurrent, stageAuthorizedTaskControlPublication, scheduleMessageProcessing, processPendingPublications });
+  const { reconcileDiscordCommands, handleDiscordNativeCommand } = createDiscordCommands(db, { endpointRecord, runtimeContextForRecord, runtimeGeneration, credentialFingerprint, resolveCredentialRefs, fetchImpl, withCredentialMutationLease, runtimeCallbackRecord, ensurePrincipal, runtimeCallbackEndpoint, nonDirectDestinationAllowed, lockCurrentPrincipalAuthorization, getDiscordGatewayOwnership: (endpointId) => discordGatewayOwnerships.get(endpointId), discordGatewayRuntimeIsCurrent, stageAuthorizedTaskControlPublication, scheduleMessageProcessing, processPendingPublications, get heartbeat() { return options.heartbeat; } });
   const { latestSlackDmControlThreadId, finalizeSlackTaskStartFailure, admitConfirmedSlackTaskStart, processSlackTaskStart, processPendingSlackTaskStarts } = createSlackTaskStart(db, { endpointRecord, runtimeGeneration, credentialFingerprint, invalidateRuntime, runtimeFor, processMessage, runtimeContextForRecord, redactError, withCredentialMutationLease, sponsorAllowsGuest, nonDirectDestinationAllowed, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, get slackTaskAdmissionClaimBarrier() { return options.slackTaskAdmissionClaimBarrier; }, maxErrorText: MAX_ERROR_TEXT });
   const { resolveSlackTaskStart } = createSlackTaskStartResolution(db, { endpointRecord, withCredentialMutationLease, runtimeFor, runtimeContextForRecord, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, sponsorAllowsGuest, nonDirectDestinationAllowed, finalizeSlackTaskStartFailure, admitConfirmedSlackTaskStart, get deferWebhookProcessing() { return options.deferWebhookProcessing; } });
   const { processPendingSlackBoardMessages } = createSlackBoardMessages(db, { endpointRecord, resolveCredentials, fetchImpl, get heartbeat() { return options.heartbeat; } });
   const { processPendingTeamsBoardMessages } = createTeamsBoardMessages(db, { endpointRecord, fetchImpl, get heartbeat() { return options.heartbeat; } });
   const { processPendingTelegramBoardMessages, resumeDeferredTelegramBoardWake } = createTelegramBoardMessages(db, { endpointRecord, fetchImpl, get heartbeat() { return options.heartbeat; } });
+  const { processPendingDiscordBoardMessages } = createDiscordBoardMessages(db, { endpointRecord, fetchImpl, get heartbeat() { return options.heartbeat; } });
   const { handleSlackSlashCommand } = createSlackCommands(db, {
     runtime, runtimeFor, handleSdkMessage, stageProviderEffect, scheduleProviderEffect, ensurePrincipal,
     runtimeCallbackEndpoint, getPublicBaseUrl, canonicalProviderResourceId, nonDirectDestinationAllowed,
@@ -2056,15 +2063,21 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       const teamsControls = endpoint.provider === "microsoft-teams"
         ? teamsInboundControls(endpoint, message, surfaceKind)
         : null;
+      const discordControls = endpoint.provider === "discord"
+        ? discordInboundControls(endpoint, message, surfaceKind)
+        : null;
       const controlCommand = telegramControls
         ? telegramControls.controlCommand
         : teamsControls
           ? teamsControls.controlCommand
-          : isLinear ? linearControlCommand(message.text) : null;
+          : discordControls
+            ? discordControls.controlCommand
+            : isLinear ? linearControlCommand(message.text) : null;
       const guidanceCommand = telegramControls?.guidanceCommand ?? null;
       const bypassesControlChronology =
         telegramControls?.bypassesControlChronology ??
         teamsControls?.bypassesControlChronology ??
+        discordControls?.bypassesControlChronology ??
         (controlCommand === "status" || controlCommand === "stop");
       const endpointAllowed =
         endpoint.status === "verifying" || endpoint.status === "active";
@@ -2088,8 +2101,10 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         !principalResolution.linkedDenied &&
         (principalResolution.userId !== null || guestSponsorAllowed || publicVoiceTaskAllowed);
       const mentionAllowed =
-        endpoint.provider !== "microsoft-teams" ||
-        teamsMessageMeetsMentionRequirement(endpoint, thread, trigger, message);
+        (endpoint.provider !== "microsoft-teams" ||
+          teamsMessageMeetsMentionRequirement(endpoint, thread, trigger, message)) &&
+        (endpoint.provider !== "discord" ||
+          discordMessageMeetsMentionRequirement(endpoint, thread, trigger, message));
       const activationAllowed =
         addressed ||
         existingConversation !== null ||
@@ -2340,6 +2355,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       if (controlCommand) {
         const isTelegramForumTopic = telegramControls?.isForumTopic === true;
         const isTeamsNativeThread = teamsControls?.isNativeThread === true;
+        const isDiscordNativeThread = discordControls?.isNativeThread === true;
         const taskLabel = existingIssue
           ? `${existingIssue.identifier}: ${existingIssue.title}`
           : "No task is active in this conversation.";
@@ -2389,23 +2405,30 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 ? telegramForumControlResponse("new", taskLabel, Boolean(existingIssue), Boolean(existingConversation))
                 : isTeamsNativeThread
                   ? teamsNativeThreadControlResponse("new", taskLabel, Boolean(existingIssue), Boolean(existingConversation))
-                  : "Send your request to start a new Paperclip task."
+                  : isDiscordNativeThread
+                    ? discordNativeThreadControlResponse("new", taskLabel, Boolean(existingIssue), Boolean(existingConversation))
+                    : "Send your request to start a new Paperclip task."
               : existingConversation
                 ? isTelegramForumTopic
                   ? telegramForumControlResponse("close", taskLabel, Boolean(existingIssue), true)
                   : isTeamsNativeThread
                     ? teamsNativeThreadControlResponse("close", taskLabel, Boolean(existingIssue), true)
-                    : "This chat conversation is closed. Send another message to start a new task."
+                    : isDiscordNativeThread
+                      ? discordNativeThreadControlResponse("close", taskLabel, Boolean(existingIssue), true)
+                      : "This chat conversation is closed. Send another message to start a new task."
                 : isTeamsNativeThread
                   ? teamsNativeThreadControlResponse("close", taskLabel, Boolean(existingIssue), false)
-                  : "No task is active. Send a message to start one.";
+                  : isDiscordNativeThread
+                    ? discordNativeThreadControlResponse("close", taskLabel, Boolean(existingIssue), false)
+                    : "No task is active. Send a message to start one.";
         const publicationBinding =
           existingConversation && existingIssue
             ? { conversation: existingConversation, issue: existingIssue }
             : null;
         if (publicationBinding) {
           const publicationControl =
-            controlCommand === "new" && (isTelegramForumTopic || isTeamsNativeThread)
+            controlCommand === "new" &&
+            (isTelegramForumTopic || isTeamsNativeThread || isDiscordNativeThread)
               ? "new_guidance"
               : controlCommand;
           const staged = await db.transaction(async (tx) => {
@@ -2894,7 +2917,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           (currentEndpoint.provider !== "slack" ||
             slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message)) &&
           (currentEndpoint.provider !== "microsoft-teams" ||
-            teamsMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message));
+            teamsMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message)) &&
+          (currentEndpoint.provider !== "discord" ||
+            discordMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message));
         if (
           !endpointStillAllowed ||
           !mentionStillAllowed ||
@@ -3043,7 +3068,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       }
       if (
         endpoint.provider === "imessage-photon" ||
-        endpoint.provider === "microsoft-teams"
+        endpoint.provider === "microsoft-teams" ||
+        endpoint.provider === "discord"
       ) {
         const earlyTyping = thread.startTyping("Working…").catch(() => undefined);
         backgroundMessageTasks.add(earlyTyping);
@@ -3663,6 +3689,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       processPendingProviderEffects(limit), processPendingSlackBoardMessages(limit),
       processPendingTeamsBoardMessages(limit),
       processPendingTelegramBoardMessages(limit),
+      processPendingDiscordBoardMessages(limit),
       processPendingSlackTaskStarts(limit), processPendingReceiptReactions(limit),
       processPendingSlackSessionStops(limit), slackRegistration.processPendingVerificationMessages(limit),
     ]);
@@ -4183,7 +4210,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
 
   const { replayPublication, resolvePublication, resolveProviderEffect } = createChatPublicationResolution(db, { endpointRecord, withCredentialMutationLease, teamsTransferProtocol, commitTaskControlCompletion, processPendingPublications, processProviderEffect });
   const { prepareTeamsBoardSend } = createTeamsBoardSendPreparation(db, { endpointRecord, runtimeFor });
-  const { getPublicationBatchStatus, publishComment, publishBoardMessage } = createChatPublicationRequests(db, { endpointRecord, stageTeamsBoardFileIntent, processPendingSlackBoardMessages, processPendingTeamsBoardMessages, processPendingTelegramBoardMessages, processPendingPublications, prepareTeamsBoardSend });
+  const { getPublicationBatchStatus, publishComment, publishBoardMessage } = createChatPublicationRequests(db, { endpointRecord, stageTeamsBoardFileIntent, processPendingSlackBoardMessages, processPendingTeamsBoardMessages, processPendingTelegramBoardMessages, processPendingDiscordBoardMessages, processPendingPublications, prepareTeamsBoardSend });
 return {
     registerInteractionContinuationWork,
     registerGitHubReviewCheckWork: githubReviewCheckService(db, fetchImpl).registerCheckWork,
@@ -4265,6 +4292,7 @@ return {
     processPendingSlackBoardMessages,
     processPendingTeamsBoardMessages,
     processPendingTelegramBoardMessages,
+    processPendingDiscordBoardMessages,
     processPendingSlackTaskStarts,
     processPendingVerificationMessages: slackRegistration.processPendingVerificationMessages,
     nextVerificationMessageAt: slackRegistration.nextVerificationMessageAt,
