@@ -109,14 +109,16 @@ test("Coordinator agent switching preserves drafts and opens one conversation on
     await page.goto(f.route);
     await expect(page.getByRole("navigation", { name: "Workspace navigation" })).toBeVisible();
     const editor = page.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]');
-    const contacts = page.getByRole("complementary", { name: "Chat contacts", exact: true });
+    const switcher = page.locator('[data-desktop-contextual-nav="agent-chat"]');
     const switchTo = async (name: string) => {
-      const contact = contacts.getByRole("link", { name: `Open chat with ${name}`, exact: true });
-      await contact.click();
-      await expect(contact).toHaveAttribute("aria-current", "page");
+      await switcher.click();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toBeVisible();
+      await dialog.getByRole("option", { name: new RegExp(`^${name}\\b`) }).click();
+      await expect(switcher).toHaveAccessibleName(`Switch agent. Currently ${name}`);
     };
-    await expect(page.getByRole("heading", { name: "Chat", exact: true })).toBeVisible();
-    await expect(contacts.getByRole("button", { name: "Add chat", exact: true })).toHaveCount(0);
+    await expect(switcher).toHaveAccessibleName("Switch agent. Currently Alpha");
+    await expect(page.getByRole("complementary", { name: "Chat contacts", exact: true })).toHaveCount(0);
     await editor.fill("Unsent Coordinator draft for Alpha");
     await switchTo("Beta");
     await expect(editor).toHaveText("");
@@ -178,13 +180,13 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     };
     const switchAgent = async (name: string) => {
       const dialog = await openPicker();
-      await dialog.getByRole("button", { name: new RegExp(`^${name}\\b`) }).click();
+      await dialog.getByRole("option", { name: new RegExp(`^${name}\\b`) }).click();
       await expect(switcher).toHaveAccessibleName(`Switch agent. Currently ${name}`);
     };
 
     const initialDialog = await openPicker();
     for (const name of chatNames) {
-      await expect(initialDialog.getByRole("button", { name: new RegExp(`^${name}\\b`) })).toBeVisible();
+      await expect(initialDialog.getByRole("option", { name: new RegExp(`^${name}\\b`) })).toBeVisible();
     }
     await page.keyboard.press("Escape");
 
@@ -213,9 +215,9 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     const searchDialog = await openPicker();
     const search = searchDialog.getByPlaceholder("Search by name or role…");
     await search.fill("No matching agent");
-    await expect(searchDialog.getByText("No agents found", { exact: true })).toBeVisible();
+    await expect(searchDialog.getByText("No agents match “No matching agent”", { exact: true })).toBeVisible();
     await search.fill("Beta");
-    await expect(searchDialog.getByRole("button", { name: /^Beta\b/ })).toBeVisible();
+    await expect(searchDialog.getByRole("option", { name: /^Beta\b/ })).toBeVisible();
     await page.keyboard.press("Escape");
     await page.reload();
     await expect(editor).toContainText("Unsent draft for Alpha");
@@ -242,7 +244,7 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     await page.goto(`/${f.company.issuePrefix}/chats`);
     await expect(switcher).toHaveAccessibleName("Switch agent. Currently Alpha");
     const postTerminateDialog = await openPicker();
-    await expect(postTerminateDialog.getByRole("button", { name: /^Beta\b/ })).toHaveCount(0);
+    await expect(postTerminateDialog.getByRole("option", { name: /^Beta\b/ })).toHaveCount(0);
     await page.keyboard.press("Escape");
     await page.goto(`/${f.company.issuePrefix}/chats/${f.agents[1].id}`);
     await expect(page).toHaveURL(new RegExp(`/chats/${f.agents[1].id}$`));
