@@ -72,6 +72,7 @@ import type {
   HeartbeatRun,
   Issue,
   IssueComment,
+  IssueRecentComments,
   LiveEvent,
   ProjectChatTimelinePage,
 } from "@paperclipai/shared";
@@ -2779,6 +2780,14 @@ function invalidateActivityQueries(
           const commentId = readString(details?.commentId) ?? readString(payload.commentInputId)
             ?? readString(readRecord(payload.notificationDetails)?.commentId);
           void invalidateCommentInputFacts(queryClient, ref, commentId);
+          if (selfCommentActivity && commentId && !visibleIssueCommentActivity) {
+            const recentKey = [...queryKeys.issues.comments(ref), "recent"];
+            const recent = queryClient.getQueryData<IssueRecentComments>(recentKey);
+            const acknowledged = queryClient.getQueryData<IssueComment[]>(queryKeys.issues.acknowledgedComments(ref));
+            if (recent && !acknowledged?.some(row => row.id === commentId) && !recent.comments.some(row => row.id === commentId)) {
+              void queryClient.invalidateQueries({ queryKey: recentKey, exact: true, type: "active" });
+            }
+          }
         }
         if (action === "issue.comment_added" || action?.startsWith("issue.queued_comment")) {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
