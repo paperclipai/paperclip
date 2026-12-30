@@ -522,7 +522,7 @@ describeEmbedded("warm PRP attach & pre-turn statement/RPC budgets (meterDatabas
       },
     });
 
-    // Follow-up check_project_auth runs in 2 DB statements/waits (1 pre-RPC clear/load + 1 post-RPC save) and 1 RPC.
+    // Follow-up check_project_auth on the same executionContext reuses the post-prepare cleared lease snapshot in 1 post-RPC save statement/wait and 1 RPC.
     const beforeAuth = primaryMeter.read();
     const authResult = await executeEnvironmentTask(db, workers as never, {
       companyId: f.companyId,
@@ -544,8 +544,8 @@ describeEmbedded("warm PRP attach & pre-turn statement/RPC budgets (meterDatabas
       provider: "openai",
       allowed: true,
     });
-    expect(afterAuth.statements - beforeAuth.statements).toBe(2);
-    expect(afterAuth.waits - beforeAuth.waits).toBe(2);
+    expect(afterAuth.statements - beforeAuth.statements).toBe(1);
+    expect(afterAuth.waits - beforeAuth.waits).toBe(1);
     expect(rpcCalls).toHaveLength(2);
     const [leaseAfterAuth] = await db
       .select()

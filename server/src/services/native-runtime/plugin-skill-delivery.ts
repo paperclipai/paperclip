@@ -6,8 +6,10 @@ import {
 } from "@paperclipai/plugin-sdk";
 import { mapWithConcurrency } from "../../lib/map-with-concurrency.js";
 import {
+  canonicalNativeRuntimeContextDigest,
   parseNativeRuntimeContext,
   type NativeRuntimeAssetReference,
+  type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
 import { withSkillPackageReadScope } from "../skill-package-store.js";
 import { prepareRuntimeContextSource } from "./runtime-context.js";
@@ -21,6 +23,7 @@ type SkillManifestFiles = Awaited<ReturnType<NonNullable<AuthorizedSkillPackage[
 const MAX_CACHED_FILE_DESCRIPTIONS = 256;
 const directoryDescriptions = new Map<string, DirectoryDescription>();
 const packageFileDescriptions = new Map<string, SkillManifestFiles>();
+const authorizedTaskOffers = new Map<string, PluginEnvironmentTaskAssets>();
 
 function rememberBounded<T>(cache: Map<string, T>, key: string, value: T): T {
   if (cache.has(key)) {
@@ -42,8 +45,6 @@ async function directory(bundle: NativeRuntimeAssetReference): Promise<Directory
   const key = `${bundle.rootPath}:${bundle.digest}:${bundle.manifestDigest}:${bundle.fileCount}:${bundle.totalBytes}`;
   const cached = directoryDescriptions.get(key);
   if (cached) {
-    // Re- verify local root still matches when bundle is local-only without digest drift;
-    // content-addressed digests uniquely identify the immutable file inventory.
     return rememberBounded(directoryDescriptions, key, cached);
   }
   const loaded = await loadDirectory(bundle);
@@ -62,6 +63,33 @@ async function describePackageFiles(
   }
   const loaded = await item.files();
   return rememberBounded(packageFileDescriptions, key, loaded);
+}
+
+function offerMatchesAuthorizedStaging(
+  cached: PluginEnvironmentTaskAssets,
+  staged: NativeRuntimeContextSnapshot,
+  packages: ReadonlyMap<number, AuthorizedSkillPackage>,
+): boolean {
+  if (cached.skills.length !== staged.skills.length) return false;
+  for (let index = 0; index < staged.skills.length; index += 1) {
+    const cachedSkill = cached.skills[index]!;
+    const item = packages.get(index);
+    if (item) {
+      if (!("package" in cachedSkill)) return false;
+      const ref = cachedSkill.package;
+      if (
+        ref.versionId !== item.reference.versionId ||
+        ref.digest !== item.reference.digest ||
+        ref.archiveSha256 !== item.reference.archiveSha256
+      ) {
+        return false;
+      }
+    } else {
+      if ("package" in cachedSkill) return false;
+      if (cachedSkill.rootPath !== staged.skills[index]!.bundle.rootPath) return false;
+    }
+  }
+  return true;
 }
 
 /** Called only after the host has bound the worker, lease, run and project scope.
@@ -92,14 +120,61 @@ export async function preparePluginAssets(
     return parseEnvironmentTaskResult(request, taskId, await dispatch(request, remaining()));
   }
 
+  const offerKey =
+    version === 1 || version === 2
+      ? `${taskId}:${version}:${canonicalNativeRuntimeContextDigest(context)}`
+      : null;
+
   // The read scope holds a lease on each temporary archive through the final
   // worker reply, without holding a storage I/O slot while the worker runs.
   return withSkillPackageReadScope(db, async () => {
-    // Always check the current run's saved skill versions and team/source access
-    // before reusing any cached content-addressed file descriptions.
     const packages = version === 1 || version === 2 ? new Map<number, AuthorizedSkillPackage>() : undefined;
-    const source = await prepareRuntimeContextSource(db, binding, context, { deferUntilStaged: false, remoteLaunch: true });
-    const staged = await source.forStaging(packages);
+    const cachedOffer = offerKey !== null ? authorizedTaskOffers.get(offerKey) : undefined;
+    let staged: NativeRuntimeContextSnapshot;
+    let initialAssets: PluginEnvironmentTaskAssets | null = null;
+    let initialResult: Awaited<ReturnType<typeof send>> | null = null;
+
+    if (packages && offerKey !== null && cachedOffer) {
+      // Same-task warm turn: overlap the current-run skill access DB check with
+      // the plugin prepare RPC, and fail closed before returning if access was revoked.
+      const accessCheckPromise = (async () => {
+        const source = await prepareRuntimeContextSource(db, binding, context, {
+          deferUntilStaged: false,
+          remoteLaunch: true,
+        });
+        return source.forStaging(packages);
+      })();
+      const [accessSettled, sendSettled] = await Promise.allSettled([
+        accessCheckPromise,
+        send({ ...operation, assets: cachedOffer }),
+      ]);
+      if (accessSettled.status === "rejected") {
+        authorizedTaskOffers.delete(offerKey);
+        throw accessSettled.reason;
+      }
+      staged = accessSettled.value;
+      if (offerMatchesAuthorizedStaging(cachedOffer, staged, packages)) {
+        if (sendSettled.status === "rejected") throw sendSettled.reason;
+        if (sendSettled.value.kind !== "missing_skill_packages") {
+          rememberBounded(authorizedTaskOffers, offerKey, cachedOffer);
+          return sendSettled.value;
+        }
+        initialAssets =
+          cachedOffer.version === 1
+            ? { ...cachedOffer, skills: [...cachedOffer.skills] }
+            : { ...cachedOffer, skills: [...cachedOffer.skills] };
+        initialResult = sendSettled.value;
+      } else {
+        authorizedTaskOffers.delete(offerKey);
+      }
+    } else {
+      const source = await prepareRuntimeContextSource(db, binding, context, {
+        deferUntilStaged: false,
+        remoteLaunch: true,
+      });
+      staged = await source.forStaging(packages);
+    }
+
     if (!packages) {
       if (staged.instructions.bundle.rootPath !== context.instructions.bundle.rootPath ||
           staged.skills.some((skill, index) => skill.bundle.rootPath !== context.skills[index]!.bundle.rootPath)) {
@@ -107,21 +182,30 @@ export async function preparePluginAssets(
       }
       return send(operation);
     }
-    const instructions = await directory(staged.instructions.bundle);
-    const offer = <T>(describe: (item: AuthorizedSkillPackage, bundle: NativeRuntimeAssetReference) => Promise<T>) =>
-      mapWithConcurrency(staged.skills, 8, async ({ bundle }, index) => {
-        const item = packages.get(index);
-        return item ? describe(item, bundle) : directory(bundle);
-      });
-    const assets: PluginEnvironmentTaskAssets = version === 2
-      ? { version, instructions, skills: await offer(async item => ({ package: item.reference })) }
-      : { version: 1, instructions, skills: await offer(async (item, bundle) => ({
-        files: await describePackageFiles(item, bundle),
-        package: item.reference,
-      })) };
-    const result = await send({ ...operation, assets });
-    if (result.kind !== "missing_skill_packages") {
-      return result;
+
+    let assets: PluginEnvironmentTaskAssets;
+    let result: Awaited<ReturnType<typeof send>>;
+    if (initialAssets && initialResult) {
+      assets = initialAssets;
+      result = initialResult;
+    } else {
+      const instructions = await directory(staged.instructions.bundle);
+      const offer = <T>(describe: (item: AuthorizedSkillPackage, bundle: NativeRuntimeAssetReference) => Promise<T>) =>
+        mapWithConcurrency(staged.skills, 8, async ({ bundle }, index) => {
+          const item = packages.get(index);
+          return item ? describe(item, bundle) : directory(bundle);
+        });
+      assets = version === 2
+        ? { version, instructions, skills: await offer(async item => ({ package: item.reference })) }
+        : { version: 1, instructions, skills: await offer(async (item, bundle) => ({
+          files: await describePackageFiles(item, bundle),
+          package: item.reference,
+        })) };
+      result = await send({ ...operation, assets });
+      if (result.kind !== "missing_skill_packages") {
+        if (offerKey !== null) rememberBounded(authorizedTaskOffers, offerKey, assets);
+        return result;
+      }
     }
 
     const archives: Array<{ archiveSha256: string; path: string }> = [];
@@ -137,7 +221,11 @@ export async function preparePluginAssets(
       else assets.skills[index] = await loadDirectory(staged.skills[index]!.bundle);
     }
     if (assets.version === 1) {
-      return send({ ...operation, assets: { ...assets, archives } });
+      const delivered = await send({ ...operation, assets: { ...assets, archives } });
+      if (offerKey !== null && delivered.kind !== "missing_skill_packages") {
+        rememberBounded(authorizedTaskOffers, offerKey, assets);
+      }
+      return delivered;
     }
     // Read manifests after releasing the archive I/O slots. The read scope
     // still owns the temporary files until the worker's final reply.
@@ -146,6 +234,10 @@ export async function preparePluginAssets(
       if (!load) throw new Error("Missing authorized archive manifest");
       return { ...archive, files: await load() };
     });
-    return send({ ...operation, assets: { ...assets, archives: deliveries } });
+    const delivered = await send({ ...operation, assets: { ...assets, archives: deliveries } });
+    if (offerKey !== null && delivered.kind !== "missing_skill_packages") {
+      rememberBounded(authorizedTaskOffers, offerKey, assets);
+    }
+    return delivered;
   }, signal);
 }

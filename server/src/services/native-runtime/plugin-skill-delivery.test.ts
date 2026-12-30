@@ -191,7 +191,25 @@ describe("preparePluginAssets warm file-description caching and access recheck",
     expect(dispatchedRequests[0]?.assets?.skills?.[0]?.files?.[0]?.sha256).toBe("c".repeat(64));
     expect(dispatchedRequests[0]?.assets?.skills?.[1]?.files?.[0]?.sha256).toBe("a".repeat(64));
 
-    // Turn 2 (still authorized): re-runs forStaging access check, reuses distinct cached inventories per projected skill.
+    // Turn 2 (still authorized): overlaps forStaging access check concurrently with dispatch, reusing distinct cached inventories.
+    let turn2InFlight = 0;
+    let maxTurn2Concurrency = 0;
+    const baseForStaging = mocks.forStaging.getMockImplementation()!;
+    mocks.forStaging.mockImplementationOnce(async (packages?: Map<number, AuthorizedSkillPackage>) => {
+      turn2InFlight += 1;
+      maxTurn2Concurrency = Math.max(maxTurn2Concurrency, turn2InFlight);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      turn2InFlight -= 1;
+      return baseForStaging(packages);
+    });
+    const baseDispatch = dispatch.getMockImplementation()!;
+    dispatch.mockImplementationOnce(async (request: unknown) => {
+      turn2InFlight += 1;
+      maxTurn2Concurrency = Math.max(maxTurn2Concurrency, turn2InFlight);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      turn2InFlight -= 1;
+      return baseDispatch(request);
+    });
     await preparePluginAssets(
       {} as Db,
       { companyId: "comp-1", runId: "run-2", agentId: "agent-1" },
@@ -200,6 +218,7 @@ describe("preparePluginAssets warm file-description caching and access recheck",
       { version: 1, deadline: Date.now() + 10_000 },
       dispatch,
     );
+    expect(maxTurn2Concurrency).toBe(2);
     expect(mocks.forStaging).toHaveBeenCalledTimes(2);
     expect(mocks.readLocalManifest).toHaveBeenCalledTimes(1);
     expect(loadSkillFilesA).toHaveBeenCalledTimes(1);
@@ -207,7 +226,7 @@ describe("preparePluginAssets warm file-description caching and access recheck",
     expect(dispatchedRequests[1]?.assets?.skills?.[0]?.files?.[0]?.sha256).toBe("c".repeat(64));
     expect(dispatchedRequests[1]?.assets?.skills?.[1]?.files?.[0]?.sha256).toBe("a".repeat(64));
 
-    // Turn 3 (skill team access revoked between warm turns): forStaging runs BEFORE using cached descriptions and denies preparation!
+    // Turn 3 (skill team access revoked between warm turns): fails closed even when overlapped!
     accessAllowed = false;
     await expect(
       preparePluginAssets(
@@ -220,6 +239,5 @@ describe("preparePluginAssets warm file-description caching and access recheck",
       ),
     ).rejects.toThrow("Pinned skill version is unavailable for recovery");
     expect(mocks.forStaging).toHaveBeenCalledTimes(3);
-    expect(dispatch).toHaveBeenCalledTimes(2);
   });
 });

@@ -496,6 +496,38 @@ const WARM_CHECK_PROJECT_AUTH_FAST_SQL = `
   )
   select * from updated`;
 
+type WarmClearedAuthFastRow = {
+  lease_id: string;
+  task_id: string;
+  issue_id: string | null;
+  environment_id: string;
+  updated_metadata: Record<string, unknown>;
+  env_config: Record<string, unknown> | null;
+  run_id: string;
+  run_agent_id: string;
+  plugin_id: string;
+  plugin_key: string;
+  manifest_json: {
+    capabilities?: string[];
+    environmentDrivers?: Array<{ driverKey: string; supportsTasks?: boolean; runtimeSkillPackagesVersion?: 1 | 2 }>;
+  };
+  lifecycle_owner_authorized: boolean;
+  plugin_config_json: Record<string, unknown> | null;
+  has_agent_instance_secrets: boolean;
+};
+
+const warmClearedAuthByContext = new WeakMap<
+  NativeExecutionContext,
+  Promise<{
+    companyId: string;
+    leaseId: string;
+    expectedTaskId: string | null;
+    projectIdsKey: string;
+    row: WarmClearedAuthFastRow;
+  } | null>
+>();
+const failedWarmPrepareContexts = new WeakSet<NativeExecutionContext>();
+
 export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerManager, "getWorker" | "call">, input: {
   companyId: string;
   leaseId: string;
@@ -578,37 +610,74 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
           runnerTaskIdentity: targetJson,
           ...(startup ? { runnerTaskStartup: startup } : {}),
         });
-        const [fast] = await executeUnsafeSql<{
-          lease_id: string;
-          task_id: string;
-          issue_id: string | null;
-          environment_id: string;
-          updated_metadata: Record<string, unknown>;
-          env_config: Record<string, unknown> | null;
-          run_id: string;
-          run_agent_id: string;
-          run_context_snapshot: Record<string, unknown> | null;
-          plugin_id: string;
-          plugin_key: string;
-          manifest_json: {
-            capabilities?: string[];
-            environmentDrivers?: Array<{ driverKey: string; supportsTasks?: boolean; runtimeSkillPackagesVersion?: 1 | 2 }>;
-          };
-          lifecycle_owner_authorized: boolean;
-          plugin_config_json: Record<string, unknown> | null;
-          has_agent_instance_secrets: boolean;
-        }>(unsafeClient, WARM_ATTACHMENT_PREPARE_FAST_SQL, [
-          input.leaseId,
-          input.companyId,
-          input.expectedTaskId ?? null,
-          target.runId,
-          JSON.stringify(operation.projectIds),
-          operation.projectIds.length,
-          JSON.stringify(priorJson),
-          JSON.stringify(targetJson),
-          patchJson,
-          context ? context.execution.binding.agentId : null,
-        ]);
+        const projectIdsKey = JSON.stringify([...operation.projectIds].sort());
+        let resolveClearedAuth:
+          | ((value: {
+              companyId: string;
+              leaseId: string;
+              expectedTaskId: string | null;
+              projectIdsKey: string;
+              row: WarmClearedAuthFastRow;
+            } | null) => void)
+          | undefined;
+        if (context instanceof NativeExecutionContext) {
+          failedWarmPrepareContexts.delete(context);
+          warmClearedAuthByContext.set(
+            context,
+            new Promise((resolve) => {
+              resolveClearedAuth = resolve;
+            }),
+          );
+        }
+        let fast:
+          | (WarmClearedAuthFastRow & {
+              run_context_snapshot: Record<string, unknown> | null;
+              manifest_json: {
+                capabilities?: string[];
+                environmentDrivers?: Array<{
+                  driverKey: string;
+                  supportsTasks?: boolean;
+                  runtimeSkillPackagesVersion?: 1 | 2;
+                }>;
+              };
+            })
+          | undefined;
+        try {
+          [fast] = await executeUnsafeSql<NonNullable<typeof fast>>(
+            unsafeClient,
+            WARM_ATTACHMENT_PREPARE_FAST_SQL,
+            [
+              input.leaseId,
+              input.companyId,
+              input.expectedTaskId ?? null,
+              target.runId,
+              JSON.stringify(operation.projectIds),
+              operation.projectIds.length,
+              JSON.stringify(priorJson),
+              JSON.stringify(targetJson),
+              patchJson,
+              context ? context.execution.binding.agentId : null,
+            ],
+          );
+        } catch (error) {
+          if (context instanceof NativeExecutionContext) {
+            failedWarmPrepareContexts.add(context);
+            warmClearedAuthByContext.delete(context);
+          }
+          resolveClearedAuth?.(null);
+          throw error;
+        }
+        resolveClearedAuth?.(
+          fast
+            ? {
+                companyId: input.companyId,
+                leaseId: input.leaseId,
+                expectedTaskId: input.expectedTaskId ?? null,
+                projectIdsKey,
+                row: fast,
+              }
+            : null,
+        );
         if (fast) {
           if (context) {
             try {
@@ -776,6 +845,10 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
             }
             return parsedFast;
           } catch (error) {
+            if (context instanceof NativeExecutionContext) {
+              failedWarmPrepareContexts.add(context);
+              warmClearedAuthByContext.delete(context);
+            }
             throw buildPluginTaskOperationError(operation.kind, error);
           }
         }
@@ -808,33 +881,37 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       (new RegExp(UUID_PATTERN_SQL, "i").test(context.execution.binding.runId) &&
         new RegExp(UUID_PATTERN_SQL, "i").test(context.execution.binding.agentId));
     if (unsafeClient && (context === undefined || context instanceof NativeExecutionContext) && validAuthContextUuids) {
-      const [fastAuth] = await executeUnsafeSql<{
-        lease_id: string;
-        task_id: string;
-        issue_id: string | null;
-        environment_id: string;
-        updated_metadata: Record<string, unknown>;
-        env_config: Record<string, unknown> | null;
-        run_id: string;
-        run_agent_id: string;
-        plugin_id: string;
-        plugin_key: string;
-        manifest_json: {
-          capabilities?: string[];
-          environmentDrivers?: Array<{ driverKey: string; supportsTasks?: boolean }>;
-        };
-        lifecycle_owner_authorized: boolean;
-        plugin_config_json: Record<string, unknown> | null;
-        has_agent_instance_secrets: boolean;
-      }>(unsafeClient, WARM_CHECK_PROJECT_AUTH_FAST_SQL, [
-        input.leaseId,
-        input.companyId,
-        input.expectedTaskId ?? null,
-        JSON.stringify(operation.projectIds),
-        operation.projectIds.length,
-        context ? context.execution.binding.runId : null,
-        context ? context.execution.binding.agentId : null,
-      ]);
+      let fastAuth: WarmClearedAuthFastRow | undefined;
+      if (context instanceof NativeExecutionContext) {
+        const pendingCleared = warmClearedAuthByContext.get(context);
+        if (pendingCleared) {
+          warmClearedAuthByContext.delete(context);
+          const cleared = await pendingCleared;
+          const projectIdsKey = JSON.stringify([...operation.projectIds].sort());
+          if (
+            cleared &&
+            !failedWarmPrepareContexts.has(context) &&
+            cleared.companyId === input.companyId &&
+            cleared.leaseId === input.leaseId &&
+            cleared.expectedTaskId === (input.expectedTaskId ?? null) &&
+            cleared.projectIdsKey === projectIdsKey
+          ) {
+            context.assertOpen();
+            fastAuth = cleared.row;
+          }
+        }
+      }
+      if (!fastAuth) {
+        [fastAuth] = await executeUnsafeSql<WarmClearedAuthFastRow>(unsafeClient, WARM_CHECK_PROJECT_AUTH_FAST_SQL, [
+          input.leaseId,
+          input.companyId,
+          input.expectedTaskId ?? null,
+          JSON.stringify(operation.projectIds),
+          operation.projectIds.length,
+          context ? context.execution.binding.runId : null,
+          context ? context.execution.binding.agentId : null,
+        ]);
+      }
       if (fastAuth) {
         if (context) {
           try {
@@ -949,6 +1026,9 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
               throw new Error("Plugin Runner project validation identity mismatch");
             }
             if (parsedAuth.allowed) {
+              if (context instanceof NativeExecutionContext && failedWarmPrepareContexts.has(context)) {
+                throw new Error("Plugin Runner preparation failed before project validation");
+              }
               const saved = await db
                 .update(environmentLeases)
                 .set({
@@ -965,6 +1045,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
                     eq(environmentLeases.id, fastAuth.lease_id),
                     eq(environmentLeases.companyId, input.companyId),
                     eq(environmentLeases.status, "active"),
+                    eq(environmentLeases.heartbeatRunId, fastAuth.run_id),
+                    eq(environmentLeases.providerLeaseId, fastAuth.task_id),
                     sql`coalesce(${environmentLeases.metadata}->>'runnerTaskRetiring', 'false') != 'true'`,
                   ),
                 )
