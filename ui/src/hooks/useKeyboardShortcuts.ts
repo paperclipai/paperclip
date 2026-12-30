@@ -5,6 +5,7 @@ import {
   isShortcutBlockedByDialog,
   isKeyboardShortcutTextInputTarget,
   isMacPlatform,
+  isModifierOnlyKey,
   resolveIssueDetailGoKeyAction,
 } from "../lib/keyboardShortcuts";
 
@@ -150,11 +151,24 @@ export function useKeyboardShortcuts({
   }, [onNewIssue, onSearch, onToggleSidebar, onTogglePanel, onShowShortcuts, onGoToInbox]);
 }
 
+interface CommandKeyHeldOptions {
+  /** Wait this long before reporting the hold, so quick chords stay invisible. */
+  delayMs?: number;
+  /** When set, any other key pressed with the modifier ends the hold until the next press. */
+  keepsHold?: (event: KeyboardEvent) => boolean;
+  /** Ignores the modifier while this returns true. */
+  isBlocked?: () => boolean;
+}
+
 /**
  * Tracks whether the primary command modifier (Cmd on macOS, Ctrl elsewhere)
  * is currently held down so shortcut badges can be revealed on demand.
+ * Pass stable callbacks; a new function restarts the listeners.
  */
-export function useCommandKeyHeld(enabled: boolean): boolean {
+export function useCommandKeyHeld(
+  enabled: boolean,
+  { delayMs = 0, keepsHold, isBlocked = hasBlockingShortcutDialog }: CommandKeyHeldOptions = {},
+): boolean {
   const [held, setHeld] = useState(false);
 
   useEffect(() => {
@@ -163,36 +177,67 @@ export function useCommandKeyHeld(enabled: boolean): boolean {
       return;
     }
 
-    const modKey = isMacPlatform() ? "Meta" : "Control";
-    const clear = () => setHeld(false);
+    const isMac = isMacPlatform();
+    const modKey = isMac ? "Meta" : "Control";
+    let holding = false;
+    let revealTimer: number | null = null;
+    const clear = () => {
+      if (revealTimer !== null) window.clearTimeout(revealTimer);
+      revealTimer = null;
+      holding = false;
+      setHeld(false);
+    };
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== modKey || event.altKey) return;
-      if (hasBlockingShortcutDialog(document)) return;
-      setHeld(true);
+      if (event.key !== modKey) {
+        if (keepsHold && !isModifierOnlyKey(event.key) && !keepsHold(event)) clear();
+        return;
+      }
+      if (event.altKey) return;
+      if (isBlocked()) return;
+      if (delayMs > 0 && event.repeat) return;
+      holding = true;
+      if (delayMs <= 0) {
+        setHeld(true);
+        return;
+      }
+      if (revealTimer !== null) return;
+      revealTimer = window.setTimeout(() => {
+        revealTimer = null;
+        setHeld(true);
+      }, delayMs);
     };
 
     const handleKeyUp = (event: KeyboardEvent) => {
-      if (event.key === modKey) setHeld(false);
+      if (event.key === modKey) clear();
     };
 
     const handleVisibilityChange = () => {
-      if (document.hidden) setHeld(false);
+      if (document.hidden) clear();
     };
 
-    window.addEventListener("keydown", handleKeyDown);
-    window.addEventListener("keyup", handleKeyUp);
+    // The OS can swallow the release, for example when it opens its own overlay.
+    const handlePointerMove = (event: PointerEvent) => {
+      if (holding && !(isMac ? event.metaKey : event.ctrlKey)) clear();
+    };
+
+    // Capture phase: an editor that stops propagation must not hide a release.
+    window.addEventListener("keydown", handleKeyDown, true);
+    window.addEventListener("keyup", handleKeyUp, true);
     window.addEventListener("blur", clear);
     window.addEventListener("contextmenu", clear);
+    window.addEventListener("pointermove", handlePointerMove, { passive: true });
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-      window.removeEventListener("keyup", handleKeyUp);
+      if (revealTimer !== null) window.clearTimeout(revealTimer);
+      window.removeEventListener("keydown", handleKeyDown, true);
+      window.removeEventListener("keyup", handleKeyUp, true);
       window.removeEventListener("blur", clear);
       window.removeEventListener("contextmenu", clear);
+      window.removeEventListener("pointermove", handlePointerMove);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [enabled]);
+  }, [enabled, delayMs, keepsHold, isBlocked]);
 
   return held;
 }

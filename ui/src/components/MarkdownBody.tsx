@@ -41,6 +41,7 @@ import {
   type WorkspaceFileRefResolver,
 } from "../lib/remark-workspace-file-refs";
 import { remarkSoftBreaks } from "../lib/remark-soft-breaks";
+import { remarkGroupConsecutiveImages } from "../lib/remark-group-consecutive-images";
 import { StatusIcon } from "./StatusIcon";
 import { taskStatusIconProps } from "../lib/task-status-presentation";
 import { WorkspaceFileLink } from "./WorkspaceFileLink";
@@ -137,6 +138,13 @@ interface MarkdownBodyProps {
   onImageClick?: (src: string, image: HTMLImageElement) => void;
   /** Keep media inert as references, or omit images in compact text previews. */
   mediaMode?: "render" | "reference" | "omit";
+  /**
+   * Inline image sizing and grouping behavior:
+   * - `"default"`: standard prose image rendering.
+   * - `"thread"`: caps inline image height (<= 1/3 vh) and groups consecutive
+   *   images into responsive wrapping rows for chat/comment threads.
+   */
+  inlineImageLayout?: "default" | "thread";
   /**
    * Resolver that decides which inline-code workspace file paths may be linked
    * to the issue file viewer. Omitting it (or returning null) leaves every
@@ -1222,6 +1230,7 @@ function MarkdownBodyImpl({
   documentIssueId,
   onImageClick,
   mediaMode = "render",
+  inlineImageLayout = "default",
   resolveWorkspaceFileRef,
   replayContent = "customer",
 }: MarkdownBodyProps) {
@@ -1276,8 +1285,11 @@ function MarkdownBodyImpl({
     if (softBreaks) {
       plugins.push(remarkSoftBreaks);
     }
+    if (inlineImageLayout === "thread" && mediaMode === "render") {
+      plugins.push(remarkGroupConsecutiveImages);
+    }
     return plugins;
-  }, [enableWikiLinks, wikiLinkRoot, resolveWikiLinkHref, resolveWorkspaceFileRef, linkIssueReferences, knownPrefixes, softBreaks]);
+  }, [enableWikiLinks, wikiLinkRoot, resolveWikiLinkHref, resolveWorkspaceFileRef, linkIssueReferences, knownPrefixes, softBreaks, inlineImageLayout, mediaMode]);
   const renderContext = useMemo<MarkdownRenderContextValue>(
     () => ({
       theme,
@@ -1321,6 +1333,7 @@ function MarkdownBodyImpl({
     <div
       className={cn(
         "paperclip-markdown prose prose-sm min-w-0 max-w-full break-words overflow-hidden",
+        inlineImageLayout === "thread" && "paperclip-markdown-thread-images",
         theme === "dark" && "prose-invert",
         // Customer content always masks in session replay; work content masks
         // unless the company holds no Google or Slack data. Autocapture skips both.

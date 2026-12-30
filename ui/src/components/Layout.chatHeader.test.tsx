@@ -16,8 +16,6 @@ const mockSidebarState = {
   isMobile: false,
 };
 
-let mockExperimentalProjectBasedChats = false;
-
 vi.mock("../api/health", () => ({
   healthApi: {
     get: vi.fn().mockResolvedValue({ status: "ok", deploymentMode: "local_trusted" }),
@@ -95,10 +93,6 @@ vi.mock("../hooks/useMobileVisualViewport", () => ({
 
 vi.mock("../hooks/useAgentChatEnabled", () => ({
   useAgentChatEnabled: () => ({ enabled: true }),
-}));
-
-vi.mock("@/lib/experimental-project-based-chats", () => ({
-  useExperimentalProjectBasedChats: () => mockExperimentalProjectBasedChats,
 }));
 
 vi.mock("../plugins/slots", () => ({
@@ -191,7 +185,6 @@ describe("Layout desktop Chat and Task detail top header alignment", () => {
     document.body.appendChild(container);
     mockSidebarState.isMobile = false;
     mockSidebarState.sidebarOpen = true;
-    mockExperimentalProjectBasedChats = false;
   });
 
   afterEach(() => {
@@ -227,7 +220,6 @@ describe("Layout desktop Chat and Task detail top header alignment", () => {
   }
 
   it("places the desktop chat header inside the left column beside PropertiesPanel with top-nav switcher and omits the secondary chat sidebar", async () => {
-    mockExperimentalProjectBasedChats = false;
     await act(async () => {
       renderAt("/PAP/chats/mayer");
     });
@@ -299,8 +291,7 @@ describe("Layout desktop Chat and Task detail top header alignment", () => {
     expect(panel?.getAttribute("data-task-detail-layout")).toBe("false");
   });
 
-  it("places the desktop Project chat header inside the left column beside PropertiesPanel when Project-based chats is enabled", async () => {
-    mockExperimentalProjectBasedChats = true;
+  it("places the desktop Project chat header inside the left column beside PropertiesPanel by default", async () => {
     await act(async () => {
       renderAt("/PAP/projects/paperclip-core/issues");
     });
@@ -317,8 +308,7 @@ describe("Layout desktop Chat and Task detail top header alignment", () => {
     expect(panel!.getAttribute("data-task-detail-layout")).toBe("true");
   });
 
-  it("keeps the standard full-width header on project configuration pages even when Project-based chats is enabled", async () => {
-    mockExperimentalProjectBasedChats = true;
+  it("keeps the standard full-width header on project configuration pages", async () => {
     await act(async () => {
       renderAt("/PAP/projects/paperclip-core/configuration");
     });
@@ -332,8 +322,7 @@ describe("Layout desktop Chat and Task detail top header alignment", () => {
     expect(panel!.getAttribute("data-task-detail-layout")).toBe("false");
   });
 
-  it("keeps the standard full-width header on the full project tasks view (/issues/all) even when Project-based chats is enabled", async () => {
-    mockExperimentalProjectBasedChats = true;
+  it("keeps the standard full-width header on the full project tasks view (/issues/all)", async () => {
     await act(async () => {
       renderAt("/PAP/projects/paperclip-core/issues/all");
     });
