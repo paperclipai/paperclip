@@ -14365,7 +14365,8 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           const actorRun = await assertAgentRunWriteAllowed(tx, receiptExisting.companyId, {
             agentId: actorAgentId, runId: actorRunId, stopId: actorRunStopId, source: actorAuthSource,
           });
-          if (nextLabelIds !== undefined || blockedByIssueIds !== undefined ||
+          if (nextLabelIds !== undefined || blockedByIssueIds !== undefined || kvLabelsPatch !== undefined ||
+              patch.kvLabels !== undefined || patch.schemaBlocks !== undefined ||
               Object.values(issueData).some(value => value !== undefined)) {
             assertHandedOffRunTaskOwnership(actorRun, receiptExisting);
           }
