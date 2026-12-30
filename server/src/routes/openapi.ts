@@ -3221,6 +3221,68 @@ registry.registerPath({
 registry.registerPath({
   "x-paperclip-transport": "rest",
   "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/chat-endpoints/{endpointId}/discord/channels/refresh",
+  tags: ["chat-channels"],
+  summary: "Re-discover permission-verified Discord channels for an endpoint",
+  description:
+    "Requires connection-management access for the endpoint's company. Queries Discord for the bot's accessible text channels in the configured server, reconciles the saved resource list, and returns the refreshed resources.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/chat-endpoints/{endpointId}/discord/avatar",
+  tags: ["chat-channels"],
+  summary: "Sync the assigned agent avatar to the connected Discord bot user",
+  description:
+    "Requires connection-management access for the endpoint's company. Renders the assigned agent's 512x512 PNG avatar on Paperclip's dark background and uploads it to Discord via PATCH /users/@me.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/chat-endpoints/{endpointId}/discord/avatar.png",
+  tags: ["chat-channels"],
+  summary: "Download the assigned agent's 512x512 Discord bot avatar PNG",
+  description:
+    "Requires connection-management access for the endpoint's company. Renders the assigned agent's avatar as an opaque 512x512 PNG on Paperclip's #171717 dark background for Discord bot icon upload.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: {
+    200: {
+      description: "Downloadable 512x512 PNG avatar image",
+      content: { "image/png": { schema: z.string() } },
+    },
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
   method: "post", path: "/api/chat-endpoints/{endpointId}/finish", tags: ["chat-channels"],
   summary: "Finish Slack, GitHub, Telegram, or Microsoft Teams onboarding with an optional conversation test",
   description: "Requires verified provider delivery and an authorized identity linked to the current user. GitHub also checks the assigned agent’s current bot capabilities. Records that a full conversation test was not required.",

@@ -43,8 +43,8 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
     const rejectedFetch = vi.fn(async () => Buffer.from("not imported"));
     const rootMessageId = "555555555555555596";
     const channel = makeThread({
-      channelId: "333333333333333329",
-      id: `discord:1457808928258658549:333333333333333329:${rootMessageId}`,
+      channelId: "333333333333333333",
+      id: `discord:1457808928258658549:333333333333333333:${rootMessageId}`,
       name: "discord-multi-upload",
     });
 
@@ -134,8 +134,8 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
       await configuredDiscordEndpoint(fixture);
     const rootMessageId = "555555555555555597";
     const channel = makeThread({
-      channelId: "333333333333333330",
-      id: `discord:1457808928258658549:333333333333333330:${rootMessageId}`,
+      channelId: "333333333333333333",
+      id: `discord:1457808928258658549:333333333333333333:${rootMessageId}`,
       name: "discord-reaction-cycles",
     });
     const original = makeMessage({
@@ -183,7 +183,7 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
         message: original,
         messageId: original.id,
         raw: {
-          channel_id: "333333333333333330",
+          channel_id: "333333333333333333",
           emoji: { id: null, name: "👍" },
           gateway_dispatch: {
             eventType: added
@@ -2311,8 +2311,8 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
       });
     const rootMessageId = "555555555555555710";
     const channel = makeThread({
-      channelId: "333333333333333710",
-      id: `discord:1457808928258658549:333333333333333710:${rootMessageId}`,
+      channelId: "333333333333333333",
+      id: `discord:1457808928258658549:333333333333333333:${rootMessageId}`,
       name: "agent-image",
     });
     await deliverMessage({
@@ -2761,8 +2761,8 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
     );
     const rootMessageId = "555555555555555711";
     const channel = makeThread({
-      channelId: "333333333333333711",
-      id: `discord:1457808928258658549:333333333333333711:${rootMessageId}`,
+      channelId: "333333333333333333",
+      id: `discord:1457808928258658549:333333333333333333:${rootMessageId}`,
       name: "agent-file-cap",
     });
     await deliverMessage({
@@ -3495,7 +3495,7 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
     const { callbacks, endpoint, runtime, service, wakeup } =
       await configuredDiscordEndpoint(fixture);
     const guildId = "1457808928258658549";
-    const channelId = "333333333333333391";
+    const channelId = "333333333333333333";
     const rootMessageId = "555555555555555691";
     const channel = makeThread({
       channelId,
