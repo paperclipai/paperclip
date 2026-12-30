@@ -623,6 +623,24 @@ describe.skipIf(!support.supported)("R28 attention presentation, recovery lane, 
   });
 
   it("loadFailedRunLane skips newer-run probes for exhausted runs already suppressed by active provider holdRuns", async () => {
+    // Use an isolated company: earlier tests in this file leave failed runs in
+    // the shared fixture, and those unkeyed rows legitimately trigger the
+    // lateral newer-run probe this test asserts stays idle.
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "R28 Hold Test Co",
+      issuePrefix: "R28H",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "R28 Hold Worker",
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+    });
     const holdIssueId = randomUUID();
     const holdRunId = randomUUID();
     const at = new Date("2025-02-15T00:00:00.000Z");
