@@ -4177,8 +4177,36 @@
     {
       "idx": 598,
       "version": "7",
-      "when": 1798520000000,
-      "tag": "0598_high_captain_midlands",
+      "when": 1798523018423,
+      "tag": "0598_petite_black_knight",
+      "breakpoints": true
+    },
+    {
+      "idx": 599,
+      "version": "7",
+      "when": 1798553010527,
+      "tag": "0599_clear_seen_reactions",
+      "breakpoints": true
+    },
+    {
+      "idx": 600,
+      "version": "7",
+      "when": 1798557549977,
+      "tag": "0600_useful_shiver_man",
+      "breakpoints": true
+    },
+    {
+      "idx": 601,
+      "version": "7",
+      "when": 1798576492023,
+      "tag": "0601_lying_hairball",
+      "breakpoints": true
+    },
+    {
+      "idx": 602,
+      "version": "7",
+      "when": 1798600000000,
+      "tag": "0602_high_captain_midlands",
       "breakpoints": true
     }
   ]

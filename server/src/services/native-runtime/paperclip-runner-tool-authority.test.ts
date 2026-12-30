@@ -282,6 +282,39 @@ describe("PaperclipRunnerToolAuthority", () => {
       .rejects.toThrow("This connector is no longer assigned or authorized");
   });
 
+  it("keeps Claude Duet limited to first-party task operations on dispatch and recovery", async () => {
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId, agentId, issueId, runId, duetRuntime: true, dotRuntime: true, firstPartyOnly: true,
+      workspaceRoot: "/private", workspaceBridge: true, taskAttachmentRead: true, apiToolsEnabled: true, codeModeEnabled: true,
+    });
+    const names = authority.definitions().map(tool => tool.name);
+    expect(names).toEqual(expect.arrayContaining(["get_task_history", "write_document", "request_human_input"]));
+    const request = authority.definitions().find(tool => tool.name === "request_human_input")!;
+    expect(request.inputSchema).toMatchObject({ properties: {
+      interactionKind: { enum: ["questions", "confirmation", "checkbox", "item_verdicts"] },
+      continuationPolicy: { enum: ["wake_assignee"] },
+    } });
+    for (const tool of ["workspace_read", "request_user_input", "consume_input", "call_api", "read_task_attachment", "attach_record_file", "run_paperclip_script"]) {
+      expect(names).not.toContain(tool);
+      const call = { tool, callId: randomUUID(), arguments: {} };
+      await expect(authority.execute(call)).rejects.toThrow(/Claude Duet/);
+      await expect(authority.recover(call)).rejects.toThrow(/Claude Duet/);
+    }
+    for (const args of [
+      { interactionKind: "suggest_tasks" }, { interactionKind: "decision_view", payload: { html: "<p>Choose</p>" } },
+      { interactionKind: "project_git_authorization", payload: { projectId: randomUUID() } }, { interactionKind: "confirmation" },
+      { interactionKind: "confirmation", resolverPolicy: "human_only", payload: { projectGitAuthorization: {} } },
+      { interactionKind: "questions", continuationPolicy: "none", payload: { questions: [] } },
+    ]) {
+      const call = { tool: "request_human_input", callId: randomUUID(),
+        arguments: { continuationPolicy: "wake_assignee", ...args } };
+      await expect(authority.execute(call)).rejects.toThrow(/Claude Duet/);
+      await expect(authority.recover(call)).rejects.toThrow(/Claude Duet/);
+    }
+    await expect(authority.execute({ tool: "get_task_history", callId: randomUUID(), arguments: {} }))
+      .rejects.toThrow("Claude Duet authorizer is unavailable");
+  });
+
   it("blocks attach_record_file for firstPartyOnly Grok sessions while keeping metadata record tools available", async () => {
     const authority = new PaperclipRunnerToolAuthority(db, {
       companyId,
@@ -797,6 +830,25 @@ describe("PaperclipRunnerToolAuthority", () => {
     } finally {
       await db.delete(issues).where(inArray(issues.id, [...ids, foreignId]));
       await db.delete(companies).where(eq(companies.id, foreignCompanyId));
+    }
+  });
+
+  it("finds a finished task by words of its title in any order", async () => {
+    const [museum, garden] = [randomUUID(), randomUUID()];
+    await db.insert(issues).values([
+      { id: museum, companyId, title: "Write the visitor information for the pottery museum", status: "done" },
+      { id: garden, companyId, title: "Write the visitor information for the garden", description: "Besucher im Café", status: "todo" },
+    ]);
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+    const search = async (query: string) => (await authority.execute({ tool: "search_tasks", callId: randomUUID(), arguments: { query } }) as
+      { tasks: { id: string }[] }).tasks.map(task => task.id).toSorted();
+    try {
+      expect(await search("museum visitor information")).toEqual([museum]);
+      expect(await search("  Information  VISITOR ")).toEqual([museum, garden].toSorted());
+      expect(await search("museum garden")).toEqual([]);
+      expect(await search("CAFÉ visitor")).toEqual([garden]);
+    } finally {
+      await db.delete(issues).where(inArray(issues.id, [museum, garden]));
     }
   });
 

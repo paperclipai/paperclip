@@ -86,10 +86,10 @@ export function chatCatalogProviderRuns(runs: ChatRun[], source?: ChatIssue): Ch
  * its saved delivery IDs. It qualifies only while queued or running, woken by
  * automation, after a separate worker run in this ledger succeeded.
  */
-export function chatCatalogSourceCompletionFollowUp(run: ChatRun, input: { leadId: string; source?: ChatIssue; runs: ChatRun[] }): boolean {
+export function chatCatalogSourceCompletionFollowUp(run: ChatRun, input: { leadId: string; source?: ChatIssue; runs: ChatRun[]; leadOwnedTasks?: true }): boolean {
   const snapshot = record(run.contextSnapshot);
   const updates = Array.isArray(snapshot.chatCompletionUpdates) ? snapshot.chatCompletionUpdates : record(snapshot.paperclipWake).chatCompletionUpdates;
-  const work = input.runs.filter(other => other.agentId !== input.leadId && typeof taskId(other) === "string" && taskId(other) !== input.source?.id);
+  const work = input.runs.filter(other => (input.leadOwnedTasks || other.agentId !== input.leadId) && typeof taskId(other) === "string" && taskId(other) !== input.source?.id);
   const workTasks = new Set(work.map(taskId));
   if (!input.source || run.agentId !== input.leadId || taskId(run) !== input.source.id || snapshot.wakeReason !== "chat_task_completed") return false;
   if (updates === undefined || updates === null) {
@@ -127,8 +127,9 @@ export function gradeChatCatalogRuns(input: {
     }) && Object.keys(maximum).every(status => status in policy.terminalStatusCounts),
       detail: "The independently observed ledger matches every declared successful/cancelled/failed terminal outcome count (or its declared role-bound range)." });
   } else if (c.runPolicy?.kind === "source-settled-with-active-work") {
+    const leadOwnedTasks = c.runPolicy.leadOwnedTasks;
     const sourceRuns = runs.filter(run => taskId(run) === source?.id);
-    const followUps = sourceRuns.filter(run => chatCatalogSourceCompletionFollowUp(run, { leadId: input.leadId, source, runs }));
+    const followUps = sourceRuns.filter(run => chatCatalogSourceCompletionFollowUp(run, { leadId: input.leadId, source, runs, leadOwnedTasks }));
     const answers = sourceRuns.filter(run => !followUps.includes(run));
     const activeFollowUp = followUps.some(run => ["queued", "running"].includes(run.status));
     const workers = runs.filter(run => taskId(run) !== source?.id);
@@ -155,7 +156,7 @@ export function gradeChatCatalogRuns(input: {
       && (source.conversationState === "waiting" || source.conversationState === "active" && activeFollowUp)
       && answers.length > 0 && answers.every(run => run.agentId === input.leadId && run.status === "succeeded")
       && followUps.length <= 1 && followUps.every(run => ["queued", "running", "succeeded"].includes(run.status))
-      && workers.every(run => typeof taskId(run) === "string" && run.agentId !== input.leadId)
+      && workers.every(run => typeof taskId(run) === "string" && (leadOwnedTasks || run.agentId !== input.leadId))
       && workers.filter(run => ["queued", "running"].includes(run.status)).length <= c.runPolicy.maximumActiveWorkerRuns,
       detail: "The CEO source is settled; unfinished worker runs are separately task-bound and bounded. At most one product completion follow-up for that separate work may still be in flight on the source. The case oracle must additionally bind their exact task and assignee." });
   }

@@ -20,6 +20,7 @@ import type {
   AcceptRoutineTemplateOfferInput,
   DeclineRoutineTemplateOfferInput,
   IssueQueuedCommentQueue,
+  MinichatPageContextPayload,
   RecommendRoutineTemplateInteraction,
 } from "@paperclipai/shared";
 import type { RoutineTemplateOfferAcceptedSummary } from "@/components/routines/RoutineTemplateOfferCard";
@@ -169,6 +170,11 @@ import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { usePanel } from "../context/PanelContext";
+import {
+  agentChatPanelScopeKey,
+  readAgentChatPanelVisible,
+  writeAgentChatPanelVisible,
+} from "../lib/agent-chat-panel-state";
 import { useSidebar } from "../context/SidebarContext";
 import { useToastActions } from "../context/ToastContext";
 import { DOCUMENT_TITLE_SEPARATOR, useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -189,6 +195,7 @@ import {
   extractIssueTimelineEvents,
   extractIssueWorkModeChanges,
 } from "../lib/issue-timeline-events";
+import { projectChatDraftKey } from "@/components/project-chat/project-chat-room";
 import { queryKeys } from "../lib/queryKeys";
 import { keepPreviousDataForSameQueryTail } from "../lib/query-placeholder-data";
 import { useIssueWorkProducts } from "../hooks/useIssueWorkProducts";
@@ -250,7 +257,7 @@ import {
   type InboxIssueCacheSnapshot,
 } from "../lib/inboxArchiveCache";
 import {
-  hasBlockingShortcutDialog,
+  isShortcutBlockedByDialog,
   resolveIssueDetailGoKeyAction,
   resolveInboxQuickArchiveKeyAction,
 } from "../lib/keyboardShortcuts";
@@ -3708,6 +3715,9 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   conversation?: {
     agent: Agent; issue: Issue | null; userId?: string | null; ensureIssue: () => Promise<Issue>;
     onReady?: () => void;
+    projectId?: string | null;
+    pageContext?: MinichatPageContextPayload | null;
+    suppressBreadcrumbs?: boolean;
   };
   embeddedPanel?: EmbeddedTaskPanelHost;
 }) {
@@ -3722,7 +3732,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   const [loadingTitleIssueId, setLoadingTitleIssueId] = useState<string | null>(null);
   useEffect(() => setLoadingTitleIssueId(null), [issueId, companyPrefix]);
   const [draftWorkMode, setDraftWorkMode] = useState<IssueWorkMode>("standard");
-  const draftIssue = useMemo(() => conversation ? agentChatDraft(conversation.agent, draftWorkMode) : undefined, [conversation?.agent, draftWorkMode]);
+  const draftIssue = useMemo(() => conversation ? agentChatDraft(conversation.agent, draftWorkMode, conversation.projectId ?? null) : undefined, [conversation?.agent, conversation?.projectId, draftWorkMode]);
   const pendingDraftWorkMode = useRef<IssueWorkMode | null>(null);
   const { companies, selectedCompanyId } = useCompany();
   // Classic Task Interface remains the sole task-chat-vs-pre-chat switch from
@@ -3750,6 +3760,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     panelVisible,
     setPanelVisible,
     setPanelShowsArtifact,
+    setPanelVisibilityScope,
+    clearPanelVisibilityScope,
     requestPanelMaximize,
     clearPanelMaximizeRequest,
   } = usePanel();
@@ -3870,6 +3882,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   const coreIssueKey = issueId ? [...queryKeys.issues.detail(issueId), "core"] : null;
   const earlyConversationBootstrapInFlight = Boolean(
     conversation &&
+      !conversation.projectId &&
       registerEarlyAgentChatBootstrapAliases(
         queryClient,
         [
@@ -4318,6 +4331,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   const {
     data: rawChildIssuesData,
     isLoading: childIssuesLoading,
+    isPending: childIssuesPending,
     isError: childIssuesError,
     refetch: refetchChildIssues,
   } = useQuery({
@@ -4331,6 +4345,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         {
           descendantOf: issue!.id,
           includeBlockedBy: true,
+          includeTaskGroup: true,
         },
         { signal },
       ),
@@ -4352,6 +4367,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         {
           createdFromIssueId: issue!.id,
           includeRoutineExecutions: true,
+          includeTaskGroup: true,
         },
         { signal },
       ),
@@ -4442,6 +4458,39 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     enabled: !!selectedCompanyId,
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? conversation?.userId ?? null;
+  const chatPanelScopeUserKnown = sessionResolved || conversation?.userId !== undefined;
+  const chatPanelCompanyId = conversation?.agent.companyId ?? null;
+  const chatPanelAgentId = conversation?.agent.id ?? null;
+  const chatPanelProjectScoped = Boolean(conversation?.projectId);
+  useLayoutEffect(() => {
+    if (
+      isEmbeddedPanel ||
+      chatPanelProjectScoped ||
+      !chatPanelCompanyId ||
+      !chatPanelAgentId ||
+      !chatPanelScopeUserKnown
+    ) {
+      return;
+    }
+    const scopeKey = agentChatPanelScopeKey(chatPanelCompanyId, currentUserId, chatPanelAgentId);
+    setPanelVisibilityScope?.({
+      key: scopeKey,
+      read: () => readAgentChatPanelVisible(chatPanelCompanyId, currentUserId, chatPanelAgentId),
+      write: (visible) => writeAgentChatPanelVisible(chatPanelCompanyId, currentUserId, chatPanelAgentId, visible),
+    });
+    return () => {
+      clearPanelVisibilityScope?.(scopeKey);
+    };
+  }, [
+    isEmbeddedPanel,
+    chatPanelProjectScoped,
+    chatPanelCompanyId,
+    chatPanelAgentId,
+    currentUserId,
+    chatPanelScopeUserKnown,
+    setPanelVisibilityScope,
+    clearPanelVisibilityScope,
+  ]);
   const canTrackRecents =
     (streamlinedUiEnabled || coordinatorWorkspaceEnabled)
     && sessionResolved
@@ -4659,11 +4708,14 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     ...childIssues.filter((task) => task.parentId === issue?.id),
     ...(createdTasksQuery.data ?? EMPTY_ISSUES),
   ], [childIssues, createdTasksQuery.data, issue?.id]);
+  const hasConversationProp = Boolean(conversation);
   const resolvedTasksTab = useMemo(() => {
     if (tasksTab) return tasksTab;
     if (!streamlinedTaskDetailEnabled || !issue) return undefined;
     const createdTasks = createdTasksQuery.data ?? EMPTY_ISSUES;
     const hasError = createdTasksQuery.isError || childIssuesError;
+    const isPendingRelated = !issue.id.startsWith("chat:")
+      && (childIssuesPending || (!hasConversationProp && !issue.conversationAgentId && createdTasksQuery.isPending));
     return {
       count: new Set([
         ...(issue?.createdFrom ? [issue.createdFrom.issue] : []),
@@ -4672,7 +4724,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         ...createdTasks,
       ].map((task) => task.id)).size,
       hasError,
-      browsable: true,
+      isLoading: isPendingRelated,
       content: (
         <Suspense fallback={null}>
         <LazyTaskPanelIndex
@@ -4683,6 +4735,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           subtasks={childIssues}
           createdTasks={createdTasks}
           projects={projects}
+          viewerUserId={currentUserId}
           isLoading={createdTasksQuery.isLoading || childIssuesLoading}
           hasError={hasError}
           onRetry={() => {
@@ -4700,17 +4753,22 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     issue?.companyId,
     issue?.ancestors,
     issue?.createdFrom,
+    issue?.conversationAgentId,
+    hasConversationProp,
+    currentUserId,
     resolvedIssueDetailState,
     location.state,
     streamlinedTaskDetailEnabled,
     childIssues,
     childIssuesLoading,
+    childIssuesPending,
     childIssuesError,
     refetchChildIssues,
     projects,
     createdTasksQuery.data,
     createdTasksQuery.isError,
     createdTasksQuery.isLoading,
+    createdTasksQuery.isPending,
     createdTasksQuery.refetch,
   ]);
   const liveIssueIds = useMemo(
@@ -4776,8 +4834,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       return;
     }
     setOpenRecord({ issueId: issue.id, id, title, requestId: Date.now() });
-    openTaskSidePanel();
     if (isMobile) setMobilePropsOpen(true);
+    else openTaskSidePanel();
   }, [issue?.id, openTaskSidePanel, isMobile]);
   const handlePanelTaskOpened = useCallback(() => setOpenPanelTask(null), []);
   const handleOpenTaskInPanel = useCallback((target: TaskPanelPeekTarget) => {
@@ -4787,8 +4845,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       return;
     }
     setOpenPanelTask({ issueId: issue.id, taskRef: target.taskRef, title: target.title, requestId: Date.now() });
-    openTaskSidePanel();
     if (isMobile) setMobilePropsOpen(true);
+    else openTaskSidePanel();
   }, [issue?.id, openTaskSidePanel, isMobile]);
   const tasksOpenInSidePanel = isEmbeddedPanel
     ? embeddedPanel?.opensTasksOnClick !== false
@@ -4810,8 +4868,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       return;
     }
     setOpenAttachment({ issueId: issue.id, id, title, requestId: Date.now() });
-    openTaskSidePanel();
     if (isMobile) setMobilePropsOpen(true);
+    else openTaskSidePanel();
   }, [issue?.id, openTaskSidePanel, isMobile]);
   const decisionAttachmentOpened = useRef<string | null>(null);
   useEffect(() => {
@@ -4902,8 +4960,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       if (revealedPluginPanels.current.has(key)) continue;
       revealedPluginPanels.current.add(key);
       if (dismissedPluginPanelKeys.current.has(key)) continue;
-      openTaskSidePanel();
       if (isMobile) setMobilePropsOpen(true);
+      else openTaskSidePanel();
     }
   }, [isEmbeddedPanel, pluginPanels, taskPanelAccountScope, issue?.companyId, issue?.id, openTaskSidePanel, isMobile]);
   const browserQuery = useTaskBrowsers(postPaintReady ? issue?.id : undefined, postPaintReady ? issue?.companyId : undefined);
@@ -4911,8 +4969,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     useBrowserArrivals(currentUserId ?? "anonymous", isEmbeddedPanel ? undefined : issue?.id, browserQuery.data);
   useEffect(() => {
     if (isEmbeddedPanel || !openBrowserId) return;
-    openTaskSidePanel();
     if (isMobile) setMobilePropsOpen(true);
+    else openTaskSidePanel();
   }, [isEmbeddedPanel, openBrowserId, openTaskSidePanel, isMobile]);
   const handleOpenSkill = useCallback((skillId: string, name: string) => {
     if (embeddedPanelRef.current) {
@@ -4925,8 +4983,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     );
     setOpenSkill(next.skill);
     setPanelBeforePlanOverrideIssueId(next.panelBeforePlanOverrideIssueId);
-    setPanelVisible(true);
     if (isMobile) setMobilePropsOpen(true);
+    else setPanelVisible(true);
   }, [isMobile, issue?.id, panelBeforePlanOverrideIssueId, setPanelVisible, suppressPanelUntilPlan]);
   const registerArtifactTab = useCallback(() => {
     if (!issue?.id) return;
@@ -5101,6 +5159,14 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       });
     }
   }, [issueCacheRefs, queryClient]);
+  // A response given while a turn runs waits in the message queue. An empty queue is not polled while live updates
+  // are connected, so read it again once the server has saved the response; otherwise its Interrupt never appears.
+  const refreshAfterInteractionResponse = useCallback(() => {
+    invalidateIssueDetail();
+    for (const ref of issueCacheRefs) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
+    }
+  }, [invalidateIssueDetail, issueCacheRefs, queryClient]);
   const invalidateIssueThreadLazily = useCallback(() => {
     for (const ref of issueCacheRefs) {
       queryClient.invalidateQueries({
@@ -5941,7 +6007,17 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         assertCurrentAccount();
         queryClient.setQueryData(queryKeys.issues.detail(writableIssueId), updated);
       }
-      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, null, replyToCommentId);
+      return issuesApi.addComment(
+        writableIssueId,
+        body,
+        reopen,
+        interrupt,
+        attachmentIds,
+        clientRequestId ?? createUuid(),
+        nativeCommand,
+        conversation?.pageContext ?? null,
+        replyToCommentId,
+      );
     },
     onMutate: async ({ body, reopen, interrupt, replyToCommentId }) => {
       // Start cache cancellation immediately but do not put it in front of the
@@ -5971,6 +6047,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             clientStatus: queuedComment ? "queued" : "pending",
             queueTargetRunId: queuedComment?.id ?? null,
             replyToCommentId,
+            pageContext: conversation?.pageContext ?? null,
           })
         : null;
 
@@ -6161,7 +6238,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           queryKey: queryKeys.issues.listByParent(resolvedCompanyId, issue.id),
         });
       }
-      invalidateIssueDetail();
+      refreshAfterInteractionResponse();
       invalidateIssueCollections();
       const createdCount =
         interaction.kind === "suggest_tasks"
@@ -6207,7 +6284,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       recordLocalTaskActivity(
         resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
       );
-      invalidateIssueDetail();
+      refreshAfterInteractionResponse();
       invalidateIssueCollections();
       pushToast({
         title:
@@ -6248,7 +6325,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       recordLocalTaskActivity(
         resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
       );
-      invalidateIssueDetail();
+      refreshAfterInteractionResponse();
       invalidateIssueCollections();
       pushToast({
         title: "Answers submitted",
@@ -6283,7 +6360,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       recordLocalTaskActivity(
         resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
       );
-      invalidateIssueDetail();
+      refreshAfterInteractionResponse();
       invalidateIssueCollections();
       const applied = variables.verdicts.length;
       const complete =
@@ -6321,7 +6398,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       recordLocalTaskActivity(
         resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
       );
-      invalidateIssueDetail();
+      refreshAfterInteractionResponse();
       invalidateIssueCollections();
     },
     onError: (err) => {
@@ -6430,7 +6507,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       issuesApi.skipInteraction(issueId!, interaction.id),
     onSuccess: (interaction) => {
       upsertInteractionInCache(interaction);
-      invalidateIssueDetail();
+      refreshAfterInteractionResponse();
       invalidateIssueCollections();
     },
     onError: (err) => {
@@ -6517,6 +6594,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             clientStatus: queuedComment ? "queued" : "pending",
             queueTargetRunId: queuedComment?.id ?? null,
             replyToCommentId,
+            pageContext: conversation?.pageContext ?? null,
           })
         : null;
 
@@ -7001,6 +7079,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   useLayoutEffect(() => {
     if (isEmbeddedPanel) return;
     if (isAgentChatRoute) {
+      if (conversation?.suppressBreadcrumbs) return;
       setBreadcrumbs([
         {
           label: "Chat",
@@ -7037,6 +7116,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   }, [
     isEmbeddedPanel,
     isAgentChatRoute,
+    conversation?.suppressBreadcrumbs,
     conversationAgentName,
     coordinatorWorkspaceEnabled,
     breadcrumbTitle,
@@ -7392,6 +7472,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           <LazyAgentChatDraftTasksPanel
             companyId={conversation.agent.companyId}
             agentId={conversation.agent.id}
+            projectId={conversation.projectId}
             conversationScoped={coordinatorWorkspaceEnabled}
           />
         </Suspense>,
@@ -7452,6 +7533,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           <Suspense fallback={null}>
           <LazyTaskSidePanel
             documentEditor={taskDocumentEditor}
+            projectId={conversation?.projectId}
             pluginPanels={pluginPanels}
             pluginPanelsLoading={pluginPanelsLoading}
             openedPluginPanelKeys={openedPluginPanelKeys.current}
@@ -7538,6 +7620,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     documentDeepLink,
     taskInterfaceSettingsLoaded,
     taskChatShellEnabled,
+    conversation?.projectId,
     taskDocumentEditor,
     currentUserId,
     coordinatorWorkspaceEnabled,
@@ -7566,7 +7649,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         ctrlKey: event.ctrlKey,
         altKey: event.altKey,
         target: event.target,
-        hasOpenDialog: hasBlockingShortcutDialog(document),
+        hasOpenDialog: isShortcutBlockedByDialog(event.target),
       });
 
       if (action !== "archive") return;
@@ -7628,7 +7711,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         ctrlKey: event.ctrlKey,
         altKey: event.altKey,
         target: event.target,
-        hasOpenDialog: hasBlockingShortcutDialog(document),
+        hasOpenDialog: isShortcutBlockedByDialog(event.target),
       });
 
       if (action === "ignore") return;
@@ -10276,7 +10359,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   currentUserId={currentUserId}
                   userLabelMap={userLabelMap}
                   userProfileMap={userProfileMap}
-                  draftKey={conversationAgent ? `paperclip:agent-chat-draft:${issue.companyId}:${currentUserId}:${conversationAgent.id}` : `paperclip:issue-comment-draft:${issue.id}`}
+                  draftKey={conversation?.projectId ? projectChatDraftKey({ companyId: issue.companyId, userId: currentUserId, projectId: conversation.projectId, recipient: `agent:${conversation.agent.id}` })
+                    : conversationAgent ? `paperclip:agent-chat-draft:${issue.companyId}:${currentUserId}:${conversationAgent.id}` : `paperclip:issue-comment-draft:${issue.id}`}
                   reassignOptions={commentReassignOptions}
                   currentAssigneeValue={actualAssigneeValue}
                   suggestedAssigneeValue={suggestedAssigneeValue}
@@ -10566,6 +10650,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   <Suspense fallback={null}>
                   <LazyTaskSidePanel
                     documentEditor={taskDocumentEditor}
+                    projectId={conversation?.projectId}
                     pluginPanels={pluginPanels}
                     pluginPanelsLoading={pluginPanelsLoading}
                     openedPluginPanelKeys={openedPluginPanelKeys.current}

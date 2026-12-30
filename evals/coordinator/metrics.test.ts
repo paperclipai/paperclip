@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { answerTo, firstSign, measure, outcomes, universalChecks } from "./metrics.js";
+import { answerTo, firstSign, measure, outcomes, passedOn, repeatedReports, universalChecks } from "./metrics.js";
+import { allDone, askersDone, lateSubtasksReported, QUESTION_DEADLINE_MS, questionNotRepeated, questionPromoted } from "./checks.js";
+import { answersFor } from "./driver.js";
 import { expectationChecks, transcript } from "./judge.js";
 import type { Trace } from "./types.js";
 
@@ -26,6 +28,69 @@ describe("coordinator metrics", () => {
     expect(outcomes(trace)[0]!.lagMs).toBe(10_000);
     trace.messages.push({ id: "a3", at: 90_000, actor: "agent", body: "Again: EV-2 is done.", step: null, runId: "r3", replyTo: [], reactions: [] });
     expect(failed(trace)).toEqual(["no-repeated-report"]);
+  });
+  it("tells a task's question in the chat from one that only shows on the task", () => {
+    const trace = base();
+    expect(questionPromoted(trace, "task")).toMatchObject({ passed: false, detail: "no task asked the person a question" });
+    const card = { id: "c", issueId: "t1", kind: "ask_user_questions", status: "pending", at: 20_000, prompt: "", inChat: false, shownAt: null };
+    trace.cards = [card];
+    expect(questionPromoted(trace, "task").passed).toBe(false);
+    trace.cards = [{ ...card, inChat: true, shownAt: 20_000 + QUESTION_DEADLINE_MS + 1 }];
+    expect(questionPromoted(trace, "task").passed).toBe(false);
+    trace.cards = [{ ...card, inChat: true, shownAt: 21_000, status: "answered", answer: { text: "gold", at: 26_000 } }];
+    expect(questionPromoted(trace, "task").passed).toBe(true);
+    expect(questionPromoted(trace, "subtask").passed).toBe(false);
+    trace.tasks[0]!.parentId = "parent";
+    expect(questionPromoted(trace, "subtask").passed).toBe(true);
+    expect(transcript(trace)).toContain("26 s  PERSON answered that card in the chat: gold");
+    expect(questionNotRepeated(trace).passed).toBe(true);
+    trace.cards.push({ ...card, id: "own", issueId: "chat" });
+    expect(questionNotRepeated(trace).passed).toBe(false);
+  });
+  it("fails a subtask that asked and did not finish, although its parent did", () => {
+    const trace = base();
+    trace.tasks.push({ ...trace.tasks[0]!, id: "t2", identifier: "EV-3", parentId: "t1", handedOff: false, statuses: [{ status: "in_review", at: 20_000 }] });
+    trace.cards = [{ id: "c", issueId: "t2", kind: "ask_user_questions", status: "answered", at: 20_000, prompt: "", inChat: true, shownAt: 21_000 }];
+    expect(allDone(trace).passed).toBe(true);
+    expect(askersDone(trace)).toMatchObject({ passed: false, detail: "EV-3 in_review" });
+    trace.tasks[1]!.statuses.push({ status: "done", at: 50_000 });
+    expect(askersDone(trace).passed).toBe(true);
+  });
+  it("fails when a subtask finished after its parent and the chat never said so", () => {
+    const trace = base();
+    const subtask = { ...trace.tasks[0]!, id: "t2", identifier: "EV-3", parentId: "t1", handedOff: false, statuses: [{ status: "done", at: 50_000 }] };
+    trace.tasks.push(subtask);
+    expect(lateSubtasksReported(trace).passed).toBe(true);
+    subtask.statuses.push({ status: "done", at: 80_000 });
+    expect(lateSubtasksReported(trace).passed).toBe(false);
+    trace.messages.push({ id: "a2", at: 90_000, actor: "agent", body: "The menu is ready in EV-3.", step: null, runId: "r2", replyTo: [], reactions: [] });
+    expect(lateSubtasksReported(trace).passed).toBe(true);
+  });
+  it("answers a question card only with an option that clearly matches", () => {
+    const options = (...labels: string[]) => [{ id: "q", options: labels.map((label, index) => ({ id: `o${index}`, label })) }];
+    expect(answersFor(options("Non-vegetarian", "Vegetarian"), "vegetarian")).toEqual([{ questionId: "q", optionIds: ["o1"] }]);
+    expect(answersFor(options("Gold tier (recommended)", "Silver tier"), "gold")).toEqual([{ questionId: "q", optionIds: ["o0"] }]);
+    expect(answersFor(options("Vegetarian", "Mixed, half vegetarian"), "vegetarian")).toEqual([{ questionId: "q", optionIds: [], otherText: "vegetarian" }]);
+    expect(answersFor([{ id: "q" }], "gold")).toEqual([{ questionId: "q", optionIds: [], otherText: "gold" }]);
+    expect(answersFor([...options("Gold", "Silver"), { id: "name" }], "gold")).toEqual([
+      { questionId: "q", optionIds: ["o0"] }, { questionId: "name", optionIds: [], otherText: "You decide." },
+    ]);
+  });
+  it("counts the report of a reopened task as a new report", () => {
+    const trace = base(), task = trace.tasks[0]!;
+    const message = (id: string, at: number, actor: "agent" | "person", body: string, runId: string | null) =>
+      ({ id, at, actor, body, step: null, runId, replyTo: [], reactions: [] });
+    trace.messages.push(message("a2", 70_000, "agent", "EV-2 is done.", "r2"), message("p2", 80_000, "person", "Add a question", null),
+      message("a3", 90_000, "agent", "I passed that to EV-2.", "r3"), message("a4", 130_000, "agent", "EV-2 has the new question.", "r4"));
+    task.statuses.push({ status: "in_progress", at: 88_000 }, { status: "done", at: 120_000 });
+    expect(repeatedReports(trace)).toBe(0);
+    trace.messages.push(message("a5", 140_000, "agent", "EV-2 is done.", "r5"));
+    expect(repeatedReports(trace)).toBe(1);
+  });
+  it("tells a message from the chat apart from the task's own comment", () => {
+    const trace = base(), task = trace.tasks[0]!;
+    task.comments = [{ actor: "agent", body: "Earlier", at: -5, runId: "r1" }, { actor: "agent", body: "Add this", at: 5_000, runId: "r1" }, { actor: "agent", body: "Done", at: 60_000, runId: "work" }];
+    expect(passedOn(trace, task, trace.messages[0]!).map(comment => comment.body)).toEqual(["Add this"]);
   });
   it("lets a result wait for other work, but not for longer than ten minutes", () => {
     const trace = base();
@@ -65,9 +130,9 @@ describe("coordinator metrics", () => {
     trace.messages.push({ id: "a2", at: 70_000, actor: "agent", body: "EV-20 is done.", step: null, runId: "r2", replyTo: [], reactions: [] });
     expect(failed(trace)).toEqual(["every-outcome-reported"]);
   });
-  it("counts a reaction as the first sign", () => {
+  it("counts the agent's own reaction as its first sign, but not the 👀 that Paperclip adds", () => {
     const trace = base();
-    trace.messages[0]!.reactions.push({ emoji: "👀", actor: "agent", at: 1_500 });
+    trace.messages[0]!.reactions.push({ emoji: "👀", actor: "agent", at: 10 }, { emoji: "👍", actor: "agent", at: 1_500 });
     expect(measure(trace, true).firstSignMedianMs).toBe(1_500);
   });
   it("credits a sign only to the message it belongs to", () => {

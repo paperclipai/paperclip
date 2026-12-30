@@ -18,7 +18,6 @@ import {
 } from "./common.js";
 import {
   getAncestorFolderPrefixes,
-  isPrivilegedCompanyActor,
   PERMISSION_INSERT_BATCH_SIZE,
 } from "./namespaces.js";
 
@@ -65,7 +64,11 @@ export async function assertFolderRenameNamespacePermissionsInTx(
     .from(recordDatabaseNamespaces)
     .where(eq(recordDatabaseNamespaces.companyId, companyId));
 
-  if (!actor || isPrivilegedCompanyActor(actor) || allNamespaces.length === 0) {
+  if (
+    !actor ||
+    (actor.actorType === "user" && Boolean(actor.isLocalImplicit)) ||
+    allNamespaces.length === 0
+  ) {
     return allNamespaces;
   }
 
@@ -364,8 +367,10 @@ export async function tightenMovedDatabasesToDestinationNamespacesInTx(
       ),
     );
 
+  const movedRowById = new Map(movedRows.map((row) => [row.id, row]));
   const dbGrantRows: Array<typeof recordDatabasePermissions.$inferInsert> = [];
   for (const [databaseId, nsRow] of tightenByDbId.entries()) {
+    const movedRow = movedRowById.get(databaseId);
     const grants = permsByNsId.get(nsRow.id) ?? [];
     const seen = new Set<string>();
     for (const grant of grants) {
@@ -401,8 +406,18 @@ export async function tightenMovedDatabasesToDestinationNamespacesInTx(
     } else if (
       actor?.actorType === "user" &&
       actor.userId &&
-      !isPrivilegedCompanyActor(actor) &&
-      !seen.has(`user:${actor.userId}`)
+      !actor.isLocalImplicit &&
+      !seen.has(`user:${actor.userId}`) &&
+      (!movedRow ||
+        !evaluateEffectivePermissions(
+          actor,
+          {
+            accessMode: "restricted",
+            createdByUserId: movedRow.createdByUserId,
+            ownerTeamId: movedRow.ownerTeamId,
+          },
+          grants,
+        ).manage_schema)
     ) {
       dbGrantRows.push({
         companyId,

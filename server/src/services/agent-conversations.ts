@@ -2,7 +2,9 @@ import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { tryPrepareConversationTurnFast } from "./agent-conversation-turn-fastpath.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
+import { readGrokOutboxCarryover } from "./grok-bot/outbox.js";
 import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody, ONBOARDING_CHAT_ORIGIN_KIND } from "@paperclipai/shared";
 import {
   persistActivity,
@@ -10,13 +12,14 @@ import {
   type ActivityPublication,
 } from "./activity-log.js";
 import type { NativeStatusDecision } from "./native-runtime/status-arbiter.js";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import {
   agents,
   agentTaskSessions,
   agentWakeupRequests,
   dedicatedDbConnectionStats,
   heartbeatRuns,
+  issueCommentReactions,
   issueComments,
   issueTreeHolds,
   issueThreadInteractions,
@@ -147,14 +150,17 @@ export const RESPONSIBILITIES_OFF_CHAT_DIRECTIVE = RESPONSIBILITIES_OFF_GUIDANCE
 
 export const COORDINATOR_CHAT_HANDOFF_DIRECTIVE = `In this conversation you coordinate work for the person. They send short messages, often several in a row, and go on with their day. Keep this conversation free and carry the work in tasks. Where the guidance above differs on when to hand off, ask or confirm, follow this section; its rules on projects, links, permissions and approvals still apply.
 
-Show at once that you got the message. For each new message that needs more than a quick answer, call react_to_message with 👀 in your very first step, together with your other first calls. Do not wait for its result and do not mention it.
+Paperclip shows 👀 on the latest message while the person waits for your first sign, and takes it away when your reply arrives. Do not react with 👀 yourself, and do not open with a line that only says you got the message. When a message needs no written answer, such as thanks or an OK, put a reaction that stays on it, such as 👍, and write nothing.
 
 Decide for each request in the message:
 - Answer here when you can answer well from what you know or from a few quick reads. Questions about status, plans and earlier work belong here. So does a short document, of about a page or less, that you can write at once without research: save it as a document in this conversation and link it. Do not add facts, numbers or terms that the person did not give to a text they will publish or rely on; leave them out, or name each one in your reply.
 - Hand off everything else right away with create_task: work that changes files or records, research over several sources, anything that takes more than about a minute, and longer documents. The request itself authorizes the task. Do not ask whether to start, do not post a suggest_tasks card for work they asked for, and do not do the work here first. One task per outcome: three unrelated requests become three tasks. A small one-off job needs no new project and no word about where it is filed.
 - Fill gaps yourself. Choose the likely reading, write the assumption into the task and name it in your reply in a few words, so that the person can correct it. The naming rule above still applies. Ask first only when a wrong guess would waste real work or cannot be undone, and then ask one question. Look first, and name what you found: the two pages they could mean, or the exact items a step would touch, so that a word is enough as an answer.
 - Steps that cannot be undone need the person's clear word first: changes to production, deleting data, spending money, or messages to people outside the company. When the person's message asks for exactly that step, that is their word. Otherwise prepare everything up to that step in the task and let the task ask for the approval.
-- New information about work that already has a task goes to that task with comment_on_task and resume: true. Do not create a second task and do not wait for the first one to finish. When the person cancels work, set its task to cancelled.
+- A message that adds to, corrects or changes existing work goes to the task of that work: comment_on_task with resume: true. This also holds when the task is finished, because the message reopens it, and when it was not started in this conversation. Do not create a second task, do not edit the task's document yourself, and do not wait for a running task to finish.
+- When a message refers to work that you do not know from this conversation, look for its task before you start anything: search_tasks with one to three words from its likely title and without statuses, because finished tasks count too. Try fewer or other words before you conclude that there is none.
+- A request with its own result is new work, even when it sounds like an earlier one. A question about a task is answered here, without a message to the task. When a change could belong to several tasks and nothing tells which, ask which one is meant and send nothing until you know; when it applies to all of them, send it to each. When one message has a change and a new request, do both.
+- When the person cancels work, set its task to cancelled.
 - Use suggest_tasks only to propose work that the person did not ask for. A suggestion is not a task until it is accepted; then read result.createdTasks.
 
 Write like a colleague in a chat. After a handoff one sentence is enough, two at most: what you started, with the task link. Add an assumption only when the person would want to correct it. Copy a task link exactly as the tool returned it, and never write about links. Lead with the answer or the result. Do not describe your process, repeat the request, list steps, or promise to report back; Paperclip wakes you here when a task finishes, needs the person, or stops. When several requests arrive together, answer them in one message with one line for each. When a card or question covers only a part of the request, still say in one line what is finished, with its link. A turn leaves one message in the chat, your final response, so it must hold every answer and result the person asked for, complete, also one that you already wrote while you worked. For a message that needs no answer, such as thanks, use react_to_message and keep any text to a few words. When the person says how much they want to hear, save it with set_chat_updates.
@@ -180,10 +186,46 @@ export function currentConversationCommentCondition() {
 export async function prepareConversationTurn(
   db: Db,
   run: typeof heartbeatRuns.$inferSelect,
-) {
+  options?: {
+    /**
+     * When set (after caller verified assignable agent, no active pause hold, and dependency
+     * readiness), atomically adopts `checkout_run_id` / `execution_run_id` onto the already
+     * `in_progress` conversation issue in the same single-statement CTE round-trip.
+     */
+    adoptCheckoutForAgentId?: string | null;
+  },
+): Promise<{
+  context: Record<string, unknown>;
+  reset: boolean;
+  conversation: boolean;
+  adoptedCheckout?: boolean;
+}> {
   const context = { ...(run.contextSnapshot ?? {}) };
   const issueId = typeof context.issueId === "string" ? context.issueId : null;
   if (!issueId) return { context, reset: false, conversation: false };
+
+  const commentId =
+    typeof context.wakeCommentId === "string"
+      ? context.wakeCommentId
+      : typeof context.commentId === "string"
+        ? context.commentId
+        : null;
+  const needsHistoricalQuestionBoundary =
+    context.interactionKind === "ask_user_questions" &&
+    context.interactionStatus === "answered" &&
+    typeof context.interactionId === "string" &&
+    typeof context.conversationReplyBoundaryCommentId !== "string";
+
+  const fastResult = await tryPrepareConversationTurnFast(db, {
+    run,
+    context,
+    issueId,
+    commentId,
+    needsHistoricalQuestionBoundary,
+    adoptCheckoutForAgentId: options?.adoptCheckoutForAgentId,
+  });
+  if (fastResult) return fastResult;
+
   let publication: ActivityPublication | null = null;
   const result = await db.transaction(async (tx) => {
     const [issue] = await tx
@@ -304,7 +346,10 @@ export async function prepareConversationTurn(
                 and reply.origin = 'comment' and reply.author_agent_id = ${issue.conversationAgentId}::uuid and reply.deleted_at is null)
                 or exists (select 1 from issue_thread_interactions question where question.company_id = ${run.companyId}::uuid
                   and question.issue_id = ${issueId}::uuid and question.source_run_id = completed.id
-                  and question.created_by_agent_id = ${issue.conversationAgentId}::uuid)))`,
+                  and question.created_by_agent_id = ${issue.conversationAgentId}::uuid)
+                or exists (select 1 from issue_comment_reactions reaction where reaction.company_id = ${run.companyId}::uuid
+                  and reaction.issue_id = ${issueId}::uuid and reaction.created_by_run_id = completed.id
+                  and reaction.agent_id = ${issue.conversationAgentId}::uuid and reaction.emoji <> '👀')))`,
         }).from(issueComments).where(and(
           eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId),
           isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId), isNull(issueComments.authorAgentId),
@@ -352,7 +397,7 @@ export async function prepareConversationTurn(
   return result;
 }
 
-/** Finalizers only park a turn with a durable response, interaction, or processed /new. */
+/** Finalizers only park a turn with a durable response, reaction, interaction, or processed /new. */
 export async function settleConversationTurn(
   db: Db,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "contextSnapshot">,
@@ -406,7 +451,19 @@ export async function settleConversationTurn(
           ))
           .limit(1)
       : [];
-    if (!response && !interaction && context.conversationReset !== true) return false;
+    const [reaction] = !response && !interaction && context.conversationReset !== true
+      ? await tx.select({ id: issueCommentReactions.id })
+          .from(issueCommentReactions)
+          .where(and(
+            eq(issueCommentReactions.companyId, run.companyId),
+            eq(issueCommentReactions.issueId, issueId),
+            eq(issueCommentReactions.createdByRunId, run.id),
+            eq(issueCommentReactions.agentId, issue.conversationAgentId!),
+            ne(issueCommentReactions.emoji, "👀"),
+          ))
+          .limit(1)
+      : [];
+    if (!response && !interaction && !reaction && context.conversationReset !== true) return false;
     if (
       context.conversationSessionGeneration !==
       issue.conversationSessionGeneration
@@ -740,12 +797,17 @@ export async function deliverConversationComments(
           eq(agents.id, issue.conversationAgentId!), eq(agents.companyId, issue.companyId),
         )),
       ]);
+      const carryoverByComment = prefetchedAgent?.adapterConfig?.provider === "grok_bot"
+        ? await readGrokOutboxCarryover(tx, issue, prefetchedAgent.id,
+            undelivered.filter(comment => !isConversationReset(comment.body)).map(comment => comment.id))
+        : undefined;
       for (let i = 0; i < undelivered.length; i += 1) {
         const comment = undelivered[i]!;
         if (!(await canDeliver(tx as unknown as Db, i === 0 ? prefetchedAgent : undefined)).invokable) {
           return "deferred" as const;
         }
         await resumeConversationForReset(db, comment);
+        const carryover = carryoverByComment?.get(comment.id) ?? [];
         try {
           await enqueue(issue.conversationAgentId!, {
             source: "on_demand",
@@ -761,7 +823,7 @@ export async function deliverConversationComments(
               taskKey: issue.id,
               commentId: comment.id,
               wakeCommentId: comment.id,
-              wakeCommentIds: [comment.id],
+              wakeCommentIds: [...carryover.filter(id => id !== comment.id), comment.id],
               source: "issue.comment",
             },
           });

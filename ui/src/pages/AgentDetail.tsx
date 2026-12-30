@@ -4,6 +4,7 @@ import { describeError } from "../api/errors";
 import { useSelectedHeartbeatRun } from "../hooks/useSelectedHeartbeatRun";
 import { grokBotApi } from "@/api/grokBot";
 import { GROK_BOT_APPROVAL_GUIDANCE } from "@/components/GrokBotWorkSummary";
+import { DuetRunPickup } from "@/components/DuetRunPickup";
 import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
 import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
@@ -1914,7 +1915,7 @@ export function ConfigurationTab({
         ? queryKeys.agents.adapterModels(companyId, agent.adapterType, null, catalogProvider)
         : ["agents", "none", "adapter-models", agent.adapterType],
     queryFn: () => agentsApi.adapterModels(companyId!, agent.adapterType, { provider: catalogProvider }),
-    enabled: Boolean(companyId) && content === "runtime" && !["openai_dot", "grok_bot", "muse", "azure_foundry"].includes(catalogProvider ?? ""),
+    enabled: Boolean(companyId) && content === "runtime" && !["openai_dot", "grok_bot", "claude_duet", "muse", "azure_foundry"].includes(catalogProvider ?? ""),
   });
 
   const lowTrustSelected = getTrustPreset(agent.permissions) === "low_trust_review";
@@ -3849,7 +3850,9 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
           break-glass handlers as the task detail page. */}
       <RunWorkspaceRecoverySurface run={run} />
       <AiConnectionPoolRunDetails context={run.contextSnapshot} />
+      <DuetRunPickup activeRun={run} />
       {grokWork && <p className="text-sm text-muted-foreground">Runs in Grok Bot. Usage not reported. Stopping this session revokes Paperclip authority; remote execution may continue. This view contains Paperclip-reported activity. {isRunning ? GROK_BOT_APPROVAL_GUIDANCE : "Open the Grok Bot desktop app to inspect it."}</p>}
+      {run.driverKind === "claude_duet_mcp" && <p className="text-sm text-muted-foreground">Claude Duet doesn’t report usage or cost. Stop ends this run’s Paperclip access. Check <a className="underline" href="https://claude.ai/duet" target="_blank" rel="noopener noreferrer">Claude Duet</a> for active work or pending approvals.</p>}
       {/* Run summary card */}
       <div className="border border-border rounded-lg overflow-hidden">
         <div className="flex flex-col sm:flex-row">

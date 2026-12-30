@@ -187,7 +187,7 @@ export function isLegacyLaunchUnpreparedFailure(cause: string | null | undefined
 const REUSABLE_SANDBOX_RESUME_FAILED = "reusable_sandbox_resume_failed";
 const TRANSIENT_SANDBOX_CAUSES = ["transport_timeout", "transport_closed", "sandbox_state_transition", "provider_rate_limited",
   "provider_unavailable"] as const;
-const EXTERNAL_STOP_UNCONFIRMED_PROVIDERS = ["openai_dot", "muse"] as const;
+const EXTERNAL_STOP_UNCONFIRMED_PROVIDERS = ["openai_dot", "claude_duet", "muse"] as const;
 const UNFINISHED_RUN_STATUSES = ["failed", "timed_out", "interrupted", "cancelled"];
 
 type ClassifiedRun = Pick<typeof heartbeatRuns.$inferSelect, "status" | "errorCode" | "retryOfRunId" | "scheduledRetryReason"

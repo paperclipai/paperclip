@@ -12,8 +12,10 @@ export interface RenderOptions {
   cursor?: { x: number; y: number }; rotation?: { x: number; y: number; z: number }; zoom?: number; framing?: 'portrait' | 'character'; pixelRatio?: number
   pointerLook?: PointerLook; eyeGazes?: EyeGazes; reducedMotion?: boolean
 }
+export const DEFAULT_CHARACTER_ROTATION = { x: -5.9, y: -24.2, z: 0 } as const
+export const RIGHT_FACING_CHARACTER_ROTATION = { x: -5.9, y: 24.2, z: 0 } as const
 /** Cursor pitch owns the vertical look direction, independent of the resting tilt. */
-export function characterRotation(character: Pick<Character, 'trueFront' | 'followRotation'>, pose: Pick<Pose, 'rotationX' | 'rotationY' | 'rotationZ'>, rotation = { x: -5.9, y: -24.2, z: 0 }, cursor: Gaze = { x: 0, y: 0 }) {
+export function characterRotation(character: Pick<Character, 'trueFront' | 'followRotation'>, pose: Pick<Pose, 'rotationX' | 'rotationY' | 'rotationZ'>, rotation: { x: number; y: number; z: number } = DEFAULT_CHARACTER_ROTATION, cursor: Gaze = { x: 0, y: 0 }) {
   if (character.trueFront) return { x: 0, y: 0, z: 0 }
   return {
     x: character.followRotation ? -cursor.y * 16 : rotation.x + pose.rotationX,

@@ -47,6 +47,7 @@ import { museTransportRoutes, museBoardRoutes } from "./routes/muse.js";
 import { museQualificationRoutes } from "./routes/muse-qualification.js";
 import { startMuseMaintenance } from "./services/muse-maintenance.js";
 import { grokBotRoutes } from "./routes/grok-bot.js";
+import { claudeDuetRoutes } from "./routes/claude-duet.js";
 import { createGrokRoutineDispatcher } from "./services/grok-bot/dispatcher.js";
 import { dotRunnerRoutes } from "./routes/dot-runner.js";
 import { createPublicMcpTransfers } from "./services/public-mcp/file-transfers.js";
@@ -149,6 +150,7 @@ import {
 } from "./services/setup-token-transport-binding.js";
 import { environmentService } from "./services/environments.js";
 import { environmentRuntimeService } from "./services/environment-runtime.js";
+import { projectChatConversationGuard } from "./middleware/project-chat-conversation-guard.js";
 import { projectRoutes } from "./routes/projects.js";
 import { issueDetailEtagMiddleware, issueRoutes } from "./routes/issues.js";
 import { headlessIdentityRoutes } from "./routes/headless-identity.js";
@@ -250,6 +252,7 @@ import { sandboxedFrameRoutes } from "./routes/sandboxed-frame.js";
 import { photonLinkPreviewRoutes } from "./routes/photon-link-previews.js";
 import { staticUiCacheControl } from "./static-ui-cache.js";
 import { staticUiCompression } from "./middleware/static-ui-compression.js";
+import { compressedUiAssets } from "./middleware/compressed-ui-assets.js";
 import { applyUiBranding } from "./ui-branding.js";
 import { logger } from "./middleware/logger.js";
 import {
@@ -261,6 +264,7 @@ import {
   SELF_HOSTED_AUTO_INSTALL_KEYS,
   BUNDLED_PLUGIN_CATALOG,
   ensureBundledPlugins,
+  handoverSupersededSandboxProviderState,
   resolveBundledCatalogRoot,
   resolveBundledPluginInstalls,
   resolveManagedBundledPluginKeys,
@@ -865,6 +869,7 @@ export async function createApp(
   const api = Router();
   api.use(apiDefaultSecurityHeadersMiddleware());
   api.use(boardMutationGuard());
+  api.use(projectChatConversationGuard(db));
   const apiDispatch = createPrefixDispatchRouter({ deepSplitPrefixes: ["companies", "issues"] });
   app.locals.apiDispatch = apiDispatch;
   apiDispatch.use("/health", health);
@@ -1280,6 +1285,7 @@ export async function createApp(
     apiDispatch.use(publicMcpManagementRoutes(publicMcpOAuth, dotOAuth));
     apiDispatch.use(dotRunnerRoutes(db, () => dotOAuth.config.resource));
     apiDispatch.use(grokBotRoutes(db, () => dotOAuth.config.resource));
+    apiDispatch.use(claudeDuetRoutes(db, () => dotOAuth.config.resource));
   }
 
   apiDispatch.use(museBoardRoutes(db, liveAuthPublicBaseUrl));
@@ -1309,6 +1315,7 @@ export async function createApp(
       fs.existsSync(path.join(p, "index.html")),
     );
     if (uiDist) {
+      staticUi.use("/assets", compressedUiAssets(path.join(uiDist, "assets")));
       staticUi.use(staticUiCompression());
       // Hashed asset files (Vite emits them under /assets/<name>.<hash>.<ext>)
       // never change once built, so they can be cached aggressively.
@@ -1633,7 +1640,13 @@ export async function createApp(
     registry: pluginRegistry, lifecycle, logger, retireConnections: (pluginKey) => retirePluginAppConnections(db, pluginKey),
   }).then(() => ensureBundledPlugins(
     bundledPluginInstalls,
-    { registry: pluginRegistry, loader, lifecycle, logger },
+    {
+      registry: pluginRegistry,
+      loader,
+      lifecycle,
+      logger,
+      handoverSandboxProviderState: (input) => handoverSupersededSandboxProviderState(db, input),
+    },
     {
       reinstallUninstalled: managedAutoInstallKeys !== null,
       preservePackagePath: managedAutoInstallKeys !== null,

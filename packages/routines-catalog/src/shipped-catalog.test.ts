@@ -39,7 +39,7 @@ const EXPECTED_TEMPLATES = [
     requiredConnections: ["github"],
     optionalConnections: ["slack"],
     recommendedSkills: ["paperclipai/bundled/software-development/github-pr-workflow"],
-    setupFieldKeys: ["github_author", "merge_mode"],
+    setupFieldKeys: ["github_author", "repositories", "merge_mode"],
     hasSampleOutput: true,
   },
   {
@@ -205,6 +205,29 @@ describe("shipped routines catalog", () => {
       expect(rendered.rendered).not.toContain("{{");
       expect(rendered.rendered).not.toContain("}}");
     }
+  });
+
+  it.each([
+    { github_author: "alice", repositories: "north/web", mode: "auto_merge" },
+    { github_author: "bob", repositories: "south/api", mode: "ask_first" },
+  ])("renders the scoped PR workflow for $github_author", ({ github_author, repositories, mode }) => {
+    const template = findBundledRoutineTemplate("hourly-pr-followup")!;
+    const content = readBundledRoutineTemplateContent(template.key)!;
+    const { rendered, unresolvedKeys } = renderRoutineTemplateInstructions(
+      content.instructions,
+      { github_author, repositories, ...(mode === "ask_first" ? { merge_mode: mode } : {}) },
+      template.setupFields,
+    );
+    expect(unresolvedKeys).toEqual([]);
+    expect(rendered).toContain(`by \`${github_author}\` in \`${repositories}\``);
+    expect(rendered).toContain(`Merge mode is \`${mode}\``);
+    expect(rendered).toContain("Skip other or unverified authors without action");
+    expect(rendered).toContain("Pending, failed or missing required checks or reviews block merge and queue entry");
+    expect(rendered).toContain("If the head changes, discard stale evidence");
+    expect(rendered).toContain("wait for authenticated approval");
+    expect(rendered).toContain("merge or enqueue immediately once all gates pass");
+    expect(rendered).toContain("Requeue only after the cause clears");
+    expect(rendered).toContain("all its required PRs have merged and every requested outcome");
   });
 
   it("matches every manifest file inventory hash and size against disk", () => {

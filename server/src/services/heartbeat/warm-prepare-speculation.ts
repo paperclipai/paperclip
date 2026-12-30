@@ -17,6 +17,7 @@ import { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { supportsPaperclipRunnerPreconfiguredHome } from "../native-runtime/provider-profile.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import type { selectHeartbeatEnvironment } from "./environment-selection.js";
+import { heartbeatExternalProvider } from "./external-provider.js";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 import type { HeartbeatWorkspacePreparationInput } from "./workspace-preparation.js";
 import {
@@ -33,6 +34,9 @@ import {
 
 type ManagedAiRuntime = Awaited<ReturnType<typeof prepareManagedAiRuntime>>;
 type EnvironmentSelection = Awaited<ReturnType<typeof selectHeartbeatEnvironment>>;
+type WarmPrepareEnvironment = Pick<EnvironmentSelection,
+  "selectedEnvironmentId" | "selectedEnvironmentForConfig" | "persistedNativeExecutionInput"
+> & Partial<Pick<EnvironmentSelection, "resolvedInstanceSettings">>;
 
 export interface WarmPrepareSpeculation {
   readonly inputDigest: string;
@@ -65,6 +69,7 @@ export function startWarmPrepareSpeculation(params: {
   responsibleUserId: string | null;
   adapterType: string;
   aiBinding: AiConnectionBinding | undefined;
+  isRemoteTarget?: boolean;
   pluginWorkerManager: PluginWorkerManager | undefined;
   unsupportedObservability: "unsupported_harness" | "unsupported_home_mode" | undefined;
   time: <T>(phase: "configuration_ai_runtime", work: () => Promise<T>) => Promise<T>;
@@ -110,6 +115,8 @@ export function startWarmPrepareSpeculation(params: {
         adapterType: params.adapterType,
         binding: aiBinding,
         pluginWorkerManager: params.pluginWorkerManager,
+        runId: params.runId,
+        isRemoteTarget: Boolean(params.isRemoteTarget),
         config: { ...peeked.resolvedConfig },
       }),
     );
@@ -225,13 +232,16 @@ export function resolveWarmPrepareInputState(input: {
     HeartbeatWorkspacePreparationInput["policy"],
     "trustPreset" | "useIsolatedTaskDirectory" | "requestedExecutionWorkspaceMode"
   > & { explicitTaskDirectory: boolean };
-  environment: Pick<
-    EnvironmentSelection,
-    "selectedEnvironmentId" | "selectedEnvironmentForConfig" | "persistedNativeExecutionInput"
-  >;
+  environment: WarmPrepareEnvironment;
 }) {
   const { run, agent, issueId, context, responsibleUserId } = input;
-  const { selectedEnvironmentId, selectedEnvironmentForConfig, persistedNativeExecutionInput } = input.environment;
+  const { selectedEnvironmentId, selectedEnvironmentForConfig, persistedNativeExecutionInput, resolvedInstanceSettings } = input.environment;
+  const omitStandingConnectionInstructions = Boolean(issueId)
+    && input.sourceWorkspaceConfig.provider === "muse"
+    && agent.adapterType === "paperclip_runner"
+    && resolvedInstanceSettings?.experimental.enableMuse === true
+    && !persistedNativeExecutionInput && !run.runtimeModeResolvedAt && !input.adoptingLiveRunner
+    && heartbeatExternalProvider({ run, agent }) === "muse";
   const storedVersions = parseObject(run.contextSnapshot?.skillVersions);
   const hasStoredVersions = Object.prototype.hasOwnProperty.call(run.contextSnapshot ?? {}, "skillVersions");
   const storedVersionsInvalid =
@@ -317,7 +327,10 @@ export function resolveWarmPrepareInputState(input: {
     warmIneligibilityReason,
     warmEligible,
     wakeCommentIds,
-    warmInputDigest,
+    warmInputDigest: omitStandingConnectionInstructions && warmEligible
+      ? `${warmInputDigest}:without-standing-connection-instructions`
+      : warmInputDigest,
+    omitStandingConnectionInstructions,
     agentSnapshotKey,
   };
 }
@@ -340,10 +353,7 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
       HeartbeatWorkspacePreparationInput["policy"],
       "trustPreset" | "useIsolatedTaskDirectory" | "requestedExecutionWorkspaceMode"
     > & { explicitTaskDirectory: boolean };
-    environment: Pick<
-      EnvironmentSelection,
-      "selectedEnvironmentId" | "selectedEnvironmentForConfig" | "persistedNativeExecutionInput"
-    >;
+    environment: WarmPrepareEnvironment;
     pluginWorkerManager?: PluginWorkerManager;
     warmPrepareCache?: WarmTurnPrepareCache;
     earlyFingerprintPrefetch?: WarmTurnEarlyFingerprintPrefetch | null;
@@ -439,6 +449,7 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
     responsibleUserId,
     adapterType: agent.adapterType,
     aiBinding,
+    isRemoteTarget: Boolean(selectedEnvironmentForConfig && selectedEnvironmentForConfig.driver !== "local"),
     pluginWorkerManager: input.pluginWorkerManager,
     unsupportedObservability,
     time: createHeartbeatPreparationTiming(run.id),

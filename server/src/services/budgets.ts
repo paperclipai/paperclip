@@ -487,10 +487,27 @@ export function budgetPoliciesForRun(
   );
 }
 
+export function buildCandidateBudgetPoliciesQuery(
+  db: Db,
+  companyId: string,
+  agentId: string | null,
+  projectId: string | null,
+) {
+  return db.select().from(budgetPolicies).where(and(
+    eq(budgetPolicies.companyId, companyId),
+    or(
+      budgetPoliciesForRun(companyId, agentId, projectId, []),
+      eq(budgetPolicies.scopeType, "team"),
+    ),
+  ));
+}
+
 export type RetainedBudgetScopeRows = {
   company?: Parameters<typeof companyScopeRecord>[0];
   agent?: Parameters<typeof agentScopeRecord>[0] & { id: string; lifecycleState?: string };
   project?: Parameters<typeof projectScopeRecord>[0] & { id: string };
+  candidatePolicies?: PolicyRow[];
+  lockedReservation?: typeof budgetReservations.$inferSelect | null;
 };
 
 /** `runId` names the run being admitted, so its own pending accounting never holds it. */
@@ -501,7 +518,8 @@ type AdmissionContext = { issueId?: string | null; projectId?: string | null; ru
    * refuse it. Hard stops and pauses still apply. */
   admittedRecovery?: boolean;
   /** Company, agent, and project rows the caller read under lock in this transaction, so admission does not re-read them. */
-  retainedScopeRows?: RetainedBudgetScopeRows };
+  retainedScopeRows?: RetainedBudgetScopeRows;
+  preloadedCandidatePolicies?: PolicyRow[] };
 
 function admissionScopeRecord(db: Db, companyId: string, scope: { scopeType: BudgetScopeType; scopeId: string },
   retained: AdmissionContext["retainedScopeRows"]): Promise<ScopeRecord> | ScopeRecord {
@@ -521,15 +539,13 @@ async function readAdmissionScopes(db: Db, companyId: string, agentId: string | 
     ...(agentId ? [{ scopeType: "agent" as const, scopeId: agentId }] : []),
     ...(context?.projectId ? [{ scopeType: "project" as const, scopeId: context.projectId }] : []),
   ];
+  const preloadedCandidatePolicies =
+    context?.preloadedCandidatePolicies ?? context?.retainedScopeRows?.candidatePolicies;
   const [baseRecords, candidatePolicies] = await Promise.all([
     Promise.all(baseScopes.map(scope => admissionScopeRecord(db, companyId, scope, context?.retainedScopeRows))),
-    db.select().from(budgetPolicies).where(and(
-      eq(budgetPolicies.companyId, companyId),
-      or(
-        budgetPoliciesForRun(companyId, agentId, context?.projectId ?? null, []),
-        eq(budgetPolicies.scopeType, "team"),
-      ),
-    )),
+    preloadedCandidatePolicies !== undefined
+      ? Promise.resolve(preloadedCandidatePolicies)
+      : buildCandidateBudgetPoliciesQuery(db, companyId, agentId, context?.projectId ?? null),
   ]);
   const hasTeamPolicies = candidatePolicies.some((policy) => policy.scopeType === "team");
   let teamIds: string[] = [];

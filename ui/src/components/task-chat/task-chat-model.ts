@@ -31,6 +31,7 @@ import type {
   DecisionHistoryItem,
   ConversationTaskHandoff,
   AttentionItem,
+  ProjectChatTimelineEntry,
 } from "@paperclipai/shared";
 import type {
   PaperclipQuestionResponse,
@@ -131,6 +132,7 @@ export interface TaskChatTokenUsage {
 export interface TaskChatReplyTarget {
   id: string;
   authorName: string;
+  isCurrentUser?: boolean;
   excerpt: string;
   preview?: string;
 }
@@ -140,10 +142,12 @@ export type TaskChatLinkedTask = Pick<ConversationTaskHandoff, "id" | "issueId" 
 
 export interface TaskChatMessageItem {
   startedTasks?: readonly TaskChatLinkedTask[];
+  messagedTasks?: readonly TaskChatLinkedTask[];
   reportedTasks?: readonly TaskChatLinkedTask[];
   sourceTask?: TaskChatLinkedTask;
   replyTo?: TaskChatReplyTarget;
   reactions?: import("@paperclipai/shared").CommentReaction[];
+  referencedAttachments?: readonly import("@paperclipai/shared").IssueCommentReferencedAttachment[];
   questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
   hasContinuation?: boolean;
@@ -550,6 +554,7 @@ export interface TaskChatRuntimeRequestItem {
   id: string;
   kind: "protocol";
   surface: "runtime_request";
+  carried?: boolean;
   runId: string;
   requestId: string;
   requestKind:
@@ -749,6 +754,7 @@ export interface TaskChatTimerItem {
 }
 
 export type TaskChatItem =
+  | { id: string; kind: "project_chat_entry"; entry: ProjectChatTimelineEntry }
   | { id: string; kind: "pending_question"; question: AttentionItem }
   | { id: string; kind: "decision_receipt"; receipt: DecisionHistoryItem }
   | { id: string; kind: "task_handoff"; handoff: ConversationTaskHandoff; animateEntry?: boolean }

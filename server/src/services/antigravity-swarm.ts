@@ -310,20 +310,76 @@ export function buildRecordedSwarmRequestQuery(
     .limit(1);
 }
 
+/**
+ * Fast read-only probe used by runtime selection's parallel read wave to detect
+ * whether this run can possibly serve a recorded `/swarm` request before taking
+ * any task lock after the commit barrier.
+ */
+export async function hasRecordedAntigravitySwarmRequest(
+  db: Db,
+  input: Pick<
+    Parameters<typeof resolveAntigravitySwarmRun>[1],
+    "companyId" | "issueId" | "runId" | "retryOfRunId" | "agent" | "context"
+  >,
+): Promise<boolean> {
+  return Boolean(await recordedRequest(db, { ...input, remote: false, planning: false }));
+}
+
 /** The recorded user /swarm request this run serves, if any (before any replacement). */
-async function recordedRequest(db: Db, input: Parameters<typeof resolveAntigravitySwarmRun>[1]): Promise<{ commentId: string; body: string } | null> {
+async function recordedRequest(
+  db: Db,
+  input: Parameters<typeof resolveAntigravitySwarmRun>[1],
+): Promise<{ commentId: string; body: string } | null> {
   const marked = requestedAntigravitySwarmCommentId(input.context);
-  const explicit = marked ?? await inheritedSwarmCommentId(db, input.companyId, input.issueId, input.runId, input.context, input.retryOfRunId);
+  const explicit =
+    marked ??
+    (await inheritedSwarmCommentId(db, input.companyId, input.issueId, input.runId, input.context, input.retryOfRunId));
+  if (explicit) {
+    const [requested] = await buildRecordedSwarmRequestQuery(db, {
+      companyId: input.companyId,
+      issueId: input.issueId,
+      commentId: explicit,
+    });
+    return requested ? { commentId: explicit, body: requested.body } : null;
+  }
   // Only an explicit request (a fresh /swarm or its retry chain) is refused for
   // a non-Antigravity assignee; a task reassigned since then runs ordinary work.
-  const commentId = explicit ?? (isAntigravityAgent(input.agent) ? await pendingSwarmCommentId(db, input.companyId, input.issueId) : null);
-  if (!commentId) return null;
-  const [requested] = await buildRecordedSwarmRequestQuery(db, {
-    companyId: input.companyId,
-    issueId: input.issueId,
-    commentId,
-  });
-  return requested ? { commentId, body: requested.body } : null;
+  if (!isAntigravityAgent(input.agent)) return null;
+  // Single round-trip: find the latest user comment on the task (deleted latest
+  // withdraws any older request) and check whether it has a recorded /swarm
+  // activity marker in one joined query.
+  const [latest] = await db
+    .select({
+      commentId: issueComments.id,
+      deletedAt: issueComments.deletedAt,
+      body: issueComments.body,
+      activityId: activityLog.id,
+    })
+    .from(issueComments)
+    .leftJoin(
+      activityLog,
+      and(
+        eq(activityLog.companyId, input.companyId),
+        eq(activityLog.entityType, "issue"),
+        eq(activityLog.action, ANTIGRAVITY_SWARM_REQUESTED_ACTION),
+        eq(activityLog.entityId, input.issueId),
+        eq(activityLog.actorType, "user"),
+        eq(activityLog.actorId, issueComments.authorUserId),
+        sql`${activityLog.details} @> jsonb_build_object('commentId', ${issueComments.id})`,
+      ),
+    )
+    .where(
+      and(
+        eq(issueComments.companyId, input.companyId),
+        eq(issueComments.issueId, input.issueId),
+        isNotNull(issueComments.authorUserId),
+        isNull(issueComments.authorAgentId),
+      ),
+    )
+    .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
+    .limit(1);
+  if (!latest || latest.deletedAt || !latest.activityId) return null;
+  return { commentId: latest.commentId, body: latest.body };
 }
 
 /** Runs under the task lock. Writes made before a refusal (re-queued comments) commit with it. */

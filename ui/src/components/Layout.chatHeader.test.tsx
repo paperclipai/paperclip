@@ -17,6 +17,7 @@ const mockSidebarState = {
 };
 
 let mockExperimentalDecChatLayout = true;
+let mockExperimentalProjectBasedChats = false;
 
 vi.mock("../api/health", () => ({
   healthApi: {
@@ -99,6 +100,10 @@ vi.mock("../hooks/useAgentChatEnabled", () => ({
 
 vi.mock("@/lib/experimental-dec-chat-layout", () => ({
   useExperimentalDecChatLayout: () => mockExperimentalDecChatLayout,
+}));
+
+vi.mock("@/lib/experimental-project-based-chats", () => ({
+  useExperimentalProjectBasedChats: () => mockExperimentalProjectBasedChats,
 }));
 
 vi.mock("../plugins/slots", () => ({
@@ -192,6 +197,7 @@ describe("Layout desktop Chat and Task detail top header alignment", () => {
     mockSidebarState.isMobile = false;
     mockSidebarState.sidebarOpen = true;
     mockExperimentalDecChatLayout = true;
+    mockExperimentalProjectBasedChats = false;
   });
 
   afterEach(() => {
@@ -214,6 +220,9 @@ describe("Layout desktop Chat and Task detail top header alignment", () => {
                 <Route path="chats" element={<div>Chats Landing</div>} />
                 <Route path="chats/:agentRef" element={<div>Agent Chat</div>} />
                 <Route path="issues/:issueId" element={<div>Task Detail</div>} />
+                <Route path="projects/:projectId" element={<div>Project Detail</div>} />
+                <Route path="projects/:projectId/issues" element={<div>Project Issues</div>} />
+                <Route path="projects/:projectId/configuration" element={<div>Project Configuration</div>} />
               </Route>
             </Routes>
           </MemoryRouter>
@@ -224,6 +233,7 @@ describe("Layout desktop Chat and Task detail top header alignment", () => {
 
   it("places the desktop Dec chat header inside the left column beside PropertiesPanel so right-pane tabs align at the top", async () => {
     mockExperimentalDecChatLayout = true;
+    mockExperimentalProjectBasedChats = false;
     await act(async () => {
       renderAt("/PAP/chats/mayer");
     });
@@ -249,6 +259,7 @@ describe("Layout desktop Chat and Task detail top header alignment", () => {
     expect(leftColumn.contains(header)).toBe(true);
     expect(leftColumn.contains(main)).toBe(true);
     expect(leftColumn.classList.contains("flex-col")).toBe(true);
+    expect(main!.closest("[data-composer-drop-pane]")).toBe(main!.parentElement);
 
     // Chat header keeps top-nav switcher, kebab actions, and right-pane toggle in the left column
     expect(header.getAttribute("data-task-detail-layout")).toBe("false");
@@ -320,5 +331,38 @@ describe("Layout desktop Chat and Task detail top header alignment", () => {
     expect(contentRow!.contains(breadcrumbs[0]!)).toBe(false);
     expect(mobileSwitcher).not.toBeNull();
     expect(panel?.getAttribute("data-task-detail-layout")).toBe("false");
+  });
+
+  it("places the desktop Project chat header inside the left column beside PropertiesPanel when Project-based chats is enabled", async () => {
+    mockExperimentalProjectBasedChats = true;
+    await act(async () => {
+      renderAt("/PAP/projects/paperclip-core/issues");
+    });
+
+    const contentRow = container.querySelector(".app-content-row") as HTMLDivElement | null;
+    const breadcrumbs = container.querySelectorAll('[data-testid="breadcrumb-bar"]');
+    const panel = container.querySelector('[data-testid="properties-panel"]') as HTMLElement | null;
+
+    expect(contentRow).not.toBeNull();
+    expect(breadcrumbs).toHaveLength(1);
+    expect(contentRow!.contains(breadcrumbs[0]!)).toBe(true);
+    expect(breadcrumbs[0]!.getAttribute("data-task-detail-layout")).toBe("false");
+    expect(breadcrumbs[0]!.getAttribute("data-show-properties-toggle")).toBe("true");
+    expect(panel!.getAttribute("data-task-detail-layout")).toBe("true");
+  });
+
+  it("keeps the standard full-width header on project configuration pages even when Project-based chats is enabled", async () => {
+    mockExperimentalProjectBasedChats = true;
+    await act(async () => {
+      renderAt("/PAP/projects/paperclip-core/configuration");
+    });
+
+    const contentRow = container.querySelector(".app-content-row") as HTMLDivElement | null;
+    const breadcrumbs = container.querySelectorAll('[data-testid="breadcrumb-bar"]');
+    const panel = container.querySelector('[data-testid="properties-panel"]') as HTMLElement | null;
+
+    expect(breadcrumbs).toHaveLength(1);
+    expect(contentRow!.contains(breadcrumbs[0]!)).toBe(false);
+    expect(panel!.getAttribute("data-task-detail-layout")).toBe("false");
   });
 });

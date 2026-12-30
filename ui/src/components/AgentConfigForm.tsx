@@ -832,6 +832,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     : undefined;
   const isDotRunner = runnerProvider === "openai_dot";
   const isGrokBotRunner = runnerProvider === "grok_bot";
+  const isDuetRunner = runnerProvider === "claude_duet";
   const isMuseRunner = runnerProvider === "muse";
   const isAzureFoundryRunner = runnerProvider === "azure_foundry";
   const isProviderApiRunner = isCursorCloudRunner || isProviderApiRunnerProvider(runnerProvider);
@@ -844,8 +845,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const isAntigravityRunner = adapterType === "paperclip_runner" && productHarnessName === "antigravity_runtime";
   const isCopilotRunner = adapterType === "paperclip_runner" && productHarnessName === "copilot_runtime";
   const isDedicatedAcpxRunner = isAntigravityRunner || isCopilotRunner;
-  const isExternalRunner = isDotRunner || isGrokBotRunner || isMuseRunner || isAzureFoundryRunner;
-  const showAdapterTestEnvironmentButton = !isGrokBotRunner && !isAzureFoundryRunner && (props.showAdapterTestEnvironmentButton ?? true);
+  const isExternalRunner = isDotRunner || isGrokBotRunner || isDuetRunner || isMuseRunner || isAzureFoundryRunner;
+  const showAdapterTestEnvironmentButton = !isGrokBotRunner && !isDuetRunner && !isAzureFoundryRunner && (props.showAdapterTestEnvironmentButton ?? true);
   const showInlineAdapterTestEnvironmentButton =
     showAdapterTestEnvironmentButton && !props.onTestActionChange && !props.compactTestFeedback;
   const isLocal = !isExternalRunner && (adapterCaps.supportsInstructionsBundle || adapterCaps.supportsSkills || adapterCaps.supportsLocalAgentJwt);
@@ -2179,7 +2180,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       )}
 
       {/* ---- Execution ---- */}
-      {isProviderApiRunner ? null : forcedKubernetes ? (
+      {isProviderApiRunner || isDuetRunner ? null : forcedKubernetes ? (
         // Instance execution policy forces the managed Kubernetes sandbox
         // (executionMode=kubernetes): never offer local / non-Kubernetes targets.
         // Render the environment read-only instead of the selectable picker.
@@ -2298,16 +2299,16 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               />
             );
           })()}
-          {showAdapterTypeField && isGrokBotRunner && (
+          {showAdapterTypeField && (isGrokBotRunner || isDuetRunner) && (
             <Field label="Harness" hint={help.adapterType}>
               <div className="inline-flex items-center gap-1.5">
-                <AdapterMark type="grok_bot" className="size-4" />
-                <span>Grok Bot</span>
+                <AdapterMark type={runnerProvider} className="size-4" />
+                <span>{isDuetRunner ? "Claude Duet" : "Grok Bot"}</span>
                 <ExperimentalBadge />
               </div>
             </Field>
           )}
-          {showAdapterTypeField && !isGrokBotRunner && !isAzureFoundryRunner && (() => {
+          {showAdapterTypeField && !isGrokBotRunner && !isDuetRunner && !isAzureFoundryRunner && (() => {
             const currentHarnessChoice = activeManagedHarness
               ? activeManagedHarness.choiceId
               : isDotRunner

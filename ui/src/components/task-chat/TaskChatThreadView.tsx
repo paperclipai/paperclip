@@ -1,4 +1,4 @@
-import { lazy, Suspense, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import { lazy, Suspense, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { groupImageResources } from "./image-resources";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
@@ -22,6 +22,7 @@ import { motionTokenMs } from "./motion-tokens";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { afterVisibleConversationPaint, useVisibleWelcomeEntry, type WelcomeAnimation } from "@/lib/onboarding-chat";
 import type { IssueAttachment } from "@paperclipai/shared";
+import { ProjectChatEntry } from "@/components/project-chat/ProjectChatEntry";
 import { cn } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
@@ -42,6 +43,7 @@ import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatActivityPhase } from "./TaskChatActivityPhase";
 import { TaskChatThinking } from "./TaskChatThinking";
+import { useOffscreenRows } from "./useOffscreenRows";
 import { TaskMessageScroller, type ScrollingHistory } from "./TaskMessageScroller";
 import { TaskChatProtocolActivityRow } from "./TaskChatProtocolActivityRow";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
@@ -313,6 +315,7 @@ function renderItem(
   },
 ) {
   switch (item.kind) {
+    case "project_chat_entry": return <ProjectChatEntry entry={item.entry} />;
     case "pending_question": return <CoordinatorChatPendingQuestion item={item.question} />;
     case "task_handoff": return <StartedTaskRows attached={false} tasks={[{ ...item.handoff, animateEntry: item.animateEntry }]} />;
     case "decision_receipt": return <CoordinatorChatDecisionReceipt receipt={item.receipt} />;
@@ -367,6 +370,7 @@ function renderItem(
       const turn = attachedTurnItem ? (
         <TaskChatTurn
           item={attachedTurnItem}
+          attachments={attachments}
           hideHeader={Boolean(item.fastReplyText)}
           reportedTasks={item.reportedTasks}
           replyTo={item.replyTo}
@@ -494,6 +498,7 @@ function renderItem(
         <>
           <TaskChatTurn
             item={item}
+            attachments={attachments}
             renderChild={(child) =>
               renderItem(
                 child,
@@ -722,8 +727,11 @@ export function TaskChatThreadView({
     issueTimersBusy, issueTimerErrors, onCancelTimer, onRescheduleTimer,
     companyId, replayMask, pluginEmbedRunByItemId,
   ]);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useOffscreenRows(bodyRef, history);
   const body = (
     <div
+      ref={bodyRef}
       className={cn(
         "paperclip-mobile-thread mx-auto flex w-full max-w-(--tc-shell-max-w) flex-col px-1 py-3 md:px-4 md:py-4",
         streamlined ? "md:px-0" : "gap-5",
