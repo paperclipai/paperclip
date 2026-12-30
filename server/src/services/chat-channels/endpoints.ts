@@ -209,6 +209,8 @@ function providerSetupState(
         testSkipped: endpoint.setup.testSkipped,
         webhookVerifiedAt: endpoint.setup.webhookVerifiedAt ?? null,
         telegramTransport: endpoint.setup.telegramTransport ?? null,
+        avatarSyncedAt: endpoint.setup.avatarSyncedAt ?? null,
+        canReadAllGroupMessages: endpoint.setup.canReadAllGroupMessages ?? null,
         providerUrl: endpoint.botUsername
           ? `https://t.me/${encodeURIComponent(endpoint.botUsername)}`
           : "https://t.me/BotFather",

@@ -594,8 +594,10 @@ function Settings({
       {endpoint.provider === "imessage-photon" && <p className="text-sm text-muted-foreground">{endpoint.photonAllocation === "shared" ? "Shared Photon project · direct messages only. Enroll senders in Photon and link their Messages identities in Access. Groups cannot be enabled." : "Enable each group individually. Agent replies are visible to everyone in that group; only authorized senders can start work."}</p>}
       {endpoint.provider === "telegram" && (
         <TelegramSettingsSection
+          endpointId={endpointId}
           botUsername={endpoint.botUsername}
           telegramTransport={endpoint.setup?.telegramTransport}
+          canReadAllGroupMessages={endpoint.setup?.canReadAllGroupMessages}
         />
       )}
       {endpoint.provider === "microsoft-teams" && (
@@ -743,9 +745,11 @@ function Settings({
       )}
       {endpoint.provider === "telegram" && avatarUrl && (
         <TelegramAvatarSettings
+          endpointId={endpointId}
           agentName={endpoint.assignedAgentName}
           botUsername={endpoint.botUsername}
           avatarUrl={avatarUrl}
+          avatarSyncedAt={endpoint.setup?.avatarSyncedAt}
         />
       )}
       {endpoint.provider === "slack" && <SlackSetupAdvanced label="Slack tools"><SlackToolsSettings companyId={endpoint.companyId} endpointId={endpointId} /></SlackSetupAdvanced>}
