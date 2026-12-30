@@ -33,7 +33,10 @@ Neither quiet tool execution nor a productive turn is an idle session.
 
 The authenticated welcome advertises `connectionLeaseRenewalVersion: 1`.
 Supporting runners send `lease_renew` halfway through the remaining lease,
-independently of provider output. The request carries the current expiry and
+independently of provider output. After a reconnect they send it at once,
+because no renewal happens while the runner is disconnected. Otherwise a run
+of controller restarts with short connected windows between them could use up
+the lease without a renewal. The request carries the current expiry and
 revocation epoch under the exact connection, lease, and run identity. The
 controller persists an extended expiry before returning `lease_renewed`, which
 also echoes the request's previous expiry. The runner updates its in-memory

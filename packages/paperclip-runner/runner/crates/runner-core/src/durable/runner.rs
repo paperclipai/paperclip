@@ -879,6 +879,7 @@ fn run_durable_runner_session<E: CommandExecutor>(
             // never allowed to clear reconnect state or process commands.
             continue;
         }
+        let reconnected = authenticated_once;
         authenticated_once = true;
         disconnected_since = None;
         reconnect_attempt = 0;
@@ -915,8 +916,11 @@ fn run_durable_runner_session<E: CommandExecutor>(
             credential.expires_at_unix_ms = connection.expires_at_unix_ms;
             credential.renewal_requested = false;
         }
-        let mut next_lease_renewal =
-            lease_renewal_deadline(current_unix_ms()?, connection.expires_at_unix_ms);
+        let mut next_lease_renewal = if reconnected {
+            current_unix_ms()?
+        } else {
+            lease_renewal_deadline(current_unix_ms()?, connection.expires_at_unix_ms)
+        };
         if let Some(transition) = state.warm_transition.clone() {
             if welcome.warm_transition_version != Some(1) {
                 return Err(DurableRunnerError::invalid(

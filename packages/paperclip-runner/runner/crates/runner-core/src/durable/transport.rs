@@ -1832,6 +1832,7 @@ mod tests {
     include!("tests/listener_silent_controller.rs");
     include!("tests/loopback_nodelay.rs");
     include!("tests/ping_transport_reconnect.rs");
+    include!("tests/reconnect_lease_renewal.rs");
 
     use std::net::{IpAddr, Ipv4Addr, TcpListener};
     use std::path::PathBuf;
