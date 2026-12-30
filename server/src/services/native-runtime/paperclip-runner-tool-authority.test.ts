@@ -1318,7 +1318,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     }
   });
 
-  it("dispatches hire_agent with fixed caller context and replays its API receipt", async () => {
+  it.each(["idle", "pending_approval"])("dispatches hire_agent with fixed caller context and replays its %s receipt", async status => {
     const previousEnabled = process.env.PAPERCLIP_RUNNER_API_TOOLS_ENABLED;
     const previousCompanies = process.env.PAPERCLIP_RUNNER_API_TOOLS_COMPANY_IDS;
     const previousSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
@@ -1326,7 +1326,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     process.env.PAPERCLIP_RUNNER_API_TOOLS_ENABLED = "true";
     process.env.PAPERCLIP_RUNNER_API_TOOLS_COMPANY_IDS = companyId;
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ id: randomUUID(), status: "active" }), {
+      new Response(JSON.stringify({ agent: { id: randomUUID(), status }, approval: status === "idle" ? null : { id: randomUUID() } }), {
         status: 201,
         headers: { "content-type": "application/json" },
       }),
@@ -1341,7 +1341,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       });
       const call = {
         tool: "hire_agent",
-        callId: "hire-agent-receipt",
+        callId: `hire-agent-receipt-${status}`,
         arguments: {
           name: "QA teammate",
           role: "qa",
@@ -1352,6 +1352,11 @@ describe("PaperclipRunnerToolAuthority", () => {
       } as const;
       const first = await authority.execute(call);
       expect(first).toMatchObject({ ok: true, status: 201, apiOperationId: "POST /api/companies/{companyId}/agent-hires" });
+      if (status === "idle") {
+        expect(first).toMatchObject({ hireGuidance: expect.stringContaining("does not need activation") });
+      } else {
+        expect(first).not.toHaveProperty("hireGuidance");
+      }
       expect(fetchMock).toHaveBeenCalledTimes(1);
       const [url, request] = fetchMock.mock.calls[0] as [string, RequestInit];
       expect(String(url)).toBe(`http://runner-test.invalid/api/companies/${companyId}/agent-hires`);

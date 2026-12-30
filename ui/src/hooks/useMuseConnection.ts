@@ -8,6 +8,12 @@ import type { MuseConnectionState } from "@/components/new-agent/ExternalAgentIn
 
 const RECEIVER_SILENCE_MS = 60_000;
 
+export function museStopProblem(binding: MuseBinding | null | undefined) {
+  const stop = binding?.stop;
+  if (stop?.status === "cannot_confirm" || stop?.status === "worker_reported") return "worker_stop_pending" as const;
+  return stop?.nativeEffectsUnknown ? "effects_unresolved" as const : undefined;
+}
+
 function receiverStaleAt(connection: MuseConnection | undefined) {
   const binding = connection?.binding;
   if (!connection?.enabled || !binding?.lastReceiverContactAt || !binding.paired
@@ -19,9 +25,10 @@ export function museConnectionState(connection: MuseConnection | undefined,
   { offline = false, promptUnavailable = false }: { offline?: boolean; promptUnavailable?: boolean } = {},
   now = Date.now()): MuseConnectionState {
   const b = connection?.binding;
+  const stopProblem = museStopProblem(b);
   const passed = !!b?.paired && b.receiverDetected && b.backgroundReplyVerified;
   const finishing = connection?.canConfigureConnection && ["preparing", "verifying"].includes(connection.agentLifecycleState);
-  const ready = passed && b.credentialState === "active" && b.status === "ready" && connection?.agentLifecycleState === "ready"
+  const ready = !stopProblem && passed && b.credentialState === "active" && b.status === "ready" && connection?.agentLifecycleState === "ready"
     && connection.canConfigureConnection && connection.enabled && connection.agentStatus !== "pending_approval";
   const testing = !!b?.challengeExpiresAt && Date.parse(b.challengeExpiresAt) > now;
   const expiredTest = !!b?.challengeExpiresAt && Date.parse(b.challengeExpiresAt) <= now;
@@ -32,7 +39,8 @@ export function museConnectionState(connection: MuseConnection | undefined,
       : b.credentialState === "pending" ? "authorization"
       : b.credentialState === "active" && !b.clientVersion ? "client" : undefined,
     receiverContactStale: !offline && now >= receiverStaleAt(connection),
-    problem: offline ? "offline" : b?.status === "revoked" ? "disconnected" : b?.credentialState === "expired" ? "connection_expired" : b?.credentialState === "revoked" ? "disconnected" : connection && !connection.enabled ? "disabled" : promptUnavailable && !b?.paired ? "prompt_unavailable"
+    problem: offline ? "offline" : stopProblem ? stopProblem
+      : b?.status === "revoked" ? "disconnected" : b?.credentialState === "expired" ? "connection_expired" : b?.credentialState === "revoked" ? "disconnected" : connection && !connection.enabled ? "disabled" : promptUnavailable && !b?.paired ? "prompt_unavailable"
       : passed && !ready && !finishing ? "agent_unavailable" : expiredTest ? "no_recent_response" : undefined,
   };
 }

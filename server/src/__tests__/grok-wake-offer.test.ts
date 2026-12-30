@@ -85,6 +85,36 @@ describe("Grok direct chat tool preview", () => {
     expect(JSON.parse(offer!.text).task.prompt).toBe(handoff + JSON.parse(projectCompact()!.text).task.prompt);
   });
 
+  const fullFinish = "Accept the assignment before calling tools. Invoke paperclip_finish or paperclip_block, then submit the same structured result with paperclip_grok_finish. Keep request IDs stable across retries.";
+  const systemPrompt = execution.runtimeContext.prompt.text;
+  const agentInstructions = `Answer in French. Keep this quoted example unchanged:\n${fullFinish}\n\n${systemPrompt}\nCustom restriction: never send mail.`;
+  const admittedInstructions = [systemPrompt, agentInstructions, "Assigned Paperclip skills: none.", fullFinish].join("\n\n");
+  const withInstructions = (instructions: string) => projectCompact({
+    projection: { text: JSON.stringify(model), instructions, completionContract: { revision: "2", criterionIds: ["A"] } },
+  });
+
+  it("keeps the exact agent instructions between the standard Grok chat wrappers", () => {
+    const instructions = withInstructions(admittedInstructions)?.instructions;
+    expect(instructions).toContain(agentInstructions + "\n\nAssigned Paperclip skills: none.");
+    expect(instructions).toContain("replyCall");
+    expect(instructions).toContain("paperclip_grok_read");
+    expect(instructions?.startsWith(systemPrompt)).toBe(false);
+    expect(instructions?.endsWith(fullFinish)).toBe(false);
+  });
+
+  it("never shortens a partial or unrecognized Grok instruction wrapper", () => {
+    for (const instructions of [
+      "Additional policy.\n" + admittedInstructions,
+      admittedInstructions + "\nAdditional policy.",
+      admittedInstructions.replace("Assigned Paperclip skills: none.", "Custom skill guidance."),
+      agentInstructions,
+    ]) {
+      const override = withInstructions(instructions);
+      expect(override).toBeDefined();
+      expect({ instructions, ...override }).toMatchObject({ instructions });
+    }
+  });
+
   it("keeps the full offer when native input, admitted context, or tool authority differs", () => {
     const completionContract = { revision: "2", criterionIds: ["A"] };
     expect(projectCompact({ runnerProfile: { nativeGrokChatNoteStart: noteStart } })).toBeUndefined();
