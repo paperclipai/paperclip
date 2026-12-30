@@ -7,7 +7,6 @@ import { Button } from "@/components/ui/button";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useAgentChatNavigation, useOpenAgentChat } from "@/hooks/useAgentChatNavigation";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
-import { useExperimentalDecChatLayout } from "@/lib/experimental-dec-chat-layout";
 import { recordedAgentChatIssueId, useRecentAgentChats } from "@/lib/recent-agent-chats";
 import { Link, useNavigate } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
@@ -31,7 +30,6 @@ export function AgentChats() {
 
 function AgentChatsContent({ companyId, userId, enabled, loaded, agents, chats, session }: Pick<ReturnType<typeof useAgentChatNavigation>, "companyId" | "userId" | "enabled" | "loaded" | "agents" | "chats" | "session">) {
   const primary = usePrimaryAgentPresentation(companyId);
-  const experimentalDecChatLayout = useExperimentalDecChatLayout();
   const openChat = useOpenAgentChat(companyId, userId);
   const navigate = useNavigate();
   const recentIds = useRecentAgentChats(companyId ?? "", userId);
@@ -63,9 +61,7 @@ function AgentChatsContent({ companyId, userId, enabled, loaded, agents, chats, 
     : undefined;
   const primaryAgent = agents.data?.find(agent => agent.id === primary?.primaryAgentId
     && agent.status !== "terminated" && agent.status !== "pending_approval");
-  const defaultAgent = primaryAgent ?? (experimentalDecChatLayout
-    ? agents.data?.find(agent => agent.status !== "terminated" && agent.status !== "pending_approval")
-    : undefined);
+  const defaultAgent = primaryAgent ?? agents.data?.find(agent => agent.status !== "terminated" && agent.status !== "pending_approval");
   const entryPath = recentChatPath ?? (loaded && enabled && !blockingError && !resolvingRecent
     && agents.isFetched && session.isFetched && !primary?.loading && defaultAgent
     ? `/chats/${encodeURIComponent(agentRouteRef(defaultAgent))}` : undefined);

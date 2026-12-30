@@ -611,6 +611,10 @@ function normalizeProjectIconName(value: string | null | undefined): string | nu
   return value && PROJECT_ICON_NAMES.includes(value as typeof PROJECT_ICON_NAMES[number]) ? value : null;
 }
 
+function omittedSecretWarning(warningPrefix: string, key: string) {
+  return `${warningPrefix} secret ${key} was omitted from export. Provide it again after import.`;
+}
+
 function extractPortableScopedEnvInputs(
   scope: {
     label: string;
@@ -631,7 +635,13 @@ function extractPortableScopedEnvInputs(
       continue;
     }
 
+    if (isPlainRecord(binding) && binding.type === "user_secret_ref") {
+      warnings.push(omittedSecretWarning(scope.warningPrefix, key));
+      continue;
+    }
+
     if (isPlainRecord(binding) && binding.type === "secret_ref") {
+      warnings.push(omittedSecretWarning(scope.warningPrefix, key));
       inputs.push({
         key,
         description: `Provide ${key} for ${scope.label}`,
@@ -651,7 +661,9 @@ function extractPortableScopedEnvInputs(
       const portability = defaultValue && isAbsoluteCommand(defaultValue)
         ? "system_dependent"
         : "portable";
-      if (portability === "system_dependent") {
+      if (isSensitive) {
+        if (defaultValue) warnings.push(omittedSecretWarning(scope.warningPrefix, key));
+      } else if (portability === "system_dependent") {
         warnings.push(`${scope.warningPrefix} env ${key} default was exported as system-dependent.`);
       }
       inputs.push({
@@ -668,8 +680,11 @@ function extractPortableScopedEnvInputs(
     }
 
     if (typeof binding === "string") {
+      const isSensitive = isSensitiveEnvKey(key);
       const portability = isAbsoluteCommand(binding) ? "system_dependent" : "portable";
-      if (portability === "system_dependent") {
+      if (isSensitive) {
+        if (binding.trim()) warnings.push(omittedSecretWarning(scope.warningPrefix, key));
+      } else if (portability === "system_dependent") {
         warnings.push(`${scope.warningPrefix} env ${key} default was exported as system-dependent.`);
       }
       inputs.push({
@@ -677,9 +692,9 @@ function extractPortableScopedEnvInputs(
         description: `Optional default for ${key} on ${scope.label}`,
         agentSlug: scope.agentSlug,
         projectSlug: scope.projectSlug,
-        kind: isSensitiveEnvKey(key) ? "secret" : "plain",
+        kind: isSensitive ? "secret" : "plain",
         requirement: "optional",
-        defaultValue: isSensitiveEnvKey(key) ? "" : binding,
+        defaultValue: isSensitive ? "" : binding,
         portability,
       });
     }

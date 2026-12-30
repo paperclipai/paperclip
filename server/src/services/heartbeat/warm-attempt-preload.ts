@@ -491,7 +491,7 @@ export async function executeWarmAttemptWave2<
     wave1.sidecar.hasCleanActiveIssueWorkspace &&
     !earlyIsDotRun &&
     !earlyProviderApiPlacement &&
-    Boolean(w1IssueId && earlyWorkspaceId)
+    Boolean(w1IssueId)
       ? acquirePrewarmedIndependentWorkspaceSourceLock(db, {
           companyId: agent.companyId,
           issueId: w1IssueId!,
@@ -654,13 +654,16 @@ export async function executeWarmAttemptWave2<
       (boundWorkspaceRes.value.status === "active" &&
         !boundWorkspaceRes.value.metadata?.taskDirectoryRetention &&
         !boundWorkspaceRes.value.metadata?.reopenPending));
-  if (!activeReusableBoundWorkspace && prewarmedWorkspaceSourceLock) {
+  const keepPrewarmedWorkspaceLock =
+    !earlyExternalProvider &&
+    (earlyWorkspaceId ? activeReusableBoundWorkspace : wave1.sidecar.hasCleanActiveIssueWorkspace);
+  if (!keepPrewarmedWorkspaceLock && prewarmedWorkspaceSourceLock) {
     await prewarmedWorkspaceSourceLock.release().catch(() => {});
   }
 
   return {
     preparedConversation: convRes.value,
-    prewarmedWorkspaceSourceLock: activeReusableBoundWorkspace
+    prewarmedWorkspaceSourceLock: keepPrewarmedWorkspaceLock
       ? prewarmedWorkspaceSourceLock
       : null,
     adoptedCheckout: Boolean(convRes.value.adoptedCheckout),

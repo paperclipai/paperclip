@@ -5,6 +5,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue } from "@paperclipai/shared";
+import { AlertDialog, AlertDialogContent, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { AGENT_GRID_HINT_DELAY_MS } from "@/hooks/useAgentGridShortcuts";
 import * as AgentChatPinModule from "./AgentChatPin";
@@ -1552,6 +1554,28 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
     expect(pressNumber(1).defaultPrevented).toBe(false);
     dialog.remove();
     expect(pathname).toBe("/PAP/issues");
+  });
+
+  it.each([
+    ["confirmation", <AlertDialog open><AlertDialogContent><AlertDialogTitle>Undo to this point?</AlertDialogTitle></AlertDialogContent></AlertDialog>],
+    ["dialog", <Dialog open><DialogContent><DialogTitle>Rename</DialogTitle></DialogContent></Dialog>],
+  ])("does nothing while the app's own %s is open", (_name, overlay) => {
+    mount(["agent-codie"]);
+    const overlayHost = document.createElement("div");
+    document.body.appendChild(overlayHost);
+    const overlayRoot = createRoot(overlayHost);
+    act(() => overlayRoot.render(overlay));
+
+    expect(pressNumber(1).defaultPrevented).toBe(false);
+    expect(pathname).toBe("/PAP/issues");
+    holdCommand();
+    expect(hints()).toEqual([]);
+    key("keyup", { key: "Meta" });
+
+    act(() => overlayRoot.unmount());
+    overlayHost.remove();
+    expect(pressNumber(1).defaultPrevented).toBe(true);
+    expect(pathname).toBe("/PAP/chats/agent-codie");
   });
 
   it("stays off outside macOS, where Ctrl+number and Alt+number belong to the browser", () => {

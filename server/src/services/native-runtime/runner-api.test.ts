@@ -922,6 +922,14 @@ describe("runner API request boundary", () => {
       expect(request).toHaveBeenCalledTimes(1);
     }
   });
+  it("sends an operation that has no fields without a body and tells the model none is required", async () => {
+    const operationId = "POST /api/issues/{id}/documents/{key}/revisions/{revisionId}/restore";
+    const request = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
+    await expect(executeRunnerApi({ operationId, pathParams: { id: "issue-a", key: "plan", revisionId: "revision-a" } }, context, io(request)))
+      .resolves.toMatchObject({ ok: true });
+    expect(request.mock.calls[0]![1]?.body).toBeUndefined();
+    expect(runnerApiOperation(operationId).requestBody?.required).toBe(false);
+  });
   it("keeps read-only save options off the call_api schema the model sees", () => {
     const callApi = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(descriptor => descriptor.operationId === "call_api")!;
     const properties = Object.keys(callApi.inputSchema.properties ?? {});

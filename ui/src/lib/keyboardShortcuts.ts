@@ -110,6 +110,19 @@ export function hasBlockingShortcutDialog(root: ParentNode = document): boolean 
   return !!root.querySelector("[role='dialog'][aria-modal='true']");
 }
 
+/**
+ * Any open modal, including the app's own Dialog, AlertDialog and Sheet, which
+ * Radix renders without `aria-modal`. Popovers do not count.
+ */
+export function hasOpenModal(root: ParentNode = document): boolean {
+  return (
+    hasBlockingShortcutDialog(root) ||
+    !!root.querySelector(
+      "[role='alertdialog'][data-state='open'], [data-slot='dialog-content'][data-state='open'], [data-slot='sheet-content'][data-state='open']",
+    )
+  );
+}
+
 export function isShortcutBlockedByDialog(target: EventTarget | null): boolean {
   return !isKeyboardShortcutTextInputTarget(target) && hasBlockingShortcutDialog();
 }

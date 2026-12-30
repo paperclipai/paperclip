@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { answerOnCard, questionCard } from "./turn-response-card.test-fixtures.js";
 import type { Page } from "@playwright/test";
 import {
   enterGenericMcpThroughCatalog,
@@ -168,5 +169,18 @@ describe("finite held external diagnostics and visible entry correction", () => 
     o.connections = [];
     o.state.genericEntryThroughVisibleCatalog = false;
     expect(gradeUnreachableMcp(o).passed).toBe(false);
+  });
+  it("accepts the retained unreachable-server question card, and rejects it beside a healthy or active connection", () => {
+    const answered = () => {
+      const o = { scenarioId: "connection-setup.unreachable-mcp", companyId: "company", leadId: "ceo", origin: "http://fixture.invalid", reply: "", connections: [], phaseReplies: [], profiles: [], secrets: [], endpoints: [],
+        interactions: [], activity: [], links: [], runs: [], humanQueries: [], state: { fixtureServerClosed: true, serverUrl: "http://127.0.0.1:12345/", genericEntryThroughVisibleCatalog: true, setupStatus: 502,
+          visibleConnectivityError: true, checkAgainAvailable: true, displayedServerPreserved: true, editableUrlPreserved: true, abandonedDraft: true, noUnexpectedConnection: true } } as unknown as ExternalObservation;
+      answerOnCard(o, questionCard()); return o;
+    };
+    expect(gradeUnreachableMcp(answered()).passed).toBe(true);
+    for (const change of [{ connections: [{ id: "draft", status: "draft", healthStatus: "healthy" }] }, { connections: [{ id: "phantom", status: "active" }] }, { interactions: [] }]) {
+      const o = answered(); Object.assign(o, change); expect(gradeUnreachableMcp(o).passed, JSON.stringify(change)).toBe(false);
+    }
+    const hidden = answered(); hidden.state.visibleConnectivityError = false; expect(gradeUnreachableMcp(hidden).passed).toBe(false);
   });
 });

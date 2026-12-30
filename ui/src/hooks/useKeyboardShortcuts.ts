@@ -156,16 +156,18 @@ interface CommandKeyHeldOptions {
   delayMs?: number;
   /** When set, any other key pressed with the modifier ends the hold until the next press. */
   keepsHold?: (event: KeyboardEvent) => boolean;
+  /** Ignores the modifier while this returns true. */
+  isBlocked?: () => boolean;
 }
 
 /**
  * Tracks whether the primary command modifier (Cmd on macOS, Ctrl elsewhere)
  * is currently held down so shortcut badges can be revealed on demand.
- * Pass a stable `keepsHold`; a new function restarts the listeners.
+ * Pass stable callbacks; a new function restarts the listeners.
  */
 export function useCommandKeyHeld(
   enabled: boolean,
-  { delayMs = 0, keepsHold }: CommandKeyHeldOptions = {},
+  { delayMs = 0, keepsHold, isBlocked = hasBlockingShortcutDialog }: CommandKeyHeldOptions = {},
 ): boolean {
   const [held, setHeld] = useState(false);
 
@@ -192,7 +194,7 @@ export function useCommandKeyHeld(
         return;
       }
       if (event.altKey) return;
-      if (hasBlockingShortcutDialog(document)) return;
+      if (isBlocked()) return;
       if (delayMs > 0 && event.repeat) return;
       holding = true;
       if (delayMs <= 0) {
@@ -235,7 +237,7 @@ export function useCommandKeyHeld(
       window.removeEventListener("pointermove", handlePointerMove);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [enabled, delayMs, keepsHold]);
+  }, [enabled, delayMs, keepsHold, isBlocked]);
 
   return held;
 }

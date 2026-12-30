@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import {
-  hasBlockingShortcutDialog,
+  hasOpenModal,
   isMacPlatform,
   resolveAgentGridShortcutIndex,
 } from "../lib/keyboardShortcuts";
@@ -35,7 +35,7 @@ export function useAgentGridShortcuts({
     // other editors that handle or stop key events themselves.
     const handleKeyDown = (event: KeyboardEvent) => {
       const index = resolveAgentGridShortcutIndex(event);
-      if (index === null || event.defaultPrevented || hasBlockingShortcutDialog()) return;
+      if (index === null || event.defaultPrevented || hasOpenModal()) return;
       if (onOpenRef.current(index, { repeat: event.repeat })) event.preventDefault();
     };
     window.addEventListener("keydown", handleKeyDown, true);
@@ -45,6 +45,7 @@ export function useAgentGridShortcuts({
   const hintsVisible = useCommandKeyHeld(available, {
     delayMs: AGENT_GRID_HINT_DELAY_MS,
     keepsHold: isAgentNumberChord,
+    isBlocked: hasOpenModal,
   });
   return { available, hintsVisible };
 }
