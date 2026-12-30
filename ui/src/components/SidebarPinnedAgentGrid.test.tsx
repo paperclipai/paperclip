@@ -1841,6 +1841,23 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
     }
   });
 
+  it("keeps the hints while one of the two iPad modifiers is still down", () => {
+    setIPad();
+    mount(["agent-codie"]);
+    const shown = [["agent-codie", "⌃1"]];
+    key("keydown", { key: "Meta", metaKey: true });
+    wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS);
+    key("keydown", { key: "Control", metaKey: true, ctrlKey: true });
+    key("keyup", { key: "Meta", ctrlKey: true });
+    expect(hints()).toEqual(shown);
+
+    key("keydown", { key: "Meta", metaKey: true, ctrlKey: true });
+    key("keyup", { key: "Control", metaKey: true });
+    expect(hints()).toEqual(shown);
+    key("keyup", { key: "Meta" });
+    expect(hints()).toEqual([]);
+  });
+
   it("leaves Ctrl+number alone on a Mac", () => {
     mount(["agent-codie"]);
     key("keydown", { key: "Control", ctrlKey: true });

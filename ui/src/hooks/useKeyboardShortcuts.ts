@@ -213,8 +213,13 @@ export function useCommandKeyHeld(
       }, delayMs);
     };
 
+    const isDown = (event: KeyboardEvent | PointerEvent, key: ShortcutModifier) =>
+      modKeys.includes(key) && (key === "Meta" ? event.metaKey : event.ctrlKey);
+
     const handleKeyUp = (event: KeyboardEvent) => {
-      if (modKeys.includes(event.key)) clear();
+      if (!modKeys.includes(event.key)) return;
+      // Moving from one accepted modifier to the other keeps the hold.
+      if (!isDown(event, event.key === "Meta" ? "Control" : "Meta")) clear();
     };
 
     const handleVisibilityChange = () => {
@@ -224,8 +229,7 @@ export function useCommandKeyHeld(
     // The OS can swallow the release, for example when it opens its own overlay.
     // A tap on an iPad moves no pointer, so presses count too.
     const handlePointer = (event: PointerEvent) => {
-      const stillDown = (event.metaKey && modKeys.includes("Meta")) || (event.ctrlKey && modKeys.includes("Control"));
-      if (holding && !stillDown) clear();
+      if (holding && !isDown(event, "Meta") && !isDown(event, "Control")) clear();
     };
 
     // Capture phase: an editor that stops propagation must not hide a release.
