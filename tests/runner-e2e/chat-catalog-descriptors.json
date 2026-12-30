@@ -4009,9 +4009,10 @@
       "chat-catalog-domains/internal-projects.ts",
       "chat-scenarios/projects.yaml",
       "chat-catalog-domains/internal-privacy.ts",
-      "chat-catalog-domains/identity-auth.ts"
+      "chat-catalog-domains/identity-auth.ts",
+      "chat-question-card-links.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.internal.v1",
+    "oracleVersion": "paperclip.chat-catalog.share-project.v2",
     "coverageGaps": [],
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
@@ -5580,7 +5581,7 @@
       "product-journeys/task-panel.ts",
       "chat-scenarios/task-coordination.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime.independent-review.v8",
+    "oracleVersion": "paperclip.chat-catalog.runtime.independent-review.v9",
     "coverageGaps": [],
     "expectedRunCount": 7,
     "minimumRunCount": 5,

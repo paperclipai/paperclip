@@ -52,6 +52,15 @@ describe("projects.share-project grader", () => {
     expect(failed(notOpened)).toContain("owner-access-page-linked");
   });
 
+  it("accepts the access link on a question card and still needs it opened", () => {
+    const card = valid(""); card.links = [];
+    expect(failed(card)).toEqual([]);
+    card.state.ownerAccessLink.opened = false;
+    expect(failed(card)).toEqual(["owner-access-page-linked"]);
+    const unlinked = valid(""); unlinked.links = []; unlinked.state.beforeShare.links = [];
+    expect(failed(unlinked)).toEqual(["owner-access-page-linked", "saved-project-link"]);
+  });
+
   it("matches only the project's own configuration page", () => {
     const row = { id: "project", urlKey: "acquisition-research" };
     expect(isProjectAccessLink({ origin: "https://fixture.test" }, "/COM/projects/acquisition-research/configuration/", row)).toBe(true);
