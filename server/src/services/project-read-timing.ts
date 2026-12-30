@@ -1,4 +1,4 @@
-import { SpanStatusCode, trace } from "@opentelemetry/api";
+import { SpanStatusCode, trace, type Span } from "@opentelemetry/api";
 
 export const PROJECT_READ_OTEL_TRACER_NAME = "paperclip.project-read";
 
@@ -39,6 +39,24 @@ export type ProjectReadSubphaseRunner = <T>(
 
 export type ProjectReadPhaseDurations = ReadonlyArray<readonly [ProjectReadPhase, number]>;
 
+export type ProjectListView = "full" | "summary";
+
+export type ProjectListPhase =
+  | "candidates"
+  | "list"
+  | "decide"
+  | "trust"
+  | "filter";
+
+export type ProjectListSpanAttributes = Readonly<{
+  "paperclip.project_list.view"?: ProjectListView;
+  "paperclip.project_list.count"?: number;
+}>;
+
+export type ProjectListPhaseDurations = ReadonlyArray<readonly [ProjectListPhase, number]>;
+
+type AnyProjectSpanAttributes = ProjectReadSpanAttributes | ProjectListSpanAttributes;
+
 export function isProjectReadOtelEnabled(): boolean {
   return Boolean(process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim());
 }
@@ -51,41 +69,43 @@ export function isProjectReadOtelEnabled(): boolean {
  */
 export function runObservedProjectReadPhase<T>(
   spanName: string,
-  read: () => Promise<T>,
-  attributes?: ProjectReadSpanAttributes,
+  read: (span?: Span) => Promise<T>,
+  attributes?: AnyProjectSpanAttributes,
 ): Promise<T> {
-  if (!isProjectReadOtelEnabled()) return read();
+  if (!isProjectReadOtelEnabled()) return read(undefined);
   let invoked = false;
   try {
     const tracer = trace.getTracer(PROJECT_READ_OTEL_TRACER_NAME);
-    const execute = async (span: {
-      setStatus(status: { code: SpanStatusCode }): unknown;
-      end(): unknown;
-    }): Promise<T> => {
+    const execute = async (span: Span): Promise<T> => {
       invoked = true;
       try {
-        return await read();
+        return await read(span);
       } catch (error) {
         try {
           span.setStatus({ code: SpanStatusCode.ERROR });
         } catch {
-          // Never mask the underlying error with telemetry failures.
+          void 0;
         }
         throw error;
       } finally {
         try {
           span.end();
         } catch {
-          // Never fail a completed read on span cleanup.
+          void 0;
         }
       }
     };
-    return attributes && Object.keys(attributes).length > 0
-      ? tracer.startActiveSpan(spanName, { attributes }, execute)
+    const cleanAttributes = attributes
+      ? Object.fromEntries(
+          Object.entries(attributes).filter((entry) => entry[1] !== undefined),
+        )
+      : undefined;
+    return cleanAttributes && Object.keys(cleanAttributes).length > 0
+      ? tracer.startActiveSpan(spanName, { attributes: cleanAttributes }, execute)
       : tracer.startActiveSpan(spanName, execute);
   } catch (error) {
     if (invoked) throw error;
-    return read();
+    return read(undefined);
   }
 }
 
@@ -162,6 +182,91 @@ export function createProjectReadTiming(options?: {
       return [
         `paperclip_project;dur=${(performance.now() - start).toFixed(1)}`,
         ...[...durations].map(([phase, duration]) => `project_${phase};dur=${duration.toFixed(1)}`),
+      ].join(", ");
+    },
+  };
+}
+
+export interface ProjectListTiming {
+  run<T>(work: () => Promise<T>): Promise<T>;
+  time<T>(
+    phase: ProjectListPhase,
+    read: () => Promise<T>,
+    extraAttributes?: ProjectListSpanAttributes,
+  ): Promise<T>;
+  setAttributes(attributes: ProjectListSpanAttributes): void;
+  phases(): ProjectListPhaseDurations;
+  header(): string;
+}
+
+export function createProjectListTiming(options: {
+  view: ProjectListView;
+}): ProjectListTiming {
+  const start = performance.now();
+  const durations = new Map<ProjectListPhase, number>();
+  let rootSpan: Span | undefined;
+  const baseAttributes: ProjectListSpanAttributes = {
+    "paperclip.project_list.view": options.view,
+  };
+  let pendingRootAttributes: ProjectListSpanAttributes = { ...baseAttributes };
+
+  const setSpanAttributes = (span: Span | undefined, attributes: ProjectListSpanAttributes) => {
+    if (!span) return;
+    for (const [key, value] of Object.entries(attributes)) {
+      if (value === undefined) continue;
+      try {
+        span.setAttribute(key, value);
+      } catch {
+        void 0;
+      }
+    }
+  };
+
+  return {
+    run<T>(work: () => Promise<T>): Promise<T> {
+      return runObservedProjectReadPhase(
+        "project.list",
+        async (span) => {
+          rootSpan = span;
+          try {
+            return await work();
+          } finally {
+            rootSpan = undefined;
+          }
+        },
+        pendingRootAttributes,
+      );
+    },
+    time<T>(
+      phase: ProjectListPhase,
+      read: () => Promise<T>,
+      extraAttributes?: ProjectListSpanAttributes,
+    ): Promise<T> {
+      return runObservedProjectReadPhase(
+        `project.list.${phase}`,
+        async () => {
+          const phaseStart = performance.now();
+          try {
+            return await read();
+          } finally {
+            durations.set(phase, (durations.get(phase) ?? 0) + (performance.now() - phaseStart));
+          }
+        },
+        extraAttributes ? { ...baseAttributes, ...extraAttributes } : baseAttributes,
+      );
+    },
+    setAttributes(attributes: ProjectListSpanAttributes) {
+      pendingRootAttributes = { ...pendingRootAttributes, ...attributes };
+      setSpanAttributes(rootSpan, attributes);
+    },
+    phases(): ProjectListPhaseDurations {
+      return [...durations];
+    },
+    header(): string {
+      const ordered = [...durations.entries()].sort((left, right) => right[1] - left[1]);
+      return [
+        `paperclip_projects;dur=${(performance.now() - start).toFixed(1)}`,
+        ...ordered.map(([phase, duration]) => `projects_${phase};dur=${duration.toFixed(1)}`),
       ].join(", ");
     },
   };

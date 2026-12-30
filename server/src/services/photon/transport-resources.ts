@@ -2,7 +2,7 @@ import type { Socket } from "node:net";
 import type { ClientHttp2Session } from "node:http2";
 import type { ClientRequest } from "node:http";
 
-// Exact resources reported by the opt-in grpc1.14.5 delivery patch. No global
+// Exact resources reported by the opt-in grpc1.14.6 delivery patch. No global
 // socket interception, recurring timer, activity inference or destroyed flag.
 type Resource = Socket | ClientHttp2Session | ClientRequest;
 type Entry = { closed: Promise<void>; resolve(): void; onClose(): void; observed: boolean };

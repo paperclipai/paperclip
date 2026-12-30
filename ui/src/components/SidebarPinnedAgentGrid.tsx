@@ -43,6 +43,7 @@ import {
 import { agentRouteRef, agentUrl, cn } from "@/lib/utils";
 import { uiRefresh } from "@/lib/ui-refresh";
 import { AgentAvatar } from "./AgentAvatar";
+import { SidebarShortcutHint, sidebarShortcutLinkProps, useSidebarShortcutNumber } from "./SidebarNumberShortcuts";
 import { AgentCharacter } from "./AgentCharacter";
 import { agentChatPinKey } from "./AgentChatPin";
 import { CliptoonAddSilhouette } from "./CliptoonAddSilhouette";
@@ -399,6 +400,9 @@ function SortableAgentGridTile({
   onNavigate: () => void;
 }) {
   const isPresent = useIsPresent();
+  const itemNumber = useSidebarShortcutNumber(item.key);
+  // A tile that is animating out no longer holds its number.
+  const shortcutNumber = isPresent ? itemNumber : null;
   const canDrag = canPin && item.isPinned && isPresent && (!touchMode || editMode);
   const [menuOpen, setMenuOpen] = useState(false);
   const longPress = useTouchLongPress({
@@ -516,6 +520,7 @@ function SortableAgentGridTile({
           data-slot={isPresent ? "pinned-agent-tile" : "pinned-agent-tile-exiting"}
           data-agent-id={item.agent.id}
           data-working={item.isRunning ? "true" : undefined}
+          {...sidebarShortcutLinkProps(shortcutNumber)}
           className={cn(
             "relative flex w-full min-w-0 flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 text-center text-muted-foreground transition-colors outline-none hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:ring-1 aria-[current=page]:ring-border",
             touchMode && "touch-no-callout",
@@ -555,6 +560,8 @@ function SortableAgentGridTile({
             {item.agent.name}
           </span>
         </NavLink>
+
+      {!isAnyDragging && <SidebarShortcutHint number={shortcutNumber} className="absolute left-0.5 top-0.5 z-10" />}
 
       {!isAnyDragging && isPresent && (
         <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>

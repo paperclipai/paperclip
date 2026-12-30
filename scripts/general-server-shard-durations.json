@@ -306,6 +306,7 @@
     "server/src/__tests__/chat-channels/teams-runtime-and-board.integration.test.ts": 21000,
     "server/src/__tests__/chat-channels/teams-setup-and-onboarding.integration.test.ts": 16480,
     "server/src/__tests__/chat-channels/telegram-board-continuation.integration.test.ts": 15000,
+    "server/src/__tests__/chat-channels/telegram-agent-tools.integration.test.ts": 15380,
     "server/src/__tests__/chat-channels/telegram-chaos-and-stress.integration.test.ts": 11000,
     "server/src/__tests__/chat-channels/telegram-checkbox-redelivery.integration.test.ts": 11000,
     "server/src/__tests__/chat-channels/telegram-drafts-and-progress.integration.test.ts": 59100,

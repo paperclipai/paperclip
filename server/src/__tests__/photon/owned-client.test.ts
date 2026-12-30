@@ -30,7 +30,7 @@ vi.mock("@photon-ai/advanced-imessage", () => ({ createGrpcClient: () => {
 } }));
 
 const packages = [
-  { name: "@grpc/grpc-js", version: "1.14.5", files: ["build/src/http_proxy.js",
+  { name: "@grpc/grpc-js", version: "1.14.6", files: ["build/src/http_proxy.js",
     "build/src/transport.js", "build/src/channel-options.js", "build/src/channel-credentials.js"] },
   { name: "@photon-ai/advanced-imessage", version: "2.2.0", files: ["dist/chunk-5WYZRCOS.js",
     "dist/chunk-EUYUM3KD.js", "dist/client-UZMHAKPA.js"] },

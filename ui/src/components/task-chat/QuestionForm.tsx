@@ -19,6 +19,8 @@ import { ImageGalleryModal, type GalleryMediaItem } from "@/components/ImageGall
 import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { InteractionSuccessIcon } from "@/components/InteractionSuccessBurst";
+import { useCelebrationTrigger } from "@/lib/interaction-celebration";
 import { retireQuestionDraft, useQuestionDraft, type QuestionDraft, type QuestionView } from "@/lib/question-draft";
 import { cn } from "@/lib/utils";
 import {
@@ -198,12 +200,13 @@ function SelectOption({
       >
         <span
           className={cn(
-            "flex h-4 w-4 items-center justify-center border",
+            "tc-option-indicator flex h-4 w-4 items-center justify-center border",
             multiple ? "rounded-sm" : "rounded-full",
             selected
               ? uiStyle("border-primary bg-primary text-primary-foreground", "border-interactive bg-interactive text-background")
               : uiStyle("border-muted-foreground/50", "border-input"),
           )}
+          data-selected={selected ? "true" : "false"}
         >
           {selected ? (
             multiple ? (
@@ -332,10 +335,13 @@ function QuestionFormForRequest({
     return sharedDraft.update(current => change(restoreQuestionDraft(current, questionSet, inlineTextOption)), isAnswerEdit);
   }
 
-  function setPage(page: number) {
-    update(current => ({ ...current, page }), false);
+  const [pageDirection, setPageDirection] = useState<"next" | "prev" | null>(null);
+  function setPage(nextPage: number) {
+    setPageDirection(nextPage > page ? "next" : nextPage < page ? "prev" : null);
+    update(current => ({ ...current, page: nextPage }), false);
   }
   const [working, setWorking] = useState<"submit" | "cancel" | null>(null);
+  const { celebrating, triggerCelebration } = useCelebrationTrigger();
   const [inputUploading, setInputUploading] = useState(false);
   const [error, setError] = useState<FormError | null>(null);
   const [attemptedQuestions, setAttemptedQuestions] = useState<Record<string, boolean>>({});
@@ -480,6 +486,7 @@ function QuestionFormForRequest({
         return { schema: "paperclip.question_response.v1" as const, answers: prepared };
       }, onSubmit);
       retireQuestionDraft(draftKey);
+      triggerCelebration(id);
       await images.clear();
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === "AbortError") return;
@@ -534,6 +541,7 @@ function QuestionFormForRequest({
   /** Leaves the current question unanswered and moves on (or sends). */
   function skipQuestion() {
     if (busy) return;
+    if (!isLastPage) setPageDirection("next");
     const next = update(current => {
       const { [question.id]: _skipped, ...remaining } = current.answers;
       return {
@@ -560,7 +568,7 @@ function QuestionFormForRequest({
         >
           <ChevronLeft aria-hidden />
         </Button>
-        <span className="min-w-10 text-center tabular-nums">
+        <span key={page} className="tc-question-page-counter min-w-10 text-center tabular-nums">
           {page + 1} of {questionSet.questions.length}
         </span>
         <Button
@@ -812,28 +820,30 @@ function QuestionFormForRequest({
       ) : null}
       <div
         key={question.id}
-        className="tc-question-page min-w-0 wrap-anywhere"
-      onKeyDown={(event) => {
-        if (
-          disabled ||
-          working ||
-          event.repeat ||
-          question.answerMode === "text" ||
-          event.metaKey ||
-          event.ctrlKey ||
-          event.altKey
-        )
-          return;
-        const target = event.target as HTMLElement;
-        if (target.matches("input, textarea, [contenteditable='true']")) return;
-        const optionIndex = Number.parseInt(event.key, 10) - 1;
-        const option = visibleOptions[optionIndex];
-        if (!option || optionIndex < 0 || optionIndex > 8) return;
-        event.preventDefault();
-        toggleOption(option.id);
-      }}
-    >
-      {decision ? <div className="flex min-w-0 flex-col gap-2">{body}</div> : body}
+        data-direction={pageDirection ?? undefined}
+        data-celebrating={celebrating ? "true" : undefined}
+        className="tc-question-page relative min-w-0 wrap-anywhere"
+        onKeyDown={(event) => {
+          if (
+            disabled ||
+            working ||
+            event.repeat ||
+            question.answerMode === "text" ||
+            event.metaKey ||
+            event.ctrlKey ||
+            event.altKey
+          )
+            return;
+          const target = event.target as HTMLElement;
+          if (target.matches("input, textarea, [contenteditable='true']")) return;
+          const optionIndex = Number.parseInt(event.key, 10) - 1;
+          const option = visibleOptions[optionIndex];
+          if (!option || optionIndex < 0 || optionIndex > 8) return;
+          event.preventDefault();
+          toggleOption(option.id);
+        }}
+      >
+        {decision ? <div className="flex min-w-0 flex-col gap-2">{body}</div> : body}
       <div aria-live="assertive">
         {errorMessage ? (
           <div className="mt-2 rounded-sm border border-destructive/60 bg-destructive/10 px-2.5 py-2 text-sm text-destructive">
@@ -872,11 +882,19 @@ function QuestionFormForRequest({
             type="button"
             size="sm"
             data-wrap-label
+            data-celebrating={celebrating ? "true" : undefined}
+            className={cn(celebrating && "interaction-celebrate-button")}
             disabled={busy}
             onClick={progressOrSubmit}
           >
             {working === "submit" ? (
               <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
+            ) : celebrating ? (
+              <InteractionSuccessIcon
+                celebrating
+                variant="inline"
+                celebratingClassName="h-4 w-4 shrink-0 text-current"
+              />
             ) : null}
             {isLastPage ? (questionSet.submitLabel ?? "Submit answers") : "Next"}
           </Button>

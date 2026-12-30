@@ -7,6 +7,7 @@ import { cn } from "@/lib/utils";
 import { useTouchLongPress } from "@/hooks/useTouchLongPress";
 import { RecentTaskNavItem } from "./RecentTaskNavItem";
 import { SidebarNavItem } from "./SidebarNavItem";
+import { SidebarShortcutHint, useSidebarShortcutNumber } from "./SidebarNumberShortcuts";
 
 export type PinnedNavigationQuickAction = {
   ariaLabel: string;
@@ -24,6 +25,8 @@ export type PinnedNavigationItem = {
   active?: boolean;
   task?: { id: string; identifier: string | null; isUnreadForMe?: boolean };
   quickAction?: PinnedNavigationQuickAction;
+  /** One of Paperclip's own pages, such as Routines, rather than the person's content. */
+  builtIn?: boolean;
 };
 
 export type SortablePinnedRowProps = Omit<ComponentPropsWithoutRef<"div">, "id" | "children"> & {
@@ -123,11 +126,13 @@ function PinnedItem({
   onEnterEditMode?: () => void;
 }) {
   const rowClassName = "design-sidebar-item design-sidebar-pinned-item";
+  const shortcutNumber = useSidebarShortcutNumber(item.key);
   const link = {
     to: item.to,
     label: item.label,
     iconNode: item.icon,
     className: rowClassName,
+    shortcutNumber,
     end: item.end,
     active: item.active,
   };
@@ -159,7 +164,7 @@ function PinnedItem({
         }
       }}
     >
-      {item.task ? <RecentTaskNavItem {...link} task={item.task} /> : <SidebarNavItem {...link} />}
+      {item.task ? <RecentTaskNavItem {...link} task={item.task} /> : <SidebarNavItem {...link} trailing={<SidebarShortcutHint number={shortcutNumber} />} />}
       {item.quickAction && <button
         type="button"
         data-sidebar-quick-action="true"

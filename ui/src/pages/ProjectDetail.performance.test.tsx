@@ -33,8 +33,8 @@ const api = vi.hoisted(() => ({
 }));
 
 const route = vi.hoisted(() => ({
-  params: { companyPrefix: "ACME", projectId: "platform-core" } as Record<string, string | undefined>,
-  pathname: "/ACME/projects/platform-core/issues",
+  params: { companyPrefix: "ACME", projectId: "platform-core", filter: "all" } as Record<string, string | undefined>,
+  pathname: "/ACME/projects/platform-core/issues/all",
   search: "",
   navigate: vi.fn(),
 }));
@@ -84,7 +84,23 @@ vi.mock("@/context/ToastContext", () => ({
   useToastActions: () => ({ pushToast: vi.fn() }),
   useOptionalToastActions: () => ({ pushToast: vi.fn() }),
 }));
-vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }) }));
+const breadcrumbState = vi.hoisted(() => ({
+  breadcrumbs: [] as Array<{ label: string; href?: string }>,
+  toolbarAction: null as ReactNode,
+  setBreadcrumbs: vi.fn((crumbs: Array<{ label: string; href?: string }>) => {
+    breadcrumbState.breadcrumbs = crumbs;
+  }),
+  setBreadcrumbToolbarAction: vi.fn((node: ReactNode) => {
+    breadcrumbState.toolbarAction = node;
+  }),
+}));
+
+vi.mock("@/context/BreadcrumbContext", () => ({
+  useBreadcrumbs: () => ({
+    setBreadcrumbs: breadcrumbState.setBreadcrumbs,
+    setBreadcrumbToolbarAction: breadcrumbState.setBreadcrumbToolbarAction,
+  }),
+}));
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => ({ loaded: true, enabled: true }),
 }));
@@ -239,13 +255,15 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    breadcrumbState.breadcrumbs = [];
+    breadcrumbState.toolbarAction = null;
     localStorage.clear();
     resetPageContentGatesForTest();
     ({ createIssue } = await vi.importActual<typeof import("../../storybook/fixtures/paperclipData")>(
       "../../storybook/fixtures/paperclipData",
     ));
-    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
-    route.pathname = "/ACME/projects/platform-core/issues";
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+    route.pathname = "/ACME/projects/platform-core/issues/all";
     route.search = "";
 
     const never = () => new Promise<never>(() => {});
@@ -298,7 +316,8 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     });
 
     expect(container.querySelector("[data-page-skeleton]")).toBeNull();
-    expect(container.textContent).toContain("Platform Core");
+    expect(breadcrumbState.breadcrumbs).toHaveLength(1);
+    expect(breadcrumbState.breadcrumbs[0]?.label).toBe("Platform Core");
     expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
     expect(api.listCompactIssues).toHaveBeenCalledWith(
       COMPANY_ID,
@@ -335,8 +354,8 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     expect(api.listCompactIssues).not.toHaveBeenCalled();
 
     // Navigating by exact UUID remains unambiguous even when two projects share a slug.
-    route.params = { companyPrefix: "ACME", projectId: duplicateProjectId };
-    route.pathname = `/ACME/projects/${duplicateProjectId}/issues`;
+    route.params = { companyPrefix: "ACME", projectId: duplicateProjectId, filter: "all" };
+    route.pathname = `/ACME/projects/${duplicateProjectId}/issues/all`;
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -353,10 +372,10 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     );
   });
 
-  it("renders tasks directly on bare project URL with settings gear link and zero workspace/budget probes", async () => {
+  it("renders tasks directly on the project tasks URL with unified header actions and zero workspace/budget probes", async () => {
     const project = makeProject();
-    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
-    route.pathname = "/ACME/projects/platform-core";
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+    route.pathname = "/ACME/projects/platform-core/issues/all";
     client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
     client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
     api.getProject.mockResolvedValue(project);
@@ -376,8 +395,10 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       expect(container.textContent).toContain("Single fetch task");
     });
 
-    const settingsLink = container.querySelector('[data-testid="project-settings-link"]');
-    expect(settingsLink?.getAttribute("href")).toBe("/projects/platform-core/configuration");
+    expect(breadcrumbState.breadcrumbs).toHaveLength(1);
+    expect(breadcrumbState.breadcrumbs[0]?.label).toBe("Platform Core");
+    expect(breadcrumbState.toolbarAction).not.toBeNull();
+    expect(container.querySelector("h2")).toBeNull();
     expect(container.querySelector("[data-navigate]")).toBeNull();
     expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
     expect(api.listIssues).not.toHaveBeenCalled();
@@ -425,8 +446,8 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
   });
 
   it("starts projectIssuesQuery in parallel on a cold UUID route before projectsApi.get resolves", async () => {
-    route.params = { companyPrefix: "ACME", projectId: PROJECT_ID };
-    route.pathname = `/ACME/projects/${PROJECT_ID}/issues`;
+    route.params = { companyPrefix: "ACME", projectId: PROJECT_ID, filter: "all" };
+    route.pathname = `/ACME/projects/${PROJECT_ID}/issues/all`;
     api.getProject.mockImplementation(() => new Promise<never>(() => {}));
     api.listCompactIssues.mockResolvedValue([
       createIssue({ id: "issue-uuid", companyId: COMPANY_ID, projectId: PROJECT_ID, title: "Parallel UUID task" }),
@@ -1022,7 +1043,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
 
     await vi.waitFor(() => {
       expect(container.querySelector("[data-page-skeleton]")).toBeNull();
-      expect(container.textContent).toContain("Platform Core");
+      expect(breadcrumbState.breadcrumbs[0]?.label).toBe("Platform Core");
       expect(container.textContent).toContain("Cold slug task");
     });
     expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
@@ -1043,7 +1064,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     });
 
     await vi.waitFor(() => {
-      expect(container.textContent).toContain("Platform Core");
+      expect(breadcrumbState.breadcrumbs[0]?.label).toBe("Platform Core");
     });
     expect(api.getProject).not.toHaveBeenCalled();
 
@@ -1074,7 +1095,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       );
     });
 
-    expect(container.textContent).toContain("Platform Core");
+    expect(breadcrumbState.breadcrumbs[0]?.label).toBe("Platform Core");
     await vi.waitFor(() => {
       expect(api.getProject).toHaveBeenCalledTimes(1);
     });

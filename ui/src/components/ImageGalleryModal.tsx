@@ -1,9 +1,16 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Dialog as DialogPrimitive } from "radix-ui";
-import { ChevronLeft, ChevronRight, Download, ExternalLink, X, ZoomIn, ZoomOut } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, ExternalLink, MoreVertical, X, ZoomIn, ZoomOut } from "lucide-react";
 import { attachmentDownloadPath, attachmentFilename, attachmentOpenPath } from "@/lib/issue-attachments";
 import { isVideoLikeOutput } from "@/lib/issue-output";
 import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { useGalleryAutoplayVideos } from "@/lib/gallery-autoplay";
 import { cn } from "@/lib/utils";
 
 const MIN_ZOOM = 0.25;
@@ -22,6 +29,10 @@ const DEFAULT_TRANSFORM: ZoomTransform = { zoom: 1, x: 0, y: 0 };
 
 function clampZoom(zoom: number): number {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
+}
+
+function isNotAllowedError(err: unknown): boolean {
+  return typeof err === "object" && err !== null && "name" in err && err.name === "NotAllowedError";
 }
 
 function zoomAroundPoint(
@@ -72,11 +83,13 @@ export function ImageGalleryModal({
   title = "Image gallery",
 }: ImageGalleryModalProps) {
   const [currentIndex, setCurrentIndex] = useState(initialIndex);
+  const { autoplayVideos, setAutoplayVideos } = useGalleryAutoplayVideos();
   const [transform, setTransform] = useState<ZoomTransform>(DEFAULT_TRANSFORM);
   const transformRef = useRef<ZoomTransform>(DEFAULT_TRANSFORM);
   const [lockedPreviewSize, setLockedPreviewSize] = useState<{ width: number; height: number } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const mediaRef = useRef<HTMLImageElement | HTMLVideoElement | null>(null);
+  const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [stageEl, setStageEl] = useState<HTMLDivElement | null>(null);
   const setStageRef = useCallback((node: HTMLDivElement | null) => {
@@ -111,6 +124,7 @@ export function ImageGalleryModal({
 
   const setMediaRef = useCallback((node: HTMLImageElement | HTMLVideoElement | null) => {
     mediaRef.current = node;
+    setVideoEl(node instanceof HTMLVideoElement ? node : null);
   }, []);
 
   const capturePreviewBaseSize = useCallback((currentZoom: number) => {
@@ -164,6 +178,32 @@ export function ImageGalleryModal({
     suppressBackdropClickRef.current = false;
   }, [open, currentIndex, currentId, resetZoom]);
 
+  useEffect(() => {
+    if (!open || !autoplayVideos || !videoEl || !videoEl.isConnected) return;
+
+    let cancelled = false;
+    const attemptPlay = async () => {
+      try {
+        await videoEl.play();
+      } catch (err) {
+        if (cancelled) return;
+        if (isNotAllowedError(err)) {
+          videoEl.muted = true;
+          try {
+            await videoEl.play();
+          } catch {
+            // Leave native controls ready if muted playback is also rejected.
+          }
+        }
+      }
+    };
+
+    void attemptPlay();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, autoplayVideos, videoEl]);
+
   const goNext = useCallback(() => {
     const next = (currentIndex + 1) % items.length;
     setCurrentIndex(next);
@@ -191,7 +231,7 @@ export function ImageGalleryModal({
     if (!open) return;
     const handler = (e: KeyboardEvent) => {
       const target = e.target;
-      if (target instanceof Element && target.closest("input, textarea, select, [contenteditable='true']")) return;
+      if (target instanceof Element && target.closest("input, textarea, select, [contenteditable='true'], [role='menu'], [role='menuitemcheckbox']")) return;
 
       if (items.length >= 2 && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
         e.preventDefault();
@@ -467,7 +507,8 @@ export function ImageGalleryModal({
         (target instanceof Element &&
           (target.closest("button") ||
             target.closest("a") ||
-            target.closest("[data-gallery-content]")))
+            target.closest("[data-gallery-content]") ||
+            target.closest('[data-slot="dropdown-menu-content"]')))
       )
         return;
       onOpenChange(false);
@@ -488,6 +529,7 @@ export function ImageGalleryModal({
 
   const mediaNode = content ?? (isVideo ? (
     <video
+      key={`${current.id}:${current.contentPath}`}
       ref={setMediaRef}
       src={current.contentPath}
       className="max-w-full max-h-full rounded-lg"
@@ -574,6 +616,32 @@ export function ImageGalleryModal({
                   <Download className="h-4.5 w-4.5" />
                 </a>
               ) : null}
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    onClick={(e) => e.stopPropagation()}
+                    className="inline-flex h-11 w-11 sm:h-9 sm:w-9 items-center justify-center rounded-full text-white/70 hover:text-white hover:bg-white/10 transition-colors"
+                    title="Gallery options"
+                    aria-label="Gallery options"
+                  >
+                    <MoreVertical className="h-4.5 w-4.5" />
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  align="end"
+                  sideOffset={8}
+                  data-paperclip-floating-ui=""
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <DropdownMenuCheckboxItem
+                    checked={autoplayVideos}
+                    onCheckedChange={(checked) => setAutoplayVideos(checked === true)}
+                  >
+                    Autoplay videos
+                  </DropdownMenuCheckboxItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
               <button
                 type="button"
                 onClick={() => onOpenChange(false)}

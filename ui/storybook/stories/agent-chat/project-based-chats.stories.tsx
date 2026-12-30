@@ -1,7 +1,6 @@
 import { expect, within } from "storybook/test";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { appearanceForPalette } from "@paperclipai/shared";
-import { ExperimentalProjectBasedChatsSetting } from "@/components/ExperimentalProjectBasedChatsSetting";
 import { CoordinatorProjectTasksPanel } from "@/components/coordinator/CoordinatorProjectTasksPanel";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { TaskPanelPeekContext } from "@/context/TaskPanelPeekContext";
@@ -12,7 +11,6 @@ function ProjectBasedChatsSurface() {
     <CoordinatorPresentation.Provider value>
       <div className="coordinator-workspace min-h-dvh bg-background p-6 text-foreground">
         <div className="mx-auto max-w-2xl space-y-6">
-          <ExperimentalProjectBasedChatsSetting />
           <div className="rounded-xl border border-border bg-card p-4">
             <TaskPanelPeekContext.Provider
               value={{
@@ -32,15 +30,15 @@ function ProjectBasedChatsSurface() {
 }
 
 const meta = {
-  id: "agent-chat-experimental-project-based-chats",
-  title: "Tasks and conversations/Agent conversations and project handoff/Experimental project-based chats",
+  id: "agent-chat-project-based-chats",
+  title: "Tasks and conversations/Agent conversations and project handoff/Project-based chats",
   component: ProjectBasedChatsSurface,
   parameters: {
     layout: "fullscreen",
     docs: {
       description: {
         component:
-          "Production ExperimentalProjectBasedChatsSetting toggle and CoordinatorProjectTasksPanel with assigned agent indicators on right-rail task items.",
+          "Production CoordinatorProjectTasksPanel with assigned agent indicators on right-rail task items for project-based chats.",
       },
     },
     paperclip: {
@@ -49,7 +47,7 @@ const meta = {
       implementation: "production",
       boundary: "fixtures",
       notes:
-        "Renders production ExperimentalProjectBasedChatsSetting and CoordinatorProjectTasksPanel backed by fixture API responses.",
+        "Renders production CoordinatorProjectTasksPanel backed by fixture API responses.",
     },
   },
   beforeEach: () =>
@@ -101,7 +99,7 @@ const meta = {
               id: "story-task-1",
               issueId: "story-task-1",
               identifier: "PAP-101",
-              title: "Wire project-based chats toggle and top header picker",
+              title: "Wire project-based chats top header picker",
               status: "in_progress",
               assigneeAgentId: "agent-codie",
               group: "working",
@@ -132,15 +130,12 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const DefaultDark: Story = {
-  name: "01 · Settings toggle & project tasks rail (Dark)",
+  name: "01 · Project tasks rail (Dark)",
   globals: { theme: "dark" },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(
-      await canvas.findByRole("switch", { name: "Project-based chats" }),
-    ).toBeVisible();
-    await expect(
-      await canvas.findByText("Wire project-based chats toggle and top header picker"),
+      await canvas.findByText("Wire project-based chats top header picker"),
     ).toBeVisible();
     await expect(await canvas.findByText("Codie")).toBeVisible();
     await expect(canvas.queryByText("PAP-101")).toBeNull();
@@ -148,6 +143,6 @@ export const DefaultDark: Story = {
 };
 
 export const DefaultLight: Story = {
-  name: "02 · Settings toggle & project tasks rail (Light)",
+  name: "02 · Project tasks rail (Light)",
   globals: { theme: "light" },
 };
