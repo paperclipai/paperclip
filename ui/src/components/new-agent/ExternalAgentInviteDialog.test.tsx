@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { queryKeys } from "@/lib/queryKeys";
 import { api } from "@/api/client";
 import { copyTextToClipboard } from "@/lib/clipboard";
+import { createConnectivityStore } from "@/lib/connectivity";
+import { createAppQueryClient } from "@/lib/query-client";
 import type { ExternalAgentPreset } from "./ExternalAgentInviteContent";
 import { ExternalAgentInviteDialog } from "./ExternalAgentInviteDialog";
 import { ExternalAgentInviteContent, MuseConnectionChecks } from "./ExternalAgentInviteContent";
@@ -105,13 +107,16 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     experimental,
     hiddenSettings,
     initialPreset = null,
+    initialDuetName,
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
   }: {
     experimental: Record<string, unknown>;
     hiddenSettings?: string[];
     initialPreset?: ExternalAgentPreset | null;
+    initialDuetName?: string;
+    client?: QueryClient;
   }) {
     mocks.getExperimental.mockResolvedValue(experimental);
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     if (hiddenSettings !== undefined) {
       client.setQueryData(queryKeys.health, { status: "ok", hiddenSettings });
     }
@@ -122,6 +127,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
           <ExternalAgentInviteDialog
             companyId="company-1"
             initialPreset={initialPreset}
+            initialDuetName={initialDuetName}
             onClose={vi.fn()}
             onBack={vi.fn()}
           />
@@ -296,6 +302,126 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(pickup).toContain(agent.id);
     expect(pickup).not.toContain(code);
     expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  const openDuet = () => renderDialog({
+    experimental: duetSettings, initialPreset: "claude_duet", initialDuetName: agent.name, hiddenSettings: [],
+    client: createAppQueryClient({ connectivity: createConnectivityStore({ browserOnline: true }) }),
+  });
+
+  function mockDuetPairing(lifetime = 900_000) {
+    let current: (typeof binding & { pairingExpiresAt: string }) | null = null;
+    const get = vi.spyOn(api, "get").mockImplementation(async path => {
+      if (path === duetApi) return current && { agent, approvalId: null, binding: current };
+      if (path !== bindingApi) throw Error("Unexpected read");
+      return { ...connection, binding: current };
+    });
+    const post = vi.spyOn(api, "post").mockImplementation(async path => {
+      if (path === duetApi) return { agent, approvalId: null, binding: null };
+      if (path !== bindingApi) throw Error("Unexpected write");
+      const expiresAt = new Date(Date.now() + lifetime).toISOString();
+      current = { ...binding, id: current ? "replacement" : "first", pairingExpiresAt: expiresAt };
+      return { bindingId: current.id, pairingCode: current.id.repeat(4), expiresAt };
+    });
+    function holdStatusCheck() {
+      let finishCheck!: () => void;
+      get.mockImplementationOnce(() => new Promise(resolve => {
+        finishCheck = () => {
+          current = { ...binding, id: "other-tab", pairingExpiresAt: new Date(Date.now() + 900_000).toISOString() };
+          resolve({ ...connection, binding: current });
+        };
+      }));
+      flushSync(() => button("Check status")!.click());
+      return () => finishCheck();
+    }
+    return { post, holdStatusCheck };
+  }
+
+  it("keeps a pending Duet code across remount and replaces only the latest binding on request", async () => {
+    const { post, holdStatusCheck } = mockDuetPairing();
+    await openDuet();
+    await vi.waitFor(() => expect(button("Continue")?.disabled).toBe(false));
+    flushSync(() => button("Continue")!.click());
+    await vi.waitFor(() => expect(button("Copy pairing code")).toBeDefined());
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(post).toHaveBeenLastCalledWith(bindingApi, { replaceBindingId: undefined });
+    flushSync(() => root!.unmount());
+
+    const client = await openDuet();
+    await vi.waitFor(() => expect(button("Check status")?.disabled).toBe(false));
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(button("Create new code")?.disabled).toBe(false);
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    const finishCheck = holdStatusCheck();
+    await vi.waitFor(() => expect(button("Create new code")?.disabled).toBe(true));
+    finishCheck();
+    await vi.waitFor(() => expect(button("Create new code")?.disabled).toBe(false));
+    expect(post).toHaveBeenCalledTimes(2);
+    flushSync(() => button("Create new code")!.click());
+    await vi.waitFor(() => expect(button("Copy pairing code")).toBeDefined());
+    expect(post).toHaveBeenCalledTimes(3);
+    expect(post).toHaveBeenLastCalledWith(bindingApi, { replaceBindingId: "other-tab" });
+    const code = "replacement".repeat(4);
+    expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe(code);
+    expect(JSON.stringify(client.getQueryCache().getAll().map(q => q.state.data))).not.toContain(code);
+    expect(JSON.stringify(client.getMutationCache().getAll().map(m => m.state))).not.toContain(code);
+  });
+
+  it("renews an expired local Duet code but leaves another tab's binding alone during a refresh", async () => {
+    const { post, holdStatusCheck } = mockDuetPairing(1_000);
+    await openDuet();
+    await vi.waitFor(() => expect(button("Continue")?.disabled).toBe(false));
+    vi.useFakeTimers();
+    flushSync(() => button("Continue")!.click());
+    await vi.waitFor(() => expect(button("Copy pairing code")).toBeDefined());
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe("replacement".repeat(4)));
+    expect(post).toHaveBeenLastCalledWith(bindingApi, { replaceBindingId: "first" });
+    await vi.waitFor(() => expect(button("Check status")?.disabled).toBe(false));
+    const finishCheck = holdStatusCheck();
+    await vi.waitFor(() => expect(button("Check status")?.disabled).toBe(true));
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => expect(button("Copy pairing code")).toBeUndefined());
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    finishCheck();
+    await vi.waitFor(() => expect(button("Create new code")?.disabled).toBe(false));
+    expect(button("Copy pairing code")).toBeUndefined();
+    expect(post).toHaveBeenCalledTimes(3);
+  });
+
+  it("stops automatic Duet renewal if a new code already looks expired", async () => {
+    const { post } = mockDuetPairing(-1_000);
+    await openDuet();
+    await vi.waitFor(() => expect(button("Continue")?.disabled).toBe(false));
+    vi.useFakeTimers();
+    flushSync(() => button("Continue")!.click());
+    await vi.waitFor(() => expect(button("Create new code")?.disabled).toBe(false));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("clock");
+    expect(button("Copy pairing code")).toBeUndefined();
+  });
+
+  it("does not reconnect a verified Duet when a status check observes revocation", async () => {
+    const verified = { ...binding, status: "ready", connected: true };
+    let current: typeof verified | null = verified;
+    vi.spyOn(api, "get").mockImplementation(async path => {
+      if (path === duetApi) return { agent, approvalId: null, binding: current };
+      if (path !== bindingApi) throw Error("Unexpected read");
+      return { ...connection, agentLifecycleState: "ready", binding: current };
+    });
+    const post = vi.spyOn(api, "post").mockRejectedValue(Error("Unexpected write"));
+    const client = await openDuet();
+    await vi.waitFor(() => expect(button("Done")?.disabled).toBe(false));
+    expect(button("Create new code")).toBeUndefined();
+    current = null;
+    await client.invalidateQueries({ queryKey: ["duet-binding"] });
+    await vi.waitFor(() => expect(button("Reconnect Claude Duet")?.disabled).toBe(false));
+    expect(button("Done")).toBeUndefined();
+    flushSync(() => root!.unmount());
+    await openDuet();
+    await vi.waitFor(() => expect(button("Reconnect Claude Duet")?.disabled).toBe(false));
+    expect(post).not.toHaveBeenCalled();
   });
 
   it("does not request a Duet code for an operator without configuration permission", async () => {
