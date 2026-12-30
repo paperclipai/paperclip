@@ -399,8 +399,13 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     await db.insert(issueThreadInteractions).values({
       id: interactionId, companyId, issueId, createdByAgentId: agentId, addresseeAgentId: recipient,
       kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee",
-      payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1",
-        questions: [{ id: "q", prompt: "Which label?", answerMode: "text", required: true }] } },
+      payload: {
+        version: 1,
+        questions: [{
+          id: "q", prompt: "Which label?", selectionMode: "single", required: true,
+          options: [{ id: "blue", label: "Blue" }, { id: "red", label: "Red" }],
+        }],
+      },
     });
     const attention = async () => (await svc.list(companyId, { status: "blocked" }))
       .find((issue) => issue.id === parentId)?.blockerAttention;
