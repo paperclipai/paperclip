@@ -270,6 +270,12 @@ type CreateInteractionOptions = {
   allowAgentHumanOnlyQuestion?: boolean;
   replayAcceptedInteractionIds?: readonly string[];
   requireAcceptedReplay?: boolean;
+  /**
+   * Run that proves the creating agent is working this issue, for callers that
+   * cannot record it as sourceRunId (that would change replay identity and add
+   * source-run validation). Only consulted for ownerless wake-target adoption.
+   */
+  wakeTargetRunId?: string;
   /** Runs before an ownerless issue is assigned to the creating agent. Throw to deny. */
   authorizeWakeTargetAdoption?: (scope: {
     issueId: string;
@@ -2615,6 +2621,25 @@ export function isAcceptClaimLost(error: unknown): boolean {
 
 function claimIdMatches(claimId: string) {
   return sql`${issueThreadInteractions.result} ->> 'claimId' = ${claimId}`;
+}
+
+type RunBinding = {
+  contextSnapshot: Record<string, unknown> | null;
+  agentId: string;
+  nativeIssueId: string | null;
+};
+
+function runBoundIssueIds(run: RunBinding) {
+  const snapshot = run.contextSnapshot ?? {};
+  return [run.nativeIssueId, snapshot.issueId, snapshot.taskId]
+    .filter((value): value is string => typeof value === "string" && value.length > 0);
+}
+
+function isRunBoundToIssue(run: RunBinding, issueId: string, actorAgentId: string | null | undefined) {
+  const boundIssueIds = runBoundIssueIds(run);
+  return boundIssueIds.length > 0 &&
+    boundIssueIds.every((boundIssueId) => boundIssueId === issueId) &&
+    (!actorAgentId || run.agentId === actorAgentId);
 }
 
 export function issueThreadInteractionService(
@@ -6187,16 +6212,8 @@ export function issueThreadInteractionService(
         if (!sourceRun || sourceRun.companyId !== issue.companyId) {
           throw unprocessable("sourceRunId must belong to the same company");
         }
-        const snapshot = sourceRun.contextSnapshot ?? {};
-        const boundIssueIds = [
-          sourceRun.nativeIssueId,
-          snapshot.issueId,
-          snapshot.taskId,
-        ].filter((value): value is string => typeof value === "string" && value.length > 0);
-        sourceRunBoundToIssue =
-          boundIssueIds.length > 0 &&
-          boundIssueIds.every((boundIssueId) => boundIssueId === issue.id) &&
-          (!actor.agentId || sourceRun.agentId === actor.agentId);
+        const boundIssueIds = runBoundIssueIds(sourceRun);
+        sourceRunBoundToIssue = isRunBoundToIssue(sourceRun, issue.id, actor.agentId);
         if (data.kind === "ask_user_questions") {
           if (actor.agentId && sourceRun.agentId !== actor.agentId) {
             throw unprocessable("sourceRunId must belong to the creating agent");
@@ -6216,6 +6233,22 @@ export function issueThreadInteractionService(
           ));
           if (!origin) throw unprocessable("Interaction execution identity is unavailable");
         }
+      }
+
+      if (!data.sourceRunId && options.wakeTargetRunId) {
+        const evidenceRun = await db
+          .select({
+            contextSnapshot: heartbeatRuns.contextSnapshot,
+            companyId: heartbeatRuns.companyId,
+            agentId: heartbeatRuns.agentId,
+            nativeIssueId: heartbeatRuns.nativeIssueId,
+          })
+          .from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, options.wakeTargetRunId))
+          .then((rows) => rows[0] ?? null);
+        sourceRunBoundToIssue =
+          !!evidenceRun && evidenceRun.companyId === issue.companyId &&
+          isRunBoundToIssue(evidenceRun, issue.id, actor.agentId);
       }
 
       const requiresCurrentTarget =
@@ -6329,7 +6362,7 @@ export function issueThreadInteractionService(
               // No caller-supplied decision: decide here, so no create() caller
               // can adopt an issue without the tasks:assign check.
               const decision = await authorizationService(tx).decide({
-                actor: { type: "agent", agentId: actor.agentId, companyId: issue.companyId, runId: data.sourceRunId ?? null },
+                actor: { type: "agent", agentId: actor.agentId, companyId: issue.companyId, runId: data.sourceRunId ?? options.wakeTargetRunId ?? null },
                 action: "tasks:assign",
                 resource: { type: "issue", companyId: issue.companyId, ...scope },
                 scope,
@@ -6345,7 +6378,7 @@ export function issueThreadInteractionService(
               actorType: "agent",
               actorId: actor.agentId,
               agentId: actor.agentId,
-              runId: data.sourceRunId ?? null,
+              runId: data.sourceRunId ?? options.wakeTargetRunId ?? null,
               action: "issue.updated",
               entityType: "issue",
               entityId: issue.id,

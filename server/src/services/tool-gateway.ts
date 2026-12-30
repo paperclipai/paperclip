@@ -9059,7 +9059,7 @@ export function createToolGatewayService(
    * Answering wakes the assignee through the question-response outbox.
    */
   async function createElicitationCard(input: {
-    companyId: string; issueId: string; agentId: string | null; appName: string;
+    companyId: string; issueId: string; agentId: string | null; runId: string | null; appName: string;
     request: McpFormElicitation; idempotencyKey: string;
   }) {
     const built = buildElicitationQuestionSet({ appName: input.appName, request: input.request });
@@ -9078,7 +9078,12 @@ export function createToolGatewayService(
       { agentId: input.agentId },
       // Each provider question is independent: a new one must never expire
       // another that is still waiting, which would read as a decline.
-      { supersedePendingSiblingInteractions: false, allowAgentHumanOnlyQuestion: true },
+      {
+        supersedePendingSiblingInteractions: false,
+        allowAgentHumanOnlyQuestion: true,
+        // The card must wake its task even if the issue has no assignee yet.
+        ...(input.runId ? { wakeTargetRunId: input.runId } : {}),
+      },
     );
   }
 
@@ -9173,7 +9178,7 @@ export function createToolGatewayService(
     const appName = await elicitationAppName(input.session.companyId, input.connectionId ?? input.tool.connectionId, input.tool);
     const interaction = await createElicitationCard({
       companyId: input.session.companyId, issueId: input.session.issueId, agentId: input.session.agentId,
-      appName, request: input.request,
+      runId: input.session.runId ?? null, appName, request: input.request,
       idempotencyKey: input.idempotencyKey ?? `mcp-elicitation:${input.invocationId}`,
     });
     return stopForElicitation({
@@ -9326,7 +9331,7 @@ export function createToolGatewayService(
         found.find((candidate) => candidate.idempotencyKey === question.cardKey);
       if (!card) {
         const created = await createElicitationCard({
-          companyId: row.companyId, issueId: row.issueId, agentId: row.agentId, appName: call.appName,
+          companyId: row.companyId, issueId: row.issueId, agentId: row.agentId, runId: row.runId ?? null, appName: call.appName,
           request: { message: question.message, requestedSchema: question.requestedSchema }, idempotencyKey: question.cardKey,
         });
         card = { id: created.id, status: created.status, result: created.result ?? null, payload: created.payload };
@@ -10035,7 +10040,7 @@ export function createToolGatewayService(
           // A form counts as shown only once its card exists.
           if (plan.waitingForm && !plan.waitingForm.hasCard && row.issueId) {
             await createElicitationCard({
-              companyId: row.companyId, issueId: row.issueId, agentId: row.agentId,
+              companyId: row.companyId, issueId: row.issueId, agentId: row.agentId, runId: row.runId ?? null,
               appName: await elicitationAppName(row.companyId, row.connectionId, wait.tool),
               request: plan.waitingForm.request, idempotencyKey: mcpTaskInputKey(row, plan.waitingForm.key),
             });
@@ -10211,7 +10216,7 @@ export function createToolGatewayService(
         : Infinity;
       if (!plan.unsupported && plan.waitingForm && row.issueId && cardCount < MCP_TASK_MAX_CARDS) {
         const card = await createElicitationCard({
-          companyId: row.companyId, issueId: row.issueId, agentId: row.agentId,
+          companyId: row.companyId, issueId: row.issueId, agentId: row.agentId, runId: row.runId ?? null,
           appName: await elicitationAppName(row.companyId, row.connectionId),
           request: plan.waitingForm.request, idempotencyKey: mcpTaskInputKey(row, plan.waitingForm.key),
         });

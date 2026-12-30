@@ -319,6 +319,25 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const assigneeOf = async (issueId: string) =>
       (await db.select({ a: issues.assigneeAgentId, u: issues.assigneeUserId }).from(issues).where(eq(issues.id, issueId)))[0]!;
 
+    it("adopts on wakeTargetRunId evidence without recording it as sourceRunId", async () => {
+      const fixture = await ownerless({});
+      const { sourceRunId: _omitted, ...withoutSourceRun } = questionCreateInput(fixture.runId);
+      const created = await interactionsSvc.create({ id: fixture.issueId, companyId: fixture.companyId },
+        withoutSourceRun, { agentId: fixture.agentId }, { wakeTargetRunId: fixture.runId });
+      expect(await assigneeOf(fixture.issueId)).toEqual({ a: fixture.agentId, u: null });
+      expect(created.sourceRunId ?? null).toBeNull();
+    });
+
+    it("still rejects wakeTargetRunId evidence from a run bound to another issue", async () => {
+      const fixture = await ownerless({});
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: randomUUID() } }).where(eq(heartbeatRuns.id, fixture.runId));
+      const { sourceRunId: _omitted, ...withoutSourceRun } = questionCreateInput(fixture.runId);
+      await expect(interactionsSvc.create({ id: fixture.issueId, companyId: fixture.companyId },
+        withoutSourceRun, { agentId: fixture.agentId }, { wakeTargetRunId: fixture.runId }))
+        .rejects.toMatchObject({ details: { code: "interaction_wake_target_unbound" } });
+      expect(await assigneeOf(fixture.issueId)).toEqual({ a: null, u: null });
+    });
+
     it("adopts the creating agent as assignee when its run is bound to the issue", async () => {
       const fixture = await ownerless({});
       await interactionsSvc.create({ id: fixture.issueId, companyId: fixture.companyId },
