@@ -136,9 +136,10 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
   const dotButton = () => Array.from(document.querySelectorAll("button")).find(button => button.textContent?.includes("Your Dot in ChatGPT"));
   const dotCopyPrompt = () => document.querySelector<HTMLButtonElement>('button[aria-label="Copy setup prompt"]');
   const replaceDotPrompt = () => Array.from(document.querySelectorAll("button")).find(button => button.textContent === "Create a new prompt");
+  const advancePairingClock = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 
-  function mockDotPairing() {
-    const first = { bindingId: "pending-1", pairingCode: "first-code", expiresAt: new Date(Date.now() + 30_000).toISOString() };
+  function mockDotPairing(firstExpiry = new Date(Date.now() + 30_000).toISOString()) {
+    const first = { bindingId: "pending-1", pairingCode: "first-code", expiresAt: firstExpiry };
     const next = { bindingId: "pending-2", pairingCode: "second-code", expiresAt: new Date(Date.now() + 300_000).toISOString() };
     let activePrompt: typeof first | null = null;
     mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
@@ -153,7 +154,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
       activePrompt = activePrompt ? next : first;
       return activePrompt;
     });
-    return { first, next, active: () => activePrompt, replaceInAnotherTab: () => { activePrompt = next; } };
+    return { first, next, active: () => activePrompt, setActive: (prompt: typeof first | null) => { activePrompt = prompt; } };
   }
 
   it("preserves a live Dot prompt across a remount until replacement is requested", async () => {
@@ -187,20 +188,19 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const pairing = mockDotPairing();
     flushSync(() => dotButton()!.click());
-    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-    await advance(100);
-    await advance(100);
+    await advancePairingClock(100);
+    await advancePairingClock(100);
     expect(dotCopyPrompt()).not.toBeNull();
 
     if (status === "replaced") {
-      pairing.replaceInAnotherTab();
+      pairing.setActive(pairing.next);
       await act(async () => { await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] }); });
-      await advance(100);
+      await advancePairingClock(100);
       expect(dotCopyPrompt()).toBeNull();
     }
-    await advance(30_000);
-    await advance(100);
-    await advance(100);
+    await advancePairingClock(30_000);
+    await advancePairingClock(100);
+    await advancePairingClock(100);
 
     expect(pairing.active()).toEqual(pairing.next);
     expect(mocks.pairDot).toHaveBeenCalledTimes(status === "current" ? 2 : 1);
@@ -211,6 +211,58 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
       expect(dotCopyPrompt()).toBeNull();
       expect(replaceDotPrompt()?.disabled).toBe(false);
     }
+  });
+
+  it.each(["expired", "invalid"] as const)("requires explicit recovery when a new Dot code's expiry is %s", async (expiry) => {
+    await renderDialog({ experimental: { enableOpenAiDot: true } });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const pairing = mockDotPairing(expiry === "expired" ? new Date(Date.now() - 2_500).toISOString() : "invalid");
+    flushSync(() => dotButton()!.click());
+    await advancePairingClock(100);
+    await advancePairingClock(100);
+    await advancePairingClock(100);
+
+    expect(pairing.active()).toEqual(pairing.first);
+    expect(mocks.pairDot).toHaveBeenCalledTimes(1);
+    expect(dotCopyPrompt()).toBeNull();
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Check your device’s date and time");
+    const replace = replaceDotPrompt();
+    expect(replace?.disabled).toBe(false);
+    flushSync(() => replace!.click());
+    await advancePairingClock(100);
+    await advancePairingClock(100);
+
+    expect(pairing.active()).toEqual(pairing.next);
+    expect(mocks.pairDot).toHaveBeenLastCalledWith("company-1", "agent-1", pairing.first.bindingId);
+    expect(dotCopyPrompt()).not.toBeNull();
+  });
+
+  it("can create a fresh Dot prompt after another tab revokes the pending code during replacement", async () => {
+    const pairing = mockDotPairing();
+    pairing.setActive(pairing.first);
+    mocks.pairDot.mockImplementationOnce(async () => {
+      pairing.setActive(null);
+      throw new Error("This invitation changed. Refresh before creating a new prompt.");
+    }).mockImplementationOnce(async () => {
+      pairing.setActive(pairing.next);
+      return pairing.next;
+    });
+    await renderDialog({ experimental: { enableOpenAiDot: true } });
+    dotButton()!.click();
+    await flushReact();
+
+    replaceDotPrompt()!.click();
+    await flushReact();
+    expect(pairing.active()).toBeNull();
+    expect(mocks.pairDot).toHaveBeenCalledTimes(1);
+    expect(mocks.pairDot).toHaveBeenLastCalledWith("company-1", "agent-1", pairing.first.bindingId);
+    expect(replaceDotPrompt()?.disabled).toBe(false);
+
+    replaceDotPrompt()!.click();
+    await flushReact();
+    expect(pairing.active()).toEqual(pairing.next);
+    expect(mocks.pairDot).toHaveBeenLastCalledWith("company-1", "agent-1", undefined);
+    expect(dotCopyPrompt()).not.toBeNull();
   });
 
   it("replaces Done with resubscription guidance if Dot expires in the open invitation", async () => {

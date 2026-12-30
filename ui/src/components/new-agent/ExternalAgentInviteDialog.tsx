@@ -37,6 +37,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const [invitation, setInvitation] = useState<DotInvitation | null>(null);
   const [pairing, setPairing] = useState<DotPairing | null>(null);
   const [expiredPairingBindingId, setExpiredPairingBindingId] = useState<string | null>(null);
+  const [invalidExpiryBindingId, setInvalidExpiryBindingId] = useState<string | null>(null);
   const [genericPrompt, setGenericPrompt] = useState("");
   const attemptedAutomaticPairing = useRef(false);
   const { hidden: hiddenSettings } = useHiddenSettings();
@@ -89,7 +90,10 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const pair = useMutation({
     mutationFn: async (replaceBindingId?: string) => {
       const result = await dotInvitationsApi.pair(companyId, invitation!.agent.id, replaceBindingId);
-      setPairing(result);
+      const expiresAt = Date.parse(result.expiresAt);
+      const usable = Number.isFinite(expiresAt) && expiresAt > Date.now();
+      setPairing(usable ? result : null);
+      setInvalidExpiryBindingId(usable ? null : result.bindingId);
       setExpiredPairingBindingId(null);
       // Do not retain a one-use code in React Query's mutation cache.
     },
@@ -106,7 +110,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
     && state.data.canConfigureConnection
     && (binding === null || !!pendingBinding);
   const pairError = canPreparePairing && pair.variables === binding?.id ? pair.error : null;
-  const preparePairing = canPreparePairing && !pairing && !state.error && !pair.error
+  const preparePairing = canPreparePairing && !pairing && !invalidExpiryBindingId && !state.error && !pair.error
     && !attemptedAutomaticPairing.current
     && (expiredPairingBindingId ? pendingBinding?.id === expiredPairingBindingId : binding === null);
   useEffect(() => {
@@ -135,8 +139,10 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const agentReady = state.data?.agentLifecycleState === "ready" && state.data.canConfigureConnection;
   const finishingSetup = ["preparing", "verifying"].includes(state.data?.agentLifecycleState ?? "")
     && state.data?.canConfigureConnection;
-  const promptUnavailable = canPreparePairing && !!pendingBinding && state.isFetchedAfterMount
+  const promptUnavailable = canPreparePairing && state.isFetchedAfterMount
     && !preparePairing && !pair.isPending && !pairError && !hasCurrentPrompt;
+  const invalidPromptExpiry = invalidExpiryBindingId !== null
+    && (binding === null || pendingBinding?.id === invalidExpiryBindingId);
   const connection: DotConnectionState = {
     phase: checksReady ? agentReady ? "ready" : finishingSetup ? "finishing" : "ready"
       : binding?.subscriptionExpired ? "connected"
@@ -144,7 +150,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
     problem: state.error ? "offline"
       : binding?.subscriptionExpired ? "subscription_expired"
       : checksReady && !agentReady && !finishingSetup ? "agent_unavailable"
-      : promptUnavailable ? "prompt_unavailable"
+      : promptUnavailable ? invalidPromptExpiry ? "prompt_expiry_invalid" : "prompt_unavailable"
       : binding?.challengeExpiresAt && !binding.hasPendingChallenge && binding.status !== "ready" ? "event_timeout" : undefined,
   };
   const pendingApproval = (state.data?.agentStatus ?? invitation?.agent.status) === "pending_approval";
@@ -176,7 +182,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
         approvalHref={pendingApproval && invitation?.approvalId ? `/approvals/${invitation.approvalId}` : undefined}
         onSelect={kind => { setPreset(kind); if (kind !== "muse" && kind !== "grok_bot" && kind !== "claude_duet" && (kind === "dot" ? !invitation : !genericPrompt)) generate.mutate(kind); }}
         onBack={() => setPreset(null)} onClose={preset ? onClose : onBack} onCopied={() => { if (preset === "dot") void state.refetch(); }}
-        onRetry={retry} onNewPrompt={() => { if (pendingBinding) pair.mutate(pendingBinding.id); }} />}
+        onRetry={retry} onNewPrompt={() => { if (canPreparePairing) pair.mutate(pendingBinding?.id); }} />}
     </AnimatedDialogContent>
   </Dialog>;
 }
