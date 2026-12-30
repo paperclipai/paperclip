@@ -326,7 +326,10 @@ describe("Artifact media lazy loading and video viewport gating", () => {
         video!.dispatchEvent(new Event("seeked"));
       });
       expect(video?.getAttribute("data-frame-ready")).toBe("true");
-      expect(container.querySelector('[data-testid="artifact-row-play-overlay"]')?.getAttribute("data-overlay-mode")).toBe("thumbnail");
+      expect(video?.classList.contains("duration-(--motion-duration-fast)")).toBe(true);
+      const readyOverlay = container.querySelector<HTMLElement>('[data-testid="artifact-row-play-overlay"]');
+      expect(readyOverlay?.getAttribute("data-overlay-mode")).toBe("thumbnail");
+      expect(readyOverlay?.style.width).toBe("var(--artifact-row-play-overlay-size)");
 
       // Clicking the row still opens the video gallery.
       act(() => {

@@ -590,6 +590,12 @@
   --artifact-row-radius: 6.4px;
   --artifact-row-gap: 12px;
   --artifact-play-scrim: rgba(0, 0, 0, 0.55);
+  --artifact-row-play-overlay-inset: 9px;
+  --artifact-row-play-overlay-size: 22px;
+  --artifact-row-play-overlay-icon: 10px;
+  --artifact-row-play-overlay-small-inset: 7px;
+  --artifact-row-play-overlay-small-size: 18px;
+  --artifact-row-play-overlay-small-icon: 9px;
   --artifact-hover-ease: 300ms cubic-bezier(0.3, 0, 0.1, 1);
   --tc-interaction-card-max-h: 72dvh;
   --tc-mobile-interaction-card-max-h: var(--tc-interaction-card-max-h);

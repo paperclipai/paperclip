@@ -4,7 +4,7 @@ import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import panelPlay from "./assets/panel-play.svg";
 import { useNearViewport, usePreviewFailure } from "./ArtifactPrint";
-import { ROW_PLAY, ROW_PLAY_OVERLAY, ROW_PLAY_OVERLAY_SMALL, ROW_PLAY_SMALL } from "./geometry";
+import { ROW_PLAY, ROW_PLAY_SMALL } from "./geometry";
 import { displayNameOf, previewSourceOf, rowIconOf, treatmentOf, type ArtifactSubject } from "./kinds";
 import { MiddleTruncate } from "./MiddleTruncate";
 export { splitName } from "./MiddleTruncate";
@@ -42,9 +42,29 @@ function Thumbnail({ subject, small = false }: { subject: ArtifactSubject; small
   const posterSrc = !needsVideoPreview ? (withArtifactThumbnailSize(subject.thumbnailUrl, 96) ?? undefined) : undefined;
   const activeSource = needsVideoPreview ? videoSrc : posterSrc;
   const frameReady = !failed && Boolean(activeSource) && readySource === activeSource;
-  const play = frameReady
-    ? (small ? ROW_PLAY_OVERLAY_SMALL : ROW_PLAY_OVERLAY)
-    : (small ? ROW_PLAY_SMALL : ROW_PLAY);
+  const play = small ? ROW_PLAY_SMALL : ROW_PLAY;
+  const playOverlayStyle: CSSProperties = frameReady
+    ? {
+        left: small ? "var(--artifact-row-play-overlay-small-inset)" : "var(--artifact-row-play-overlay-inset)",
+        top: small ? "var(--artifact-row-play-overlay-small-inset)" : "var(--artifact-row-play-overlay-inset)",
+        width: small ? "var(--artifact-row-play-overlay-small-size)" : "var(--artifact-row-play-overlay-size)",
+        height: small ? "var(--artifact-row-play-overlay-small-size)" : "var(--artifact-row-play-overlay-size)",
+        background: "var(--artifact-play-scrim)",
+      }
+    : {
+        left: play.inset,
+        top: play.inset,
+        width: play.size,
+        height: play.size,
+        background: "var(--artifact-play-scrim)",
+      };
+  const playIconStyle: CSSProperties = frameReady
+    ? {
+        width: small ? "var(--artifact-row-play-overlay-small-icon)" : "var(--artifact-row-play-overlay-icon)",
+        height: small ? "var(--artifact-row-play-overlay-small-icon)" : "var(--artifact-row-play-overlay-icon)",
+        marginLeft: 1,
+      }
+    : { marginLeft: 1 };
 
   const markFrameReady = () => {
     if (activeSource) setReadySource(activeSource);
@@ -79,7 +99,7 @@ function Thumbnail({ subject, small = false }: { subject: ArtifactSubject; small
             src={videoSrc}
             aria-hidden="true"
             className={cn(
-              "absolute inset-0 h-full w-full object-cover transition-opacity duration-150 motion-reduce:transition-none",
+              "absolute inset-0 h-full w-full object-cover transition-opacity duration-(--motion-duration-fast) ease-(--motion-ease-standard) motion-reduce:transition-none",
               frameReady ? "opacity-100" : "opacity-0",
             )}
             muted
@@ -109,9 +129,18 @@ function Thumbnail({ subject, small = false }: { subject: ArtifactSubject; small
           data-testid="artifact-row-play-overlay"
           data-overlay-mode={frameReady ? "thumbnail" : "placeholder"}
           className="pointer-events-none absolute flex items-center justify-center rounded-full"
-          style={{ left: play.inset, top: play.inset, width: play.size, height: play.size, background: "var(--artifact-play-scrim)" }}
+          style={playOverlayStyle}
         >
-          <img src={panelPlay} alt="" loading="lazy" decoding="async" width={play.icon} height={play.icon} className="block" style={{ marginLeft: 1 }} />
+          <img
+            src={panelPlay}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            width={frameReady ? undefined : play.icon}
+            height={frameReady ? undefined : play.icon}
+            className="block"
+            style={playIconStyle}
+          />
         </span>
       ) : null}
     </span>

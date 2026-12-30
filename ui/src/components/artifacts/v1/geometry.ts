@@ -66,8 +66,6 @@ export const MEDIA_COMPOSITION = { width: 55.73 + 195.048, height: 240.337 } as 
 /** Where the first page is centred: landscape prints on one point, portrait prints and sheets on another. */
 export const MEDIA_ANCHOR = { landscape: { x: 16.76 + 245.003 / 2, y: 35.32 + 183.002 / 2 }, portrait: { x: 44.39 + 167 / 2, y: 11.34 + 220 / 2 } } as const;
 
-/** The play disc on a row's video thumbnail: full placeholder while loading/fallback, compact overlay once a frame is visible. */
+/** The play disc on a row's video thumbnail. */
 export const ROW_PLAY = { inset: 4, size: 32, icon: 16 } as const;
 export const ROW_PLAY_SMALL = { inset: 4, size: 24, icon: 12 } as const;
-export const ROW_PLAY_OVERLAY = { inset: 9, size: 22, icon: 10 } as const;
-export const ROW_PLAY_OVERLAY_SMALL = { inset: 7, size: 18, icon: 9 } as const;

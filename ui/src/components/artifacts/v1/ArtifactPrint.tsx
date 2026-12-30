@@ -119,7 +119,7 @@ export function ArtifactPrint({
         <video
           src={videoSrc}
           className={cn(
-            "absolute inset-0 h-full w-full object-cover object-top transition-opacity duration-150 motion-reduce:transition-none",
+            "absolute inset-0 h-full w-full object-cover object-top transition-opacity duration-(--motion-duration-fast) ease-(--motion-ease-standard) motion-reduce:transition-none",
             frameReady ? "opacity-100" : "opacity-0",
           )}
           muted

@@ -124,7 +124,10 @@ function VideoPreview({ artifact }: { artifact: PreviewArtifact }) {
         muted
         playsInline
         data-frame-ready={frameReady ? "true" : "false"}
-        className={cn("h-full w-full object-contain transition-opacity", frameReady ? "opacity-100" : "opacity-0")}
+        className={cn(
+          "h-full w-full object-contain transition-opacity duration-(--motion-duration-fast) ease-(--motion-ease-standard) motion-reduce:transition-none",
+          frameReady ? "opacity-100" : "opacity-0",
+        )}
         onLoadedMetadata={videoNear ? loadThumbnailFrame : undefined}
         onLoadedData={videoNear ? handleLoadedData : undefined}
         onSeeked={videoNear ? markFrameReady : undefined}
