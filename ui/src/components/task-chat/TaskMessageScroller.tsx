@@ -4,7 +4,7 @@ import { cn } from "@/lib/utils";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { ArrowDown } from "lucide-react";
 import { parseCssTimeMs } from "./motion-tokens";
-import { taskChatHashAnchor, useTaskChatScrollNavigation } from "./scroll-navigation";
+import { highlightDeepLinkedMessage, taskChatHashAnchor, useTaskChatScrollNavigation } from "./scroll-navigation";
 import { useTranscriptEntryFocus } from "./TranscriptEntryFocus";
 
 const PIN_THRESHOLD_PX = 48;
@@ -86,6 +86,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
   const clientWidthRef = useRef<number | null>(null);
   const scrollbarIdleTimerRef = useRef<number | null>(null);
   const scrollbarIdleDelayRef = useRef<number | null>(null);
+  const clearHighlightRef = useRef<(() => void) | null>(null);
   const [pillPhase, setPillPhase] = useState<PillPhase>("hidden");
   const previousScrollTop = useRef(0);
   const previousScrollHeight = useRef(0);
@@ -337,6 +338,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     if (scrollbarIdleTimerRef.current !== null) {
       window.clearTimeout(scrollbarIdleTimerRef.current);
     }
+    clearHighlightRef.current?.();
   }, []);
 
   useLayoutEffect(() => {
@@ -369,11 +371,23 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       (!initialPositionApplied.current || (target && el.contains(target)))) {
       const top = navigation.initialPosition(el, el.getBoundingClientRect().top, el.scrollTop, { restore: !initialPositionApplied.current });
       if (top !== null) {
+        const hashTargetId = pendingHashTarget.current;
+        const scrolledToComment = Boolean(
+          hashTargetId &&
+          hashTargetId.startsWith("comment-") &&
+          target &&
+          el.contains(target) &&
+          (!navigation.hasSavedPosition || initialPositionApplied.current),
+        );
         el.scrollTop = top;
         pinnedRef.current = isPinned();
         if (navigation.startAtTitle && !pinnedRef.current) showPill();
         rememberAnchor();
         pendingHashTarget.current = null;
+        if (scrolledToComment && target) {
+          clearHighlightRef.current?.();
+          clearHighlightRef.current = highlightDeepLinkedMessage(target);
+        }
       }
       initialPositionApplied.current = true;
     }
