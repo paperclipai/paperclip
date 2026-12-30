@@ -228,6 +228,7 @@ import {
   rememberIssueDetailLocationState,
 } from "../lib/issueDetailBreadcrumb";
 import {
+  excludeSettledIssueRuns,
   resolveIssueActiveRun,
   shouldTrackIssueActiveRun,
 } from "../lib/issueActiveRun";
@@ -1546,8 +1547,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     placeholderData:
       keepPreviousDataForSameQueryTail<LiveRunForIssue[]>(issueQueryRef),
   });
-  const resolvedLiveRuns = liveRuns ?? [];
-  const liveRunCount = resolvedLiveRuns.length;
+  const liveRunCount = liveRuns?.length ?? 0;
   const activeRunQueryEnabled =
     !!executionRunId || issueStatus === "in_progress";
   const {
@@ -1565,7 +1565,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       issueQueryRef,
     ),
   });
-  const resolvedActiveRun = useMemo(
+  const reportedActiveRun = useMemo(
     () =>
       resolveIssueActiveRun({ status: issueStatus, executionRunId }, activeRun, liveRuns),
     [activeRun, executionRunId, issueStatus, liveRuns],
@@ -1574,12 +1574,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     issueAssigneeAgentId &&
     agentMap.get(issueAssigneeAgentId)?.adapterType === "paperclip_runner",
   );
-  const liveRuntimeRun =
-    resolvedActiveRun ??
-    resolvedLiveRuns.find(
-      (run) => run.status === "running" || run.status === "queued",
-    ) ??
-    null;
+  const hasLiveRuns = liveRunCount > 0 || !!reportedActiveRun;
   // Do not briefly select queue behavior from the current assignee while the
   // authoritative active-run lookup is still loading. The active runtime owns
   // the protocol: native Paperclip turns can steer in place, while legacy
@@ -1587,7 +1582,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const runtimeSelectionKnown =
     liveRunsFetched && (!activeRunQueryEnabled || activeRunFetched);
   const hasActiveQueuedCommentNeed = Boolean(
-    liveRuntimeRun || locallyQueuedCommentRunIds.size > 0,
+    hasLiveRuns || locallyQueuedCommentRunIds.size > 0,
   );
   const queuedCommentQueueEnabled =
     runtimeSelectionKnown &&
@@ -1612,7 +1607,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       if (hasLiveConnection) {
         return hasPendingEntries ? CONNECTED_ACTIVE_RUN_REFETCH_MS : false;
       }
-      return liveRuntimeRun || hasPendingEntries ? 1000 : false;
+      return hasLiveRuns || hasPendingEntries ? 1000 : false;
     },
   });
   const [consumedQueuedCommentIds, setConsumedQueuedCommentIds] = useState<
@@ -1649,7 +1644,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     setLocalSteeringPlacements(new Map());
     setLocalInterruptPlacements(new Map());
   }, [issueId]);
-  const hasLiveRuns = liveRunCount > 0 || !!resolvedActiveRun;
   const linkedRunsKey = historyExpanded
     ? queryKeys.issues.runs(issueQueryRef)
     : recentIssueRunWindowQueryKey(issueQueryRef);
@@ -1684,6 +1678,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         ? linkedRunHistory
         : knownRecentIssueRuns(linkedRunHistory),
     [linkedRunHistory],
+  );
+  const { activeRun: resolvedActiveRun, liveRuns: resolvedLiveRuns } = useMemo(
+    () => excludeSettledIssueRuns(reportedActiveRun, liveRuns, knownRecentRuns),
+    [reportedActiveRun, liveRuns, knownRecentRuns],
   );
   const loadedRecentRunIds = useMemo(
     () => new Set(knownRecentRuns.map((run) => run.runId)),
@@ -1776,9 +1774,13 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     },
   });
 
+  const threadLiveRuns = useMemo(
+    () => welcomeRunId ? resolvedLiveRuns.filter(run => run.id !== welcomeRunId) : resolvedLiveRuns,
+    [resolvedLiveRuns, welcomeRunId],
+  );
   const interruptibleIssueRun = useMemo(
-    () => resolveInterruptibleIssueRun(resolvedActiveRun, resolvedLiveRuns),
-    [resolvedActiveRun, resolvedLiveRuns],
+    () => resolveInterruptibleIssueRun(resolvedActiveRun?.id === welcomeRunId ? null : resolvedActiveRun, threadLiveRuns),
+    [resolvedActiveRun, threadLiveRuns, welcomeRunId],
   );
   const currentRunAgent = interruptibleIssueRun ? agentMap.get(interruptibleIssueRun.agentId) : null;
   const grokWork = currentRunAgent?.adapterType === "paperclip_runner" && currentRunAgent.adapterConfig.provider === "grok_bot";
@@ -2332,8 +2334,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       return targetRunId ? [{ comment, targetRunId }] : [];
     });
     const fallbackProtocol =
-      liveRuntimeRun?.adapterType === "paperclip_runner" ||
-      (!liveRuntimeRun && assigneeUsesPaperclipRunner)
+      interruptibleIssueRun?.adapterType === "paperclip_runner" ||
+      (!interruptibleIssueRun && assigneeUsesPaperclipRunner)
         ? "paperclip_runner_v1"
         : "legacy";
     return mergePendingIssueQueuedComments({
@@ -2350,7 +2352,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     issueId,
     livePlacements,
     liveRunIds,
-    liveRuntimeRun,
+    interruptibleIssueRun,
     assigneeUsesPaperclipRunner,
     locallyQueuedCommentRunIds,
     queuedCommentQueueEnabled,
@@ -2889,8 +2891,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             }
             timelineEvents={timelineEvents}
             workModeChanges={workModeChanges}
-            liveRuns={welcomeRunId ? resolvedLiveRuns.filter(run => run.id !== welcomeRunId) : resolvedLiveRuns}
-            activeRun={welcomeRunId && resolvedActiveRun?.id === welcomeRunId ? null : resolvedActiveRun}
+            liveRuns={threadLiveRuns}
+            activeRun={interruptibleIssueRun}
             issueId={issueId}
             blockedBy={blockedBy ?? []}
             liveIssueIds={liveIssueIds}

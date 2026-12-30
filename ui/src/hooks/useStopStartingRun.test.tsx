@@ -6,7 +6,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { grokBotApi } from "@/api/grokBot";
 import { heartbeatsApi, type LiveRunForIssue } from "@/api/heartbeats";
+import { queryKeys } from "@/lib/queryKeys";
 import {
+  readIssueRunStateFromCache,
+  resolveInterruptibleIssueRun,
   STARTING_RUN_NOT_FOUND_MESSAGE,
   useStopStartingRun,
 } from "./useStopStartingRun";
@@ -31,6 +34,26 @@ function makeLiveRun(overrides: Partial<LiveRunForIssue> = {}): LiveRunForIssue 
 describe("useStopStartingRun", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("keeps a running turn ahead of queued work during a partial live refresh", () => {
+    const running = makeLiveRun({ status: "running" });
+    const queued = makeLiveRun({ id: "run-2" });
+    expect(resolveInterruptibleIssueRun(running, [queued])).toBe(running);
+    expect(resolveInterruptibleIssueRun(queued, [queued, running])).toBe(running);
+  });
+
+  it("uses the execution lock for cache actions until expanded history confirms cancellation", () => {
+    const client = new QueryClient();
+    const first = makeLiveRun();
+    const second = makeLiveRun({ id: "run-2" });
+    const issueId = "real-issue-uuid";
+    const selected = () => readIssueRunStateFromCache(client, issueId, { executionRunId: first.id }).interruptibleIssueRun;
+    client.setQueryData(queryKeys.issues.liveRuns(issueId), [second, first]);
+    expect(selected()?.id).toBe(first.id);
+    client.setQueryData(queryKeys.issues.runs(issueId), [{ runId: first.id, status: "cancelled" }]);
+    expect(selected()?.id).toBe(second.id);
+    client.clear();
   });
 
   it("ignores draft chat:<agentId> issue ids and cancels the real persisted issue id returned by resolveWritableIssueId", async () => {

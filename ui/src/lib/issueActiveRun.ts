@@ -1,5 +1,26 @@
 import type { Issue } from "@paperclipai/shared";
 import type { ActiveRunForIssue, LiveRunForIssue } from "../api/heartbeats";
+import { isTerminalRunStatus } from "./heartbeat-run-cache";
+
+// A saved terminal run can reach the board before either presence query
+// refreshes. Keep the other turns, including an active run missing from
+// live-runs until we have positive evidence that it finished.
+export function excludeSettledIssueRuns(
+  activeRun: ActiveRunForIssue | null,
+  liveRuns: LiveRunForIssue[] | undefined,
+  history: readonly { runId: string; status: string }[],
+) {
+  const runs = liveRuns ?? [];
+  if (!activeRun && !runs.length) return { activeRun, liveRuns: runs };
+  const settled = new Set<string>();
+  for (const run of history) {
+    if (isTerminalRunStatus(run.status)) settled.add(run.runId);
+  }
+  return {
+    activeRun: activeRun && settled.has(activeRun.id) ? null : activeRun,
+    liveRuns: runs.some(run => settled.has(run.id)) ? runs.filter(run => !settled.has(run.id)) : runs,
+  };
+}
 
 export function shouldTrackIssueActiveRun(
   issue: Pick<Issue, "status" | "executionRunId"> | null | undefined,

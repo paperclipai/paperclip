@@ -1,6 +1,7 @@
 import { useCallback, type MutableRefObject } from "react";
 import type { QueryClient } from "@tanstack/react-query";
 import type { Agent, Issue } from "@paperclipai/shared";
+import type { RunForIssue } from "@/api/activity";
 import { grokBotApi } from "@/api/grokBot";
 import {
   heartbeatsApi,
@@ -8,6 +9,8 @@ import {
   type LiveRunForIssue,
 } from "@/api/heartbeats";
 import { isAgentChatDraftId } from "@/lib/agent-chat-draft";
+import { excludeSettledIssueRuns } from "@/lib/issueActiveRun";
+import { knownRecentIssueRuns, recentIssueRunWindowQueryKey, type RecentIssueRunWindow } from "@/lib/issue-chat-history-queries";
 import { queryKeys } from "@/lib/queryKeys";
 
 const DEFAULT_STARTING_RUN_POLL_INTERVAL_MS = 150;
@@ -20,16 +23,28 @@ export function resolveInterruptibleIssueRun(
   activeRun: ActiveRunForIssue | null | undefined,
   liveRuns: readonly LiveRunForIssue[] | undefined,
 ) {
-  const issueLiveRun =
-    (liveRuns ?? []).find((run) => run.status === "running") ??
-    (liveRuns ?? []).find((run) => run.status === "queued") ??
-    null;
-  return (
-    issueLiveRun ??
-    (activeRun?.status === "running" || activeRun?.status === "queued"
-      ? activeRun
-      : null)
-  );
+  // live-runs is newest first. Prefer the selected turn within each
+  // status so that a new queue entry cannot take over the Stop button.
+  const selected = liveRuns?.find(run => run.id === activeRun?.id) ?? activeRun;
+  if (selected?.status === "running") return selected;
+  const running = liveRuns?.find(run => run.status === "running");
+  if (running) return running;
+  if (selected?.status === "queued") return selected;
+  // Without an execution lock, use the same agent's queue order. Positions
+  // from two different agents cannot be compared.
+  let first: LiveRunForIssue | null = null;
+  for (const run of liveRuns ?? []) {
+    if (run.status !== "queued") continue;
+    if (!first || (run.agentId === first.agentId &&
+      (run.execution?.agentQueue?.position ?? 0) < (first.execution?.agentQueue?.position ?? 0))) first = run;
+  }
+  return first;
+}
+
+function cachedRunHistory(client: QueryClient, issueId: string) {
+  const recent = knownRecentIssueRuns(client.getQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(issueId)));
+  const expanded = client.getQueryData<RunForIssue[]>(queryKeys.issues.runs(issueId));
+  return expanded?.length ? [...recent, ...expanded] : recent;
 }
 
 export function readIssueRunStateFromCache(
@@ -37,20 +52,16 @@ export function readIssueRunStateFromCache(
   issueId: string,
   issue: Pick<Issue, "executionRunId"> | null | undefined,
 ) {
-  const liveRuns = queryClient.getQueryData<LiveRunForIssue[]>(
+  const cachedLive = queryClient.getQueryData<LiveRunForIssue[]>(
     queryKeys.issues.liveRuns(issueId),
   );
-  const activeRun = queryClient.getQueryData<ActiveRunForIssue | null>(
+  const cachedActive = queryClient.getQueryData<ActiveRunForIssue | null>(
     queryKeys.issues.activeRun(issueId),
   );
-  const activeRunIsLive = Boolean(
-    activeRun && liveRuns?.some((run) => run.id === activeRun.id),
-  );
-  const activeRunMatchesIssueLock = Boolean(
-    activeRun && issue?.executionRunId && activeRun.id === issue.executionRunId,
-  );
-  const resolvedActiveRun =
-    activeRunIsLive || activeRunMatchesIssueLock ? activeRun : null;
+  const { activeRun, liveRuns } = excludeSettledIssueRuns(cachedActive ?? null, cachedLive, cachedRunHistory(queryClient, issueId));
+  const selectedId = issue?.executionRunId ?? activeRun?.id;
+  const resolvedActiveRun = liveRuns.find(run => run.id === selectedId)
+    ?? (activeRun && activeRun.id === issue?.executionRunId ? activeRun : null);
   return {
     liveRuns,
     activeRun: resolvedActiveRun,
@@ -125,10 +136,13 @@ export function useStopStartingRun({
         if (cached) return cached;
       }
       const live = await heartbeatsApi.liveRunsForIssue(targetIssueId);
-      const liveMatch = resolveInterruptibleIssueRun(null, live);
+      const { liveRuns } = excludeSettledIssueRuns(null, live, cachedRunHistory(queryClient, targetIssueId));
+      const selected = liveRuns.find(run => run.id === issue?.executionRunId);
+      const liveMatch = resolveInterruptibleIssueRun(selected, liveRuns);
       if (liveMatch) return liveMatch;
       const active = await heartbeatsApi.activeRunForIssue(targetIssueId);
-      return resolveInterruptibleIssueRun(active, live);
+      const { activeRun } = excludeSettledIssueRuns(active, undefined, cachedRunHistory(queryClient, targetIssueId));
+      return resolveInterruptibleIssueRun(activeRun, liveRuns);
     };
 
     let targetRun = await findLiveRun();
