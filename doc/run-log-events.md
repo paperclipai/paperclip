@@ -16,10 +16,12 @@ and `packages` to find its producer and payload. Payload limits are defined in
 ## Tool results in the run transcript
 
 The formatted transcript groups tool events by execution ID within a run.
-Each card stays at the position of its first event. It shows progress while
-the tool runs and the result or error when the tool finishes. Raw mode keeps
-the individual events. An ACPX tool with no output reports zero bytes. A
-tool that prints the text `null` reports four bytes.
+The full view keeps each card at its first event. When a live transcript
+exceeds its display limit, the view shows the most recently updated cards
+in update order. A card shows progress while the tool runs and the result
+or error when the tool finishes. Raw mode keeps the individual events.
+An ACPX tool with no output reports zero bytes. A tool that prints the
+text `null` reports four bytes.
 
 ## Payload storage
 

@@ -147,7 +147,6 @@ type TranscriptBlock =
     }
   | {
       type: "provider_activity";
-      executionId?: string;
       ts: string;
       family: Extract<TranscriptEntry, { kind: "provider_activity" }>["family"];
       eventType: string;
@@ -552,11 +551,47 @@ function groupToolBlocks(blocks: TranscriptBlock[]): TranscriptBlock[] {
   return grouped;
 }
 
-export function normalizeTranscript(entries: TranscriptEntry[], streaming: boolean): TranscriptBlock[] {
+type ProviderBlock = Extract<TranscriptBlock, { type: "provider_activity" }>;
+
+function toolExecutionId(block: ProviderBlock) {
+  const id = block.payload.executionId;
+  return block.family === "tool_execution" && typeof id === "string" ? id.trim() : undefined;
+}
+
+function foldToolExecutions(blocks: TranscriptBlock[], limit?: number): TranscriptBlock[] {
+  const executions = new Map<string, ProviderBlock>();
+  const folded: TranscriptBlock[] = [];
+  // A long-running tool can start outside the live window. Track recency
+  // separately so the full transcript keeps its original order.
+  const recent = limit && blocks.length > limit ? new Set<TranscriptBlock>() : undefined;
+  for (const block of blocks) {
+    if (block.type === "provider_activity") {
+      const id = toolExecutionId(block);
+      const existing = id ? executions.get(id) : undefined;
+      if (existing) {
+        if (existing.status !== "running" && block.status === "running") continue;
+        existing.eventType = block.eventType;
+        existing.status = block.status;
+        existing.payload = block.payload;
+        if (block.summary !== block.eventType && meaningfulProviderToolSummary(block.summary)) {
+          existing.summary = block.summary;
+        }
+        recent?.delete(existing);
+        recent?.add(existing);
+        continue;
+      }
+      if (id) executions.set(id, block);
+    }
+    folded.push(block);
+    recent?.add(block);
+  }
+  return recent && limit && folded.length > limit ? Array.from(recent).slice(-limit) : folded;
+}
+
+export function normalizeTranscript(entries: TranscriptEntry[], streaming: boolean, limit?: number): TranscriptBlock[] {
   const blocks: TranscriptBlock[] = [];
   const pendingToolBlocks = new Map<string, Extract<TranscriptBlock, { type: "tool" }>>();
   const pendingActivityBlocks = new Map<string, Extract<TranscriptBlock, { type: "activity" }>>();
-  const executions = new Map<string, Extract<TranscriptBlock, { type: "provider_activity" }>>();
 
   for (const entry of entries) {
     const previous = blocks[blocks.length - 1];
@@ -599,23 +634,8 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
     }
 
     if (entry.kind === "provider_activity") {
-      const executionId = entry.family === "tool_execution" && typeof entry.payload.executionId === "string"
-        ? entry.payload.executionId.trim() : undefined;
-      const existing = executionId ? executions.get(executionId) : undefined;
-      if (existing) {
-        // Keep the first position and tool identity. Only the latest frame owns the result.
-        if (existing.status !== "running" && entry.status === "running") continue;
-        existing.eventType = entry.eventType;
-        existing.status = entry.status;
-        existing.payload = entry.payload;
-        if (entry.summary !== entry.eventType && meaningfulProviderToolSummary(entry.summary)) {
-          existing.summary = entry.summary;
-        }
-        continue;
-      }
-      const block: Extract<TranscriptBlock, { type: "provider_activity" }> = {
+      blocks.push({
         type: "provider_activity",
-        executionId,
         ts: entry.ts,
         family: entry.family,
         eventType: entry.eventType,
@@ -623,9 +643,7 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
         title: entry.title,
         summary: entry.summary,
         payload: entry.payload,
-      };
-      if (executionId) executions.set(executionId, block);
-      blocks.push(block);
+      });
       continue;
     }
 
@@ -852,7 +870,7 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
     }
   }
 
-  return groupToolBlocks(groupCommandBlocks(blocks));
+  return foldToolExecutions(groupToolBlocks(groupCommandBlocks(blocks)), limit);
 }
 
 /**
@@ -886,9 +904,10 @@ function transcriptBlockIdentity(block: TranscriptBlock): string {
       return `diff_group:${block.ts}`;
     case "event":
       return `event:${block.label}:${block.ts}`;
-    case "provider_activity":
-      if (block.executionId) return `tool_execution:${block.executionId}`;
-      return `provider_activity:${block.eventType}:${block.ts}`;
+    case "provider_activity": {
+      const id = toolExecutionId(block);
+      return id ? `tool_execution:${id}` : `provider_activity:${block.eventType}:${block.ts}`;
+    }
   }
 }
 
@@ -1899,11 +1918,10 @@ export function RunTranscriptView({
   externalReferences,
 }: RunTranscriptViewProps) {
   const toolDecisionMaps = useMemo(() => buildToolDecisionMaps(toolDecisions), [toolDecisions]);
-  const blocks = useMemo(
-    () => (mode === "raw" ? [] : normalizeTranscript(entries, streaming)),
-    [entries, mode, streaming],
+  const visibleBlocks = useMemo(
+    () => (mode === "raw" ? [] : normalizeTranscript(entries, streaming, limit)),
+    [entries, mode, streaming, limit],
   );
-  const visibleBlocks = limit ? blocks.slice(-limit) : blocks;
   const keyedBlocks = useMemo(() => keyTranscriptBlocks(visibleBlocks), [visibleBlocks]);
   const visibleEntries = limit ? entries.slice(-limit) : entries;
 

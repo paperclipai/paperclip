@@ -6,25 +6,38 @@ import { parseAcpxStdoutLine } from "@paperclipai/adapter-utils/acpx-engine/ui";
 import { buildTranscript, type RunLogChunk, type TranscriptEntry } from "../../adapters";
 import type { ToolRunDecision } from "@paperclipai/shared";
 import { ThemeProvider } from "../../context/ThemeContext";
+import { LIVE_TRANSCRIPT_RENDER_LIMIT } from "../../lib/live-log-buffer";
 import { RunTranscriptView, keyTranscriptBlocks, normalizeTranscript } from "./RunTranscriptView";
 
 describe("RunTranscriptView", () => {
   it("folds interleaved provider tool updates in first-seen order without changing raw history", () => {
+    let idReads = 0;
+    const count = LIVE_TRANSCRIPT_RENDER_LIMIT + 1;
     const tool = (executionId: string, status: "running" | "failed" | "completed", output: string): TranscriptEntry => ({
       kind: "provider_activity", ts: "2026-03-12T00:00:00.000Z", family: "tool_execution",
       eventType: status === "running" ? "tool.execution.progressed" : "tool.execution.completed",
-      status, title: "Tool execution", summary: "Bash", payload: { executionId, output },
+      status, title: "Tool execution", summary: "Bash", payload: {
+        get executionId() {
+          if (++idReads > count * 24) throw new Error("Too many execution ID reads");
+          return executionId;
+        },
+        output,
+      },
     });
-    const entries = Array.from({ length: 150 }, (_, i) => tool(String(i), "running", "null"));
-    for (let i = 149; i >= 0; i--) {
+    const entries = Array.from({ length: count }, (_, i) => tool(String(i), "running", "null"));
+    for (let i = count - 1; i >= 0; i--) {
       entries.push(tool(String(i), "running", "null"), tool(String(i), i ? "completed" : "failed", String(i)));
     }
     const blocks = normalizeTranscript(entries, false);
-    expect(blocks).toHaveLength(150);
+    expect(blocks).toHaveLength(count);
+    expect(idReads).toBeGreaterThanOrEqual(entries.length);
     expect(blocks[0]).toMatchObject({ status: "failed", payload: { output: "0" } });
-    expect(blocks[149]).toMatchObject({ status: "completed", payload: { output: "149" } });
+    expect(blocks.at(-1)).toMatchObject({ status: "completed", payload: { output: String(count - 1) } });
     expect(entries[0]).toMatchObject({ status: "running", payload: { output: "null" } });
     expect(normalizeTranscript([tool("", "running", ""), tool("", "completed", "ok")], false)).toHaveLength(2);
+    const html = renderToStaticMarkup(<RunTranscriptView entries={entries} streaming limit={LIVE_TRANSCRIPT_RENDER_LIMIT} />);
+    expect(html.match(/data-provider-family="tool_execution"/g)).toHaveLength(LIVE_TRANSCRIPT_RENDER_LIMIT);
+    expect(html.includes("✕")).toBe(true);
   });
 
   it("renders provider activity semantically without dumping the payload", () => {

@@ -88,7 +88,8 @@ describe("RunTranscriptView session replay", () => {
       ...started, eventType: "tool.execution.completed", status: "completed", summary: "tool call",
       payload: { ...started.payload, progress: null },
     } as const;
-    const update = (rows: TranscriptEntry[]) => flushSync(() => root?.render(<RunTranscriptView entries={rows} streaming />));
+    const update = (rows: TranscriptEntry[], limit?: number) =>
+      flushSync(() => root?.render(<RunTranscriptView entries={rows} streaming limit={limit} />));
     update([started]);
     const button = container.querySelector("button");
     update([started, progress]);
@@ -100,10 +101,24 @@ describe("RunTranscriptView session replay", () => {
     expect(container.textContent).toContain("Bash");
     expect(container.textContent).not.toContain("Reading config");
     expect(container.querySelector("pre")?.textContent).toBe("null");
+    update([started, { ...completed, payload: { ...completed.payload, output: "", outputBytes: 0 } }]);
+    expect(container.querySelector("pre")).toBeNull();
+
     const failure = { ...completed, status: "failed" as const, payload: { ...completed.payload, output: "Permission denied" } };
     update([started, failure, progress]);
     expect(container.querySelector("pre")?.textContent).toBe("Permission denied");
     expect(container.textContent).toContain("✕");
+
+    // The first card leaves the live window, then returns on its next event.
+    const other = { ...started, summary: "Read", payload: { ...started.payload, executionId: "b" } };
+    update([started, other], 1);
+    expect(container.textContent).toContain("Read");
+    update([started, other, progress], 1);
+    expect(container.textContent).toContain("Reading config");
+    update([started, other, progress, failure], 1);
+    expect(container.querySelectorAll("button")).toHaveLength(1);
+    expect(container.textContent).toContain("Permission denied");
+
     flushSync(() => root?.render(<RunTranscriptView entries={[started, progress, completed]} mode="raw" />));
     for (const event of [started, progress, completed]) expect(container.textContent).toContain(event.eventType);
   });
