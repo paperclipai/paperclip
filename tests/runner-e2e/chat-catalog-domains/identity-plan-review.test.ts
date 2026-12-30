@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { markdownFirstLine, planReviewIdentityCases } from "./identity-plan-review.js";
+import { delegatedRunsSettled, markdownFirstLine, planReviewIdentityCases } from "./identity-plan-review.js";
 import type { IdentityObservation, Interaction } from "./identity-support.js";
 function valid(scenarioId: string): IdentityObservation {
   const review = scenarioId.endsWith("review-plan");
@@ -63,6 +63,26 @@ describe("a revision turn the repeated-call brake continued", () => {
     const unlinked = continued(); unlinked.runs[0]!.contextSnapshot = { issueId: "chat" }; expect(d.grade(unlinked).passed).toBe(false);
     const failed = continued(); failed.runs[0]!.status = "failed"; expect(d.grade(failed).passed).toBe(false);
     const missing = continued(); missing.runs.shift(); expect(d.grade(missing).passed).toBe(false);
+  });
+});
+
+describe("the delegated worker's turn", () => {
+  const brake = (id: string) => ({ nativeResult: { continuation: { idempotencyKey: `agent_tool_call_loop:${id}` } }, nativeTerminal: { runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "yielded" } });
+  function continuedWorker() {
+    const o = valid(planReviewIdentityCases[0]!.scenarioId), worker = o.runs[1]!;
+    worker.resultJson = brake(worker.id);
+    o.runs.push({ ...worker, id: "worker-successor", resultJson: {}, contextSnapshot: { issueId: "task", livenessContinuationReason: "agent_tool_call_loop", livenessContinuationSourceRunId: worker.id } });
+    return o;
+  }
+  it("settles after one worker run, or after the successor that finished it", () => {
+    expect(delegatedRunsSettled(valid(planReviewIdentityCases[0]!.scenarioId).runs, "morgan")).toBe(true);
+    expect(delegatedRunsSettled(continuedWorker().runs, "morgan")).toBe(true);
+    expect(planReviewIdentityCases[0]!.grade(continuedWorker())).toMatchObject({ passed: true });
+  });
+  it("keeps waiting without a successor, while it runs, and for an unlinked second run", () => {
+    const missing = continuedWorker(); missing.runs.pop(); expect(delegatedRunsSettled(missing.runs, "morgan")).toBe(false);
+    const running = continuedWorker(); running.runs[2]!.status = "running"; expect(delegatedRunsSettled(running.runs, "morgan")).toBe(false);
+    const unlinked = continuedWorker(); unlinked.runs[2]!.contextSnapshot = { issueId: "task" }; expect(delegatedRunsSettled(unlinked.runs, "morgan")).toBe(false);
   });
 });
 

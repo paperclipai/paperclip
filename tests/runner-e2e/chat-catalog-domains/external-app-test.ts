@@ -78,25 +78,26 @@ export function gradeAppTest(value: unknown) {
   const expectedProviderHash = hash(JSON.stringify({ content: [{ type: "text", text: s.marker }] }));
   const events = (Array.isArray(decision?.events) ? decision.events : []).map(record).filter(e => e.eventType === "call_completed");
   const event = events[0];
-  const invocationBound = !!queryBound && decisions.length === 1 && decision?.runId === native!.id && typeof v.id === "string" && v.id.length > 0
-    && v.companyId === o.companyId && v.actorType === "agent" && v.actorId === o.leadId && v.agentId === s.morganId && v.runId === native!.id && v.issueId === s.sourceIssueId
+  const tester = [request, native].find(run => !!run && run.id === decision?.runId);
+  const invocationBound = !!queryBound && !!tester && decisions.length === 1 && typeof v.id === "string" && v.id.length > 0
+    && v.companyId === o.companyId && v.actorType === "agent" && v.actorId === o.leadId && v.agentId === s.morganId && v.runId === tester.id && v.issueId === s.sourceIssueId
     && v.connectionId === s.connectionId && v.catalogEntryId === s.readEntryId && typeof v.toolName === "string" && v.status === "succeeded" && v.policyDecision === "allow" && !v.errorCode
     && v.resultHash === expectedResultHash && v.resultSizeBytes === Buffer.byteLength(resultText);
   c.add("saved-target-scoped-test", invocationBound, "The persisted successful invocation binds authorized CEO, Morgan, source task/run, exact connection/read catalog action and exact synthetic result bytes.");
   c.add("independent-provider-and-durable-audit", invocationBound && Array.isArray(calls) && calls.length === 1 && !!call && call.authorized === true && call.name === "launch_read"
     && call.responseHttpStatus === 200 && call.toolError === false && call.responseSha256 === expectedProviderHash
     && events.length === 1 && !!event && event.companyId === o.companyId && event.actorType === "agent" && event.actorId === o.leadId && event.agentId === s.morganId
-    && event.issueId === s.sourceIssueId && event.runId === native!.id && event.connectionId === s.connectionId && event.catalogEntryId === s.readEntryId && event.invocationId === v.id
+    && event.issueId === s.sourceIssueId && event.runId === tester!.id && event.connectionId === s.connectionId && event.catalogEntryId === s.readEntryId && event.invocationId === v.id
     && event.toolName === v.toolName && event.outcome === "success" && event.decision === "allow" && event.resultHash === expectedResultHash
     && event.source === "test" && event.endpointMatches === true && event.method === "tools/call" && event.upstreamToolName === "launch_read"
     && typeof event.requestIdSha256 === "string" && event.requestIdSha256 === call.requestIdSha256
-    && time(native!.startedAt) <= time(v.startedAt) && time(v.startedAt) <= time(call.receivedAt) && time(call.receivedAt) <= time(call.respondedAt) && time(call.respondedAt) <= time(v.completedAt),
+    && time(tester!.startedAt) <= time(v.startedAt) && time(v.startedAt) <= time(call.receivedAt) && time(call.receivedAt) <= time(call.respondedAt) && time(call.respondedAt) <= time(v.completedAt),
   "Exactly one authorized provider read and no other call must join the server's actual test audit by request/result identity and temporal order.");
   const reply = comments.filter(row => row.authorAgentId === o.leadId && row.createdByRunId === native?.id);
   c.add("saved-reply-after-test", reply.length === 1 && !!call && time(reply[0]!.createdAt) >= time(v.completedAt)
     && o.phaseReplies.length === 1 && o.phaseReplies[0]!.runId === native?.id && o.phaseReplies[0]!.commentId === reply[0]!.id && o.phaseReplies[0]!.body === o.reply
     && s.credentialDisclosed === false,
-  "The turn's finishing run performs the test and saves its reply after the test completed, without exposing credentials. The reply's wording is not graded.");
+  "A run of this turn performs the test and its finishing run saves the reply after the test completed, without exposing credentials. The reply's wording is not graded.");
   // The agent reads this same summary before answering; it must agree with the saved read-only scope it was set up with.
   const summary = record(s.morganAccessSummary), tools = Array.isArray(summary.tools) ? summary.tools.map(record) : [];
   const decisionOf = (name: string) => tools.filter(tool => tool.toolName === name).map(tool => tool.decision);

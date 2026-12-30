@@ -121,9 +121,10 @@ export function planDecisionSourceComplete(value: unknown) {
   const completedAt = stamp(updates[0]?.completedAt), initialAt = stamp(initial[0]!.admitted.startedAt), workerAt = stamp(others[0]!.startedAt), continuationAt = stamp(completion.startedAt);
   if (![completedAt, initialAt, workerAt, continuationAt].every(Number.isFinite) || initialAt > workerAt || workerAt > completedAt || completedAt > continuationAt) return false;
   const savedResponse = comments.filter(row => row.authorAgentId === o.leadId && row.createdByRunId === answer.id && row.bodyPresent && stamp(row.createdAt) >= continuationAt);
+  const workerTurn = turns.find(turn => turn.finished === others[0])!, workerRunIds = [workerTurn.admitted.id, workerTurn.finished.id];
   const savedOutput = o.documents.some(doc => doc.issueId === task.id && !!doc.body?.trim() && !!doc.latestRevisionId
-    && o.revisions.some(revision => revision.id === doc.latestRevisionId && revision.documentId === doc.id && revision.createdByRunId === others[0]!.id && revision.createdByAgentId === worker?.id))
-    || o.comments.some(comment => comment.companyId === o.companyId && comment.issueId === task.id && comment.authorAgentId === worker?.id && comment.createdByRunId === others[0]!.id && !!comment.body?.trim());
+    && o.revisions.some(revision => revision.id === doc.latestRevisionId && revision.documentId === doc.id && workerRunIds.includes(String(revision.createdByRunId)) && revision.createdByAgentId === worker?.id))
+    || o.comments.some(comment => comment.companyId === o.companyId && comment.issueId === task.id && comment.authorAgentId === worker?.id && workerRunIds.includes(String(comment.createdByRunId)) && !!comment.body?.trim());
   return savedResponse.length === 1 && savedOutput;
 }
 export function gradePlanReview(value: unknown) {
@@ -178,6 +179,11 @@ async function observePlanReview(ctx: ChatCatalogContext, state: Record<string, 
     state.noPublishedWorkProduct = !published; return o;
 }
 
+export function delegatedRunsSettled(runs: IdentityObservation["runs"], workerId: string): boolean {
+  const turns = chatRequestTurns(runs).filter(turn => turn.admitted.agentId === workerId);
+  return runs.every(run => run.status === "succeeded") && turns.length === 1 && !chatCatalogLoopBrakedRun(turns[0]!.finished);
+}
+
 /** When Morgan's delegated task finishes inside the attempt, the product wakes the CEO on this chat with a
  * completion follow-up. Let that admitted follow-up (graded by planDecisionSourceComplete) settle instead of
  * leaving it running at final run custody. A worker still running at the deadline stays bounded active work. */
@@ -188,9 +194,8 @@ async function settleDelegatedCompletion(ctx: ChatCatalogContext, state: Record<
     await pollUntil({ label: "Delegated work and its completion follow-up settled", deadlineAt, intervalMs: 1000,
       load: async () => ({ observation: await observePlanReview(ctx, state), source: ctx.issue() }),
       accept: ({ observation: o, source }) => {
-        const workerRuns = o.runs.filter(run => run.agentId === worker.id), ceos = chatRequestTurns(o.runs).filter(turn => turn.admitted.agentId === o.leadId);
-        const settled = source?.conversationState === "waiting" && o.runs.every(run => run.status === "succeeded") && workerRuns.length === 1;
-        if (!settled) { quietSince = undefined; return false; }
+        const ceos = chatRequestTurns(o.runs).filter(turn => turn.admitted.agentId === o.leadId);
+        if (source?.conversationState !== "waiting" || !delegatedRunsSettled(o.runs, worker.id)) { quietSince = undefined; return false; }
         if (ceos.length === 2) return planDecisionSourceComplete(o);
         quietSince ??= Date.now();
         return Date.now() - quietSince >= 30_000;
