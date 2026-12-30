@@ -16,7 +16,6 @@ const mockSidebarState = {
   isMobile: false,
 };
 
-let mockExperimentalDecChatLayout = true;
 let mockExperimentalProjectBasedChats = false;
 
 vi.mock("../api/health", () => ({
@@ -96,10 +95,6 @@ vi.mock("../hooks/useMobileVisualViewport", () => ({
 
 vi.mock("../hooks/useAgentChatEnabled", () => ({
   useAgentChatEnabled: () => ({ enabled: true }),
-}));
-
-vi.mock("@/lib/experimental-dec-chat-layout", () => ({
-  useExperimentalDecChatLayout: () => mockExperimentalDecChatLayout,
 }));
 
 vi.mock("@/lib/experimental-project-based-chats", () => ({
@@ -196,7 +191,6 @@ describe("Layout desktop Chat and Task detail top header alignment", () => {
     document.body.appendChild(container);
     mockSidebarState.isMobile = false;
     mockSidebarState.sidebarOpen = true;
-    mockExperimentalDecChatLayout = true;
     mockExperimentalProjectBasedChats = false;
   });
 
@@ -231,8 +225,7 @@ describe("Layout desktop Chat and Task detail top header alignment", () => {
     });
   }
 
-  it("places the desktop Dec chat header inside the left column beside PropertiesPanel so right-pane tabs align at the top", async () => {
-    mockExperimentalDecChatLayout = true;
+  it("places the desktop chat header inside the left column beside PropertiesPanel with top-nav switcher and omits the secondary chat sidebar", async () => {
     mockExperimentalProjectBasedChats = false;
     await act(async () => {
       renderAt("/PAP/chats/mayer");
@@ -247,6 +240,7 @@ describe("Layout desktop Chat and Task detail top header alignment", () => {
     expect(breadcrumbs).toHaveLength(1);
     expect(panel).not.toBeNull();
     expect(main).not.toBeNull();
+    expect(container.querySelector('[data-testid="agent-chat-sidebar"]')).toBeNull();
 
     const header = breadcrumbs[0]!;
     // Header is inside the left column of .app-content-row, not spanning above .app-content-row
@@ -266,35 +260,6 @@ describe("Layout desktop Chat and Task detail top header alignment", () => {
     expect(header.getAttribute("data-show-properties-toggle")).toBe("true");
     expect(header.querySelectorAll('[data-testid="agent-chat-top-nav-switcher"]')).toHaveLength(1);
     expect(header.querySelectorAll('[data-testid="agent-chat-top-nav-actions"]')).toHaveLength(1);
-  });
-
-  it("places the desktop sidebar chat header inside the left column above the agent list and conversation, beside PropertiesPanel", async () => {
-    mockExperimentalDecChatLayout = false;
-    await act(async () => {
-      renderAt("/PAP/chats/mayer");
-    });
-
-    const contentRow = container.querySelector(".app-content-row") as HTMLDivElement | null;
-    const breadcrumbs = container.querySelectorAll('[data-testid="breadcrumb-bar"]');
-    const panel = container.querySelector('[data-testid="properties-panel"]') as HTMLElement | null;
-    const sidebar = container.querySelector('[data-testid="agent-chat-sidebar"]') as HTMLElement | null;
-    const main = container.querySelector("#main-content") as HTMLElement | null;
-
-    expect(contentRow).not.toBeNull();
-    expect(breadcrumbs).toHaveLength(1);
-    expect(panel).not.toBeNull();
-    expect(sidebar).not.toBeNull();
-    expect(main).not.toBeNull();
-
-    const header = breadcrumbs[0]!;
-    const leftColumn = contentRow!.firstElementChild as HTMLElement;
-    expect(contentRow!.contains(header)).toBe(true);
-    expect(panel!.parentElement).toBe(contentRow);
-    expect(leftColumn.contains(header)).toBe(true);
-    expect(leftColumn.contains(sidebar)).toBe(true);
-    expect(leftColumn.contains(main)).toBe(true);
-    expect(header.getAttribute("data-task-detail-layout")).toBe("false");
-    expect(header.getAttribute("data-show-properties-toggle")).toBe("true");
   });
 
   it("renders a single inset header on desktop Task detail pages beside PropertiesPanel", async () => {
