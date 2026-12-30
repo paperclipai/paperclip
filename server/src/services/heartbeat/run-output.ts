@@ -7,7 +7,9 @@ import type { AdapterInvocationMeta, AdapterRuntimeEvent } from "../../adapters/
 import { redactCurrentUserText, type CurrentUserRedactionOptions } from "../../log-redaction.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { touchHeartbeatRunRuntimeStatus } from "../heartbeat-run-runtime-status.js";
+import { logger } from "../../middleware/logger.js";
 import { publishLiveEvent } from "../live-events.js";
+import type { FusedWarmExecutionStartInput } from "./runtime-selection-fast-commit.js";
 import { isRunLogStoreType, type RunLogHandle, type RunLogStore } from "../run-log-store.js";
 import { appendExcerpt, canonicalNativeRunLogVerificationForms, compactRunLogChunk, redactCanonicalNativeRunLogChunk } from "./run-log.js";
 import { createNativeRunLogExporter, nativeRunLogPrefixCursor } from "../native-runtime/native-run-log-export.js";
@@ -117,6 +119,11 @@ export async function startInvokableHeartbeatExecution(
     context: Record<string, unknown>;
     nonInvokableStatuses: ReadonlySet<string>;
     runOutput: Pick<ReturnType<typeof createHeartbeatRunOutput>, "prepareLogHandle" | "handle">;
+    alreadyPreparedLogPatch?: {
+      logStore: RunLogHandle["store"];
+      logRef: string;
+      storeIsS3: boolean;
+    } | null;
     finalizeLogHandleOnAbort: (handle: RunLogHandle) => Promise<void>;
     timeExecutionStart: <T>(work: () => Promise<T>) => Promise<T>;
   },
@@ -136,9 +143,12 @@ export async function startInvokableHeartbeatExecution(
     !nonInvokableStatuses.has(agent.status) &&
     agent.lifecycleState === "ready" &&
     typeof runOutput.prepareLogHandle === "function";
-  const preparedLogPatch = canPrepersistRunnerLog
-    ? await runOutput.prepareLogHandle(run)
-    : null;
+  const preparedLogPatch =
+    input.alreadyPreparedLogPatch !== undefined
+      ? input.alreadyPreparedLogPatch
+      : canPrepersistRunnerLog
+        ? await runOutput.prepareLogHandle(run)
+        : null;
   const agentInvokableGuardSql = preparedLogPatch
     ? sql`EXISTS (
         SELECT 1 FROM ${agents} a_gate
@@ -219,6 +229,210 @@ export async function startInvokableHeartbeatExecution(
     run: nextRun,
     runningAgent,
     handlePersistedOnRun: Boolean(preparedLogPatch && nextRun.logRef === preparedLogPatch.logRef),
+  };
+}
+
+export async function cancelAbortedUninvokableHeartbeatExecution(input: {
+  run: Run;
+  agent: typeof agents.$inferSelect;
+  settleBackgroundReads: () => Promise<void>;
+  setRunStatus: (
+    runId: string,
+    status: "cancelled",
+    patch: {
+      finishedAt: Date;
+      error: string;
+      errorCode: string;
+      resultJson?: Record<string, unknown>;
+    },
+  ) => Promise<unknown>;
+  mergeStopMetadata: (
+    agent: typeof agents.$inferSelect,
+    status: "cancelled",
+    details: {
+      resultJson: Record<string, unknown>;
+      errorCode: string;
+      errorMessage: string;
+    },
+  ) => Record<string, unknown>;
+  setWakeupStatus: (
+    wakeupRequestId: string | null,
+    status: "cancelled",
+    patch: { finishedAt: Date; error: string },
+  ) => Promise<unknown>;
+  releaseIssueExecutionAndPromote: (run: Run) => Promise<unknown>;
+}): Promise<void> {
+  const { run, agent } = input;
+  await input.settleBackgroundReads();
+  logger.warn(
+    { agentId: agent.id, runId: run.id, previousStatus: agent.status },
+    "execution-start aborted: agent not invokable",
+  );
+  const abortReason = "Cancelled: agent not invokable at execution-start";
+  const currentResultJson =
+    run.resultJson && typeof run.resultJson === "object" && !Array.isArray(run.resultJson)
+      ? (run.resultJson as Record<string, unknown>)
+      : {};
+  await input.setRunStatus(run.id, "cancelled", {
+    finishedAt: new Date(),
+    error: abortReason,
+    errorCode: "agent_not_invokable",
+    resultJson: input.mergeStopMetadata(agent, "cancelled", {
+      resultJson: currentResultJson,
+      errorCode: "agent_not_invokable",
+      errorMessage: abortReason,
+    }),
+  });
+  await input.setWakeupStatus(run.wakeupRequestId, "cancelled", {
+    finishedAt: new Date(),
+    error: abortReason,
+  });
+  await input.releaseIssueExecutionAndPromote(run);
+}
+
+export function buildFusedWarmDeferredExecutionStart(
+  db: Db,
+  input: {
+    getRun: () => Run;
+    setRun: (next: Run) => void;
+    agent: typeof agents.$inferSelect;
+    startedAt: Date;
+    sessionIdBefore: string | null;
+    getContextSnapshot: () => Record<string, unknown>;
+    fusedPreparedLogPatch: {
+      logStore: RunLogHandle["store"];
+      logRef: string;
+      storeIsS3: boolean;
+    };
+    nonInvokableStatuses: ReadonlySet<string>;
+    runOutput: ReturnType<typeof createHeartbeatRunOutput>;
+    finalizeLogHandleOnAbort: (handle: RunLogHandle) => Promise<void>;
+    timeExecutionStart: <T>(work: () => Promise<T>) => Promise<T>;
+    timeRunOutput: <T>(work: () => Promise<T>) => Promise<T>;
+    ensureWorkspaceValidatedOnce: () => Promise<void>;
+    appendRunStartedEvent: (run: Run) => Promise<void>;
+    publishPersistedRunStartedEvent: (
+      run: Run,
+      startedEventSeq: number,
+      committedAt: Date,
+    ) => Promise<void>;
+    setSettledOutput: (
+      output: Awaited<ReturnType<ReturnType<typeof createHeartbeatRunOutput>["begin"]>>,
+    ) => void;
+    abortOnNotInvokable: (abortedRun: Run) => Promise<void>;
+  },
+): {
+  fusedInput: FusedWarmExecutionStartInput;
+  timeExecutionStart: <T>(work: () => Promise<T>) => Promise<T>;
+  onFusedCommit: (info: {
+    startedEventSeq: number;
+    committedAt: Date;
+    persistedContextSnapshot: Record<string, unknown>;
+  }) => Promise<void>;
+  ensureFallbackStarted: () => Promise<boolean>;
+} {
+  const {
+    agent,
+    startedAt,
+    sessionIdBefore,
+    getContextSnapshot,
+    fusedPreparedLogPatch,
+    nonInvokableStatuses,
+    runOutput,
+  } = input;
+
+  return {
+    fusedInput: {
+      startedAt,
+      sessionIdBefore,
+      getContextSnapshot,
+      logStore: fusedPreparedLogPatch.logStore,
+      logRef: fusedPreparedLogPatch.logRef,
+      storeIsS3: fusedPreparedLogPatch.storeIsS3,
+    },
+    timeExecutionStart: input.timeExecutionStart,
+    onFusedCommit: async ({
+      startedEventSeq,
+      committedAt,
+      persistedContextSnapshot,
+    }) => {
+      const nextRun: Run = {
+        ...input.getRun(),
+        startedAt,
+        sessionIdBefore,
+        contextSnapshot: persistedContextSnapshot,
+        logStore: fusedPreparedLogPatch.logStore,
+        logRef: fusedPreparedLogPatch.logRef,
+        ...(fusedPreparedLogPatch.storeIsS3
+          ? { logBytes: null, logSha256: null }
+          : {}),
+        nextEventSeq: startedEventSeq + 1,
+        updatedAt: committedAt,
+      };
+      input.setRun(nextRun);
+      publishLiveEvent({
+        companyId: agent.companyId,
+        type: "agent.status",
+        payload: {
+          agentId: agent.id,
+          status: "running",
+          outcome: "running",
+        },
+      });
+      await input.publishPersistedRunStartedEvent(
+        nextRun,
+        startedEventSeq,
+        committedAt,
+      );
+      const output = await input.timeRunOutput(() =>
+        runOutput.begin(nextRun, { handlePersistedOnRun: true }),
+      );
+      input.setSettledOutput(output);
+    },
+    ensureFallbackStarted: async () => {
+      const fallbackStart = await startInvokableHeartbeatExecution(db, {
+        run: input.getRun(),
+        agent,
+        startedAt,
+        sessionIdBefore,
+        context: getContextSnapshot(),
+        nonInvokableStatuses,
+        runOutput,
+        alreadyPreparedLogPatch: fusedPreparedLogPatch,
+        finalizeLogHandleOnAbort: input.finalizeLogHandleOnAbort,
+        timeExecutionStart: input.timeExecutionStart,
+      });
+      input.setRun(fallbackStart.run);
+      if (!fallbackStart.runningAgent) {
+        await input.abortOnNotInvokable(fallbackStart.run);
+        return false;
+      }
+      publishLiveEvent({
+        companyId: fallbackStart.runningAgent.companyId,
+        type: "agent.status",
+        payload: {
+          agentId: fallbackStart.runningAgent.id,
+          status: fallbackStart.runningAgent.status,
+          outcome: "running",
+        },
+      });
+      const [, output] = await Promise.all([
+        input.timeExecutionStart(() =>
+          input.appendRunStartedEvent(fallbackStart.run),
+        ),
+        input.timeRunOutput(() =>
+          runOutput.begin(
+            fallbackStart.run,
+            fallbackStart.handlePersistedOnRun
+              ? { handlePersistedOnRun: true }
+              : undefined,
+          ),
+        ),
+        input.ensureWorkspaceValidatedOnce(),
+      ]);
+      input.setSettledOutput(output);
+      return true;
+    },
   };
 }
 

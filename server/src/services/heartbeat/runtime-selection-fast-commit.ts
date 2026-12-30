@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  agents,
   completionContracts,
   heartbeatRunEvents,
   heartbeatRuns,
@@ -14,6 +15,7 @@ import {
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
+import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { NATIVE_PREPARATION_FENCING_VERSION } from "../native-runtime/native-active-runs.js";
 import {
   nativeCompletionContractLockKey,
@@ -21,6 +23,24 @@ import {
 } from "../native-runtime/index.js";
 import { PROVIDER_TRACE_MAX_BYTES } from "../provider-trace-store.js";
 import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+
+export interface FusedWarmExecutionStartInput {
+  startedAt: Date;
+  sessionIdBefore: string | null;
+  getContextSnapshot: () => Record<string, unknown>;
+  logStore: string;
+  logRef: string;
+  storeIsS3: boolean;
+}
+
+export type FastWarmNativeRuntimeSelectionResult =
+  | { committed: false }
+  | {
+      committed: true;
+      startedEventSeq?: number;
+      committedAt: Date;
+      persistedContextSnapshot?: Record<string, unknown>;
+    };
 
 export interface FastWarmNativeRuntimeSelectionInput {
   companyId: string;
@@ -57,6 +77,7 @@ export interface FastWarmNativeRuntimeSelectionInput {
   providerResourceDisposition: ProviderResourceDisposition | undefined;
   nativeToolContractFingerprint: string;
   nativeResumeCheckpoint: Record<string, unknown> | null;
+  fusedExecutionStart?: FusedWarmExecutionStartInput;
 }
 
 /**
@@ -86,16 +107,31 @@ export async function tryFastCommitWarmNativeRuntimeSelection(
   db: Db,
   input: FastWarmNativeRuntimeSelectionInput,
 ): Promise<boolean> {
+  const result = await tryFastCommitWarmNativeRuntimeSelectionDetailed(db, input);
+  return result.committed;
+}
+
+export async function tryFastCommitWarmNativeRuntimeSelectionDetailed(
+  db: Db,
+  input: FastWarmNativeRuntimeSelectionInput,
+): Promise<FastWarmNativeRuntimeSelectionResult> {
   if (
     !input.prefetchedContractCandidate.needsInsert ||
     typeof (db as { execute?: unknown }).execute !== "function" ||
     (input.prefetchedContractCandidate.expectedLatestId === null) !==
       (input.prefetchedContractCandidate.expectedLatestRevision === null)
   ) {
-    return false;
+    return { committed: false };
   }
 
-  const nowIso = new Date().toISOString();
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString();
+  const fused = input.fusedExecutionStart;
+  const fusedContextSnapshot = fused ? fused.getContextSnapshot() : undefined;
+  const fusedContextJson = fusedContextSnapshot
+    ? JSON.stringify(fusedContextSnapshot)
+    : null;
+  const fusedStartedAtIso = fused ? fused.startedAt.toISOString() : null;
   const candidateRow = input.prefetchedContractCandidate.row;
   const expectedLatestId = input.prefetchedContractCandidate.expectedLatestId;
   const expectedLatestRevision =
@@ -174,9 +210,19 @@ export async function tryFastCommitWarmNativeRuntimeSelection(
   return measureRunPhase("runtime_selection.run_write", () =>
     withSingleStatementDatabaseWork(
       db,
-      async (_workConn, { statementFenceToken, getCommitNotifications }) => {
+      async (workConn, { statementFenceToken, getCommitNotifications }) => {
+        if (fused) {
+          await notifyLiveRunRecovery(workConn, {
+            companyId: input.companyId,
+            runId: input.runId,
+            agentId: input.agentId,
+          });
+        }
         const commitNotifications = getCommitNotifications();
-        const rawRows = await db.execute<{ committed: boolean }>(sql`
+        const rawRows = await db.execute<{
+          committed: boolean;
+          started_event_seq: number | string | null;
+        }>(sql`
           WITH statement_fence AS MATERIALIZED (
             SELECT pg_advisory_xact_lock(hashtextextended(${statementFenceToken}, 0)) AS fenced
           ),
@@ -194,6 +240,7 @@ export async function tryFastCommitWarmNativeRuntimeSelection(
               hr.company_id,
               hr.agent_id,
               hr.status,
+              hr.next_event_seq,
               hr.runtime_mode,
               hr.runtime_mode_resolver_version,
               hr.runtime_mode_reason,
@@ -283,6 +330,19 @@ export async function tryFastCommitWarmNativeRuntimeSelection(
                   )
               )
           ),
+          updated_agent AS (
+            UPDATE ${agents} a
+            SET
+              status = 'running',
+              updated_at = ${nowIso}::timestamptz
+            FROM eligible e
+            WHERE ${Boolean(fused)}
+              AND a.id = ${input.agentId}::uuid
+              AND a.company_id = ${input.companyId}::uuid
+              AND a.lifecycle_state = 'ready'
+              AND a.status NOT IN ('paused', 'terminated', 'pending_approval')
+            RETURNING a.id
+          ),
           inserted_contract AS (
             INSERT INTO ${completionContracts} (
               id,
@@ -318,12 +378,24 @@ export async function tryFastCommitWarmNativeRuntimeSelection(
               ${candidateCreatedAtIso}::timestamptz,
               ${candidateRow.supersedesContractId ?? null}::uuid
             FROM eligible
+            WHERE (${!fused} OR EXISTS (SELECT 1 FROM updated_agent))
             ON CONFLICT DO NOTHING
             RETURNING id
           ),
           updated_run AS (
             UPDATE ${heartbeatRuns} hr
             SET
+              ${
+                fused
+                  ? sql`started_at = ${fusedStartedAtIso}::timestamptz,
+              session_id_before = ${fused.sessionIdBefore},
+              context_snapshot = ${fusedContextJson}::jsonb,
+              log_store = ${fused.logStore},
+              log_ref = ${fused.logRef},
+              ${fused.storeIsS3 ? sql`log_bytes = NULL, log_sha256 = NULL,` : sql``}
+              next_event_seq = e.next_event_seq + 1,`
+                  : sql``
+              }
               runtime_mode = 'native',
               legacy_process_settlement = NULL,
               controller_boot_id = NULL,
@@ -381,7 +453,8 @@ export async function tryFastCommitWarmNativeRuntimeSelection(
             FROM eligible e
             WHERE hr.id = e.id
               AND EXISTS (SELECT 1 FROM inserted_contract)
-            RETURNING hr.id
+              AND (${!fused} OR EXISTS (SELECT 1 FROM updated_agent))
+            RETURNING hr.id, e.next_event_seq AS started_event_seq
           ),
           inserted_finalization AS (
             INSERT INTO ${nativeRunFinalizations} (
@@ -399,6 +472,30 @@ export async function tryFastCommitWarmNativeRuntimeSelection(
             ON CONFLICT DO NOTHING
             RETURNING run_id
           ),
+          inserted_started_event AS (
+            INSERT INTO ${heartbeatRunEvents} (
+              company_id,
+              run_id,
+              agent_id,
+              seq,
+              event_type,
+              stream,
+              level,
+              message
+            )
+            SELECT
+              ${input.companyId}::uuid,
+              ur.id,
+              ${input.agentId}::uuid,
+              ur.started_event_seq,
+              'lifecycle',
+              'system',
+              'info',
+              'run started'
+            FROM updated_run ur
+            WHERE ${Boolean(fused)}
+            RETURNING seq
+          ),
           notify_remote AS MATERIALIZED (
             SELECT pg_notify(${DATABASE_WORK_CHANNEL}, payload)
             FROM jsonb_array_elements_text(${JSON.stringify(commitNotifications)}::jsonb) AS n(payload)
@@ -406,13 +503,31 @@ export async function tryFastCommitWarmNativeRuntimeSelection(
           )
           SELECT
             EXISTS (SELECT 1 FROM updated_run) AS committed,
+            (SELECT seq FROM inserted_started_event LIMIT 1) AS started_event_seq,
             (SELECT count(*)::int FROM inserted_finalization) AS _finalizations,
             (SELECT count(*)::int FROM notify_remote) AS _notified
         `);
         const row = Array.isArray(rawRows)
           ? rawRows[0]
-          : (rawRows as { rows?: Array<{ committed: boolean }> }).rows?.[0];
-        return Boolean(row?.committed);
+          : (rawRows as {
+              rows?: Array<{
+                committed: boolean;
+                started_event_seq: number | string | null;
+              }>;
+            }).rows?.[0];
+        if (!row?.committed) {
+          return { committed: false };
+        }
+        return {
+          committed: true,
+          ...(row.started_event_seq != null
+            ? { startedEventSeq: Number(row.started_event_seq) }
+            : {}),
+          committedAt: nowDate,
+          ...(fusedContextSnapshot
+            ? { persistedContextSnapshot: fusedContextSnapshot }
+            : {}),
+        };
       },
     ),
   );

@@ -226,6 +226,7 @@ export interface HeartbeatRuntimeExecutionInput {
   control: {
     executionControl: ReturnType<typeof createAdapterExecutionControl>;
     executionPhaseContext: Parameters<typeof withAdapterExecutionPhase>[0];
+    prestartedInteractionDeniedPromise?: Promise<boolean> | null;
     dispatchResolvedInteractionContinuationWithAtomicGate: <T>(
       dispatch: (markDispatchStarted: () => void) => Promise<T>,
       gateOptions?: {
@@ -430,7 +431,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   const { nativeInstructionWorkingCopy, collectStoppedInstructions, nativeInstructionReservation, releaseInstructionCopy } = input.instructions;
   const { providerTraceCapture, nativeRunnerPreparationSpans, attestedQuestionResponseAtMs, attemptStartedAtMs, environmentAcquireStartedAtMs, environmentRealizeEndedAtMs } = input.trace;
   const { executionControl, executionPhaseContext, dispatchResolvedInteractionContinuationWithAtomicGate } = input.control;
-  let prestartedInteractionDeniedPromise: Promise<boolean> | null = null;
+  let prestartedInteractionDeniedPromise: Promise<boolean> | null =
+    input.control.prestartedInteractionDeniedPromise ?? null;
   const dispatchWithTiming = <T>(
     dispatch: (markDispatchStarted: () => void) => Promise<T>,
   ): Promise<{ dispatched: true; resultPromise: Promise<T> } | { dispatched: false }> => {
@@ -811,7 +813,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         !runOptions.nativeRestartRecovery &&
         !runOptions.nativeLeaseOwner &&
         hasAllPreEncryptedOutputSecretsInContext(context, outputSecretSources);
-      prestartedInteractionDeniedPromise = preparedRunInteractionDeliveryDenied(db, run);
+      prestartedInteractionDeniedPromise ??= preparedRunInteractionDeliveryDenied(db, run);
       prestartedInteractionDeniedPromise.catch(() => {});
       const [usageRecorderResult, mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult] = await Promise.allSettled([
         prepareUsageRecorder(),

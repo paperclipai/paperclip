@@ -90,9 +90,13 @@ import { adoptsLiveRemoteRunner } from "./heartbeat/live-runner-adoption.js";
 import { createRunLogWriterAuthority } from "./heartbeat/run-log-authority.js";
 import { watchShutdownHandoff } from "./heartbeat/shutdown-handoff.js";
 import {
+  buildFusedWarmDeferredExecutionStart,
+  cancelAbortedUninvokableHeartbeatExecution,
   createHeartbeatRunOutput,
+  isNewRunLog,
   startInvokableHeartbeatExecution,
 } from "./heartbeat/run-output.js";
+import { preparedRunInteractionDeliveryDenied } from "./agent-interaction-delivery.js";
 import { readRecoverableRunLog } from "./native-runtime/native-run-log-recovery.js";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
 import {
@@ -120,6 +124,7 @@ import {
   prepareAndSelectHeartbeatRuntime,
   prestartHeartbeatNativeRuntimeSelectionReads,
   shouldPrefetchHeartbeatPluginTaskDescription,
+  type PrestartedHeartbeatNativeSelectionReads,
 } from "./heartbeat/runtime-selection.js";
 import { createHeartbeatRunCompletion } from "./heartbeat/run-completion.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
@@ -2141,6 +2146,7 @@ export function heartbeatService(
       import("./environment-run-orchestrator.js").VerifiedEnvironmentAccessProof
     > | null;
     let warmPrestartedBudgetReservation = null as WarmPrestartedBudgetReservation | null;
+    let earlyNativeSelectionReads = null as PrestartedHeartbeatNativeSelectionReads | null;
     let wave1InstanceSettingsPromise: ReturnType<typeof instanceSettings.get> | null = null;
     const initialAttempt = await loadInitialRunAttempt({
       db,
@@ -3786,10 +3792,28 @@ export function heartbeatService(
         return timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
           run, agent, controllerLease, nativeRunnerPreparationSpans, signal: executionControl.controller.signal,
           onBeforeEnvironmentAcquire: options.onBeforeEnvironmentAcquire,
-          onWarmAttachedResumeRpc: () =>
-            warmPrestartedBudgetReservation
-              ? warmPrestartedBudgetReservation.prestart()
-              : Promise.resolve(),
+          onWarmAttachedResumeRpc: async () => {
+            if (!earlyNativeSelectionReads) {
+              earlyNativeSelectionReads = prestartHeartbeatNativeRuntimeSelectionReads(db, {
+                run,
+                agent,
+                issueRef,
+                persistedNativeExecutionInput: workspaceSelection.persistedNativeExecutionInput,
+                nativeRestartRecovery: runOptions.nativeRestartRecovery,
+                nativeLeaseOwner: runOptions.nativeLeaseOwner,
+                isDotRun: workspaceSelection.isDotRun,
+                taskResumeSessionId: preparedSession.taskResumeSessionId,
+                context,
+                executionContinuation,
+                safeWakeComments,
+                safeWakeCommentContext,
+                paperclipWakePayload,
+              });
+            }
+            if (warmPrestartedBudgetReservation) {
+              await warmPrestartedBudgetReservation.prestart();
+            }
+          },
           pendingLedgerScope,
           pendingIssueResponsibleUserId,
           prewarmedWorkspaceSourceLock: prewarmedLockForAttempt,
@@ -3893,6 +3917,8 @@ export function heartbeatService(
           await prestartedCompactionPromise?.catch(() => {});
           throw error;
         }
+        await earlyNativeSelectionReads?.settle().catch(() => {});
+        earlyNativeSelectionReads = null;
         retryWorkspaceCandidate = undefined;
         freshWorkspace = freshRetryFallback;
         ({ requestedExecutionWorkspaceMode, issueRef } = workspaceInputs());
@@ -4438,83 +4464,25 @@ export function heartbeatService(
             identityRedactor.secretSources,
           );
         }
-        const prestartedNativeSelectionReads = prestartHeartbeatNativeRuntimeSelectionReads(db, {
-          run,
-          agent,
-          issueRef,
-          persistedNativeExecutionInput,
-          nativeRestartRecovery: runOptions.nativeRestartRecovery,
-          nativeLeaseOwner: runOptions.nativeLeaseOwner,
-          isDotRun,
-          taskResumeSessionId: preparedSession.taskResumeSessionId,
-          context,
-          executionContinuation,
-          safeWakeComments,
-          safeWakeCommentContext,
-          paperclipWakePayload,
-        });
-        let runningAgent: typeof agents.$inferSelect | null = null;
-        let handlePersistedOnRun = false;
-        try {
-          ({ run, runningAgent, handlePersistedOnRun } = await startInvokableHeartbeatExecution(db, {
+        const prestartedNativeSelectionReads =
+          earlyNativeSelectionReads ??
+          prestartHeartbeatNativeRuntimeSelectionReads(db, {
             run,
             agent,
-            startedAt,
-            sessionIdBefore: runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
+            issueRef,
+            persistedNativeExecutionInput,
+            nativeRestartRecovery: runOptions.nativeRestartRecovery,
+            nativeLeaseOwner: runOptions.nativeLeaseOwner,
+            isDotRun,
+            taskResumeSessionId: preparedSession.taskResumeSessionId,
             context,
-            nonInvokableStatuses: DIRECT_NON_INVOKABLE_STATUSES,
-            runOutput,
-            finalizeLogHandleOnAbort: async (h) => {
-              await runLogStore.finalize(h);
-            },
-            timeExecutionStart: (work) => timePreparation("execution_start", work),
-          }));
-        } catch (startErr) {
-          await prestartedNativeSelectionReads.settle();
-          throw startErr;
-        }
-
-        if (!runningAgent) {
-          await prestartedNativeSelectionReads.settle();
-          logger.warn(
-            { agentId: agent.id, runId: run.id, previousStatus: agent.status },
-            "execution-start aborted: agent not invokable",
-          );
-          const abortReason =
-            "Cancelled: agent not invokable at execution-start";
-          await setRunStatus(run.id, "cancelled", {
-            finishedAt: new Date(),
-            error: abortReason,
-            errorCode: "agent_not_invokable",
-            ...(agent
-              ? {
-                  resultJson: mergeRunStopMetadataForAgent(agent, "cancelled", {
-                    resultJson: parseObject(run.resultJson),
-                    errorCode: "agent_not_invokable",
-                    errorMessage: abortReason,
-                  }),
-                }
-              : {}),
+            executionContinuation,
+            safeWakeComments,
+            safeWakeCommentContext,
+            paperclipWakePayload,
           });
-          await setWakeupStatus(run.wakeupRequestId, "cancelled", {
-            finishedAt: new Date(),
-            error: abortReason,
-          });
-          await releaseIssueExecutionAndPromote(run);
-          return;
-        }
-
-        publishLiveEvent({
-          companyId: runningAgent.companyId,
-          type: "agent.status",
-          payload: {
-            agentId: runningAgent.id,
-            status: runningAgent.status,
-            outcome: "running",
-          },
-        });
-
-        const currentRun = run;
+        const sessionIdBefore =
+          runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId;
         const adapterEnv = Object.fromEntries(
           Object.entries(parseObject(runtimeConfig.env)).filter(
             (entry): entry is [string, string] =>
@@ -4522,6 +4490,92 @@ export function heartbeatService(
           ),
         );
         const adapter = getServerAdapter(agent.adapterType);
+        const provisionalNativeResolution =
+          agent.adapterType === "paperclip_runner"
+            ? resolveHeartbeatNativeRuntimeMode({
+                persisted: run,
+                enabled: true,
+                museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
+                grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
+                duetEnabled: resolvedInstanceSettings.experimental.enableClaudeDuet === true,
+                dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
+                runtimeConfig: agent.runtimeConfig,
+                adapterConfig: agent.adapterConfig,
+                agent: {
+                  id: agent.id,
+                  companyId: agent.companyId,
+                  status: "running",
+                  adapterType: agent.adapterType,
+                },
+                issue: issueRef,
+                target: executionTarget,
+                workspaceId: persistedExecutionWorkspace?.id ?? null,
+              })
+            : null;
+        const canFuseWarmNativeExecutionStart =
+          provisionalNativeResolution?.kind === "native" &&
+          Boolean(issueRef) &&
+          !persistedNativeExecutionInput &&
+          !runOptions.nativeRestartRecovery &&
+          !runOptions.nativeLeaseOwner &&
+          !options.beforeNativeRuntimeSelection &&
+          isNewRunLog(run) &&
+          !DIRECT_NON_INVOKABLE_STATUSES.has(agent.status) &&
+          agent.lifecycleState === "ready" &&
+          typeof runOutput.prepareLogHandle === "function" &&
+          runScopedMentionedSkillKeys.length === 0 &&
+          runtimeWorkspaceWarnings.length === 0 &&
+          Object.keys(parseObject(hostExecutionWorkspaceConfig.workspaceRuntime)).length === 0;
+
+        let runningAgent: typeof agents.$inferSelect | null = null;
+        let handlePersistedOnRun = false;
+        let fusedPreparedLogPatch: Awaited<ReturnType<typeof runOutput.prepareLogHandle>> | null = null;
+        if (canFuseWarmNativeExecutionStart) {
+          fusedPreparedLogPatch = await runOutput.prepareLogHandle(run);
+        } else {
+          try {
+            ({ run, runningAgent, handlePersistedOnRun } = await startInvokableHeartbeatExecution(db, {
+              run,
+              agent,
+              startedAt,
+              sessionIdBefore,
+              context,
+              nonInvokableStatuses: DIRECT_NON_INVOKABLE_STATUSES,
+              runOutput,
+              finalizeLogHandleOnAbort: async (h) => {
+                await runLogStore.finalize(h);
+              },
+              timeExecutionStart: (work) => timePreparation("execution_start", work),
+            }));
+          } catch (startErr) {
+            await prestartedNativeSelectionReads.settle();
+            throw startErr;
+          }
+
+          if (!runningAgent) {
+            await cancelAbortedUninvokableHeartbeatExecution({
+              run,
+              agent,
+              settleBackgroundReads: () => prestartedNativeSelectionReads.settle(),
+              setRunStatus,
+              mergeStopMetadata: mergeRunStopMetadataForAgent,
+              setWakeupStatus,
+              releaseIssueExecutionAndPromote,
+            });
+            return;
+          }
+
+          publishLiveEvent({
+            companyId: runningAgent.companyId,
+            type: "agent.status",
+            payload: {
+              agentId: runningAgent.id,
+              status: runningAgent.status,
+              outcome: "running",
+            },
+          });
+        }
+
         const durableGoalControlRun =
           readNonEmptyString(context.goalControlRequestId) !== null ||
           context.resumeSessionGoalHeartbeat === true;
@@ -4549,44 +4603,32 @@ export function heartbeatService(
           throw new Error("direct_adapter_goal_controller_unavailable");
         }
         // Runtime selection is immutable once persisted so already-native runs keep their recovery path.
-        const nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
-          persisted: run,
-          enabled: true,
-          museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
-          grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
-          duetEnabled: resolvedInstanceSettings.experimental.enableClaudeDuet === true,
-          dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
-          runtimeConfig: agent.runtimeConfig,
-          adapterConfig: agent.adapterConfig,
-          agent: {
-            id: agent.id,
-            companyId: agent.companyId,
-            status: runningAgent.status,
-            adapterType: agent.adapterType,
-          },
-          issue: issueRef,
-          target: executionTarget,
-          workspaceId: persistedExecutionWorkspace?.id ?? null,
-        });
+        const nativeRuntimeResolution =
+          canFuseWarmNativeExecutionStart && provisionalNativeResolution
+            ? provisionalNativeResolution
+            : resolveHeartbeatNativeRuntimeMode({
+                persisted: run,
+                enabled: true,
+                museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
+                grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
+                duetEnabled: resolvedInstanceSettings.experimental.enableClaudeDuet === true,
+                dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
+                runtimeConfig: agent.runtimeConfig,
+                adapterConfig: agent.adapterConfig,
+                agent: {
+                  id: agent.id,
+                  companyId: agent.companyId,
+                  status: runningAgent?.status ?? "running",
+                  adapterType: agent.adapterType,
+                },
+                issue: issueRef,
+                target: executionTarget,
+                workspaceId: persistedExecutionWorkspace?.id ?? null,
+              });
         const hasInstructionFilesystem = nativeRuntimeResolution.kind !== "native"
           ? adapter.supportsInstructionsBundle === true
           : nativeRuntimeHasInstructionFilesystem(nativeRuntimeResolution.profile.backend);
-        const runStartedEventPromise = timePreparation("execution_start", () =>
-          appendRunEvent(currentRun, {
-            eventType: "lifecycle",
-            stream: "system",
-            level: "info",
-            message: "run started",
-          }),
-        );
-        runStartedEventPromise.catch(() => {});
-        const runOutputAndWorkspacePromise = Promise.allSettled([
-          timePreparation("run_output", () =>
-            runOutput.begin(
-              currentRun,
-              handlePersistedOnRun ? { handlePersistedOnRun: true } : undefined,
-            ),
-          ),
+        const validateAdapterWorkspace = () =>
           timePreparation("workspace_validation", () => assertGitSensitiveAdapterWorkspaceValid({
             adapterType: agent.adapterType,
             agentId: agent.id,
@@ -4604,17 +4646,47 @@ export function heartbeatService(
             executionTarget,
             environmentDriver: selectedEnvironment?.driver ?? "provider_api",
             leaseMetadata: activeEnvironmentLease?.lease.metadata ?? {},
-          })),
-        ]);
-        const runStartWavePromise = Promise.allSettled([
-          runStartedEventPromise,
-          runOutputAndWorkspacePromise,
-        ]);
+          }));
+
         let settledRunStartOutput: Awaited<ReturnType<typeof runOutput.begin>> | null = null;
+        let runStartedEventPromise: Promise<void> = Promise.resolve();
+        let runOutputAndWorkspacePromise: Promise<
+          [
+            PromiseSettledResult<Awaited<ReturnType<typeof runOutput.begin>>>,
+            PromiseSettledResult<void>,
+          ]
+        > | null = null;
+        let runStartWavePromise: Promise<unknown> = Promise.resolve();
+        if (!canFuseWarmNativeExecutionStart) {
+          const currentRun = run;
+          runStartedEventPromise = timePreparation("execution_start", () =>
+            appendRunEvent(currentRun, {
+              eventType: "lifecycle",
+              stream: "system",
+              level: "info",
+              message: "run started",
+            }),
+          );
+          runStartedEventPromise.catch(() => {});
+          runOutputAndWorkspacePromise = Promise.allSettled([
+            timePreparation("run_output", () =>
+              runOutput.begin(
+                currentRun,
+                handlePersistedOnRun ? { handlePersistedOnRun: true } : undefined,
+              ),
+            ),
+            validateAdapterWorkspace(),
+          ]);
+          runStartWavePromise = Promise.allSettled([
+            runStartedEventPromise,
+            runOutputAndWorkspacePromise,
+          ]);
+        }
         let runOutputReadyPromise: Promise<Awaited<ReturnType<typeof runOutput.begin>>> | null = null;
         const ensureRunOutputAndValidationReady = () =>
           (runOutputReadyPromise ??= (async () => {
-            const [runOutputBeginResult, workspaceValidationResult] = await runOutputAndWorkspacePromise;
+            if (settledRunStartOutput) return settledRunStartOutput;
+            const [runOutputBeginResult, workspaceValidationResult] = await runOutputAndWorkspacePromise!;
             if (runOutputBeginResult.status === "rejected") throw runOutputBeginResult.reason;
             const output = runOutputBeginResult.value;
             if (runScopedMentionedSkillKeys.length > 0) {
@@ -4634,6 +4706,9 @@ export function heartbeatService(
         let runStartFinalizedPromise: Promise<Awaited<ReturnType<typeof runOutput.begin>>> | null = null;
         const ensureRunStartReady = () =>
           (runStartFinalizedPromise ??= (async () => {
+            if (settledRunStartOutput && canFuseWarmNativeExecutionStart) {
+              return settledRunStartOutput;
+            }
             const [output, eventSettled] = await Promise.all([
               ensureRunOutputAndValidationReady(),
               runStartedEventPromise.then(
@@ -4649,10 +4724,18 @@ export function heartbeatService(
           runScopedMentionedSkillKeys.length === 0 &&
           runtimeWorkspaceWarnings.length === 0 &&
           Object.keys(parseObject(hostExecutionWorkspaceConfig.workspaceRuntime)).length === 0;
+        let prestartedInteractionDeniedPromise: Promise<boolean> | null =
+          nativeRuntimeResolution.kind === "native"
+            ? preparedRunInteractionDeliveryDenied(db, {
+                ...run,
+                contextSnapshot: context,
+              })
+            : null;
+        prestartedInteractionDeniedPromise?.catch(() => {});
         const runRuntimeSelection = (
           overrides: Pick<
             Parameters<typeof prepareAndSelectHeartbeatRuntime>[1],
-            "onAdapterEvent" | "beforeRuntimeSelectionCommit" | "afterRuntimeSelectionCommit"
+            "onAdapterEvent" | "beforeRuntimeSelectionCommit" | "afterRuntimeSelectionCommit" | "deferredExecutionStart"
           >,
         ) =>
           prepareAndSelectHeartbeatRuntime(db, {
@@ -4738,7 +4821,90 @@ export function heartbeatService(
           });
         let runtimeServices: Awaited<ReturnType<typeof startHeartbeatRuntimeServices>>;
         let runtimeSelection: Awaited<ReturnType<typeof prepareAndSelectHeartbeatRuntime>>;
-        if (canOverlapRunStartWithRuntimeSelection) {
+        if (canFuseWarmNativeExecutionStart && fusedPreparedLogPatch) {
+          let workspaceValidatedPromise: Promise<void> | null = null;
+          const ensureWorkspaceValidatedOnce = () =>
+            (workspaceValidatedPromise ??= validateAdapterWorkspace());
+          try {
+            runtimeSelection = await runRuntimeSelection({
+              beforeRuntimeSelectionCommit: async () => {
+                await ensureWorkspaceValidatedOnce();
+              },
+              deferredExecutionStart: buildFusedWarmDeferredExecutionStart(db, {
+                getRun: () => run,
+                setRun: (next) => {
+                  run = next;
+                },
+                agent,
+                startedAt,
+                sessionIdBefore,
+                getContextSnapshot: () => context,
+                fusedPreparedLogPatch,
+                nonInvokableStatuses: DIRECT_NON_INVOKABLE_STATUSES,
+                runOutput,
+                finalizeLogHandleOnAbort: async (h) => {
+                  await runLogStore.finalize(h);
+                },
+                timeExecutionStart: (work) => timePreparation("execution_start", work),
+                timeRunOutput: (work) => timePreparation("run_output", work),
+                ensureWorkspaceValidatedOnce,
+                appendRunStartedEvent: (r) =>
+                  appendRunEvent(r, {
+                    eventType: "lifecycle",
+                    stream: "system",
+                    level: "info",
+                    message: "run started",
+                  }),
+                publishPersistedRunStartedEvent: (r, seq, at) =>
+                  runLifecycle.publishAlreadyPersistedRunEvent(
+                    r,
+                    {
+                      eventType: "lifecycle",
+                      stream: "system",
+                      level: "info",
+                      message: "run started",
+                    },
+                    seq,
+                    at,
+                  ),
+                setSettledOutput: (output) => {
+                  settledRunStartOutput = output;
+                },
+                abortOnNotInvokable: async (abortedRun) => {
+                  await prestartedInteractionDeniedPromise?.catch(() => {});
+                  prestartedInteractionDeniedPromise = null;
+                  await cancelAbortedUninvokableHeartbeatExecution({
+                    run: abortedRun,
+                    agent,
+                    settleBackgroundReads: () => prestartedNativeSelectionReads.settle(),
+                    setRunStatus,
+                    mergeStopMetadata: mergeRunStopMetadataForAgent,
+                    setWakeupStatus,
+                    releaseIssueExecutionAndPromote,
+                  });
+                },
+              }),
+              onAdapterEvent: async (event) => {
+                return settledRunStartOutput!.onAdapterEvent(event);
+              },
+            });
+          } catch (error) {
+            await prestartedInteractionDeniedPromise?.catch(() => {});
+            prestartedInteractionDeniedPromise = null;
+            if (!settledRunStartOutput && runOutput.handle) {
+              await runLogStore.finalize(runOutput.handle).catch(() => {});
+            }
+            throw error;
+          }
+          if (!runtimeSelection.selected) {
+            await prestartedInteractionDeniedPromise?.catch(() => {});
+            return;
+          }
+          runtimeServices = await timePreparation("runtime_services", () => startHeartbeatRuntimeServices(db, {
+            run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog: settledRunStartOutput!.onLog,
+            persistedExecutionWorkspace, hostExecutionWorkspaceConfig, skipHostProvision, adapterEnv, workspaceOperationRecorder,
+          }));
+        } else if (canOverlapRunStartWithRuntimeSelection) {
           try {
             runtimeSelection = await runRuntimeSelection({
               beforeRuntimeSelectionCommit: async () => {
@@ -4753,7 +4919,10 @@ export function heartbeatService(
               },
             });
           } catch (error) {
-            await runStartWavePromise;
+            await Promise.allSettled([
+              runStartWavePromise,
+              ...(prestartedInteractionDeniedPromise ? [prestartedInteractionDeniedPromise] : []),
+            ]);
             throw error;
           }
           const readyOutput = await ensureRunStartReady();
@@ -4767,13 +4936,21 @@ export function heartbeatService(
             run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog: readyOutput.onLog,
             persistedExecutionWorkspace, hostExecutionWorkspaceConfig, skipHostProvision, adapterEnv, workspaceOperationRecorder,
           }));
-          runtimeSelection = await runRuntimeSelection({
-            onAdapterEvent: readyOutput.onAdapterEvent,
-          });
+          try {
+            runtimeSelection = await runRuntimeSelection({
+              onAdapterEvent: readyOutput.onAdapterEvent,
+            });
+          } catch (error) {
+            await prestartedInteractionDeniedPromise?.catch(() => {});
+            throw error;
+          }
         }
         const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onAdapterEventBatch } =
           settledRunStartOutput!;
-        if (!runtimeSelection.selected) return;
+        if (!runtimeSelection.selected) {
+          await prestartedInteractionDeniedPromise?.catch(() => {});
+          return;
+        }
         const {
           nativeExecution,
           nativeRunnerInstanceId,
@@ -4870,6 +5047,7 @@ export function heartbeatService(
           control: {
             executionControl,
             executionPhaseContext,
+            prestartedInteractionDeniedPromise,
             dispatchResolvedInteractionContinuationWithAtomicGate,
           },
           output: {
@@ -5325,6 +5503,7 @@ export function heartbeatService(
       if (cloudTrialRuntimeCleanup) await cloudTrialRuntimeCleanup().catch(() => logger.warn({ runId: run.id }, "Cloud trial inference proxy cleanup failed"));
       await earlyWarmAiAndAccessPrefetch?.dispose();
       await earlyWarmFingerprintPrefetch?.drain();
+      await earlyNativeSelectionReads?.settle().catch(() => undefined);
       await warmPrestartedBudgetReservation
         ?.releaseIfUnconsumed({
           handedOff:

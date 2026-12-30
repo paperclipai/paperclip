@@ -1059,6 +1059,9 @@ async function prepareHeartbeatWorkspaceLocked(
     ...(verifiedAccessProof ? { verifiedAccessProof } : {}),
     censorUsernameInLogs: resolvedInstanceSettings.general.censorUsernameInLogs,
     ...(input.deferEnvironmentActivityLogToRunSettlement ? { deferActivityLog: true } : {}),
+    ...(input.onWarmAttachedResumeRpc
+      ? { onWarmAttachedResumeRpc: input.onWarmAttachedResumeRpc }
+      : {}),
     ...(priorVerificationLease && persistedExecutionWorkspace && persistedExecutionWorkspace.id !== refusedWorkspaceId
       ? { replacementWorkspaceCreation: persistedExecutionWorkspace.id } : {}),
     executionWorkspaceSettings: environmentExecutionWorkspaceSettings,
@@ -2410,12 +2413,7 @@ async function prepareHeartbeatWorkspaceLocked(
         ),
         deferActivityLog: true,
         ...(canRelyOnFastRotateControllerFence
-          ? {
-              onBeforeSlowAcquire: () => controllerLease.assertOwned(),
-              ...(input.onWarmAttachedResumeRpc
-                ? { onWarmAttachedResumeRpc: input.onWarmAttachedResumeRpc }
-                : {}),
-            }
+          ? { onBeforeSlowAcquire: () => controllerLease.assertOwned() }
           : {}),
         ...(pluginRecovery ? { reattachRemoteLease: pluginRecovery } : sandboxRecovery && (recoveryWorkspace || remoteRecoveryLocation) ? { reattachRemoteLease: {
           leaseId: (remoteRecoveryLocation ?? recoveryWorkspace)!.leaseId,

@@ -5387,6 +5387,7 @@ export function environmentRuntimeService(
        */
       assertCompanyBinding?: boolean;
       onBeforeSlowAcquire?: () => Promise<void>;
+      onWarmAttachedResumeRpc?: () => Promise<void>;
     }): Promise<EnvironmentRuntimeLeaseRecord> {
       if (input.environment.status !== "active") {
         throw new Error(`Environment "${input.environment.name}" is not active.`);
@@ -5419,6 +5420,7 @@ export function environmentRuntimeService(
         requestedExpiresAt: input.requestedExpiresAt ?? null,
         assertCompanyBinding: input.assertCompanyBinding,
         ...(input.onBeforeSlowAcquire ? { onBeforeSlowAcquire: input.onBeforeSlowAcquire } : {}),
+        ...(input.onWarmAttachedResumeRpc ? { onWarmAttachedResumeRpc: input.onWarmAttachedResumeRpc } : {}),
         ...(input.warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs } : {}),
         ...(input.runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs: input.runnerReconnectGraceMs } : {}),
       });

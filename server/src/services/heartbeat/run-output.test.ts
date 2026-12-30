@@ -9,7 +9,12 @@ import type { Db, heartbeatRuns } from "@paperclipai/db";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDurableRunLogStore } from "../run-log-store.js";
 import type { StorageProvider } from "../../storage/types.js";
-import { createHeartbeatRunOutput, isNewRunLog, startInvokableHeartbeatExecution } from "./run-output.js";
+import {
+  buildFusedWarmDeferredExecutionStart,
+  createHeartbeatRunOutput,
+  isNewRunLog,
+  startInvokableHeartbeatExecution,
+} from "./run-output.js";
 import { createAgentIdentityRedactor, secretEnvironmentValues } from "../agent-identity-redaction.js";
 import { formatNativeRunLogEvent } from "../native-runtime/native-run-log-export.js";
 import { generateKeyPairSync } from "node:crypto";
@@ -687,5 +692,116 @@ describe("secret-bound environment values in local run output", () => {
     expect(runWrites).toBe(2);
     expect(freshOutcome.run.logStore).toBeNull();
     expect(freshOutcome.run.logRef).toBeNull();
+  });
+
+  it("publishes fused run start without extra DB writes and falls back cleanly on paused agent without emitting run started", async () => {
+    let currentRun = { ...newRunRow, id: "run-fused-1" } as Run;
+    const publishedStarted = vi.fn(async () => undefined);
+    const appendStarted = vi.fn(async () => undefined);
+    const abortNotInvokable = vi.fn(async () => undefined);
+    const finalizeAbort = vi.fn(async () => undefined);
+    const settledOutputs: unknown[] = [];
+    const fakeOutputHandle = { store: "local_file" as const, logRef: "co-1/ag-1/run-fused-1.ndjson" };
+    const fakeRunOutput = {
+      handle: fakeOutputHandle,
+      begin: vi.fn(async () => ({ onLog: vi.fn() })),
+    } as never;
+    const startedAt = new Date("2099-01-01T00:00:00.000Z");
+    const committedAt = new Date("2099-01-01T00:00:01.000Z");
+
+    const fusedStarter = buildFusedWarmDeferredExecutionStart({} as Db, {
+      getRun: () => currentRun,
+      setRun: (next) => {
+        currentRun = next;
+      },
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        adapterType: "paperclip_runner",
+        status: "idle",
+        lifecycleState: "ready",
+      } as never,
+      startedAt,
+      sessionIdBefore: "sess-prev",
+      getContextSnapshot: () => ({ issueId: "iss-1" }),
+      fusedPreparedLogPatch: {
+        logStore: "local_file",
+        logRef: fakeOutputHandle.logRef,
+        storeIsS3: false,
+      },
+      nonInvokableStatuses: new Set(["paused", "terminated", "pending_approval"]),
+      runOutput: fakeRunOutput,
+      finalizeLogHandleOnAbort: finalizeAbort,
+      timeExecutionStart: (work) => work(),
+      timeRunOutput: (work) => work(),
+      ensureWorkspaceValidatedOnce: async () => undefined,
+      appendRunStartedEvent: appendStarted,
+      publishPersistedRunStartedEvent: publishedStarted,
+      setSettledOutput: (output) => {
+        settledOutputs.push(output);
+      },
+      abortOnNotInvokable: abortNotInvokable,
+    });
+
+    await fusedStarter.onFusedCommit({
+      startedEventSeq: 1,
+      committedAt,
+      persistedContextSnapshot: { issueId: "iss-1" },
+    });
+    expect(currentRun.logRef).toBe(fakeOutputHandle.logRef);
+    expect(currentRun.nextEventSeq).toBe(2);
+    expect(publishedStarted).toHaveBeenCalledOnce();
+    expect(appendStarted).not.toHaveBeenCalled();
+    expect(settledOutputs).toHaveLength(1);
+
+    // Paused fallback path: ensureFallbackStarted aborts without emitting run started or calling runOutput.begin
+    let pausedRun = { ...newRunRow, id: "run-fused-paused" } as Run;
+    const pausedDb = {
+      update: () => ({
+        set: (values: Record<string, unknown>) => ({
+          where: () => ({
+            returning: async () => ("startedAt" in values ? [pausedRun] : []),
+          }),
+        }),
+      }),
+    } as unknown as Db;
+    const pausedStarter = buildFusedWarmDeferredExecutionStart(pausedDb, {
+      getRun: () => pausedRun,
+      setRun: (next) => {
+        pausedRun = next;
+      },
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        adapterType: "paperclip_runner",
+        status: "idle",
+        lifecycleState: "ready",
+      } as never,
+      startedAt,
+      sessionIdBefore: null,
+      getContextSnapshot: () => ({}),
+      fusedPreparedLogPatch: {
+        logStore: "local_file",
+        logRef: "co-1/ag-1/run-fused-paused.ndjson",
+        storeIsS3: false,
+      },
+      nonInvokableStatuses: new Set(["paused", "terminated", "pending_approval"]),
+      runOutput: fakeRunOutput,
+      finalizeLogHandleOnAbort: finalizeAbort,
+      timeExecutionStart: (work) => work(),
+      timeRunOutput: (work) => work(),
+      ensureWorkspaceValidatedOnce: async () => undefined,
+      appendRunStartedEvent: appendStarted,
+      publishPersistedRunStartedEvent: publishedStarted,
+      setSettledOutput: (output) => {
+        settledOutputs.push(output);
+      },
+      abortOnNotInvokable: abortNotInvokable,
+    });
+    expect(await pausedStarter.ensureFallbackStarted()).toBe(false);
+    expect(finalizeAbort).toHaveBeenCalledOnce();
+    expect(abortNotInvokable).toHaveBeenCalledOnce();
+    expect(appendStarted).not.toHaveBeenCalled();
+    expect(pausedRun.logRef).toBeNull();
   });
 });
