@@ -291,3 +291,96 @@ export function telegramIgnoresInboundMessage(message: { id: string; raw: unknow
     isTelegramMigrationRaw(message.raw) ||
     isTelegramServiceMessageRaw(message.raw);
 }
+
+type TelegramEntity = {
+  type?: unknown;
+  offset?: unknown;
+  length?: unknown;
+};
+
+function telegramMentionEntities(raw: unknown): string[] | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as {
+    text?: unknown;
+    caption?: unknown;
+    entities?: unknown;
+    caption_entities?: unknown;
+  };
+  const pairs: Array<[string, TelegramEntity[]]> = [];
+  if (typeof record.text === "string" && Array.isArray(record.entities)) {
+    pairs.push([record.text, record.entities as TelegramEntity[]]);
+  }
+  if (typeof record.caption === "string" && Array.isArray(record.caption_entities)) {
+    pairs.push([record.caption, record.caption_entities as TelegramEntity[]]);
+  }
+  if (pairs.length === 0) return null;
+  const mentions: string[] = [];
+  for (const [text, entities] of pairs) {
+    for (const entity of entities) {
+      if (
+        entity?.type === "mention" &&
+        typeof entity.offset === "number" &&
+        typeof entity.length === "number" &&
+        entity.offset >= 0 &&
+        entity.length > 1
+      ) {
+        const slice = text.slice(entity.offset, entity.offset + entity.length);
+        if (slice.startsWith("@")) {
+          mentions.push(slice.slice(1).toLowerCase());
+        }
+      }
+    }
+  }
+  return mentions.length > 0 ? mentions : null;
+}
+
+function isTelegramReplyToThisBot(
+  raw: unknown,
+  botExternalId: string | null | undefined,
+  botUsername: string,
+): boolean {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const reply = (raw as { reply_to_message?: unknown }).reply_to_message;
+  if (!reply || typeof reply !== "object" || Array.isArray(reply)) return false;
+  const from = (reply as { from?: unknown }).from;
+  if (!from || typeof from !== "object" || Array.isArray(from)) return false;
+  const sender = from as { id?: unknown; is_bot?: unknown; username?: unknown };
+  if (sender.is_bot !== true) return false;
+  if (botExternalId && sender.id !== undefined && String(sender.id) === botExternalId) {
+    return true;
+  }
+  if (typeof sender.username === "string" && sender.username.replace(/^@/, "").toLowerCase() === botUsername) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Determines whether a Telegram group message explicitly `@mentions` this bot.
+ * Returns `true` when `@<botUsername>` (case-insensitive) is mentioned or the
+ * message replies directly to this bot, `false` when another `@username` is
+ * mentioned instead of this bot, and `null` when mention detection should defer
+ * to the adapter's existing trigger/isMention classification.
+ */
+export function telegramMessageMentionedBot(
+  endpoint: { botUsername?: string | null; botExternalId?: string | null },
+  trigger: string,
+  message: { text?: string; raw?: unknown },
+): boolean | null {
+  if (trigger === "direct_message") return null;
+  const cleanBot = endpoint.botUsername?.replace(/^@/, "").trim().toLowerCase();
+  if (!cleanBot) return null;
+  if (isTelegramReplyToThisBot(message.raw, endpoint.botExternalId, cleanBot)) {
+    return true;
+  }
+  const entityMentions = telegramMentionEntities(message.raw);
+  if (entityMentions) {
+    return entityMentions.includes(cleanBot);
+  }
+  const text = typeof message.text === "string" ? message.text : "";
+  if (!text) return null;
+  const matches = [...text.matchAll(/(?:^|[^a-zA-Z0-9_])@([a-zA-Z0-9_]+)(?=$|[^a-zA-Z0-9_])/g)]
+    .map((m) => m[1]!.toLowerCase());
+  if (matches.length === 0) return null;
+  return matches.includes(cleanBot);
+}

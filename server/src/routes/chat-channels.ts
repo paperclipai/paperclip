@@ -4,7 +4,7 @@ import { chatCredentialRotationId, connectionIntentService, savedChatSetupPath }
 import { companies } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { requiredConnectionUserAction, filterConnectionManagementRows, connectionManagementGuard, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
-import { slackTestMessageSchema, slackRegistrationSchema, slackSetupActionSchema, slackManagedProvisionSchema } from "@paperclipai/shared";
+import { slackTestMessageSchema, slackRegistrationSchema, slackSetupActionSchema, slackManagedProvisionSchema, telegramTestMessageSchema } from "@paperclipai/shared";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
 import { classifyServerConnectionError, emitConnectionError } from "../services/connector-telemetry.js";
 import {
@@ -349,6 +349,22 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     res.json(await service.sendSlackTestMessage(endpointId(req), slackActor(req), req.body));
+  });
+  router.post("/chat-endpoints/:endpointId/telegram/test-message", managementGuard("connections:test", "POST /chat-endpoints/:endpointId/telegram/test-message"), validate(telegramTestMessageSchema), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
+    if (!(await assertEndpointManagementAccess(req, res))) return;
+    res.set("Cache-Control", "no-store");
+    const actorUserId = req.actor.type === "board" ? req.actor.userId : null;
+    if (!actorUserId) {
+      throw forbidden("A signed-in Paperclip user is required");
+    }
+    res.json(await service.sendTelegramTestMessage(endpointId(req), { userId: actorUserId }, req.body));
+  });
+  router.post("/chat-endpoints/:endpointId/telegram/sync-avatar", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/telegram/sync-avatar"), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
+    if (!(await assertEndpointManagementAccess(req, res))) return;
+    res.set("Cache-Control", "no-store");
+    res.json(await service.syncTelegramAvatar(endpointId(req)));
   });
   router.post("/chat-endpoints/:endpointId/slack/registration", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/slack/registration"), validate(slackRegistrationSchema), async (req, res) => {
     assertSupportSessionMayMintCredentials(req.actor);

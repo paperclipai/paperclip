@@ -1,5 +1,8 @@
 import { useState } from "react";
-import { Check, Copy } from "lucide-react";
+import { useMutation } from "@tanstack/react-query";
+import { Check, Copy, Loader2, Send } from "lucide-react";
+import { chatEndpointsApi } from "@/api/chatEndpoints";
+import { describeError } from "@/api/errors";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -14,12 +17,64 @@ import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { telegramBotLink } from "./setup-state";
 
+export function TelegramTestMessageButton({
+  endpointId,
+}: {
+  endpointId: string;
+}) {
+  const [requestId, setRequestId] = useState(() => crypto.randomUUID());
+  const send = useMutation({
+    mutationFn: () =>
+      chatEndpointsApi.sendTelegramTestMessage(endpointId, { requestId }),
+  });
+  const sent = send.data?.status === "sent";
+  const reset = () => {
+    setRequestId(crypto.randomUUID());
+    send.reset();
+  };
+
+  return (
+    <div className="space-y-2">
+      <Button
+        variant="outline"
+        disabled={send.isPending || sent}
+        onClick={() => send.mutate()}
+      >
+        {send.isPending ? (
+          <Loader2 className="size-4 animate-spin" />
+        ) : sent ? (
+          <Check className="size-4" />
+        ) : (
+          <Send className="size-4" />
+        )}
+        {send.isPending
+          ? "Sending…"
+          : sent
+            ? "Test message sent"
+            : "Send me a test message"}
+      </Button>
+      {send.error && (
+        <div role="alert" className="max-w-md text-sm text-destructive">
+          {describeError(send.error).body}{" "}
+          <button type="button" className="underline" onClick={reset}>
+            Dismiss
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function TelegramSettingsSection({
+  endpointId,
   botUsername,
   telegramTransport,
+  canReadAllGroupMessages,
 }: {
+  endpointId?: string;
   botUsername: string | null | undefined;
   telegramTransport?: string | null;
+  canReadAllGroupMessages?: boolean | null;
 }) {
   const { pushToast } = useToast();
   const [linkCopied, setLinkCopied] = useState(false);
@@ -88,14 +143,33 @@ export function TelegramSettingsSection({
           </Button>
         </div>
         <p className="text-xs text-muted-foreground">
-          Telegram&apos;s default privacy mode does not deliver ordinary
-          mentions in groups. Start or continue group work with{" "}
-          <code className="font-mono">/task@{cleanUsername}</code> or reply
-          directly to a bot message.
+          {canReadAllGroupMessages ? (
+            <>
+              Group Privacy is disabled for this bot, so{" "}
+              <code className="font-mono">@{cleanUsername}</code> mentions work
+              directly in groups alongside{" "}
+              <code className="font-mono">/task@{cleanUsername}</code> and
+              replies to bot messages.
+            </>
+          ) : (
+            <>
+              Telegram&apos;s default privacy mode does not deliver ordinary
+              mentions in groups. Start or continue group work with{" "}
+              <code className="font-mono">/task@{cleanUsername}</code> or
+              reply directly to a bot message, or disable Group Privacy in
+              @BotFather (or make the bot a group admin) to use{" "}
+              <code className="font-mono">@{cleanUsername}</code> mentions.
+            </>
+          )}
           {telegramTransport === "long_polling"
             ? " Connected via local long-polling."
             : ""}
         </p>
+        {endpointId && (
+          <div className="border-t border-border pt-3">
+            <TelegramTestMessageButton endpointId={endpointId} />
+          </div>
+        )}
       </div>
     </div>
   );

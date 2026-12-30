@@ -674,6 +674,10 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
           },
           { command: "status", description: "Show the active Paperclip task" },
           {
+            command: "stop",
+            description: "Stop the active agent run",
+          },
+          {
             command: "new",
             description: "Start a new task after the current one",
           },
