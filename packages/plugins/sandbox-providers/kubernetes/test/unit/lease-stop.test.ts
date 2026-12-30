@@ -1,4 +1,7 @@
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it, expect, vi } from "vitest";
 import type { KubeClients } from "../../src/kube-client.js";
 import {
@@ -31,6 +34,43 @@ function clientsFor(cr: Record<string, unknown> | Error) {
 }
 
 const input = (exec: ReturnType<typeof vi.fn>) => ({ namespace: "ns", name: "pc-abc", exec: exec as never, now: () => NOW });
+
+const PID_NAMESPACE_COMMANDS = [
+  ["unshare", "--user", "--map-root-user", "--pid", "--fork", "--kill-child", "--mount-proc"],
+  ["sudo", "-n", "unshare", "--pid", "--fork", "--kill-child", "--mount-proc"],
+];
+
+function findPidNamespaceCommand(): string[] | undefined {
+  if (process.platform !== "linux") return undefined;
+  return PID_NAMESPACE_COMMANDS.find(([command, ...args]) => {
+    const probe = spawnSync(command!, [...args, "sh", "-c", "echo $$"], { encoding: "utf8", timeout: 5_000 });
+    return probe.status === 0 && probe.stdout.trim() === "1";
+  });
+}
+
+const POD_SCENARIO = `
+[ "$$" = 1 ] || exit 90
+cd "$1" || exit 91
+/bin/sh -c "sleep infinity" &
+idle=$!
+echo unsaved > result.txt
+/bin/sh -c 'trap "" TERM; sleep 300 & echo $! > child.pid; while :; do sleep 1; done' &
+command=$!
+/bin/sh -c 'setsid sh -c "sleep 300; :" & echo $! > detached.pid'
+until [ -s child.pid ] && [ -s detached.pid ]; do sleep 0.05; done
+report() {
+  for name in idle command child detached; do
+    case "$name" in idle) pid=$idle ;; command) pid=$command ;; *) pid=$(cat "$name.pid") ;; esac
+    state=$(sed -n 's/^State:[[:space:]]*\\([A-Z]\\).*/\\1/p' "/proc/$pid/status" 2>/dev/null)
+    case "$state" in ""|Z|X) echo "$1 $name dead" ;; *) echo "$1 $name alive" ;; esac
+  done
+}
+report before
+/bin/sh -c "$2"
+echo "exit $?"
+report after
+echo "file $(cat result.txt)"
+`;
 
 describe("stopSandbox", () => {
   it("sets the expiry before it kills the processes, and never deletes", async () => {
@@ -83,6 +123,35 @@ describe("stopSandbox", () => {
     const result = spawnSync("sh", ["-n", "-c", STOP_PROCESSES_SCRIPT], { encoding: "utf8" });
     expect(result.stderr).toBe("");
     expect(result.status).toBe(0);
+  });
+
+  const pidNamespace = findPidNamespaceCommand();
+  it.runIf(pidNamespace)("kills every process of the run, but keeps the idle workload and the files", { timeout: 30_000 }, () => {
+    const workspace = mkdtempSync(join(tmpdir(), "paperclip-lease-stop-"));
+    try {
+      const [command, ...args] = pidNamespace!;
+      const result = spawnSync(
+        command!,
+        [...args, "/bin/sh", "-c", POD_SCENARIO, "pod", workspace, STOP_PROCESSES_SCRIPT],
+        { encoding: "utf8", timeout: 25_000 },
+      );
+      expect(result.stdout.trim().split("\n")).toEqual([
+        "before idle alive",
+        "before command alive",
+        "before child alive",
+        "before detached alive",
+        "paperclip-sandbox-stopped",
+        "exit 0",
+        "after idle alive",
+        "after command dead",
+        "after child dead",
+        "after detached dead",
+        "file unsaved",
+      ]);
+      expect(result.status).toBe(0);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
   });
 });
 
