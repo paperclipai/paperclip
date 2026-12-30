@@ -225,7 +225,7 @@ function SelectOption({
             {label}
           </MarkdownBody>
           {recommended ? (
-            <span className="ml-1.5 inline-flex shrink-0 align-baseline rounded-sm bg-background/70 px-1.5 py-0.5 text-(length:--text-micro) leading-4 font-medium text-muted-foreground">
+            <span className="ml-1.5 inline-flex shrink-0 align-middle rounded-sm bg-background/70 px-1.5 py-0.5 text-(length:--text-micro) leading-3 font-medium text-muted-foreground">
               Recommended
             </span>
           ) : null}
