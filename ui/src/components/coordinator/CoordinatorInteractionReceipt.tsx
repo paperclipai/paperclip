@@ -4,7 +4,7 @@ import type { IssueThreadInteraction } from "@/lib/issue-thread-interactions";
 import { Link } from "@/lib/router";
 import { CoordinatorRelativeTime } from "./CoordinatorRelativeTime";
 import { decisionReceiptHref } from "@/lib/decision-receipt-navigation";
-import { InteractionSuccessIcon, InteractionSuccessOverlay } from "@/components/InteractionSuccessBurst";
+import { InteractionSuccessIcon } from "@/components/InteractionSuccessBurst";
 import { useInteractionCelebration } from "@/lib/interaction-celebration";
 import { cn } from "@/lib/utils";
 
@@ -27,8 +27,7 @@ export function CoordinatorInteractionReceipt({ interaction }: { interaction: Is
       event.preventDefault();
       answer.scrollIntoView({ block: "start", behavior: "auto" });
     }
-  } : undefined} className={cn("coordinator-decision-receipt relative overflow-hidden", celebrating && "interaction-celebrate-card")} data-testid="coordinator-decision-receipt" data-celebrating={celebrating ? "true" : undefined}>
-    <InteractionSuccessOverlay celebrating={celebrating} />
+  } : undefined} className={cn("coordinator-decision-receipt relative", celebrating && "interaction-celebrate-card")} data-testid="coordinator-decision-receipt" data-celebrating={celebrating ? "true" : undefined}>
     <InteractionSuccessIcon celebrating={celebrating} icon={Icon} className="size-4 shrink-0 text-muted-foreground" />
     <span className="min-w-0 flex-1">
       <span className="block truncate text-sm font-medium">{label}{target?.type === "issue_document" && target.revisionNumber ? ` · v${target.revisionNumber}` : ""}</span>

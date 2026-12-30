@@ -176,7 +176,7 @@ describe("Interaction celebratory micro-animations", () => {
 
     expect(onSubmit).toHaveBeenCalledTimes(1);
     expect(isInteractionRecentlyCelebrated("q-celebrate-1")).toBe(true);
-    expect(host.querySelector('[data-interaction-celebration-overlay="true"]')).not.toBeNull();
+    expect(host.querySelector('[data-interaction-celebration-overlay="true"]')).toBeNull();
     expect(host.querySelector('[data-interaction-celebration-burst="true"]')).not.toBeNull();
     expect(submitButton.getAttribute("data-celebrating")).toBe("true");
 
@@ -184,7 +184,7 @@ describe("Interaction celebratory micro-animations", () => {
     act(() => {
       vi.advanceTimersByTime(INTERACTION_CELEBRATION_DURATION_MS + 50);
     });
-    expect(host.querySelector('[data-interaction-celebration-overlay="true"]')).toBeNull();
+    expect(host.querySelector('[data-interaction-celebration-burst="true"]')).toBeNull();
     expect(submitButton.getAttribute("data-celebrating")).toBeNull();
   });
 
@@ -208,7 +208,7 @@ describe("Interaction celebratory micro-animations", () => {
 
     expect(onAccept).toHaveBeenCalledTimes(1);
     expect(isInteractionRecentlyCelebrated(pendingRequestConfirmationInteraction.id)).toBe(true);
-    expect(host.querySelector('[data-interaction-celebration-overlay="true"]')).not.toBeNull();
+    expect(host.querySelector('[data-interaction-celebration-overlay="true"]')).toBeNull();
     expect(host.querySelector('[data-interaction-celebration-burst="true"]')).not.toBeNull();
 
     // Now render the resolved timeline receipt for the same interaction id
@@ -220,8 +220,10 @@ describe("Interaction celebratory micro-animations", () => {
       <CoordinatorInteractionReceipt interaction={resolved} />,
     );
     expect(receiptHost.querySelector('[data-testid="coordinator-decision-receipt"]')?.getAttribute("data-celebrating")).toBe("true");
-    expect(receiptHost.querySelector('[data-interaction-celebration-burst="true"]')).not.toBeNull();
-    expect(receiptHost.querySelector('[data-interaction-celebration-overlay="true"]')).not.toBeNull();
+    const receiptBurst = receiptHost.querySelector('[data-interaction-celebration-burst="true"]');
+    expect(receiptBurst).not.toBeNull();
+    expect(receiptBurst?.getAttribute("data-celebration-variant")).toBe("badge");
+    expect(receiptHost.querySelector('[data-interaction-celebration-overlay="true"]')).toBeNull();
   });
 
   it("does not replay celebration for historical receipts loaded without a fresh user action", () => {

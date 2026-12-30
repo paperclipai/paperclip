@@ -47,7 +47,7 @@ import { MarkdownBody } from "@/components/MarkdownBody";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { InteractionSuccessIcon, InteractionSuccessOverlay } from "@/components/InteractionSuccessBurst";
+import { InteractionSuccessIcon } from "@/components/InteractionSuccessBurst";
 import { useCelebrationTrigger, useInteractionCelebration } from "@/lib/interaction-celebration";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
@@ -771,8 +771,7 @@ function ReceiptDisclosure({
             : "task-chat-interaction-receipt"
         }
       >
-        <summary className={cn("relative flex min-h-8 cursor-pointer list-none items-center gap-2 overflow-hidden rounded-sm px-1 py-1.5 text-sm leading-5 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", celebrating && "interaction-celebrate-card")}>
-          <InteractionSuccessOverlay celebrating={celebrating} />
+        <summary className={cn("relative flex min-h-8 cursor-pointer list-none items-center gap-2 rounded-sm px-1 py-1.5 text-sm leading-5 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", celebrating && "interaction-celebrate-card")}>
           <span
             className="flex w-6 shrink-0 items-center justify-center"
             data-testid="task-chat-interaction-receipt-icon-slot"
@@ -781,7 +780,6 @@ function ReceiptDisclosure({
               <InteractionSuccessIcon
                 celebrating
                 icon={Icon}
-                celebratingClassName="h-3.5 w-3.5 shrink-0 text-success"
               />
             ) : (
               <Icon
@@ -894,10 +892,9 @@ function ConfirmationCard({
 
   return (
     <div
-      className={cn("relative", celebrating && "interaction-celebrate-card rounded-md")}
+      className="relative"
       data-celebrating={celebrating ? "true" : undefined}
     >
-      <InteractionSuccessOverlay celebrating={celebrating} />
       {isPlanConfirmation && showPlanPreview ? (
         <PlanReviewPreview
           interaction={interaction}
@@ -1091,6 +1088,7 @@ function ConfirmationCard({
               ) : celebrating ? (
                 <InteractionSuccessIcon
                   celebrating
+                  variant="inline"
                   celebratingClassName="h-4 w-4 shrink-0 text-current"
                 />
               ) : null}
@@ -1203,10 +1201,9 @@ function CheckboxConfirmationCard({
 
   return (
     <div
-      className={cn("relative", celebrating && "interaction-celebrate-card rounded-md")}
+      className="relative"
       data-celebrating={celebrating ? "true" : undefined}
     >
-      <InteractionSuccessOverlay celebrating={celebrating} />
       <div className="space-y-2">
         <div id={`${interaction.id}-prompt`}>
           <MarkdownBody className="text-sm leading-5 text-foreground" externalReferences={externalReferences} mediaMode="reference">
@@ -1238,12 +1235,14 @@ function CheckboxConfirmationCard({
         {visibleOptions.map((option) => (
           <label
             key={option.id}
-            className="flex cursor-pointer items-start gap-2 rounded-sm px-2 py-1.5 hover:bg-muted/50"
+            data-selected={selected.has(option.id) ? "true" : "false"}
+            className="tc-question-option flex cursor-pointer items-start gap-2 rounded-sm px-2 py-1.5 hover:bg-muted/50"
           >
             <Checkbox
               checked={selected.has(option.id)}
               onCheckedChange={() => toggle(option.id)}
-              className="mt-0.5"
+              data-selected={selected.has(option.id) ? "true" : "false"}
+              className="tc-option-indicator mt-0.5"
             />
             <span className="min-w-0">
               <span className="block text-sm leading-5 text-foreground">
@@ -1346,6 +1345,7 @@ function CheckboxConfirmationCard({
               ) : celebrating ? (
                 <InteractionSuccessIcon
                   celebrating
+                  variant="inline"
                   celebratingClassName="h-4 w-4 shrink-0 text-current"
                 />
               ) : null}

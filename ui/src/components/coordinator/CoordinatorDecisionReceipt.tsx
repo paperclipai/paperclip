@@ -2,7 +2,7 @@ import { ArrowUpRight, Check } from "lucide-react";
 import type { DecisionHistoryItem } from "@paperclipai/shared";
 import { decisionHistoryContext, decisionHistoryHeadline } from "@/lib/coordinator-attention";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
-import { InteractionSuccessIcon, InteractionSuccessOverlay } from "@/components/InteractionSuccessBurst";
+import { InteractionSuccessIcon } from "@/components/InteractionSuccessBurst";
 import { useInteractionCelebration } from "@/lib/interaction-celebration";
 import { cn } from "@/lib/utils";
 import { NeedsYouAnchor } from "./NeedsYouCardKit";
@@ -20,8 +20,7 @@ export function CoordinatorDecisionReceipt({ item, onOpen, userLabelMap, showTim
     item.sourceId,
     item.outcome === "accepted" || item.outcome === "answered",
   );
-  return <NeedsYouAnchor href={item.href} onPlainClick={onOpen ? (event) => { event.preventDefault(); onOpen(item.href); } : undefined} data-decision-history-item={item.id} data-celebrating={celebrating ? "true" : undefined} className={cn("coordinator-decision-receipt relative flex w-full items-center gap-3 overflow-hidden rounded-xl border border-border bg-card p-4 text-left hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", celebrating && "interaction-celebrate-card")}>
-    <InteractionSuccessOverlay celebrating={celebrating} />
+  return <NeedsYouAnchor href={item.href} onPlainClick={onOpen ? (event) => { event.preventDefault(); onOpen(item.href); } : undefined} data-decision-history-item={item.id} data-celebrating={celebrating ? "true" : undefined} className={cn("coordinator-decision-receipt relative flex w-full items-center gap-3 rounded-xl border border-border bg-card p-4 text-left hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", celebrating && "interaction-celebrate-card")}>
     <InteractionSuccessIcon celebrating={celebrating} icon={Check} className="size-4 shrink-0 text-muted-foreground" />
     <span className={cn("min-w-0 flex-1 space-y-1", ANALYTICS_MASK_CLASS)}>
       <span className="block text-sm font-medium">{decisionHistoryHeadline(item, userLabelMap)}{handledFor ? <span className="font-normal text-muted-foreground"> · for @{handledFor}</span> : null}</span>

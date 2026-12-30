@@ -498,8 +498,7 @@
   --motion-interaction-option-ring: 320ms;
   --motion-interaction-celebrate-check: 420ms;
   --motion-interaction-celebrate-burst: 580ms;
-  --motion-interaction-celebrate-sheen: 680ms;
-  --motion-interaction-celebrate-wash: 720ms;
+  --motion-interaction-celebrate-pulse: 540ms;
   --motion-ease-spring-pop: cubic-bezier(0.34, 1.56, 0.64, 1);
   --motion-count-tween: var(--motion-duration-slow);
   --motion-streaming-cursor-blink: 1.1s;
@@ -2133,48 +2132,26 @@ html[data-fixed-task-viewport] #root {
   100% { transform: scale(1); opacity: 1; }
 }
 
-/* Celebratory micro-animations for confirmed & answered interaction cards */
+/* Celebratory micro-animations for confirmed & answered interaction cards (crisp tactile motion, no shimmer) */
 .interaction-celebrate-card {
   position: relative;
-  overflow: hidden;
-  animation: interaction-celebrate-settle var(--motion-interaction-celebrate-check) var(--motion-ease-spring-pop) both;
+  animation:
+    interaction-celebrate-card-settle var(--motion-interaction-celebrate-check) var(--motion-ease-spring-pop) both,
+    interaction-celebrate-card-pulse var(--motion-interaction-celebrate-pulse) var(--motion-ease-out-expo) both;
 }
 .interaction-celebrate-button {
   background-color: var(--success) !important;
   color: var(--background) !important;
   border-color: var(--success) !important;
-  animation: interaction-celebrate-settle var(--motion-interaction-celebrate-check) var(--motion-ease-spring-pop) both;
-}
-.interaction-celebrate-overlay {
-  border-radius: inherit;
-  z-index: 1;
-}
-.interaction-celebrate-wash {
-  position: absolute;
-  inset: 0;
-  background: radial-gradient(
-    ellipse at 16% 50%,
-    color-mix(in oklab, var(--success) 16%, transparent),
-    color-mix(in oklab, var(--success) 5%, transparent) 52%,
-    transparent 82%
-  );
-  animation: interaction-celebrate-wash var(--motion-interaction-celebrate-wash) var(--motion-ease-out-expo) both;
-}
-.interaction-celebrate-sheen {
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(
-    108deg,
-    transparent 18%,
-    color-mix(in oklab, var(--success) 16%, transparent) 40%,
-    color-mix(in oklab, var(--background) 34%, transparent) 50%,
-    color-mix(in oklab, var(--interactive) 14%, transparent) 60%,
-    transparent 82%
-  );
-  animation: interaction-celebrate-sheen var(--motion-interaction-celebrate-sheen) var(--motion-ease-out-expo) both;
+  animation:
+    interaction-celebrate-button-pop var(--motion-interaction-celebrate-check) var(--motion-ease-spring-pop) both,
+    interaction-celebrate-button-pulse var(--motion-interaction-celebrate-pulse) var(--motion-ease-out-expo) both;
 }
 .interaction-celebrate-icon-slot {
   isolation: isolate;
+}
+.interaction-celebrate-badge {
+  animation: interaction-celebrate-badge-pop var(--motion-interaction-celebrate-check) var(--motion-ease-spring-pop) both;
 }
 .interaction-celebrate-check {
   animation: interaction-celebrate-check-pop var(--motion-interaction-celebrate-check) var(--motion-ease-spring-pop) both;
@@ -2186,9 +2163,9 @@ html[data-fixed-task-viewport] #root {
 }
 .interaction-celebrate-ring {
   position: absolute;
-  inset: -3px;
+  inset: -2px;
   border-radius: 9999px;
-  border: 1.5px solid color-mix(in oklab, var(--success) 75%, transparent);
+  border: 1.5px solid color-mix(in oklab, var(--success) 80%, transparent);
   pointer-events: none;
   animation: interaction-celebrate-ring-burst var(--motion-interaction-celebrate-burst) var(--motion-ease-out-expo) both;
 }
@@ -2196,39 +2173,63 @@ html[data-fixed-task-viewport] #root {
   position: absolute;
   top: 50%;
   left: 50%;
-  width: 3px;
-  height: 6px;
-  margin-left: -1.5px;
-  margin-top: -3px;
+  width: 2.5px;
+  height: 7px;
+  margin-left: -1.25px;
+  margin-top: -3.5px;
   border-radius: 9999px;
   background-color: var(--success);
   pointer-events: none;
   transform-origin: center center;
-  animation: interaction-celebrate-spark-burst var(--motion-interaction-celebrate-burst) var(--motion-ease-out-expo) both;
+  animation: interaction-celebrate-spark-burst var(--motion-interaction-celebrate-burst) var(--motion-ease-out-expo) var(--spark-delay, 0ms) both;
+}
+.interaction-celebrate-spark[data-spark-shape="dot"] {
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  margin-top: -2px;
 }
 .interaction-celebrate-spark[data-spark-tone="interactive"] {
   background-color: var(--interactive);
 }
-@keyframes interaction-celebrate-settle {
-  0% { transform: scale(0.985); }
-  55% { transform: scale(1.012); }
+@keyframes interaction-celebrate-card-settle {
+  0% { transform: translate3d(0, 4px, 0) scale(0.986); }
+  56% { transform: translate3d(0, -1px, 0) scale(1.007); }
+  100% { transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes interaction-celebrate-card-pulse {
+  0% {
+    border-color: color-mix(in oklab, var(--success) 62%, var(--border));
+    box-shadow: 0 0 0 0 color-mix(in oklab, var(--success) 32%, transparent);
+  }
+  42% {
+    border-color: color-mix(in oklab, var(--success) 42%, var(--border));
+    box-shadow: 0 0 0 4px color-mix(in oklab, var(--success) 10%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 6px transparent;
+  }
+}
+@keyframes interaction-celebrate-button-pop {
+  0% { transform: scale(0.94); }
+  52% { transform: scale(1.04); }
+  80% { transform: scale(0.99); }
   100% { transform: scale(1); }
 }
-@keyframes interaction-celebrate-wash {
-  0% { opacity: 0; }
-  18% { opacity: 1; }
-  100% { opacity: 0; }
+@keyframes interaction-celebrate-button-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in oklab, var(--success) 44%, transparent); }
+  100% { box-shadow: 0 0 0 7px transparent; }
 }
-@keyframes interaction-celebrate-sheen {
-  0% { transform: translate3d(-115%, 0, 0); opacity: 0; }
-  16% { opacity: 1; }
-  85% { opacity: 0.9; }
-  100% { transform: translate3d(115%, 0, 0); opacity: 0; }
+@keyframes interaction-celebrate-badge-pop {
+  0% { transform: scale(0.35); opacity: 0; }
+  58% { transform: scale(1.18); opacity: 1; }
+  82% { transform: scale(0.95); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
 }
 @keyframes interaction-celebrate-check-pop {
-  0% { transform: scale(0.42) rotate(-18deg); opacity: 0; }
-  55% { transform: scale(1.24) rotate(6deg); opacity: 1; }
-  80% { transform: scale(0.96) rotate(-2deg); opacity: 1; }
+  0% { transform: scale(0.45) rotate(-14deg); opacity: 0; }
+  58% { transform: scale(1.18) rotate(5deg); opacity: 1; }
+  82% { transform: scale(0.96) rotate(-1deg); opacity: 1; }
   100% { transform: scale(1) rotate(0deg); opacity: 1; }
 }
 @keyframes interaction-celebrate-check-draw {
@@ -2236,13 +2237,13 @@ html[data-fixed-task-viewport] #root {
   100% { stroke-dashoffset: 0; }
 }
 @keyframes interaction-celebrate-ring-burst {
-  0% { transform: scale(0.6); opacity: 0.85; }
-  100% { transform: scale(2.25); opacity: 0; }
+  0% { transform: scale(0.65); opacity: 0.9; }
+  100% { transform: scale(2.3); opacity: 0; }
 }
 @keyframes interaction-celebrate-spark-burst {
-  0% { transform: rotate(var(--spark-angle, 0deg)) translate3d(0, -3px, 0) scale(0.45); opacity: 0; }
-  24% { opacity: 1; transform: rotate(var(--spark-angle, 0deg)) translate3d(0, -10px, 0) scale(1.15); }
-  100% { transform: rotate(var(--spark-angle, 0deg)) translate3d(0, -16px, 0) scale(0.15); opacity: 0; }
+  0% { transform: rotate(var(--spark-angle, 0deg)) translate3d(0, -4px, 0) scale(0.4); opacity: 0; }
+  24% { opacity: 1; transform: rotate(var(--spark-angle, 0deg)) translate3d(0, calc(var(--spark-distance, 16px) * -0.62), 0) scale(1.12); }
+  100% { transform: rotate(var(--spark-angle, 0deg)) translate3d(0, calc(var(--spark-distance, 16px) * -1), 0) scale(0.15); opacity: 0; }
 }
 .paperclip-markdown.tc-question-markdown {
   font-size: inherit;
@@ -2480,10 +2481,10 @@ html[data-fixed-task-viewport] #root {
   .tc-question-page-counter,
   .interaction-celebrate-card,
   .interaction-celebrate-button,
+  .interaction-celebrate-badge,
   .interaction-celebrate-check,
   .interaction-celebrate-check-path { animation: none; }
   .tc-question-option:not([aria-disabled="true"]):active { transform: none; }
-  .interaction-celebrate-overlay,
   .interaction-celebrate-ring,
   .interaction-celebrate-spark { display: none; }
   .tc-turn-fold,

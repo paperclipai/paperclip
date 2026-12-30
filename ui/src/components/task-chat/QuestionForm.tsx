@@ -19,7 +19,7 @@ import { ImageGalleryModal, type GalleryMediaItem } from "@/components/ImageGall
 import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { InteractionSuccessIcon, InteractionSuccessOverlay } from "@/components/InteractionSuccessBurst";
+import { InteractionSuccessIcon } from "@/components/InteractionSuccessBurst";
 import { useCelebrationTrigger } from "@/lib/interaction-celebration";
 import { retireQuestionDraft, useQuestionDraft, type QuestionDraft, type QuestionView } from "@/lib/question-draft";
 import { cn } from "@/lib/utils";
@@ -821,32 +821,28 @@ function QuestionFormForRequest({
         key={question.id}
         data-direction={pageDirection ?? undefined}
         data-celebrating={celebrating ? "true" : undefined}
-        className={cn(
-          "tc-question-page relative min-w-0 wrap-anywhere",
-          celebrating && "interaction-celebrate-card rounded-md",
-        )}
-      onKeyDown={(event) => {
-        if (
-          disabled ||
-          working ||
-          event.repeat ||
-          question.answerMode === "text" ||
-          event.metaKey ||
-          event.ctrlKey ||
-          event.altKey
-        )
-          return;
-        const target = event.target as HTMLElement;
-        if (target.matches("input, textarea, [contenteditable='true']")) return;
-        const optionIndex = Number.parseInt(event.key, 10) - 1;
-        const option = visibleOptions[optionIndex];
-        if (!option || optionIndex < 0 || optionIndex > 8) return;
-        event.preventDefault();
-        toggleOption(option.id);
-      }}
-    >
-      <InteractionSuccessOverlay celebrating={celebrating} />
-      {decision ? <div className="flex min-w-0 flex-col gap-2">{body}</div> : body}
+        className="tc-question-page relative min-w-0 wrap-anywhere"
+        onKeyDown={(event) => {
+          if (
+            disabled ||
+            working ||
+            event.repeat ||
+            question.answerMode === "text" ||
+            event.metaKey ||
+            event.ctrlKey ||
+            event.altKey
+          )
+            return;
+          const target = event.target as HTMLElement;
+          if (target.matches("input, textarea, [contenteditable='true']")) return;
+          const optionIndex = Number.parseInt(event.key, 10) - 1;
+          const option = visibleOptions[optionIndex];
+          if (!option || optionIndex < 0 || optionIndex > 8) return;
+          event.preventDefault();
+          toggleOption(option.id);
+        }}
+      >
+        {decision ? <div className="flex min-w-0 flex-col gap-2">{body}</div> : body}
       <div aria-live="assertive">
         {errorMessage ? (
           <div className="mt-2 rounded-sm border border-destructive/60 bg-destructive/10 px-2.5 py-2 text-sm text-destructive">
@@ -895,6 +891,7 @@ function QuestionFormForRequest({
             ) : celebrating ? (
               <InteractionSuccessIcon
                 celebrating
+                variant="inline"
                 celebratingClassName="h-4 w-4 shrink-0 text-current"
               />
             ) : null}

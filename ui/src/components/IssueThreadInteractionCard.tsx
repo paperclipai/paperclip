@@ -55,7 +55,7 @@ import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { PromptText } from "./PromptText";
 import { Button } from "./ui/button";
 import { Checkbox } from "./ui/checkbox";
-import { InteractionSuccessIcon, InteractionSuccessOverlay } from "./InteractionSuccessBurst";
+import { InteractionSuccessIcon } from "./InteractionSuccessBurst";
 import { useCelebrationTrigger, useInteractionCelebration } from "@/lib/interaction-celebration";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui/collapsible";
 import { PriorityIcon } from "./PriorityIcon";
@@ -1848,6 +1848,7 @@ function AskUserQuestionsCard({
                     <>
                       <InteractionSuccessIcon
                         celebrating
+                        variant="inline"
                         celebratingClassName="h-3.5 w-3.5 shrink-0 text-current"
                       />
                       {interaction.payload.submitLabel ?? "Submit answers"}
@@ -2904,6 +2905,7 @@ function ConfirmationActionRow({
         <>
           <InteractionSuccessIcon
             celebrating
+            variant="inline"
             celebratingClassName="h-3.5 w-3.5 shrink-0 text-current"
           />
           {approveLabel}
@@ -4857,7 +4859,6 @@ export function IssueThreadInteractionCard({
     <InteractionAudienceContext.Provider value={audience}>
       <CompactArtifactRowContext.Provider value={compactDecision ? artifactRow : null}>
       <div data-presentation={presentationVariant} data-celebrating={celebratingResolution ? "true" : undefined} className={compactDecision ? cn("coordinator-decision-content relative min-w-0 space-y-4 wrap-anywhere", celebratingResolution && "interaction-celebrate-card", ANALYTICS_MASK_CLASS) : cn("relative min-w-0 rounded-lg border p-5 shadow-none wrap-anywhere", styles.shell, celebratingResolution && "interaction-celebrate-card", ANALYTICS_MASK_CLASS)}>
-        <InteractionSuccessOverlay celebrating={celebratingResolution} />
         {compactDecision ? <>
           {!bodyNamesDecision ? <CompactDecisionAsk><PromptText>{compactTitle}</PromptText></CompactDecisionAsk> : null}
           {/* Questions and confirmations put the note under their ask (UI1). */}
@@ -4876,6 +4877,7 @@ export function IssueThreadInteractionCard({
                 {celebratingResolution ? (
                   <InteractionSuccessIcon
                     celebrating
+                    variant="inline"
                     icon={StatusIcon}
                     celebratingClassName="h-3.5 w-3.5 shrink-0 text-current"
                   />
