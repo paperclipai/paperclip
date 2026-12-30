@@ -21,7 +21,7 @@ import {
   type PluginTaskCredentialWritebackDiagnostic,
 } from "./plugin-task-credential-writeback.js";
 import { logger } from "../middleware/logger.js";
-import { and, eq, inArray, is, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, is, isNull, ne, sql } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import { resolveReusableLeaseChainLatest } from "./environment-lease-handoff.js";
 import { environmentLeases, executionWorkspaces, environments, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
@@ -38,7 +38,15 @@ import { defaultPluginTaskDescribeCache } from "./native-runtime/plugin-task-des
 import { runnerStateRequestsFreshBootstrap } from "./native-runtime/remote-runner-recovery-diagnostics.js";
 import { pluginAgentRuntimeIdentity } from "./plugin-agent-runtime-state.js";
 import { runnerLaunchPreparationDigest, runnerLaunchRunDigest } from "../vendor/paperclip-runner/index.js";
-import { assertPluginTaskOwnershipDispatch, PluginTaskOwnershipPendingError, readyPortableTaskSource, reconcilePluginTaskAdmission, withoutPortableTaskHandoff } from "./plugin-task-ownership.js";
+import {
+  assertPluginTaskOwnershipDispatch,
+  clearWarmPreparedLeaseIdentitySynced,
+  noteWarmPreparedLeaseIdentitySynced,
+  PluginTaskOwnershipPendingError,
+  readyPortableTaskSource,
+  reconcilePluginTaskAdmission,
+  withoutPortableTaskHandoff,
+} from "./plugin-task-ownership.js";
 import { withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
 import { openPluginStartupWindow } from "./run-startup-stage.js";
 
@@ -198,6 +206,7 @@ const WARM_ATTACHMENT_PREPARE_FAST_SQL = `
       env.config as env_config,
       r.id as run_id,
       r.agent_id as run_agent_id,
+      r.responsible_user_id as run_responsible_user_id,
       r.context_snapshot as run_context_snapshot,
       p.id as plugin_id,
       p.plugin_key,
@@ -345,6 +354,7 @@ const WARM_ATTACHMENT_PREPARE_FAST_SQL = `
       c.env_config,
       c.run_id,
       c.run_agent_id,
+      c.run_responsible_user_id,
       c.run_context_snapshot,
       c.plugin_id,
       c.plugin_key,
@@ -606,6 +616,9 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
           : undefined;
         const authProvider = warmPrepareAuthProvider(operation);
         const patchJson = JSON.stringify({
+          runnerTaskDispatched: true,
+          runnerTaskExecutionStopped: false,
+          runnerTaskSessionRetained: false,
           runnerTaskPriorIdentity: priorJson,
           runnerTaskIdentity: targetJson,
           ...(startup ? { runnerTaskStartup: startup } : {}),
@@ -631,6 +644,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
         }
         let fast:
           | (WarmClearedAuthFastRow & {
+              run_responsible_user_id: string | null;
               run_context_snapshot: Record<string, unknown> | null;
               manifest_json: {
                 capabilities?: string[];
@@ -799,6 +813,10 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
                     version: fastDriver.runtimeSkillPackagesVersion,
                     deadline,
                     cancellation: context?.signal,
+                    prefetchedRun: {
+                      responsibleUserId: fast.run_responsible_user_id,
+                      contextSnapshot: fast.run_context_snapshot,
+                    },
                   },
                   (request, remaining) => {
                     context?.assertOpen();
@@ -819,32 +837,49 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
             const parsedFast = parseEnvironmentTaskResult(operation, fast.task_id, rawFastResult);
             if (parsedFast.kind === "prepared" && (parsedFast.projectAuthChecked || parsedFast.projectAuthCheckAtSubmit)) {
               if (!authProvider) throw new Error("Plugin Runner prepared provider unavailable");
-              const saved = await db
-                .update(environmentLeases)
-                .set({
-                  metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
-                    runnerTaskProjectAuthValidation: {
-                      configurationId: parsedFast.launch.configurationId,
-                      provider: authProvider,
-                      projectIds: [...operation.projectIds],
-                      ...(parsedFast.projectAuthChecked ? {} : { atSubmit: true }),
-                    },
-                  })}::jsonb`,
-                })
-                .where(
-                  and(
-                    eq(environmentLeases.id, fast.lease_id),
-                    eq(environmentLeases.companyId, input.companyId),
-                    eq(environmentLeases.status, "active"),
-                    sql`coalesce(${environmentLeases.metadata}->>'runnerTaskRetiring', 'false') != 'true'`,
-                  ),
-                )
-                .returning({ id: environmentLeases.id });
-              if (saved.length !== 1) throw new Error("Plugin Runner project validation lease expired");
+              const nextValidation = {
+                configurationId: parsedFast.launch.configurationId,
+                provider: authProvider,
+                projectIds: [...operation.projectIds],
+                ...(parsedFast.projectAuthChecked ? {} : { atSubmit: true }),
+              };
+              if (JSON.stringify(fastMeta.runnerTaskProjectAuthValidation ?? null) !== JSON.stringify(nextValidation)) {
+                const saved = await db
+                  .update(environmentLeases)
+                  .set({
+                    metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
+                      runnerTaskProjectAuthValidation: nextValidation,
+                    })}::jsonb`,
+                  })
+                  .where(
+                    and(
+                      eq(environmentLeases.id, fast.lease_id),
+                      eq(environmentLeases.companyId, input.companyId),
+                      eq(environmentLeases.heartbeatRunId, fast.run_id),
+                      eq(environmentLeases.providerLeaseId, fast.task_id),
+                      eq(environmentLeases.status, "active"),
+                      isNull(environmentLeases.releasedAt),
+                      sql`coalesce(${environmentLeases.metadata}->>'runnerTaskRetiring', 'false') != 'true'`,
+                    ),
+                  )
+                  .returning({ id: environmentLeases.id });
+                if (saved.length !== 1) throw new Error("Plugin Runner project validation lease expired");
+              }
+              noteWarmPreparedLeaseIdentitySynced(
+                db,
+                { companyId: input.companyId, leaseId: fast.lease_id, runId: fast.run_id, taskId: fast.task_id },
+                targetJson,
+              );
               return parsedFast;
             }
+            noteWarmPreparedLeaseIdentitySynced(
+              db,
+              { companyId: input.companyId, leaseId: fast.lease_id, runId: fast.run_id, taskId: fast.task_id },
+              targetJson,
+            );
             return parsedFast;
           } catch (error) {
+            clearWarmPreparedLeaseIdentitySynced(db, { companyId: input.companyId, leaseId: fast.lease_id });
             if (context instanceof NativeExecutionContext) {
               failedWarmPrepareContexts.add(context);
               warmClearedAuthByContext.delete(context);
@@ -1052,10 +1087,13 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
                 )
                 .returning({ id: environmentLeases.id });
               if (saved.length !== 1) throw new Error("Plugin Runner project validation lease expired");
+            } else {
+              clearWarmPreparedLeaseIdentitySynced(db, { companyId: input.companyId, leaseId: fastAuth.lease_id });
             }
           }
           return parsedAuth;
         } catch (error) {
+          clearWarmPreparedLeaseIdentitySynced(db, { companyId: input.companyId, leaseId: fastAuth.lease_id });
           defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, fastAuth.task_id);
           throw buildPluginTaskOperationError(operation.kind, error);
         }

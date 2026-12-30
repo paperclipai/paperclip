@@ -601,6 +601,62 @@ export function buildRunnerTaskIdentityMetadata(
   return fields as RunnerTaskIdentityRecord;
 }
 
+const MAX_WARM_SYNCED_LEASE_IDENTITIES = 256;
+const WARM_SYNCED_LEASE_IDENTITY_TTL_MS = 30_000;
+const warmSyncedLeaseIdentitiesByDb = new WeakMap<Db, Map<string, number>>();
+
+function warmSyncedLeaseIdentityKey(
+  binding: { companyId: string; leaseId: string; runId: string; taskId: string },
+  runnerTaskIdentity: Record<string, unknown>,
+): string {
+  return `${binding.companyId}:${binding.leaseId}:${binding.runId}:${binding.taskId}:${JSON.stringify(runnerTaskIdentity)}`;
+}
+
+export function noteWarmPreparedLeaseIdentitySynced(
+  db: Db,
+  binding: { companyId: string; leaseId: string; runId: string; taskId: string },
+  runnerTaskIdentity: Record<string, unknown>,
+): void {
+  let entries = warmSyncedLeaseIdentitiesByDb.get(db);
+  if (!entries) {
+    entries = new Map();
+    warmSyncedLeaseIdentitiesByDb.set(db, entries);
+  }
+  const key = warmSyncedLeaseIdentityKey(binding, runnerTaskIdentity);
+  if (entries.has(key)) entries.delete(key);
+  else if (entries.size >= MAX_WARM_SYNCED_LEASE_IDENTITIES) {
+    const oldest = entries.keys().next().value;
+    if (oldest !== undefined) entries.delete(oldest);
+  }
+  entries.set(key, Date.now());
+}
+
+export function clearWarmPreparedLeaseIdentitySynced(
+  db: Db,
+  binding: { companyId: string; leaseId: string },
+): void {
+  const entries = warmSyncedLeaseIdentitiesByDb.get(db);
+  if (!entries) return;
+  const prefix = `${binding.companyId}:${binding.leaseId}:`;
+  for (const key of entries.keys()) {
+    if (key.startsWith(prefix)) entries.delete(key);
+  }
+}
+
+function takeWarmPreparedLeaseIdentitySynced(
+  db: Db,
+  binding: { companyId: string; leaseId: string; runId: string; taskId: string },
+  runnerTaskIdentity: Record<string, unknown>,
+): boolean {
+  const entries = warmSyncedLeaseIdentitiesByDb.get(db);
+  if (!entries) return false;
+  const key = warmSyncedLeaseIdentityKey(binding, runnerTaskIdentity);
+  const recordedAt = entries.get(key);
+  if (recordedAt === undefined) return false;
+  entries.delete(key);
+  return Date.now() - recordedAt < WARM_SYNCED_LEASE_IDENTITY_TTL_MS;
+}
+
 /**
  * Synchronize active reusable plugin lease ownership metadata when a follow-up
  * or recovered turn attaches on `controlPlaneRegistration`.
@@ -617,6 +673,9 @@ export async function syncAttachedPluginTaskLeaseIdentity(
 ): Promise<void> {
   if (identity.runId !== binding.runId) return;
   const runnerTaskIdentity = buildRunnerTaskIdentityMetadata(identity);
+  if (takeWarmPreparedLeaseIdentitySynced(db, binding, runnerTaskIdentity)) {
+    return;
+  }
   const updated = await db
     .update(environmentLeases)
     .set({

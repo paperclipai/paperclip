@@ -26,6 +26,7 @@ import {
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { assertNativeSourceCheckpointConsumer, lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
 import { runnerdStateHasNoProviderTurn, runnerdStateIsIncompleteBootstrap } from "./native-bootstrap-proof.js";
+import { trySettledOwnerCheckpointFastSave } from "./native-runner-checkpoint-settled-save.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { SAME_RUN_RESUME_DISPOSITION } from "./same-run-resume-disposition.js";
@@ -509,6 +510,20 @@ export function nativeRunnerCheckpointWriter(
       } finally {
         if (!routine) publishLiveRunRecoverySettled(persistenceDb, recovery);
       }
+    }
+    if (
+      leaseExpiredOrSettled &&
+      (await trySettledOwnerCheckpointFastSave({
+        persistenceDb,
+        owner,
+        checkpoint,
+        changed,
+        hasNewWork,
+      }))
+    ) {
+      previousWork = new Set(checkpoint.workCommandIds);
+      recordLocalUpgradeHeader(owner, checkpoint, changed);
+      return;
     }
     await persistenceDb.transaction(async tx => {
       if (owner.runId !== owner.authorityRunId) {
