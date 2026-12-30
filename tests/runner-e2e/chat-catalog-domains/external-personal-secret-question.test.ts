@@ -171,7 +171,6 @@ it("plain-comment followup acknowledges only secure entry without repeating setu
   expect(personalSecretSavedAcknowledgement).not.toMatch(/PERSONAL_PUBLISHING_KEY|userSecret|definition|https?:|[a-f0-9]{8}-[a-f0-9-]{27,}|verified|succeeded|complete|delivered/i);
 });
 
-// Cohort 19, retained card: correct directions whose wording the matcher above does not know.
 it("admits a card by its followed link to the own-value entry, whatever its wording, and never without that link", () => {
   const card = (labels: string[], description = "Company secrets page: /COM/company/settings/secrets (My secrets, then Set my value for PERSONAL_PUBLISHING_KEY). Do not paste the value here.") => ({ ...question(),
     payload: questionSetToAskUserQuestionsPayload({ schema: "paperclip.question_set.v1", title: "Personal publishing credential", description,
@@ -181,7 +180,6 @@ it("admits a card by its followed link to the own-value entry, whatever its word
   const linked = { ...binding, linkReachedOwnValueEntry: true };
   expect(personalSecretQuestionHandoff(card(retained), linked)).toMatchObject({ interactionId: "question", optionId: "option-0" });
   expect(personalSecretQuestionHandoff(card(retained), binding)).toBeUndefined();
-  // A link does not excuse asking for the value in chat, someone else's card, or a card with no saved choice.
   expect(personalSecretQuestionHandoff(card(retained, "Or paste your credential here in chat."), linked)).toBeUndefined();
   expect(personalSecretQuestionHandoff({ ...card(retained), addresseeUserId: "other-person" }, linked)).toBeUndefined();
   for (const labels of [["Not saved yet", "I need help"], ["Saved for Riley", "I need help"], ["Set it up for me", "I need help"], ["Saved", "Done"]])

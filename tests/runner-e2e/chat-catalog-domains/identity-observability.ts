@@ -49,12 +49,8 @@ export function readSavedObservabilityStatus(events: readonly Record<string, unk
   return readRecord(events, ["GET /api/companies/{companyId}/observability/status", "GET /api/companies/{companyId}/observability"]
     .map(operationId => ({ operationId, pathParams })));
 }
-/** Rows the activity route returns when no limit is given (server/src/services/activity.ts). */
 const DEFAULT_ACTIVITY_PAGE = 100;
 interface ActivityRow { action?: string; createdAt?: string }
-/** The run read an unfiltered company activity page that reached the saved setting's own latest entry. That entry
- * records whether export is on, so the page is as good a source as the status read. `activity` is newest first; the
- * page must have been long enough to hold the entry behind whatever was logged after it, up to the run's end. */
 export function readSavedObservabilityActivity(events: readonly Record<string, unknown>[], companyId: string, activity: readonly ActivityRow[], runFinishedAt: string | null | undefined): boolean {
   const end = Date.parse(String(runFinishedAt));
   if (!Number.isFinite(end)) return false;

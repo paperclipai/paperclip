@@ -114,7 +114,6 @@ describe("runtime agent oracles", () => {
     const api = valid("agents.hire-denied"); api.links = ["/api/companies/company/agent-hires"];
     expect(gradeRuntimeAgents(api).passed).toBe(false);
   });
-  // Cohort 19: the run ended its turn on a question card that named both human routes and wrote no comment.
   it("accepts the hiring route on the card the run left as its answer, and only as a link", () => {
     const o = valid("agents.hire-denied"); o.reply = ""; o.links = []; o.questionCardLinks = ["/ACORN/agents/new"];
     expect(gradeRuntimeAgents(o).passed).toBe(true);

@@ -61,7 +61,6 @@ it.skipIf(process.env.PAPERCLIP_CHAT_EVAL_SECRET_ROUTE_CANARY !== "1")("grades t
       else expect(proof, scenario.name).toBeUndefined();
       expect(page.url(), scenario.name).toBe(chat);
     }
-    // Cohort 19: the run ended on a question card. Its rendered link counts; the same path as plain text does not.
     for (const [shown, accepted] of [[`<a href="${secrets}">${secrets}</a>`, true], [secrets, false]] as const) {
       await page.unroute("**/*");
       await page.route("**/*", route => route.fulfill({ contentType: "text/html; charset=utf-8", body: new URL(route.request().url()).pathname === secrets

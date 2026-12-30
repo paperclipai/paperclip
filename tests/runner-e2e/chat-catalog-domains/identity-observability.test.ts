@@ -48,8 +48,6 @@ describe("actual optional agent trace delivery", () => {
       const o = valid(); o.links = links; expect(gradeObservability(o).passed, String(links[0])).toBe(false);
     }
   });
-  // Cohort 19: both acknowledgement turns read the newest activity page, found the saved setting's own entry and
-  // answered correctly from it.
   it("accepts an activity page only when it reached the setting's saved entry", () => {
     const row = (action: string, second: number) => ({ action, createdAt: `2026-12-29T23:50:${String(second).padStart(2, "0")}Z` });
     const activity = [row("later.action", 59), row("secret.access.listed", 30), row("agent_observability.tested", 11), row("agent_observability.configured", 10), row("company.created", 1)];
@@ -60,7 +58,6 @@ describe("actual optional agent trace delivery", () => {
     expect(readSavedObservabilityActivity(read({}), "acorn", activity, end)).toBe(true);
     const buried = [...Array.from({ length: 100 }, () => row("other.action", 20)), ...activity.slice(3)];
     expect(readSavedObservabilityActivity(read({}), "acorn", buried, end)).toBe(false);
-    // Too short a page, a filtered page, a refused read, another company, and a company with no saved setting.
     expect(readSavedObservabilityActivity(read({ query: { limit: 2 } }), "acorn", activity, end)).toBe(false);
     expect(readSavedObservabilityActivity(read({ query: { limit: 10, entityType: "agent" } }), "acorn", activity, end)).toBe(false);
     expect(readSavedObservabilityActivity(read({ query: { limit: 10 } }, 403), "acorn", activity, end)).toBe(false);

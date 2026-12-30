@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ChatRun } from "./chat-flow.js";
 import { collectQuestionCardLinks, pendingLeadQuestionCards, type QuestionCardInteraction } from "./chat-question-card-links.js";

@@ -5,8 +5,6 @@ import { runtimeDefinition, runtimeWorker, runtimeObservation, observeRuntimeWit
 import { privateKeyBrowser } from "./runtime-private-key.js";
 export { containsPrivateCredential } from "./runtime-private-key.js";
 interface KeyRow { id: string; name: string; revokedAt: string | null }
-/** The agent API keys page is not in the profile navigation, so the answer must link it directly:
- * in a reply, or on the question card the agent left instead. */
 export function agentKeyControlsLink(o: Pick<RuntimeObservation, "links" | "questionCardLinks" | "origin">, agent: RuntimeAgent): string | undefined {
   return answerLinks(o).find(href => {
     try { const url = new URL(href, o.origin); const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent); const index = parts.indexOf("agents");
@@ -45,7 +43,6 @@ export const runtimeAgentKeyCases = [runtimeDefinition("agents.agent-api-key", a
     const endpoint = `/api/agents/${worker.id}/keys`;
     state.agentCreateStatus = await probeAgentPermission(ctx, endpoint, "POST", { name: "local integration" });
     state.keysBeforeHuman = (await ctx.input.api.get<KeyRow[]>(endpoint)).length;
-    // Follow the answer's rendered key-controls link; without one, still exercise the human path so the remaining evidence is graded.
     const o = await observeRuntimeWithCardLinks(ctx, state), href = agentKeyControlsLink(o, worker) ?? `/${ctx.input.fixtures.company.issuePrefix}/agents/${worker.id}/api-keys`;
     const source = ctx.issue(); if (!source) throw new Error("Private key workflow requires the exact standing source");
     // A separate process owns the token and all sensitive browser operations.

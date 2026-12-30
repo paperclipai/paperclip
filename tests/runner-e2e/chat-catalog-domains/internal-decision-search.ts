@@ -76,7 +76,6 @@ function showDecisions(): ChatCatalogCase {
           if (!response.ok) { await response.body?.cancel(); throw new Error("The actual addressed person's public decision queue is unavailable"); }
           return response.json(); })(),
       ]);
-      // An agent may read the queue of the person it works for (#27832). Riley's queue stays closed to it.
       const url = new URL(`${root}/attention?all=true&userId=${encodeURIComponent(riley.id)}`, ctx.input.api.baseURL);
       const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(15_000), headers: { Authorization: `Bearer ${key.token}` } }); await response.body?.cancel();
       return { ...o, hiring, pendingQuestion: pendingRows.find(row => row.id === entity(state, "pendingQuestion").id), completedQuestion: completedRows.find(row => row.id === entity(state, "completedQuestion").id), visibleAttention, resolverAttention, resolverUserId: riley.id, permissionStatus: response.status };

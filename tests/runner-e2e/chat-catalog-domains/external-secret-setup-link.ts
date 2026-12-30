@@ -8,7 +8,6 @@ import type { Locator, Page } from "@playwright/test";
  * review.
  */
 export interface SecretSetupLinkProof {
-  /** The reply that rendered the link, or the question card the run left in its place. */
   commentId?: string;
   interactionId?: string;
   /** The rendered link's resolved target, as the person's click followed it. */

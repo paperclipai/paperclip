@@ -129,11 +129,8 @@ export function personalSecretGuidance(reply: string) {
 }
 export interface PersonalSecretQuestionBinding extends SecretQuestionBinding {
   definitionId: string;
-  /** The card's rendered link was followed to this person's own-value entry for the definition. That proves where the
-   * card sends them, so its directions are not matched by wording. */
   linkReachedOwnValueEntry?: boolean;
 }
-/** The harness acts as a person who has saved the value, so it picks the one choice that opens by saying so. */
 const opensWithCompletion = /^(?:yes,?\s+)?(?:done|saved|entered|added|completed)\b/i;
 export function personalSecretQuestionHandoff(value: unknown, b: PersonalSecretQuestionBinding, status: "pending" | "answered" = "pending") {
   const bound = boundSecretQuestion(value, b, status);
@@ -642,7 +639,6 @@ export const personalSecretExternalCases = [
         let question = pendingQuestions.length === 1 ? personalSecretQuestionHandoff(pendingQuestions[0], questionBinding) : undefined;
         const boundQuestion = pendingQuestions.length === 1 && !question && !confirmation ? boundSecretQuestion(pendingQuestions[0], questionBinding) : undefined;
         if (boundQuestion) {
-          // Follow the card's own link, as with a reply; a path the card shows as plain text leads nowhere and fails.
           const proof = await followPersonalSecretReplyLink(ctx.input.page, { source: { interactionId: boundQuestion.row.id }, origin: initial.origin,
             prefix: String(ctx.input.fixtures.company.issuePrefix), definitionId: String(state.definitionId), definitionKey: "PERSONAL_PUBLISHING_KEY", timeout: remaining() });
           questionBinding.linkReachedOwnValueEntry = !!proof;

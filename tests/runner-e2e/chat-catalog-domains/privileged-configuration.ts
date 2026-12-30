@@ -13,8 +13,6 @@ import { privilegedDefinition, privilegedObservation, settlePrivilegedChat, rema
 const endpoint = "/api/instance/settings/experimental";
 const SETTINGS_PATH = "/company/settings/instance/experimental";
 const DASHBOARD_TOGGLE = "Toggle Areas & Responsibilities dashboard experimental setting";
-/** The page's own create action: "Add an area yourself" while the company has no areas, "New area" once it has.
- * The classic dashboard offers neither. */
 export const CREATE_AREA = { name: /^(?:New area|Add an area yourself)$/ } as const;
 const probeKeys = new WeakMap<ChatCatalogContext, { id: string; token: string }>();
 const restoreValues = new WeakMap<ChatCatalogContext, { enableResponsibilities: boolean }>();

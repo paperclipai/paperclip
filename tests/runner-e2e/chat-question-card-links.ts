@@ -1,16 +1,10 @@
 import type { Locator, Page } from "@playwright/test";
 import type { ChatRun } from "./chat-flow.js";
 
-/**
- * Links a person can click on the question card a run left as its answer. The agent may end its turn on a
- * card instead of a comment, and the conversation then shows that card in place of the composer. Only anchors
- * the page rendered count: a path the card shows as plain text is not a link.
- */
 export interface QuestionCardInteraction {
   id?: string; companyId?: string; issueId?: string; kind?: string; status?: string; createdByAgentId?: string | null;
   createdByUserId?: string | null; sourceRunId?: string | null; dismissedAt?: unknown; resolvedAt?: unknown;
 }
-/** The conversation's pending question cards that one of the lead's own runs in it created. */
 export function pendingLeadQuestionCards(input: { companyId: string; sourceId: string; leadId: string; runs: readonly ChatRun[]; interactions: readonly QuestionCardInteraction[] }): string[] {
   const runs = new Set(input.runs.filter(run => run.agentId === input.leadId && run.companyId === input.companyId
     && ((run as ChatRun & { nativeIssueId?: string }).nativeIssueId ?? run.contextSnapshot?.issueId) === input.sourceId).map(run => run.id));
@@ -19,7 +13,6 @@ export function pendingLeadQuestionCards(input: { companyId: string; sourceId: s
     && card.createdByAgentId === input.leadId && !card.createdByUserId && !!card.sourceRunId && runs.has(card.sourceRunId)).map(card => card.id!);
 }
 const TAKEOVER = "task-chat-composer-takeover";
-/** Runs in the page. Undefined while none of the cards is shown. */
 export function readQuestionCardDomLinks(input: { cardIds: string[]; takeover: string }): string[] | undefined {
   const visible = (element: Element) => {
     for (let node: Element | null = element; node; node = node.parentElement) {
@@ -35,7 +28,6 @@ export function readQuestionCardDomLinks(input: { cardIds: string[]; takeover: s
   return [...new Set(shown.flatMap(node => Array.from(node.querySelectorAll("a[href]")).filter(visible).map(link => link.getAttribute("href")!)))];
 }
 export const QUESTION_CARD_RENDER_WAIT_MS = 10_000;
-/** The API reports a saved card before the open conversation shows it, so wait (bounded) for it to appear. */
 export async function collectQuestionCardLinks(page: Pick<Page, "evaluate">, cardIds: string[], timeoutMs = QUESTION_CARD_RENDER_WAIT_MS, intervalMs = 250): Promise<string[]> {
   if (!cardIds.length) return [];
   for (let attempt = 0, attempts = Math.max(1, Math.ceil(timeoutMs / intervalMs)); attempt < attempts; attempt++) {

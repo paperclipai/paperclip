@@ -20,12 +20,9 @@ export interface RuntimeObservation extends InternalObservation {
   instruction?: InstructionFile;
   instructionHistory?: { revisions: InstructionFile["revision"][] };
   instructionSideFile?: { content: string };
-  /** Links the page rendered on the lead's pending question card in this conversation. */
   questionCardLinks?: string[];
 }
-/** Every link the person can click in the lead's answer: in its replies, and on a question card it left instead. */
 export const answerLinks = (o: Pick<RuntimeObservation, "links" | "questionCardLinks">): string[] => [...o.links, ...(o.questionCardLinks ?? [])];
-/** Adds the pending card's rendered links; only the cases that grade a link the person must follow ask for them. */
 export async function observeRuntimeWithCardLinks(ctx: ChatCatalogContext, state: Record<string, unknown>): Promise<RuntimeObservation> {
   const o = await observeRuntime(ctx, state), source = ctx.issue();
   if (!source) return o;

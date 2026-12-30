@@ -25,7 +25,6 @@ export interface ApiRead {
   paged?: boolean;
   /** Other accepted queries, e.g. a project filter. */
   queries?: ReadonlyArray<Record<string, unknown>>;
-  /** Accept only `queries` (and `paged`), not the same read without a query. */
   queryRequired?: boolean;
 }
 
