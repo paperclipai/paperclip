@@ -1,3 +1,5 @@
+import { deriveTaskKey } from "./task-session-reset.js";
+export { deriveTaskKey };
 import type { DurableIssueWake } from "../durable-issue-wakeup.js";
 import { withReplyContext } from "../comment-replies.js";
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
@@ -115,7 +117,7 @@ import {
   type AgentOrgRow,
 } from "../agent-invokability.js";
 import { redactSensitiveText } from "../../redaction.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../run-secret-redaction.js";
 import {
   readPaperclipSkillSyncPreference,
   writePaperclipSkillSyncPreference,
@@ -1708,21 +1710,6 @@ export async function createManagedMcpRunConfig(input: {
   };
 }
 
-export function deriveTaskKey(
-  contextSnapshot: Record<string, unknown> | null | undefined,
-  payload: Record<string, unknown> | null | undefined,
-) {
-  return (
-    readNonEmptyString(contextSnapshot?.taskKey) ??
-    readNonEmptyString(contextSnapshot?.taskId) ??
-    readNonEmptyString(contextSnapshot?.issueId) ??
-    readNonEmptyString(payload?.taskKey) ??
-    readNonEmptyString(payload?.taskId) ??
-    readNonEmptyString(payload?.issueId) ??
-    null
-  );
-}
-
 function mergeWakeCommentIds(...values: Array<unknown>): string[] {
   const merged: string[] = [];
   const append = (value: unknown) => {
@@ -2447,6 +2434,7 @@ export async function readHeartbeatWakeComments(db: Db, companyId: string, issue
       deletedByAgentId: issueComments.deletedByAgentId,
       deletedByUserId: issueComments.deletedByUserId,
       deletedByRunId: issueComments.deletedByRunId,
+      replyToCommentId: issueComments.replyToCommentId,
       sourceTrust: issueComments.sourceTrust,
       createdAt: issueComments.createdAt,
     })
@@ -2582,6 +2570,17 @@ export async function buildPaperclipWakePayload(input: {
   // Experimental: agents write user-interaction content in ASD-STE100
   // Simplified Technical English (rendered as a prompt directive downstream).
   simplifiedEnglishInteractions?: boolean;
+  preloadedRedactionValues?: readonly string[] | Promise<readonly string[]>;
+  preloadedReadByEarlierTurnPromise?: Promise<Set<string>>;
+  preloadedAttachmentRowsDescPromise?: Promise<
+    Array<{
+      id: string;
+      issueCommentId: string | null;
+      filename: string | null;
+      contentType: string | null;
+      byteSize: number | null;
+    }>
+  >;
 }) {
   const executionStage = parseObject(input.contextSnapshot.executionStage);
   const commentIds = extractWakeCommentIds(input.contextSnapshot);
@@ -2640,11 +2639,13 @@ export async function buildPaperclipWakePayload(input: {
   const commentsById = new Map(
     commentRows.map((comment) => [comment.id, comment]),
   );
-  const readByEarlierTurnPromise = issueId && input.agentId
-    ? readByEarlierTurnCommentIds(input.db, { companyId: input.companyId, issueId, agentId: input.agentId,
-      commentIds: commentRows.filter(row => !row.deletedAt).map(row => row.id), currentRunId: input.runId ?? null })
-      .catch(() => new Set<string>())
-    : Promise.resolve(new Set<string>());
+  const readByEarlierTurnPromise = input.preloadedReadByEarlierTurnPromise
+    ? input.preloadedReadByEarlierTurnPromise
+    : issueId && input.agentId
+      ? readByEarlierTurnCommentIds(input.db, { companyId: input.companyId, issueId, agentId: input.agentId,
+        commentIds: commentRows.filter(row => !row.deletedAt).map(row => row.id), currentRunId: input.runId ?? null })
+        .catch(() => new Set<string>())
+      : Promise.resolve(new Set<string>());
   const issueDescription = conversationMode ? null : issueSummary?.description ?? null;
   const issueDescriptionTruncated =
     issueDescription !== null &&
@@ -2728,35 +2729,48 @@ export async function buildPaperclipWakePayload(input: {
       ? [comment.id]
       : [],
   );
+  const queryAttachmentRowsDesc = () =>
+    input.db
+      .select({
+        id: issueAttachments.id,
+        issueCommentId: issueAttachments.issueCommentId,
+        filename: assets.originalFilename,
+        contentType: assets.contentType,
+        byteSize: assets.byteSize,
+      })
+      .from(issueAttachments)
+      .innerJoin(
+        assets,
+        and(
+          eq(issueAttachments.assetId, assets.id),
+          eq(assets.companyId, input.companyId),
+        ),
+      )
+      .where(
+        and(
+          eq(issueAttachments.companyId, input.companyId),
+          eq(issueAttachments.issueId, issueId!),
+          inArray(issueAttachments.issueCommentId, attachmentCommentIds),
+        ),
+      )
+      .orderBy(desc(issueAttachments.createdAt), desc(issueAttachments.id))
+      .limit(MAX_INLINE_WAKE_ATTACHMENTS + 1);
   const [readByEarlierTurn, attachmentRowsDesc, annotationDeltas] = await Promise.all([
     readByEarlierTurnPromise,
     !issueId || attachmentCommentIds.length === 0
       ? Promise.resolve([])
-      : input.db
-          .select({
-            id: issueAttachments.id,
-            issueCommentId: issueAttachments.issueCommentId,
-            filename: assets.originalFilename,
-            contentType: assets.contentType,
-            byteSize: assets.byteSize,
+      : input.preloadedAttachmentRowsDescPromise
+        ? input.preloadedAttachmentRowsDescPromise.then((rows) => {
+            const allowedIds = new Set(attachmentCommentIds);
+            const filtered = rows.filter(
+              (row) => row.issueCommentId !== null && allowedIds.has(row.issueCommentId),
+            );
+            if (rows.length > MAX_INLINE_WAKE_ATTACHMENTS && filtered.length < rows.length) {
+              return queryAttachmentRowsDesc();
+            }
+            return filtered.slice(0, MAX_INLINE_WAKE_ATTACHMENTS + 1);
           })
-          .from(issueAttachments)
-          .innerJoin(
-            assets,
-            and(
-              eq(issueAttachments.assetId, assets.id),
-              eq(assets.companyId, input.companyId),
-            ),
-          )
-          .where(
-            and(
-              eq(issueAttachments.companyId, input.companyId),
-              eq(issueAttachments.issueId, issueId),
-              inArray(issueAttachments.issueCommentId, attachmentCommentIds),
-            ),
-          )
-          .orderBy(desc(issueAttachments.createdAt), desc(issueAttachments.id))
-          .limit(MAX_INLINE_WAKE_ATTACHMENTS + 1),
+        : queryAttachmentRowsDesc(),
     annotationCommentId && issueId
       ? input.db
           .select({
@@ -2875,8 +2889,8 @@ export async function buildPaperclipWakePayload(input: {
     descriptors.push({
       id: attachment.id,
       filename: attachment.filename?.trim() || "attachment",
-      contentType: attachment.contentType,
-      byteSize: attachment.byteSize,
+      contentType: attachment.contentType ?? "application/octet-stream",
+      byteSize: attachment.byteSize ?? 0,
       contentPath: `/api/attachments/${attachment.id}/content`,
     });
     attachmentsByCommentId.set(attachment.issueCommentId, descriptors);
@@ -3196,13 +3210,18 @@ export async function buildPaperclipWakePayload(input: {
     truncated: payloadTruncated,
     fallbackFetchNeeded: payloadTruncated || missingCommentCount > 0,
   };
-  return issueId
-    ? createRunSecretRedactionRegistry(input.db).redactForIssue(
-        input.companyId,
-        issueId,
-        payload,
-      )
-    : payload;
+  if (!issueId) return payload;
+  if (input.preloadedRedactionValues !== undefined) {
+    const resolvedValues = await input.preloadedRedactionValues;
+    return resolvedValues.length > 0
+      ? redactRegisteredSecretValues(payload, [...resolvedValues])
+      : payload;
+  }
+  return createRunSecretRedactionRegistry(input.db).redactForIssue(
+    input.companyId,
+    issueId,
+    payload,
+  );
 }
 
 function readNonEmptyString(value: unknown): string | null {
@@ -3265,6 +3284,7 @@ export function createHeartbeatRunPreparation(db: Db) {
         externalConversationState: externalConversationStateSql(),
         conversationAgentId: issues.conversationAgentId,
         conversationUserId: issues.conversationUserId,
+        conversationProjectId: issues.conversationProjectId,
         conversationState: issues.conversationState,
         conversationSessionGeneration: issues.conversationSessionGeneration,
         conversationBoundaryCommentId: issues.conversationBoundaryCommentId,
@@ -3278,9 +3298,20 @@ export function createHeartbeatRunPreparation(db: Db) {
         reviewPolicy: issues.reviewPolicy,
         priority: issues.priority,
         projectId: issues.projectId,
+        channelId: issues.channelId,
+        billingCode: issues.billingCode,
         projectWorkspaceId: issues.projectWorkspaceId,
         executionWorkspaceId: issues.executionWorkspaceId,
+        workspaceSelection: issues.workspaceSelection,
+        workspacePendingSelection: issues.workspacePendingSelection,
+        workspaceBindingRevision: issues.workspaceBindingRevision,
+        checkoutRunId: issues.checkoutRunId,
+        executionRunId: issues.executionRunId,
         sourceTrust: issues.sourceTrust,
+        visibility: issues.visibility,
+        privacyRootIssueId: issues.privacyRootIssueId,
+        assigneeUserId: issues.assigneeUserId,
+        createdByAgentId: issues.createdByAgentId,
         executionWorkspacePreference: issues.executionWorkspacePreference,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeAdapterOverrides: issues.assigneeAdapterOverrides,
@@ -3296,6 +3327,29 @@ export function createHeartbeatRunPreparation(db: Db) {
         originIdentityContextId: issues.originIdentityContextId,
         continuationIdentityContextId: issues.continuationIdentityContextId,
         updatedAt: issues.updatedAt,
+        boundWorkspaceSourceIssueId: sql<string | null>`(
+          select ew.source_issue_id::text
+          from execution_workspaces ew
+          where ${issues.executionWorkspaceId} is not null
+            and ew.id = ${issues.executionWorkspaceId}
+            and ew.company_id = ${issues.companyId}
+        )`,
+        hasProjectMentions: sql<boolean>`(
+          coalesce(${issues.title}, '') like '%project://%'
+          or coalesce(${issues.description}, '') like '%project://%'
+          or exists (
+            select 1 from ${issueComments} ic
+            where ic.company_id = ${issues.companyId}
+              and ic.issue_id = ${issues.id}
+              and ic.deleted_at is null
+              and ic.body like '%project://%'
+          )
+        )`,
+        hasChildIssues: sql<boolean>`exists (
+          select 1 from ${issues} child
+          where child.company_id = ${issues.companyId}
+            and child.parent_id = ${issues.id}
+        )`,
       })
       .from(issues)
       .leftJoin(chatConversations, and(
@@ -3331,8 +3385,14 @@ export function createHeartbeatRunPreparation(db: Db) {
       reviewPolicy: checkedOut.reviewPolicy,
       priority: checkedOut.priority,
       projectId: checkedOut.projectId,
+      billingCode: checkedOut.billingCode,
       projectWorkspaceId: checkedOut.projectWorkspaceId,
       executionWorkspaceId: checkedOut.executionWorkspaceId,
+      workspaceSelection: checkedOut.workspaceSelection,
+      workspacePendingSelection: checkedOut.workspacePendingSelection,
+      workspaceBindingRevision: checkedOut.workspaceBindingRevision,
+      checkoutRunId: checkedOut.checkoutRunId,
+      executionRunId: checkedOut.executionRunId,
       executionWorkspacePreference: checkedOut.executionWorkspacePreference,
       assigneeAgentId: checkedOut.assigneeAgentId,
       assigneeAdapterOverrides: checkedOut.assigneeAdapterOverrides,
@@ -3504,6 +3564,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       source?: WakeupOptions["source"] | null;
       triggerDetail?: WakeupOptions["triggerDetail"] | null;
       existingRunResponsibleUserId?: string | null;
+      preloadedWakeComments?: ReadonlyArray<{ id: string; authorUserId: string | null }>;
     } & (
       | {
           routineEnvContext: Awaited<ReturnType<typeof getRoutineEnvForExecutionIssue>>;
@@ -3537,19 +3598,24 @@ export function createHeartbeatRunPreparation(db: Db) {
       messageIds.length &&
       !input.contextSnapshot.retryOfRunId
     ) {
-      const messages = await reader
-        .select({
-          id: issueComments.id,
-          authorUserId: issueComments.authorUserId,
-        })
-        .from(issueComments)
-        .where(
-          and(
-            eq(issueComments.companyId, input.companyId),
-            eq(issueComments.issueId, input.issueContext.id),
-            inArray(issueComments.id, messageIds),
-          ),
-        );
+      const canUsePreloaded =
+        input.preloadedWakeComments !== undefined &&
+        messageIds.every((id) => input.preloadedWakeComments!.some((row) => row.id === id));
+      const messages = canUsePreloaded
+        ? input.preloadedWakeComments!
+        : await reader
+            .select({
+              id: issueComments.id,
+              authorUserId: issueComments.authorUserId,
+            })
+            .from(issueComments)
+            .where(
+              and(
+                eq(issueComments.companyId, input.companyId),
+                eq(issueComments.issueId, input.issueContext.id),
+                inArray(issueComments.id, messageIds),
+              ),
+            );
       for (const id of [...messageIds].reverse()) {
         const author = messages.find(
           (message) => message.id === id,
@@ -3601,17 +3667,26 @@ export function createHeartbeatRunPreparation(db: Db) {
     issueContext: Awaited<ReturnType<typeof getIssueExecutionContext>> | null;
     routineEnvContext: Awaited<
       ReturnType<typeof getRoutineEnvForExecutionIssue>
-    >;
+    > | null;
+    preloadedWakeupRequest?: import("../run-identity.js").PreloadedOperatorWakeupRequest | null;
+    preloadedWakeComments?: ReadonlyArray<{ id: string; authorUserId: string | null }>;
   }) {
-    const operatorIdentity = await explicitOperatorRunIdentity(db, input.run);
+    const operatorIdentity = await explicitOperatorRunIdentity(
+      db,
+      input.run,
+      input.preloadedWakeupRequest !== undefined
+        ? { preloadedWakeupRequest: input.preloadedWakeupRequest }
+        : undefined,
+    );
     const responsibleUserId = operatorIdentity?.actorId ?? await resolveResponsibleUserIdForRunSeed({
       companyId: input.run.companyId,
       contextSnapshot: input.contextSnapshot,
       issueContext: input.issueContext,
-      routineEnvContext: input.routineEnvContext,
+      routineEnvContext: input.routineEnvContext ?? { routineId: null, env: null, responsibleUserId: null },
       existingRunResponsibleUserId: input.run.responsibleUserId,
       source: input.run.invocationSource as WakeupOptions["source"],
       triggerDetail: input.run.triggerDetail as WakeupOptions["triggerDetail"],
+      preloadedWakeComments: input.preloadedWakeComments,
     });
     if (!responsibleUserId) {
       throw new HttpError(

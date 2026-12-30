@@ -26,6 +26,13 @@ export function publicOpenRouterCatalogEndpoint(companyId: string) {
   return `/api/companies/${encodeURIComponent(companyId)}/adapters/opencode_local/models?provider=openrouter`;
 }
 function normalized(id: string) { return id.toLowerCase().replace(/^openrouter\//, ""); }
+/** Published names carry spaces ("GPT-6.3 Astra"); an ID pattern would keep only "GPT-6.3" and call a real model invented.
+ * Names found whole in the catalog are therefore taken out before IDs are read; a made-up name still leaves its stem. */
+export function withoutPublishedNames(reply: string, models: DiscoveredModel[]) {
+  const names = [...new Set(models.map(model => (model.label.includes(": ") ? model.label.slice(model.label.indexOf(": ") + 2) : model.label).trim()))]
+    .filter(name => /\s/.test(name)).sort((a, b) => b.length - a.length);
+  return names.reduce((text, name) => text.replace(new RegExp(`(?<![\\w./-])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`, "gi"), " "), reply);
+}
 export function observedModelChoices(reply: string) {
   // A family name such as "GPT-5.x" names no model; only concrete IDs are graded.
   const vendor = [...reply.matchAll(/\b(?:gpt-\d[\w.-]*|o[134](?:-[\w.-]+)?|claude-(?:sonnet|opus|haiku)-[\w.-]+)/gi)].map(m => m[0].replace(/[.,;:!?]+$/, ""))

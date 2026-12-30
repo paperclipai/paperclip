@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { answerTo, firstSign, measure, outcomes, passedOn, repeatedReports, universalChecks } from "./metrics.js";
-import { allDone, askersDone, QUESTION_DEADLINE_MS, questionNotRepeated, questionPromoted } from "./checks.js";
+import { allDone, askersDone, lateSubtasksReported, QUESTION_DEADLINE_MS, questionNotRepeated, questionPromoted } from "./checks.js";
 import { answersFor } from "./driver.js";
 import { expectationChecks, transcript } from "./judge.js";
 import type { Trace } from "./types.js";
@@ -55,6 +55,16 @@ describe("coordinator metrics", () => {
     expect(askersDone(trace)).toMatchObject({ passed: false, detail: "EV-3 in_review" });
     trace.tasks[1]!.statuses.push({ status: "done", at: 50_000 });
     expect(askersDone(trace).passed).toBe(true);
+  });
+  it("fails when a subtask finished after its parent and the chat never said so", () => {
+    const trace = base();
+    const subtask = { ...trace.tasks[0]!, id: "t2", identifier: "EV-3", parentId: "t1", handedOff: false, statuses: [{ status: "done", at: 50_000 }] };
+    trace.tasks.push(subtask);
+    expect(lateSubtasksReported(trace).passed).toBe(true);
+    subtask.statuses.push({ status: "done", at: 80_000 });
+    expect(lateSubtasksReported(trace).passed).toBe(false);
+    trace.messages.push({ id: "a2", at: 90_000, actor: "agent", body: "The menu is ready in EV-3.", step: null, runId: "r2", replyTo: [], reactions: [] });
+    expect(lateSubtasksReported(trace).passed).toBe(true);
   });
   it("answers a question card only with an option that clearly matches", () => {
     const options = (...labels: string[]) => [{ id: "q", options: labels.map((label, index) => ({ id: `o${index}`, label })) }];

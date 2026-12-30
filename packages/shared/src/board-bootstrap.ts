@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { COMPANY_STATUSES, PAUSE_REASONS } from "./constants.js";
+import { AI_BILLING_POLICIES, COMPANY_STATUSES, PAUSE_REASONS } from "./constants.js";
 import { interactionResolverGovernanceSchema } from "./validators/company.js";
 import type { BoardBootstrap } from "./types/board-bootstrap.js";
 import type { Company } from "./types/company.js";
@@ -11,6 +11,9 @@ const companySnapshotSchema: z.ZodType<Company> = z.object({
   status: z.enum(COMPANY_STATUSES),
   pauseReason: z.enum(PAUSE_REASONS).nullable(),
   pausedAt: z.coerce.date().nullable(),
+  stopReason: z.string().nullable().optional(),
+  stoppedAt: z.coerce.date().nullable().optional(),
+  aiBillingPolicy: z.enum(AI_BILLING_POLICIES).optional(),
   issuePrefix: z.string().min(1),
   issueCounter: z.number(),
   budgetMonthlyCents: z.number(),

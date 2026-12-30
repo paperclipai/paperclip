@@ -71,6 +71,8 @@ export interface ExecutionProjection {
   permittedActions: Array<"inspect_run" | "inspect_recovery">;
   predecessorRunId: string | null;
   successorRunId: string | null;
+  /** The operator must ask the provider to collect this specific queued run or open offer. */
+  manualPickup?: "claude_duet";
   /** Set when phase is "queued" because the agent's concurrency limit is full (cause "agent_at_capacity"). */
   agentQueue?: ExecutionAgentQueue | null;
 }

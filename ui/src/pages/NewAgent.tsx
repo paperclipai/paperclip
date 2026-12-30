@@ -101,15 +101,15 @@ export function NewAgent() {
     );
   }
 
-  if (
-    harnessPolicy.isCloudRunnerProviderAllowed("muse") &&
-    (paramAdapterType === "muse" || paramRunnerProvider === "muse")
-  ) {
+  const externalPreset = paramAdapterType === "claude_duet" || paramRunnerProvider === "claude_duet" ? "claude_duet"
+    : paramAdapterType === "muse" || paramRunnerProvider === "muse" ? "muse" : null;
+  if (externalPreset && harnessPolicy.isCloudRunnerProviderAllowed(externalPreset)) {
     return (
       <ExternalAgentInviteDialog
         companyId={selectedCompanyId}
-        initialPreset="muse"
+        initialPreset={externalPreset}
         initialMuseName={paramName}
+        initialDuetName={paramName}
         onClose={() => navigate("/agents/all")}
         onBack={() => navigate("/agents/all")}
       />

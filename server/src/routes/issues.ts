@@ -144,6 +144,7 @@ import { Router, type Request, type RequestHandler, type Response } from "expres
 import multer from "multer";
 import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { loadTaskGroups } from "../services/task-groups.js";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, applyAntigravitySwarmMarkers, loadAntigravitySwarmCommentMarkers, loadAntigravitySwarmCommentMarkersForIssues, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
@@ -184,6 +185,8 @@ import {
   recordIssueLinks,
   records as companyRecords,
 } from "@paperclipai/db";
+import { currentPluginInteractionOrigin } from "../services/plugin-interaction-context.js";
+import { dashboardConversationReadable } from "../services/responsibility-privacy.js";
 import {
   areAgentsPositivelyLowTrust,
   assertLowTrustTaskCreationAllowed,
@@ -6432,7 +6435,7 @@ export function issueRoutes(
       /** Used only to name the task in denial copy (plan §6). */
       identifier?: string | null;
     },
-    options: { allowVisibleIssueWrite?: boolean } = {},
+    options: { allowVisibleIssueWrite?: boolean; allowIdleMcpStatusChange?: boolean } = {},
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return false;
     if (req.actor.type !== "agent") return true;
@@ -6540,7 +6543,7 @@ export function issueRoutes(
       }
       return boundaryDecision;
     }
-    if (issue.status !== "in_progress") {
+    if (issue.status !== "in_progress" || options.allowIdleMcpStatusChange) {
       return boundaryDecision;
     }
     const runId = requireAgentRunId(req, res);
@@ -9612,6 +9615,7 @@ export function issueRoutes(
       canReadCompanyScope?: boolean;
       timing?: ReturnType<typeof createIssueListTiming>;
       skipEtag?: boolean;
+      includeTaskGroups?: boolean;
     } = {},
   ): Promise<IssueListPreparedResponse> {
     const timing = options.timing;
@@ -9830,15 +9834,27 @@ export function issueRoutes(
       };
     }
     const resolvedChannelPaths = channelPaths ?? new Map<string, string>();
+    const taskGroups = options.includeTaskGroups && req.actor.type === "board" && req.actor.userId && result.length > 0
+      ? await loadTaskGroups(db, {
+          companyId,
+          taskIds: result.map((issue) => issue.id),
+          viewerUserId: req.actor.userId,
+          readable: listFilters.readCondition ?? sql`true`,
+        })
+      : null;
     return {
       kind: "full",
-      body: result.map((issue) => ({
-        ...stripIssueClaimTokenHash(issue),
-        channelPath: issue.channelId ? (resolvedChannelPaths.get(issue.channelId) ?? null) : null,
-        successfulRunHandoff: handoffStates.get(issue.id) ?? null,
-        activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, recoveryActionByIssue.get(issue.id) ?? null),
-        interruption: interruptions.get(issue.id) ?? null,
-      })),
+      body: result.map((issue) => {
+        const groupState = taskGroups?.get(issue.id);
+        return {
+          ...stripIssueClaimTokenHash(issue),
+          channelPath: issue.channelId ? (resolvedChannelPaths.get(issue.channelId) ?? null) : null,
+          successfulRunHandoff: handoffStates.get(issue.id) ?? null,
+          activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, recoveryActionByIssue.get(issue.id) ?? null),
+          interruption: interruptions.get(issue.id) ?? null,
+          ...(groupState ? { taskGroup: groupState.group, taskGroupReason: groupState.reason } : {}),
+        };
+      }),
       pagination,
       serverTimingPhases: timing?.phases(),
     };
@@ -10315,12 +10331,16 @@ export function issueRoutes(
     // readCondition is a Drizzle SQL object with cyclic internal references;
     // actor identity already scopes the coordinator key, so only serializable
     // request filters belong in its normalized query.
+    const includeTaskGroups =
+      req.query.includeTaskGroup === "true" ||
+      req.query.includeTaskGroup === "1";
     const { readCondition: _readCondition, ...requestKeyFilters } = listFilters;
     const requestKey = issueListRequestKey({
       req,
       companyId,
       normalizedQuery: {
         ...requestKeyFilters,
+        includeTaskGroups,
         view,
       },
     });
@@ -10337,6 +10357,7 @@ export function issueRoutes(
           reportPagination: true,
           canReadCompanyScope,
           timing,
+          includeTaskGroups,
         });
       },
     });
@@ -16728,6 +16749,11 @@ export function issueRoutes(
       const mcpParticipationChange = req.actor.source === "mcp_oauth" &&
         ["status", "assigneeAgentId", "assigneeUserId", "blockedByIssueIds", "parentId", "projectId"].some(key => req.body[key] !== undefined);
       if (mcpParticipationChange) await assertMcpTaskParticipation(db, existing);
+      // Stop can leave an in-progress task with no execution owner. A direct
+      // status change by its assignee still goes through the locked MCP gates.
+      const allowIdleMcpStatusChange = isDirectMcpAgent(req) && req.body.status !== undefined &&
+        existing.status === "in_progress" && existing.assigneeAgentId === req.actor.agentId &&
+        !existing.checkoutRunId && !existing.executionRunId;
 
       assertNoAgentHostWorkspaceCommandMutation(
         req,
@@ -16756,7 +16782,7 @@ export function issueRoutes(
         req,
         res,
         existing,
-        { allowVisibleIssueWrite: true },
+        { allowVisibleIssueWrite: true, allowIdleMcpStatusChange },
       );
       if (!issueMutationAccess) return;
       if ((req.body.comment || req.body.summary) && !(await assertBoardCommentNotPaused(req, res, existing))) return;
@@ -18078,6 +18104,10 @@ export function issueRoutes(
                 assertDirectMcpAgentOrdinaryIssue(req, lockedIssue);
                 await lockAgentMcpMutation(tx, lockedIssue.companyId, req.actor, "update_task");
                 await assertLockedDirectMcpTaskUpdate(tx, req, lockedIssue, mcpParticipationChange);
+                if (allowIdleMcpStatusChange &&
+                  (lockedIssue.assigneeAgentId !== actor.agentId || lockedIssue.checkoutRunId || lockedIssue.executionRunId)) {
+                  throw conflict("The task's assignment or execution changed before the status update.");
+                }
                 if (lowTrustAgentWrite) {
                   await assertLowTrustTaskWriteAllowed(tx, existing.companyId, lockedIssue, req.actor);
                 }
@@ -22621,10 +22651,75 @@ export function issueRoutes(
     (req, res, next) => validate(req.body?.nativeCommand === ANTIGRAVITY_SWARM_COMMAND ? addIssueSwarmCommentSchema : addIssueCommentSchema)(req, res, next),
     async (req, res) => {
       const id = req.params.id as string;
+      const swarmRequested = req.body.nativeCommand === ANTIGRAVITY_SWARM_COMMAND;
+      const canPreflightWarmBoardChat =
+        supportsTransactionalDirectCommentClaim &&
+        typeof heartbeat.readWarmBoardChatPreflight === "function" &&
+        typeof heartbeat.tryDirectClaimWarmBoardChatComment === "function" &&
+        !swarmRequested &&
+        req.actor.type === "board" &&
+        Boolean(req.actor.userId) &&
+        isUuidLike(id) &&
+        Boolean(req.body.clientRequestId) &&
+        !isConversationReset(req.body.body) &&
+        (req.body.attachmentIds?.length ?? 0) === 0 &&
+        !req.body.replyToCommentId &&
+        (req.body.schemaBlocks?.length ?? 0) === 0 &&
+        scanSchemaFences(String(req.body.body ?? "")).length === 0;
+
+      let preloadedGeneralSettings: Awaited<ReturnType<typeof instanceSettings.getGeneral>> | null = null;
+      let preloadedExperimentalSettings: Awaited<ReturnType<typeof instanceSettings.getExperimental>> | null = null;
+      let preloadedSchedulingSuppression: { suppressed: boolean } | null = null;
+      let preloadedWarmChatPreflight: Awaited<ReturnType<NonNullable<typeof heartbeat.readWarmBoardChatPreflight>>> | null = null;
+      let baseIssue: Awaited<ReturnType<typeof getBaseIssueById>>;
+      if (canPreflightWarmBoardChat) {
+        const shouldCheckInstanceAdmin =
+          !req.actor.ignoreInstanceAdmin &&
+          req.actor.source !== "local_implicit" &&
+          req.actor.source !== "mcp_oauth" &&
+          req.actor.source !== "cloud_tenant" &&
+          !req.actor.isInstanceAdmin;
+        const [
+          baseIssueRes,
+          generalSettingsRes,
+          experimentalSettingsRes,
+          schedulingSuppressionRes,
+          preflightRes,
+        ] = await Promise.allSettled([
+          getBaseIssueById(id),
+          instanceSettings.getGeneral(),
+          instanceSettings.getExperimental(),
+          typeof heartbeat.resolveSchedulingSuppression === "function"
+            ? heartbeat.resolveSchedulingSuppression()
+            : Promise.resolve({ suppressed: false }),
+          heartbeat.readWarmBoardChatPreflight!({
+            issueId: id,
+            userId: req.actor.userId!,
+            checkInstanceAdmin: shouldCheckInstanceAdmin,
+          }),
+        ]);
+        if (baseIssueRes.status === "rejected") throw baseIssueRes.reason;
+        baseIssue = baseIssueRes.value;
+        if (generalSettingsRes.status === "fulfilled") {
+          preloadedGeneralSettings = generalSettingsRes.value;
+        }
+        if (experimentalSettingsRes.status === "fulfilled") {
+          preloadedExperimentalSettings = experimentalSettingsRes.value;
+        }
+        if (schedulingSuppressionRes.status === "fulfilled") {
+          preloadedSchedulingSuppression = schedulingSuppressionRes.value;
+        }
+        if (preflightRes.status === "fulfilled") {
+          preloadedWarmChatPreflight = preflightRes.value;
+        }
+      } else {
+        baseIssue = await getBaseIssueById(id);
+      }
+
       const issue = await getAccessibleResource(
         req,
         res,
-        getBaseIssueById(id),
+        baseIssue,
         "Issue not found",
       );
       if (!issue) return;
@@ -22640,7 +22735,6 @@ export function issueRoutes(
           : Promise.resolve();
       trialBlockCheckPromise.catch(() => {});
       // Trusted /swarm: the composer sends it as a structured field; comment text is never read as a command.
-      const swarmRequested = req.body.nativeCommand === ANTIGRAVITY_SWARM_COMMAND;
       if (swarmRequested) {
         await trialBlockCheckPromise;
         if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("Only a signed-in user can start a swarm");
@@ -22766,6 +22860,79 @@ export function issueRoutes(
         const hasChatReplyTarget = Boolean(req.body.replyToCommentId);
         const actor = getActorInfo(req);
         const userId = req.actor.userId;
+
+        if (
+          canPreflightWarmBoardChat &&
+          preloadedWarmChatPreflight &&
+          preloadedGeneralSettings &&
+          validatedCommentSchemaBlocks.length === 0 &&
+          req.body.schemaBlocks === undefined &&
+          typeof heartbeat.tryDirectClaimWarmBoardChatComment === "function"
+        ) {
+          await trialBlockCheckPromise;
+          const preflight = preloadedWarmChatPreflight;
+          const boardDirectOwnerReadable =
+            !req.actor.authorizingUserId &&
+            !req.actor.onBehalfOfUserId &&
+            !currentPluginInteractionOrigin()?.agentId &&
+            dashboardConversationReadable(req.actor, issue) &&
+            issue.channelId === null &&
+            (req.actor.source === "local_implicit" ||
+              ((Boolean(req.actor.isInstanceAdmin) ||
+                preflight.isInstanceAdmin ||
+                preflight.hasActiveMembership) &&
+                (issue.createdByUserId === userId ||
+                  issue.responsibleUserId === userId ||
+                  issue.assigneeUserId === userId)));
+
+          if (boardDirectOwnerReadable) {
+            const [experimentalSettings, schedulingSuppression] =
+              preloadedExperimentalSettings !== null && preloadedSchedulingSuppression !== null
+                ? [preloadedExperimentalSettings, preloadedSchedulingSuppression]
+                : await Promise.all([
+                    preloadedExperimentalSettings ?? instanceSettings.getExperimental(),
+                    preloadedSchedulingSuppression ??
+                      (typeof heartbeat.resolveSchedulingSuppression === "function"
+                        ? heartbeat.resolveSchedulingSuppression()
+                        : Promise.resolve({ suppressed: false })),
+                  ]);
+            const fastOutcome = await heartbeat.tryDirectClaimWarmBoardChatComment({
+              preflight,
+              issue,
+              userId,
+              actorType: actor.actorType,
+              actorId: actor.actorId,
+              body: req.body.body,
+              clientRequestId: req.body.clientRequestId,
+              metadata: mergeCommentPageContextMetadata(undefined, req.body.pageContext),
+              ...(validatedCommentKvLabels !== undefined
+                ? { kvLabels: validatedCommentKvLabels }
+                : {}),
+              censorUsernameInLogs: preloadedGeneralSettings.censorUsernameInLogs,
+              experimentalSettings,
+              schedulingSuppression,
+            });
+            if (fastOutcome) {
+              for (const publication of fastOutcome.publications) {
+                publishActivity(publication);
+              }
+              const hasChatBodyIssueReferences =
+                extractIssueReferenceMatches(req.body.body).length > 0;
+              if (!hasChatBodyIssueReferences) {
+                issueReferencesSvc.noteNewPlainComment?.(fastOutcome.comment.id);
+              }
+              const dispatchPromise = fastOutcome.dispatchAfterCommit();
+              const syncPromise = hasChatBodyIssueReferences
+                ? issueReferencesSvc.syncComment(fastOutcome.comment.id)
+                : Promise.resolve();
+              const [, syncRes] = await Promise.allSettled([dispatchPromise, syncPromise]);
+              if (syncRes.status === "rejected") throw syncRes.reason;
+              res.status(201).json(fastOutcome.comment);
+              return;
+            }
+          }
+        }
+
         const [
           trialBlockResult,
           readDecisionResult,
@@ -23132,9 +23299,13 @@ export function issueRoutes(
           issueReferencesSvc.noteNewPlainComment?.(comment.id);
         }
         if (chatTxOutcome.directClaimResult) {
+          const dispatchPromise = chatTxOutcome.directClaimResult.dispatchAfterCommit();
+          const syncPromise = hasChatBodyIssueReferences
+            ? issueReferencesSvc.syncComment(comment.id)
+            : Promise.resolve();
           const [, syncRes] = await Promise.allSettled([
-            chatTxOutcome.directClaimResult.dispatchAfterCommit(),
-            issueReferencesSvc.syncComment(comment.id),
+            dispatchPromise,
+            syncPromise,
           ]);
           if (syncRes.status === "rejected") throw syncRes.reason;
         } else {
@@ -23794,11 +23965,11 @@ export function issueRoutes(
                 ? svc.getExternalConversationStateById(currentIssue.id)
                 : Promise.resolve(null);
           const [
-            taskWakePrefetch,
-            generalSettings,
-            activityRedactor,
-            precheckedExternalStateAndGoal,
-          ] = await Promise.all([
+            taskWakePrefetchResult,
+            generalSettingsResult,
+            activityRedactorResult,
+            precheckedExternalStateAndGoalResult,
+          ] = await Promise.allSettled([
             heartbeat.prefetchInteractiveCommentWake({
               agentId: targetAssigneeId,
               companyId: currentIssue.companyId,
@@ -23830,6 +24001,16 @@ export function issueRoutes(
               };
             }),
           ]);
+          if (precheckedExternalStateAndGoalResult.status === "rejected") {
+            throw precheckedExternalStateAndGoalResult.reason;
+          }
+          if (taskWakePrefetchResult.status === "rejected") throw taskWakePrefetchResult.reason;
+          if (generalSettingsResult.status === "rejected") throw generalSettingsResult.reason;
+          if (activityRedactorResult.status === "rejected") throw activityRedactorResult.reason;
+          const taskWakePrefetch = taskWakePrefetchResult.value;
+          const generalSettings = generalSettingsResult.value;
+          const activityRedactor = activityRedactorResult.value;
+          const precheckedExternalStateAndGoal = precheckedExternalStateAndGoalResult.value;
           (
             currentIssue as { externalConversationState?: "active" | "waiting" | null }
           ).externalConversationState =

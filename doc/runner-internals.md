@@ -636,10 +636,10 @@ sessions first. A per-turn local runner keeps its connection-lease bound.
 
 On a task host (a Paperclip sandbox or Paperclip Computer), a warm runner also stays
 up after its turn. The next message attaches to it, and no runner starts. The runner
-parks (saves its state and stops) after 5 minutes, or at the end of a shorter idle
+parks (saves its state and stops) after 15 minutes, or at the end of a shorter idle
 window. It parks earlier when the controller restarts or the tenant prepares for sleep.
 Until then it counts as idle work, so its machine stays awake. Set
-`PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS` on the controller to change the 5 minutes, up to
+`PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS` on the controller to change the 15 minutes, up to
 the idle window. A lower value uses less memory and machine time, and `0` parks right
 after each turn. After it parks, the controller keeps the session for the rest of the
 window.

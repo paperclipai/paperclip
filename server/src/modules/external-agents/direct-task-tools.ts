@@ -18,12 +18,13 @@ type Connection = typeof dotAgentBindings.$inferSelect;
 
 export type DirectTaskPolicy = {
   provider: Connection["providerKind"];
-  prefix: "paperclip_grok" | "paperclip_dot";
+  prefix: "paperclip_grok" | "paperclip_dot" | "paperclip_duet";
   label: string;
   createKey: string;
   ready: (binding: Connection, grantId: string) => SQL;
   recoveryNeeded?: (db: Db, binding: Connection) => Promise<boolean>;
   recordContact?: (db: Db, binding: Connection) => Promise<void>;
+  waitForTaskFinalization?: (db: Db, binding: Connection, taskId: string) => Promise<boolean>;
   measure?: <T>(phase: "connection" | "admission" | "contact" | "dispatch" | "recheck", run: () => Promise<T>) => Promise<T>;
   recheckReadiness?: boolean;
 };
@@ -42,7 +43,10 @@ async function authorizeConnection(db: Db, principal: McpPrincipal, policy: Dire
 
 type ConcurrentReadCheck = (principal: McpPrincipal, bindingId: string, operation: string) => Promise<boolean>;
 
-async function assertAvailable(db: Db, principal: McpPrincipal, binding: Connection, policy: DirectTaskPolicy, canRead?: () => Promise<boolean>) {
+class ManagedRunWithoutAssignment extends McpCapabilityError {}
+
+async function assertAvailable(db: Db, principal: McpPrincipal, binding: Connection, policy: DirectTaskPolicy,
+  canRead?: () => Promise<boolean>, detectFinalizing = false) {
   const { companyId, agentId } = binding;
   const [state, recovery] = await Promise.all([
     db.execute(sql`select ${externalOverlapSubqueriesSql(companyId, agentId, "direct")}, ${policy.ready(binding, principal.grant.id)} as verified`),
@@ -56,7 +60,9 @@ async function assertAvailable(db: Db, principal: McpPrincipal, binding: Connect
   }
   if (overlap.hasMuse || overlap.dotBindingId || overlap.hasClaimed) {
     if (!overlap.hasMuse && overlap.hasClaimed && overlap.dotBindingId === binding.id && await canRead?.()) return;
-    throw new McpCapabilityError("A managed assignment is active. Use its authorized tools or wait for it to finish.");
+    const message = "A managed assignment is active. Use its authorized tools or wait for it to finish.";
+    if (detectFinalizing && !overlap.hasMuse && !overlap.dotBindingId) throw new ManagedRunWithoutAssignment(message);
+    throw new McpCapabilityError(message);
   }
 }
 
@@ -115,15 +121,33 @@ export function directTaskTools(db: Db, api: ApiDispatch, origin: () => string, 
       const bound: McpPrincipal = {
         ...principal, actor: { type: "agent", source: "mcp_oauth", agentId, companyId, authorizingUserId: operatorId },
       };
-      const admitNew = (query: Db) => measure("admission", async () => {
+      const admitNew = (query: Db, detectFinalizing = false) => measure("admission", async () => {
         await assertAvailable(query, bound, binding, policy, tool.write ? undefined :
-          () => permitsConcurrentRead(bound, binding.id, tool.name.slice(policy.prefix.length + 1)));
+          () => permitsConcurrentRead(bound, binding.id, tool.name.slice(policy.prefix.length + 1)), detectFinalizing);
         const budgets = tool.write ? budgetServiceInTransaction(query) : budgetService(query);
         if (await budgets.getInvocationBlock(companyId, agentId)) {
           throw new McpCapabilityError("Check the agent's budget in Paperclip before retrying.");
         }
       });
-      if (!tool.write) await admitNew(db);
+      if (!tool.write) {
+        const waitForFinalization = tool.name === `${policy.prefix}_get_task` ? policy.waitForTaskFinalization : undefined;
+        try {
+          await admitNew(db, Boolean(waitForFinalization));
+        } catch (error) {
+          if (!(error instanceof ManagedRunWithoutAssignment) || !waitForFinalization || typeof args.taskId !== "string" ||
+              !await waitForFinalization(db, binding, args.taskId)) throw error;
+          const current = await measure("connection", () => authorizeConnection(db, principal, policy));
+          if (current.id !== binding.id || current.generation !== binding.generation || current.operatorId !== operatorId) {
+            throw new McpCapabilityError(`${policy.label} connection changed. Check the task in Paperclip.`);
+          }
+          await admitNew(db, true).catch(recheckError => {
+            if (recheckError instanceof ManagedRunWithoutAssignment) {
+              throw new McpCapabilityError("Paperclip could not verify this task yet. Its work may still be finalizing. Check the task in Paperclip or retry this read. Avoid repeating any writes.");
+            }
+            throw recheckError;
+          });
+        }
+      }
       if (policy.recordContact) await measure("contact", () => policy.recordContact!(db, binding));
       let reserved = false;
       const write = async (receiptId: string) => {

@@ -2,6 +2,7 @@ import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { tryPrepareConversationTurnFast } from "./agent-conversation-turn-fastpath.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { readGrokOutboxCarryover } from "./grok-bot/outbox.js";
 import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody, ONBOARDING_CHAT_ORIGIN_KIND } from "@paperclipai/shared";
@@ -72,7 +73,7 @@ When the person declined an approval card for an action and then asks for that s
 
 When changing defaults or policy for new or future work, update the resource that owns those defaults. Leave existing items and active work unchanged unless the user explicitly includes them in the requested change. This boundary includes metadata and association changes, even when they seem harmless or helpful. Do not broaden the request to align related existing items. Explain which subsequent work inherits the saved defaults and whether existing work changed.
 
-When another task's automatic recovery has stopped (its executionBlocker or recovery record names a cause such as native_session_retry_exhausted and offers Retry), its supported next step is the person's Retry on that task. Retry rechecks the task's current gates (budget, pause, holds) and keeps the failed attempt's evidence. A request to try that task again asks for that Retry. Link the original task, say why it stopped, and tell the person to use Retry there. Do not reassign it, change its status, comment on it to resume it, or create a replacement task to re-run the work: each of these skips its assignee's gates and hides the failed attempt. Take the work over only when the person explicitly asks you to take it over or reassign it.
+When another task's automatic recovery has stopped (its executionBlocker or recovery record names a cause such as native_session_retry_exhausted and offers Retry), its supported next step is the person's Retry on that task. Retry rechecks the task's current gates (budget, pause, holds) and keeps the failed attempt's evidence. A request to try that task again asks for that Retry. Link the original task, say why it stopped, and tell the person to use Retry there. Do not reassign it, change its status, comment on it to resume it, or create a replacement task to re-run the work: each of these skips its assignee's gates and hides the failed attempt. Take the work over only when the person explicitly asks you to take it over or reassign it. When its run is still working or Paperclip already restarted it, say so, link the task, and leave that run alone: do not tell its agent to stop, and do not ask the person for what that run is already getting.
 
 If an operation needs board or instance-operator identity that this execution lacks (its API catalog authorization actor is board, or a call returns 403 "User access required"), that boundary is final: no agent credential, tool or other route can do it, so stop searching for one. Reply now instead of making more calls: say what you already finished, tell the person which control in the Paperclip web app to use, link its page when you know the route (a denial's remediation may name it), and end your response. Do not call other routes to look for a way around it. A user's request or confirmation does not expand your credential's scope. Treat permission denials as boundaries: do not probe host processes, private control files, or unrelated endpoints for alternate access. Distinguish a requested action from a verified action.
 
@@ -185,10 +186,46 @@ export function currentConversationCommentCondition() {
 export async function prepareConversationTurn(
   db: Db,
   run: typeof heartbeatRuns.$inferSelect,
-) {
+  options?: {
+    /**
+     * When set (after caller verified assignable agent, no active pause hold, and dependency
+     * readiness), atomically adopts `checkout_run_id` / `execution_run_id` onto the already
+     * `in_progress` conversation issue in the same single-statement CTE round-trip.
+     */
+    adoptCheckoutForAgentId?: string | null;
+  },
+): Promise<{
+  context: Record<string, unknown>;
+  reset: boolean;
+  conversation: boolean;
+  adoptedCheckout?: boolean;
+}> {
   const context = { ...(run.contextSnapshot ?? {}) };
   const issueId = typeof context.issueId === "string" ? context.issueId : null;
   if (!issueId) return { context, reset: false, conversation: false };
+
+  const commentId =
+    typeof context.wakeCommentId === "string"
+      ? context.wakeCommentId
+      : typeof context.commentId === "string"
+        ? context.commentId
+        : null;
+  const needsHistoricalQuestionBoundary =
+    context.interactionKind === "ask_user_questions" &&
+    context.interactionStatus === "answered" &&
+    typeof context.interactionId === "string" &&
+    typeof context.conversationReplyBoundaryCommentId !== "string";
+
+  const fastResult = await tryPrepareConversationTurnFast(db, {
+    run,
+    context,
+    issueId,
+    commentId,
+    needsHistoricalQuestionBoundary,
+    adoptCheckoutForAgentId: options?.adoptCheckoutForAgentId,
+  });
+  if (fastResult) return fastResult;
+
   let publication: ActivityPublication | null = null;
   const result = await db.transaction(async (tx) => {
     const [issue] = await tx

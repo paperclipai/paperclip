@@ -383,6 +383,11 @@ impl NativeProviderCommandExecutor {
                 &self.state_dir,
                 &self.config,
             )),
+            "claude_duet" => SelectedExecutor::Dot(ExternalCommandExecutor::with_codec(
+                &self.state_dir,
+                &self.config,
+                ExternalProviderCodec::Duet,
+            )),
             "grok_bot" => SelectedExecutor::Dot(ExternalCommandExecutor::with_codec(
                 &self.state_dir,
                 &self.config,
@@ -628,6 +633,13 @@ impl CommandExecutor for NativeProviderCommandExecutor {
         self.selected
             .as_ref()
             .is_some_and(CommandExecutor::provider_poll_is_live)
+    }
+
+    fn retained_output_command_seq(&self) -> Option<u64> {
+        match &self.selected {
+            Some(SelectedExecutor::Dot(executor)) => executor.retained_output_command_seq(),
+            _ => None,
+        }
     }
 
     fn maintain_backpressured_provider(&mut self) -> Result<(), DurableRunnerError> {

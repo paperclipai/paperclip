@@ -1,8 +1,8 @@
 import { retireInheritedRemoteRunnerIdentity } from "../native-runtime/native-inherited-runner-retry.js";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { once } from "node:events";
 import { connect, createServer, type AddressInfo, type Socket } from "node:net";
@@ -782,6 +782,73 @@ describePostgres("heartbeat recovery module ownership", () => {
     } finally {
       registerRunStartHandover(null);
       try { await f.cleanupAll(); } finally { await child.stop(); }
+    }
+  });
+
+  it.each(["stopped", "tool_alive", "alive", "remote_owner", "unknown_provider"] as const)("resumes a failed turn on a reused local runner only once that runner is gone: %s", async condition => {
+    const child = await ownedProcess();
+    const f = await nativeProcessFixture(child.pid, condition === "remote_owner" ? "remote" : "local", "failed");
+    const nativeSessionId = randomUUID(), runnerInstanceId = randomUUID(), ownerId = randomUUID();
+    const deferred = vi.fn();
+    const base = mkdtempSync(resolve(tmpdir(), "reused-runner-recovery-")), binary = resolve(base, "runnerd");
+    try {
+      const verified = condition !== "tool_alive";
+      writeFileSync(binary, `#!/bin/sh\necho '${JSON.stringify({ schema: "paperclip.runner.process-lineage-reap.v1", verified,
+        reason: verified ? null : "processes_remain", journals: 1, signalled: 0, remaining: verified ? [] : [4242] })}'\n`, { mode: 0o755 });
+      vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", base);
+      vi.stubEnv("PAPERCLIP_RUNNER_BINARY", binary);
+      const nativeExecutionInput = {
+        schema: "paperclip.native-execution-input.v1", provider: { kind: "codex", model: null },
+        binding: { companyId: f.run.companyId, issueId: f.run.issueId, agentId: f.run.agentId, runId: f.run.id, executionWorkspaceId: "workspace" },
+        task: { identifier: "TEST", title: "Continue", description: null, prompt: "Continue", workMode: "standard" },
+        workspace: { cwd: base, repoUrl: null, repoRef: null, branchName: null },
+        session: { normalizedSessionId: nativeSessionId, driverKind: "codex_app_server", protocolVersion: 1,
+          lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+        completionContract: { id: "contract", sha256: "sha", schemaVersion: "paperclip.completion-contract.v1",
+          contract: { revision: "1", objective: "Continue", criteria: [{ id: "objective", requirement: "Continue" }] } },
+        interactionResponses: [], credentialBindings: [],
+      };
+      if (condition === "unknown_provider") {
+        const environmentId = randomUUID();
+        await db.insert(environments).values({ id: environmentId, name: environmentId, driver: "plugin", config: {} });
+        await db.insert(environmentLeases).values({ companyId: f.run.companyId, environmentId, heartbeatRunId: f.run.id,
+          issueId: f.run.issueId, provider: null, status: "active" });
+      }
+      await db.update(agents).set({ adapterType: "paperclip_runner", status: "active" }).where(eq(agents.id, f.run.agentId));
+      await db.update(issues).set({ status: "in_progress", assigneeAgentId: f.run.agentId,
+        executionRunId: null, checkoutRunId: null }).where(eq(issues.id, f.run.issueId!));
+      await db.update(nativeRunFinalizations).set({ failureDetail: { recoveryMode: "exact_checkpoint_resume",
+        checkpointExists: true, providerSessionEstablished: true, providerEventsExist: false } })
+        .where(eq(nativeRunFinalizations.runId, f.run.id));
+      await db.update(heartbeatRuns).set({ nativeSessionId, runnerInstanceId, runnerProfileJson: {
+        nativeExecutionInput, sessionCheckpoint: { identity: { runId: f.run.id, companyId: f.run.companyId,
+          issueId: f.run.issueId, agentId: f.run.agentId, sessionId: nativeSessionId }, providerSessionId: "existing-provider",
+          activeTurnId: null, pendingRuntimeRequests: [] } } }).where(eq(heartbeatRuns.id, f.run.id));
+      await db.insert(nativeRunnerCheckpoints).values({ runId: f.run.id, companyId: f.run.companyId,
+        issueId: f.run.issueId!, part: "opaque-checkpoint-record", material: { fixture: true } });
+      const run = await f.current();
+      await db.insert(heartbeatRuns).values({ id: ownerId, companyId: run.companyId, agentId: run.agentId, status: "succeeded",
+        runtimeMode: "native", nativeSessionId, runnerInstanceId, createdAt: new Date(Date.now() - 600_000), finishedAt: new Date(),
+        processPid: run.processPid, processGroupId: run.processGroupId, processStartedAt: run.processStartedAt });
+      await db.update(heartbeatRunEvents).set({ runId: ownerId }).where(eq(heartbeatRunEvents.runId, run.id));
+      await appendHeartbeatRunEvent(db, { companyId: run.companyId, runId: run.id, agentId: run.agentId,
+        eventType: PROCESS_START_REQUESTED, stream: "system", level: "info", payload: { hostname: hostname() } });
+      if (condition !== "alive") await child.stop();
+      await createHeartbeatRecovery(db, f.deps).resumeRetryableNativeProcessSessions({ runId: run.id, onDeferredDeadline: deferred });
+      await Promise.all([...f.deps.activeRunExecutionPromises]);
+      const stopped = condition === "stopped";
+      expect(vi.mocked(f.deps.executeRun).mock.calls.map(([id]) => id)).toEqual(stopped ? [run.id] : []);
+      expect((await f.current()).processPid).toBe(stopped ? null : child.pid);
+      expect(await hasNativeLocalProcessStop(db, run.companyId, run.id)).toBe(stopped);
+      expect(deferred.mock.calls.length > 0).toBe(!stopped);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(base, { recursive: true, force: true });
+      await child.stop();
+      await db.delete(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, f.run.id));
+      await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, ownerId));
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, ownerId));
+      await f.cleanup();
     }
   });
 

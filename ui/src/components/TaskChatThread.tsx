@@ -1,4 +1,8 @@
+import { ProjectChatActivity } from "@/components/project-chat/ProjectChatEntry";
+import { useProjectChatLaneSlot } from "@/components/project-chat/project-chat-feed";
+import { useProjectChatRecipient } from "@/components/project-chat/project-chat-room";
 import { isReplyResult } from "@/lib/reply-result";
+import { DuetRunPickup } from "./DuetRunPickup";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import {
   hasIndexedVisibleRunAnswer,
@@ -55,8 +59,10 @@ import {
   useRef,
   useState,
   type ComponentProps,
+  type ReactElement,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { IssueAssigneePausedNotice } from "@/components/IssueAssigneePausedNotice";
 import type { IssueChatThread } from "@/components/IssueChatThread";
 import {
@@ -514,6 +520,7 @@ function resolvedWithoutUserFacingResponse(value: unknown): boolean {
 }
 
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
+  issueReviewPolicy?: Issue["reviewPolicy"];
   conversationMode?: boolean;
   secondaryQueriesReady?: boolean;
   creationActivity?: ActivityEvent[];
@@ -545,6 +552,60 @@ type PendingComposerInput =
       interaction: TaskChatInteractionItem["interaction"];
       label: string;
     };
+
+/**
+ * Mirrors server `deferrableInteractionExpr` in `issue-question-context.ts`:
+ * governed gates stay reachable in the composer pending indicator even after a
+ * newer user comment, while conversational requests collapse into history.
+ */
+function isGovernedPendingInteraction(
+  interaction: TaskChatInteractionItem["interaction"],
+  issueReviewPolicy?: Issue["reviewPolicy"],
+): boolean {
+  if (
+    (issueReviewPolicy === "not_creator" || issueReviewPolicy === "human_only") &&
+    interaction.kind !== "ask_user_questions"
+  ) {
+    return true;
+  }
+  if (
+    interaction.effectiveResolverPolicySource != null &&
+    interaction.effectiveResolverPolicySource !== "requested"
+  ) {
+    return true;
+  }
+  if (interaction.addresseeAgentId) return true;
+  if (interaction.kind === "connection_intent") return true;
+  const payload = interaction.payload as unknown as Record<string, unknown> | undefined;
+  if (!payload) return false;
+  if (
+    payload.toolAction !== undefined ||
+    payload.secretProposal !== undefined ||
+    payload.connectionAuthorization !== undefined ||
+    payload.projectGitAuthorization !== undefined ||
+    payload.qualityReview !== undefined
+  ) {
+    return true;
+  }
+  const target = payload.target as { type?: unknown } | undefined;
+  if (target?.type === "issue_document") return true;
+  if (
+    interaction.kind === "request_item_verdicts" &&
+    Array.isArray(payload.items) &&
+    payload.items.some(
+      (item) =>
+        Boolean(
+          item &&
+            typeof item === "object" &&
+            "qualityReview" in item &&
+            (item as { qualityReview?: unknown }).qualityReview != null,
+        ),
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
 
 function durableInputLabel(
   interaction: TaskChatInteractionItem["interaction"],
@@ -814,6 +875,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     suggestedAssigneeValue,
     assigneeAdapterOverrides,
     issueStatus,
+    issueReviewPolicy = null,
     issueAssigneeAgentId = null,
     onAcceptInteraction,
     onRejectInteraction,
@@ -919,6 +981,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const decisionReceipts = useCoordinatorChatDecisionReceipts(issueId, conversationMode);
   const pendingQuestions = useCoordinatorChatPendingQuestions(issueId, conversationMode);
   const taskHandoffs = useCoordinatorChatTaskHandoffs(issueId, conversationMode === true);
+  const laneSlot = useProjectChatLaneSlot();
+  const projectRecipient = useProjectChatRecipient();
+  const laneActive = laneSlot?.active ?? true;
   const scrollingHistory: ScrollingHistory | undefined = props.scrollingHistory ? {
     hasMore: props.scrollingHistory.hasMore || !!decisionReceipts.hasNextPage || !!taskHandoffs.hasNextPage,
     loading: props.scrollingHistory.loading || decisionReceipts.isFetchingNextPage || taskHandoffs.isFetchingNextPage,
@@ -2036,8 +2101,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     return settled;
   }, [liveRun, steeringAnchorsByRun, legacyTimelineAnchorsByRun, transcriptByRun]);
   const assembledTranscriptByRun = useStructurallyShared(settledTranscriptByRun, shareEqualMap);
-  const { items, settledRunIds: assembledSettledRunIds, settledReplyRunIds } = useMemo<{
+  const { items, itemTimes: assembledItemTimes, settledRunIds: assembledSettledRunIds, settledReplyRunIds } = useMemo<{
     items: TaskChatItem[];
+    itemTimes: Map<string, number>;
     settledRunIds: Set<string>;
     settledReplyRunIds: Set<string>;
   }>(() => {
@@ -2847,6 +2913,10 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         ),
         hasBrief,
       ),
+      itemTimes: new Map([
+        ...entriesWithFailures.map(({ item, ms }) => [item.id, ms] as const),
+        ...unanchored.map(({ turn, startMs }) => [turn.id, startMs] as const),
+      ]),
       settledRunIds,
       settledReplyRunIds,
     };
@@ -2890,6 +2960,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     currentUserId,
     userLabelMap,
   ]);
+  const itemTimes = useStructurallyShared(assembledItemTimes, shareEqualMap);
 
   const settledRunIds = useStructurallyShared(assembledSettledRunIds, shareEqualSet);
 
@@ -3136,14 +3207,19 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const runAgentId = tailOwner?.agentId ?? linkedRunMetaById.get(tailRunId ?? "")?.agentId;
   const tailAgentId = runAgentId ?? submissionAgentId ?? issueAssigneeAgentId;
   const tailAgent = tailAgentId ? agentMap?.get(tailAgentId) : undefined;
+  const provider = tailAgent?.adapterConfig?.provider;
   const externalProvider = tailAgent?.adapterType === "paperclip_runner"
-    && (tailAgent.adapterConfig?.provider === "grok_bot" || tailAgent.adapterConfig?.provider === "muse")
-    ? tailAgent.adapterConfig.provider : null;
+    && (provider === "grok_bot" || provider === "muse" || provider === "openai_dot")
+    ? provider : null;
   const delayedExternalPickup = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider" && !!externalProvider;
+  const museOfferHeld = delayedExternalPickup && externalProvider === "muse" && liveRun?.execution?.cause === "muse_offer_held";
   const workingGrok = externalProvider === "grok_bot" && tailStatus === "running" && liveRun?.execution?.phase === "working";
-  const queuedExternalChat = conversationMode && tailStatus === "queued" && !!externalProvider;
-  const providerLabel = externalProvider === "muse" ? "Muse" : "Grok Bot";
-  const waitAction = tailAgent && (delayedExternalPickup || queuedExternalChat || workingGrok)
+  const queuedMuseConnection = tailStatus === "queued" && externalProvider === "muse"
+    && (liveRun?.execution?.cause === "muse_receiver_wait" || liveRun?.execution?.cause === "muse_stop_wait");
+  const queuedExternalChat = conversationMode && tailStatus === "queued" && !queuedMuseConnection
+    && (externalProvider === "grok_bot" || externalProvider === "muse");
+  const providerLabel = externalProvider === "openai_dot" ? "Dot" : externalProvider === "muse" ? "Muse" : "Grok Bot";
+  const waitAction = tailAgent && (delayedExternalPickup || queuedMuseConnection || queuedExternalChat || workingGrok)
     && !aiConnectionRouterBindingSchema.safeParse(tailAgent.runtimeConfig?.aiConnection).success
     ? <>
         {workingGrok && (conversationMode || queuedMessageQueue) && (
@@ -3159,11 +3235,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         )}
         {externalProvider === "muse" && delayedExternalPickup && (
           <span className="text-xs text-muted-foreground">
-            Muse has not accepted this assignment yet. Check{" "}
+            {museOfferHeld ? "Check the notice in " : "Muse has not accepted this assignment yet. Check "}
             <a href="https://muse.ai" target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">
               Muse’s main chat
-            </a>{" "}
-            for a request or safety notice.
+            </a>
+            {museOfferHeld ? ". To cancel this assignment, use Stop in Paperclip." : " for a request or safety notice."}
           </span>
         )}
         <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
@@ -3351,10 +3427,15 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     !isInputDismissed(input) && !(input.kind === "durable"
       && latestUserComment && toMs(input.interaction.createdAt) < toMs(latestUserComment.createdAt))),
   [pendingComposerInputs, isInputDismissed, latestUserComment]);
-  const pendingReminderInputs = useMemo(() => currentPendingInputs.filter(input =>
-    !(input.kind === "durable" && input.interaction.kind === "ask_user_questions")),
-  [currentPendingInputs]);
   const currentPendingKeys = useMemo(() => new Set(currentPendingInputs.map(input => input.key)), [currentPendingInputs]);
+  const pendingReminderInputs = useMemo(() => pendingComposerInputs.filter(input => {
+    if (input.kind === "durable") {
+      const governed = isGovernedPendingInteraction(input.interaction, issueReviewPolicy);
+      if (input.interaction.kind === "ask_user_questions" && !governed) return false;
+      if (governed) return !input.interaction.dismissedAt;
+    }
+    return currentPendingKeys.has(input.key);
+  }), [pendingComposerInputs, currentPendingKeys, issueReviewPolicy]);
   const [takeoverMode, setTakeoverMode] = useState<"open" | "normal">("open");
   const [selectedPendingKey, setSelectedPendingKey] = useState<string | null>(
     null,
@@ -3405,9 +3486,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     : undefined;
   const openPendingTakeover = useCallback(() => {
     inputSelectionVersionRef.current += 1;
-    if (!pendingReminderInputs.some(input => input.key === selectedPendingInput?.key)) {
-      setSelectedPendingKey(pendingReminderInputs[0]?.key ?? null);
-    }
+    const nextKey = pendingReminderInputs.some(input => input.key === selectedPendingInput?.key)
+      ? selectedPendingInput!.key
+      : (pendingReminderInputs[0]?.key ?? null);
+    explicitlyOpenedInputRef.current = nextKey;
+    setSelectedPendingKey(nextKey);
     setTakeoverMode("open");
   }, [pendingReminderInputs, selectedPendingInput]);
   const selectedPendingReminderIndex = selectedPendingInput
@@ -3495,7 +3578,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
       setTakeoverMode("normal");
       try {
         await onAdd(...args);
-        dismissInput(pendingComposerInputs.map(input => input.kind === "durable" ? input.interaction.id : input.key));
+        dismissInput(
+          pendingComposerInputs
+            .filter(input => input.kind !== "durable" || !isGovernedPendingInteraction(input.interaction, issueReviewPolicy))
+            .map(input => input.kind === "durable" ? input.interaction.id : input.key),
+        );
       } catch (error) {
         if (inputSelectionVersionRef.current === selectionVersion) {
           explicitlyOpenedInputRef.current = selectedPendingInput?.key ?? null;
@@ -3506,7 +3593,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         throw error;
       }
     },
-    [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode],
+    [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode, issueReviewPolicy],
   );
   // A message an MCP Apps view proposed, sent only after the viewer clicked
   // Send, through the same path as a typed message.
@@ -3605,13 +3692,16 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     [composerPause, interruptingQueuedRunId, onInterruptQueued],
   );
 
+  const [takeoverOpenRequest, setTakeoverOpenRequest] = useState(0);
   const reopenToolReview = useCallback((interactionId: string) => {
+    if (!laneActive && projectRecipient && !projectRecipient.select(projectRecipient.value)) return;
     inputSelectionVersionRef.current += 1;
     const key = pendingComposerInputs.find(input => input.kind === "durable" && input.interaction.id === interactionId)?.key ?? `interaction:${interactionId}`;
     explicitlyOpenedInputRef.current = key;
     setSelectedPendingKey(key);
     setTakeoverMode("open");
-  }, [pendingComposerInputs]);
+    setTakeoverOpenRequest(count => count + 1);
+  }, [pendingComposerInputs, laneActive, projectRecipient]);
 
   const { isMobile } = useSidebar();
   const scrollTarget = taskChatHashAnchor(scrollNavigation.hash ?? "");
@@ -3657,6 +3747,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           agentMap={agentMap}
           currentUserId={currentUserId}
           userLabelMap={userLabelMap}
+          userProfileMap={userProfileMap}
           onAcceptInteraction={onAcceptInteraction}
           onRejectInteraction={onRejectInteraction}
           onSubmitInteractionAnswers={onSubmitInteractionAnswers}
@@ -3677,6 +3768,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
       agentMap,
       currentUserId,
       userLabelMap,
+      userProfileMap,
       onAcceptInteraction,
       onRejectInteraction,
       onSubmitInteractionAnswers,
@@ -3748,6 +3840,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           agentMap={agentMap}
           currentUserId={currentUserId}
           userLabelMap={userLabelMap}
+          userProfileMap={userProfileMap}
           onAcceptInteraction={handleTakeoverAcceptInteraction}
           onRejectInteraction={handleTakeoverRejectInteraction}
           onSubmitInteractionAnswers={onSubmitInteractionAnswers}
@@ -3770,6 +3863,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     takeoverMode === "open" && selectedPendingInput && takeoverContent
       ? {
           id: selectedPendingInput.key,
+          openRequest: takeoverOpenRequest,
           anchoredInteractionId: mobileComposerInteractionId ?? undefined,
           label: selectedPendingInput.label,
           hideLabel:
@@ -4112,6 +4206,22 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const visibleScrollingHistory = scrollingHistory && olderConversationItemsDeferred
     ? { ...scrollingHistory, loading: true }
     : scrollingHistory;
+  const loadOlderRef = useRef(scrollingHistory?.load);
+  loadOlderRef.current = scrollingHistory?.load;
+  const loadOlder = useCallback(() => loadOlderRef.current?.(), []);
+  const laneDockReady = prepareInitialContent && showComposer;
+  useLayoutEffect(() => {
+    laneSlot?.feed.publish(laneSlot.lane, {
+      ready: historyRevealed,
+      dock: laneDockReady,
+      windowStart: conversationWindowStart,
+      hasOlder: Boolean(scrollingHistory?.hasMore),
+      loadingOlder: Boolean(visibleScrollingHistory?.loading),
+      olderError: Boolean(scrollingHistory?.error),
+      loadOlder,
+    });
+  }, [laneSlot?.feed, laneSlot?.lane, historyRevealed, laneDockReady, conversationWindowStart,
+    scrollingHistory?.hasMore, visibleScrollingHistory?.loading, scrollingHistory?.error, loadOlder]);
   const retryHistory = () => {
     onRetryInitialHistory?.();
     retryLogs?.();
@@ -4184,7 +4294,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     </Suspense>
   ) : null;
 
-  const noticeInDock = uiRefresh && showComposer && !composerPause;
+  const noticeInDock = (uiRefresh || laneSlot !== null) && showComposer && !composerPause;
   const assigneeNotice = assignedAgentForNotice?.status === "paused" && !isTerminalIssueStatus(issueStatus) ? (
     <div className={cn("mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2", ANALYTICS_MASK_CLASS)}>
       <IssueAssigneePausedNotice
@@ -4195,6 +4305,8 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
       />
     </div>
   ) : null;
+
+  const inFeedShell = (node: ReactElement) => laneSlot ? laneSlot.shell && createPortal(node, laneSlot.shell) : node;
 
   return (
     <TaskChatRequestHistoryContext.Provider value={requestHistory}>
@@ -4212,11 +4324,12 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
               // No replay mask here: every child below carries its own, so the
               // task description (work content) can show when allowed.
               isMobile && !historyRevealed && "task-chat-history-pending",
+              laneSlot && "hidden",
             )}
-            data-testid="task-chat-thread"
+            data-testid={laneSlot ? "project-chat-lane" : "task-chat-thread"}
             ref={historyShellRef}
           >
-            {!historyRevealed ? (
+            {!historyRevealed && !laneSlot ? (
               <div className={cn("absolute inset-0 z-10 overflow-hidden bg-background", ANALYTICS_MASK_CLASS)} data-testid="task-chat-history-loading">
                 <TaskChatLoadingShell mobile={isMobile} streamlined={streamlinedUiEnabled} coordinator={coordinatorEnabled} />
               </div>
@@ -4227,7 +4340,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
               )}
               aria-busy={!historyRevealed}
             >
-              {historyError || (historyPending && historyWaitExpired) ? (
+              {(historyError || (historyPending && historyWaitExpired)) && laneSlot?.active !== false ? inFeedShell(
                 <div
                   role="status"
                   className={cn("absolute inset-x-0 top-0 z-20 mx-auto flex w-full max-w-(--tc-shell-max-w) items-center gap-2 border border-border bg-background px-4 py-2 text-sm text-muted-foreground", ANALYTICS_MASK_CLASS)}
@@ -4238,7 +4351,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                       Retry
                     </Button>
                   ) : null}
-                </div>
+                </div>,
               ) : null}
               <div
                 data-testid="task-chat-history-content"
@@ -4250,7 +4363,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
               >
                 {prepareInitialContent ? (
                   <>
-                    {items.length === 0 && !tailRunId && !optimisticRunnerStartup && !(conversationMode && queuedMessageQueue) && !scrollingHistory?.hasMore ? (
+                    {!laneSlot && items.length === 0 && !tailRunId && !optimisticRunnerStartup && !(conversationMode && queuedMessageQueue) && !scrollingHistory?.hasMore ? (
                       <div
                         data-task-chat-empty-scroller=""
                         className={cn("min-h-0 flex-1 overflow-y-auto", ANALYTICS_MASK_CLASS)}
@@ -4291,6 +4404,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                         waiting={awaitsFirstSign} sentAt={(messageId) => toMs(commentsById.get(messageId)?.createdAt)}>
                       <TaskChatThreadView
                         items={initialPaintItems}
+                        itemTimes={itemTimes}
                         historyVisible={historyRevealed}
                         onboardingWelcomeAnimation={props.onboardingWelcomeAnimation}
                         scrollingHistory={visibleScrollingHistory}
@@ -4424,6 +4538,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
+                              {liveRun && <DuetRunPickup activeRun={liveRun} liveRuns={liveRuns} agentMap={agentMap} />}
                               {tailStartedTasks.length || tailMessagedTasks.length
                                 ? <StartedTaskRows tasks={tailStartedTasks} messaged={tailMessagedTasks} /> : null}
                               {tailTaskCreationItems.map(item => item.kind === "interaction" ? (
@@ -4449,8 +4564,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
               </div>
             </div>
             {!noticeInDock && assigneeNotice}
-            {showComposer ? (
-              <TaskChatComposerDock mobile={isMobile} streamlined={streamlinedUiEnabled} concealed={!historyRevealed}>
+            {showComposer ? inFeedShell(
+              <TaskChatComposerDock mobile={isMobile} streamlined={streamlinedUiEnabled} concealed={!historyRevealed}
+                docked={laneSlot?.docked ?? true} waiting={laneSlot ? !laneSlot.active : false}>
                 {prepareInitialContent ? (
                   <>
                     {composerAccessory}
@@ -4471,6 +4587,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                     >
                       {noticeInDock && assigneeNotice}
                       {!conversationMode ? queuedMessages : null}
+                      {laneSlot ? <ProjectChatActivity /> : null}
                       <ComposerReplyTarget />
                       <div className="relative z-10">
                         <ThreadComposer
@@ -4530,7 +4647,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                     {footer}
                   </>
                 ) : null}
-              </TaskChatComposerDock>
+              </TaskChatComposerDock>,
             ) : null}
           </div>
         </TaskChatPresentationProvider>

@@ -1,6 +1,12 @@
 import { ifGitFails, ifGitGivesNoResult } from "@paperclipai/adapter-utils/server-git";
 import { ownTaskRepository, prepareTaskRepository } from "./task-repository-preparation.js";
 import { PENDING_FOLDER_NOTICE_KEY } from "./heartbeat/unused-saved-settings.js";
+import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import {
+  DATABASE_WORK_CHANNEL,
+  databaseWorkCommitNotification,
+  publishDatabaseWorkSettled,
+} from "@paperclipai/db/work-signals";
 import { permittedHostFolder } from "./managed-sandbox-host-floor.js";
 import { effectiveProjectWorkspacePolicy } from "./project-workspace-provider.js";
 import {
@@ -5015,6 +5021,31 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
 
     update: async (id: string, patch: Partial<typeof executionWorkspaces.$inferInsert>) => {
       if (patch.metadata === undefined && !workspaceSourceKeys.some(key => patch[key] !== undefined)) {
+        const onlyLastUsedTouch =
+          Object.keys(patch).every((key) => key === "lastUsedAt" || key === "updatedAt") &&
+          patch.lastUsedAt !== undefined;
+        if (onlyLastUsedTouch) {
+          const remoteNotifyPayload = databaseWorkCommitNotification(
+            db,
+            DELIVERY_QUEUES.terminalWorkspaces,
+            `workspace:${id}`,
+          );
+          const row = await measureRunPhase("workspace.write", async () => {
+            if (remoteNotifyPayload && typeof db.execute === "function") {
+              await db.execute(sql`select pg_notify(${DATABASE_WORK_CHANNEL}, ${remoteNotifyPayload})`);
+            }
+            return db
+              .update(executionWorkspaces)
+              .set({ ...patch, updatedAt: new Date() })
+              .where(eq(executionWorkspaces.id, id))
+              .returning()
+              .then((rows) => rows[0] ?? null);
+          });
+          if (row) {
+            publishDatabaseWorkSettled(db, DELIVERY_QUEUES.terminalWorkspaces, `workspace:${id}`);
+          }
+          return row ? toExecutionWorkspace(row) : null;
+        }
         const row = await measureRunTransaction(db, "workspace", async tx => {
           await measureRunPhase("workspace.notification", () => notifyTerminalWorkspaceWork(tx, `workspace:${id}`));
           return measureRunPhase("workspace.write", () => tx.update(executionWorkspaces).set({ ...patch, updatedAt: new Date() })

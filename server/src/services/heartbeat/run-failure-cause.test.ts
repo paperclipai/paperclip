@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { normalizeRunFailureCause } from "@paperclipai/shared";
-import { failureCauseFromAdapterResult, failureCauseFromError, isNativePreDispatchTransientFailure, isVerifiedPreDispatchTaskWaitRun } from "./run-failure-cause.js";
+import { failureCauseFromAdapterResult, failureCauseFromError, isNativePreDispatchTransientFailure, isVerifiedPreDispatchTaskWaitRun, TRANSIENT_PRE_DISPATCH_FAILURE_CAUSES } from "./run-failure-cause.js";
 
 describe("run failure cause", () => {
   it("reads the first safe code from the error and at most three nested causes", () => {
@@ -24,6 +24,12 @@ describe("run failure cause", () => {
     for (const value of [null, undefined, 42, new RangeError("y")]) {
       expect(normalizeRunFailureCause(failureCauseFromError(value))).not.toBeNull();
     }
+  });
+
+  it("extracts SQLSTATE from Database query failed (<cause>) error message when code property is missing", () => {
+    expect(failureCauseFromError(new Error("Database query failed (40P01)"))).toBe("40P01");
+    expect(failureCauseFromError(new Error("Database query failed (40001)"))).toBe("40001");
+    expect(failureCauseFromError(new Error("Database query failed (55P03)"))).toBe("55P03");
   });
 
   it("names adapter results by family, signal, cancellation, exit code, or reported error", () => {

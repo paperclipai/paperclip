@@ -282,6 +282,39 @@ describe("PaperclipRunnerToolAuthority", () => {
       .rejects.toThrow("This connector is no longer assigned or authorized");
   });
 
+  it("keeps Claude Duet limited to first-party task operations on dispatch and recovery", async () => {
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId, agentId, issueId, runId, duetRuntime: true, dotRuntime: true, firstPartyOnly: true,
+      workspaceRoot: "/private", workspaceBridge: true, taskAttachmentRead: true, apiToolsEnabled: true, codeModeEnabled: true,
+    });
+    const names = authority.definitions().map(tool => tool.name);
+    expect(names).toEqual(expect.arrayContaining(["get_task_history", "write_document", "request_human_input"]));
+    const request = authority.definitions().find(tool => tool.name === "request_human_input")!;
+    expect(request.inputSchema).toMatchObject({ properties: {
+      interactionKind: { enum: ["questions", "confirmation", "checkbox", "item_verdicts"] },
+      continuationPolicy: { enum: ["wake_assignee"] },
+    } });
+    for (const tool of ["workspace_read", "request_user_input", "consume_input", "call_api", "read_task_attachment", "attach_record_file", "run_paperclip_script"]) {
+      expect(names).not.toContain(tool);
+      const call = { tool, callId: randomUUID(), arguments: {} };
+      await expect(authority.execute(call)).rejects.toThrow(/Claude Duet/);
+      await expect(authority.recover(call)).rejects.toThrow(/Claude Duet/);
+    }
+    for (const args of [
+      { interactionKind: "suggest_tasks" }, { interactionKind: "decision_view", payload: { html: "<p>Choose</p>" } },
+      { interactionKind: "project_git_authorization", payload: { projectId: randomUUID() } }, { interactionKind: "confirmation" },
+      { interactionKind: "confirmation", resolverPolicy: "human_only", payload: { projectGitAuthorization: {} } },
+      { interactionKind: "questions", continuationPolicy: "none", payload: { questions: [] } },
+    ]) {
+      const call = { tool: "request_human_input", callId: randomUUID(),
+        arguments: { continuationPolicy: "wake_assignee", ...args } };
+      await expect(authority.execute(call)).rejects.toThrow(/Claude Duet/);
+      await expect(authority.recover(call)).rejects.toThrow(/Claude Duet/);
+    }
+    await expect(authority.execute({ tool: "get_task_history", callId: randomUUID(), arguments: {} }))
+      .rejects.toThrow("Claude Duet authorizer is unavailable");
+  });
+
   it("blocks attach_record_file for firstPartyOnly Grok sessions while keeping metadata record tools available", async () => {
     const authority = new PaperclipRunnerToolAuthority(db, {
       companyId,
@@ -449,6 +482,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     expect(questions.description).toContain("resolve-from-comment");
     expect(questions.description).toContain("Existing resolver permissions still apply");
     expect(questions.description).toContain("Do not fabricate answer links");
+    expect(questions.description).toContain("put a Markdown link to that page in the card's description");
     expect(JSON.stringify(questions.inputSchema)).toContain("at least two meaningful options");
     expect(questions.inputSchema).toMatchObject({ properties: { payload: { properties: { questionSet: {
       properties: { questions: { items: { properties: { answerMode: { enum: ["single_select", "multi_select", "text"] } } } } },

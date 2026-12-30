@@ -3190,6 +3190,8 @@ class AuthorityConnection {
   readonly deliveredAtAttach = new Set<string>();
   queuedInboundFrames = 0;
   unacknowledgedEvents = 0;
+  awaitingAttachBurstTerminal = false;
+  pendingAttachBurstAckTimer: ReturnType<typeof setTimeout> | null = null;
   activationReceipt: DurableWarmRunTransition | null = null;
   readonly wire: PrpWireConnection;
   readonly whenAuthenticated: Promise<void>;
@@ -3229,9 +3231,18 @@ class AuthorityConnection {
     );
   }
 
+  clearAttachBurstTimer(): void {
+    this.awaitingAttachBurstTerminal = false;
+    if (this.pendingAttachBurstAckTimer !== null) {
+      clearTimeout(this.pendingAttachBurstAckTimer);
+      this.pendingAttachBurstAckTimer = null;
+    }
+  }
+
   close(code?: number): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.clearAttachBurstTimer();
     this.wire.close(code);
     this.#onClose();
   }
@@ -3239,6 +3250,7 @@ class AuthorityConnection {
   #markClosed(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.clearAttachBurstTimer();
     this.#onClose();
   }
 }
@@ -3858,6 +3870,48 @@ export class DurablePrpControlPlane {
     });
   }
 
+  #hasPendingWarmRunAttachCommand(): boolean {
+    return this.#store.state.commands.some(
+      (command) =>
+        command.type === "run.attach" &&
+        command.status === "pending" &&
+        command.payload.paperclipNextAuthority !== undefined,
+    );
+  }
+
+  /**
+   * True when the live authenticated PRP stream has zero pending commands,
+   * zero queued/unacknowledged frames, no active warm transition, and all
+   * semantic tool calls settled — allowing warm attach after a completed turn
+   * to skip redundant remote `session.snapshot` probes.
+   */
+  isLiveConnectionVerifiedQuiescentForWarmAttach(): boolean {
+    if (
+      this.#protocolIntegrityError !== null ||
+      this.#checkpointPersistenceFailed ||
+      this.#store.state.warmTransition !== undefined ||
+      this.#queuedCommandResults.size > 0 ||
+      this.#store.state.commands.some((command) => command.status === "pending") ||
+      !this.semanticToolResultsSettled()
+    ) {
+      return false;
+    }
+    const authenticated = [...this.#connections].filter(
+      (connection) => connection.secureChannel !== null,
+    );
+    if (authenticated.length !== 1) return false;
+    const active = authenticated[0]!;
+    return (
+      !active.replayOnly &&
+      active.activationReceipt === null &&
+      active.terminalLifecycleCommandId === null &&
+      active.queuedInboundFrames === 0 &&
+      active.unacknowledgedEvents === 0 &&
+      !active.awaitingAttachBurstTerminal &&
+      active.warmTransitionVersion === 1
+    );
+  }
+
   getCommand(commandId: string): DurableRecoveryCoreCommand | undefined {
     const state = this.store.state;
     return state.commands.find(command => command.commandId === commandId)
@@ -4097,6 +4151,28 @@ export class DurablePrpControlPlane {
     const connections = [...this.#connections];
     this.#connections.clear();
     for (const connection of connections) connection.close();
+  }
+
+  /** Plain snapshot replies can overtake queued events. Use the local latch
+   * only while the authenticated owner has no wire work already in flight. */
+  checkProtocolIntegrityIfIdle(): boolean {
+    if (this.#protocolIntegrityError !== null) throw this.#protocolIntegrityError;
+    const owner = this.#eventOwner;
+    return owner !== null &&
+      this.#connections.has(owner) &&
+      this.#hasAuthenticatedFrameAuthority(owner) &&
+      !owner.replayOnly &&
+      owner.terminalLifecycleCommandId === null &&
+      !this.#retainsSourceInputs() &&
+      this.#store.state.warmTransition === undefined &&
+      this.#connectionProcessing.size === 0 &&
+      this.#sendQueues.size === 0 &&
+      this.#queuedRevision === -1 &&
+      !this.#checkpointPersistenceFailed &&
+      (!this.#persistCheckpoint || this.#persistedRevision === this.#store.revision) &&
+      this.#nextPendingCommand().length === 0 &&
+      this.#pendingSemanticCalls.size === 0 &&
+      this.semanticToolResultsSettled();
   }
 
   activeRunnerProtocolVersion(): number | null {
@@ -4790,10 +4866,22 @@ export class DurablePrpControlPlane {
     if (staged && !retireStaged) {
       if (type === "run.attach") {
         const { paperclipNextAuthority, ...template } = payload;
+        const priorStagedCommand =
+          staged.commandId !== null
+            ? this.#store.state.commands.find((candidate) => candidate.commandId === staged.commandId)
+            : undefined;
+        const canRebindFailedStagedAttach =
+          staged.commandId !== null &&
+          staged.commandId !== commandId &&
+          this.#store.state.warmTransition === undefined &&
+          this.#store.state.completedWarmTransition?.receipt.commandId !== staged.commandId &&
+          priorStagedCommand?.status === "failed";
         if (!isRecord(paperclipNextAuthority)
           || canonicalJson(paperclipNextAuthority.identity) !== canonicalJson(staged.targetIdentity)
           || `sha256:${controllerDigest(template)}` !== staged.templateDigest
-          || (staged.commandId !== null && staged.commandId !== commandId)) throw new Error("Staged run attachment command conflicts.");
+          || (staged.commandId !== null && staged.commandId !== commandId && !canRebindFailedStagedAttach)) {
+          throw new Error("Staged run attachment command conflicts.");
+        }
       } else if (!stagedTargetActivated(this.#store.state) && !["runner.drain", "session.open", "session.snapshot", "turn.stop", "runner.suspend", "session.close", "semantic_tool.result"].includes(type)) {
         throw new Error("Staged run attachment permits recovery maintenance only.");
       }
@@ -5064,7 +5152,9 @@ export class DurablePrpControlPlane {
           .then(() => "raw" in frame
             ? this.#handleJson(connection, frame.raw).finally(() => { undecryptedFrames -= 1; })
             : this.#handleDecryptedFrame(connection, frame.decrypted))
-          .then(() => connection.queuedInboundFrames === 1 ? this.#acknowledgeDeferredEvents(connection) : undefined)
+          .then(() => connection.queuedInboundFrames === 1 && !connection.awaitingAttachBurstTerminal
+            ? this.#acknowledgeDeferredEvents(connection)
+            : undefined)
           .catch(() => connection.close())
           .finally(() => {
             connection.queuedInboundFrames -= 1;
@@ -5197,6 +5287,15 @@ export class DurablePrpControlPlane {
     return true;
   }
 
+  #hasAuthenticatedFrameAuthority(connection: AuthorityConnection): boolean {
+    const lease = connection.lease;
+    return connection.secureChannel !== null &&
+      lease !== null &&
+      canonicalJson(this.#store.state.leases[lease.credentialId]) === canonicalJson(lease) &&
+      lease.revokedAt === null &&
+      lease.expiresAtUnixMs > Date.now();
+  }
+
   /**
    * Admit every post-handshake frame against persisted authority before
    * dispatch, including lease_renew. Renewal cannot revive a revoked or
@@ -5204,14 +5303,7 @@ export class DurablePrpControlPlane {
    * lease is recorded so the owner can report why the runner left.
    */
   #admitAuthenticatedFrame(connection: AuthorityConnection): boolean {
-    if (
-      connection.secureChannel === null ||
-      connection.lease === null ||
-      canonicalJson(this.#store.state.leases[connection.lease.credentialId]) !==
-        canonicalJson(connection.lease) ||
-      connection.lease.revokedAt !== null ||
-      connection.lease.expiresAtUnixMs <= Date.now()
-    ) {
+    if (!this.#hasAuthenticatedFrameAuthority(connection)) {
       this.#recordLeaseFailureIfLapsed(connection);
       connection.close();
       return false;
@@ -5277,6 +5369,7 @@ export class DurablePrpControlPlane {
       return;
     }
     if (kind === "command_result") {
+      connection.clearAttachBurstTimer();
       if (
         this.#store.state.warmTransition &&
         this.#store.state.warmTransition.phase !== "activated"
@@ -5942,7 +6035,7 @@ export class DurablePrpControlPlane {
       this.#failEventCommit(connection, `journal_write_failed:${safeErrorCauseCode(error)}`);
       return;
     }
-    this.#sendJson(connection, {
+    const welcomeEnvelope = {
       protocol,
       version: lease.protocolVersion,
       envelopeId: `welcome_${this.#store.state.connectionCount}`,
@@ -5991,7 +6084,8 @@ export class DurablePrpControlPlane {
               }
             : {}),
       },
-    });
+    };
+    this.#sendJson(connection, welcomeEnvelope);
   }
 
   #wireCommand(
@@ -6299,6 +6393,7 @@ export class DurablePrpControlPlane {
   }
 
   async #acknowledgeDeferredEvents(connection: AuthorityConnection): Promise<void> {
+    connection.clearAttachBurstTimer();
     if (connection.unacknowledgedEvents === 0) return;
     connection.unacknowledgedEvents = 0;
     const identity = this.#identity;
@@ -6588,6 +6683,36 @@ export class DurablePrpControlPlane {
     if (!isCurrentOwner()) return;
     this.#eventCommittedAt = Date.now();
     const canDeferAck = !critical || attachBurstCoalescibleEventTypes.has(eventType);
+    const deferAcrossWarmAttachPackets =
+      eventType !== "run.attached" &&
+      attachBurstCoalescibleEventTypes.has(eventType) &&
+      this.#hasPendingWarmRunAttachCommand() &&
+      connection.unacknowledgedEvents + 1 < maxEventsPerAck;
+    if (deferAcrossWarmAttachPackets) {
+      connection.unacknowledgedEvents += 1;
+      connection.awaitingAttachBurstTerminal = true;
+      if (connection.pendingAttachBurstAckTimer === null) {
+        const timer = setTimeout(() => {
+          connection.pendingAttachBurstAckTimer = null;
+          connection.awaitingAttachBurstTerminal = false;
+          if (!this.#connections.has(connection) || connection.unacknowledgedEvents === 0) return;
+          const tail = (this.#connectionProcessing.get(connection) ?? Promise.resolve())
+            .then(() => this.#acknowledgeDeferredEvents(connection))
+            .catch(() => connection.close());
+          this.#connectionProcessing.set(connection, tail);
+          const release = () => {
+            if (this.#connectionProcessing.get(connection) === tail) {
+              this.#connectionProcessing.delete(connection);
+            }
+          };
+          void tail.then(release, release);
+        }, 25);
+        timer.unref?.();
+        connection.pendingAttachBurstAckTimer = timer;
+      }
+      return;
+    }
+    connection.clearAttachBurstTimer();
     if (canDeferAck && connection.queuedInboundFrames > 1 && connection.unacknowledgedEvents + 1 < maxEventsPerAck) {
       connection.unacknowledgedEvents += 1;
       return;

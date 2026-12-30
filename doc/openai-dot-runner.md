@@ -152,14 +152,28 @@ If admission is still pending, retry `paperclip_dot_request_turn` with the same
 ID and exact prompt to inspect the same intake; no second task or human nudge
 is required. Events also notify work queued behind another active assignment.
 
-Dot calls `paperclip_finish` or `paperclip_block` through the tool bridge, then
-ends the external turn with `paperclip_dot_finish` using exactly the accepted
-structured report. Every accepted assignment, including a chat reply, follows
-this completion exchange. `paperclip_dot_read` includes the steps in
-`completionInstructions` so they remain available when the saved instructions
-reach their display limit. Paperclip's ordinary result and status finalizers
-decide the task disposition. Dot can also discover its assigned tasks and request
-normal admission with `paperclip_dot_tasks` and `paperclip_dot_request_work`.
+For a short text reply in the pairing operator's Paperclip chat, Dot can call
+`paperclip_dot_finish` once after explicit acceptance. Pass the
+`paperclip_finish` name and arguments as `report`, a stable `reportRequestId`,
+and a distinct stable finish `requestId`. Paperclip validates the report and
+passes its canonical result to Runner to finish the turn. Use this path for
+simple replies that require no evidence, files, verification, or continuation.
+
+If the report is pending, read its receipt using `reportRequestId`, then retry
+the same finish call with the same IDs and arguments. If the finish is pending,
+read its receipt using the finish `requestId`. When Paperclip returns
+`feedback_required` before recording the report, incorporate the exact
+corrections and retry both IDs with the revised report and feedback receipts.
+If a correction arrives after the report, Paperclip withholds the stale reply
+and preserves the correction for the next turn.
+
+For other work, or when the client only supports the existing `result` form,
+call `paperclip_finish` or `paperclip_block` through the tool bridge and pass
+the exact accepted report as `result` to `paperclip_dot_finish`.
+`paperclip_dot_read` includes the steps in `completionInstructions`.
+Paperclip's ordinary result and status finalizers decide the task disposition.
+Dot can discover its assigned tasks and request normal admission with
+`paperclip_dot_tasks` and `paperclip_dot_request_work`.
 
 The completion tool returns its canonical accepted report. The final turn can
 repeat either that canonical report or the exact original accepted arguments;
@@ -368,11 +382,16 @@ Call `paperclip_dot_capabilities` to discover the bound agent, responsible perso
 | List this Dot’s open assigned tasks | `paperclip_dot_tasks` |
 | Find a task by title or text | `paperclip_dot_search_tasks` |
 | Read the assignee, status, recent comments or document keys | `paperclip_dot_get_task` |
+| Verify which files are attached to a task | `paperclip_dot_get_task` with `includeAttachments: true` |
 | Read a task document’s current revision | `paperclip_dot_read_document` |
 | Find a company agent, person or project | `paperclip_dot_list_agents`, `paperclip_dot_list_people`, `paperclip_dot_list_projects` |
 | Create a task, add a comment or edit a task | `paperclip_dot_create_task`, `paperclip_dot_comment_task`, `paperclip_dot_update_task` |
 
 Direct reads leave task and run counts unchanged. Direct changes act as the paired Dot under its own permissions and the current access of the person who paired it. An assignment or comment can schedule work through the ordinary rules. Paperclip checks current checkout ownership and pending approvals before applying a direct edit, including edits to task metadata. Use one stable request ID and identical arguments on retries. Reconcile an unknown result in Paperclip. New direct writes wait for managed work to finish. Independent reads can proceed during ordinary work when the current assignment also exposes the operation. Private chats and tasks outside the connection's authority remain unavailable.
+
+The optional attachment list contains metadata for up to 10 saved files. An
+available empty list means there are no attachments. If the list is unavailable
+or truncated, tell the user that only part or none of the list could be verified.
 
 For delegated work on an existing assignment, call `paperclip_dot_request_work`. For new work that Dot should carry out, call `paperclip_dot_request_turn` with a prompt and stable UUID. Paperclip creates one visible, Dot-authored intake task and admits it through the ordinary heartbeat and Runner path. Retries reuse its task and wake receipt. If a direct tool is unavailable or denies the request, surface that result to the user. Starting managed work does not supply authority to repeat a denied operation.
 

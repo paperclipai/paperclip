@@ -4,11 +4,24 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildTrace, normalizeChecks, pendingChecks, traceUrl } from "./trace.mjs";
-import { associatedOwnerPr, associatedProfilePr, authorizedActors, exportMode, sampleRate, trustedOwnerIds } from "./authorize.mjs";
+import {
+  associatedOwnerPr,
+  associatedProfilePr,
+  authorizedActors,
+  exportMode,
+  repository,
+  repositoryId,
+  sampleRate,
+  trustedOwnerIds,
+} from "./authorize.mjs";
 
-const repository = "paperclipai/paperclip";
 const repoPath = `/repos/${repository}`;
+const allowedPaginationPrefixes = [`${repoPath}/`, `/repositories/${repositoryId}/`];
 const maxBytes = 32 * 1024 * 1024;
+// Full-suite PR runs carry 85+ jobs with nested step payloads; 50- and 100-job
+// pages can exceed GitHub's ~10s REST gateway timeout (HTTP 502) on multi-attempt
+// runs, whereas 30-job per-page requests stay around 4.5-5s and retry individually.
+export const runJobsPageSize = 30;
 const transientGhPattern = /HTTP 50[0234]|HTTP 52[0-4]|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|ECONNRESET|ETIMEDOUT|TLS handshake|unexpected EOF|connection reset|timed out|temporary failure/i;
 const syncSleepBuffer = new Int32Array(new SharedArrayBuffer(4));
 const defaultSyncSleep = (ms) => { Atomics.wait(syncSleepBuffer, 0, 0, Math.max(0, ms)); };
@@ -32,7 +45,7 @@ export function ghWithRetry(
         throw error;
       }
       attempt += 1;
-      sleep(baseDelayMs * 2 ** (attempt - 1));
+      sleep(Math.min(30_000, baseDelayMs * 2 ** (attempt - 1)));
     }
   }
 }
@@ -42,13 +55,27 @@ const get = (endpoint) => JSON.parse(gh([endpoint]).toString());
 const pages = (endpoint, field) => JSON.parse(gh(["--paginate", "--slurp", endpoint]).toString())
   .flatMap((page) => field ? page[field] : page);
 
+export function fetchAttemptJobs(runId, attempt, getPage = get, pageSize = runJobsPageSize) {
+  const jobs = [];
+  for (let page = 1; ; page += 1) {
+    const response = getPage(`${repoPath}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=${pageSize}&page=${page}`);
+    const batch = Array.isArray(response?.jobs) ? response.jobs : [];
+    jobs.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+  return jobs;
+}
+
 function nextLink(header) {
   if (!header) return undefined;
   const match = header.match(/<([^>]+)>;\s*rel="next"/);
   if (!match?.[1]) return undefined;
   try {
     const parsed = new URL(match[1]);
-    if (parsed.origin !== "https://api.github.com" || !parsed.pathname.startsWith(`${repoPath}/`)) {
+    if (
+      parsed.origin !== "https://api.github.com" ||
+      !allowedPaginationPrefixes.some((prefix) => parsed.pathname.startsWith(prefix))
+    ) {
       throw new Error(`Refusing unexpected pagination URL: ${parsed.origin}${parsed.pathname}`);
     }
     return parsed.toString();
@@ -80,6 +107,7 @@ export function createEtagPaginatedClient({
   pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now = Date.now,
   attempts = 4,
+  maxPages = 100,
   maxWaitMs = 5 * 60_000,
   deadlineAt = () => Infinity,
 } = {}) {
@@ -131,7 +159,8 @@ export function createEtagPaginatedClient({
   return async function fetchPages(endpoint, field) {
     const items = [];
     let url = `https://api.github.com${endpoint}`;
-    while (url) {
+    for (let pages = 0; url; pages += 1) {
+      if (pages >= maxPages) throw new Error(`Refusing excessive pagination (${maxPages} pages) for ${endpoint}`);
       const { body, next } = await fetchJson(url);
       const pageItems = field ? body[field] : body;
       if (Array.isArray(pageItems)) items.push(...pageItems);
@@ -241,9 +270,7 @@ async function main() {
     console.log("No CODEOWNERS-authorized PR at this revision; no data exported.");
     return;
   }
-  // 50 jobs per page stays well under GitHub's 10s backend timeout when a run
-  // has ~80 jobs with full step lists (per_page=100 intermittently returns 502).
-  const jobs = pages(`${repoPath}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=50`, "jobs");
+  const jobs = fetchAttemptJobs(runId, attempt);
   // Sampled runs wrote no timing artifacts, so none are read.
   const artifacts = mode === "sampled" ? [] : pages(`${repoPath}/actions/runs/${runId}/artifacts?per_page=100`, "artifacts")
     .filter((artifact) => artifact.name.startsWith(`ci-profile-${attempt}-`));

@@ -29,6 +29,7 @@ import { withExternalAdmissionGuard, type ExternalAdmissionTransaction } from ".
 import {
   assertMuseBudget,
   assertMuseDirectWrite,
+  musePauseRecovery,
   readPendingMuseWake,
   requireTaskClient,
 } from "./muse-direct-access.js";
@@ -58,7 +59,10 @@ class MuseAdmissionContended extends HttpError {
 type Task = typeof issues.$inferSelect;
 type TaskAuthority = {
   connectionResource(): string;
-  subjectBinding(subject: AgentConnectionSubject, ready?: boolean): Promise<typeof bindings.$inferSelect>;
+  subjectContext(subject: AgentConnectionSubject, ready?: boolean): Promise<{
+    binding: typeof bindings.$inferSelect;
+    agent: { companyPrefix: string };
+  }>;
   directTask(subject: AgentConnectionSubject, id: string, db?: Db | ExternalAdmissionTransaction): Promise<Task>;
   taskUrl(prefix: string, issue: Pick<Task, "id" | "identifier">): string;
   heartbeat(): Promise<Pick<ReturnType<typeof heartbeatService>, "wakeup">>;
@@ -71,7 +75,7 @@ export async function admitMuseTask(
   command: TaskCommand,
   authority: TaskAuthority,
 ): Promise<Record<string, unknown>> {
-  const { connectionResource, subjectBinding, directTask, taskUrl, heartbeat } = authority;
+  const { connectionResource, subjectContext, directTask, taskUrl, heartbeat } = authority;
   const identity = museIdentity(db);
   return command.command === "work.request" || command.command === "turn.request"
     ? requestWork(subject, command)
@@ -118,7 +122,7 @@ export async function admitMuseTask(
       state.lifecycleState === "ready" &&
       state.lifecycleHolds.length === 0;
     try {
-      await subjectBinding(s);
+      await subjectContext(s);
       return;
     } catch (error) {
       if (!(error instanceof HttpError) || error.status !== 403) throw error;
@@ -127,14 +131,14 @@ export async function admitMuseTask(
       const [initial] = await readSetupState();
       if (!isShortInviteSetup(initial)) {
         if (isLifecycleReady(initial)) {
-          await subjectBinding(s);
+          await subjectContext(s);
           return;
         }
         throw error;
       }
       // Confirm the exact credential, feature state, company membership and
       // verified binding while allowing only this setup lifecycle state.
-      await subjectBinding(s, false);
+      await subjectContext(s, false);
       let pauseMs = 50;
       const deadline = Date.now() + 1_000;
       while (Date.now() < deadline) {
@@ -145,7 +149,7 @@ export async function admitMuseTask(
         if (!isShortInviteSetup(current)) {
           // Re-run the normal authority path after setup, or fail immediately if
           // the binding was fenced / the agent was paused for another reason.
-          await subjectBinding(s);
+          await subjectContext(s);
           return;
         }
       }
@@ -403,7 +407,7 @@ export async function admitMuseTask(
     s: AgentConnectionSubject,
     c: Extract<MuseCommand, { command: "work.request" | "turn.request" }>,
   ) {
-    const b = await subjectBinding(s);
+    const { binding: b, agent } = await subjectContext(s);
     const requestKey = `muse-work:${b.id}:${b.generation}:${c.requestId}`;
     const requestDigest = externalOperationDigest("tool", { command: c });
     const receipt = async () =>
@@ -435,7 +439,11 @@ export async function admitMuseTask(
         row.payload?.museRequestDigest !== requestDigest
       )
         throw conflict("Request ID reused with changed input.");
-      await directTask(s, issueId);
+      const task = await directTask(s, issueId);
+      if (row.status === "skipped" && row.reason === "issue_tree_hold_active") {
+        return { status: "admission_failed", issueId, runId: row.runId, admissionStatus: row.status,
+          reason: row.reason, url: taskUrl(agent.companyPrefix, task), recovery: musePauseRecovery };
+      }
       if (["skipped", "cancelled", "failed"].includes(row.status)) {
         return { status: "admission_failed", issueId, runId: row.runId, admissionStatus: row.status };
       }

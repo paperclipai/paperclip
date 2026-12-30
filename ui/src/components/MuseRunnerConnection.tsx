@@ -65,7 +65,7 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
       <dl className="space-y-2 text-xs">
         {[
           ["Last persisted public receiver contact", timestamp(b.lastReceiverContactAt)],
-          ["Authenticated worker activity", timestamp(b.lastWorkerActivityAt)],
+          ["Last authorization or worker activity", timestamp(b.lastWorkerActivityAt)],
           ["Last verified reply", timestamp(b.lastVerifiedReplyAt)],
           ["Credential status", b.credentialState],
           ["Refresh credential expires", timestamp(b.refreshExpiresAt)],
@@ -92,11 +92,12 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
       </div>}
       {b.stop.status !== "none" && <div className="space-y-3 text-sm">
         <p className="text-muted-foreground">{b.stop.status === "operator_attested" ? "You attested that this assignment’s Muse worker stopped."
-          : b.stop.status === "worker_reported" ? "Muse reported that this assignment’s worker is quiescent. Independent private effects remain unconfirmed."
+          : b.stop.status === "worker_reported" ? "Muse reported that this assignment’s worker stopped."
           : "Paperclip fenced this assignment’s authority. Its external stop cannot be confirmed."}</p>
-        {b.stop.nativeEffectsUnknown && <p role="status" className="text-muted-foreground">Native effect outcomes remain unknown and block replacement work. Worker attestation does not resolve or replay those effects.</p>}
+        {b.stop.status !== "operator_attested" && <p role="status" className="text-muted-foreground">New Muse assignments are blocked until an operator confirms the earlier worker stopped. Open Muse, find the assignment and run shown in the attestation form, and verify that the worker has stopped before confirming.</p>}
+        {b.stop.nativeEffectsUnknown && <p role="status" className="text-muted-foreground">Review the earlier run and saved task changes to see what was applied. New Muse assignments stay blocked after worker confirmation until the effects are resolved. Use Stop in chat to cancel a queued request.</p>}
         {b.stop.boundary && stopBindingRevision == null && b.stop.status !== "operator_attested" && <p role="status" className="text-muted-foreground">Stop binding revision is unavailable. Refresh to inspect this assignment before attesting.</p>}
-        {b.stop.boundary && b.stop.status !== "operator_attested" && !attestation && <Button type="button" variant="outline" disabled={busy || stopBindingRevision == null} onClick={() => {
+        {b.stop.boundary && b.stop.status !== "operator_attested" && !attestation && <Button type="button" variant="outline" disabled={busy || offline || stopBindingRevision == null} onClick={() => {
           if (!b.stop.boundary || stopBindingRevision == null) return;
           setAttestation({ boundary: { ...b.stop.boundary }, expectedRevision: stopBindingRevision, workerStopped: true }); setConfirmed(false);
         }}>Attest this worker stopped</Button>}
@@ -136,10 +137,10 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
       <dl className="space-y-2 text-xs">
         {Object.entries(attestation.boundary).map(([key, value]) => <div key={key} className="flex flex-wrap items-baseline justify-between gap-2"><dt className="text-muted-foreground">{key}</dt><dd className="break-all font-mono">{value === null ? "None" : String(value)}</dd></div>)}
       </dl>
-      <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} className="mt-1 accent-primary" /><span>I have stopped this Muse worker for the named assignment and run. This does not certify independent private tools or unknown native effects.</span></label>
+      <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} className="mt-1 accent-primary" /><span>I independently verified that this Muse worker stopped for the assignment and run shown above. This confirmation covers the worker only.</span></label>
       <div className="flex items-center justify-between gap-3">
         <Button type="button" variant="ghost" onClick={() => setAttestation(null)}>Cancel</Button>
-        <Button type="button" disabled={!confirmed || busy} onClick={() => onAttest(attestation)}>Confirm worker stopped</Button>
+        <Button type="button" disabled={!confirmed || busy || offline} onClick={() => onAttest(attestation)}>Confirm worker stopped</Button>
       </div>
     </section>}
     {pairing && !b?.paired && <div className="space-y-2">
@@ -147,7 +148,7 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
       <p className="text-xs text-muted-foreground">One-use setup expires {formatDateTime(pairing.expiresAt)}. Muse keeps the connection credential in its secure vault. Hostname permission applies to future requests to this Paperclip hostname.</p>
     </div>}
     <div className="flex flex-wrap items-center gap-2">
-      {live && <Button type="button" variant="outline" disabled={!configure || b.credentialState !== "active" || !b.paired || busy || testing} onClick={onTest}>{testing ? "Testing background reply…" : "Test background reply"}</Button>}
+      {live && <Button type="button" variant="outline" disabled={!configure || b.credentialState !== "active" || !b.paired || !b.receiverDetected || busy || testing} onClick={onTest}>{testing ? "Testing background reply…" : "Test background reply"}</Button>}
       <Button type="button" variant="outline" disabled={!configure || busy} onClick={onRepair}>{b?.credentialState === "expired" ? "Reconnect Muse" : live ? "Repair connection" : "Connect Muse"}</Button>
       {connection.agentStatus !== "paused" && connection.agentStatus !== "terminated" && <Button type="button" variant="outline" disabled={busy} onClick={onPause}>Pause agent</Button>}
       {live && <Button type="button" variant="outline" disabled={busy} onClick={onDisconnect}>Disconnect</Button>}
