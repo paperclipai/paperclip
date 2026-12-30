@@ -27,7 +27,6 @@ import { ExperimentalSettingCard } from "@/components/ExperimentalSettingCard";
 import { LegacyUiSetting } from "@/components/LegacyUiSetting";
 import { ClassicWorkspaceSetting } from "@/components/ClassicWorkspaceSetting";
 import { ExperimentalMinichatSetting } from "@/components/ExperimentalMinichatSetting";
-import { ExperimentalProjectBasedChatsSetting } from "@/components/ExperimentalProjectBasedChatsSetting";
 import { describeError } from "@/api/errors";
 
 type WorktreeRunExecutionDisplayState =
@@ -223,7 +222,6 @@ export function InstanceExperimentalSettings() {
       <LegacyUiSetting />
       <ClassicWorkspaceSetting />
       <ExperimentalMinichatSetting />
-      <ExperimentalProjectBasedChatsSetting />
     </>
   );
 
