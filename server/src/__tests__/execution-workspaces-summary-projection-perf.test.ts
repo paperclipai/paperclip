@@ -62,8 +62,11 @@ async function explainWithBuffersAndToast(planDb: Db, captured: CapturedQuery, m
       })
       .join(", ");
     const execSql = captured.params.length > 0 ? `EXECUTE ${stmtName}(${argsSql})` : `EXECUTE ${stmtName}`;
-    const toastBefore = await readToastTotal();
     const [explained] = await conn.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${execSql}`);
+    // Execute the prepared statement directly (without EXPLAIN discarding projected rows)
+    // so PostgreSQL materializes and serializes every projected JSONB column from TOAST.
+    const toastBefore = await readToastTotal();
+    await conn.unsafe(execSql);
     const toastAfter = await readToastTotal();
     const plan = (explained["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan;
     return {
