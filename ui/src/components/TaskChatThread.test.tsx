@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import type { ComponentProps, ReactElement } from "react";
-import { act, forwardRef, Profiler, useImperativeHandle, useSyncExternalStore, type ForwardedRef } from "react";
+import { act, forwardRef, memo, Profiler, useImperativeHandle, useSyncExternalStore, type ForwardedRef } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -25,7 +25,9 @@ import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import { STARTUP_LABEL_SHOW_DELAY_MS, startupLabelHoldMs } from "./task-chat/run-startup-stage";
 import { QUEUED_START_GRACE_MS } from "./task-chat/useWaitingToStart";
 import { IssueChatThread } from "./IssueChatThread";
-import { TaskChatAgentIdentity, TaskTranscriptAgents } from "./task-chat/TaskChatBubble";
+import { TailOpeningHeaderContext, TaskChatAgentIdentity, TaskChatBubble, TaskTranscriptAgents } from "./task-chat/TaskChatBubble";
+import { groupFastReplies } from "./task-chat/task-chat-adapter";
+import type { TaskChatMessageItem } from "./task-chat/task-chat-model";
 import type {
   Agent,
   ExecutionProjection,
@@ -8047,6 +8049,73 @@ describe("TaskChatThread live transcript", () => {
     },
   );
 
+  it("rechecks temporary recovery once without inventing a new run for the saved failure", async () => {
+    vi.useFakeTimers();
+    try {
+      const runId = "expired";
+      const waiting = { state: "working" as const, responsibility: "system" as const, userAction: null, canRetry: false,
+        intentId: null, nextRetryAt: null, observedRunId: runId, observedRunStatus: "failed", sourceRunIds: [runId], recheckAfterMs: 2_000 };
+      const props = {
+        issueId: "issue", issueStatus: "blocked", issueAssigneeAgentId: "agent", conversationMode: true,
+        comments: [], onAdd: async () => {}, onCancelRun: vi.fn(),
+        agentMap: new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]]),
+        linkedRuns: [{ runId, runtimeMode: "native" as const, status: "failed", agentId: "agent", agentName: "Worker",
+          adapterType: "paperclip_runner", createdAt: "2026-12-01T10:00:00Z", startedAt: "2026-12-01T10:00:00Z",
+          finishedAt: "2026-12-01T10:10:08Z", errorCode: "native_provider_terminal_failed" }],
+      };
+      const refresh = vi.fn();
+      nativeTranscriptState.transcriptByRun.set(runId, [
+        { kind: "run_terminal", ts: "2026-12-01T10:10:08Z", turnState: "failed", runState: "failed", disposition: "blocked" },
+      ]);
+      renderThread({ ...props, interruption: { ...waiting, intentId: "real-retry" }, onRefreshLatestComments: refresh });
+      expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).not.toBeNull();
+      renderThread({ ...props, interruption: { ...waiting, observedRunId: "another-run" }, onRefreshLatestComments: refresh });
+      expect(container.textContent).toContain("Getting ready");
+      renderThread({ ...props, interruption: waiting, onRefreshLatestComments: refresh });
+      expect(container.textContent).toContain("Failed after 10m 8s");
+      expect(container.textContent).not.toContain("Getting ready");
+      expect(container.textContent).not.toContain("Working");
+      expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_999); });
+      expect(refresh).not.toHaveBeenCalled();
+      renderThread({ ...props, interruption: { ...waiting }, onRefreshLatestComments: refresh });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(refresh).toHaveBeenCalledTimes(1);
+      renderThread({ ...props, interruption: { ...waiting, state: "failed", recheckAfterMs: undefined }, onRefreshLatestComments: refresh });
+      expect(container.textContent).not.toContain("Getting ready");
+      expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
+      renderThread({ ...props, interruption: waiting, onRefreshLatestComments: refresh });
+      renderThread({ ...props, interruption: { ...waiting, observedRunStatus: "succeeded",
+        recoveryStep: "finishing_recovery", recheckAfterMs: undefined }, onRefreshLatestComments: refresh });
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+      expect(container.textContent).toContain("Getting ready");
+      expect(refresh).toHaveBeenCalledTimes(1);
+      const onAdd = vi.fn(async () => {});
+      renderThread({ ...props, interruption: waiting, onAdd });
+      await act(async () => { editorCallbacks.change("Try another question."); });
+      await act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click(); });
+      expect(onAdd).toHaveBeenCalledOnce();
+      expect(container.textContent).toContain("Getting ready");
+      expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).not.toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([["failed", "Failed"], ["timed_out", "Timed out"]] as const)("distinguishes a %s native turn from Stop", (status, label) => {
+    const runId = "failed-no-reply";
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      { kind: "run_terminal", ts: "2026-11-06T15:14:26Z", turnState: "failed", runState: "failed", disposition: "blocked" },
+    ]);
+    renderThread({
+      comments: [], onAdd: async () => {}, issueStatus: "blocked",
+      interruption: { state: "failed", responsibility: "system", userAction: null, canRetry: true,
+        intentId: null, nextRetryAt: null, observedRunId: runId, observedRunStatus: status, sourceRunIds: [runId] },
+      linkedRuns: [{ runId, runtimeMode: "native", status, agentId: "agent-1", agentName: "Researcher", adapterType: "paperclip_runner",
+        createdAt: "2026-11-06T15:14:05Z", startedAt: "2026-11-06T15:14:05Z", finishedAt: "2026-11-06T15:14:26Z" }],
+    });
+    expect(container.textContent).toContain(`${label} after 21s`);
+    expect(container.textContent).not.toContain("Stopped");
+  });
+
   it("renders one Stopped row when an interrupted native turn settles without a reply", () => {
     const runId = "native-interrupted";
     nativeTranscriptState.transcriptByRun.set(runId, [
@@ -8524,27 +8593,129 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
     expect(text.indexOf(receipt.body)).toBeLessThan(text.indexOf(replyAnswer.body));
   });
 
-  it("aligns the runner status header with the fast-reply text when the agent identity is omitted", () => {
-    const { run, prompt, receipt, props } = exchange();
-    render(<TaskChatThread {...props} comments={[prompt, receipt]} activeRun={run} />);
-    const identityRow = container.querySelector('[data-testid="task-chat-runner-identity-row"]');
-    const statusHeader = container.querySelector('[data-testid="task-chat-turn-status-header"]');
+  it("renders the Working for status indicator above fast responses and preserves alignment with and without a fast response", () => {
+    const { run, prompt, receipt, answer, props } = exchange();
+    const restoringRun = { ...run, startupStage: "restoring_session" as const };
+    render(<TaskChatThread {...props} comments={[prompt, receipt]} activeRun={restoringRun} />);
+    const identityRows = container.querySelectorAll('[data-testid="task-chat-runner-identity-row"]');
+    expect(identityRows).toHaveLength(1);
+    const identityRow = identityRows[0]!;
+    const agentIdentityInFast = identityRow.querySelector('[data-testid="task-chat-agent-identity"]');
+    const statusHeader = identityRow.querySelector('[data-testid="task-chat-turn-status-header"]');
     const receiptBody = container.querySelector('#comment-receipt [data-testid="task-chat-agent-bubble"]');
     const activityTail = container.querySelector('[data-testid="task-chat-current-activity"]');
 
-    expect(statusHeader?.textContent).toContain("Working");
+    expect(container.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
+    expect(agentIdentityInFast).not.toBeNull();
+    expect(statusHeader?.textContent).toMatch(/^Working for /);
+    expect(activityTail?.textContent).toContain("Restoring session");
+    expect(Boolean(statusHeader && receiptBody && (statusHeader.compareDocumentPosition(receiptBody) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
+    expect(Boolean(receiptBody && activityTail && (receiptBody.compareDocumentPosition(activityTail) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
+    expect(identityRow.className).not.toContain("px-1");
+    expect(identityRow.className).not.toContain("pb-1");
     expect(receiptBody?.className).toContain("px-1");
     expect(activityTail?.className).toContain("px-1");
-    expect(identityRow?.className).toContain("px-1");
 
-    render(<TaskChatThread {...props} comments={[prompt]} activeRun={run} />);
+    nativeTranscriptState.transcriptByRun.set(run.id, [
+      assistantEntry(run.startedAt, answer.body, "final"),
+    ]);
+    render(<TaskChatThread {...props} comments={[prompt, receipt]} activeRun={restoringRun} />);
+    expect(container.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+
+    nativeTranscriptState.transcriptByRun.delete(run.id);
+    render(<TaskChatThread key="without-fast" {...props} comments={[prompt]} activeRun={restoringRun} />);
     const identityRowWithAgent = container.querySelector('[data-testid="task-chat-runner-identity-row"]');
     const agentIdentity = identityRowWithAgent?.querySelector('[data-testid="task-chat-agent-identity"]');
     const agentAvatarSlot = identityRowWithAgent?.querySelector('[data-testid="task-chat-agent-avatar"]');
+    const statusWithoutFast = identityRowWithAgent?.querySelector('[data-testid="task-chat-turn-status-header"]');
+    const tailWithoutFast = container.querySelector('[data-testid="task-chat-current-activity"]');
+    expect(statusWithoutFast?.textContent).toMatch(/^Working for /);
+    expect(tailWithoutFast?.textContent).toContain("Restoring session");
+    expect(Boolean(statusWithoutFast && tailWithoutFast && (statusWithoutFast.compareDocumentPosition(tailWithoutFast) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
     expect(agentIdentity?.className).not.toContain("px-1");
     expect(agentAvatarSlot?.className).toContain("size-5");
     expect(agentAvatarSlot?.className).toContain("justify-center");
     expect(identityRowWithAgent?.className).not.toContain("px-1");
+    expect(identityRowWithAgent?.className).toContain("pb-1");
+  });
+
+  it("does not rerender settled fast-response headers during active streaming updates", () => {
+    const settledCount = 10;
+    const rawItems: TaskChatMessageItem[] = [];
+    const commentsById = new Map<string, { consumedByRunId?: string | null; fastResponseSourceCommentId?: string | null }>();
+    for (let i = 0; i < settledCount; i += 1) {
+      const promptId = `settled-prompt-${i}`;
+      const receiptId = `settled-receipt-${i}`;
+      const runId = `settled-run-${i}`;
+      commentsById.set(promptId, { consumedByRunId: runId });
+      commentsById.set(receiptId, { fastResponseSourceCommentId: promptId });
+      rawItems.push(
+        { kind: "message", id: promptId, author: "human", text: `Question ${i}` },
+        { kind: "message", id: receiptId, author: "agent", authorName: "Mayer", agent: { id: "agent-1" }, origin: "fast_response", text: `Checking ${i}` },
+        { kind: "message", id: `settled-answer-${i}`, author: "agent", authorName: "Mayer", agent: { id: "agent-1" }, sourceRunId: runId, text: `Answer ${i}` },
+      );
+    }
+    commentsById.set("active-prompt", { consumedByRunId: "active-run" });
+    commentsById.set("active-receipt", { fastResponseSourceCommentId: "active-prompt" });
+    rawItems.push(
+      { kind: "message", id: "active-prompt", author: "human", text: "Active question" },
+      { kind: "message", id: "active-receipt", author: "agent", authorName: "Mayer", agent: { id: "agent-1" }, origin: "fast_response", text: "Checking now." },
+    );
+
+    const { items: grouped, tailOpeningId } = groupFastReplies(rawItems, commentsById as never, {
+      tailRunId: "active-run",
+      tailAgentId: "agent-1",
+    });
+    expect(tailOpeningId).toBe("active-receipt");
+    const settledReceipts = grouped.filter(
+      (item): item is TaskChatMessageItem => item.kind === "message" && item.origin === "fast_response" && item.id !== "active-receipt",
+    );
+    const activeReceipt = grouped.find(
+      (item): item is TaskChatMessageItem => item.kind === "message" && item.id === "active-receipt",
+    )!;
+    expect(settledReceipts).toHaveLength(settledCount);
+
+    let settledCommits = 0;
+    let activeCommits = 0;
+    const SettledReceipts = memo(({ items }: { items: readonly TaskChatMessageItem[] }) => (
+      <Profiler id="settled" onRender={() => { settledCommits += 1; }}>
+        {items.map((item) => (
+          <TaskChatBubble key={item.id} item={item} />
+        ))}
+      </Profiler>
+    ));
+    const ActiveReceipt = memo(({ item }: { item: TaskChatMessageItem }) => (
+      <Profiler id="active" onRender={() => { activeCommits += 1; }}>
+        <TaskChatBubble item={item} />
+      </Profiler>
+    ));
+
+    const renderWithStep = (step: number) =>
+      render(
+        <TailOpeningHeaderContext.Provider
+          value={{
+            commentId: "active-receipt",
+            header: <div data-testid="live-header">Working for {step}s</div>,
+          }}
+        >
+          <SettledReceipts items={settledReceipts} />
+          <ActiveReceipt item={activeReceipt} />
+        </TailOpeningHeaderContext.Provider>,
+      );
+
+    renderWithStep(1);
+    settledCommits = 0;
+    activeCommits = 0;
+
+    const streamUpdates = 5;
+    for (let step = 2; step < 2 + streamUpdates; step += 1) {
+      renderWithStep(step);
+    }
+
+    expect(activeCommits).toBe(streamUpdates);
+    expect(settledCommits).toBe(0);
+    expect(container.querySelector('[data-testid="live-header"]')?.textContent).toBe("Working for 6s");
   });
 
   it("keeps progress and final comments together with the work below the last answer", async () => {

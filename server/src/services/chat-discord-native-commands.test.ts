@@ -405,4 +405,62 @@ describe("Discord native command service authority parser", () => {
         parseDiscordNativeCommandReceipt(changed, invocation, scope),
       ).toBeNull();
   });
+
+  it("parses /paperclip stop and requires null publicationId on its receipt", () => {
+    const c = callback({
+      data: {
+        id: commandId,
+        type: 1,
+        name: "paperclip",
+        options: [{ type: 1, name: "stop" }],
+      },
+    });
+    c.event.command = "/paperclip stop";
+    const invocation = parseDiscordNativeCommand(c, scope)!;
+    expect(invocation).toMatchObject({
+      command: "stop",
+      interactionId,
+      sourceKind: "native_thread",
+    });
+    const target = {
+      conversationId: scope.endpointId,
+      issueId: scope.companyId,
+      sessionGeneration: 1,
+    };
+    const row = {
+      ...scope,
+      principalId: scope.companyId,
+      conversationId: target.conversationId,
+      kind: "discord_native_command",
+      providerActionId: `discord-native-command:${interactionId}`,
+      status: "processed",
+      payload: {
+        version: 1,
+        invocation,
+        runtimeFence: { generation: 7, credentialFingerprint: "a".repeat(64) },
+        target,
+      },
+      result: {
+        kind: "discord_native_command_recorded",
+        content: "Stopped active work on ENG-1.",
+        publicationId: null,
+      },
+    };
+    expect(parseDiscordNativeCommandReceipt(row, invocation, scope)).toEqual({
+      principalId: scope.companyId,
+      runtimeFence: row.payload.runtimeFence,
+      target,
+      result: row.result,
+    });
+    expect(
+      parseDiscordNativeCommandReceipt(
+        {
+          ...row,
+          result: { ...row.result, publicationId: scope.endpointId },
+        },
+        invocation,
+        scope,
+      ),
+    ).toBeNull();
+  });
 });

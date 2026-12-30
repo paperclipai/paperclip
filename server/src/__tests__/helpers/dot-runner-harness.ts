@@ -367,7 +367,8 @@ export function startGrokChatAssignment(
 }
 
 export function startExternalChatAssignment(
-  provider: "grok_bot" | "openai_dot" | "claude_duet", prompt: string,
+  provider: "grok_bot" | "openai_dot" | "claude_duet",
+  promptSource: string | ((state: Awaited<ReturnType<typeof fixture>>, app: express.Express) => Promise<string>),
   origin: ExternalChatOrigin = "paperclip", acceptId = randomUUID(),
   includeAssignment: boolean | "default" = false, accept = true, offerTimeoutMs = 25_000,
   install?: GrokChatAssignmentOptions["install"],
@@ -444,6 +445,7 @@ export function startExternalChatAssignment(
     const call = grokTestClient(fixtureState, app, resolveLocalRuntimeApiUrl());
     app.use(actorMiddleware(fixtureDb, { deploymentMode: "authenticated" }));
     app.use("/api", coordinationRoutes(fixtureDb, { heartbeat }));
+    const prompt = typeof promptSource === "string" ? promptSource : await promptSource(fixtureState, app);
     app.use(errorHandler);
     const previousSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
     const fixtureSecret = randomBytes(32).toString("hex");

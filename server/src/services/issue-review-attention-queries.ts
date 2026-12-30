@@ -215,7 +215,7 @@ export async function excludeIdleSlackReviewIssues(
           and ${chatConversations.issueId} is not null
           and ${chatConversations.issueId} = any(${sql.param(candidateIds)}::uuid[])
           and ${chatConversations.state} = 'waiting'
-          and ${chatEndpoints.provider} IN ('slack', 'speko', 'microsoft-teams')
+          and ${chatEndpoints.provider} IN ('slack', 'speko', 'microsoft-teams', 'discord')
           and ${chatEndpoints.status} IN ('active', 'verifying')
       )
       select ${issues.id} as "id"

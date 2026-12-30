@@ -29,7 +29,7 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
   const h = createChatChannelHarness();
   let db!: TestDb;
   beforeAll(() => { db = h.db; });
-  const { seedCompany, readChatConversationsByEndpointId, readChatEndpointsById, readChatDeliveriesByEndpointId, readChatDeliveriesById, readHeartbeatRunsById, readChatPublicationsById, readToolConnectionsById, readChatPublicationsByCommentId, readChatActionsByProviderActionId, readChatPublicationsByIdempotencyKey, createService, createStorageService, retirePublicationFixture, chatWakeContext, addSelectedChatFinal, qualifySetupRoundTrip, configuredDiscordEndpoint, deliverMessage } = h;
+  const { seedCompany, readChatConversationsByEndpointId, readChatEndpointsById, readChatDeliveriesByEndpointId, readChatDeliveriesById, readHeartbeatRunsById, readChatPublicationsById, readToolConnectionsById, readChatPublicationsByCommentId, readChatActionsByProviderActionId, readChatPublicationsByIdempotencyKey, createService, createStorageService, retirePublicationFixture, chatWakeContext, addSelectedChatFinal, qualifySetupRoundTrip, configuredDiscordEndpoint, deliverMessage, linkLifecycleFixtureActor } = h;
 
   it("imports every Discord upload when text files include MIME parameters", async () => {
     const fixture = await seedCompany();
@@ -3522,6 +3522,11 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
       rootMessage.author.userId,
     );
     await service.test(endpoint.id);
+    await linkLifecycleFixtureActor({
+      companyId: fixture.companyId,
+      endpointId: endpoint.id,
+      externalId: rootMessage.author.userId,
+    });
     if (!callbacks.onReaction)
       throw new Error("Discord reaction callback was not registered");
     const [conversation] = await service.listConversations(endpoint.id);

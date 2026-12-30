@@ -21,6 +21,8 @@ export type PinnedNavigationItem = {
   label: string;
   to: string;
   icon: ReactNode;
+  end?: boolean;
+  active?: boolean;
   task?: { id: string; identifier: string | null; isUnreadForMe?: boolean };
   quickAction?: PinnedNavigationQuickAction;
   /** One of Paperclip's own pages, such as Routines, rather than the person's content. */
@@ -132,6 +134,8 @@ function PinnedItem({
     className: rowClassName,
     shortcutNumber,
     trailing: <SidebarShortcutHint number={shortcutNumber} />,
+    end: item.end,
+    active: item.active,
   };
   const disableDrag = touchMode && !editMode;
   const longPress = useTouchLongPress({

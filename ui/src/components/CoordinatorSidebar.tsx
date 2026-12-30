@@ -58,10 +58,16 @@ const NO_RECENT_TASKS: never[] = [];
 const EMPTY_PROJECT_VISITS: CoordinatorProjectVisits = { scope: "", entries: {} };
 const TASK_PIN_ID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
-const moreDestinations = [
+const moreDestinations: readonly {
+  label: string;
+  to: string;
+  icon: LucideIcon;
+  group: number;
+  end?: boolean;
+}[] = [
   { label: "Search", to: "/search", icon: Search, group: 0 },
   { label: "Dashboard", to: "/dashboard", icon: LayoutDashboard, group: 0 },
-  { label: "Projects", to: "/projects", icon: Folder, group: 0 },
+  { label: "Projects", to: "/projects", icon: Folder, group: 0, end: true },
   { label: "Routines", to: "/routines", icon: Repeat, group: 0 },
   { label: "Library", to: "/artifacts", icon: Boxes, group: 0 },
   { label: "Databases", to: "/records", icon: Database, group: 0 },
@@ -70,7 +76,11 @@ const moreDestinations = [
   { label: "Plugins", to: "/apps", icon: Unplug, group: 1 },
   { label: "Audit", to: "/activity", icon: History, group: 2 },
   { label: "Settings", to: "/settings", icon: Settings, group: 2 },
-] as const;
+];
+
+function isProjectActive(project: Pick<Project, "id" | "urlKey" | "name">, activeProjectRef: string | null): boolean {
+  return activeProjectRef !== null && (activeProjectRef === projectRouteRef(project) || activeProjectRef === project.id);
+}
 
 function SidebarProjectIcon({ project }: { project: Pick<Project, "icon" | "color"> }) {
   const Icon = getProjectIcon(project.icon);
@@ -86,34 +96,38 @@ function SidebarProjectIcon({ project }: { project: Pick<Project, "icon" | "colo
 export function buildPinnedNavigationItems(
   pins: readonly string[],
   agents: readonly Agent[],
-  destinations: readonly { to: string; label: string; icon: LucideIcon }[],
+  destinations: readonly { to: string; label: string; icon: LucideIcon; end?: boolean }[],
   tasks: readonly IssueSummary[] = [],
   projects: readonly Project[] = [],
-  actions?: { openNewProject?: () => void },
+  actions?: { openNewProject?: () => void; activeProjectRef?: string | null },
 ): PinnedNavigationItem[] {
   if (!pins.length) return [];
   const keys = new Set(pins);
   const items = new Map<string, PinnedNavigationItem>(
-    destinations.map(item => [
-      item.to,
-      {
-        key: item.to,
-        to: item.to,
-        label: item.label,
-        icon: <item.icon className="size-4" />,
-        builtIn: true,
-        ...(item.to === "/projects" && actions?.openNewProject
-          ? {
-              quickAction: {
-                ariaLabel: "New project",
-                title: "New project",
-                icon: <Plus aria-hidden className="size-3.5" />,
-                onClick: actions.openNewProject,
-              },
-            }
-          : {}),
-      },
-    ]),
+    destinations.map(item => {
+      const end = item.end ?? (item.to === "/projects" ? true : undefined);
+      return [
+        item.to,
+        {
+          key: item.to,
+          to: item.to,
+          label: item.label,
+          icon: <item.icon className="size-4" />,
+          builtIn: true,
+          ...(end !== undefined ? { end } : {}),
+          ...(item.to === "/projects" && actions?.openNewProject
+            ? {
+                quickAction: {
+                  ariaLabel: "New project",
+                  title: "New project",
+                  icon: <Plus aria-hidden className="size-3.5" />,
+                  onClick: actions.openNewProject,
+                },
+              }
+            : {}),
+        },
+      ];
+    }),
   );
   for (const agent of agents) {
     const key = agentChatPinKey(agent.companyId, agent.id);
@@ -131,6 +145,9 @@ export function buildPinnedNavigationItems(
         to: `${projectUrl(project)}/issues`,
         label: project.name,
         icon: <SidebarProjectIcon project={project} />,
+        ...(actions?.activeProjectRef !== undefined
+          ? { active: isProjectActive(project, actions.activeProjectRef) }
+          : {}),
       });
     }
   }
@@ -223,7 +240,7 @@ function parseActiveChatAgentRef(pathname: string): string | null {
 }
 
 function parseActiveProjectRef(pathname: string): string | null {
-  const match = pathname.match(/\/projects\/([^/]+)/);
+  const match = pathname.match(/^\/(?:[^/]+\/)?projects\/([^/]+)/);
   if (!match?.[1]) return null;
   try {
     return decodeURIComponent(match[1]);
@@ -335,6 +352,10 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     unpinned.sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0));
     return unpinned.map((entry) => entry.agent);
   }, [agentList, pinnedAgentGridKeys]);
+  const activeProjectRef = useMemo(
+    () => parseActiveProjectRef(location.pathname),
+    [location.pathname],
+  );
   const orderedPins = useMemo(() => {
     const items = buildPinnedNavigationItems(
       pinnedNavigation.pins,
@@ -342,7 +363,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       destinations,
       pinnedTasks,
       session.isSuccess ? projectList : undefined,
-      { openNewProject },
+      { openNewProject, activeProjectRef },
     );
     return items.filter((item) => !pinnedAgentGridKeys.has(item.key));
   }, [
@@ -353,6 +374,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     projectList,
     session.isSuccess,
     openNewProject,
+    activeProjectRef,
     pinnedAgentGridKeys,
   ]);
   // Cmd+number covers the person's own content in sidebar order: the agent grid,
@@ -422,13 +444,11 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     () => EMPTY_PROJECT_VISITS,
   );
   useEffect(() => {
-    if (!companyId || !session.isSuccess) return;
-    const ref = parseActiveProjectRef(location.pathname);
-    if (!ref) return;
-    const project = projectList.find(item => item.companyId === companyId && (item.id === ref || projectRouteRef(item) === ref));
+    if (!companyId || !session.isSuccess || !activeProjectRef) return;
+    const project = projectList.find(item => item.companyId === companyId && (item.id === activeProjectRef || projectRouteRef(item) === activeProjectRef));
     if (!project) return;
     persistCoordinatorProjectVisit(companyId, userId, project);
-  }, [companyId, location.pathname, projectList, session.isSuccess, userId]);
+  }, [activeProjectRef, companyId, projectList, session.isSuccess, userId]);
   const recents = useMemo(() => buildCoordinatorRecents({
     agents: agentList,
     chats: chatList,
@@ -508,7 +528,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
               <SidebarNavItem className="design-sidebar-item" to={`/chats/${encodeURIComponent(agentRouteRef(item.agent))}`} label={item.agent.name} iconNode={<AgentAvatar agent={item.agent} size={uiRefresh ? 24 : 16} />} />
             </RecentPinRow>
           : <RecentPinRow key={`${scope}:${item.id}`} pinKey={projectPinKey(item.project)} label={item.project.name} pins={pinnedNavigation}>
-              <SidebarNavItem className="design-sidebar-item" to={`${projectUrl(item.project)}/issues`} label={item.project.name} iconNode={<SidebarProjectIcon project={item.project} />} />
+              <SidebarNavItem className="design-sidebar-item" to={`${projectUrl(item.project)}/issues`} label={item.project.name} iconNode={<SidebarProjectIcon project={item.project} />} active={isProjectActive(item.project, activeProjectRef)} />
             </RecentPinRow>)}
       {hasMoreRecentTasks && (
         <button

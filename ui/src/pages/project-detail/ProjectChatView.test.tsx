@@ -475,9 +475,10 @@ describe("ProjectChatView", () => {
     expect(mockPanelState.panelVisible).toBe(false);
   });
 
-  it("keeps Project settings reachable from the header kebab menu", async () => {
+  it("shows Project settings and View project tasks (without agent-specific items) in the header kebab menu", async () => {
     renderProject(PROJECT_A, "agent-mayer");
     await vi.waitFor(() => {
+      expect(surfaceAgent()).toBe("agent-mayer");
       expect(container.querySelector('[data-testid="project-chat-actions-menu"]')).not.toBeNull();
     });
 
@@ -488,9 +489,41 @@ describe("ProjectChatView", () => {
       menuTrigger.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0 }));
     });
 
+    const items = [...document.body.querySelectorAll<HTMLAnchorElement>('[role="menu"] [role="menuitem"]')];
+    expect(items.map((item) => item.textContent?.trim())).toEqual([
+      "Project settings",
+      "View project tasks",
+    ]);
+
     const settingsLink = document.body.querySelector<HTMLAnchorElement>('[data-testid="project-settings-link"]');
     expect(settingsLink).not.toBeNull();
     expect(settingsLink?.getAttribute("href")).toBe("/projects/paperclip-core/configuration");
+
+    const tasksLink = document.body.querySelector<HTMLAnchorElement>('[data-testid="project-tasks-link"]');
+    expect(tasksLink).not.toBeNull();
+    expect(tasksLink?.getAttribute("href")).toBe("/projects/paperclip-core/issues/all");
+  });
+
+  it("still shows Project settings and View project tasks when no active agents are available", async () => {
+    vi.mocked(agentsApi.list).mockResolvedValue([]);
+    renderProject(PROJECT_A, null);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="mock-people-composer"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="project-chat-actions-menu"]')).not.toBeNull();
+    });
+
+    const menuTrigger = container.querySelector<HTMLButtonElement>('[data-testid="project-chat-actions-menu"]')!;
+    act(() => {
+      menuTrigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }));
+      menuTrigger.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0 }));
+    });
+
+    const items = [...document.body.querySelectorAll<HTMLAnchorElement>('[role="menu"] [role="menuitem"]')];
+    expect(items.map((item) => item.textContent?.trim())).toEqual([
+      "Project settings",
+      "View project tasks",
+    ]);
+    expect(items[1]?.getAttribute("href")).toBe("/projects/paperclip-core/issues/all");
   });
 
   it("passes schema-valid project pageContext into TaskDetailSurface and updates it when switching projects", async () => {
