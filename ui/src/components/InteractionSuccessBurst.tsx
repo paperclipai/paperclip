@@ -1,24 +1,22 @@
-import type { CSSProperties, ComponentType } from "react";
+import type { ComponentType } from "react";
 import { Check } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 interface CelebrationSpark {
-  angle: number;
-  distance: number;
-  delayMs: number;
+  index: number;
   shape: "dot" | "ray";
   tone: "success" | "interactive";
 }
 
 const CELEBRATION_SPARKS: readonly CelebrationSpark[] = [
-  { angle: 15, distance: 17, delayMs: 0, shape: "ray", tone: "success" },
-  { angle: 60, distance: 14, delayMs: 30, shape: "dot", tone: "interactive" },
-  { angle: 105, distance: 18, delayMs: 10, shape: "ray", tone: "success" },
-  { angle: 150, distance: 14, delayMs: 35, shape: "dot", tone: "success" },
-  { angle: 195, distance: 17, delayMs: 15, shape: "ray", tone: "interactive" },
-  { angle: 240, distance: 14, delayMs: 25, shape: "dot", tone: "success" },
-  { angle: 285, distance: 18, delayMs: 5, shape: "ray", tone: "success" },
-  { angle: 330, distance: 14, delayMs: 30, shape: "dot", tone: "interactive" },
+  { index: 0, shape: "ray", tone: "success" },
+  { index: 1, shape: "dot", tone: "interactive" },
+  { index: 2, shape: "ray", tone: "success" },
+  { index: 3, shape: "dot", tone: "success" },
+  { index: 4, shape: "ray", tone: "interactive" },
+  { index: 5, shape: "dot", tone: "success" },
+  { index: 6, shape: "ray", tone: "success" },
+  { index: 7, shape: "dot", tone: "interactive" },
 ] as const;
 
 /**
@@ -70,17 +68,11 @@ export function InteractionSuccessIcon({
       <span className="interaction-celebrate-ring" />
       {CELEBRATION_SPARKS.map((spark) => (
         <span
-          key={spark.angle}
+          key={spark.index}
           className="interaction-celebrate-spark"
+          data-spark-index={spark.index}
           data-spark-shape={spark.shape}
           data-spark-tone={spark.tone}
-          style={
-            {
-              "--spark-angle": `${spark.angle}deg`,
-              "--spark-distance": `${spark.distance}px`,
-              "--spark-delay": `${spark.delayMs}ms`,
-            } as CSSProperties
-          }
         />
       ))}
       {variant === "badge" ? (

@@ -1563,8 +1563,8 @@ function AskUserQuestionsCard({
         return answers;
       }, answers => onSubmitInteractionAnswers(interaction, answers));
       retireQuestionDraft(draftKey);
-      await images.clear();
       triggerCelebration(interaction.id);
+      await images.clear();
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
       setActionError(resolutionErrorMessage(error));
@@ -4622,6 +4622,10 @@ export function IssueThreadInteractionCard({
   externalReferences,
 }: IssueThreadInteractionCardProps) {
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
+  const celebratingResolution = useInteractionCelebration(
+    interaction.id,
+    interaction.status === "accepted" || interaction.status === "answered",
+  );
   const taskQuestion = presentationVariant === "task-question";
   const compactDecision = presentationVariant === "coordinator-decision" || taskQuestion;
   // Single enforcement point (PAP-424, plan from PAP-420; extended by PAP-437):
@@ -4848,10 +4852,6 @@ export function IssueThreadInteractionCard({
   const summaryIsRepeated = [...bodyContext, ...(compactDecision ? [compactTitle] : [])].some(text => text?.trim() === interaction.summary?.trim());
   const addressedElsewhere = Boolean(interaction.addresseeAgentId
     || (interaction.addresseeUserId && interaction.addresseeUserId !== currentUserId));
-  const celebratingResolution = useInteractionCelebration(
-    interaction.id,
-    interaction.status === "accepted" || interaction.status === "answered",
-  );
 
   return (
     // Every nested subcard resolves the same interaction, so they all explain a

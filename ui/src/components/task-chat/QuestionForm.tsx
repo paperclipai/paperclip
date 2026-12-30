@@ -486,8 +486,8 @@ function QuestionFormForRequest({
         return { schema: "paperclip.question_response.v1" as const, answers: prepared };
       }, onSubmit);
       retireQuestionDraft(draftKey);
-      await images.clear();
       triggerCelebration(id);
+      await images.clear();
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === "AbortError") return;
       const rejectedIndex = questionSet.questions.findIndex((candidate) =>
@@ -541,6 +541,7 @@ function QuestionFormForRequest({
   /** Leaves the current question unanswered and moves on (or sends). */
   function skipQuestion() {
     if (busy) return;
+    if (!isLastPage) setPageDirection("next");
     const next = update(current => {
       const { [question.id]: _skipped, ...remaining } = current.answers;
       return {

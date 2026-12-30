@@ -15,6 +15,22 @@ export const INTERACTION_CELEBRATION_DURATION_MS = 760;
 // for historical receipts, while fresh confirmations/answers carry their
 // celebration smoothly from the action button into the resolved receipt.
 const celebratedInteractions = new Map<string, number>();
+const celebrationListeners = new Map<string, Set<() => void>>();
+
+function subscribeToCelebration(id: string, listener: () => void): () => void {
+  let listeners = celebrationListeners.get(id);
+  if (!listeners) {
+    listeners = new Set();
+    celebrationListeners.set(id, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const current = celebrationListeners.get(id);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) celebrationListeners.delete(id);
+  };
+}
 
 function pruneExpired(now: number) {
   for (const [key, timestamp] of celebratedInteractions) {
@@ -36,6 +52,12 @@ export function markInteractionCelebrated(id: string | null | undefined): void {
   const now = Date.now();
   pruneExpired(now);
   celebratedInteractions.set(id, now);
+  const listeners = celebrationListeners.get(id);
+  if (listeners) {
+    for (const listener of [...listeners]) {
+      listener();
+    }
+  }
 }
 
 export function isInteractionRecentlyCelebrated(id: string | null | undefined): boolean {
@@ -75,20 +97,40 @@ export function useInteractionCelebration(
       setCelebrating(false);
       return;
     }
-    if (!isInteractionRecentlyCelebrated(id)) {
-      return;
-    }
-    setCelebrating(true);
+    let timer: number | null = null;
+    const clearTimer = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const startCelebration = () => {
+      if (prefersReducedMotion()) return;
+      clearTimer();
+      setCelebrating(true);
+      timer = window.setTimeout(() => {
+        timer = null;
+        setCelebrating(false);
+      }, INTERACTION_CELEBRATION_DURATION_MS);
+    };
+
     const media = window.matchMedia?.("(prefers-reduced-motion: reduce)");
     const onMotionChange = () => {
-      if (media?.matches) setCelebrating(false);
+      if (media?.matches) {
+        clearTimer();
+        setCelebrating(false);
+      }
     };
     media?.addEventListener?.("change", onMotionChange);
-    const timer = window.setTimeout(() => {
-      setCelebrating(false);
-    }, INTERACTION_CELEBRATION_DURATION_MS);
+
+    if (isInteractionRecentlyCelebrated(id)) {
+      startCelebration();
+    }
+
+    const unsubscribe = subscribeToCelebration(id, startCelebration);
     return () => {
-      window.clearTimeout(timer);
+      unsubscribe();
+      clearTimer();
       media?.removeEventListener?.("change", onMotionChange);
     };
   }, [id, resolved]);

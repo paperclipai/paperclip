@@ -13,6 +13,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { queryKeys } from "@/lib/queryKeys";
 import { QuestionForm } from "@/components/task-chat/QuestionForm";
 import { TaskChatCompactInteractionCard } from "@/components/task-chat/TaskChatCompactInteractionCard";
+import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
 import { CoordinatorInteractionReceipt } from "@/components/coordinator/CoordinatorInteractionReceipt";
 import { CoordinatorDecisionReceipt } from "@/components/coordinator/CoordinatorDecisionReceipt";
 import {
@@ -24,6 +25,7 @@ import {
 import {
   acceptedRequestConfirmationInteraction,
   answeredAskUserQuestionsInteraction,
+  pendingAskUserQuestionsInteraction,
   pendingRequestConfirmationInteraction,
 } from "@/fixtures/issueThreadInteractionFixtures";
 
@@ -273,5 +275,116 @@ describe("Interaction celebratory micro-animations", () => {
     );
     expect(reducedHost.querySelector('[data-decision-history-item]')?.getAttribute("data-celebrating")).toBeNull();
     expect(reducedHost.querySelector('[data-interaction-celebration-burst="true"]')).toBeNull();
+  });
+
+  it("slides forward when skipping an optional question after navigating backward", () => {
+    const optionalMultiStep: PaperclipQuestionSet = {
+      schema: "paperclip.question_set.v1",
+      title: "Optional preferences",
+      questions: [
+        {
+          id: "q1",
+          prompt: "First optional question?",
+          answerMode: "single_select",
+          required: false,
+          options: [{ id: "a", label: "Option A" }],
+        },
+        {
+          id: "q2",
+          prompt: "Second optional question?",
+          answerMode: "single_select",
+          required: false,
+          options: [{ id: "b", label: "Option B" }],
+        },
+      ],
+    };
+    const { host } = renderInApp(
+      <QuestionForm
+        id="q-skip-dir"
+        questionSet={optionalMultiStep}
+        onSubmit={vi.fn()}
+      />,
+    );
+
+    // Go forward then back so pageDirection is "prev"
+    act(() => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="Next question"]')!.click();
+    });
+    act(() => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="Previous question"]')!.click();
+    });
+    expect(host.querySelector(".tc-question-page")?.getAttribute("data-direction")).toBe("prev");
+
+    // Clicking Skip should advance forward with data-direction="next"
+    const skipButton = Array.from(host.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Skip",
+    )!;
+    act(() => {
+      skipButton.click();
+    });
+    expect(host.querySelector(".tc-question-page")?.getAttribute("data-direction")).toBe("next");
+  });
+
+  it("does not crash when a mounted IssueThreadInteractionCard becomes hidden as superseded", () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(queryKeys.companies.all, []);
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+
+    const wrap = (node: React.ReactNode) => (
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <ThemeProvider>
+            <CompanyProvider>
+              <TooltipProvider>{node}</TooltipProvider>
+            </CompanyProvider>
+          </ThemeProvider>
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    act(() => {
+      root.render(wrap(<IssueThreadInteractionCard interaction={pendingAskUserQuestionsInteraction} />));
+    });
+    expect(host.textContent).not.toBe("");
+
+    const superseded = {
+      ...pendingAskUserQuestionsInteraction,
+      status: "expired" as const,
+      result: {
+        version: 1 as const,
+        answers: [],
+        expirationReason: "superseded_by_newer_interaction" as const,
+        supersededByInteractionId: "interaction-newer",
+        summaryMarkdown: null,
+      },
+    };
+    act(() => {
+      root.render(wrap(<IssueThreadInteractionCard interaction={superseded} />));
+    });
+    expect(host.innerHTML).toBe("");
+  });
+
+  it("notifies an already-mounted receipt when celebration is marked and uses CSS tokens without inline spark styles", () => {
+    const { host } = renderInApp(
+      <CoordinatorInteractionReceipt interaction={answeredAskUserQuestionsInteraction} />,
+    );
+    expect(host.querySelector('[data-testid="coordinator-decision-receipt"]')?.getAttribute("data-celebrating")).toBeNull();
+
+    act(() => {
+      markInteractionCelebrated(answeredAskUserQuestionsInteraction.id);
+    });
+    expect(host.querySelector('[data-testid="coordinator-decision-receipt"]')?.getAttribute("data-celebrating")).toBe("true");
+
+    const sparks = host.querySelectorAll<HTMLElement>(".interaction-celebrate-spark");
+    expect(sparks.length).toBe(8);
+    for (const spark of sparks) {
+      expect(spark.getAttribute("style")).toBeNull();
+      expect(spark.getAttribute("data-spark-index")).not.toBeNull();
+    }
   });
 });
