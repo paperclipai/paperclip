@@ -154,8 +154,6 @@ export function pluginRunnerHarnessSupportsReleaseResume(
 const DEFAULT_STATUS_READ_WINDOW_MS = 45_000;
 const DEFAULT_STATUS_POLL_BACKOFF_MS = [50, 100, 200, 350, 500] as const;
 const DEFAULT_STARTUP_STATUS_POLL_BACKOFF_MS = [20, 40, 75, 100, 150, 200] as const;
-// The Launcher answers check_project_auth with a retryable 409 while its project mount refresh runs (up to ~20s
-// under concurrent post-restart reattach), so the retries must span that refresh inside the 45s window.
 const DEFAULT_PROJECT_AUTH_RETRY_BACKOFF_MS = [250, 1_000, 2_000, 4_000] as const;
 export const PROJECT_AUTH_MAX_ATTEMPTS = 10;
 export const projectAuthRetryBackoffMs = (attempt: number) =>

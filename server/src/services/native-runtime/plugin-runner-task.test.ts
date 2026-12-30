@@ -3627,19 +3627,20 @@ describe("plugin runner task error cause preservation", () => {
     });
 
     it("keeps retrying while the Launcher answers 409 for its whole 20s mount refresh, then adopts the Runner", async () => {
-      // Staging (PAPERCLIP-BACKEND-BV, 2026-12-30): after a restart the Launcher refused check_project_auth with
-      // "Project authentication check unavailable (HTTP 409)" for longer than three quick attempts.
+      const recordedDelays: number[] = [];
       let clock = 1_000_000;
       const refreshEndsAt = clock + 20_000;
       const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+      timerDelays.capture = recordedDelays;
+      timerDelays.onDelay = ms => {
+        clock += ms;
+      };
       try {
         const { task } = provider();
         const perform = task.getMockImplementation()!;
         let attempts = 0;
         task.mockImplementation(async op => {
           if (op.kind === "check_project_auth") {
-            // Each refused call took about 1.3s on staging; pollMs keeps the test fast, so model the default sleep here.
-            if (attempts > 0) clock += projectAuthRetryBackoffMs(attempts - 1);
             attempts += 1;
             clock += 1_300;
             if (clock < refreshEndsAt) throw retryableCheckAuthError();
@@ -3653,7 +3654,6 @@ describe("plugin runner task error cause preservation", () => {
           harness: "antigravity",
           projectAuthCheckVersion: 1,
           adoptIdentity: requirements.identity,
-          pollMs: 1,
         });
 
         await expect(
@@ -3661,8 +3661,13 @@ describe("plugin runner task error cause preservation", () => {
         ).resolves.toBeUndefined();
         expect(clock).toBeGreaterThanOrEqual(refreshEndsAt);
         expect(attempts).toBeGreaterThan(3);
+        expect(recordedDelays).toEqual(
+          Array.from({ length: attempts - 1 }, (_, attempt) => projectAuthRetryBackoffMs(attempt)),
+        );
       } finally {
         now.mockRestore();
+        timerDelays.onDelay = null;
+        timerDelays.capture = null;
       }
     });
 
