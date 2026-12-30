@@ -132,6 +132,8 @@ describe("PluginAppShellOverlays", () => {
   afterEach(() => {
     container.remove();
     document.body.innerHTML = "";
+    resetPageContentGatesForTest();
+    vi.restoreAllMocks();
     vi.clearAllMocks();
   });
 

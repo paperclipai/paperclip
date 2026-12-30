@@ -25,6 +25,8 @@ const previousGlobals = {
   Node: globalThis.Node,
   Event: globalThis.Event,
   CustomEvent: globalThis.CustomEvent,
+  requestAnimationFrame: globalThis.requestAnimationFrame,
+  cancelAnimationFrame: globalThis.cancelAnimationFrame,
 };
 Object.defineProperties(globalThis, {
   window: { configurable: true, writable: true, value: dom.window },
@@ -192,14 +194,19 @@ describe("AgentChat page readiness gate", () => {
   let rafQueue: FrameRequestCallback[];
   let originalRaf: typeof window.requestAnimationFrame;
   let originalCancelRaf: typeof window.cancelAnimationFrame;
+  let originalGlobalRaf: typeof globalThis.requestAnimationFrame;
+  let originalGlobalCancelRaf: typeof globalThis.cancelAnimationFrame;
 
   beforeEach(() => {
+    vi.restoreAllMocks();
     vi.clearAllMocks();
     resetPageContentGatesForTest();
     mocks.surfacePaintedAt = null;
     rafQueue = [];
     originalRaf = dom.window.requestAnimationFrame;
     originalCancelRaf = dom.window.cancelAnimationFrame;
+    originalGlobalRaf = globalThis.requestAnimationFrame;
+    originalGlobalCancelRaf = globalThis.cancelAnimationFrame;
     const stubRaf = ((callback: FrameRequestCallback) => {
       rafQueue.push(callback);
       return rafQueue.length;
@@ -229,6 +236,17 @@ describe("AgentChat page readiness gate", () => {
     container.remove();
     dom.window.requestAnimationFrame = originalRaf;
     dom.window.cancelAnimationFrame = originalCancelRaf;
+    Object.defineProperty(globalThis, "requestAnimationFrame", {
+      configurable: true,
+      writable: true,
+      value: originalGlobalRaf,
+    });
+    Object.defineProperty(globalThis, "cancelAnimationFrame", {
+      configurable: true,
+      writable: true,
+      value: originalGlobalCancelRaf,
+    });
+    vi.restoreAllMocks();
     resetPageContentGatesForTest();
   });
 
@@ -241,6 +259,16 @@ describe("AgentChat page readiness gate", () => {
       Node: { configurable: true, writable: true, value: previousGlobals.Node },
       Event: { configurable: true, writable: true, value: previousGlobals.Event },
       CustomEvent: { configurable: true, writable: true, value: previousGlobals.CustomEvent },
+      requestAnimationFrame: {
+        configurable: true,
+        writable: true,
+        value: previousGlobals.requestAnimationFrame,
+      },
+      cancelAnimationFrame: {
+        configurable: true,
+        writable: true,
+        value: previousGlobals.cancelAnimationFrame,
+      },
     });
   });
 
