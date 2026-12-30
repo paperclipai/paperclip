@@ -1,3 +1,4 @@
+import { discordRetainedControlCommandPattern } from "./chat-channels/discord/messages.js";
 import {
   and,
   desc,
@@ -248,21 +249,8 @@ export async function readChatControlChronology(
               : []),
             ...(endpoint.provider === "discord"
               ? (() => {
-                  const escapeRegex = (value: string) =>
-                    value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-                  const mentionAlternates: string[] = [];
-                  const discordBotId = endpoint.botExternalId?.trim() ?? "";
-                  if (discordBotId) {
-                    mentionAlternates.push(`<@!?${escapeRegex(discordBotId)}>`);
-                  }
-                  const discordBotName =
-                    endpoint.botUsername?.replace(/^@/, "").trim() ?? "";
-                  if (discordBotName) {
-                    mentionAlternates.push(`@${escapeRegex(discordBotName)}`);
-                  }
-                  const discordControlPattern = mentionAlternates.length
-                    ? `^(?:(?:${mentionAlternates.join("|")})[[:space:]]+)*/?(new|close)(?:@[A-Za-z0-9_.-]+)?$`
-                    : `^/?(new|close)(?:@[A-Za-z0-9_.-]+)?$`;
+                  const discordControlPattern =
+                    discordRetainedControlCommandPattern(endpoint);
                   return [
                     and(
                       sql`${retainedControlText} ~* ${discordControlPattern}`,

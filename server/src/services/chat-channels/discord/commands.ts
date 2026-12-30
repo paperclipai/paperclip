@@ -256,6 +256,7 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
     event: ChatSdkCallbackEvent<SlashCommandEvent>,
     runtimeContext: RuntimeContext,
   ): Promise<DiscordNativeCommandResponse> {
+    const commandReceivedAt = new Date();
     const denied: DiscordNativeCommandResponse = { kind: "denied" };
     const record = await runtimeCallbackRecord(
       event.endpointId,
@@ -666,7 +667,7 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
           conversationId: outcome.conversationId,
           issueId: outcome.issueId,
           principalId: principal.principal.id,
-          beforeTimestamp: new Date(),
+          beforeTimestamp: commandReceivedAt,
           reason: "Stopped from chat",
           lockCurrentPrincipalAuthorization,
           heartbeat: options.heartbeat,

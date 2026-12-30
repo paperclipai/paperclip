@@ -222,32 +222,27 @@ describeEmbeddedPostgres("chat channels: discord runtime parity and board sync",
       conversation,
       linked,
     } = await activeDiscordConversation(fixture, "thread", {
-      heartbeat: {
-        wakeup: receiptBackedWakeup(
-          vi.fn(async (agentId, opts) => {
-            if (opts?.idempotencyKey?.startsWith("discord-board-comment:")) {
-              await db
-                .insert(agentWakeupRequests)
-                .values({
-                  companyId: fixture.companyId,
-                  agentId,
-                  source: opts.source ?? "automation",
-                  triggerDetail: opts.triggerDetail,
-                  reason: opts.reason,
-                  payload: opts.payload,
-                  requestedByActorType: opts.requestedByActorType,
-                  requestedByActorId: opts.requestedByActorId,
-                  idempotencyKey: opts.idempotencyKey,
-                  status: "queued",
-                })
-                .onConflictDoNothing();
-            }
-            return { id: randomUUID() } as never;
-          }),
-        ),
-        cancelRun: vi.fn(async () => undefined),
-        getActiveRunForAgent: vi.fn(async () => null),
+      wakeup: async (agentId, opts) => {
+        if (opts?.idempotencyKey?.startsWith("discord-board-comment:")) {
+          await db
+            .insert(agentWakeupRequests)
+            .values({
+              companyId: fixture.companyId,
+              agentId,
+              source: opts.source ?? "automation",
+              triggerDetail: opts.triggerDetail,
+              reason: opts.reason,
+              payload: opts.payload,
+              requestedByActorType: opts.requestedByActorType,
+              requestedByActorId: opts.requestedByActorId,
+              idempotencyKey: opts.idempotencyKey,
+              status: "queued",
+            })
+            .onConflictDoNothing();
+        }
+        return { id: randomUUID() } as never;
       },
+      cancelRun: async () => undefined,
     });
     const providerRuntime = runtime.endpoints.get(endpoint.id)!;
     const postsBefore = providerRuntime.posts.length;
@@ -406,23 +401,52 @@ describeEmbeddedPostgres("chat channels: discord runtime parity and board sync",
       .from(chatConversations)
       .where(eq(chatConversations.id, conversation.id));
 
+    // Verify authorizeDiscordBoardPublication inside a real transaction on a
+    // single-connection (max: 1) pool while concurrently revoking the identity
+    // link through the real unlink path: holds FOR SHARE + transaction-scoped
+    // advisory locks without deadlocking, then fails closed after commit.
     expect(
-      await authorizeDiscordBoardPublication(singleConnDb, epRow!, convRow!, boardPub!),
+      await singleConnDb.transaction((tx) =>
+        authorizeDiscordBoardPublication(tx, epRow!, convRow!, boardPub!),
+      ),
     ).toBe(true);
 
-    // Concurrently revoke identity link while authorizing
-    const [authResult] = await Promise.all([
-      authorizeDiscordBoardPublication(singleConnDb, epRow!, convRow!, boardPub!),
-      db
-        .update(chatIdentityLinks)
-        .set({ status: "revoked", revokedAt: new Date() })
-        .where(eq(chatIdentityLinks.id, linked.link.id)),
-    ]);
-    expect(typeof authResult).toBe("boolean");
+    let markAuthHeld!: () => void;
+    const authHeld = new Promise<void>((resolve) => {
+      markAuthHeld = resolve;
+    });
+    let releaseAuth!: () => void;
+    const authRelease = new Promise<void>((resolve) => {
+      releaseAuth = resolve;
+    });
 
-    // After revocation commits, authorization must fail closed
+    const txAuthPromise = singleConnDb.transaction(async (tx) => {
+      const allowed = await authorizeDiscordBoardPublication(
+        tx,
+        epRow!,
+        convRow!,
+        boardPub!,
+      );
+      markAuthHeld();
+      await authRelease;
+      return allowed;
+    });
+    await authHeld;
+    const unlinkPromise = service.revokeLink(endpoint.id, linked.principal.id);
+    // Give the concurrent unlink a tick to contend on the held FOR SHARE / advisory locks
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    } finally {
+      releaseAuth();
+    }
+    const [authResult] = await Promise.all([txAuthPromise, unlinkPromise]);
+    expect(authResult).toBe(true);
+
+    // After revocation commits, authorization inside a transaction must fail closed
     expect(
-      await authorizeDiscordBoardPublication(singleConnDb, epRow!, convRow!, boardPub!),
+      await singleConnDb.transaction((tx) =>
+        authorizeDiscordBoardPublication(tx, epRow!, convRow!, boardPub!),
+      ),
     ).toBe(false);
     expect(configured).toBeDefined();
   });
@@ -674,11 +698,8 @@ describeEmbeddedPostgres("chat channels: discord runtime parity and board sync",
       parentChannelId,
       rootMessageId,
     } = await activeDiscordConversation(fixture, "thread", {
-      heartbeat: {
-        wakeup: vi.fn(async () => null),
-        cancelRun,
-        getActiveRunForAgent: vi.fn(async () => null),
-      },
+      wakeup: async () => null,
+      cancelRun,
     });
     const providerRuntime = runtime.endpoints.get(endpoint.id)!;
 
@@ -841,11 +862,8 @@ describeEmbeddedPostgres("chat channels: discord runtime parity and board sync",
       runtime,
       commandFetch,
       {
-        heartbeat: {
-          wakeup: vi.fn(async () => null),
-          cancelRun,
-          getActiveRunForAgent: vi.fn(async () => null),
-        },
+        wakeup: async () => null,
+        cancelRun,
       },
     );
     const cmdEndpoint = await cmdContext.service.create(
@@ -1091,26 +1109,36 @@ describeEmbeddedPostgres("chat channels: discord runtime parity and board sync",
     const idleIds = await loadIdleExternalChatIssueIds(db, fixture.companyId);
     expect(idleIds).toContain(conversation.issueId);
 
-    // Follow-up DM auto-resumes conversation to active and issue to todo
-    const resumeMsgId = discordSnowflake(8000);
+    // Revoke the user's link and enable guest access so the follow-up is
+    // admitted as an unlinked guest (authorType: "system") and verify the
+    // explicit resumeExternalConversation branch moves the task in_review -> todo
+    await service.revokeLink(endpoint.id, linked.principal.id);
+    await db
+      .update(chatEndpoints)
+      .set({ allowUnlinkedPeople: true })
+      .where(eq(chatEndpoints.id, endpoint.id));
+
+    const guestResumeMsgId = discordSnowflake(9000);
     await deliverMessage({
       callbacks,
       endpointId: endpoint.id,
       provider: "discord",
       thread: thread.thread,
       message: makeMessage({
-        id: resumeMsgId,
+        id: guestResumeMsgId,
         userId: linked.principal.externalId,
-        text: "Actually, one more follow-up question!",
-        raw: { id: resumeMsgId, channel_id: thread.thread.channelId.split(":").at(-1) },
+        text: "Guest follow-up question after waiting settlement",
+        raw: { id: guestResumeMsgId, channel_id: thread.thread.channelId.split(":").at(-1) },
       }),
       trigger: "direct_message",
     });
 
-    const [resumedIssue] = await readIssuesById(conversation.issueId);
-    expect(resumedIssue?.status).toBe("todo");
-    const [resumedConv] = await readChatConversationsByEndpointId(endpoint.id);
-    expect(resumedConv?.state).toBe("active");
+    const [guestResumedIssue] = await readIssuesById(conversation.issueId);
+    expect(guestResumedIssue?.status).toBe("todo");
+    const [guestResumedConv] = await readChatConversationsByEndpointId(endpoint.id);
+    expect(guestResumedConv?.state).toBe("active");
+    const commentsAfterGuest = await readIssueCommentsByIssueId(conversation.issueId);
+    expect(commentsAfterGuest.at(-1)?.authorType).toBe("system");
 
     // Silence unused imports
     expect(issueService).toBeDefined();

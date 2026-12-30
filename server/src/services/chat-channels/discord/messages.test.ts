@@ -16,12 +16,14 @@ const endpoint = {
 };
 
 function makeMessage(overrides: {
+  id?: string;
   text?: string;
   isMention?: boolean;
   raw?: unknown;
   attachments?: Array<{ name?: string }>;
 } = {}) {
   return {
+    id: overrides.id ?? "1",
     text: overrides.text ?? "",
     isMention: overrides.isMention ?? false,
     raw: overrides.raw ?? {},

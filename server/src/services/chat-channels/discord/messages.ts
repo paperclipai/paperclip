@@ -148,6 +148,23 @@ export function discordNativeThreadControlResponse(
     : "No task is active. Mention the agent to start one.";
 }
 
+export function discordRetainedControlCommandPattern(
+  endpoint: Partial<Pick<EndpointRow, "botExternalId" | "botUsername">>,
+): string {
+  const mentionAlternates: string[] = [];
+  const discordBotId = endpoint.botExternalId?.trim() ?? "";
+  if (discordBotId) {
+    mentionAlternates.push(`<@!?${escapeRegExp(discordBotId)}>`);
+  }
+  const discordBotName = endpoint.botUsername?.replace(/^@/, "").trim() ?? "";
+  if (discordBotName) {
+    mentionAlternates.push(`@${escapeRegExp(discordBotName)}`);
+  }
+  return mentionAlternates.length
+    ? `^(?:(?:${mentionAlternates.join("|")})[[:space:]]+)*/?(new|close)(?:@[A-Za-z0-9_.-]+)?$`
+    : `^/?(new|close)(?:@[A-Za-z0-9_.-]+)?$`;
+}
+
 export function stripLeadingDiscordBotMentions(
   endpoint: Partial<Pick<EndpointRow, "botExternalId" | "botUsername">>,
   message: Pick<Message, "text" | "isMention"> & { raw?: unknown },
