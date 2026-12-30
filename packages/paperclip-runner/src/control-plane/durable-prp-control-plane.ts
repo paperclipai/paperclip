@@ -345,6 +345,7 @@ interface PendingChallenge {
   serverNonce: string;
   selectedVersion: number;
   warmTransitionVersion?: 1;
+  warmTransitionInPlaceVersion?: 1;
   warmTransitionId?: string;
   requestedIdentity?: DurableRecoveryIdentity;
   acknowledgedSourceSeq?: number;
@@ -2334,9 +2335,28 @@ function warmTransitionRecoveryProof(input: WarmTransitionInspectionInput): {
     }
     if (!transition && pending.phase === "prepared") {
       const receipt = pending.receipt;
-      const command = state.commands.find(
+      const persistedCommand = state.commands.find(
         (entry) => entry.commandId === receipt.commandId,
       );
+      const pipelinedRunnerCommand =
+        persistedCommand === undefined &&
+        !state.commands.some((entry) => entry.status === "pending") &&
+        isRecord(pending.command) &&
+        pending.command.commandId === receipt.commandId &&
+        pending.command.type === "run.attach" &&
+        typeof pending.command.controllerSeq === "number" &&
+        isRecord(pending.command.payload) &&
+        canonicalJson(receipt.newIdentity) ===
+          canonicalJson(input.expectedNewIdentity)
+          ? ({
+              ...(structuredClone(
+                pending.command,
+              ) as unknown as DurableRecoveryCoreCommand),
+              status: "pending",
+              result: null,
+            } satisfies DurableRecoveryCoreCommand)
+          : undefined;
+      const command = persistedCommand ?? pipelinedRunnerCommand;
       const participants = Object.values(state.leases).filter(
         (lease) =>
           lease.leaseId === receipt.leaseId &&
@@ -3185,6 +3205,7 @@ class AuthorityConnection {
   connectionId: string | null = null;
   terminalLifecycleCommandId: string | null = null;
   warmTransitionVersion: 1 | null = null;
+  warmTransitionInPlaceVersion: 1 | null = null;
   identity: DurableRecoveryIdentity | null = null;
   replayOnly = false;
   readonly deliveredAtAttach = new Set<string>();
@@ -3192,7 +3213,9 @@ class AuthorityConnection {
   unacknowledgedEvents = 0;
   awaitingAttachBurstTerminal = false;
   pendingAttachBurstAckTimer: ReturnType<typeof setTimeout> | null = null;
+  pendingInPlaceAttachCheckpoint: Promise<void> | null = null;
   activationReceipt: DurableWarmRunTransition | null = null;
+  completedOldReplayReceipt: DurableWarmRunTransition | null = null;
   readonly wire: PrpWireConnection;
   readonly whenAuthenticated: Promise<void>;
   #resolveAuthenticated!: () => void;
@@ -3242,6 +3265,7 @@ class AuthorityConnection {
   close(code?: number): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.pendingInPlaceAttachCheckpoint = null;
     this.clearAttachBurstTimer();
     this.wire.close(code);
     this.#onClose();
@@ -3771,7 +3795,43 @@ export class DurablePrpControlPlane {
     if (cached?.working === working && cached.published === published && cached.revision === this.#store.revision) {
       return cached.state;
     }
-    if (canonicalJson(working.identity) !== canonicalJson(published.identity)) return published;
+    if (canonicalJson(working.identity) !== canonicalJson(published.identity)) {
+      if (
+        !this.#checkpointPersistenceFailed &&
+        working.warmTransition === undefined &&
+        working.completedWarmTransition !== undefined &&
+        canonicalJson(working.completedWarmTransition.receipt.oldIdentity) ===
+          canonicalJson(published.identity) &&
+        canonicalJson(working.completedWarmTransition.receipt.newIdentity) ===
+          canonicalJson(working.identity)
+      ) {
+        const barrier = working.committedEvents.findIndex(
+          (event) => !isStreamingEvent(event),
+        );
+        const state = {
+          ...working,
+          committedEvents:
+            barrier < 0
+              ? working.committedEvents
+              : working.committedEvents.slice(0, barrier),
+          ackedSourceSeq:
+            barrier < 0
+              ? working.ackedSourceSeq
+              : Math.min(
+                  working.ackedSourceSeq,
+                  working.committedEvents[barrier]!.sourceSeq - 1,
+                ),
+        };
+        this.#visibleStateCache = {
+          working,
+          published,
+          revision: this.#store.revision,
+          state,
+        };
+        return state;
+      }
+      return published;
+    }
     const barrier = this.#persistedRevision === this.#store.revision ? -1
       : working.committedEvents.findIndex(event => event.sourceSeq > published.ackedSourceSeq && !isStreamingEvent(event));
     const commands = barrier < 0 && this.#persistedRevision !== this.#store.revision && working.warmTransition === undefined
@@ -3848,6 +3908,30 @@ export class DurablePrpControlPlane {
     return pending;
   }
 
+  #isPipelinedInPlaceAttachCommandFrame(
+    connection: AuthorityConnection,
+    value: unknown,
+  ): boolean {
+    if (
+      connection.warmTransitionInPlaceVersion !== 1 ||
+      this.#store.state.stagedRunAttachment !== undefined ||
+      !isRecord(value) ||
+      value.kind !== "command"
+    ) {
+      return false;
+    }
+    const wireCommand = value.payload;
+    if (!isRecord(wireCommand) || wireCommand.type !== "run.attach" || !isRecord(wireCommand.payload)) {
+      return false;
+    }
+    const nextAuthority = wireCommand.payload.paperclipNextAuthority;
+    return (
+      isRecord(nextAuthority) &&
+      isRecord(nextAuthority.connection) &&
+      nextAuthority.connection.mode === "external"
+    );
+  }
+
   #sendJson(connection: AuthorityConnection, value: unknown): void {
     if (!this.#persistCheckpoint) {
       connection.sendJson(value);
@@ -3855,6 +3939,26 @@ export class DurablePrpControlPlane {
     }
     const checkpoint = this.flushCheckpoint();
     const frame = structuredClone(value);
+    if (this.#isPipelinedInPlaceAttachCommandFrame(connection, value)) {
+      const priorGate = connection.pendingInPlaceAttachCheckpoint ?? Promise.resolve();
+      const attachGate = priorGate.then(() => checkpoint);
+      connection.pendingInPlaceAttachCheckpoint = attachGate;
+      void attachGate.catch((error: unknown) => {
+        if (this.#protocolIntegrityError === null) {
+          this.#checkpointFlushFailed(connection, error ?? new Error("checkpoint_failed"));
+        } else {
+          connection.close();
+        }
+      });
+      const sending = (this.#sendQueues.get(connection) ?? Promise.resolve())
+        .then(() => connection.sendJson(frame))
+        .catch(() => connection.close());
+      this.#sendQueues.set(connection, sending);
+      void sending.finally(() => {
+        if (this.#sendQueues.get(connection) === sending) this.#sendQueues.delete(connection);
+      });
+      return;
+    }
     let checkpointFailure: unknown = null;
     const sending = (this.#sendQueues.get(connection) ?? Promise.resolve())
       .then(() => checkpoint.catch(error => { checkpointFailure = error ?? new Error("checkpoint_failed"); throw error; }))
@@ -3904,11 +4008,40 @@ export class DurablePrpControlPlane {
     return (
       !active.replayOnly &&
       active.activationReceipt === null &&
+      active.completedOldReplayReceipt === null &&
       active.terminalLifecycleCommandId === null &&
       active.queuedInboundFrames === 0 &&
       active.unacknowledgedEvents === 0 &&
       !active.awaitingAttachBurstTerminal &&
       active.warmTransitionVersion === 1
+    );
+  }
+
+  /**
+   * True when a single live authenticated runner connection negotiated v1
+   * in-place warm authority rotation over the existing encrypted WebSocket.
+   */
+  supportsInPlaceWarmRotation(): boolean {
+    if (
+      this.#protocolIntegrityError !== null ||
+      this.#checkpointPersistenceFailed ||
+      this.#store.state.warmTransition !== undefined ||
+      this.#store.state.stagedRunAttachment !== undefined
+    ) {
+      return false;
+    }
+    const authenticated = [...this.#connections].filter(
+      (connection) => connection.secureChannel !== null,
+    );
+    if (authenticated.length !== 1) return false;
+    const active = authenticated[0]!;
+    return (
+      !active.replayOnly &&
+      active.activationReceipt === null &&
+      active.completedOldReplayReceipt === null &&
+      active.terminalLifecycleCommandId === null &&
+      active.warmTransitionVersion === 1 &&
+      active.warmTransitionInPlaceVersion === 1
     );
   }
 
@@ -4590,7 +4723,12 @@ export class DurablePrpControlPlane {
   }
 
   /** Called only after the environment has validated a prepared launch. */
-  persistPreparedLaunchConfiguration(identity: DurableRecoveryIdentity, configurationId: string, launchPolicy?: PreparedLaunchPolicy): void {
+  persistPreparedLaunchConfiguration(
+    identity: DurableRecoveryIdentity,
+    configurationId: string,
+    launchPolicy?: PreparedLaunchPolicy,
+    options?: { allowReplaceMatchingPolicy?: boolean },
+  ): void {
     this.#store.assertWritable();
     if (!exactIdentity(identity) || typeof configurationId !== "string" || !configurationId.trim() || configurationId.length > 1024
       || (launchPolicy !== undefined && !isPreparedLaunchPolicy(launchPolicy))) {
@@ -4598,7 +4736,21 @@ export class DurablePrpControlPlane {
     }
     const existing = this.#preparedLaunchBinding(identity);
     if (existing !== undefined) {
-      if (existing.configurationId !== configurationId) throw new Error("runner_prepared_launch_configuration_changed");
+      if (existing.configurationId !== configurationId) {
+        if (
+          options?.allowReplaceMatchingPolicy === true &&
+          launchPolicy !== undefined &&
+          canonicalJson(existing.launchPolicy ?? null) === canonicalJson(launchPolicy)
+        ) {
+          this.#store.state.preparedLaunchConfigurations = this.#store.state.preparedLaunchConfigurations!.map(binding =>
+            binding === existing
+              ? { identity: structuredClone(identity), configurationId, launchPolicy: structuredClone(launchPolicy) }
+              : binding);
+          this.#store.save({ eventsUnchanged: true, commandsUnchanged: true });
+          return;
+        }
+        throw new Error("runner_prepared_launch_configuration_changed");
+      }
       if (launchPolicy === undefined || canonicalJson(existing.launchPolicy ?? null) === canonicalJson(launchPolicy)) return;
       // One configuration ID covers one policy, so only a binding saved before the policy was kept gains it.
       if (existing.launchPolicy !== undefined) throw new Error("runner_prepared_launch_configuration_changed");
@@ -5029,7 +5181,6 @@ export class DurablePrpControlPlane {
       mutatedHeader = true;
     }
     this.#store.save({ eventsUnchanged: !evictedEvents, headerUnchanged: !mutatedHeader });
-    void this.flushCheckpoint().catch(() => undefined);
     if (deliverImmediately) {
       for (const connection of this.#connections) {
         if (connection.secureChannel !== null) {
@@ -5037,6 +5188,7 @@ export class DurablePrpControlPlane {
         }
       }
     }
+    void this.flushCheckpoint().catch(() => undefined);
     return command;
   }
 
@@ -5358,6 +5510,28 @@ export class DurablePrpControlPlane {
       this.#renewLease(connection, envelope);
       return;
     }
+    if ((kind === "event" || kind === "command_result") && connection.pendingInPlaceAttachCheckpoint !== null) {
+      const attachGate = connection.pendingInPlaceAttachCheckpoint;
+      try {
+        await attachGate;
+      } catch (error) {
+        if (connection.pendingInPlaceAttachCheckpoint === attachGate) {
+          connection.pendingInPlaceAttachCheckpoint = null;
+        }
+        if (this.#protocolIntegrityError === null) {
+          this.#checkpointFlushFailed(connection, error);
+        } else {
+          connection.close();
+        }
+        return;
+      }
+      if (connection.pendingInPlaceAttachCheckpoint === attachGate) {
+        connection.pendingInPlaceAttachCheckpoint = null;
+      }
+      if (!this.#admitAuthenticatedFrame(connection) || connection.lease === null) {
+        return;
+      }
+    }
     if (kind === "event") {
       if (this.#store.state.warmTransition?.phase === "awaiting_result")
         connection.replayOnly = true;
@@ -5589,6 +5763,13 @@ export class DurablePrpControlPlane {
       const completed = this.#store.state.completedWarmTransition;
       if (completed) {
         const receipt = completed.receipt;
+        const requested = Object.fromEntries(
+          Object.keys(receipt.oldIdentity).map((key) => [key, payload[key]]),
+        );
+        const matchesNew =
+          canonicalJson(requested) === canonicalJson(receipt.newIdentity);
+        const matchesOld =
+          canonicalJson(requested) === canonicalJson(receipt.oldIdentity);
         if (
           payload.warmTransitionVersion !== 1 ||
           payload.warmTransitionId !== receipt.transitionId ||
@@ -5597,9 +5778,11 @@ export class DurablePrpControlPlane {
           authorization.expiresAtUnixMs !== receipt.leaseExpiresAtUnixMs ||
           authorization.revocationEpoch !== receipt.leaseRevocationEpoch ||
           canonicalJson(authorization.identity) !==
-            canonicalJson(receipt.newIdentity)
+            canonicalJson(receipt.newIdentity) ||
+          (!matchesNew && !matchesOld)
         )
           return null;
+        authorization.identity = requested as unknown as DurableRecoveryIdentity;
       } else if (
         !this.#store.state.commands.some(
           (command) =>
@@ -5783,6 +5966,9 @@ export class DurablePrpControlPlane {
       selectedVersion,
       ...(payload.warmTransitionVersion === 1
         ? { warmTransitionVersion: 1 as const }
+        : {}),
+      ...(payload.warmTransitionInPlaceVersion === 1
+        ? { warmTransitionInPlaceVersion: 1 as const }
         : {}),
       ...(typeof payload.warmTransitionId === "string"
         ? { warmTransitionId: payload.warmTransitionId }
@@ -5976,17 +6162,31 @@ export class DurablePrpControlPlane {
     connection.lease = lease;
     connection.identity = structuredClone(requestedIdentity);
     connection.warmTransitionVersion = pending.warmTransitionVersion ?? null;
+    connection.warmTransitionInPlaceVersion =
+      pending.warmTransitionInPlaceVersion ?? null;
+    const completedTransition = this.#store.state.completedWarmTransition;
+    const replayingCompletedOld =
+      this.#store.state.warmTransition === undefined &&
+      completedTransition !== undefined &&
+      pending.warmTransitionId === completedTransition.receipt.transitionId &&
+      canonicalJson(requestedIdentity) ===
+        canonicalJson(completedTransition.receipt.oldIdentity);
+    connection.completedOldReplayReceipt = replayingCompletedOld
+      ? structuredClone(completedTransition!.receipt)
+      : null;
     connection.activationReceipt =
       this.#store.state.warmTransition?.phase === "activated"
         ? structuredClone(this.#store.state.warmTransition.receipt)
-        : pending.warmTransitionId !== undefined &&
+        : !replayingCompletedOld &&
+            pending.warmTransitionId !== undefined &&
             pending.warmTransitionId ===
-              this.#store.state.completedWarmTransition?.receipt.transitionId
-          ? structuredClone(this.#store.state.completedWarmTransition!.receipt)
+              completedTransition?.receipt.transitionId
+          ? structuredClone(completedTransition!.receipt)
           : null;
     connection.replayOnly =
-      this.#store.state.warmTransition !== undefined &&
-      this.#store.state.warmTransition.phase !== "activated";
+      replayingCompletedOld ||
+      (this.#store.state.warmTransition !== undefined &&
+        this.#store.state.warmTransition.phase !== "activated");
     if (connection.activationReceipt) connection.replayOnly = true;
     connection.connectionId = `connection_${this.#store.state.connectionCount + 1}`;
     connection.secureChannel = createSecureChannel(
@@ -6035,17 +6235,25 @@ export class DurablePrpControlPlane {
       this.#failEventCommit(connection, `journal_write_failed:${safeErrorCauseCode(error)}`);
       return;
     }
+    const welcomeIdentity =
+      connection.completedOldReplayReceipt !== null && connection.identity !== null
+        ? connection.identity
+        : this.#identity;
+    const welcomeAckedSourceSeq =
+      connection.completedOldReplayReceipt !== null
+        ? connection.completedOldReplayReceipt.oldAckedSourceSeq
+        : this.#store.state.ackedSourceSeq;
     const welcomeEnvelope = {
       protocol,
       version: lease.protocolVersion,
       envelopeId: `welcome_${this.#store.state.connectionCount}`,
       kind: "welcome",
-      runnerInstanceId: this.#identity.runnerInstanceId,
-      environmentLeaseId: this.#identity.environmentLeaseId,
-      runId: this.#identity.runId,
-      normalizedSessionId: this.#identity.normalizedSessionId,
-      turnId: this.#identity.turnId,
-      itemId: this.#identity.itemId,
+      runnerInstanceId: welcomeIdentity.runnerInstanceId,
+      environmentLeaseId: welcomeIdentity.environmentLeaseId,
+      runId: welcomeIdentity.runId,
+      normalizedSessionId: welcomeIdentity.normalizedSessionId,
+      turnId: welcomeIdentity.turnId,
+      itemId: welcomeIdentity.itemId,
       connectionId: connection.connectionId,
       connectionLeaseId: lease.leaseId,
       sentAt: new Date().toISOString(),
@@ -6059,30 +6267,38 @@ export class DurablePrpControlPlane {
         connectionLeaseExpiresAtUnixMs: lease.expiresAtUnixMs,
         connectionLeaseRevocationEpoch: lease.revocationEpoch,
         leaseBinding: {
-          runnerInstanceId: this.#identity.runnerInstanceId,
-          environmentLeaseId: this.#identity.environmentLeaseId,
-          runId: this.#identity.runId,
-          normalizedSessionId: this.#identity.normalizedSessionId,
+          runnerInstanceId: welcomeIdentity.runnerInstanceId,
+          environmentLeaseId: welcomeIdentity.environmentLeaseId,
+          runId: welcomeIdentity.runId,
+          normalizedSessionId: welcomeIdentity.normalizedSessionId,
           protocolVersion: lease.protocolVersion,
         },
         maxFrameBytes,
         maxBatchEvents: 100,
-        ackedSourceSeq: this.#store.state.ackedSourceSeq,
+        ackedSourceSeq: welcomeAckedSourceSeq,
         pendingCommands: pending.map(this.#wireCommand),
         ...(connection.warmTransitionVersion === 1
           ? { warmTransitionVersion: 1 }
           : {}),
-        ...(connection.activationReceipt
+        ...(connection.warmTransitionInPlaceVersion === 1
+          ? { warmTransitionInPlaceVersion: 1 }
+          : {}),
+        ...(connection.completedOldReplayReceipt
           ? {
-              warmTransition: connection.activationReceipt,
-              warmTransitionPhase: "activated",
+              warmTransition: connection.completedOldReplayReceipt,
+              warmTransitionPhase: "prepared",
             }
-          : this.#store.state.warmTransition
+          : connection.activationReceipt
             ? {
-                warmTransition: this.#store.state.warmTransition.receipt,
-                warmTransitionPhase: this.#store.state.warmTransition.phase,
+                warmTransition: connection.activationReceipt,
+                warmTransitionPhase: "activated",
               }
-            : {}),
+            : this.#store.state.warmTransition
+              ? {
+                  warmTransition: this.#store.state.warmTransition.receipt,
+                  warmTransitionPhase: this.#store.state.warmTransition.phase,
+                }
+              : {}),
       },
     };
     this.#sendJson(connection, welcomeEnvelope);
@@ -6188,6 +6404,64 @@ export class DurablePrpControlPlane {
     const transition = this.#store.state.warmTransition;
     if (connection.replayOnly) {
       if (
+        !transition &&
+        connection.completedOldReplayReceipt !== null &&
+        this.#store.state.completedWarmTransition !== undefined
+      ) {
+        const completed = this.#store.state.completedWarmTransition;
+        const receipt = connection.completedOldReplayReceipt;
+        if (
+          connection.lease?.leaseId !== receipt.leaseId ||
+          connection.lease.expiresAtUnixMs !== receipt.leaseExpiresAtUnixMs ||
+          connection.lease.revocationEpoch !== receipt.leaseRevocationEpoch ||
+          commandId !== completed.command.commandId ||
+          canonicalJson(result) !== canonicalJson(completed.command.result)
+        ) {
+          connection.close();
+          return { deferredCheckpoint: false };
+        }
+        const canActivateReplayInPlace =
+          connection.warmTransitionInPlaceVersion === 1 &&
+          this.#store.state.stagedRunAttachment === undefined &&
+          isRecord(receipt.connection) &&
+          receipt.connection.mode === "external";
+        const replayIdentity = receipt.oldIdentity;
+        const ackEnvelope = {
+          ...this.#controlEnvelope(
+            connection,
+            `command_result_ack_${receipt.controllerSeq}`,
+            "command_result_ack",
+            {
+              commandId: receipt.commandId,
+              commandType: "run.attach",
+              controllerSeq: receipt.controllerSeq,
+              status: "completed",
+              warmTransition: receipt,
+              ...(canActivateReplayInPlace
+                ? {
+                    warmTransitionPhase: "activated",
+                    inPlaceActivated: true,
+                  }
+                : {}),
+            },
+          ),
+          runnerInstanceId: replayIdentity.runnerInstanceId,
+          environmentLeaseId: replayIdentity.environmentLeaseId,
+          runId: replayIdentity.runId,
+          normalizedSessionId: replayIdentity.normalizedSessionId,
+          turnId: replayIdentity.turnId,
+          itemId: replayIdentity.itemId,
+        };
+        this.#sendJson(connection, ackEnvelope);
+        if (canActivateReplayInPlace) {
+          connection.completedOldReplayReceipt = null;
+          connection.identity = structuredClone(receipt.newIdentity);
+          connection.replayOnly = false;
+          this.#sendNextCommand(connection);
+        }
+        return { deferredCheckpoint: false };
+      }
+      if (
         !transition ||
         transition.phase === "activated" ||
         connection.lease?.credentialId !== transition.credentialId ||
@@ -6273,6 +6547,99 @@ export class DurablePrpControlPlane {
         this.#expectedRunnerVersion,
         this.#expectedRunnerDigest,
       );
+      const nextAuthority = isRecord(command.payload.paperclipNextAuthority)
+        ? command.payload.paperclipNextAuthority
+        : null;
+      const nextConnection =
+        nextAuthority && isRecord(nextAuthority.connection)
+          ? nextAuthority.connection
+          : null;
+      const canActivateInPlace =
+        connection.warmTransitionInPlaceVersion === 1 &&
+        this.#store.state.stagedRunAttachment === undefined &&
+        nextConnection?.mode === "external";
+      const deferredAckEnvelope =
+        canActivateInPlace &&
+        connection.unacknowledgedEvents > 0
+          ? this.#controlEnvelope(
+              connection,
+              `ack_${this.#store.state.ackedSourceSeq}`,
+              "ack",
+              { ackedSourceSeq: this.#store.state.ackedSourceSeq },
+            )
+          : null;
+      connection.unacknowledgedEvents = 0;
+      if (canActivateInPlace) {
+        const inPlaceAckEnvelope = this.#controlEnvelope(
+          connection,
+          `command_result_ack_${receipt.controllerSeq}`,
+          "command_result_ack",
+          {
+            commandId: receipt.commandId,
+            commandType: "run.attach",
+            controllerSeq: receipt.controllerSeq,
+            status: "completed",
+            warmTransition: receipt,
+            warmTransitionPhase: "activated",
+            inPlaceActivated: true,
+          },
+        );
+        const completedCommand: DurableRecoveryCoreCommand = {
+          ...structuredClone(command),
+          status: "completed",
+          result: structuredClone(result),
+        };
+        const candidate = initialCoreState(receipt.newIdentity);
+        candidate.bootstrapHistory = this.#store.state.bootstrapHistory
+          ? {
+              ...structuredClone(this.#store.state.bootstrapHistory),
+              adopted: true,
+            }
+          : undefined;
+        candidate.stagedRunAttachment = structuredClone(
+          this.#store.state.stagedRunAttachment,
+        );
+        candidate.preparedLaunchConfigurations = structuredClone(
+          this.#store.state.preparedLaunchConfigurations,
+        );
+        candidate.schema = candidate.stagedRunAttachment
+          ? stagedCoreStateSchema
+          : coreStateSchema;
+        const updatedLease: ConnectionLeaseRecord = {
+          ...structuredClone(connection.lease),
+          identity: structuredClone(receipt.newIdentity),
+        };
+        candidate.leases = {
+          [connection.lease.credentialId]: updatedLease,
+        };
+        const {
+          paperclipNextAuthority: _authority,
+          ...runAttachTemplate
+        } = command.payload;
+        candidate.runAttachTemplate = structuredClone(runAttachTemplate);
+        candidate.completedWarmTransition = {
+          receipt: structuredClone(receipt),
+          command: completedCommand,
+        };
+        candidate.connectionCount = this.#store.state.connectionCount;
+        candidate.lastLeaseId = updatedLease.leaseId;
+        candidate.lastLeaseExpiresAt = updatedLease.expiresAt;
+        this.#store.commit(candidate);
+        this.#identity = structuredClone(candidate.identity);
+        this.#resetRunScopedSemanticTracking();
+        connection.lease =
+          this.#store.state.leases[updatedLease.credentialId]!;
+        connection.identity = structuredClone(receipt.newIdentity);
+        connection.activationReceipt = null;
+        connection.completedOldReplayReceipt = null;
+        connection.replayOnly = false;
+        if (deferredAckEnvelope !== null) {
+          this.#sendJson(connection, deferredAckEnvelope);
+        }
+        this.#sendJson(connection, inPlaceAckEnvelope);
+        this.#sendNextCommand(connection);
+        return { deferredCheckpoint: true };
+      }
       const candidate = structuredClone(this.#store.state);
       const completed = candidate.commands.find(
         (entry) => entry.commandId === commandId,
@@ -6288,6 +6655,9 @@ export class DurablePrpControlPlane {
       };
       this.#store.commit(candidate);
       connection.replayOnly = true;
+      if (deferredAckEnvelope !== null) {
+        this.#sendJson(connection, deferredAckEnvelope);
+      }
       this.#ackWarmTransition(connection, receipt);
       return { deferredCheckpoint: false };
     }
@@ -6295,7 +6665,17 @@ export class DurablePrpControlPlane {
     if (turnStart) crashPoint("runner.turn_start.after_runner_accept_before_controller_checkpoint");
     command.status = status;
     command.result = structuredClone(result);
-    this.#store.save({ eventsUnchanged: true, headerUnchanged: true });
+    const refreshedSameAuthorityAttachTemplate =
+      command.type === "run.attach" &&
+      command.payload.paperclipNextAuthority === undefined &&
+      status === "completed";
+    if (refreshedSameAuthorityAttachTemplate) {
+      this.#store.state.runAttachTemplate = structuredClone(command.payload);
+    }
+    this.#store.save({
+      eventsUnchanged: true,
+      headerUnchanged: !refreshedSameAuthorityAttachTemplate,
+    });
     if (turnStart) crashPoint("runner.turn_start.after_controller_journal_before_db_checkpoint");
     if (this.#isTerminalLifecycleCommand(command) && status === "completed") {
       for (const listener of this.#runnerExitListeners) {
@@ -6684,7 +7064,9 @@ export class DurablePrpControlPlane {
     this.#eventCommittedAt = Date.now();
     const canDeferAck = !critical || attachBurstCoalescibleEventTypes.has(eventType);
     const deferAcrossWarmAttachPackets =
-      eventType !== "run.attached" &&
+      (eventType !== "run.attached" ||
+        (connection.warmTransitionInPlaceVersion === 1 &&
+          this.#store.state.stagedRunAttachment === undefined)) &&
       attachBurstCoalescibleEventTypes.has(eventType) &&
       this.#hasPendingWarmRunAttachCommand() &&
       connection.unacknowledgedEvents + 1 < maxEventsPerAck;
