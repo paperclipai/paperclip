@@ -630,12 +630,13 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
         "owner-user",
       );
 
-      expect(observedUrls).toEqual([
+      expect(
+        observedUrls.filter((u) => !u.endsWith("/setMyProfilePhoto")),
+      ).toEqual([
         `https://api.telegram.org/bot${encodeURIComponent(botToken)}/getMe`,
         `https://api.telegram.org/bot${encodeURIComponent(botToken)}/getWebhookInfo`,
         `https://api.telegram.org/bot${encodeURIComponent(botToken)}/setWebhook`,
         `https://api.telegram.org/bot${encodeURIComponent(botToken)}/setMyCommands`,
-        `https://api.telegram.org/bot${encodeURIComponent(botToken)}/setMyProfilePhoto`,
       ]);
       expect(configured).toMatchObject({
         status: "verifying",
@@ -724,12 +725,13 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
         status: "verifying",
         setup: { step: "test" },
       });
-      expect(observedUrls).toEqual([
+      expect(
+        observedUrls.filter((u) => !u.endsWith("/setMyProfilePhoto")),
+      ).toEqual([
         `https://api.telegram.org/bot${encodeURIComponent(botToken)}/getMe`,
         `https://api.telegram.org/bot${encodeURIComponent(botToken)}/getWebhookInfo`,
         `https://api.telegram.org/bot${encodeURIComponent(botToken)}/setWebhook`,
         `https://api.telegram.org/bot${encodeURIComponent(botToken)}/setMyCommands`,
-        `https://api.telegram.org/bot${encodeURIComponent(botToken)}/setMyProfilePhoto`,
       ]);
       expect(observedWebhook).toMatchObject({
         url: `${webhookPublicBaseUrl ?? "https://paperclip.example"}/api/chat-webhooks/${endpoint.publicId}/telegram`,

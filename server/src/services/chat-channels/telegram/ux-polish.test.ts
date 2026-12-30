@@ -45,7 +45,7 @@ describe("Telegram UX polish helpers", () => {
       }),
     ).toBe(false);
 
-    // Group command addressed to this bot that also mentions another user -> true
+    // Group command addressed to this bot that also mentions another user -> null (defers to adapter, not rejected)
     expect(
       telegramMessageMentionedBot(endpoint, "mention", {
         text: "/task@Ada_Paperclip_Bot review @other_user",
@@ -57,7 +57,7 @@ describe("Telegram UX polish helpers", () => {
           ],
         },
       }),
-    ).toBe(true);
+    ).toBeNull();
 
     // Plain text mention fallback
     expect(
@@ -66,7 +66,7 @@ describe("Telegram UX polish helpers", () => {
       }),
     ).toBe(true);
 
-    // Direct reply to this bot -> true
+    // Direct reply to this bot -> null (defers to adapter, not rejected)
     expect(
       telegramMessageMentionedBot(endpoint, "subscribed_message", {
         text: "Sounds good",
@@ -76,7 +76,7 @@ describe("Telegram UX polish helpers", () => {
           },
         },
       }),
-    ).toBe(true);
+    ).toBeNull();
 
     // Unaddressed group chatter -> null (defers to adapter, which keeps it unaddressed)
     expect(

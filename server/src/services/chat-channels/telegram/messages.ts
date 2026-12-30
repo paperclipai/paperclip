@@ -372,7 +372,7 @@ export function telegramMessageMentionedBot(
   const cleanBot = endpoint.botUsername?.replace(/^@/, "").trim().toLowerCase();
   if (!cleanBot) return null;
   if (isTelegramReplyToThisBot(message.raw, endpoint.botExternalId, cleanBot)) {
-    return true;
+    return null;
   }
   const text = typeof message.text === "string" ? message.text : "";
   const trimmedText = text.trim();
@@ -385,7 +385,7 @@ export function telegramMessageMentionedBot(
     (trimmedText.startsWith("/") &&
       telegramCommandForThisBot(trimmedText, endpoint.botUsername) !== null)
   ) {
-    return true;
+    return null;
   }
   const entityMentions = telegramMentionEntities(message.raw);
   if (entityMentions) {
