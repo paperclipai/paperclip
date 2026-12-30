@@ -68,6 +68,7 @@ import type { ManagedInstanceConfig } from "./managed-config.js";
 import type { ManagedResourceStockStatus } from "./managed-resource-drift.js";
 import { parseExecutionPolicyBootstrapEnv } from "./execution-policy-bootstrap.js";
 import { resolvePluginSandboxProviderDriverByKey } from "./plugin-environment-driver.js";
+import { isPluginActivationTimeoutRecovering } from "./plugin-loader.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { trackIdleWork } from "./task-admission.js";
 import { resolveBundledCatalogRoot, resolveBundledPluginInstalls } from "./bundled-plugins.js";
@@ -158,7 +159,7 @@ export interface ApplyManagedEnvironmentsOptions {
   resolveSandboxProviderDriver?: (input: {
     db: Db;
     driverKey: string;
-  }) => Promise<{ plugin: { id: string; pluginKey: string; status: string } } | null>;
+  }) => Promise<{ plugin: { id: string; pluginKey: string; status: string; lastError?: string | null } } | null>;
   /**
    * Test seam: overrides the lookup of a plugin entry's plugin. Returns null
    * when the plugin is not installed; `declaresDriver` is false when its
@@ -168,7 +169,7 @@ export interface ApplyManagedEnvironmentsOptions {
     db: Db;
     pluginKey: string;
     driverKey: string;
-  }) => Promise<{ plugin: { id: string; pluginKey: string; status: string }; declaresDriver: boolean } | null>;
+  }) => Promise<{ plugin: { id: string; pluginKey: string; status: string; lastError?: string | null }; declaresDriver: boolean } | null>;
   /**
    * Manifest ids (`pluginKey`) that the `plugins.autoInstall` catalog keys
    * resolve to: `app.locals.managedBundledPluginKeys`, from
@@ -232,7 +233,7 @@ async function resolveEnvironmentPluginByKey(input: { db: Db; pluginKey: string;
   const plugin = await pluginRegistryService(input.db).getByKey(input.pluginKey);
   if (!plugin) return null;
   return {
-    plugin: { id: plugin.id, pluginKey: plugin.pluginKey, status: plugin.status },
+    plugin: { id: plugin.id, pluginKey: plugin.pluginKey, status: plugin.status, lastError: plugin.lastError },
     declaresDriver: plugin.manifestJson.environmentDrivers?.some(
       (driver) => driver.driverKey === input.driverKey && driver.kind !== "sandbox_provider",
     ) ?? false,
@@ -400,14 +401,35 @@ export async function applyManagedEnvironments(
     return () => handle.off("ready", listener);
   };
 
-  const scheduleRecoveryReactivation = (pluginId: string, reactivateEntry: () => Promise<void>): void => {
-    let reactivated = false;
+  const scheduleRecoveryReactivation = (pluginId: string, reactivateEntry: () => Promise<boolean>): void => {
+    let settled = false;
+    let inFlight = false;
+    let queued = false;
     let unsubscribe: (() => void) | null = null;
-    const reactivate = (): void => {
-      if (reactivated) return;
-      reactivated = true;
+    const settle = (): void => {
+      settled = true;
       unsubscribe?.();
-      recovery.run(reactivateEntry);
+    };
+    const reactivate = (): void => {
+      if (settled) return;
+      if (inFlight) {
+        queued = true;
+        return;
+      }
+      inFlight = true;
+      recovery.run(async () => {
+        try {
+          if (await reactivateEntry()) {
+            settle();
+          }
+        } finally {
+          inFlight = false;
+          if (queued && !settled) {
+            queued = false;
+            reactivate();
+          }
+        }
+      });
     };
     unsubscribe = subscribeWorkerReady(pluginId, reactivate);
     if (!unsubscribe) return;
@@ -415,7 +437,7 @@ export async function applyManagedEnvironments(
     if (opts.workerManager?.isRunning(pluginId)) reactivate();
   };
 
-  const reactivateSandboxEntry = async (spec: ManagedInstanceConfig["environments"][number]): Promise<void> => {
+  const reactivateSandboxEntry = async (spec: ManagedInstanceConfig["environments"][number]): Promise<boolean> => {
     try {
       const result = await environments.ensureManagedSandboxEnvironment({
         name: spec.name,
@@ -436,11 +458,13 @@ export async function applyManagedEnvironments(
         },
         "managed sandbox environment reactivated after provider worker recovery",
       );
+      return true;
     } catch (err) {
       logger.error(
         { err, name: spec.name, provider: spec.provider },
-        "failed to reactivate managed sandbox environment after provider worker recovery (degraded: environment unavailable until next boot)",
+        "failed to reactivate managed sandbox environment after provider worker recovery; retrying when the plugin worker is ready again",
       );
+      return false;
     }
   };
 
@@ -460,8 +484,30 @@ export async function applyManagedEnvironments(
       // worker is running and the driver cannot serve leases.
       const workerRunning =
         resolved != null && (opts.workerManager?.isRunning(resolved.plugin.id) ?? false);
+      const activationTimeoutRecovering =
+        resolved != null && isPluginActivationTimeoutRecovering(resolved.plugin);
       if (!resolved || resolved.plugin.status !== "ready" || !workerRunning) {
         failed += 1;
+        if (activationTimeoutRecovering) {
+          // Activation timeouts are retried automatically by plugin-loader and
+          // on demand by environment-runtime (requestActivationTimeoutRecovery).
+          // Keep any previously provisioned row active so runs see a retryable
+          // worker-unavailable error (and rolling-deploy peers stay unaffected)
+          // instead of failing with environment_inactive, and reconcile once
+          // the worker comes up.
+          logger.warn(
+            {
+              name: spec.name,
+              provider: spec.provider,
+              pluginKey: resolved.plugin.pluginKey,
+              pluginStatus: resolved.plugin.status,
+              workerRunning,
+            },
+            "managed sandbox environment provider plugin activation timed out and is recovering; keeping any previously provisioned row and reconciling when the plugin worker is ready",
+          );
+          scheduleRecoveryReactivation(resolved.plugin.id, () => reactivateSandboxEntry(spec));
+          continue;
+        }
         // A row provisioned by an earlier boot must not stay active either —
         // archive it so run scheduling stops selecting it. Best-effort: an
         // archive failure is logged, and the entry is already counted failed.
@@ -642,10 +688,14 @@ export async function applyManagedEnvironments(
       const resolved = await resolvePlugin({ db, pluginKey: spec.pluginKey, driverKey: spec.driverKey });
       const manager = opts.workerManager;
       const call = manager?.call;
-      // Only a `ready` record that declares the driver can recover without
-      // another boot: the worker manager restarts crashed workers, but nothing
-      // (re)installs a missing or non-ready plugin at runtime.
-      if (resolved && resolved.plugin.status === "ready" && resolved.declaresDriver && manager && call) {
+      const activationTimeoutRecovering =
+        resolved != null && resolved.declaresDriver && isPluginActivationTimeoutRecovering(resolved.plugin);
+      // Only a `ready` record (or one recovering from an activation timeout)
+      // that declares the driver can recover without another boot: the worker
+      // manager restarts crashed workers and plugin-loader retries timed-out
+      // activations, while nothing (re)installs a missing or disabled plugin
+      // at runtime.
+      if (resolved && (resolved.plugin.status === "ready" || activationTimeoutRecovering) && resolved.declaresDriver && manager && call) {
         recoverable = {
           pluginId: resolved.plugin.id,
           workerAccess: { isRunning: manager.isRunning.bind(manager), call: call.bind(manager) },
@@ -654,6 +704,19 @@ export async function applyManagedEnvironments(
       const workerRunning = resolved != null && (manager?.isRunning(resolved.plugin.id) ?? false);
       if (!recoverable || !workerRunning) {
         failed += 1;
+        if (recoverable && activationTimeoutRecovering) {
+          logger.warn(
+            {
+              ...logBase,
+              pluginStatus: resolved?.plugin.status ?? null,
+              declaresDriver: resolved?.declaresDriver ?? null,
+              workerRunning,
+            },
+            "managed plugin environment's plugin activation timed out and is recovering; keeping any previously provisioned row and reconciling when the plugin worker is ready",
+          );
+          schedulePluginRecovery(spec, recoverable.pluginId, recoverable.workerAccess);
+          continue;
+        }
         const archived = await archivePluginEntry(spec);
         logger.error(
           {
