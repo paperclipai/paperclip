@@ -396,7 +396,7 @@ export interface ExecuteNativeSessionOptions {
   checkpointTimeoutMs?: number;
   /** Internal test seam; production uses the fixed 120-second platform policy. */
   runtimeInputLiveWindowMs?: number;
-  onSession?: (session: NativeSession | null) => void;
+  onSession?: (session: NativeSession | null) => Promise<void> | void;
   /** Observes why a retained session was removed from warm reuse. */
   onSessionQuarantined?: (reason: string) => Promise<void> | void;
   existingSession?: NativeSession;
@@ -817,7 +817,6 @@ async function persistCheckpointWithin(input: {
   onCheckpoint: ExecuteNativeSessionOptions["onCheckpoint"];
   timeoutMs: number;
   externalSignal?: AbortSignal;
-  requireRunningWithoutPendingCancellation?: boolean;
 }): Promise<void> {
   const checkpointAbort = new AbortController();
   const externalSignal = input.externalSignal;
@@ -842,12 +841,7 @@ async function persistCheckpointWithin(input: {
       })
     : new Promise<never>(() => undefined);
   const checkpointing = (async () => {
-    const checkpointOptions: CheckpointControlPlaneSessionOptions = {
-      signal: checkpointAbort.signal,
-      ...(input.requireRunningWithoutPendingCancellation
-        ? { requireRunningWithoutPendingCancellation: true }
-        : {}),
-    };
+    const checkpointOptions = { signal: checkpointAbort.signal };
     await input.controlPlane.checkpointSession?.(
       input.snapshot,
       checkpointOptions,
@@ -2734,14 +2728,8 @@ export async function executeNativeSession(
     void admissionPromise.catch(() => undefined);
     const prefetchedRunAdmission = Promise.resolve().then(() => options.controlPlane.prefetchRunAdmission?.());
     void prefetchedRunAdmission.catch(() => undefined);
-    const prefetchedWakeAttachments =
-      canPrefetchWarmTurnInputs && options.prepareWakeAttachmentPrompt !== undefined
-        ? Promise.resolve().then(() => options.controlPlane.prefetchWakeAttachments?.())
-        : Promise.resolve();
-    void prefetchedWakeAttachments.catch(() => undefined);
-    // Only prefetch queued DB input and wake-attachment selection metadata during
-    // attachRun; prepareWakeAttachmentPrompt itself runs after onSession binds
-    // the active session's attachment downloader.
+    // Only prefetch queued DB input during attachRun; prepareWakeAttachmentPrompt
+    // must run after onSession binds the active session's attachment downloader.
     if (canPrefetchWarmTurnInputs && options.getFirstTurnQueuedInput !== undefined) {
       prefetchedWarmFirstTurnQueuedInput = Promise.resolve().then(() =>
         options.getFirstTurnQueuedInput?.(),
@@ -2779,8 +2767,6 @@ export async function executeNativeSession(
     } catch (error) {
       await admissionPromise.catch(() => undefined);
       await prefetchedRunAdmission.catch(() => undefined);
-      await prefetchedWakeAttachments.catch(() => undefined);
-      options.controlPlane.clearPrefetchedWakeAttachments?.();
       await prefetchedWarmFirstTurnQueuedInput?.catch(() => undefined);
       // attachRun has no transactional guarantee: a provider may bind the new
       // run before reporting a later failure. Conservatively quarantine the
@@ -3095,12 +3081,6 @@ export async function executeNativeSession(
     // await, allowing wake-attachment selection DB reads to overlap with the
     // cancellation authority read inside `onSession`.
     const onSessionPromise = options.onSession?.(session);
-    let onSessionSettledWithError = false;
-    if (onSessionPromise) {
-      void Promise.resolve(onSessionPromise).catch(() => {
-        onSessionSettledWithError = true;
-      });
-    }
     if (
       canPrefetchWarmTurnInputs &&
       reconciledRecoveryCheckpoint === null &&
@@ -3111,40 +3091,6 @@ export async function executeNativeSession(
       );
       void prefetchedWarmWakeAttachmentPrompt.catch(() => undefined);
     }
-    const checkpointTimeoutMs =
-      options.checkpointTimeoutMs ?? DEFAULT_NATIVE_CHECKPOINT_TIMEOUT_MS;
-    let earlyPostInputWarmCheckpoint: Promise<PersistedNativeSession | null> | null = null;
-    if (
-      canPrefetchWarmTurnInputs &&
-      reconciledRecoveryCheckpoint === null &&
-      (options.prepareWakeAttachmentPrompt !== undefined ||
-        options.getFirstTurnQueuedInput !== undefined)
-    ) {
-      const inputsReady = Promise.all([
-        prefetchedWarmWakeAttachmentPrompt ?? Promise.resolve(undefined),
-        prefetchedWarmFirstTurnQueuedInput ?? Promise.resolve(undefined),
-      ]);
-      earlyPostInputWarmCheckpoint = inputsReady.then(async () => {
-        if (onSessionSettledWithError) return null;
-        const snap = await session!.snapshot();
-        if (
-          onSessionSettledWithError ||
-          snap.activeTurnId ||
-          (snap.semanticResult && snap.terminal)
-        ) {
-          return null;
-        }
-        await persistCheckpointWithin({
-          snapshot: snap,
-          controlPlane: options.controlPlane,
-          onCheckpoint: options.onCheckpoint,
-          timeoutMs: checkpointTimeoutMs,
-          requireRunningWithoutPendingCancellation: true,
-        });
-        return snap;
-      });
-      void earlyPostInputWarmCheckpoint.catch(() => undefined);
-    }
     try {
       await onSessionPromise;
     } catch (error) {
@@ -3152,12 +3098,10 @@ export async function executeNativeSession(
         await prefetchedWarmWakeAttachmentPrompt.catch(() => undefined);
         prefetchedWarmWakeAttachmentPrompt = null;
       }
-      if (earlyPostInputWarmCheckpoint) {
-        await earlyPostInputWarmCheckpoint.catch(() => undefined);
-        earlyPostInputWarmCheckpoint = null;
-      }
       throw error;
     }
+    const checkpointTimeoutMs =
+      options.checkpointTimeoutMs ?? DEFAULT_NATIVE_CHECKPOINT_TIMEOUT_MS;
     let recordedDispositionRecoveryTurnId: string | null = null;
     const inheritedDispositionTurnId =
       persistedSession?.dispositionRecoveryRunId === input.binding.runId
@@ -3815,16 +3759,7 @@ export async function executeNativeSession(
           if (recovered && !deferLiveWarmPreTurnCheckpoint) {
             await checkpoint();
           } else if (deferLiveWarmPreTurnCheckpoint && hasAsyncPreTurnInputCallbacks) {
-            const earlyPersisted = earlyPostInputWarmCheckpoint
-              ? await ((() => {
-                  const pending = earlyPostInputWarmCheckpoint;
-                  earlyPostInputWarmCheckpoint = null;
-                  return pending;
-                })())
-              : null;
-            if (earlyPersisted === null) {
-              await persistCheckpoint(recoveredSnapshot);
-            }
+            await persistCheckpoint(recoveredSnapshot);
           }
           const startedTaskTurn = await session.startTurn({
             message: { role: "user", text: JSON.stringify(modelEnvelope) },
@@ -4292,7 +4227,6 @@ export async function executeNativeSession(
     executionFailure = { error };
     throw error;
   } finally {
-    options.controlPlane.clearPrefetchedWakeAttachments?.();
     const shouldClose =
       !options.keepSessionOpen || !executionSucceeded || sessionQuarantined || goalCheckpointRequiresSuspension;
     if (shouldClose && options.requireSessionCloseBeforeReturn) {
