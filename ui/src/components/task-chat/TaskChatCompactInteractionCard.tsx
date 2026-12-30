@@ -47,6 +47,8 @@ import { MarkdownBody } from "@/components/MarkdownBody";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { InteractionSuccessIcon, InteractionSuccessOverlay } from "@/components/InteractionSuccessBurst";
+import { useCelebrationTrigger, useInteractionCelebration } from "@/lib/interaction-celebration";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
 import { describeInteractionAudience } from "@/lib/interaction-audience";
@@ -746,6 +748,10 @@ function ReceiptDisclosure({
     </div>
   );
 
+  const celebrating = useInteractionCelebration(
+    interaction.id,
+    interaction.status === "accepted" || interaction.status === "answered",
+  );
   if (compact) {
     const Icon = KIND_COPY[interaction.kind].icon;
     const summary =
@@ -757,6 +763,7 @@ function ReceiptDisclosure({
     return (
       <details
         className="group"
+        data-celebrating={celebrating ? "true" : undefined}
         data-testid={
           interaction.kind === "ask_user_questions" &&
           interaction.status === "answered"
@@ -764,16 +771,25 @@ function ReceiptDisclosure({
             : "task-chat-interaction-receipt"
         }
       >
-        <summary className="flex min-h-8 cursor-pointer list-none items-center gap-2 rounded-sm px-1 py-1.5 text-sm leading-5 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        <summary className={cn("relative flex min-h-8 cursor-pointer list-none items-center gap-2 overflow-hidden rounded-sm px-1 py-1.5 text-sm leading-5 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", celebrating && "interaction-celebrate-card")}>
+          <InteractionSuccessOverlay celebrating={celebrating} />
           <span
             className="flex w-6 shrink-0 items-center justify-center"
             data-testid="task-chat-interaction-receipt-icon-slot"
           >
-            <Icon
-              aria-hidden
-              className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
-              data-testid="task-chat-interaction-receipt-icon"
-            />
+            {celebrating ? (
+              <InteractionSuccessIcon
+                celebrating
+                icon={Icon}
+                celebratingClassName="h-3.5 w-3.5 shrink-0 text-success"
+              />
+            ) : (
+              <Icon
+                aria-hidden
+                className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
+                data-testid="task-chat-interaction-receipt-icon"
+              />
+            )}
           </span>
           <span>{summary}</span>
           <ChevronRight
@@ -829,6 +845,7 @@ function ConfirmationCard({
   const setReason = (value: string) => updateDraft({ reason: value });
   const [actionError, setActionError] = useState<string | null>(null);
   const [revisionUploading, setRevisionUploading] = useState(false);
+  const { celebrating, triggerCelebration } = useCelebrationTrigger();
   const isPlanConfirmation =
     interaction.payload.target?.type === "issue_document" &&
     interaction.payload.target.key === "plan";
@@ -860,8 +877,12 @@ function ConfirmationCard({
     if (!claimReviseDraftWork(sharedKey, action)) return;
     setActionError(null);
     try {
-      if (action === "accept") await onAcceptInteraction?.(interaction);
-      else await onRejectInteraction?.(interaction, reason.trim() || undefined);
+      if (action === "accept") {
+        await onAcceptInteraction?.(interaction);
+        triggerCelebration(interaction.id);
+      } else {
+        await onRejectInteraction?.(interaction, reason.trim() || undefined);
+      }
       if (draftKey) clearDraft(draftKey);
       clearReviseDraft(sharedKey);
     } catch (error) {
@@ -872,7 +893,11 @@ function ConfirmationCard({
   }
 
   return (
-    <div>
+    <div
+      className={cn("relative", celebrating && "interaction-celebrate-card rounded-md")}
+      data-celebrating={celebrating ? "true" : undefined}
+    >
+      <InteractionSuccessOverlay celebrating={celebrating} />
       {isPlanConfirmation && showPlanPreview ? (
         <PlanReviewPreview
           interaction={interaction}
@@ -1056,11 +1081,18 @@ function ConfirmationCard({
             <Button
               type="button"
               size="sm"
+              data-celebrating={celebrating ? "true" : undefined}
+              className={cn(celebrating && "interaction-celebrate-button")}
               disabled={working !== null || preparingApproval || !onAcceptInteraction}
               onClick={() => void resolve("accept")}
             >
               {working === "accept" ? (
                 <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
+              ) : celebrating ? (
+                <InteractionSuccessIcon
+                  celebrating
+                  celebratingClassName="h-4 w-4 shrink-0 text-current"
+                />
               ) : null}
               {interaction.payload.acceptLabel ?? "Approve"}
             </Button>
@@ -1106,6 +1138,7 @@ function CheckboxConfirmationCard({
   const [filter, setFilter] = useState("");
   const [working, setWorking] = useState<"accept" | "reject" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const { celebrating, triggerCelebration } = useCelebrationTrigger();
   const collectsRejectReason = Boolean(
     interaction.payload.rejectRequiresReason ||
     interaction.payload.allowDeclineReason ||
@@ -1147,9 +1180,12 @@ function CheckboxConfirmationCard({
     setWorking(action);
     setActionError(null);
     try {
-      if (action === "accept")
+      if (action === "accept") {
         await onAcceptInteraction?.(interaction, undefined, [...selected]);
-      else await onRejectInteraction?.(interaction, reason.trim() || undefined);
+        triggerCelebration(interaction.id);
+      } else {
+        await onRejectInteraction?.(interaction, reason.trim() || undefined);
+      }
       if (draftKey) clearDraft(draftKey);
     } catch (error) {
       setActionError(errorMessage(error));
@@ -1166,7 +1202,11 @@ function CheckboxConfirmationCard({
         : `${selected.size} selected`;
 
   return (
-    <div>
+    <div
+      className={cn("relative", celebrating && "interaction-celebrate-card rounded-md")}
+      data-celebrating={celebrating ? "true" : undefined}
+    >
+      <InteractionSuccessOverlay celebrating={celebrating} />
       <div className="space-y-2">
         <div id={`${interaction.id}-prompt`}>
           <MarkdownBody className="text-sm leading-5 text-foreground" externalReferences={externalReferences} mediaMode="reference">
@@ -1296,11 +1336,18 @@ function CheckboxConfirmationCard({
             <Button
               type="button"
               size="sm"
+              data-celebrating={celebrating ? "true" : undefined}
+              className={cn(celebrating && "interaction-celebrate-button")}
               disabled={working !== null || preparingApproval || !validCount || !onAcceptInteraction}
               onClick={() => void resolve("accept")}
             >
               {working === "accept" ? (
                 <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
+              ) : celebrating ? (
+                <InteractionSuccessIcon
+                  celebrating
+                  celebratingClassName="h-4 w-4 shrink-0 text-current"
+                />
               ) : null}
               {interaction.payload.acceptLabel ?? "Confirm selection"}
             </Button>
