@@ -6,7 +6,7 @@ import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { saveDraft } from "@/lib/composer-draft";
-import { ComposerReplyTarget, createReplyDraft, MessageReactions, MessageReplyButton, MessageReplyLine, MessageThreadProvider, useMessageThreadControl, useThreadComposerRef } from "./MessageThreadControls";
+import { buildMessageDeepLink, ComposerReplyTarget, createReplyDraft, MessageReactions, MessageReplyButton, MessageReplyLine, MessageThreadProvider, useMessageThreadControl, useThreadComposerRef } from "./MessageThreadControls";
 import { TaskChatBubble } from "./TaskChatBubble";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 
@@ -226,4 +226,71 @@ it.each([
     expect(bar.getAttribute("data-overlap-bubble")).toBeNull();
     expect(bar.className).not.toContain("-mt-3.5");
   }
+});
+
+it("builds chat and embedded-panel message deep links without duplicating prefixes or hashes", () => {
+  const id = "6f1c1c52-0a5e-4c39-9f0e-0f4b8d1c2a77";
+  expect(buildMessageDeepLink(id, { currentHref: "https://app.paperclip.ing/PAP/chats/mayer" }))
+    .toBe(`https://app.paperclip.ing/PAP/chats/mayer#comment-${id}`);
+  expect(buildMessageDeepLink(id, { currentHref: "https://app.paperclip.ing/PAP/chats/mayer#comment-old" }))
+    .toBe(`https://app.paperclip.ing/PAP/chats/mayer#comment-${id}`);
+  expect(buildMessageDeepLink(id, { currentHref: "https://app.paperclip.ing/PAP/chats/mayer", threadHref: "/issues/PAP-42" }))
+    .toBe(`https://app.paperclip.ing/PAP/issues/PAP-42#comment-${id}`);
+});
+
+it("copies the message deep link with inline feedback and resets after the timeout", async () => {
+  vi.useFakeTimers();
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  window.history.replaceState(null, "", "/PAP/chats/mayer");
+  try {
+    const id = "6f1c1c52-0a5e-4c39-9f0e-0f4b8d1c2a77";
+    const control = createThreadControl();
+    act(() => root.render(
+      <MessageThreadProvider control={control}>
+        <TaskChatBubbleActions copyText="Hello" message={{ id, text: "Hello", isCurrentUser: true }} />
+      </MessageThreadProvider>,
+    ));
+
+    const button = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-copy-link"]')!;
+    expect(button).not.toBeNull();
+    expect(button.getAttribute("aria-label")).toBe("Copy link");
+
+    await act(async () => {
+      button.click();
+      await Promise.resolve();
+    });
+
+    expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/PAP/chats/mayer#comment-${id}`);
+    expect(button.getAttribute("aria-label")).toBe("Copied link");
+    expect(button.getAttribute("title")).toBe("Copied link");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(button.getAttribute("aria-label")).toBe("Copy link");
+  } finally {
+    window.history.replaceState(null, "", "/");
+    vi.useRealTimers();
+  }
+});
+
+it("shows error feedback when copying a message deep link fails", async () => {
+  const writeText = vi.fn().mockRejectedValue(new Error("denied"));
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  const id = "6f1c1c52-0a5e-4c39-9f0e-0f4b8d1c2a77";
+  const control = createThreadControl();
+  act(() => root.render(
+    <MessageThreadProvider control={control}>
+      <TaskChatBubbleActions copyText="Hello" message={{ id, text: "Hello" }} />
+    </MessageThreadProvider>,
+  ));
+
+  const button = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-copy-link"]')!;
+  await act(async () => {
+    button.click();
+    await Promise.resolve();
+  });
+
+  expect(button.getAttribute("aria-label")).toBe("Couldn’t copy link");
 });

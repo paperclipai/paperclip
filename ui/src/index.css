@@ -2514,6 +2514,30 @@ html[data-fixed-task-viewport] #root {
   }
 }
 
+@keyframes task-chat-deep-link-highlight {
+  0%, 22% {
+    background-color: color-mix(in oklab, var(--selected) 75%, transparent);
+    box-shadow: 0 0 0 6px color-mix(in oklab, var(--selected) 75%, transparent);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 6px transparent;
+  }
+}
+
+[data-deep-link-highlighted="true"] {
+  border-radius: var(--radius-lg);
+  animation: task-chat-deep-link-highlight 2.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-deep-link-highlighted="true"] {
+    animation: none;
+    background-color: color-mix(in oklab, var(--selected) 75%, transparent);
+    box-shadow: 0 0 0 6px color-mix(in oklab, var(--selected) 75%, transparent);
+  }
+}
+
 /* Chain-of-thought reasoning line ticker animations.
    Pure translate, no opacity — the overflow-hidden container clips.
    Both keyframes share the same easing so the two spans move in lockstep. */

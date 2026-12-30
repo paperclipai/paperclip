@@ -19,6 +19,31 @@ export function taskChatHashAnchor(hash: string): string | null {
   try { return hash ? decodeURIComponent(hash.slice(1).split("&")[0]!) : null; } catch { return null; }
 }
 
+const DEEP_LINK_HIGHLIGHT_MS = 2_200;
+const deepLinkHighlightTimers = new WeakMap<HTMLElement, number>();
+
+/** Briefly highlight a deep-linked message element without re-rendering the thread. */
+export function highlightDeepLinkedMessage(target: HTMLElement): () => void {
+  const existing = deepLinkHighlightTimers.get(target);
+  if (existing !== undefined) window.clearTimeout(existing);
+  delete target.dataset.deepLinkHighlighted;
+  // Trigger reflow so re-linking the same message restarts the CSS highlight animation.
+  void target.offsetWidth;
+  target.dataset.deepLinkHighlighted = "true";
+  const timer = window.setTimeout(() => {
+    delete target.dataset.deepLinkHighlighted;
+    deepLinkHighlightTimers.delete(target);
+  }, DEEP_LINK_HIGHLIGHT_MS);
+  deepLinkHighlightTimers.set(target, timer);
+  return () => {
+    if (deepLinkHighlightTimers.get(target) === timer) {
+      window.clearTimeout(timer);
+      deepLinkHighlightTimers.delete(target);
+      delete target.dataset.deepLinkHighlighted;
+    }
+  };
+}
+
 /** Document navigation opens a pane without starting a new thread reading. */
 export function taskChatScrollEntry(location: { key: string; hash: string; pathname: string; state: unknown }): { key: string; hash: string; pathname: string } {
   if (parseDocumentAnnotationHash(location.hash)?.interactionId) {
