@@ -13,9 +13,15 @@ import { ChatShareComposer } from "./ChatShareComposer";
 import { ChatShareSelectionProvider, useChatShareSelection } from "./selection";
 import { describeSelection, selectionAsMarkdown } from "./share-items";
 
-/** Mounts selection state for a thread only while the Chat sharing setting is on. */
-export function ChatShareScope({ items, children }: { items: readonly TaskChatItem[]; children: ReactNode }) {
-  const enabled = useChatSharingEnabled();
+/**
+ * Mounts selection state for a thread only while the Chat sharing setting is on.
+ *
+ * `unsupported` turns sharing off for a thread that cannot show the selection
+ * controls. A project chat lane is one: its messages and its composer are
+ * drawn in the project feed, where the selection rows, header and dock are not.
+ */
+export function ChatShareScope({ items, unsupported = false, children }: { items: readonly TaskChatItem[]; unsupported?: boolean; children: ReactNode }) {
+  const enabled = useChatSharingEnabled() && !unsupported;
   // Selection works on the rows the thread displays. The thread folds a
   // recovery message into the failure beside it, so that hidden row must not
   // be picked by Select all or a range.
