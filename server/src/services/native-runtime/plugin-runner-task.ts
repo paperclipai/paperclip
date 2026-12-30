@@ -154,9 +154,14 @@ export function pluginRunnerHarnessSupportsReleaseResume(
 const DEFAULT_STATUS_READ_WINDOW_MS = 45_000;
 const DEFAULT_STATUS_POLL_BACKOFF_MS = [50, 100, 200, 350, 500] as const;
 const DEFAULT_STARTUP_STATUS_POLL_BACKOFF_MS = [20, 40, 75, 100, 150, 200] as const;
-const DEFAULT_PROJECT_AUTH_RETRY_BACKOFF_MS = [250, 1_000] as const;
+// The Launcher answers check_project_auth with a retryable 409 while its project mount refresh runs (up to ~20s
+// under concurrent post-restart reattach), so the retries must span that refresh inside the 45s window.
+const DEFAULT_PROJECT_AUTH_RETRY_BACKOFF_MS = [250, 1_000, 2_000, 4_000] as const;
+export const PROJECT_AUTH_MAX_ATTEMPTS = 10;
+export const projectAuthRetryBackoffMs = (attempt: number) =>
+  DEFAULT_PROJECT_AUTH_RETRY_BACKOFF_MS[Math.min(attempt, DEFAULT_PROJECT_AUTH_RETRY_BACKOFF_MS.length - 1)]!;
 const MAX_STOP_ATTEMPTS = 5, STOP_RETRY_WINDOW_MS = 2_000;
-const MAX_PROJECT_AUTH_ATTEMPTS = 3, PROJECT_AUTH_RETRY_WINDOW_MS = 45_000;
+const PROJECT_AUTH_RETRY_WINDOW_MS = 45_000;
 
 export function createPluginRunnerTaskOwner(input: {
   executionContext?: NativeExecutionContext;
@@ -203,8 +208,7 @@ export function createPluginRunnerTaskOwner(input: {
     explicitPollMs ?? DEFAULT_STATUS_POLL_BACKOFF_MS[Math.min(attempt, DEFAULT_STATUS_POLL_BACKOFF_MS.length - 1)]!;
   const startupPollDelayMs = (attempt: number) =>
     explicitPollMs ?? DEFAULT_STARTUP_STATUS_POLL_BACKOFF_MS[Math.min(attempt, DEFAULT_STARTUP_STATUS_POLL_BACKOFF_MS.length - 1)]!;
-  const projectAuthRetryDelayMs = (attempt: number) =>
-    explicitPollMs ?? DEFAULT_PROJECT_AUTH_RETRY_BACKOFF_MS[Math.min(attempt, DEFAULT_PROJECT_AUTH_RETRY_BACKOFF_MS.length - 1)]!;
+  const projectAuthRetryDelayMs = (attempt: number) => explicitPollMs ?? projectAuthRetryBackoffMs(attempt);
   let registrationGeneration = 0;
   let registeredAuthority: DurablePrpControlPlane | null = null;
   let relaunchProgress: "none" | "sent" | "refused" = "none";
@@ -332,7 +336,7 @@ export function createPluginRunnerTaskOwner(input: {
       } catch (error) {
         if (released || stopRequested || input.executionContext?.signal.aborted) throw new Error("Plugin Runner preparation cancelled");
         const pluginTaskError = readPluginTaskError(error), backoffMs = projectAuthRetryDelayMs(attempt);
-        if (!pluginTaskError || pluginTaskError.retryable !== true || isNonRetryablePluginTaskError(pluginTaskError) || attempt + 1 >= MAX_PROJECT_AUTH_ATTEMPTS || Date.now() + backoffMs >= deadline) {
+        if (!pluginTaskError || pluginTaskError.retryable !== true || isNonRetryablePluginTaskError(pluginTaskError) || attempt + 1 >= PROJECT_AUTH_MAX_ATTEMPTS || Date.now() + backoffMs >= deadline) {
           throw error;
         }
         await delay(backoffMs, undefined, input.executionContext ? { signal: input.executionContext.signal } : undefined).catch(() => {});
