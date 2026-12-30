@@ -57,6 +57,7 @@ import {
   readdir,
   realpath,
   readFile,
+  readlink,
   rename,
   rm,
   symlink,
@@ -108,9 +109,14 @@ import { HttpError } from "../../errors.js";
 import { existsSync } from "node:fs";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { createServer as createNetServer } from "node:net";
+import { createGzip } from "node:zlib";
+import { pipeline } from "node:stream/promises";
+import { Writable } from "node:stream";
+import tar from "tar-stream";
 import { DatabaseSync } from "node:sqlite";
 import { nativeSha256 } from "./canonical.js";
 import { resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
+import { captureNativeHarnessArchive } from "./native-harness-backup-archive.js";
 import { REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT, RemoteRunnerRecoveryError, readRemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
 import { REMOTE_RUNNER_RECONNECT_GRACE_MS } from "./native-runner-recovery-contract.js";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
@@ -6462,9 +6468,10 @@ describe("remote provider checkpoint snapshots", () => {
         .mockResolvedValueOnce({
           exitCode: 0,
           timedOut: false,
-          stdout: `${200 * 1024}\t/remote/session/filesystem/runner\n`,
+          stdout: `\n__PAPERCLIP_ARCHIVE_BYTES__=${200 * 1024 * 1024}\n`,
           stderr: "",
-        });
+        })
+        .mockResolvedValueOnce({ exitCode: 0, timedOut: false, stdout: "", stderr: "" });
       const syncOut = vi.fn(async () => ({ operations: [] }));
       await syncRemoteRunnerDirectoryOut({
         runner: { execute, syncOut } as never,
@@ -6522,19 +6529,20 @@ describe("remote provider checkpoint snapshots", () => {
     ).rejects.toThrow("runner_remote_checkpoint_exclusion_invalid");
   });
 
-  it("rejects unsafe fallback archives without replacing durable state", async () => {
+  it("omits an absolute fallback symlink without replacing durable session files", async () => {
     const root = await mkdtemp(join(tmpdir(), "paperclip-checkpoint-unsafe-"));
     const archiveSource = join(root, "archive-source");
     const targetPath = join(root, "durable-target");
     try {
       await mkdir(archiveSource, { recursive: true });
       await mkdir(targetPath, { recursive: true });
+      await writeFile(join(archiveSource, "session.json"), "resume-state");
       await writeFile(join(targetPath, "preserved.txt"), "preserved");
       await symlink("/etc/passwd", join(archiveSource, "host-secret"));
       const archive = execFileSync(
         "tar",
         ["-czf", "-", "-C", archiveSource, "."],
-        { maxBuffer: 8 * 1024 * 1024 },
+        { maxBuffer: 8 * 1024 * 1024, env: { ...process.env, COPYFILE_DISABLE: "1" } },
       );
       const execute = vi
         .fn()
@@ -6551,17 +6559,301 @@ describe("remote provider checkpoint snapshots", () => {
           stderr: "",
         });
 
+      await syncRemoteRunnerDirectoryOut({
+        runner: { execute } as never,
+        sourcePath: "/remote/codex-home",
+        targetPath,
+        mode: 0o700,
+      });
+      expect(await readFile(join(targetPath, "session.json"), "utf8")).toBe("resume-state");
+      await expect(lstat(join(targetPath, "host-secret"))).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(access(join(targetPath, "preserved.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  const localCheckpointExecute = () =>
+    vi.fn(async ({ command, args, stdin }: { command: string; args: string[]; stdin?: string }) => {
+      const result = spawnSync(command, args, {
+        encoding: "utf8",
+        input: stdin,
+        maxBuffer: 16 * 1024 * 1024,
+        env: { ...process.env, COPYFILE_DISABLE: "1" },
+      });
+      return {
+        exitCode: result.status ?? 1,
+        timedOut: false,
+        stdout: result.stdout,
+        stderr: result.stderr,
+      };
+    });
+
+  const copyCheckpointTree = async (
+    operations: Array<{ files: Array<{ sourcePath: string; targetPath: string }> }>,
+  ) => {
+    for (const operation of operations) {
+      for (const file of operation.files) {
+        await cp(file.sourcePath, file.targetPath, { recursive: true, verbatimSymlinks: true });
+      }
+    }
+  };
+
+  it.each([
+    { name: "SSH", syncOut: false },
+    { name: "sandbox", syncOut: true },
+  ])("omits a Pulse runtime symlink from a $name checkpoint and keeps session files", async ({ syncOut }) => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-checkpoint-pulse-"));
+    const live = join(root, "live");
+    const backup = join(root, "backup");
+    const pulse = join(live, "config", "pulse", "abc-runtime");
+    try {
+      await mkdir(join(live, "config", "pulse"), { recursive: true });
+      await writeFile(join(live, "session.json"), "resume-state");
+      await symlink("/tmp/pulse-abc", pulse);
+      const execute = localCheckpointExecute();
+      await syncRemoteRunnerDirectoryOut({
+        runner: {
+          execute,
+          ...(syncOut ? { syncOut: copyCheckpointTree } : {}),
+        } as never,
+        sourcePath: live,
+        targetPath: backup,
+        mode: 0o700,
+      });
+      expect(await readFile(join(backup, "session.json"), "utf8")).toBe("resume-state");
+      await expect(lstat(join(backup, "config", "pulse", "abc-runtime"))).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await readlink(pulse)).toBe("/tmp/pulse-abc");
+      expect(await readFile(join(live, "session.json"), "utf8")).toBe("resume-state");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { name: "SSH", syncOut: false },
+    { name: "sandbox", syncOut: true },
+  ])("keeps a confined relative symlink in a $name checkpoint and restore", async ({ syncOut }) => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-checkpoint-confined-"));
+    const live = join(root, "live");
+    const backup = join(root, "backup");
+    const replacement = join(root, "replacement");
+    try {
+      await mkdir(join(live, "skills"), { recursive: true });
+      await mkdir(join(live, "node_modules", ".bin"), { recursive: true });
+      await writeFile(join(live, "skills", "demo"), "skill-body");
+      await writeFile(join(live, "session.json"), "resume-state");
+      await symlink("../../skills/demo", join(live, "node_modules", ".bin", "tool"));
+      const execute = localCheckpointExecute();
+      await syncRemoteRunnerDirectoryOut({
+        runner: {
+          execute,
+          ...(syncOut ? { syncOut: copyCheckpointTree } : {}),
+        } as never,
+        sourcePath: live,
+        targetPath: backup,
+        mode: 0o700,
+      });
+      expect(await readlink(join(backup, "node_modules", ".bin", "tool"))).toBe("../../skills/demo");
+      expect(await readFile(join(backup, "node_modules", ".bin", "tool"), "utf8")).toBe("skill-body");
+      await stageRemoteRunnerDirectory({
+        target: {
+          kind: "remote",
+          transport: syncOut ? "provider" : "ssh",
+          remoteCwd: root,
+          runner: { syncIn: copyCheckpointTree },
+        } as never,
+        runner: {
+          execute,
+          ...(syncOut ? { syncIn: copyCheckpointTree } : {}),
+        } as never,
+        sourcePath: backup,
+        targetPath: replacement,
+        mode: 0o700,
+        checkpointRestore: true,
+      });
+      expect(await readlink(join(replacement, "node_modules", ".bin", "tool"))).toBe("../../skills/demo");
+      expect(await readFile(join(replacement, "session.json"), "utf8")).toBe("resume-state");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { name: "SSH", syncOut: false },
+    { name: "sandbox", syncOut: true },
+  ])("omits an escaping symlink from a $name checkpoint without copying outside bytes", async ({ syncOut }) => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-checkpoint-escape-"));
+    const live = join(root, "live");
+    const backup = join(root, "backup");
+    try {
+      await mkdir(live, { recursive: true });
+      await writeFile(join(root, "outside.txt"), "secret-outside");
+      await writeFile(join(live, "session.json"), "resume-state");
+      await symlink("../outside.txt", join(live, "escape"));
+      await syncRemoteRunnerDirectoryOut({
+        runner: {
+          execute: localCheckpointExecute(),
+          ...(syncOut ? { syncOut: copyCheckpointTree } : {}),
+        } as never,
+        sourcePath: live,
+        targetPath: backup,
+        mode: 0o700,
+      });
+      expect(await readFile(join(backup, "session.json"), "utf8")).toBe("resume-state");
+      await expect(lstat(join(backup, "escape"))).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(readFile(join(backup, "outside.txt"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { name: "SSH", syncOut: false },
+    { name: "sandbox", syncOut: true },
+  ])("omits a FIFO from a $name checkpoint without failing the save", async ({ syncOut }) => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-checkpoint-fifo-"));
+    const live = join(root, "live");
+    const backup = join(root, "backup");
+    try {
+      await mkdir(live, { recursive: true });
+      await writeFile(join(live, "session.json"), "resume-state");
+      execFileSync("mkfifo", [join(live, "runtime.fifo")]);
+      await syncRemoteRunnerDirectoryOut({
+        runner: {
+          execute: localCheckpointExecute(),
+          ...(syncOut ? { syncOut: copyCheckpointTree } : {}),
+        } as never,
+        sourcePath: live,
+        targetPath: backup,
+        mode: 0o700,
+      });
+      expect(await readFile(join(backup, "session.json"), "utf8")).toBe("resume-state");
+      await expect(lstat(join(backup, "runtime.fifo"))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects restoring a checkpoint tree that still names an absolute symlink", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-checkpoint-restore-unsafe-"));
+    const backup = join(root, "backup");
+    const replacement = join(root, "replacement");
+    try {
+      await mkdir(backup, { recursive: true });
+      await mkdir(replacement, { recursive: true });
+      await writeFile(join(backup, "session.json"), "resume-state");
+      await writeFile(join(replacement, "preserved.txt"), "preserved");
+      await symlink("/etc/passwd", join(backup, "host-secret"));
+      await expect(
+        stageRemoteRunnerDirectory({
+          target: { kind: "remote", transport: "ssh", remoteCwd: root } as never,
+          runner: { execute: localCheckpointExecute() } as never,
+          sourcePath: backup,
+          targetPath: replacement,
+          mode: 0o700,
+          checkpointRestore: true,
+        }),
+      ).rejects.toThrow("runner_remote_checkpoint_unsafe_entry");
+      expect(await readFile(join(replacement, "preserved.txt"), "utf8")).toBe("preserved");
+      await expect(access(join(replacement, "host-secret"))).rejects.toMatchObject({ code: "ENOENT" });
+      await rm(join(backup, "host-secret"));
+      await symlink("../outside", join(backup, "escape"));
+      await expect(
+        stageRemoteRunnerDirectory({
+          target: { kind: "remote", transport: "ssh", remoteCwd: root } as never,
+          runner: { execute: localCheckpointExecute() } as never,
+          sourcePath: backup,
+          targetPath: replacement,
+          mode: 0o700,
+          checkpointRestore: true,
+        }),
+      ).rejects.toThrow("runner_remote_checkpoint_unsafe_entry");
+      expect(await readFile(join(replacement, "preserved.txt"), "utf8")).toBe("preserved");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a checkpoint archive member that escapes with ..", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-checkpoint-traversal-"));
+    try {
+      const pack = tar.pack();
+      const chunks: Buffer[] = [];
+      const gzip = createGzip();
+      const collected = pipeline(
+        pack,
+        gzip,
+        new Writable({
+          write(chunk, _encoding, callback) {
+            chunks.push(Buffer.from(chunk));
+            callback();
+          },
+        }),
+      );
+      pack.entry({ name: "../outside", type: "file" }, "escaped");
+      pack.finalize();
+      await collected;
+      const archive = Buffer.concat(chunks);
+      const execute = vi
+        .fn()
+        .mockResolvedValueOnce({ exitCode: 0, timedOut: false, stdout: "", stderr: "" })
+        .mockResolvedValueOnce({
+          exitCode: 0,
+          timedOut: false,
+          stdout: archive.toString("base64"),
+          stderr: "",
+        });
       await expect(
         syncRemoteRunnerDirectoryOut({
           runner: { execute } as never,
           sourcePath: "/remote/codex-home",
-          targetPath,
+          targetPath: join(root, "durable-target"),
           mode: 0o700,
         }),
-      ).rejects.toThrow("runner_remote_checkpoint_archive_unsafe_entry");
-      await expect(
-        access(join(targetPath, "preserved.txt")),
-      ).resolves.toBeUndefined();
+      ).rejects.toThrow("runner_remote_checkpoint_archive_unsafe_path");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("hashes and archives a checkpoint that keeps a confined symlink", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-checkpoint-durable-link-"));
+    const live = join(root, "live");
+    const backup = join(root, "backup", "runner");
+    try {
+      await mkdir(join(live, "bin"), { recursive: true });
+      await writeFile(join(live, "bin", "tool.js"), "tool");
+      await symlink("tool.js", join(live, "bin", "tool"));
+      await mkdir(join(root, "backup", "acpx"), { recursive: true });
+      await writeFile(join(root, "backup", "acpx", "session.json"), "resume-state");
+      await syncRemoteRunnerDirectoryOut({
+        runner: { execute: localCheckpointExecute() } as never,
+        sourcePath: live,
+        targetPath: backup,
+        mode: 0o700,
+      });
+      expect(await readlink(join(backup, "bin", "tool"))).toBe("tool.js");
+      const manifest = await buildNativeHarnessBackupManifestStreamed({
+        backupRoot: join(root, "backup"),
+        execution: {
+          binding: {
+            companyId: "10000000-0000-4000-8000-000000000001",
+            runId: "40000000-0000-4000-8000-000000000004",
+            issueId: "20000000-0000-4000-8000-000000000002",
+            agentId: "30000000-0000-4000-8000-000000000003",
+            executionWorkspaceId: "90000000-0000-4000-8000-000000000009",
+          },
+          workspace: { cwd: root },
+          provider: { kind: "acpx", agent: "claude" },
+          session: { normalizedSessionId: "session", driverKind: "acpx_runtime" },
+        } as never,
+        runnerInstanceId: "runner-1",
+        providerSessionIdentity: { providerSessionId: "thread-1" },
+        sourceProviderLeaseId: "lease-1",
+      });
+      expect(manifest.directories.find((directory) => directory.name === "runner")?.sha256).toMatch(/^sha256:/);
+      await captureNativeHarnessArchive(backup, join(root, "runner-backup.tar"));
     } finally {
       await rm(root, { recursive: true, force: true });
     }

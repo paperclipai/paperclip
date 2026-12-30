@@ -503,6 +503,13 @@ import {
   execFileBuffered,
 } from "./off-loop-file-work.js";
 import {
+  assertSafeLocalCheckpointTree,
+  assertSafeRemoteCheckpointListing,
+  omitUnsafeRemoteCheckpointEntries,
+  remoteCheckpointSnapshotSanitizeCommand,
+  sanitizeLocalCheckpointTree,
+} from "./remote-checkpoint-archive.js";
+import {
   SSH_PROVIDER_PACK_CACHE_DISCOVER_SCRIPT,
   discoverCachedSshRunner,
   installCachedSshProviderPack,
@@ -21779,8 +21786,10 @@ export async function stageRemoteRunnerDirectory(input: {
   mode: number;
   excludeEntries?: readonly string[];
   signal?: AbortSignal;
+  checkpointRestore?: boolean;
 }): Promise<void> {
   const excludeArgs = archiveExcludeArgs(input.excludeEntries ?? []);
+  if (input.checkpointRestore) assertSafeLocalCheckpointTree(input.sourcePath);
   if (input.runner.syncIn) {
     let stagingParent: string | null = null;
     let sourcePath = input.sourcePath;
@@ -22174,12 +22183,7 @@ async function assertSafeRemoteCheckpointArchive(archive: Buffer): Promise<void>
       throw new Error("runner_remote_checkpoint_archive_unsafe_path");
     }
   }
-  for (const entry of verboseEntries) {
-    const type = entry.trimStart()[0];
-    if (type !== "-" && type !== "d") {
-      throw new Error("runner_remote_checkpoint_archive_unsafe_entry");
-    }
-  }
+  assertSafeRemoteCheckpointListing(verboseEntries);
   try {
     await execFileBuffered("tar", ["-xOzf", "-"], {
       input: archive,
@@ -22192,34 +22196,10 @@ async function assertSafeRemoteCheckpointArchive(archive: Buffer): Promise<void>
 }
 
 function assertSafeExtractedCheckpoint(root: string): void {
-  const pending = [root];
-  let entries = 0;
-  let totalBytes = 0;
-  while (pending.length > 0) {
-    const directory = pending.pop()!;
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      entries += 1;
-      if (entries > MAX_REMOTE_CHECKPOINT_ENTRIES) {
-        throw new Error("runner_remote_checkpoint_too_many_entries");
-      }
-      const path = join(directory, entry.name);
-      const metadata = lstatSync(path);
-      if (
-        metadata.isSymbolicLink() ||
-        (!metadata.isDirectory() && !metadata.isFile())
-      ) {
-        throw new Error("runner_remote_checkpoint_unsafe_entry");
-      }
-      if (metadata.isDirectory()) {
-        pending.push(path);
-      } else {
-        totalBytes += metadata.size;
-        if (totalBytes > MAX_REMOTE_CHECKPOINT_EXPANDED_BYTES) {
-          throw new Error("runner_remote_checkpoint_expanded_too_large");
-        }
-      }
-    }
-  }
+  assertSafeLocalCheckpointTree(root, {
+    maxEntries: MAX_REMOTE_CHECKPOINT_ENTRIES,
+    maxBytes: MAX_REMOTE_CHECKPOINT_EXPANDED_BYTES,
+  });
 }
 
 const REMOTE_CHECKPOINT_CAPTURE_ATTEMPTS = 3;
@@ -22275,11 +22255,13 @@ export async function retryTransientRemoteCheckpointRead<T>(
  * Copy a remote runner directory into durable local state.
  *
  * Some provider homes contain process-local scratch trees (for example Codex's
- * `tmp/arg0` executable aliases). Those aliases can point outside the directory
- * and are neither portable nor required to resume a provider session. When a
- * provider supplies a native syncOut implementation, create a sibling snapshot
- * first so the live runtime remains untouched and the provider's archive safety
- * checks still apply to every persisted entry.
+ * `tmp/arg0` executable aliases) and runtime sockets or absolute links such as
+ * Pulse's `/tmp` runtime symlink. Those entries are neither portable nor
+ * required to resume a provider session. Capture never follows a symlink:
+ * confined relative links are kept, and absolute, escaping, or special entries
+ * are omitted. When a provider supplies a native syncOut implementation, create
+ * a sibling snapshot first so the live runtime remains untouched and the
+ * provider's archive safety checks still apply to every persisted entry.
  *
  * The snapshot needs free sandbox disk. When the disk is full, the provider
  * applies the exclusions itself: its transfer can stream the directory without
@@ -22315,7 +22297,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
     let providerExclude: string[] | null = null;
     let syncBytes: number | null = null;
     let snapshotStdoutNonEmpty = false;
-    if (excluded.length > 0) {
+    {
       const checkpointId = randomUUID();
       snapshotPath = posix.join(
         posix.dirname(input.sourcePath),
@@ -22333,7 +22315,8 @@ export async function syncRemoteRunnerDirectoryOut(input: {
             `trap "rm -f '${escapedArchive}'" EXIT; ` +
             `tar ${excludeArgs} -cf '${escapedArchive}' -C '${escapedSource}' .; ` +
             `printf '\\n${CHECKPOINT_ARCHIVE_BYTES_PREFIX}%s\\n' "$(wc -c < '${escapedArchive}' | tr -d '[:space:]')"; ` +
-            `tar -xf '${escapedArchive}' -C '${escapedSnapshot}'`,
+            `tar -xf '${escapedArchive}' -C '${escapedSnapshot}'; ` +
+            remoteCheckpointSnapshotSanitizeCommand(snapshotPath),
         ],
         bypassSession: true,
         timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
@@ -22361,7 +22344,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
       // Snapshot tar scripts emit a delimited archive size marker on stdout;
       // fall back to du -sk when no snapshot ran, disk-full fell back to provider
       // exclusions, or non-empty provider output omitted the marker.
-      if (syncBytes === null && (excluded.length === 0 || providerExclude !== null || snapshotStdoutNonEmpty)) {
+      if (syncBytes === null && (providerExclude !== null || snapshotPath === null || snapshotStdoutNonEmpty)) {
         syncBytes = await remoteRunnerDirectoryByteSize(input.runner, syncSourcePath);
       }
       const syncOptions = resolveSandboxSyncOptions(syncBytes, CHECKPOINT_SYNC_MS_PER_MIB);
@@ -22388,6 +22371,10 @@ export async function syncRemoteRunnerDirectoryOut(input: {
         await removeRemoteCheckpointSnapshot(input.runner, snapshotPath);
       }
     }
+    if (existsSync(input.targetPath) && lstatSync(input.targetPath).isDirectory()) {
+      sanitizeLocalCheckpointTree(input.targetPath);
+      assertSafeLocalCheckpointTree(input.targetPath);
+    }
     return;
   }
   const escapedSource = input.sourcePath.replaceAll("'", "'\\''");
@@ -22400,7 +22387,9 @@ export async function syncRemoteRunnerDirectoryOut(input: {
   if (result.exitCode !== 0 || result.timedOut) {
     throw new Error("runner_remote_checkpoint_failed");
   }
-  const archive = Buffer.from(result.stdout.replace(/\s+/g, ""), "base64");
+  const archive = await omitUnsafeRemoteCheckpointEntries(
+    Buffer.from(result.stdout.replace(/\s+/g, ""), "base64"),
+  );
   await assertSafeRemoteCheckpointArchive(archive);
   const parent = resolve(input.targetPath, "..");
   const stagingRoot = mkdtempSync(join(parent, ".paperclip-checkpoint-"));
@@ -22428,6 +22417,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
       ],
       { input: archive, maxBuffer: 8 * 1024 * 1024, timeout: 60_000 },
     );
+    sanitizeLocalCheckpointTree(stagedTarget);
     assertSafeExtractedCheckpoint(stagedTarget);
     chmodSync(stagedTarget, input.mode);
     if (existsSync(input.targetPath)) {
@@ -26349,6 +26339,7 @@ async function createRunnerdBackendWithinSessionClaim(
             sourcePath: resolve(backup.root, directory.name),
             targetPath,
             mode: 0o700,
+            checkpointRestore: true,
           });
         }
       },
@@ -26658,6 +26649,7 @@ async function createRunnerdBackendWithinSessionClaim(
                         targetPath: remoteDirectory,
                         mode: 0o700,
                         excludeEntries: directory.excludeEntries,
+                        checkpointRestore: true,
                       });
                     }
                   }

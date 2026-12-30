@@ -623,3 +623,17 @@ and cancellation races; unconfirmed close; and controller, Stop and writer
 changes inside awaited close. The latter must prevent parent backend invocation
 even when the old listener has closed. These local checks do not identify
 a hosted conflicting PID or prove a hosted provider Stop or recovery.
+
+## Session checkpoint symlink policy
+
+Remote session checkpoints copy `runner` and provider persistence directories
+through `syncRemoteRunnerDirectoryOut`. Capture never follows a symlink.
+A relative link whose resolved target stays inside the checkpoint root is kept,
+including a dangling confined link. An absolute link, a `..` escape, a socket,
+FIFO, or other special file is omitted so one disposable runtime entry cannot
+fail the save. SSH capture rewrites the received archive before extract.
+Sandbox capture snapshots, sanitizes the copy, and leaves the live tree
+untouched. Restore still fails closed: a received archive or durable backup
+that still names an absolute or escaping link is refused. If sandbox disk is
+full and the snapshot cannot be written, provider `syncOut` may still refuse
+an escaping link.
