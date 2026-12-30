@@ -7,6 +7,7 @@ import { withSlackBoardLease } from "../../slack-board-lease.js";
 import { slackBoardReplyBindings } from "../../slack-board-messages.js";
 import { authorizeTelegramBoardPublication } from "./board-authority.js";
 import { assertSlackBoardWorkAllowed } from "../../slack-board-resume.js";
+import { createDurableChatWakeupRequest } from "../../durable-chat-wakeup.js";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -236,11 +237,36 @@ export function createTelegramBoardMessages(
             });
 
             await lease.commit(async () => {});
+            const durableChatRequest = createDurableChatWakeupRequest({
+              id: action.id,
+              companyId: action.companyId,
+              agentId,
+              issueId,
+              commentId,
+              requestedByActorType: "user",
+              requestedByActorId: userId,
+              requestedAt: action.createdAt,
+              authorize: async (tx) => {
+                if (
+                  !(await authorizeTelegramBoardPublication(
+                    tx,
+                    currentEndpoint.endpoint,
+                    conversation,
+                    publication,
+                  ))
+                ) {
+                  throw forbidden(
+                    "The Telegram message author no longer has access to this conversation",
+                  );
+                }
+              },
+            });
             await options.heartbeat.wakeup(agentId, {
               source: "automation",
               triggerDetail: "system",
               reason: "issue_commented",
-              idempotencyKey: `telegram-board-comment:${action.id}`,
+              idempotencyKey: durableChatRequest.idempotencyKey,
+              durableChatRequest,
               allowRunCoalescing: false,
               requestedByActorType: "user",
               requestedByActorId: userId,

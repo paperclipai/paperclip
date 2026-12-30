@@ -376,11 +376,11 @@ describeEmbeddedPostgres("chat channels: telegram board continuation", () => {
       });
     expect(res.status).toBe(201);
 
-    // Woke assigned agent exactly once with telegram-board-comment idempotency key
+    // Woke assigned agent exactly once with durableChatRequest receipt bound to action.id
     expect(wakeup.mock.calls.length).toBe(wakeCountBefore + 1);
     const wakeCall = wakeup.mock.calls.at(-1)!;
     expect(wakeCall[0]).toBe(fixture.assignedAgentId);
-    expect(String(wakeCall[1]?.idempotencyKey)).toMatch(/^telegram-board-comment:/);
+    expect(wakeCall[1]?.durableChatRequest).toBeTruthy();
 
     // Both text + attachment publications delivered in order
     const [boardAction] = await db
@@ -393,6 +393,19 @@ describeEmbeddedPostgres("chat channels: telegram board continuation", () => {
         ),
       );
     expect(boardAction?.status).toBe("processed");
+    expect(wakeCall[1]?.durableChatRequest?.id).toBe(boardAction!.id);
+    expect(wakeCall[1]?.idempotencyKey).toBe(wakeCall[1]?.durableChatRequest?.idempotencyKey);
+
+    // Simulate restart between wakeup admission and marking action processed:
+    // re-running processPendingTelegramBoardMessages reuses the exact same durableChatRequest.id
+    await db
+      .update(chatActions)
+      .set({ status: "received" })
+      .where(eq(chatActions.id, boardAction!.id));
+    await service.processPendingTelegramBoardMessages();
+    const retryWakeCall = wakeup.mock.calls.at(-1)!;
+    expect(retryWakeCall[1]?.durableChatRequest?.id).toBe(boardAction!.id);
+    expect(retryWakeCall[1]?.idempotencyKey).toBe(wakeCall[1]?.idempotencyKey);
     const commentId = String(boardAction!.payload.commentId);
     const pubs = await db
       .select()

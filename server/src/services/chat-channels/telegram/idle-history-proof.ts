@@ -43,6 +43,6 @@ export function completedTelegramAction(a: string): string {
       AND ((${a}.status = 'cancelled' AND ${a}.result->>'code' = 'telegram_board_work_not_authorized')
         OR (${a}.status = 'processed' AND (${a}.result IS NULL OR (${a}.result->>'resumeApplied' = 'true'
           AND EXISTS (SELECT 1 FROM agent_wakeup_requests wake WHERE wake.company_id = ${a}.company_id
-            AND wake.idempotency_key = 'telegram-board-comment:' || ${a}.id::text
+            AND (wake.id = ${a}.id OR wake.idempotency_key = 'telegram-board-comment:' || ${a}.id::text)
             AND ${finishedIdleWake("wake")}))))))`;
 }
