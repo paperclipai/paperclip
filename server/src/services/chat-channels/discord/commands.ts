@@ -670,6 +670,52 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
           beforeTimestamp: commandReceivedAt,
           reason: "Stopped from chat",
           lockCurrentPrincipalAuthorization,
+          authorizeRuntime: async (tx) => {
+            const currentEndpoint = await runtimeCallbackEndpoint(
+              tx,
+              scope.endpointId,
+              runtimeContext,
+              ["active"],
+            );
+            if (
+              !currentEndpoint ||
+              currentEndpoint.companyId !== scope.companyId ||
+              currentEndpoint.provider !== "discord" ||
+              currentEndpoint.botExternalId !== scope.applicationId ||
+              currentEndpoint.providerAccountId !== scope.guildId ||
+              currentEndpoint.capabilities.slashCommands !== true
+            ) {
+              return false;
+            }
+            const ownership = getDiscordGatewayOwnership(scope.endpointId);
+            if (
+              !ownership ||
+              !discordGatewayRuntimeIsCurrent(scope.endpointId, runtimeContext)
+            ) {
+              return false;
+            }
+            const lease = await tx
+              .select()
+              .from(chatEndpointLeases)
+              .where(
+                and(
+                  eq(chatEndpointLeases.companyId, scope.companyId),
+                  eq(chatEndpointLeases.endpointId, scope.endpointId),
+                  eq(chatEndpointLeases.leaseKey, ownership.leaseKey),
+                  eq(chatEndpointLeases.token, ownership.token),
+                  gt(chatEndpointLeases.expiresAt, new Date()),
+                ),
+              )
+              .for("update")
+              .then((rows) => rows[0] ?? null);
+            return Boolean(
+              lease &&
+                discordGatewayRuntimeIsCurrent(scope.endpointId, runtimeContext) &&
+                lease.expiresAt.getTime() > Date.now(),
+            );
+          },
+          isRuntimeCurrent: () =>
+            discordGatewayRuntimeIsCurrent(scope.endpointId, runtimeContext),
           heartbeat: options.heartbeat,
         });
         if (!stopOutcome.authorized) return denied;
