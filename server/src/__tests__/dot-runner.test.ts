@@ -2488,8 +2488,37 @@ describe("durable Dot Runner integration", () => {
         if (offered) {
           expect(JSON.parse(offered.body.result.content[0].text)).toEqual(offered.body.result.structuredContent);
           expect(offered.body.result.structuredContent.result).toEqual(work);
+          const readName = "paperclip_dot_read";
+          const modern = await call.send(readName, { assignmentId })
+            .set("mcp-protocol-version", "2026-07-28").set("mcp-method", "tools/call").set("mcp-name", readName)
+            .send({ params: { name: readName, arguments: { assignmentId }, _meta: {
+              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+              "io.modelcontextprotocol/clientInfo": { name: "synthetic-dot", version: "1" },
+              "io.modelcontextprotocol/clientCapabilities": {},
+            } } });
+          expect(modern.status).toBe(200);
+          expect(modern.body.result).toMatchObject({ resultType: "complete", isError: false });
+          expect(modern.body.result.structuredContent).toEqual(offered.body.result.structuredContent);
+          expect(modern.body.result.content).toEqual(offered.body.result.content);
+          const currentQuestion = `Read the saved report on task ${f.company.issuePrefix}-42 and reply with its result.`;
+          expect(work.currentMessage).toEqual({
+            id: (await heartbeat.getRun(assignment.runId))?.contextSnapshot?.wakeCommentId, text: currentQuestion,
+          });
           for (const wire of [offered.body.result.content[0].text, JSON.stringify(offered.body.result.structuredContent)]) {
             const instructions = JSON.stringify(work.toolUsageInstructions);
+            const current = wire.indexOf('"currentMessage":');
+            const completion = wire.indexOf('"completionInstructions":');
+            const catalog = wire.indexOf('"tools":');
+            const context = wire.indexOf(JSON.stringify(work.text));
+            expect(current).toBeGreaterThan(0);
+            expect(current).toBeLessThan(completion);
+            expect(completion).toBeLessThan(catalog);
+            expect(catalog).toBeLessThan(context);
+            for (const name of ["search_tasks", "get_task", "list_task_documents", "read_task_document"]) {
+              const lookup = wire.indexOf(`"operationId":"${name}"`);
+              expect(lookup).toBeGreaterThan(catalog);
+              expect(lookup).toBeLessThan(context);
+            }
             const offset = wire.indexOf(instructions);
             expect(offset).toBeGreaterThan(0);
             expect(offset).toBe(wire.lastIndexOf(instructions));
@@ -2499,6 +2528,16 @@ describe("durable Dot Runner integration", () => {
           expect(work.toolUsageInstructions).toContain("paperclip_dot_accept");
           expect(work.toolUsageInstructions).toContain("completionInstructions");
           expect(work.text).not.toContain(taskId);
+          await f.db.update(dotRunnerAssignments)
+            .set({ projection: { ...assignment.projection, text: work.text.replaceAll(currentQuestion, "[REDACTED]") } })
+            .where(eq(dotRunnerAssignments.id, assignmentId));
+          try {
+            const redacted = await call("paperclip_dot_read", { assignmentId });
+            expect(redacted).not.toHaveProperty("currentMessage");
+            expect(redacted.text).not.toContain(currentQuestion);
+          } finally {
+            await f.db.update(dotRunnerAssignments).set({ projection: assignment.projection }).where(eq(dotRunnerAssignments.id, assignmentId));
+          }
           expect(work.deferredToolIds).not.toContain("search_tasks");
           expect(work.toolUsageInstructions).toContain("search_tasks");
           expect(work.toolUsageInstructions).toContain("exact identifier");
@@ -2530,7 +2569,9 @@ describe("durable Dot Runner integration", () => {
           const { instructions, tools, ...context } = assignment.projection;
           const catalog = tools as Array<{ operationId: string }>;
           const deferred = new Set(work.deferredToolIds);
-          expect(work.tools).toEqual(catalog.filter(tool => !deferred.has(tool.operationId)));
+          const immediate = catalog.filter(tool => !deferred.has(tool.operationId));
+          expect(work.tools).toHaveLength(immediate.length);
+          expect(work.tools).toEqual(expect.arrayContaining(immediate));
           expect(work.deferredToolIds).toEqual(catalog.filter(tool => deferred.has(tool.operationId)).map(tool => tool.operationId));
           const legacy = "Invoke paperclip_finish or paperclip_block, then submit the same structured result with paperclip_dot_finish.";
           expect(instructions).toContain(legacy);
@@ -2560,6 +2601,7 @@ describe("durable Dot Runner integration", () => {
           });
           expect(read.structuredContent.result.tools).toEqual(catalog);
           expect(read.structuredContent.result).not.toHaveProperty("deferredToolIds");
+          expect(read.structuredContent.result).not.toHaveProperty("currentMessage");
           const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
           expect(bytes(work.tools)).toBeLessThan(bytes(catalog) * 0.5);
           expect(bytes(work)).toBeLessThan(bytes(read.structuredContent.result) * 0.65);
