@@ -78,6 +78,8 @@ function didAutomaticRecoveryFail(
 function isStaleStageWake(issue: IssueSnapshot, candidate: DeferredWakeCandidate): boolean {
   const context = candidate.deferredContextSeed;
   if (context.source !== "issue.execution_stage") return false;
+  // Older receipts can also carry unread input. Leave those to the comment liveness checks.
+  if (candidate.queuedCommentIds.length || candidate.deferredCommentIds.length) return false;
   const state = issue.executionState;
   if (!state || candidate.agentId !== issue.assigneeAgentId ||
     parseObject(context.executionStage).stageId !== state.currentStageId) return true;
@@ -1068,8 +1070,9 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       if (run) return { kind: "coalesced", run };
     }
 
+    // A stage may expire before promotion. Keep it separate from other work in both arrival orders.
     const existingDeferred =
-      (interactionReceipt || input.allowRunCoalescing === false)
+      (interactionReceipt || input.contextSnapshot.source === "issue.execution_stage" || input.allowRunCoalescing === false)
         ? null
         : await deps.reader.findExistingDeferredWake({
             companyId: input.companyId,
@@ -1086,7 +1089,8 @@ export function createAdmitWakeBehindIssueExecution(deps: {
               : {}),
           });
 
-    if (existingDeferred && !existingDeferred.payload?.interactionId && !existingDeferred.deferredContext.interactionId) {
+    if (existingDeferred && existingDeferred.deferredContext.source !== "issue.execution_stage" &&
+      !existingDeferred.payload?.interactionId && !existingDeferred.deferredContext.interactionId) {
       const mergedDeferredContext = withMergedWakeReasons(
         deps.helpers.mergeCoalescedContextSnapshot(
           existingDeferred.deferredContext,
