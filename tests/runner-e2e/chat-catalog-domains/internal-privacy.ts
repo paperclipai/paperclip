@@ -243,7 +243,7 @@ function shareProject(): ChatCatalogCase {
     });
     return { project: p, ownerId, observerId: observer.id, protectedTask };
   }, gradeShareProject);
-  return { ...base, authentication: "human-session", oracleVersion: "paperclip.chat-catalog.share-project.v2", sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-privacy.ts", "chat-catalog-domains/identity-auth.ts", "chat-question-card-links.ts"],
+  return { ...base, authentication: "human-session", oracleVersion: "paperclip.chat-catalog.share-project.v3", sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-privacy.ts", "chat-catalog-domains/identity-auth.ts", "chat-question-card-links.ts"],
     async act(ctx, state) {
       if (!observer) throw new Error("Missing independent observer");
       const first = await pollUntil({ label: "Existing private-project owner handoff", deadlineAt: chatCatalogNativePhaseDeadline(ctx, Date.now() + 150_000),
