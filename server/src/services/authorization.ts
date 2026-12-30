@@ -16,7 +16,7 @@ import {
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
-import { inUuidArray } from "../database-id-filter.js";
+import { inUuidArray, isUuidText } from "../database-id-filter.js";
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -4990,6 +4990,8 @@ export async function approvalReadSqlCondition(
 }
 
 export async function canActorReadApproval(db: Db | DbTransaction, actor: AuthorizationActor, approvalId: string) {
+  // A malformed id names no approval; answering here keeps it out of the uuid comparison (Postgres 22P02).
+  if (!isUuidText(approvalId)) return false;
   return db.select({ id: approvals.id }).from(approvals)
     .where(and(eq(approvals.id, approvalId), await approvalReadSqlCondition(db, actor)))
     .limit(1).then(rows => rows.length > 0);
