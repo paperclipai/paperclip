@@ -251,6 +251,14 @@ export const collectRunFailureSecretValues = collectDiagnosticEnvironmentSecrets
 /** Short host values that stay private as whole tokens only. */
 export const collectRunFailureHostTokenSecrets = collectHostEnvironmentTokenSecrets;
 
+/**
+ * Private values shorter than this are redacted as whole tokens only. A one-
+ * or two-character value ("0", "1", "42") hides nothing as a substring that
+ * its whole-token match does not, and as a substring it erased every such
+ * digit from a report: timestamps, line numbers and versions.
+ */
+const MIN_SUBSTRING_SECRET_LENGTH = 3;
+
 /** Redact literal, JSON-escaped and URI-encoded forms without rewriting markers. */
 export function redactRunFailureSecretValues<T>(input: T, values: readonly string[],
   tokenValues: readonly string[] = []): T {
@@ -260,12 +268,14 @@ export function redactRunFailureSecretValues<T>(input: T, values: readonly strin
     return forms;
   }))].sort((a, b) => b.length - a.length);
   const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const forms = variants(values);
-  // Short host values are private only as whole tokens: "vi" is redacted in
-  // "editor vi", never inside "service". One alternation ordered by length
-  // across both lists, so a longer complete match always wins over a shorter
-  // prefix that starts at the same position.
-  const tokenForms = variants(tokenValues).filter((value) => !forms.includes(value));
+  const forms = variants(values.filter((value) => value.length >= MIN_SUBSTRING_SECRET_LENGTH));
+  // Short host values, and any private value under three characters, are
+  // private only as whole tokens: "vi" is redacted in "editor vi", never
+  // inside "service". One alternation ordered by length across both lists,
+  // so a longer complete match always wins over a shorter prefix that starts
+  // at the same position.
+  const tokenForms = variants([...tokenValues, ...values.filter((value) => value.length < MIN_SUBSTRING_SECRET_LENGTH)])
+    .filter((value) => !forms.includes(value));
   const alternatives = [
     ...forms.map((value) => ({ value, pattern: escape(value) })),
     ...tokenForms.map((value) => ({ value,
