@@ -195,6 +195,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
           )
           .orderBy(desc(issueAttachments.createdAt), desc(issueAttachments.id))
           .limit(21)
+          .then((rows) => rows)
       : undefined);
   overlappedWakeAttachmentsPromise?.catch(() => {});
 

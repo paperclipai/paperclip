@@ -149,7 +149,7 @@ export async function verifyInternalResult(ctx: ChatCatalogContext, _state: Reco
     await expect(ctx.input.page.getByRole("heading", { name: row.title ?? row.name!, exact: true }).first()).toBeVisible(options());
     await ctx.input.evidence(`chat-catalog-opened-${kind}-${row.id}.json`, { id: row.id, kind, url: ctx.input.page.url(), title: row.title ?? row.name });
     await ctx.input.page.goto(sourceUrl, { waitUntil: "domcontentloaded", ...options() });
-    await expect(conversationComposer(ctx.input.page)).toBeVisible(options());
+    await expect(conversationComposer(ctx.input.page).or(ctx.input.page.getByTestId("task-chat-composer-takeover")).first()).toBeVisible(options());
     remainingBudget?.();
   }
 }

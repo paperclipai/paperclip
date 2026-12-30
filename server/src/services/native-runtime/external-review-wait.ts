@@ -219,24 +219,25 @@ export async function listExternalReviewWaits(
       })
     : Promise.resolve();
 
-  if (!hasDeferredGitHub) {
-    // None of the candidates have a `chat_github_reviews` row, so
-    // `readInheritedGitHubReviewWaits` can only return `null` or `{ kind: "revoked" }`
-    // (never an inherited published context). Run provenance verification and
-    // chat conversation authorization in parallel to cut a full serial DB RTT.
-    const authorizable = candidates.map(({
-      runId,
-      agentId,
-      contextDeferred: _deferred,
-      contextSnapshot,
-      responsibleUserId: _user,
-      activeIdentityContextId: _context,
-      ...wait
-    }) => ({
+  const nonDeferredEntries = candidates.flatMap(({
+    runId,
+    agentId,
+    contextDeferred,
+    contextSnapshot,
+    responsibleUserId: _user,
+    activeIdentityContextId: _context,
+    ...wait
+  }, index) => contextDeferred ? [] : [{
+    index,
+    item: {
       wait,
       binding: { companyId, issueId: wait.issueId, runId, agentId },
       contextSnapshot,
-    }));
+    },
+  }]);
+
+  if (!hasDeferredGitHub) {
+    const authorizable = nonDeferredEntries.map((entry) => entry.item);
     const [, authorized] = await Promise.all([
       inheritedWaitsPromise,
       runSubPhase("external_waits.chat_authorization", async (setAttrs) => {
@@ -250,13 +251,31 @@ export async function listExternalReviewWaits(
       .map(({ wait }) => wait);
   }
 
-  // One recursive provenance read and one combined review/publication read for
-  // every wait of the page. Each wait gets the same inherited result as before.
-  await inheritedWaitsPromise;
+  const nonDeferredAuthPromise = nonDeferredEntries.length > 0
+    ? runSubPhase("external_waits.chat_authorization", async (setAttrs) => {
+        const results = await authorizeChatConversationsForBoundRuns(
+          db,
+          companyId,
+          nonDeferredEntries.map((entry) => entry.item),
+        );
+        setAttrs({ "attention.read.review_liveness.row_count": results.filter(Boolean).length });
+        return results;
+      })
+    : Promise.resolve([]);
 
-  // Load deferred run contexts only for the rare candidate that had a GitHub
-  // review row on the task but did not resolve to a published or revoked
-  // inherited GitHub wait.
+  const [, nonDeferredAuthorized] = await Promise.all([
+    inheritedWaitsPromise,
+    nonDeferredAuthPromise,
+  ]);
+
+  const approvedByIndex = new Array<boolean>(candidates.length).fill(false);
+  for (let i = 0; i < nonDeferredEntries.length; i += 1) {
+    const candidateIndex = nonDeferredEntries[i]!.index;
+    if (inheritedWaits[candidateIndex]?.kind !== "revoked" && nonDeferredAuthorized[i] !== null) {
+      approvedByIndex[candidateIndex] = true;
+    }
+  }
+
   const deferredContextRunIds = [
     ...new Set(
       candidates
@@ -281,33 +300,55 @@ export async function listExternalReviewWaits(
     }
   }
 
-  const authorizable = candidates.flatMap(({
+  const deferredEntries = candidates.flatMap(({
     runId,
     agentId,
     contextDeferred,
-    contextSnapshot,
+    contextSnapshot: _snapshot,
     responsibleUserId: _user,
     activeIdentityContextId: _context,
     ...wait
   }, index) => {
+    if (!contextDeferred) return [];
     const inheritedWait = inheritedWaits[index];
     if (inheritedWait?.kind === "revoked") return [];
-    const resolvedContext = inheritedWait?.context
-      ?? (contextDeferred ? (deferredContextByRunId.get(runId) ?? null) : contextSnapshot);
+    const resolvedContext = inheritedWait?.context ?? (deferredContextByRunId.get(runId) ?? null);
     return [{
-      wait,
-      binding: { companyId, issueId: wait.issueId, runId, agentId },
-      contextSnapshot: resolvedContext,
+      index,
+      item: {
+        wait,
+        binding: { companyId, issueId: wait.issueId, runId, agentId },
+        contextSnapshot: resolvedContext,
+      },
     }];
   });
-  if (authorizable.length === 0) return [];
-  // Single-statement inbound-link and policy read for every wait of the page.
-  const authorized = await runSubPhase("external_waits.chat_authorization", async (setAttrs) => {
-    const results = await authorizeChatConversationsForBoundRuns(db, companyId, authorizable);
-    setAttrs({ "attention.read.review_liveness.row_count": results.filter(Boolean).length });
-    return results;
-  });
-  return authorizable.filter((_candidate, index) => authorized[index] !== null).map(({ wait }) => wait);
+
+  if (deferredEntries.length > 0) {
+    const deferredAuthorized = await runSubPhase("external_waits.chat_authorization", async (setAttrs) => {
+      const results = await authorizeChatConversationsForBoundRuns(
+        db,
+        companyId,
+        deferredEntries.map((entry) => entry.item),
+      );
+      setAttrs({ "attention.read.review_liveness.row_count": results.filter(Boolean).length });
+      return results;
+    });
+    for (let i = 0; i < deferredEntries.length; i += 1) {
+      if (deferredAuthorized[i] !== null) {
+        approvedByIndex[deferredEntries[i]!.index] = true;
+      }
+    }
+  }
+
+  return candidates.flatMap(({
+    runId: _runId,
+    agentId: _agentId,
+    contextDeferred: _deferred,
+    contextSnapshot: _snapshot,
+    responsibleUserId: _user,
+    activeIdentityContextId: _context,
+    ...wait
+  }, index) => (approvedByIndex[index] ? [wait] : []));
 }
 
 export type ExternalReviewWait = Awaited<ReturnType<typeof listExternalReviewWaits>>[number];

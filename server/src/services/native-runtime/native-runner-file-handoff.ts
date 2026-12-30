@@ -1001,11 +1001,35 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   steeredCommentId?: string;
 }) {
   const { steeredCommentId } = input;
-  const runQuery = input.db
+  const [run] = await input.db
     .select({
       contextSnapshot: heartbeatRuns.contextSnapshot,
       agentStatus: agents.status,
       assigneeAgentId: issues.assigneeAgentId,
+      taskAttachmentIds: !steeredCommentId
+        ? sql<string[]>`coalesce(
+            array(
+              select ${issueAttachments.id}
+              from ${issueAttachments}
+              inner join ${assets}
+                on ${assets.id} = ${issueAttachments.assetId}
+               and ${assets.companyId} = ${issueAttachments.companyId}
+              where ${issueAttachments.companyId} = ${issues.companyId}
+                and ${issueAttachments.issueId} = ${issues.id}
+                and ${issueAttachments.issueCommentId} is null
+                and ${assets.createdByUserId} is not null
+                and ${assets.createdByAgentId} is null
+                and (
+                  ${issueAttachments.issueLevel} = true
+                  or strpos(coalesce(${issues.description}, ''), '/api/attachments/' || ${issueAttachments.id}::text || '/content') > 0
+                  or strpos(coalesce(${issues.description}, ''), '/api/assets/' || ${issueAttachments.assetId}::text || '/content') > 0
+                )
+              order by ${issueAttachments.createdAt} asc, ${issueAttachments.id} asc
+              limit ${MAX_NATIVE_STAGED_ATTACHMENTS}
+            ),
+            '{}'::uuid[]
+          )`
+        : sql<string[]>`'{}'::uuid[]`,
     })
     .from(heartbeatRuns)
     .innerJoin(
@@ -1038,38 +1062,6 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
       ),
     )
     .limit(1);
-  const taskAttachmentsQuery = !steeredCommentId
-    ? input.db
-        .select({ id: issueAttachments.id })
-        .from(issueAttachments)
-        .innerJoin(
-          issues,
-          and(eq(issues.id, issueAttachments.issueId), eq(issues.companyId, issueAttachments.companyId)),
-        )
-        .innerJoin(
-          assets,
-          and(eq(assets.id, issueAttachments.assetId), eq(assets.companyId, issueAttachments.companyId)),
-        )
-        .where(
-          and(
-            eq(issueAttachments.companyId, input.binding.companyId),
-            eq(issueAttachments.issueId, input.binding.issueId),
-            isNull(issueAttachments.issueCommentId),
-            isNotNull(assets.createdByUserId),
-            isNull(assets.createdByAgentId),
-            or(
-              eq(issueAttachments.issueLevel, true),
-              sql`strpos(coalesce(${issues.description}, ''), '/api/attachments/' || ${issueAttachments.id}::text || '/content') > 0`,
-              sql`strpos(coalesce(${issues.description}, ''), '/api/assets/' || ${issueAttachments.assetId}::text || '/content') > 0`,
-            ),
-          ),
-        )
-        .orderBy(asc(issueAttachments.createdAt), asc(issueAttachments.id))
-        .limit(MAX_NATIVE_STAGED_ATTACHMENTS)
-    : Promise.resolve([] as Array<{ id: string }>);
-  const [runResult, taskAttachmentsResult] = await Promise.allSettled([runQuery, taskAttachmentsQuery]);
-  if (runResult.status === "rejected") throw runResult.reason;
-  const [run] = runResult.value;
   if (
     !run ||
     ["paused", "terminated", "pending_approval", "error"].includes(
@@ -1108,9 +1100,8 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   // can mark or link its own upload, and agent files carry no per-file trust.
   const remaining = MAX_NATIVE_STAGED_ATTACHMENTS - selections.length;
   if (remaining > 0) {
-    if (taskAttachmentsResult.status === "rejected") throw taskAttachmentsResult.reason;
-    for (const attachment of taskAttachmentsResult.value.slice(0, remaining)) {
-      selections.push({ id: attachment.id, commentId: null });
+    for (const attachmentId of (run.taskAttachmentIds ?? []).slice(0, remaining)) {
+      selections.push({ id: attachmentId, commentId: null });
     }
   }
   return selections;

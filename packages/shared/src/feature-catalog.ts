@@ -203,6 +203,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableAwsAgentcore: {
+    title: "AWS Bedrock & AgentCore",
+    description:
+      "Show AWS Bedrock & AgentCore connections (Workload Identity OIDC or IAM keys) in Onboarding and Connectors, allow hiring custom AgentCore runtimes, and enable AWS AgentCore Runtime and BYO EKS + EFS environments.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableByocStorage: {
     title: "Company BYO Object Storage",
     description:

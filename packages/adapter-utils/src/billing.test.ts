@@ -42,6 +42,15 @@ describe("inferOpenAiCompatibleBiller", () => {
     ).toBe("microsoft-foundry");
   });
 
+  it("returns aws-agentcore when OPENAI_BASE_URL points at bedrock-runtime", () => {
+    expect(
+      inferOpenAiCompatibleBiller(
+        { OPENAI_BASE_URL: "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1" } as NodeJS.ProcessEnv,
+        "openai",
+      ),
+    ).toBe("aws-agentcore");
+  });
+
   it("returns fallback when no OpenRouter markers are present", () => {
     expect(
       inferOpenAiCompatibleBiller(
@@ -63,7 +72,7 @@ describe("inferOpenAiCompatibleBiller", () => {
 });
 
 describe("managed Responses routing", () => {
-  it.each([["openrouter", "api_key", "openrouter"], ["boundless", "bearer", "boundless"], ["microsoft-foundry", "bearer", "microsoft-foundry"], ["custom", "api_key", "unknown"], ["local", "none", "unknown"]])("keeps %s/%s usage outside direct OpenAI pricing", (kind, auth, biller) => {
+  it.each([["openrouter", "api_key", "openrouter"], ["boundless", "bearer", "boundless"], ["microsoft-foundry", "bearer", "microsoft-foundry"], ["aws-agentcore", "bearer", "aws-agentcore"], ["custom", "api_key", "unknown"], ["local", "none", "unknown"]])("keeps %s/%s usage outside direct OpenAI pricing", (kind, auth, biller) => {
     expect(resolveManagedOpenAiBilling({ kind, auth })).toEqual({ provider: "openai", biller, billingType: "api" });
   });
   it("leaves ordinary direct API and subscription detection unchanged", () => {
