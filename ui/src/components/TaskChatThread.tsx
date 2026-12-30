@@ -1,4 +1,13 @@
+import { ProjectChatActivity } from "@/components/project-chat/ProjectChatEntry";
+import { ProjectChatPeopleComposer } from "@/components/project-chat/ProjectChatPeopleComposer";
+import {
+  PROJECT_CHAT_PEOPLE,
+  projectChatWindowStart,
+  useProjectChatRecipient,
+  useProjectChatTimeline,
+} from "@/components/project-chat/project-chat-room";
 import { isReplyResult } from "@/lib/reply-result";
+import { DuetRunPickup } from "./DuetRunPickup";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import {
   hasIndexedVisibleRunAnswer,
@@ -31,6 +40,7 @@ import { useSettledLegacyRunTranscriptCache } from "@/lib/issueDetailCache";
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
 import { useRecordActivityItems } from "@/hooks/useRecordActivityItems";
 import { useRoutineEditItems } from "@/hooks/useRoutineEditItems";
+import { useThrottledRefetch } from "@/hooks/useThrottledRefetch";
 import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
 import { taskCreatedItems } from "@/components/task-chat/task-created-items";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
@@ -918,11 +928,14 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const decisionReceipts = useCoordinatorChatDecisionReceipts(issueId, conversationMode);
   const pendingQuestions = useCoordinatorChatPendingQuestions(issueId, conversationMode);
   const taskHandoffs = useCoordinatorChatTaskHandoffs(issueId, conversationMode === true);
+  const projectTimeline = useProjectChatTimeline();
+  const projectRecipient = useProjectChatRecipient();
   const scrollingHistory: ScrollingHistory | undefined = props.scrollingHistory ? {
-    hasMore: props.scrollingHistory.hasMore || !!decisionReceipts.hasNextPage || !!taskHandoffs.hasNextPage,
-    loading: props.scrollingHistory.loading || decisionReceipts.isFetchingNextPage || taskHandoffs.isFetchingNextPage,
-    error: props.scrollingHistory.error,
+    hasMore: !!projectTimeline?.hasOlder || props.scrollingHistory.hasMore || !!decisionReceipts.hasNextPage || !!taskHandoffs.hasNextPage,
+    loading: !!projectTimeline?.loadingOlder || props.scrollingHistory.loading || decisionReceipts.isFetchingNextPage || taskHandoffs.isFetchingNextPage,
+    error: props.scrollingHistory.error || projectTimeline?.olderError,
     load: () => Promise.all([
+      projectTimeline?.hasOlder ? projectTimeline.loadOlder() : undefined,
       props.scrollingHistory?.hasMore ? props.scrollingHistory.load() : undefined,
       decisionReceipts.status !== "error" && decisionReceipts.hasNextPage ? decisionReceipts.fetchNextPage() : undefined,
       taskHandoffs.status !== "error" && taskHandoffs.hasNextPage ? taskHandoffs.fetchNextPage() : undefined,
@@ -930,6 +943,8 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   } : undefined;
   const conversationWindowStart = props.scrollingHistory?.hasMore && comments.length
     ? Math.min(...comments.map(comment => toMs(comment.createdAt))) : -Infinity;
+  const projectWindowStart = projectChatWindowStart(conversationWindowStart, projectTimeline);
+  const projectEntries = projectTimeline?.entries;
   const liveHandoffIds = useLiveChatHandoffIds(`${currentUserId}:${issueId}`, taskHandoffs.handoffs, taskHandoffs.isSuccess);
   const { tasks: sourceTasks, handoffs: linkedHandoffs } = useChatTaskSummaries(companyId, comments, taskHandoffs.handoffs);
   const reportedTasks = useMemo(() => reportedTasksByComment(linkedHandoffs), [linkedHandoffs]);
@@ -2818,13 +2833,20 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     // (stopped runs, or a reply not yet fetched) interleave chronologically at
     // their run's start time instead of piling up under the newest message
     // (PAP-367).
-    entriesWithFailures.sort(
+    for (const entry of projectEntries ?? []) {
+      const id = `project-chat:${entry.id}`;
+      entriesWithFailures.push({ id, ms: toMs(entry.createdAt), order: 4, item: { id, kind: "project_chat_entry", entry } });
+    }
+    const visibleEntries = projectEntries
+      ? entriesWithFailures.filter((entry) => entry.item.kind === "pending_question" || !(entry.ms < projectWindowStart))
+      : entriesWithFailures;
+    visibleEntries.sort(
       (a, b) => a.ms - b.ms || a.order - b.order || a.id.localeCompare(b.id),
     );
     const out = assembleThreadItems(
-      entriesWithFailures,
+      visibleEntries,
       turnsByAnchor,
-      unanchored,
+      projectEntries ? unanchored.filter(({ startMs }) => !(startMs < projectWindowStart)) : unanchored,
     );
 
     // PAP-362: two runs replying back-to-back (same agent, nothing but the
@@ -2862,6 +2884,8 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     hydratedLogRunIds,
     coordinatorEnabled,
     conversationWindowStart,
+    projectEntries,
+    projectWindowStart,
     decisionReceipts.receipts,
     pendingQuestions.questions,
     linkedHandoffs,
@@ -2990,13 +3014,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   }, [items, coordinatorEnabled, tailRunId, reportedTasks, sourceTasks, messagedTasks]);
   const lastAgentCommentId = comments.findLast((comment) => comment.authorAgentId)?.id;
   const taskReportKey = [issueId, liveRun?.id, liveRun?.status, liveRun?.startupStage, lastAgentCommentId].join(":");
-  const refreshedTaskReportKey = useRef(taskReportKey);
-  const refetchTaskHandoffs = taskHandoffs.enabled ? taskHandoffs.refetch : null;
-  useEffect(() => {
-    if (refreshedTaskReportKey.current === taskReportKey) return;
-    refreshedTaskReportKey.current = taskReportKey;
-    void refetchTaskHandoffs?.();
-  }, [taskReportKey, refetchTaskHandoffs]);
+  useThrottledRefetch(taskReportKey, taskHandoffs.enabled ? taskHandoffs.refetch : null, taskHandoffs.dataUpdatedAt);
   const tailStartedTasks = useMemo(() => tailTaskCreationItems.flatMap((item) =>
     item.kind === "task_handoff" ? [{ ...item.handoff, animateEntry: item.animateEntry }] : []), [tailTaskCreationItems]);
   const tailMessagedTasks = tailRunId ? messagedTasks.get(tailRunId) ?? NO_LINKED_TASKS : NO_LINKED_TASKS;
@@ -3141,29 +3159,43 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const runAgentId = tailOwner?.agentId ?? linkedRunMetaById.get(tailRunId ?? "")?.agentId;
   const tailAgentId = runAgentId ?? submissionAgentId ?? issueAssigneeAgentId;
   const tailAgent = tailAgentId ? agentMap?.get(tailAgentId) : undefined;
+  const provider = tailAgent?.adapterConfig?.provider;
   const externalProvider = tailAgent?.adapterType === "paperclip_runner"
-    && (tailAgent.adapterConfig?.provider === "grok_bot" || tailAgent.adapterConfig?.provider === "muse")
-    ? tailAgent.adapterConfig.provider : null;
+    && (provider === "grok_bot" || provider === "muse" || provider === "openai_dot")
+    ? provider : null;
   const delayedExternalPickup = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider" && !!externalProvider;
-  const queuedExternalChat = conversationMode && tailStatus === "queued" && !!externalProvider;
-  const providerLabel = externalProvider === "muse" ? "Muse" : "Grok Bot";
-  const waitAction = tailAgent && (delayedExternalPickup || queuedExternalChat)
+  const museOfferHeld = delayedExternalPickup && externalProvider === "muse" && liveRun?.execution?.cause === "muse_offer_held";
+  const workingGrok = externalProvider === "grok_bot" && tailStatus === "running" && liveRun?.execution?.phase === "working";
+  const queuedMuseConnection = tailStatus === "queued" && externalProvider === "muse"
+    && (liveRun?.execution?.cause === "muse_receiver_wait" || liveRun?.execution?.cause === "muse_stop_wait");
+  const queuedExternalChat = conversationMode && tailStatus === "queued" && !queuedMuseConnection
+    && (externalProvider === "grok_bot" || externalProvider === "muse");
+  const providerLabel = externalProvider === "openai_dot" ? "Dot" : externalProvider === "muse" ? "Muse" : "Grok Bot";
+  const waitAction = tailAgent && (delayedExternalPickup || queuedMuseConnection || queuedExternalChat || workingGrok)
     && !aiConnectionRouterBindingSchema.safeParse(tailAgent.runtimeConfig?.aiConnection).success
     ? <>
+        {workingGrok && (conversationMode || queuedMessageQueue) && (
+          <span className="text-xs text-muted-foreground">
+            You don’t need to resend your message.
+            {onEditQueuedComment && queuedMessageQueue?.entries.some(entry => entry.canEdit)
+              ? " If a queued message contains a secret, edit it to remove the secret."
+              : null}
+          </span>
+        )}
         {externalProvider === "muse" && queuedExternalChat && (
           <span className="text-xs text-muted-foreground">Paperclip queued your message. No need to resend it.</span>
         )}
         {externalProvider === "muse" && delayedExternalPickup && (
           <span className="text-xs text-muted-foreground">
-            Muse has not accepted this assignment yet. Check{" "}
+            {museOfferHeld ? "Check the notice in " : "Muse has not accepted this assignment yet. Check "}
             <a href="https://muse.ai" target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">
               Muse’s main chat
-            </a>{" "}
-            for a request or safety notice.
+            </a>
+            {museOfferHeld ? ". To cancel this assignment, use Stop in Paperclip." : " for a request or safety notice."}
           </span>
         )}
         <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
-          {delayedExternalPickup || externalProvider === "muse" ? `View ${providerLabel} connection` : `Check ${providerLabel} connection`}
+          {queuedExternalChat && externalProvider === "grok_bot" ? "Check Grok Bot connection" : `View ${providerLabel} connection`}
         </Link>
       </>
     : null;
@@ -3601,12 +3633,14 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     [composerPause, interruptingQueuedRunId, onInterruptQueued],
   );
 
+  const [takeoverOpenRequest, setTakeoverOpenRequest] = useState(0);
   const reopenToolReview = useCallback((interactionId: string) => {
     inputSelectionVersionRef.current += 1;
     const key = pendingComposerInputs.find(input => input.kind === "durable" && input.interaction.id === interactionId)?.key ?? `interaction:${interactionId}`;
     explicitlyOpenedInputRef.current = key;
     setSelectedPendingKey(key);
     setTakeoverMode("open");
+    setTakeoverOpenRequest(count => count + 1);
   }, [pendingComposerInputs]);
 
   const { isMobile } = useSidebar();
@@ -3653,6 +3687,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           agentMap={agentMap}
           currentUserId={currentUserId}
           userLabelMap={userLabelMap}
+          userProfileMap={userProfileMap}
           onAcceptInteraction={onAcceptInteraction}
           onRejectInteraction={onRejectInteraction}
           onSubmitInteractionAnswers={onSubmitInteractionAnswers}
@@ -3673,6 +3708,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
       agentMap,
       currentUserId,
       userLabelMap,
+      userProfileMap,
       onAcceptInteraction,
       onRejectInteraction,
       onSubmitInteractionAnswers,
@@ -3744,6 +3780,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           agentMap={agentMap}
           currentUserId={currentUserId}
           userLabelMap={userLabelMap}
+          userProfileMap={userProfileMap}
           onAcceptInteraction={handleTakeoverAcceptInteraction}
           onRejectInteraction={handleTakeoverRejectInteraction}
           onSubmitInteractionAnswers={onSubmitInteractionAnswers}
@@ -3766,6 +3803,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     takeoverMode === "open" && selectedPendingInput && takeoverContent
       ? {
           id: selectedPendingInput.key,
+          openRequest: takeoverOpenRequest,
           anchoredInteractionId: mobileComposerInteractionId ?? undefined,
           label: selectedPendingInput.label,
           hideLabel:
@@ -4266,7 +4304,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                           </div>
                         ) : null}
                         <div role={historyPending ? "status" : undefined} className="px-3 py-10 text-center text-sm text-muted-foreground">
-                          {historyPending ? "Loading task history…" : emptyMessage}
+                          {historyPending ? "Loading task history…" : projectRecipient
+                            ? "Everyone in this project can read this chat. Pick who each message goes to."
+                            : emptyMessage}
                         </div>
                         {bottomBlockerLinks ? (
                           <div
@@ -4420,6 +4460,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
+                              {liveRun && <DuetRunPickup activeRun={liveRun} liveRuns={liveRuns} agentMap={agentMap} />}
                               {tailStartedTasks.length || tailMessagedTasks.length
                                 ? <StartedTaskRows tasks={tailStartedTasks} messaged={tailMessagedTasks} /> : null}
                               {tailTaskCreationItems.map(item => item.kind === "interaction" ? (
@@ -4467,9 +4508,10 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                     >
                       {noticeInDock && assigneeNotice}
                       {!conversationMode ? queuedMessages : null}
-                      <ComposerReplyTarget />
+                      {projectRecipient ? <ProjectChatActivity /> : null}
+                      {projectRecipient?.value === PROJECT_CHAT_PEOPLE ? null : <ComposerReplyTarget />}
                       <div className="relative z-10">
-                        <ThreadComposer
+                        {projectRecipient?.value === PROJECT_CHAT_PEOPLE ? <ProjectChatPeopleComposer key={projectRecipient.draftKey} mobile={isMobile} /> : <ThreadComposer
                           currentIssueId={issueId}
                           onAdd={handleThreadAdd}
                           confirmedSubmissionIds={confirmedSubmissionIds}
@@ -4520,7 +4562,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                 }
                               : null
                           }
-                        />
+                        />}
                       </div>
                     </div>
                     {footer}

@@ -320,6 +320,28 @@ describe("attention summary SWR cache", () => {
     expect(calls).toBe(3);
   });
 
+  it("keeps a cold read that took longer than the fresh window as a stale entry", async () => {
+    let nowMs = 6_000_000;
+    let calls = 0;
+    const read = () => readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId: "company-swr-slow",
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdSummary: async () => {
+        calls += 1;
+        if (calls === 1) nowMs += DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS + 1_000;
+        return makeSummary(calls);
+      },
+    });
+    const fakeDb = {};
+
+    expect((await read()).totalCount).toBe(1);
+    expect((await read()).totalCount).toBe(1);
+    await vi.waitFor(async () => expect((await read()).totalCount).toBe(2));
+    expect(calls).toBe(2);
+  });
+
   it("bypasses SWR after staleUntilMs or nextSnoozeAt expires", async () => {
     const fakeDb = {};
     const companyId = "company-swr-expiry";

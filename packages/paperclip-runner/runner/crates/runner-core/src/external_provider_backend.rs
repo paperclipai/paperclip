@@ -25,6 +25,7 @@ pub const MUSE_PROVIDER_STATE_FILE: &str = "muse-provider-state.json";
 pub enum ExternalProviderCodec {
     Dot,
     Grok,
+    Duet,
     Muse,
 }
 impl ExternalProviderCodec {
@@ -32,18 +33,20 @@ impl ExternalProviderCodec {
         match self {
             Self::Dot => "openai_dot",
             Self::Grok => "grok_bot",
+            Self::Duet => "claude_duet",
             Self::Muse => "muse",
         }
     }
     fn label(self) -> &'static str {
         match self {
             Self::Dot | Self::Grok => "Dot",
+            Self::Duet => "Claude Duet",
             Self::Muse => "Muse",
         }
     }
     fn assignment_expired_code(self) -> &'static str {
         match self {
-            Self::Dot | Self::Grok => "dot_assignment_expired",
+            Self::Dot | Self::Grok | Self::Duet => "dot_assignment_expired",
             Self::Muse => "muse_assignment_expired",
         }
     }
@@ -51,6 +54,7 @@ impl ExternalProviderCodec {
         match self {
             Self::Dot => "openai_dot_mcp",
             Self::Grok => "grok_bot_mcp",
+            Self::Duet => "claude_duet_mcp",
             Self::Muse => "muse_external",
         }
     }
@@ -58,24 +62,25 @@ impl ExternalProviderCodec {
         match self {
             Self::Dot => "dot-mcp-v1",
             Self::Grok => "grok-bot-mcp-v1",
+            Self::Duet => "claude-duet-mcp-v1",
             Self::Muse => "muse-v1",
         }
     }
     fn file(self) -> &'static str {
         match self {
-            Self::Dot | Self::Grok => DOT_PROVIDER_STATE_FILE,
+            Self::Dot | Self::Grok | Self::Duet => DOT_PROVIDER_STATE_FILE,
             Self::Muse => MUSE_PROVIDER_STATE_FILE,
         }
     }
     fn schema(self) -> &'static str {
         match self {
-            Self::Dot | Self::Grok => SCHEMA,
+            Self::Dot | Self::Grok | Self::Duet => SCHEMA,
             Self::Muse => "paperclip.runner.muse-provider-state.v1",
         }
     }
     fn event_prefix(self) -> &'static str {
         match self {
-            Self::Dot | Self::Grok => "dot_",
+            Self::Dot | Self::Grok | Self::Duet => "dot_",
             Self::Muse => "muse_",
         }
     }
@@ -246,6 +251,7 @@ impl State {
         match self.descriptor.kind.as_str() {
             "openai_dot" => Ok(ExternalProviderCodec::Dot),
             "grok_bot" => Ok(ExternalProviderCodec::Grok),
+            "claude_duet" => Ok(ExternalProviderCodec::Duet),
             "muse" => Ok(ExternalProviderCodec::Muse),
             _ => Err(invalid("external provider kind is invalid")),
         }
@@ -300,7 +306,11 @@ impl State {
             }
             previous = n;
         }
-        if codec == ExternalProviderCodec::Dot && !self.runtime_inputs.is_empty() {
+        if matches!(
+            codec,
+            ExternalProviderCodec::Dot | ExternalProviderCodec::Duet
+        ) && !self.runtime_inputs.is_empty()
+        {
             return Err(invalid("Dot cannot recover runtime input"));
         }
         if self.runtime_inputs.len() > 256 {
@@ -422,10 +432,10 @@ impl State {
             "commentary"
         };
         // Core selects the final chat reply by kind and channel. Emit one
-        // canonical item for new Grok and Muse messages, preserving prior event receipts.
+        // canonical item for new Grok, Duet and Muse messages, preserving prior event receipts.
         let payload = if matches!(
             self.codec()?,
-            ExternalProviderCodec::Grok | ExternalProviderCodec::Muse
+            ExternalProviderCodec::Grok | ExternalProviderCodec::Duet | ExternalProviderCodec::Muse
         ) {
             json!({
                 "provider": self.descriptor.kind, "itemId": id, "kind": "agentMessage",
@@ -541,7 +551,9 @@ impl ExternalCommandExecutor {
                 && !(self.recover_external_bot
                     && matches!(
                         saved_codec,
-                        ExternalProviderCodec::Dot | ExternalProviderCodec::Grok
+                        ExternalProviderCodec::Dot
+                            | ExternalProviderCodec::Grok
+                            | ExternalProviderCodec::Duet
                     ))
             {
                 return Err(invalid("external checkpoint provider mismatch"));
@@ -1427,17 +1439,28 @@ mod tests {
 
     #[test]
     fn grok_identity_survives_recovery_and_revocation_without_claiming_remote_termination() {
+        verify_external_identity(ExternalProviderCodec::Grok, "grok_bot", "grok_bot_mcp");
+    }
+    #[test]
+    fn duet_identity_survives_recovery_and_revocation_without_claiming_remote_termination() {
+        verify_external_identity(
+            ExternalProviderCodec::Duet,
+            "claude_duet",
+            "claude_duet_mcp",
+        );
+    }
+    fn verify_external_identity(codec: ExternalProviderCodec, provider: &str, driver: &str) {
         let dir = TestDirectory::new();
-        let mut executor = prepared_codec(dir.path(), ExternalProviderCodec::Grok);
+        let mut executor = prepared_codec(dir.path(), codec);
         let events = executor.poll_events().unwrap();
         assert!(events.iter().any(|e| e.event_type == "session.started"
-            && e.payload["provider"] == "grok_bot"
-            && e.payload["driver"] == "grok_bot_mcp"));
+            && e.payload["provider"] == provider
+            && e.payload["driver"] == driver));
         accept(&mut executor);
         let progress = operation(
             "progress-1",
             "progress",
-            json!({"text":"Synthetic Grok progress"}),
+            json!({"text":"Synthetic progress"}),
         );
         let result = call(
             &mut executor,
@@ -1459,10 +1482,10 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].payload["kind"], "agentMessage");
         assert_eq!(messages[0].payload["channel"], "progress");
-        assert_eq!(messages[0].payload["text"], "Synthetic Grok progress");
+        assert_eq!(messages[0].payload["text"], "Synthetic progress");
         let snapshot = call(&mut recovered, "session.snapshot", json!({}));
-        assert_eq!(snapshot["provider"], "grok_bot");
-        assert_eq!(snapshot["driver"], "grok_bot_mcp");
+        assert_eq!(snapshot["provider"], provider);
+        assert_eq!(snapshot["driver"], driver);
         let state = recovered.state.as_ref().unwrap();
         let mut descriptor = serde_json::to_value(&state.descriptor).unwrap();
         descriptor["kind"] = json!("openai_dot");
@@ -1915,6 +1938,10 @@ mod tests {
     #[test]
     fn dot_assignment_rejections_preserve_exact_existing_text_and_no_effects() {
         assert_assignment_authority_errors(ExternalProviderCodec::Dot, "Dot");
+    }
+    #[test]
+    fn duet_assignment_rejections_name_duet_and_leave_no_receipt_or_event() {
+        assert_assignment_authority_errors(ExternalProviderCodec::Duet, "Claude Duet");
     }
     fn muse_question() -> Value {
         json!({"schema":"paperclip.question_set.v1","questions":[{"id":"environment","prompt":"Which environment?","required":true,"answerMode":"single_select",

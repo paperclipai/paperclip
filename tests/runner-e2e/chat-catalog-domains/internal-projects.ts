@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { expect } from "@playwright/test";
 import { projectPrivacyCases } from "./internal-privacy.js";
 import { repositoryProjectCases } from "./internal-repositories.js";
@@ -89,7 +90,7 @@ function archivedProject(): ChatCatalogCase {
         await ctx.input.evidence(`chat-catalog-archived-history-${kind}.json`, { id: row.id, actualUrl: ctx.input.page.url(), actualHeading: row.name ?? row.title });
       }
       await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" });
-      await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+      await expect(conversationComposer(ctx.input.page)).toBeVisible();
     },
   };
 }

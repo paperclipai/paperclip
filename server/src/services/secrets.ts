@@ -5368,16 +5368,14 @@ function createSecretService(db: Db | DbTransaction) {
 
     list: async (
       companyId: string,
-      options?: { actorTeamIds?: readonly string[]; includeAllTeamSecrets?: boolean },
+      options?: { actorTeamIds?: readonly string[] },
     ) => {
-      const scopeFilter = options?.includeAllTeamSecrets
-        ? or(eq(companySecrets.scope, "company"), eq(companySecrets.scope, "team"))
-        : options?.actorTeamIds && options.actorTeamIds.length > 0
-          ? or(
-              eq(companySecrets.scope, "company"),
-              and(eq(companySecrets.scope, "team"), inArray(companySecrets.ownerTeamId, [...options.actorTeamIds])),
-            )
-          : eq(companySecrets.scope, "company");
+      const scopeFilter = options?.actorTeamIds && options.actorTeamIds.length > 0
+        ? or(
+            eq(companySecrets.scope, "company"),
+            and(eq(companySecrets.scope, "team"), inArray(companySecrets.ownerTeamId, [...options.actorTeamIds])),
+          )
+        : eq(companySecrets.scope, "company");
       const [secretRows, referenceCounts] = await Promise.all([
         db
           .select({

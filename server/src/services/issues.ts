@@ -69,6 +69,7 @@ import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { requestIssueConnectionContentDeletion } from "./tool-access/connections/issue-content-deletion.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { searchWords } from "./search-words.js";
 import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
@@ -6587,6 +6588,7 @@ const issueListSelect = {
   externalConversationState: externalConversationStateSql(),
   conversationAgentId: issues.conversationAgentId,
   conversationUserId: issues.conversationUserId,
+  conversationProjectId: issues.conversationProjectId,
   conversationState: issues.conversationState,
   conversationSessionGeneration: issues.conversationSessionGeneration,
   conversationBoundaryCommentId: issues.conversationBoundaryCommentId,
@@ -10960,14 +10962,14 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
      * a still-open ancestor created by `agentId`. Used to refuse agent
      * delegation cycles: an agent assigning a new child to the agent that
      * created an open ancestor is handing the same work back to its own
-     * delegator (A→B→A hot-potato). One recursive query covers the entire
-     * chain regardless of depth; `UNION` (not `UNION ALL`) deduplicates
-     * revisited rows, so a parent graph corrupted into a loop terminates
-     * instead of recursing forever.
+     * delegator. The supplied company ID, when present, scopes the anchor.
+     * The recursive query stays in that anchor's company at every depth.
+     * `UNION` deduplicates revisited rows so corrupted parent loops terminate.
      */
     findOpenAncestorCreatedByAgent: async (
       parentIssueId: string,
       agentId: string,
+      companyId?: string,
     ): Promise<{
       id: string;
       identifier: string | null;
@@ -10976,16 +10978,18 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       status: string;
     } | null> => {
       const rows = await db.execute(sql`
-        WITH RECURSIVE ancestors(id, parent_id) AS (
-          SELECT id, parent_id FROM issues WHERE id = ${parentIssueId}
+        WITH RECURSIVE ancestors(id, parent_id, company_id) AS (
+          SELECT id, parent_id, company_id FROM issues
+          WHERE id = ${parentIssueId}
+            ${companyId === undefined ? sql.empty() : sql`AND company_id = ${companyId}`}
           UNION
-          SELECT parent.id, parent.parent_id
+          SELECT parent.id, parent.parent_id, parent.company_id
           FROM issues parent
-          JOIN ancestors ON parent.id = ancestors.parent_id
+          JOIN ancestors ON parent.id = ancestors.parent_id AND parent.company_id = ancestors.company_id
         )
         SELECT i.id, i.identifier, i.parent_id, i.created_by_agent_id, i.status
         FROM issues i
-        JOIN ancestors a ON a.id = i.id
+        JOIN ancestors a ON a.id = i.id AND a.company_id = i.company_id
         WHERE i.created_by_agent_id = ${agentId}
           AND i.status NOT IN ('done', 'cancelled')
         LIMIT 1
@@ -12520,10 +12524,12 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
 
     listConversations: async (companyId: string, userId: string) => db.select().from(issues).where(and(
       eq(issues.companyId, companyId), eq(issues.conversationUserId, userId), isNotNull(issues.conversationAgentId),
+      isNull(issues.conversationProjectId),
     )).orderBy(desc(issues.updatedAt), asc(issues.id)),
 
-    getConversation: async (companyId: string, agentId: string, userId: string) => db.select().from(issues).where(and(
+    getConversation: async (companyId: string, agentId: string, userId: string, projectId: string | null = null) => db.select().from(issues).where(and(
       eq(issues.companyId, companyId), eq(issues.conversationAgentId, agentId), eq(issues.conversationUserId, userId),
+      projectId ? eq(issues.conversationProjectId, projectId) : isNull(issues.conversationProjectId),
     )).then((rows) => rows[0] ?? null),
 
     create: async (
@@ -12591,6 +12597,10 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       if (data.assigneeAgentId && data.assigneeUserId) {
         throw unprocessable("Issue can only have one assignee");
       }
+      if (issueData.conversationProjectId && (!issueData.conversationAgentId || !issueData.conversationUserId
+        || issueData.projectId !== issueData.conversationProjectId)) {
+        throw unprocessable("A project conversation needs an agent, a person and the same project");
+      }
       if (issueData.conversationAgentId != null && issueData.scope !== undefined && issueData.scope !== null && issueData.scope !== "chat") {
         throw unprocessable("Conversation issues must have scope 'chat'");
       }
@@ -12648,10 +12658,12 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         await assertParentInCompany(tx, companyId, issueData.parentId);
         await assertExecutionTaskParent(tx as unknown as Db, companyId, issueData.parentId);
         if (issueData.conversationAgentId && issueData.conversationUserId) {
-          const identity = `conversation:${companyId}:${issueData.conversationAgentId}:${issueData.conversationUserId}`;
+          const conversationProjectId = issueData.conversationProjectId ?? null;
+          const identity = `conversation:${companyId}:${issueData.conversationAgentId}:${issueData.conversationUserId}${conversationProjectId ? `:${conversationProjectId}` : ""}`;
           await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${identity}, 0))`);
           const [existing] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId),
-            eq(issues.conversationAgentId, issueData.conversationAgentId), eq(issues.conversationUserId, issueData.conversationUserId)));
+            eq(issues.conversationAgentId, issueData.conversationAgentId), eq(issues.conversationUserId, issueData.conversationUserId),
+            conversationProjectId ? eq(issues.conversationProjectId, conversationProjectId) : isNull(issues.conversationProjectId)));
           if (existing) {
             const [enriched] = await withIssueLabels(tx, [existing]);
             const [withRelations] = await withIssueRelationSummaries(companyId, [enriched], tx);
@@ -12957,6 +12969,9 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           return projectPolicyCached;
         };
 
+        if (issueData.conversationProjectId) {
+          executionWorkspaceSettings = { mode: "agent_default" };
+        }
         if (
           executionWorkspaceSettings == null &&
           executionWorkspaceId == null &&
@@ -12970,7 +12985,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
               ),
             ) as Record<string, unknown> | null;
         }
-        if (!executionWorkspaceId && !projectWorkspaceId && issueData.projectId && workspaceIntent?.selection.kind !== "task_directory") {
+        if (!issueData.conversationProjectId && !executionWorkspaceId && !projectWorkspaceId && issueData.projectId && workspaceIntent?.selection.kind !== "task_directory") {
           const derived = await deriveProjectDefaultWorkspaceBinding(tx, {
             companyId,
             projectId: issueData.projectId,
@@ -13830,6 +13845,8 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         }
         if ((data.assigneeAgentId !== undefined && data.assigneeAgentId !== existing.conversationAgentId)
           || data.assigneeUserId || data.conversationAgentId !== undefined || data.conversationUserId !== undefined
+          || data.conversationProjectId !== undefined
+          || (existing.conversationProjectId && data.projectId !== undefined && data.projectId !== existing.conversationProjectId)
           || data.conversationState !== undefined || data.conversationSessionGeneration !== undefined
           || data.conversationBoundaryCommentId !== undefined || data.status === "done" || data.status === "cancelled") {
           throw unprocessable("Conversation identity is fixed; finish the reply instead of completing or reassigning the conversation");
@@ -17150,6 +17167,100 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       }
 
       return redactIssueComment(comment, currentUserRedactionOptions.enabled);
+    },
+
+    validateExistingBoardUserCommentRetry: (
+      existing: typeof issueComments.$inferSelect,
+      body: string,
+      censorUsernameInLogs: boolean,
+    ) => {
+      const redactedBody = redactCurrentUserText(body, {
+        enabled: censorUsernameInLogs,
+      });
+      if (existing.body !== redactedBody) {
+        throw conflict("Message request ID was already used for different content");
+      }
+      return redactIssueComment(existing, censorUsernameInLogs);
+    },
+
+    prepareFastLockedBoardUserCommentWrite: async (
+      tx: Db,
+      input: {
+        id: string;
+        companyId: string;
+        issueId: string;
+        userId: string;
+        body: string;
+        censorUsernameInLogs: boolean;
+        clientRequestId?: string | null;
+        presentation?: unknown;
+        metadata?: unknown;
+        kvLabels?: Record<string, string>;
+        schemaBlocks?: SchemaBlock[];
+        isConversation: boolean;
+        updateIssueRecency: boolean;
+      },
+    ) => {
+      if ((input.metadata as Record<string, unknown> | null | undefined)?.chatMessage) {
+        throw forbidden("Chat message provenance is server-owned");
+      }
+      const redactedBody = redactCurrentUserText(input.body, {
+        enabled: input.censorUsernameInLogs,
+      });
+      const presentation = issueCommentPresentationSchema
+        .nullable()
+        .parse(input.presentation ?? null);
+      const metadata = issueCommentMetadataSchema
+        .nullable()
+        .parse(input.metadata ?? null);
+      await notifyIssueRecovery(tx, {
+        companyId: input.companyId,
+        issueId: input.issueId,
+      });
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${input.companyId}`);
+      const nowSql = sql`statement_timestamp()`;
+      return {
+        executeInsert: () => {
+          const insertPromise = tx
+            .insert(issueComments)
+            .values({
+              id: input.id,
+              replyToCommentId: null,
+              companyId: input.companyId,
+              issueId: input.issueId,
+              authorAgentId: null,
+              authorUserId: input.userId,
+              onBehalfOfUserId: null,
+              authorType: "user",
+              createdByRunId: null,
+              body: redactedBody,
+              clientRequestId: input.clientRequestId ?? null,
+              presentation,
+              metadata,
+              ...(input.kvLabels !== undefined ? { kvLabels: input.kvLabels } : {}),
+              ...(input.schemaBlocks !== undefined ? { schemaBlocks: input.schemaBlocks } : {}),
+              sourceTrust: null,
+              createdAt: nowSql,
+              updatedAt: nowSql,
+            })
+            .returning()
+            .execute();
+          const recencyPromise = input.updateIssueRecency
+            ? tx
+                .update(issues)
+                .set({
+                  updatedAt: nowSql,
+                  ...(input.isConversation ? { conversationState: "active" } : {}),
+                })
+                .where(eq(issues.id, input.issueId))
+                .execute()
+            : Promise.resolve();
+          return Promise.all([insertPromise, recencyPromise]).then(([[comment]]) => {
+            if (!comment) throw new Error("Failed to create issue comment");
+            return redactIssueComment(comment, input.censorUsernameInLogs);
+          });
+        },
+      };
     },
 
     createAttachment: async (input: {

@@ -214,12 +214,20 @@ export function TaskChatRunnerHeader({
   const waitingLabel = runnerWaitingLabel(props, waitingToStart);
   const agentQueue = agentQueueWaitFor(props);
   const waitingForProvider = props.status === "running" && props.execution?.phase === "waiting_for_provider";
-  const grokPickupWait = waitingForProvider && Boolean(waitAction);
-  const offeredAtMs = grokPickupWait ? Date.parse(props.execution?.lastConfirmedActivityAt ?? "") : NaN;
+  const museOfferHeld = waitingForProvider && props.execution?.cause === "muse_offer_held";
+  const providerPickupWait = waitingForProvider && Boolean(waitAction);
+  const offeredAtMs = providerPickupWait ? Date.parse(props.execution?.lastConfirmedActivityAt ?? "") : NaN;
   const pickupStartedAtMs = Number.isFinite(offeredAtMs) ? offeredAtMs : null;
-  const providerPickupDelayed = useWaitingToStart(pickupStartedAtMs !== null, pickupStartedAtMs);
-  const showWaitAction = !statusContent && !agentQueue &&
-    (providerPickupDelayed || (waitingToStart && waitingLabel === WAITING_TO_START_LABEL));
+  const workingWithAction = props.status === "running" && props.execution?.phase === "working" && Boolean(waitAction);
+  const providerDelayed = useWaitingToStart(
+    (providerPickupWait && !museOfferHeld) || workingWithAction,
+    workingWithAction ? props.startedAtMs : pickupStartedAtMs,
+    workingWithAction ? 60_000 : undefined,
+  );
+  const museConnectionWait = props.status === "queued"
+    && (props.execution?.cause === "muse_receiver_wait" || props.execution?.cause === "muse_stop_wait");
+  const delayedWait = providerDelayed || (waitingToStart && waitingLabel === WAITING_TO_START_LABEL);
+  const showWaitAction = !agentQueue && (museOfferHeld || museConnectionWait || (!statusContent && delayedWait));
   const waitingAction = showWaitAction ? waitAction : null;
   const replySlot = props.agentName ? (
     <AgentReplyReference
@@ -236,7 +244,7 @@ export function TaskChatRunnerHeader({
       {replySlot}
       <div className={cn("flex min-h-6 min-w-0 items-center gap-2 pb-1", !props.agentName && "px-1", waitingAction && "flex-wrap")} data-testid="task-chat-runner-identity-row">
         {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
-        {statusContent ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={grokPickupWait ? pickupStartedAtMs : props.startedAtMs}
+        {(museOfferHeld ? null : statusContent) ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={providerPickupWait ? pickupStartedAtMs : props.startedAtMs}
           finishedAtMs={props.finishedAtMs} continuedAfterSteering={props.continuedAfterSteering}
           waitingLabel={waitingLabel} waitingForProvider={waitingForProvider} />}
         {waitingAction}

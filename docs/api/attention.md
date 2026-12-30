@@ -4,9 +4,13 @@ summary: Personal request routing, close actions, and decision history
 ---
 
 The attention API projects pending requests and operational alerts into an inbox.
-All routes require a board user with access to the company. Task and approval
-privacy checks apply to cards, counts, history, and receipts. Agents cannot use
-these board routes.
+Read endpoints support board users with access to the company as well as
+permitted company agents reading a target user's inbox (defaulting to the
+agent's `onBehalfOfUserId`, or an explicit `userId` authorized by
+`inbox:manage` / `user_inbox_agent_policies`). Task, approval, decision-target,
+join-request, and private-agent privacy checks apply to cards, counts,
+prioritization digests, history, and receipts. All mutation endpoints (`claim`,
+`transfer`, `close`) remain board-only.
 
 ## Read the inbox
 
@@ -14,12 +18,14 @@ these board routes.
 GET /api/companies/{companyId}/attention
 GET /api/companies/{companyId}/attention/summary
 GET /api/companies/{companyId}/attention/tasks
+GET /api/companies/{companyId}/attention/prioritization
 ```
 
 The feed accepts these query parameters:
 
 | Parameter | Meaning |
 | --- | --- |
+| `userId` | Optional target user ID for authorized agents reading a user's inbox. Board callers may only pass their own user ID. |
 | `view` | `mine`, `unassigned`, `company`, `waiting`, `archived`, or `all`. The API default is `all`. |
 | `includeDismissed` | Include personally hidden cards. Default: `false`. |
 | `archived` | Read retained source archives instead of current sources. This differs from personal `view=archived`. |
@@ -52,9 +58,26 @@ Task privacy still applies. Escalation keeps the request pending and its gate cl
 
 `view=mine` also includes receipts when someone else handles the viewer's request.
 Receipts expire after seven days. They do not count as decisions or in the badge.
-Every approval-linked task must remain readable to return an approval receipt.
+Every approval-linked task and decision-target task must remain readable to
+return a receipt.
+
+## Prioritization profile
+
+```text
+GET /api/companies/{companyId}/attention/prioritization
+```
+
+Returns `{ userId, status, profile }` for the target user (board caller, or
+authorized agent via `onBehalfOfUserId` / `?userId=`). `status` reports
+`{ active, experimentalEnabled, decisionModelReady }`. Board callers receive
+their stored learned profile when present. Agent callers never receive the
+unfiltered user-wide profile; instead, they receive a deterministic digest
+(`profileSource: "scoped"`) built solely from behavior events on sources the
+calling agent is permitted to read.
 
 ## Claim or transfer
+
+Board-only.
 
 ```text
 POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim
@@ -78,6 +101,8 @@ their compare-and-set checks. An identical repeated assignment returns
 `attention.transferred` activity.
 
 ## Close a card
+
+Board-only.
 
 ```text
 POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/close
@@ -121,9 +146,11 @@ card leaves the feed after 30 days or when dismissed.
 GET /api/companies/{companyId}/attention/history
 ```
 
-History includes resolved interactions, decisions, and approvals. `scope=mine` shows work handled by or for the caller. `scope=all`
+History includes resolved interactions, decisions, and approvals. Supports
+board callers and authorized agents (`?userId=` optional for agents). `scope=mine`
+shows work handled by or for the target user. `scope=all`
 shows accessible company history. `handledForMe=true` narrows it to work handled
-for the caller. Filters include `search`, `outcome`, `agentId`, `projectId`,
+for the target user. Filters include `search`, `outcome`, `agentId`, `projectId`,
 `since`, `sort=newest|oldest`, `limit` (maximum 100), and `cursor`.
 Withdrawn requests, expired requests, and requests closed with their task have
 separate outcomes. Personal archive and snooze do not record consent.
@@ -135,7 +162,8 @@ GET /api/companies/{companyId}/attention/run-history
 ```
 
 Returns a JSON array of up to 100 failed, timed-out, or provider-held runs
-on tasks the board user can read. Each entry includes `runId`, `agentId`,
+on tasks the caller can read. Supports board callers and authorized agents
+(`?userId=` optional for agents). Each entry includes `runId`, `agentId`,
 `agentName`, `taskId`, `taskTitle`, `identifier`, `recordedAt`, `reason`,
 and `outcome`. Rows are ordered by run creation time, newest first, then by
 run ID descending when times match.
@@ -144,7 +172,7 @@ Omit query parameters for the first page. For the next page, pass the last
 row’s exact `recordedAt` string as `at` and its `runId` as `id`. Keep the
 timestamp’s fractional seconds. The next page starts after that row. A page
 with fewer than 100 rows is the last page. A partial or invalid cursor returns
-HTTP 400. Each company and board user can make up to 60 run-history
+HTTP 400. Each company and caller can make up to 60 run-history
 requests per minute. HTTP 429 includes a `Retry-After` header in seconds.
 
 ## Errors

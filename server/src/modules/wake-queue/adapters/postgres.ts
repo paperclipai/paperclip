@@ -12,6 +12,7 @@ import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wak
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
+import { hasAcknowledgedExternalReplyDecline } from "../../external-agents/index.js";
 import { isVerifiedPreDispatchTaskWaitRun } from "../../../services/heartbeat/run-failure-cause.js";
 import { readRunCancellation } from "../../../services/run-cancellation.js";
 import { withRunRedactionHistory } from "../../../services/run-secret-redaction.js";
@@ -943,6 +944,7 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     issue.assigneeAgentId === run.agentId &&
     !["done", "cancelled"].includes(issue.status);
   if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)) return false;
+  if (run.status === "cancelled" && run.nativeIssueId === issue.id && await hasAcknowledgedExternalReplyDecline(tx, run)) return false;
   // A zero-provider-work pre-dispatch failure whose retry was intentionally
   // suppressed by an active task-level wait (pending response/approval, pause,
   // dependencies, or review) has no work to reconcile and must not overwrite
@@ -1366,6 +1368,7 @@ const issueAdmissionFields = {
   id: issues.id,
   companyId: issues.companyId,
   identifier: issues.identifier,
+  conversationSessionGeneration: issues.conversationSessionGeneration,
   conversationBoundaryCommentId: issues.conversationBoundaryCommentId,
   conversationAgentId: issues.conversationAgentId,
   conversationUserId: issues.conversationUserId,
@@ -1452,6 +1455,43 @@ export function createPostgresIssueWakeAdmission(db: Db) {
             async readBlocker({ commentId, requestedByActorType, requestedByActorId }) {
               const issue = lockedIssue;
               const userComment = requestedByActorType === "user" ? commentId : null;
+              const preserveWorkspace = Boolean(userComment && issue?.executionWorkspaceId);
+              if (!preserveWorkspace) {
+                const [[resetComment], [recovery], ownershipBlocker] = await Promise.all([
+                  isConversation(issue) && userComment && requestedByActorId
+                    ? tx.select({ body: issueComments.body }).from(issueComments).where(and(
+                        eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+                        eq(issueComments.id, userComment), eq(issueComments.authorUserId, requestedByActorId),
+                        eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId),
+                      )).limit(1)
+                    : Promise.resolve([]),
+                  tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+                    .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId))).limit(1),
+                  getExecutionOwnershipBlocker(tx as unknown as Db, companyId, issueId),
+                ]);
+                const verifiedReset = Boolean(resetComment && isConversationReset(resetComment.body));
+                if (!recovery) {
+                  const fastResult = {
+                    blocker: verifiedReset && isConversation(issue) ? null : ownershipBlocker,
+                    verifiedReset,
+                  };
+                  Object.defineProperty(fastResult, "hasAnyRecoveryAction", {
+                    value: false,
+                    enumerable: false,
+                  });
+                  return fastResult;
+                }
+                const blocker = await getExecutionBlocker(tx as unknown as Db, companyId, issueId, {
+                  conversationResetCommentId: verifiedReset ? userComment : null,
+                  lockedIssue: issue ?? undefined,
+                });
+                const fullResult = { blocker, verifiedReset };
+                Object.defineProperty(fullResult, "hasAnyRecoveryAction", {
+                  value: true,
+                  enumerable: false,
+                });
+                return fullResult;
+              }
               const [resetComment] = isConversation(issue) && userComment && requestedByActorId
                 ? await tx.select({ body: issueComments.body }).from(issueComments).where(and(
                     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
@@ -1460,19 +1500,9 @@ export function createPostgresIssueWakeAdmission(db: Db) {
                   )).limit(1)
                 : [];
               const verifiedReset = Boolean(resetComment && isConversationReset(resetComment.body));
-              const preserveWorkspace = userComment && issue?.executionWorkspaceId;
-              if (preserveWorkspace) await preserveTaskRemoteWorkspaceWriter(tx as unknown as Db, companyId, issueId);
-              if (!preserveWorkspace && issue?.conversationAgentId === null) {
-                const [recovery] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
-                  .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId))).limit(1);
-                if (!recovery) return {
-                  blocker: await getExecutionOwnershipBlocker(tx as unknown as Db, companyId, issueId),
-                  verifiedReset,
-                };
-              }
+              await preserveTaskRemoteWorkspaceWriter(tx as unknown as Db, companyId, issueId);
               const blocker = await getExecutionBlocker(tx as unknown as Db, companyId, issueId, {
                 conversationResetCommentId: verifiedReset ? userComment : null,
-                lockedIssue: preserveWorkspace ? undefined : issue ?? undefined,
               });
               return { blocker, verifiedReset };
             },

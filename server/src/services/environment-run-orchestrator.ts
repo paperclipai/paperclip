@@ -442,18 +442,47 @@ export function environmentRunOrchestrator(
     /** Return `activityLogPromise` instead of awaiting it so callers can overlap it with `realizeForRun`. */
     deferActivityLog?: boolean;
   }): Promise<EnvironmentAcquisitionResult> {
-    // Step 1: Resolve environment
-    const selectedEnvironment = await measureRunPhase("environment.acquire.resolve_environment", () => resolveEnvironment({
-      companyId: input.companyId,
-      selectedEnvironmentId: input.selectedEnvironmentId,
-      localEnvironmentId: input.localEnvironmentId,
-    }));
-
-    // Enforce team/subject environment access control (agent ∩ responsibleUser).
-    await environmentsSvc.assertActorAccess(input.companyId, selectedEnvironment.id, {
-      agentId: input.agentId,
-      responsibleUserId: input.actingUserId ?? null,
-    });
+    // Step 1: Resolve environment and overlap actor access check when a concrete
+    // non-local environment ID is already specified. Check resolveEnvironment's
+    // outcome first so not-found/inactive/company-mismatch error precedence is preserved.
+    const canOverlapActorAccess = Boolean(
+      input.selectedEnvironmentId && input.selectedEnvironmentId !== input.localEnvironmentId,
+    );
+    let selectedEnvironment: Environment;
+    if (canOverlapActorAccess) {
+      const [resolvedResult, accessResult] = await Promise.allSettled([
+        measureRunPhase("environment.acquire.resolve_environment", () => resolveEnvironment({
+          companyId: input.companyId,
+          selectedEnvironmentId: input.selectedEnvironmentId,
+          localEnvironmentId: input.localEnvironmentId,
+        })),
+        environmentsSvc.assertActorAccess(input.companyId, input.selectedEnvironmentId!, {
+          agentId: input.agentId,
+          responsibleUserId: input.actingUserId ?? null,
+        }),
+      ]);
+      if (resolvedResult.status === "rejected") throw resolvedResult.reason;
+      selectedEnvironment = resolvedResult.value;
+      if (selectedEnvironment.id === input.selectedEnvironmentId) {
+        if (accessResult.status === "rejected") throw accessResult.reason;
+      } else {
+        await environmentsSvc.assertActorAccess(input.companyId, selectedEnvironment.id, {
+          agentId: input.agentId,
+          responsibleUserId: input.actingUserId ?? null,
+        });
+      }
+    } else {
+      selectedEnvironment = await measureRunPhase("environment.acquire.resolve_environment", () => resolveEnvironment({
+        companyId: input.companyId,
+        selectedEnvironmentId: input.selectedEnvironmentId,
+        localEnvironmentId: input.localEnvironmentId,
+      }));
+      // Enforce team/subject environment access control (agent ∩ responsibleUser).
+      await environmentsSvc.assertActorAccess(input.companyId, selectedEnvironment.id, {
+        agentId: input.agentId,
+        responsibleUserId: input.actingUserId ?? null,
+      });
+    }
 
     // The remote-sandbox warm default needs a provider that keeps reusable
     // leases. Probe it only for a run the default can apply to; every other

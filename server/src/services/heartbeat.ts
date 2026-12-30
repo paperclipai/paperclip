@@ -49,9 +49,9 @@ import { createHeartbeatAgentStatus } from "./heartbeat/agent-status.js";
 import { heartbeatExternalProvider, nativeRuntimeHasInstructionFilesystem } from "./heartbeat/external-provider.js";
 import { recordLegacyPreparationSettlement, recordLegacyProcessSettlement, recoverLegacyProcessSettlement } from "./heartbeat/legacy-process-settlement.js";
 import { hasStoppedLocalProcessTree, legacyAdapterNeedsLocalProcessSettlement } from "./heartbeat/process-settlement.js";
-import { dotRunnerBroker } from "./dot-runner-broker.js";
 import { attemptClass, readRunInputClass } from "./heartbeat/run-history.js";
 import { recordRunHistory, withRunExecutionTiming, measureRunPhase, measureWorkspaceSyncPhase, isWorkspaceSyncDetailPhase, drainRunPreparationPhases } from "./execution-preparation-timing.js";
+import { canStartNewExternalBotWork } from "./heartbeat/external-bot-admission.js";
 import { createHeartbeatPreparationTiming } from "./heartbeat/preparation-timing.js";
 import { beginRunStartupStages, endRunStartup, finishRunStartupStages, setRunStartupSessionResumed } from "./run-startup-stage.js";
 import { createHeartbeatInstructionCopyRelease, createHeartbeatInstructionWorkingCopy } from "./heartbeat/instruction-working-copy.js";
@@ -61,6 +61,15 @@ import { prepareHeartbeatRuntimeServiceIntents, startHeartbeatRuntimeServices, r
 import { bindHeartbeatRunnerHomeMode, buildHeartbeatWorkspaceConfiguration, prepareHeartbeatExecutionConfiguration } from "./heartbeat/execution-configuration.js";
 import { prefetchHeartbeatWarmExecutionConfiguration, type WarmPrepareSpeculation } from "./heartbeat/warm-prepare-speculation.js";
 import { defaultWarmTurnPrepareCache, type WarmTurnEarlyFingerprintPrefetch } from "./heartbeat/warm-turn-prepare-cache.js";
+import {
+  buildWarmEnvironmentSelectionPreload,
+  buildWarmSessionPreload,
+  buildWarmTaskContextPreload,
+  computeRunIdentityMessageIds,
+  createDeferredPreWorkspaceWriteBuffer,
+  maybeExecuteWarmAttemptWave2,
+  resolveEarlySshAuthWithWave1,
+} from "./heartbeat/warm-attempt-preload.js";
 import {
   createAgentPrewarmCoordinator,
   type AgentPrewarmCoordinator,
@@ -304,6 +313,7 @@ import {
 } from "./chat-completion-delivery.js";
 import {
   createClaimedRunPrefetchCache,
+  createWarmAttemptWave1Loaders,
   executePostCheckoutPreparationWave,
   loadInitialRunAttempt,
   loadPostCheckoutWorkspaceReads,
@@ -321,7 +331,8 @@ import {
   NativeWorkspaceFinalizationOwnershipLostError,
 } from "./native-runtime/native-workspace-finalization-ownership.js";
 
-import { reserveRunBudget } from "./budget-reservations.js";
+import { isRunCancellationRefusal, reserveRunBudget } from "./budget-reservations.js";
+import { readRunCancellation } from "./run-cancellation.js";
 import { accountRunCost, createCostAccountingReconciler } from "./run-cost-accounting.js";
 
 import { toolActionDeliveryService } from "./tool-action-delivery.js";
@@ -856,8 +867,18 @@ export type HeartbeatEnvironmentRuntime = ReturnType<
 export interface HeartbeatServiceOptions {
   /** This server's run-start hand-over; defaults to the process's registered one. */
   runStartHandover?: Pick<RunStartHandover, "isYielding" | "refreshIfStale">;
+  /** Test seam invoked at the start of executeRunAttempt with attemptStartedAtMs, before prepare_before_environment begins. */
+  onExecuteRunAttemptStart?: (input: {
+    runId: string;
+    attemptStartedAtMs: number;
+    holdAsActiveExecution: (until: Promise<void>) => Promise<"stop_before_prepare">;
+  }) => Promise<"stop_before_prepare" | void> | "stop_before_prepare" | void;
   /** Test seam before the atomic native runtime handoff. */
   beforeNativeRuntimeSelection?: (runId: string) => Promise<void>;
+  /** Test seam invoked when executeRunAttempt enters prepare_before_environment. */
+  onRunAttemptStarted?: (input: { runId: string; attemptStartedAtMs: number }) => void;
+  /** Test seam invoked at the end of prepare_before_environment right before environment.acquire. */
+  onBeforeEnvironmentAcquire?: (input: { runId: string; environmentAcquireStartedAtMs: number }) => void;
   /** Test seam immediately before the durable chat-control admission check. */
   beforeChatControlRecoveryCheck?: (input: {
     runId: string;
@@ -1404,13 +1425,7 @@ export function heartbeatService(
     onClaimedRunPrefetch: (claimedRun, claimedAgent) => {
       claimedRunPrefetchCache.capture(claimedRun, claimedAgent);
     },
-    canStartNewExternalBotWork: async agent => {
-      if (agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== "grok_bot") return true;
-      const aiConnection = aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection);
-      if (aiConnection.success && aiConnection.data.mode === "router") return true;
-      return dotRunnerBroker(db).canStartNewWork(agent.companyId, agent.id,
-        readNonEmptyString(agent.adapterConfig.externalBindingId) ?? "");
-    },
+    canStartNewExternalBotWork: (agent, runId) => canStartNewExternalBotWork(db, agent, runId),
     applyWakeQueuePostCommitEffects,
     setRunStatusFromLive,
     setWakeupStatus,
@@ -2069,12 +2084,31 @@ export function heartbeatService(
       onNativeExecutionLeaseAcquired?: () => Promise<void> },
   ) {
     const attemptStartedAtMs = Date.now();
+    if (options.onExecuteRunAttemptStart) {
+      const directive = await options.onExecuteRunAttemptStart({
+        runId,
+        attemptStartedAtMs,
+        holdAsActiveExecution: async (until) => {
+          activeRunExecutions.add(runId);
+          try {
+            await until;
+          } finally {
+            activeRunExecutions.delete(runId);
+          }
+          return "stop_before_prepare";
+        },
+      });
+      if (directive === "stop_before_prepare") return;
+    }
+    options.onRunAttemptStarted?.({ runId, attemptStartedAtMs });
     const timePreparation = createHeartbeatPreparationTiming(runId);
     let attestedQuestionResponseAtMs: number | null = null;
     let legacyAdapterEntered = false;
     let legacyLocalAdapterEntered = false;
     let legacyPreparationFailedBeforeDispatch = false;
     let persistUsageCaptureFailure: (() => Promise<void>) | undefined;
+    let earlyWarmFingerprintPrefetch = null as WarmTurnEarlyFingerprintPrefetch | null;
+    let wave1InstanceSettingsPromise: ReturnType<typeof instanceSettings.get> | null = null;
     const initialAttempt = await loadInitialRunAttempt({
       db,
       runId,
@@ -2095,8 +2129,30 @@ export function heartbeatService(
       },
       getRun,
       timeInitialWave: (work) => timePreparation("agent_read", work),
+      buildWarmWave1Loaders: createWarmAttemptWave1Loaders({
+        db,
+        runId,
+        timeIssueContext: (work) => timePreparation("issue_context", work),
+        timeRuntimeState: (work) => timePreparation("runtime_state", work),
+        getIssueExecutionContext,
+        ensureRuntimeState,
+        getTaskSession,
+        getEnvironmentById: (id) => environmentsSvc.getById(id),
+        ensureLocalEnvironment: () => environmentsSvc.ensureLocalEnvironment(),
+        loadInstanceSettings: () => instanceSettings.get(),
+        onSettingsPrefetched: (promise) => {
+          wave1InstanceSettingsPromise = promise;
+        },
+        onEarlyFingerprintPrefetch: (prefetch) => {
+          earlyWarmFingerprintPrefetch = prefetch;
+        },
+        getEarlyFingerprintPrefetch: () => earlyWarmFingerprintPrefetch,
+      }),
     });
-    if (initialAttempt.status !== "ready") return;
+    if (initialAttempt.status !== "ready") {
+      await earlyWarmFingerprintPrefetch?.drain();
+      return;
+    }
     let run = initialAttempt.run;
     if (run.status !== "queued" && run.status !== "running") return;
 
@@ -2313,7 +2369,7 @@ export function heartbeatService(
       | undefined;
     let managedAiRuntime: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
     let cloudTrialRuntimeCleanup: (() => Promise<void>) | undefined;
-    let earlyWarmFingerprintPrefetch: WarmTurnEarlyFingerprintPrefetch | null = null;
+    let releaseActiveWave2Lock: (() => Promise<void>) | null = null;
     let providerTraceCapture: Awaited<
       ReturnType<typeof traceStore.prepare>
     > | null = null;
@@ -2325,6 +2381,7 @@ export function heartbeatService(
       const dispatchIssueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
       const resumingAdmittedConversationTurn = !!runOptions.nativeLeaseOwner
         && typeof run.contextSnapshot?.conversationSessionGeneration === "number";
+      const wave1 = initialAttempt.prefetchedWave1;
       const [loadedAgent, conversationIdentity] = await Promise.all([
         initialAttempt.prefetchedAgent
           ? Promise.resolve(initialAttempt.prefetchedAgent)
@@ -2336,6 +2393,7 @@ export function heartbeatService(
             : Promise.resolve(null),
       ]);
       if (!loadedAgent) {
+        await earlyWarmFingerprintPrefetch?.drain();
         await setRunStatus(runId, "failed", {
           error: "Agent not found",
           errorCode: "agent_not_found",
@@ -2361,11 +2419,16 @@ export function heartbeatService(
       if (await deferRunForProviderLimit(run, agent, {
         resumingAdmittedRun: !!runOptions.nativeLeaseOwner,
         conversation: isConversation(conversationIdentity),
-      })) return;
+        preloadedHasLimitEvidence: wave1?.sidecar.hasProviderLimitEvidence,
+      })) {
+        await earlyWarmFingerprintPrefetch?.drain();
+        return;
+      }
       if (needsChatCompletionPreparation(run)) {
         run = await timePreparation("chat_completion", () => prepareChatCompletionTurn(db, run));
       }
       if (chatCompletionAlreadyReported(run)) {
+        await earlyWarmFingerprintPrefetch?.drain();
         // An earlier reply in this conversation already reported each completion.
         await setRunStatus(run.id, "succeeded", { finishedAt: new Date(), resultJson: { chatCompletionAlreadyReported: true }, issueCommentStatus: "not_applicable" });
         await setWakeupStatus(run.wakeupRequestId, "completed", { finishedAt: new Date() });
@@ -2373,12 +2436,33 @@ export function heartbeatService(
         await finalizeAgentStatus(agent.id, "succeeded");
         return;
       }
-      const skipNonConversationPrepare = conversationIdentity !== null && !isConversation(conversationIdentity);
-      const preparedConversation = skipNonConversationPrepare
-        ? { context: { ...(run.contextSnapshot ?? {}) }, reset: false, conversation: false }
-        : await timePreparation("conversation", () => prepareConversationTurn(db, run));
+
+      const { wave2, preparedConversation } = await maybeExecuteWarmAttemptWave2({
+        db,
+        run,
+        agent,
+        conversationIdentity,
+        wave1,
+        nativeRestartRecovery: Boolean(runOptions.nativeRestartRecovery),
+        nativeLeaseOwner: Boolean(runOptions.nativeLeaseOwner),
+        wave1InstanceSettingsPromise,
+        instanceSettings,
+        executionWorkspacesSvc,
+        resolveResponsibleUserIdForRun,
+        shouldAutoCheckoutIssueForWake,
+        findExecutionWorkspaceHolder,
+        timePreparation,
+      });
+      releaseActiveWave2Lock = async () => {
+        const held = wave2?.prewarmedWorkspaceSourceLock ?? null;
+        if (wave2) wave2.prewarmedWorkspaceSourceLock = null;
+        if (held) await held.release().catch(() => {});
+      };
+
       run = { ...run, contextSnapshot: preparedConversation.context };
       if (preparedConversation.reset) {
+        await releaseActiveWave2Lock();
+        await earlyWarmFingerprintPrefetch?.drain();
         const contextSnapshot = { ...preparedConversation.context, conversationReset: true };
         await setRunStatus(run.id, "succeeded", { finishedAt: new Date(), contextSnapshot, resultJson: { conversationReset: true }, issueCommentStatus: "not_applicable" });
         await setWakeupStatus(run.wakeupRequestId, "completed", { finishedAt: new Date() });
@@ -2414,7 +2498,17 @@ export function heartbeatService(
                     nativeReview: Boolean(readNativeReviewAssignmentContext(context)),
                   }),
                 ),
-                readReadiness: () => readFreshWorkspaceReadiness(db, run),
+                readReadiness: () =>
+                  wave2 &&
+                  wave1 &&
+                  issueId === wave1.hintedIssueId &&
+                  !wave1.sidecar.hasExplicitFreshRecoveryAction &&
+                  run.runnerProfileJson?.nativeExecutionInput === undefined &&
+                  !context.freshContinuationIsolation &&
+                  !context.explicitUserContinuation &&
+                  typeof context.taskRetryRequestId !== "string"
+                    ? Promise.resolve(null)
+                    : readFreshWorkspaceReadiness(db, run),
                 applyPendingSelection: () =>
                   executionWorkspacesSvc.applyPendingTaskWorkspaceSelection({
                     companyId: agent.companyId,
@@ -2434,6 +2528,9 @@ export function heartbeatService(
                     issueId: issueId!,
                     runId: run.id,
                   }),
+                ...(wave2 && wave1 && issueId === wave1.hintedIssueId
+                  ? { preloadedIssueProbe: wave1.issueContext }
+                  : {}),
               });
               if (selectionChanged) {
                 delete context.resumeSessionParams;
@@ -2443,21 +2540,51 @@ export function heartbeatService(
               return readiness;
             }),
           loadIssueContext: () =>
-            issueId
-              ? timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId))
-              : Promise.resolve(null),
+            wave2 && wave1 && issueId === wave1.hintedIssueId && !context.workspaceSelectionChanged
+              ? Promise.resolve(
+                  wave2.adoptedIssue && wave1.issueContext
+                    ? mergeCheckedOutIssueIntoExecutionContext(wave1.issueContext, wave2.adoptedIssue)
+                    : wave2.adoptedCheckout && wave1.issueContext
+                      ? {
+                          ...wave1.issueContext,
+                          status: "in_progress" as const,
+                          conversationState: "active" as const,
+                          checkoutRunId: run.id,
+                          executionRunId: run.id,
+                        }
+                      : wave1.issueContext,
+                )
+              : issueId
+                ? timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId))
+                : Promise.resolve(null),
           loadDependencyReadiness: () =>
             issueId
-              ? timePreparation("dependency_readiness", () => issuesSvc
-                  .listDependencyReadiness(agent.companyId, [issueId])
-                  .then((rows) => rows.get(issueId) ?? null))
+              ? timePreparation("dependency_readiness", () =>
+                  wave2 && wave1 && issueId === wave1.hintedIssueId && !wave1.sidecar.hasDependencyCandidates
+                    ? Promise.resolve({
+                        issueId,
+                        blockerIssueIds: [],
+                        unresolvedBlockerIssueIds: [],
+                        pendingFinalizeBlockerIssueIds: [],
+                        unresolvedBlockerCount: 0,
+                        allBlockersDone: true,
+                        isDependencyReady: true,
+                      })
+                    : issuesSvc.listDependencyReadiness(agent.companyId, [issueId]).then((rows) => rows.get(issueId) ?? null),
+                )
               : Promise.resolve(null),
           loadExperimentalSettings: () =>
-            timePreparation("instance_settings", () => instanceSettings.getExperimental()),
+            timePreparation("instance_settings", () =>
+              wave2
+                ? Promise.resolve(wave2.resolvedInstanceSettings.experimental)
+                : instanceSettings.getExperimental(),
+            ),
           loadTaskSession: () =>
-            taskKey
-              ? getTaskSession(agent.companyId, agent.id, agent.adapterType, taskKey)
-              : Promise.resolve(null),
+            wave2 && wave1 && taskKey === wave1.hintedTaskKey
+              ? Promise.resolve(wave1.taskSession)
+              : taskKey
+                ? getTaskSession(agent.companyId, agent.id, agent.adapterType, taskKey)
+                : Promise.resolve(null),
           shouldRefetchIssueContext: () => Boolean(issueId && context.workspaceSelectionChanged === true),
         });
       const canOverlapRuntimeAndWorkspaceWave =
@@ -2467,7 +2594,19 @@ export function heartbeatService(
       let runtime: Awaited<ReturnType<typeof ensureRuntimeState>>;
       let wakeupActionIsFailedRunRetry: boolean;
       let prefetchedWorkspaceWave: Awaited<ReturnType<typeof runWorkspaceAndContextWave>> | undefined;
-      if (canOverlapRuntimeAndWorkspaceWave) {
+      if (wave2 && wave1) {
+        delete context[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY];
+        delete context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY];
+        runtime = wave1.runtimeState;
+        wakeupActionIsFailedRunRetry = false;
+        prefetchedWorkspaceWave = await runWorkspaceAndContextWave();
+        if (context.workspaceSelectionChanged) {
+          wave2.hasBoundWorkspace = false;
+          wave2.boundWorkspace = null;
+          wave2.projectContextLoaded = false;
+          await releaseActiveWave2Lock();
+        }
+      } else if (canOverlapRuntimeAndWorkspaceWave) {
         delete context[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY];
         delete context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY];
         const [runtimeResult, workspaceWaveResult] = await Promise.allSettled([
@@ -2651,8 +2790,12 @@ export function heartbeatService(
       const providerApiPlacement = resolveProviderApiPlacement({ run, agent });
       const externalProvider = heartbeatExternalProvider({ run, agent }) ?? providerApiPlacement?.provider;
       const contextProjectId = readNonEmptyString(context.projectId);
-      const loadProjectContext = async (projectId: string | null | undefined) => projectId
-        ? await timePreparation("project_context", () => retryIdempotentDatabaseOperation(() => db
+      const loadProjectContext = async (projectId: string | null | undefined) => {
+        if (!projectId) return null;
+        if (wave2?.projectContextLoaded && wave2.projectContextValue?.id === projectId) {
+          return wave2.projectContextValue;
+        }
+        return timePreparation("project_context", () => retryIdempotentDatabaseOperation(() => db
             .select({
               id: projects.id,
               executionWorkspacePolicy: projects.executionWorkspacePolicy,
@@ -2679,10 +2822,19 @@ export function heartbeatService(
                 eq(projects.companyId, agent.companyId),
               ),
             )
-            .then((rows) => rows[0] ?? null)))
-        : null;
+            .then((rows) => rows[0] ?? null)));
+      };
       const savedRouterInput = parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput);
       const routerHasPersistedInput = Object.keys(savedRouterInput).length > 0;
+      const resolveEarlySshAuthCached = (lowTrustIssueEnvironmentId: string | null) =>
+        resolveEarlySshAuthWithWave1({
+          agentDefaultEnvironmentId: agent.defaultEnvironmentId,
+          lowTrustIssueEnvironmentId,
+          wave1,
+          wave2,
+          environmentsSvc,
+          instanceSettings,
+        });
       const readPostCheckoutWorkspaceScope = (scope: {
         taskProjectId: string | null;
         executionWorkspaceId: string | null | undefined;
@@ -2697,6 +2849,20 @@ export function heartbeatService(
           timeWorkspaceContext: (work) => timePreparation("workspace_context", work),
           getStoredExecutionWorkspace: (companyId, id) => executionWorkspacesSvc.getStoredById(companyId, id),
           loadProjectContext,
+          hasPreloadedWorkspaceSelection: Boolean(issueContext && issueContext.id === issueId),
+          preloadedWorkspaceSelection: issueContext?.workspaceSelection,
+          preloadedBoundWorkspacePromise:
+            wave2?.hasBoundWorkspace && wave2.boundWorkspace?.id === scope.executionWorkspaceId
+              ? Promise.resolve(wave2.boundWorkspace)
+              : wave2?.hasBoundWorkspace && wave2.boundWorkspace === null && scope.executionWorkspaceId === wave1?.issueContext?.executionWorkspaceId
+                ? Promise.resolve(null)
+                : undefined,
+          preloadedProjectContextPromise:
+            wave2?.projectContextLoaded &&
+            ((scope.taskProjectId === null && wave2.projectContextValue === null) ||
+              (scope.taskProjectId !== null && wave2.projectContextValue?.id === scope.taskProjectId))
+              ? Promise.resolve(wave2.projectContextValue)
+              : undefined,
         });
       let checkoutOverlappedPrefetch: ReturnType<typeof startReadOnlyPostCheckoutPrefetch<
         Awaited<ReturnType<typeof getRoutineEnvForExecutionIssue>>,
@@ -2708,28 +2874,32 @@ export function heartbeatService(
       // Zero DB work when no fresh candidate exists or when the effective
       // environment is inherited (not yet known before `selectHeartbeatEnvironment`);
       // consumers verify exact key/environment match and fall back fail-closed.
-      if (issueId && issueContext && issueContext.workMode !== "skill_test") {
+      if (!earlyWarmFingerprintPrefetch && issueId && issueContext && issueContext.workMode !== "skill_test") {
         const earlyTaskEnvId =
           parseIssueExecutionWorkspaceSettings(issueContext.executionWorkspaceSettings, {
             includeEnvironmentId: true,
           })?.environmentId ?? null;
-        const earlySelectedEnvironmentId = earlyTaskEnvId ?? agent.defaultEnvironmentId ?? null;
-        if (earlySelectedEnvironmentId !== null) {
-          const earlyDerivedCommentId = deriveCommentId(context);
-          const earlyWakeCommentIds = [
-            ...new Set([
-              ...extractWakeCommentIds(context),
-              ...(earlyDerivedCommentId ? [earlyDerivedCommentId] : []),
-            ]),
-          ];
-          earlyWarmFingerprintPrefetch = defaultWarmTurnPrepareCache.startEarlyFingerprintPrefetch(db, {
-            key: { companyId: agent.companyId, agentId: agent.id, issueId },
-            selectedEnvironmentId: earlySelectedEnvironmentId,
-            wakeCommentIds: earlyWakeCommentIds,
-          });
-        }
+        const earlySelectedEnvironmentId = earlyTaskEnvId ?? agent.defaultEnvironmentId ?? undefined;
+        const earlyDerivedCommentId = deriveCommentId(context);
+        const earlyWakeCommentIds = [
+          ...new Set([
+            ...extractWakeCommentIds(context),
+            ...(earlyDerivedCommentId ? [earlyDerivedCommentId] : []),
+          ]),
+        ];
+        earlyWarmFingerprintPrefetch = defaultWarmTurnPrepareCache.startEarlyFingerprintPrefetch(db, {
+          key: { companyId: agent.companyId, agentId: agent.id, issueId },
+          selectedEnvironmentId: earlySelectedEnvironmentId,
+          wakeCommentIds: earlyWakeCommentIds,
+        });
+      }
+      const alreadyAdoptedCheckoutInWave2 =
+        Boolean(wave2?.adoptedCheckout || wave2?.adoptedIssue) && !context.workspaceSelectionChanged;
+      if (alreadyAdoptedCheckoutInWave2) {
+        context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
       }
       if (
+        !alreadyAdoptedCheckoutInWave2 &&
         issueId &&
         issueContext &&
         !isResolvedInteractionContinuationWakeContext(context) &&
@@ -2903,12 +3073,33 @@ export function heartbeatService(
         applyPlanWakeBeforeIdentity: applyPlanWakeDecisionToContext,
         waitForPlanWakeBeforeIdentity: acceptedPlanContinuationWake,
         loadIdentity: async (resolvedRoutineEnv) => {
+          const actualMessageIds = computeRunIdentityMessageIds(
+            run,
+            context,
+            wakeCommentId,
+            isFailedChatRunRetry,
+          );
+          if (
+            wave2?.identityResult &&
+            !acceptedPlanContinuationWake &&
+            !resolvedRoutineEnv?.routineId &&
+            actualMessageIds.length === wave2.identityMessageIds.length &&
+            actualMessageIds.every((id, idx) => id === wave2.identityMessageIds[idx])
+          ) {
+            return wave2.identityResult;
+          }
           const resolvedResponsibleUserId = await timePreparation("responsible_user", () =>
             resolveResponsibleUserIdForRun({
               run,
               contextSnapshot: context,
               issueContext,
               routineEnvContext: resolvedRoutineEnv,
+              ...(wave1
+                ? {
+                    preloadedWakeupRequest: wave1.sidecar.wakeupRequest,
+                    preloadedWakeComments: wave1.wakeComments,
+                  }
+                : {}),
             }),
           );
           return timePreparation("run_identity", () =>
@@ -2918,18 +3109,7 @@ export function heartbeatService(
               responsibleUserId: resolvedResponsibleUserId,
               interactionId: readNonEmptyString(context.interactionId),
               issueId,
-              messageIds:
-                (run.retryOfRunId || context.retryOfRunId) && !isFailedChatRunRetry
-                  ? []
-                  : queuedCommentIdsFromRunContext(context).length
-                    ? queuedCommentIdsFromRunContext(context)
-                    : Array.isArray(context.wakeCommentIds)
-                      ? context.wakeCommentIds.filter(
-                          (id): id is string => typeof id === "string",
-                        )
-                      : wakeCommentId
-                        ? [wakeCommentId]
-                        : [],
+              messageIds: actualMessageIds,
               parentContextId:
                 run.retryOfRunId || context.retryOfRunId
                   ? null
@@ -3024,6 +3204,9 @@ export function heartbeatService(
                       executionPolicy: issueContext.executionPolicy,
                     }
                   : null,
+                ...(run.status === "running"
+                  ? { preloadedRunningContextSnapshot: run.contextSnapshot ?? {} }
+                  : {}),
               }),
             ),
           ]);
@@ -3041,12 +3224,7 @@ export function heartbeatService(
         loadEarlySshAuth: !routerHasPersistedInput && !taskEnvironmentId
           ? () =>
               reusableCheckoutPrefetch?.earlySshAuthPromise ??
-              retryIdempotentDatabaseOperation(() => resolveSshAuthenticationBeforeRouting({
-                agentDefaultEnvironmentId: agent.defaultEnvironmentId,
-                lowTrustIssueEnvironmentId: null,
-                environmentsSvc,
-                instanceSettings,
-              }))
+              retryIdempotentDatabaseOperation(() => resolveEarlySshAuthCached(null))
           : undefined,
       });
       const {
@@ -3230,7 +3408,7 @@ export function heartbeatService(
             : null) ??
           readNonEmptyString(explicitResumeSessionParams?.sessionId),
       );
-      const resolvedExecutionWorkspaceMode = resolveExecutionWorkspaceMode({
+      const resolvedExecutionWorkspaceMode = issueContext?.conversationProjectId ? "agent_default" as const : resolveExecutionWorkspaceMode({
         projectPolicy: projectExecutionWorkspacePolicy,
         issueSettings: issueExecutionWorkspaceSettings,
         legacyUseProjectWorkspace:
@@ -3263,37 +3441,22 @@ export function heartbeatService(
         return { requestedExecutionWorkspaceMode, issueRef };
       };
       let { requestedExecutionWorkspaceMode, issueRef } = workspaceInputs();
-      const storedLedgerScope = parseObject(parseObject(run.usageJson).ledgerScope);
-      const persistLedgerScope = async () => {
-        const updateIssueResponsibleUserPromise =
-          shouldPersistIssueResponsibleUser && issueContext && responsibleUserId
-            ? db
-                .update(issues)
-                .set({ responsibleUserId, updatedAt: new Date() })
-                .where(
-                  and(
-                    eq(issues.companyId, agent.companyId),
-                    eq(issues.id, issueContext.id),
-                    isNull(issues.responsibleUserId),
-                  ),
-                )
-            : Promise.resolve(undefined);
-        const [scopeResult, responsibleUserResult] = await Promise.allSettled([
-          (async () => {
-            const scope = Object.keys(storedLedgerScope).length > 0
-              ? storedLedgerScope
-              : await resolveLedgerScopeForRun(db, agent.companyId, run);
-            await db.update(heartbeatRuns).set({
-              usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ ledgerScope: scope })}::jsonb`,
-            }).where(eq(heartbeatRuns.id, run.id));
-            return scope;
-          })(),
-          updateIssueResponsibleUserPromise,
-        ]);
-        if (responsibleUserResult.status === "rejected") throw responsibleUserResult.reason;
-        if (scopeResult.status === "rejected") throw scopeResult.reason;
-        return scopeResult.value;
-      };
+      const deferredPreWorkspaceWrites = createDeferredPreWorkspaceWriteBuffer({
+        db,
+        run,
+        companyId: agent.companyId,
+        context,
+        storedLedgerScope: parseObject(parseObject(run.usageJson).ledgerScope),
+        resolveLedgerScopeFromDb: () => resolveLedgerScopeForRun(db, agent.companyId, run),
+      });
+      const persistLedgerScope = () =>
+        deferredPreWorkspaceWrites.persistLedgerScope({
+          issueContext,
+          issueId,
+          contextProjectId,
+          shouldPersistIssueResponsibleUser,
+          responsibleUserId,
+        });
       const selectWorkspace = async () => {
         const sourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
           agentConfig: config,
@@ -3307,6 +3470,8 @@ export function heartbeatService(
             ...(requestedAiBinding?.mode === "router" ? parseObject(parseObject(context.aiRouterSelection).runtimeConfig) : {}),
           },
         });
+        const localEnvironment =
+          wave1?.localEnvironment ?? (await environmentsSvc.ensureLocalEnvironment());
         const selection = await timePreparation("environment_selection", () => selectHeartbeatEnvironment(db, {
           run, agent,
           task: { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, boundSourceWorkspace,
@@ -3317,6 +3482,20 @@ export function heartbeatService(
           },
           config: { config, sourceWorkspaceConfig, issueAssigneeOverrides },
           services: { executionWorkspacesSvc, environmentsSvc, instanceSettings, findSharedWorkspaceHolder, findExecutionWorkspaceHolder },
+          preloaded: buildWarmEnvironmentSelectionPreload({
+            run,
+            agent,
+            issueId,
+            context,
+            issueContext,
+            responsibleUserId,
+            taskProjectContext,
+            workspaceProjectContext,
+            boundSourceWorkspace,
+            localEnvironment,
+            wave1,
+            wave2,
+          }),
         }));
         return { ...selection, sourceWorkspaceConfig };
       };
@@ -3328,7 +3507,7 @@ export function heartbeatService(
       let prefetchedWarm: WarmPrepareSpeculation | null = null;
       const selectWorkspaceWithWarmPrefetch = async () => {
         const selection = await selectWorkspace();
-        if (issueRef?.workMode !== "skill_test") {
+        if (!prefetchedWarm && issueRef?.workMode !== "skill_test") {
           const effectiveRequestedMode = selection.detachedCrossStorageReview
             ? "isolated_workspace"
             : requestedExecutionWorkspaceMode;
@@ -3373,6 +3552,14 @@ export function heartbeatService(
             task: { issueRef, issueContext, context, taskSession },
             policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
             services: { issuesSvc, getPinnedSkillTestContext },
+            preloaded: buildWarmTaskContextPreload({
+              issueId,
+              context,
+              wakeCommentId,
+              trustPresetKind: trustPreset.kind,
+              wave1,
+              wave2,
+            }),
           })),
           persistLedgerScope,
           selectWorkspace: selectWorkspaceWithWarmPrefetch,
@@ -3396,7 +3583,14 @@ export function heartbeatService(
           onIdentityRedactorPrepared: (redactor) => { identityRedactor = redactor; },
           prefetchedWarm,
           earlyFingerprintPrefetch: earlyWarmFingerprintPrefetch,
+          deferContextSnapshotPersist: true,
         }));
+        if (executionConfiguration.prepared) {
+          deferredPreWorkspaceWrites.markExecutionConfigPrepared();
+        }
+      } catch (prepErr) {
+        await deferredPreWorkspaceWrites.flush(issueId, Boolean(issueContext)).catch(() => {});
+        throw prepErr;
       } finally {
         await Promise.allSettled([
           (prefetchedWarm as WarmPrepareSpeculation | null)?.dispose(),
@@ -3407,7 +3601,11 @@ export function heartbeatService(
         continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
       } = preparedTaskAndEnvironment.taskContext;
       const runLedgerScope = preparedTaskAndEnvironment.ledgerScope;
-      if (!executionConfiguration.prepared) return;
+      if (!executionConfiguration.prepared) {
+        await releaseActiveWave2Lock();
+        await deferredPreWorkspaceWrites.flush(issueId, Boolean(issueContext));
+        return;
+      }
       let { mergedConfig, configSnapshot } = executionConfiguration;
       const { runScopedMentionedSkillKeys, githubSelection, useHostGitHub,
         resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest,
@@ -3420,6 +3618,7 @@ export function heartbeatService(
         ...identityRedactor.values,
         ...collectRunFailureSecretValues(runtimeConfig.env, secretKeys),
       ];
+      const sessionPreloaded = buildWarmSessionPreload({ wave1, wave2 });
       const prepareSession = () => timePreparation("session", () => prepareHeartbeatSession(db, {
         run, agent,
         task: { context, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision },
@@ -3433,60 +3632,89 @@ export function heartbeatService(
         },
         environment: workspaceSelection,
         getLatestAgentConfigRevision,
+        ...(sessionPreloaded ? { preloaded: sessionPreloaded } : {}),
       }));
-      let preparedSession = await prepareSession();
+      let preparedSession: Awaited<ReturnType<typeof prepareHeartbeatSession>>;
+      try {
+        preparedSession = await prepareSession();
+      } catch (sessionErr) {
+        await deferredPreWorkspaceWrites.flush(issueId, Boolean(issueContext)).catch(() => {});
+        throw sessionErr;
+      }
       setRunStartupSessionResumed(
         run.id,
         Boolean(preparedSession.taskResumeSessionId || preparedSession.previousSessionParams) ||
           Boolean(run.nativeSessionId && !preparedSession.resetTaskSession),
       );
-      const prepareWorkspace = () => timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
-        run, agent, controllerLease, nativeRunnerPreparationSpans, signal: executionControl.controller.signal,
-        task: {
-          issueRef,
-          issueId,
-          wasIssueAssignee: issueContext?.assigneeAgentId === agent.id,
-          context,
-          responsibleUserId,
-          previousSessionParams: preparedSession.previousSessionParams,
-          retryWorkspaceCandidate,
-          workspaceSelection: taskWorkspaceIntentRow?.intent ?? null,
-          freshWorkspace,
-        },
-        policy: {
-          trustPreset,
-          isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled,
-          effectiveExecutionWorkspaceMode: workspaceSelection.effectiveExecutionWorkspaceMode,
-          requestedExecutionWorkspaceMode,
-          useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
-          nativeChatWorkspaceScope: workspaceSelection.nativeChatWorkspaceScope,
-          projectExecutionWorkspacePolicy,
-          issueExecutionWorkspaceSettings,
-          environmentExecutionWorkspaceSettings,
-          executionPolicy: workspaceSelection.executionPolicy,
-        },
-        environment: workspaceSelection,
-        config: {
-          mergedConfig,
-          configSnapshot,
-          secretManifest,
-          managedAiCredentialIdentity: managedAiRuntime?.identity,
-          runnerTaskResumeSessionId: run.nativeSessionId ?? preparedSession.taskResumeSessionId,
-        },
-        reuse: {
-          ...workspaceSelection,
-          runOptions,
-        },
-        services: {
-          workspaceWorkers: pluginWorkerManager,
-          envOrchestrator,
-          executionWorkspacesSvc,
-          workspaceOperationsSvc,
-          resolveWorkspaceForRun,
-          resolveReusedGitWorkspaceAnchor,
-          appendRunEvent,
-        },
-      }));
+      const prepareWorkspace = () => {
+        const { pendingLedgerScope, pendingIssueResponsibleUserId } =
+          deferredPreWorkspaceWrites.getPendingForWorkspace();
+        const prewarmedLockForAttempt = wave2?.prewarmedWorkspaceSourceLock ?? null;
+        if (wave2) wave2.prewarmedWorkspaceSourceLock = null;
+        return timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
+          run, agent, controllerLease, nativeRunnerPreparationSpans, signal: executionControl.controller.signal,
+          onBeforeEnvironmentAcquire: options.onBeforeEnvironmentAcquire,
+          pendingLedgerScope,
+          pendingIssueResponsibleUserId,
+          prewarmedWorkspaceSourceLock: prewarmedLockForAttempt,
+          task: {
+            issueRef,
+            issueId,
+            wasIssueAssignee: issueContext?.assigneeAgentId === agent.id,
+            context,
+            responsibleUserId,
+            previousSessionParams: preparedSession.previousSessionParams,
+            retryWorkspaceCandidate,
+            workspaceSelection: taskWorkspaceIntentRow?.intent ?? null,
+            freshWorkspace,
+            hasProjectMentions: issueContext?.hasProjectMentions,
+          },
+          policy: {
+            trustPreset,
+            isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled,
+            effectiveExecutionWorkspaceMode: workspaceSelection.effectiveExecutionWorkspaceMode,
+            requestedExecutionWorkspaceMode,
+            useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
+            nativeChatWorkspaceScope: workspaceSelection.nativeChatWorkspaceScope,
+            projectExecutionWorkspacePolicy,
+            issueExecutionWorkspaceSettings,
+            environmentExecutionWorkspaceSettings,
+            executionPolicy: workspaceSelection.executionPolicy,
+          },
+          environment: workspaceSelection,
+          config: {
+            mergedConfig,
+            configSnapshot,
+            secretManifest,
+            managedAiCredentialIdentity: managedAiRuntime?.identity,
+            runnerTaskResumeSessionId: run.nativeSessionId ?? preparedSession.taskResumeSessionId,
+          },
+          reuse: {
+            ...workspaceSelection,
+            runOptions,
+          },
+          services: {
+            workspaceWorkers: pluginWorkerManager,
+            envOrchestrator,
+            executionWorkspacesSvc,
+            workspaceOperationsSvc,
+            resolveWorkspaceForRun,
+            resolveReusedGitWorkspaceAnchor,
+            appendRunEvent,
+          },
+        })).then(
+          async (result) => {
+            deferredPreWorkspaceWrites.clearAfterWorkspaceSuccess();
+            await prewarmedLockForAttempt?.release().catch(() => {});
+            return result;
+          },
+          async (err) => {
+            await prewarmedLockForAttempt?.release().catch(() => {});
+            await deferredPreWorkspaceWrites.flush(issueId, Boolean(issueContext)).catch(() => {});
+            throw err;
+          },
+        );
+      };
       let preparedWorkspace;
       try {
         executionControl.controller.signal.throwIfAborted();
@@ -4113,6 +4341,7 @@ export function heartbeatService(
           enabled: true,
           museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
           grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
+          duetEnabled: resolvedInstanceSettings.experimental.enableClaudeDuet === true,
           dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
           runtimeConfig: agent.runtimeConfig,
           adapterConfig: agent.adapterConfig,
@@ -4534,6 +4763,19 @@ export function heartbeatService(
           );
           return;
         }
+        if (!legacyAdapterEntered && !nativeDispatchStarted && isRunCancellationRefusal(err)) {
+          const stopping = await getRun(run.id, { includeExecutionEvidence: true });
+          const requested = readRunCancellation(stopping?.resultJson);
+          const startup = parseObject(stopping?.resultJson?.startupCancellation);
+          if (stopping?.runtimeMode !== "native" && requested && !startup.budgetEnforcement) {
+            const errorCode = readNonEmptyString(startup.errorCode) ?? "cancelled";
+            await cancelRunInternal(run.id, requested.reason, {
+              expectedStatus: "running",
+              errorCode,
+              suppressImmediateRecovery: errorCode === "issue_reassigned",
+            });
+          }
+        }
         if (err instanceof NativeSessionResumeScheduledError) {
           const retryMessage =
             err.original instanceof Error
@@ -4792,6 +5034,7 @@ export function heartbeatService(
             logger.warn({ err: error, runId: run.id }, "Failed native recovery preparation could not be settled"));
       }
     } finally {
+      await releaseActiveWave2Lock?.();
       let legacyCleanupSettled = false;
       let failedProcessCancellationSeen = failedProcessRunCancellations.has(run.id);
       await instructionWorkingCopy?.nativeInstructionReservation?.release().catch(error => logger.warn({ runId: run.id, err: error }, "Managed warm session preparation cleanup failed"));
@@ -5299,6 +5542,11 @@ export function heartbeatService(
       }),
 
     wakeup: trackWakeup,
+    prefetchInteractiveCommentWake: heartbeatQueue.prefetchInteractiveCommentWake,
+    readInteractiveCommentDirectClaimWaveInTx:
+      heartbeatQueue.readInteractiveCommentDirectClaimWaveInTx,
+    buildInteractiveCommentDirectClaimWriteInTx:
+      heartbeatQueue.buildInteractiveCommentDirectClaimWriteInTx,
     resumeDeferredExecutionReceipts: heartbeatQueue.resumeDeferredExecutionReceipts,
     dispatchPendingNativeStatusWakeups,
     triggerIssueMonitor,

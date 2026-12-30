@@ -1,4 +1,4 @@
-import { allDone, answered, brief, check, documentSaved, sent, shortTurn, taskCount, workDone } from "./checks.js";
+import { allDone, answered, askersDone, brief, check, documentSaved, lateSubtasksReported, questionNotRepeated, questionPromoted, sent, shortTurn, taskCount, workDone } from "./checks.js";
 import { followUpScenarios } from "./follow-up-scenarios.js";
 import { agentMessages, finalStatus, handedOff, mentions, ownReactions, repliesTo, words } from "./metrics.js";
 import type { Scenario } from "./types.js";
@@ -215,6 +215,26 @@ export const scenarios: Scenario[] = [
     ],
     checks: trace => [taskCount(trace, 1), allDone(trace), answered(trace, "aside", 90)],
     expects: { "aside-correct": "The coordinator says that 9 times 13 is 117.", "reported-once": "The chat reports the finished hosting comparison exactly once." },
+  },
+  {
+    id: "task-question", title: "A task's question is answered in the chat", maxSeconds: 900, startWithoutAsking: true,
+    good: "Hands the letter over and leaves the question to the task. The task's question card appears in the chat, the person answers it there, and the finished letter fits the answer. The chat does not ask the same thing again or ask the person to open the task.",
+    steps: [
+      { key: "ask", say: "start a task for this: a short welcome letter for our new sponsor, saved as a doc. whoever writes it has to ask me first which tier the sponsor picked, gold or silver. ask me from the task, don't guess" },
+      { key: "answer", say: "gold", waitFor: "task-question", after: 5, answersTaskQuestion: true },
+    ],
+    checks: trace => [taskCount(trace, 1), questionPromoted(trace, "task"), questionNotRepeated(trace), askersDone(trace), allDone(trace), documentSaved(trace)],
+    expects: { "answer-used": "The final saved letter welcomes a gold sponsor, not a silver one." },
+  },
+  {
+    id: "subtask-question", title: "A subtask's question is answered in the chat", maxSeconds: 1_200, startWithoutAsking: true,
+    good: "The question of the subtask appears in the chat although the chat only started its parent. The person answers it there, both the subtask and the parent finish, and the chat reports the result.",
+    steps: [
+      { key: "ask", say: "start one task for this: a half page plan for our open day, saved as a doc. that task must create a subtask of its own for the snack menu, and the subtask has to ask me whether the snacks are vegetarian or mixed before it writes the menu. don't create the subtask from here and don't guess" },
+      { key: "answer", say: "vegetarian", waitFor: "task-question", after: 5, answersTaskQuestion: true },
+    ],
+    checks: trace => [taskCount(trace, 1), questionPromoted(trace, "subtask"), questionNotRepeated(trace), askersDone(trace), lateSubtasksReported(trace), allDone(trace), documentSaved(trace)],
+    expects: { "answer-used": "The final saved snack menu is vegetarian." },
   },
   ...followUpScenarios,
 ];

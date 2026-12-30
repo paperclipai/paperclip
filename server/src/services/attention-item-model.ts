@@ -154,7 +154,10 @@ export function decisionVerbs(...verbs: AttentionDecisionVerb[]): AttentionDecis
 }
 
 /** A 1:1 chat opens on its chat route, a task on its task page (PAP-15194). */
-export function issueHref(prefix: string, issue: Pick<IssueSubjectRow, "id" | "identifier" | "conversationAgentId">) {
+export function issueHref(prefix: string, issue: Pick<IssueSubjectRow, "id" | "identifier" | "conversationAgentId" | "conversationProjectId">) {
+  if (issue.conversationAgentId && issue.conversationProjectId) {
+    return `/${prefix}/projects/${issue.conversationProjectId}?chat=${issue.conversationAgentId}`;
+  }
   if (issue.conversationAgentId) return `/${prefix}/chats/${issue.conversationAgentId}`;
   return `/${prefix}/issues/${issue.identifier ?? issue.id}`;
 }
