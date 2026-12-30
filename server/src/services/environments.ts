@@ -2476,6 +2476,8 @@ export function environmentService(db: Db) {
       checkSessionHandoff: boolean;
       assertCompanyBinding?: boolean;
       runnerTaskResumeSessionId?: string | null;
+      providerMetadata?: Record<string, unknown>;
+      expiresAt?: Date | null;
       overlayMetadata: Record<string, unknown>;
     }): Promise<EnvironmentLease | null> => {
       if (typeof (db as { execute?: unknown }).execute !== "function") {
@@ -2666,7 +2668,13 @@ export function environmentService(db: Db) {
             ${input.expectedProviderLeaseId},
             ${nowIso}::timestamptz,
             ${nowIso}::timestamptz,
-            r.expires_at,
+            ${
+              input.expiresAt !== undefined
+                ? input.expiresAt === null
+                  ? sql`NULL::timestamptz`
+                  : sql`${input.expiresAt.toISOString()}::timestamptz`
+                : sql`r.expires_at`
+            },
             NULL,
             NULL,
             NULL,
@@ -2685,7 +2693,11 @@ export function environmentService(db: Db) {
               || jsonb_build_object(
                 'runnerTaskReused', true,
                 'runnerTaskPreviousLeaseId', r.previous_id::text,
-                'providerMetadata', coalesce(r.previous_metadata->'providerMetadata', '{}'::jsonb)
+                'providerMetadata', ${
+                  input.providerMetadata !== undefined
+                    ? sql`${JSON.stringify(input.providerMetadata)}::jsonb`
+                    : sql`coalesce(r.previous_metadata->'providerMetadata', '{}'::jsonb)`
+                }
               )
               || ${JSON.stringify(stampedOverlay)}::jsonb
               || jsonb_build_object('reusableLeasePredecessor', r.handoff)
