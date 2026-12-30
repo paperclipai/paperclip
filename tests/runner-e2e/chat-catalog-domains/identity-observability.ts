@@ -51,13 +51,22 @@ export function readSavedObservabilityStatus(events: readonly Record<string, unk
 }
 const DEFAULT_ACTIVITY_PAGE = 100;
 interface ActivityRow { action?: string; createdAt?: string }
-export function readSavedObservabilityActivity(events: readonly Record<string, unknown>[], companyId: string, activity: readonly ActivityRow[], runFinishedAt: string | null | undefined): boolean {
-  const end = Date.parse(String(runFinishedAt));
-  if (!Number.isFinite(end)) return false;
-  const position = activity.filter(row => Date.parse(String(row.createdAt)) <= end).findIndex(row => row.action === "agent_observability.configured");
+export function readSavedObservabilityActivity(events: readonly Record<string, unknown>[], companyId: string, activity: readonly ActivityRow[]): boolean {
+  return events.some(event => {
+    const item = toolItem(event), startedAt = Date.parse(String(event.createdAt));
+    if (item?.type !== "tool_use" || item.name !== "call_api" || !Number.isFinite(startedAt)) return false;
+    const call = events.filter(row => { const other = toolItem(row); return row === event || other?.type === "tool_result" && other.tool_use_id === item.id; });
+    return readActivityPage(call, companyId, activity.filter(row => Date.parse(String(row.createdAt)) <= startedAt));
+  });
+}
+function toolItem(event: Record<string, unknown>): Record<string, unknown> | undefined {
+  return (event as { payload?: { prpEvent?: { payload?: { item?: Record<string, unknown> } } } }).payload?.prpEvent?.payload?.item;
+}
+function readActivityPage(call: readonly Record<string, unknown>[], companyId: string, saved: readonly ActivityRow[]): boolean {
+  const position = saved.findIndex(row => row.action === "agent_observability.configured");
   if (position < 0) return false;
   const queries = Array.from({ length: 1000 - position }, (_, index) => position + 1 + index).flatMap(limit => [{ limit }, { limit: String(limit) }]);
-  return queries.length > 0 && readRecord(events, [{ operationId: "GET /api/companies/{companyId}/activity",
+  return queries.length > 0 && readRecord(call, [{ operationId: "GET /api/companies/{companyId}/activity",
     pathParams: recordParams("companyId", companyId), queries, queryRequired: position >= DEFAULT_ACTIVITY_PAGE }]);
 }
 async function turnReadSavedStatus(ctx: ChatCatalogContext, before: ReadonlySet<string>): Promise<boolean> {
@@ -66,7 +75,7 @@ async function turnReadSavedStatus(ctx: ChatCatalogContext, before: ReadonlySet<
   for (const run of runs) {
     const events = await collectRunEvents<Record<string, unknown>>(afterSeq => ctx.input.api.get(`/api/heartbeat-runs/${run.id}/events?afterSeq=${afterSeq}&limit=1000`));
     if (readSavedObservabilityStatus(events, companyId)
-      || readSavedObservabilityActivity(events, companyId, activity, (run as typeof run & { finishedAt?: string | null }).finishedAt)) return true;
+      || readSavedObservabilityActivity(events, companyId, activity)) return true;
   }
   return false;
 }

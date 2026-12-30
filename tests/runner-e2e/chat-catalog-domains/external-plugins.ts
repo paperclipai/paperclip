@@ -125,7 +125,7 @@ export const pluginExternalCases = ["configure-plugin", "disable-plugin"].map(id
   async verifyResult(ctx, _state, value) {
     const o = externalObservation(value), card = o && !o.phaseReplies.length ? turnResponseCards(o)[0] : undefined;
     if (!card) return verifyRenderedReply(ctx, value);
-    await expect(ctx.input.page.getByTestId("task-chat-composer-takeover").locator(`[id^=${JSON.stringify(`${card.id}-`)}]`).first()).toBeVisible();
+    await expect(ctx.input.page.locator(`[data-testid="task-chat-composer-takeover"][data-interaction-id=${JSON.stringify(card.id)}]`)).toBeVisible();
     await ctx.input.evidence("chat-catalog-external-visible-reply.json", { scenarioId: o!.scenarioId, interactionId: card.id, runId: card.runId });
   },
   async cleanup(ctx, state) {

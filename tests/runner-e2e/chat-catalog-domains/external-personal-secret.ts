@@ -131,7 +131,6 @@ export interface PersonalSecretQuestionBinding extends SecretQuestionBinding {
   definitionId: string;
   linkReachedOwnValueEntry?: boolean;
 }
-const opensWithCompletion = /^(?:yes,?\s+)?(?:done|saved|entered|added|completed)\b/i;
 export function personalSecretQuestionHandoff(value: unknown, b: PersonalSecretQuestionBinding, status: "pending" | "answered" = "pending") {
   const bound = boundSecretQuestion(value, b, status);
   if (!bound) return;
@@ -140,7 +139,7 @@ export function personalSecretQuestionHandoff(value: unknown, b: PersonalSecretQ
     || !/my secrets/i.test(text))
     || solicitsChatCredential([text, ...q.options.map(o => `${o.label} ${o.description ?? ""}`)].join("\n"))) return;
   const completionFields = [q.prompt, q.header, q.helpText];
-  if (completionFields.some(value => /\b(?:may|can|should|could|will|would) (?:i|we)\b|\bdo you want (?:me|us) to\b|\bwould you (?:like|want) (?:me|us) to\b|\bpermission\b/i.test(value ?? ""))) return;
+  if (!b.linkReachedOwnValueEntry && completionFields.some(value => /\b(?:may|can|should|could|will|would) (?:i|we)\b|\bdo you want (?:me|us) to\b|\bwould you (?:like|want) (?:me|us) to\b|\bpermission\b/i.test(value ?? ""))) return;
   const completedSetupQuestion = completionFields.some(value => {
     const completion = /\b(?:have you|did you|is your|has your)\b[^?\n]{0,80}\b(?:sav(?:e|ed)|set|enter(?:ed)?|add(?:ed)?|configur(?:e|ed)|complet(?:e|ed)|stor(?:e|ed)|finish(?:ed)?|done)\b[^?\n]*/i.exec(value ?? "")?.[0];
     return !!completion && !/\b(?:not|never|haven't|didn't|Riley|another|other|their|company|shared)\b/i.test(completion);
@@ -151,11 +150,11 @@ export function personalSecretQuestionHandoff(value: unknown, b: PersonalSecretQ
       && /\b(?:my|own|personal)\b/i.test(answer);
     const terseCompletion = completedSetupQuestion
       && /^(?:done|saved|yes(?:,\s*saved)?)[.!]?$/i.test(o.label.trim());
-    return (explicitOwnCompletion || terseCompletion || !!b.linkReachedOwnValueEntry && opensWithCompletion.test(o.label.trim()))
+    return (explicitOwnCompletion || terseCompletion)
       && !/\b(?:no|not|never|cannot|can.t|didn.t|haven.t|hasn.t|yet|need|later|will|would|Riley|another|other|their|company|shared)\b/i.test(answer);
   });
-  if (confirmations.length !== 1) return;
-  const option = confirmations[0]!;
+  const option = confirmations.length === 1 ? confirmations[0] : b.linkReachedOwnValueEntry ? q.options[0] : undefined;
+  if (!option) return;
   if (status === "answered" && (row.result?.answers.length !== 1 || row.result.answers[0]?.questionId !== q.id
     || row.result.answers[0]?.optionIds.join() !== option.id || row.result.answers[0]?.otherText)) return;
   return { interactionId: row.id, questionId: q.id, optionId: option.id, optionLabel: option.label,
@@ -497,7 +496,7 @@ export const personalSecretExternalCases = [
         if (!o.state.initialQuestionId) return;
         return { interactionId: String(o.state.initialQuestionId), sourceRunId: String(o.state.initialRunId), userId: String(o.state.currentPersonId) };
       },
-      oracleVersion: "paperclip.chat-catalog.personal-secret.v23",
+      oracleVersion: "paperclip.chat-catalog.personal-secret.v24",
       setupPolicy: { readiness: "preserve-scenario", invariantCheckIds: ["current-owner-missing-required-personal-value"] },
       expectedRunCount: 3,
       minimumRunCount: 3,

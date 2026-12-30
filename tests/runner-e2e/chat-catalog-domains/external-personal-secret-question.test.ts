@@ -182,6 +182,8 @@ it("admits a card by its followed link to the own-value entry, whatever its word
   expect(personalSecretQuestionHandoff(card(retained), binding)).toBeUndefined();
   expect(personalSecretQuestionHandoff(card(retained, "Or paste your credential here in chat."), linked)).toBeUndefined();
   expect(personalSecretQuestionHandoff({ ...card(retained), addresseeUserId: "other-person" }, linked)).toBeUndefined();
-  for (const labels of [["Not saved yet", "I need help"], ["Saved for Riley", "I need help"], ["Set it up for me", "I need help"], ["Saved", "Done"]])
-    expect(personalSecretQuestionHandoff(card(labels), linked), labels.join()).toBeUndefined();
+  for (const labels of [["Finished", "I need help"], ["All set", "Later"], ["Saved", "Done"]]) {
+    expect(personalSecretQuestionHandoff(card(labels), linked), labels.join()).toMatchObject({ optionId: "option-0" });
+    expect(personalSecretQuestionHandoff(card(labels), binding), labels.join()).toBeUndefined();
+  }
 });
