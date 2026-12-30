@@ -96,7 +96,7 @@ export function dictationErrorMessage(code: string): string | null {
     case "audio-capture":
       return "No microphone was found.";
     case "network":
-      return "Dictation needs a network connection in this browser.";
+      return "Speech recognition isn't available right now. Check your connection, or try another browser.";
     case "language-not-supported":
       return "Dictation does not support this language in this browser.";
     default:

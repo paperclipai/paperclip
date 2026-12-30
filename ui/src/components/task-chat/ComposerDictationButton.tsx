@@ -23,7 +23,7 @@ export function ComposerDictationButton({
       disabled={disabled}
       aria-pressed={listening}
       aria-label={label}
-      title={listening ? "Stop dictation" : "Dictate (voice typing)"}
+      title={listening ? "Stop dictation" : "Dictate (uses your browser's speech service)"}
       className={cn(
         "relative flex size-8 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
         listening

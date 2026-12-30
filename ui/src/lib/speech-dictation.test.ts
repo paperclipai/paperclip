@@ -55,5 +55,6 @@ describe("speech dictation helpers", () => {
     expect(dictationErrorMessage("aborted")).toBeNull();
     expect(dictationErrorMessage("not-allowed")).toMatch(/Microphone access was denied/);
     expect(dictationErrorMessage("something-new")).toMatch(/Try again/);
+    expect(dictationErrorMessage("network")).toMatch(/isn't available right now/);
   });
 });
