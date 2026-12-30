@@ -1,6 +1,7 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { heartbeatRuns } from "@paperclipai/db";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
+import { LOW_TRUST_EXTERNAL_PROVIDER_UNSUPPORTED_CODE } from "./low-trust-external-provider-reason.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "./antigravity-swarm-refusal.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "./chat-control-recovery-stop.js";
 import { PROVIDER_INPUT_LIMIT_ERROR_CODE } from "./provider-input-limit.js";
@@ -59,6 +60,7 @@ export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment",
   "low_trust_runtime_services_denied",
+  LOW_TRUST_EXTERNAL_PROVIDER_UNSUPPORTED_CODE,
   "binding_not_allowed",
   "binding_missing",
   "secret_inactive",
@@ -114,6 +116,7 @@ export const PERMANENT_FAILURE_CODES = [
   "agent_interaction_delivery_denied", "adapter_engine_unavailable", "agent_not_invokable", "agent_not_found",
   "low_trust_isolation_unavailable", "low_trust_requires_isolated_workspace", "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
+  LOW_TRUST_EXTERNAL_PROVIDER_UNSUPPORTED_CODE,
   "binding_not_allowed",
   "secret_system_only", "secret_connection_oauth", "secret_scope_invalid",
   "ephemeral_execution_configuration_required",

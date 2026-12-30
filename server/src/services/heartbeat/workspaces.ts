@@ -368,6 +368,8 @@ export function stripHostWorkspaceProvision(input: {
 export async function preflightLowTrustWorkspaceIsolation(input: {
   db?: Db;
   trustPreset: TrustPresetResolution;
+  /** The run only has a Paperclip controller; the provider runs elsewhere. */
+  externalProvider?: boolean;
   isolatedWorkspacesEnabled: boolean;
   effectiveExecutionWorkspaceMode: string | null | undefined;
   adapterType?: string | null;
@@ -386,13 +388,14 @@ export async function preflightLowTrustWorkspaceIsolation(input: {
   }
 
   const selectedEnvironmentDriver =
-    input.trustPreset.kind === "low_trust_review"
+    input.trustPreset.kind === "low_trust_review" && !input.externalProvider
       ? await input.resolveSelectedEnvironmentDriver()
       : null;
 
   await assertLowTrustWorkspaceIsolation({
     db: input.db,
     resolution: input.trustPreset,
+    externalProvider: input.externalProvider,
     isolatedWorkspacesEnabled: input.isolatedWorkspacesEnabled,
     effectiveExecutionWorkspaceMode: input.effectiveExecutionWorkspaceMode,
     selectedEnvironmentDriver,
@@ -408,6 +411,7 @@ export async function resolveWorkspaceAfterLowTrustPreflight<
 >(input: {
   db?: Db;
   trustPreset: TrustPresetResolution;
+  externalProvider?: boolean;
   isolatedWorkspacesEnabled: boolean;
   effectiveExecutionWorkspaceMode: string | null | undefined;
   adapterType?: string | null;
@@ -425,6 +429,7 @@ export async function resolveWorkspaceAfterLowTrustPreflight<
   const selectedEnvironmentDriver = await preflightLowTrustWorkspaceIsolation({
     db: input.db,
     trustPreset: input.trustPreset,
+    externalProvider: input.externalProvider,
     isolatedWorkspacesEnabled: input.isolatedWorkspacesEnabled,
     effectiveExecutionWorkspaceMode: input.effectiveExecutionWorkspaceMode,
     adapterType: input.adapterType,

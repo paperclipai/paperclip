@@ -1,4 +1,5 @@
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../continuation-cause.js";
+import { LOW_TRUST_EXTERNAL_PROVIDER_UNSUPPORTED_CODE } from "../low-trust-external-provider-reason.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
@@ -961,6 +962,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment",
   "low_trust_runtime_services_denied",
+  LOW_TRUST_EXTERNAL_PROVIDER_UNSUPPORTED_CODE,
   // A low-trust secret binding denial repeats until a person changes the
   // agent's secrets or its trust preset.
   "binding_not_allowed",

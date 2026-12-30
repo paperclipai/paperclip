@@ -1686,6 +1686,33 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(await leases(input.run.id)).toHaveLength(0);
   });
 
+  // The heartbeat turns workspace selection off for every external provider,
+  // so the instance isolated-workspace setting can never satisfy this run.
+  // The refusal must name the real conflict instead of that setting.
+  it.each([
+    ["grok_bot", false], ["grok_bot", true], ["openai_dot", false], ["claude_duet", false], ["muse", false],
+  ] as const)("refuses low-trust %s runs as an external-provider conflict (isolated workspaces: %s)", async (provider, isolated) => {
+    const { input } = await fixture(true);
+    input.agent.adapterType = "paperclip_runner";
+    input.config.mergedConfig = { provider };
+    input.reuse.isDotRun = true;
+    input.policy.isolatedWorkspacesEnabled = isolated;
+    input.policy.trustPreset = {
+      kind: "low_trust_review", preset: "low_trust_review", sourcePresets: {},
+      boundary: { mode: "low_trust_review", companyId: input.agent.companyId, rootIssueId: input.task.issueId! },
+    };
+    const resolve = vi.spyOn(input.services, "resolveWorkspaceForRun");
+    const resolveEnvironment = vi.spyOn(input.services.envOrchestrator, "resolveEnvironment");
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({
+      status: 422,
+      message: expect.stringContaining("external provider"),
+      details: { code: "low_trust_external_provider_unsupported" },
+    });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(resolveEnvironment).not.toHaveBeenCalled();
+    expect(await leases(input.run.id)).toHaveLength(0);
+  });
+
   it("rejects remote recovery without its retained sync binding before acquiring a lease", async () => {
     const { input, envOrchestrator } = await fixture();
     input.reuse.runOptions.nativeRestartRecovery = {
