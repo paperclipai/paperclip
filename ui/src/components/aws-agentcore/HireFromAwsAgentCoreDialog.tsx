@@ -20,6 +20,7 @@ import { Link } from "@/lib/router";
 import { agentsApi } from "@/api/agents";
 import { awsAgentCoreApi } from "@/api/aws-agentcore";
 import { describeError } from "@/api/errors";
+import { useAgentAppearanceDraft } from "@/hooks/useAgentAppearanceDraft";
 import {
   awsAgentCoreConnectionsQuery,
   awsAgentCoreRuntimesQueryKey,
@@ -61,6 +62,7 @@ export interface HireFromAwsAgentCoreDialogProps {
   companyId: string;
   setupAgentId?: string;
   initialName?: string;
+  appearance?: Agent["appearance"];
   onClose: () => void;
   onBack?: () => void;
   onHired: (agent: Agent) => void;
@@ -71,11 +73,13 @@ export function HireFromAwsAgentCoreDialog({
   companyId,
   setupAgentId,
   initialName = "",
+  appearance,
   onClose,
   onBack,
   onHired,
 }: HireFromAwsAgentCoreDialogProps) {
   const queryClient = useQueryClient();
+  const appearanceDraft = useAgentAppearanceDraft(`${companyId}:new-agent`);
 
   const connectionsQuery = useQuery({
     ...awsAgentCoreConnectionsQuery(companyId),
@@ -190,8 +194,16 @@ export function HireFromAwsAgentCoreDialog({
         }),
       );
 
+      const setupDraftAgent = setupAgentId
+        ? (existingAgentsQuery.data ?? []).find((a) => a.id === setupAgentId) ??
+          null
+        : null;
+      const resolvedAppearance =
+        appearance ?? setupDraftAgent?.appearance ?? appearanceDraft.appearance;
+
       return agentsApi.hire(companyId, {
         ...(setupAgentId ? { setupAgentId } : {}),
+        ...(resolvedAppearance ? { appearance: resolvedAppearance } : {}),
         name: trimmedName,
         role,
         ...(reportsTo ? { reportsTo } : {}),
@@ -219,6 +231,7 @@ export function HireFromAwsAgentCoreDialog({
       });
     },
     onSuccess: async (hired) => {
+      appearanceDraft.clear();
       queryClient.setQueryData(
         queryKeys.agents.detail(hired.agent.id),
         hired.agent,

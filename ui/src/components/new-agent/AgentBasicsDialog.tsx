@@ -111,7 +111,11 @@ export function AgentBasicsDialog({
   setupAgentId?: string;
   initialStep?: AgentBasicsStep;
   onInvite?: () => void;
-  onHireAwsAgentCore?: (draft: { setupAgentId?: string; name: string }) => void;
+  onHireAwsAgentCore?: (draft: {
+    setupAgentId?: string;
+    name: string;
+    appearance?: Agent["appearance"];
+  }) => void;
 }) {
   const id = useId();
   const { selectedCompanyId: companyId } = useCompany();
@@ -525,6 +529,7 @@ export function AgentBasicsDialog({
         onHireAwsAgentCore({
           setupAgentId: agent.id,
           name: name.trim() || agent.name,
+          appearance: agent.appearance ?? appearanceDraft.appearance,
         });
         return;
       }

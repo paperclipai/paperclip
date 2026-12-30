@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
   CompanyStorageAzureAuthMode,
   CompanyStorageBackendProbeResult,
+  CompanyStorageBackendStatus,
   CompanyStorageBackendSummary,
   CompanyStorageProvider,
   UpsertCompanyStorageBackendInput,
@@ -88,8 +89,44 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
   const [confirmingReset, setConfirmingReset] = useState(false);
   const [confirmingLocationChange, setConfirmingLocationChange] =
     useState(false);
+  const [pendingSaveStatus, setPendingSaveStatus] = useState<
+    CompanyStorageBackendStatus | undefined
+  >(undefined);
+  const [verifiedProbeKey, setVerifiedProbeKey] = useState<string | null>(null);
 
   const savedBackend = statusQuery.data?.backend ?? null;
+  const currentDraftProbeKey = JSON.stringify(
+    provider === "s3"
+      ? {
+          provider: "s3",
+          bucket: s3Bucket.trim(),
+          region: s3Region.trim() || "us-east-1",
+          endpoint: s3Endpoint.trim(),
+          keyPrefix: s3KeyPrefix.trim(),
+          forcePathStyle: s3ForcePathStyle,
+          accessKeyId: s3AccessKeyId.trim(),
+          secretAccessKey: s3SecretAccessKey.trim(),
+          sessionToken: s3SessionToken.trim(),
+        }
+      : {
+          provider: "azure_blob",
+          authMode: azureAuthMode,
+          containerUrl: azureContainerUrl.trim(),
+          keyPrefix: azureKeyPrefix.trim(),
+          tenantId:
+            azureAuthMode === "entra_service_principal"
+              ? azureTenantId.trim()
+              : "",
+          clientId:
+            azureAuthMode === "entra_service_principal"
+              ? azureClientId.trim()
+              : "",
+          secret:
+            azureAuthMode === "shared_key"
+              ? azureAccountKey.trim()
+              : azureClientSecret.trim(),
+        },
+  );
   const hasAnyS3CredentialInput = Boolean(
     s3AccessKeyId.trim() || s3SecretAccessKey.trim() || s3SessionToken.trim(),
   );
@@ -124,6 +161,8 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
   function resetDraftFields() {
     setConfirmingReset(false);
     setConfirmingLocationChange(false);
+    setPendingSaveStatus(undefined);
+    setVerifiedProbeKey(null);
     setProvider("s3");
     setFallbackReadDefault(true);
     setS3Bucket("");
@@ -143,7 +182,11 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
     setAzureClientSecret("");
   }
 
-  function buildPayload(): UpsertCompanyStorageBackendInput {
+  function buildPayload(
+    statusOverride?: CompanyStorageBackendStatus,
+  ): UpsertCompanyStorageBackendInput {
+    const effectiveStatus: CompanyStorageBackendStatus =
+      statusOverride ?? (savedBackend ? savedBackend.status : "active");
     if (provider === "s3") {
       if (hasIncompleteS3Credentials) {
         throw new Error(
@@ -153,7 +196,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
       const hasInlineCreds = hasFullS3CredentialInput;
       return {
         provider: "s3",
-        status: "active",
+        status: effectiveStatus,
         fallbackReadDefault,
         config: {
           bucket: s3Bucket.trim(),
@@ -183,7 +226,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
 
     return {
       provider: "azure_blob",
-      status: "active",
+      status: effectiveStatus,
       fallbackReadDefault,
       config: {
         authMode: azureAuthMode,
@@ -207,7 +250,11 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
     };
   }
 
-  const probeMutation = useMutation<CompanyStorageBackendProbeResult, Error>({
+  const probeMutation = useMutation<
+    CompanyStorageBackendProbeResult,
+    Error,
+    string
+  >({
     mutationFn: () => {
       if (hasIncompleteS3Credentials) {
         throw new Error(
@@ -234,13 +281,25 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
       }
       return storageBackendsApi.probe(companyId, buildPayload());
     },
+    onSuccess: (_data, testedKey) => {
+      setVerifiedProbeKey(testedKey);
+    },
+    onError: () => {
+      setVerifiedProbeKey(null);
+    },
   });
 
-  const saveMutation = useMutation({
-    mutationFn: () => storageBackendsApi.upsert(companyId, buildPayload()),
+  const saveMutation = useMutation<
+    unknown,
+    Error,
+    CompanyStorageBackendStatus | undefined
+  >({
+    mutationFn: (statusOverride) =>
+      storageBackendsApi.upsert(companyId, buildPayload(statusOverride)),
     onSuccess: () => {
       setConfirmingReset(false);
       setConfirmingLocationChange(false);
+      setPendingSaveStatus(undefined);
       setS3AccessKeyId("");
       setS3SecretAccessKey("");
       setS3SessionToken("");
@@ -257,6 +316,8 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
     onSuccess: () => {
       setConfirmingReset(false);
       setConfirmingLocationChange(false);
+      setPendingSaveStatus(undefined);
+      setVerifiedProbeKey(null);
       probeMutation.reset();
       void queryClient.invalidateQueries({
         queryKey: ["company-storage-backend", companyId],
@@ -355,6 +416,18 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
             (Boolean(savedBackend?.provider === "azure_blob") ||
               Boolean(azureClientSecret.trim())));
 
+  const isFormLocked = saveMutation.isPending || removeMutation.isPending;
+
+  function triggerSave(statusOverride?: CompanyStorageBackendStatus) {
+    setConfirmingReset(false);
+    if (hasLocationChangeFromSaved) {
+      setPendingSaveStatus(statusOverride);
+      setConfirmingLocationChange(true);
+      return;
+    }
+    saveMutation.mutate(statusOverride);
+  }
+
   return (
     <Card
       className="max-w-2xl border-border"
@@ -367,11 +440,15 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
               <h2 className="text-sm font-semibold text-foreground">
                 Company BYO Object Storage
               </h2>
-              <Badge variant={savedBackend ? "secondary" : "outline"}>
+              <Badge
+                variant={
+                  savedBackend?.status === "active" ? "secondary" : "outline"
+                }
+              >
                 {savedBackend
-                  ? savedBackend.provider === "s3"
-                    ? "AWS S3 active"
-                    : "Azure Blob active"
+                  ? `${savedBackend.provider === "s3" ? "AWS S3" : "Azure Blob"} ${
+                      savedBackend.status === "disabled" ? "disabled" : "active"
+                    }`
                   : "Default storage"}
               </Badge>
             </div>
@@ -386,9 +463,12 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
         <Field label="Storage provider">
           <Select
             value={provider}
+            disabled={isFormLocked}
             onValueChange={(val) => {
               setConfirmingReset(false);
               setConfirmingLocationChange(false);
+              setPendingSaveStatus(undefined);
+              setVerifiedProbeKey(null);
               probeMutation.reset();
               saveMutation.reset();
               setProvider(val as CompanyStorageProvider);
@@ -410,6 +490,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
               <Input
                 aria-label="S3 bucket"
                 placeholder="my-company-paperclip-storage"
+                disabled={isFormLocked}
                 value={s3Bucket}
                 onChange={(e) => setS3Bucket(e.target.value)}
               />
@@ -418,6 +499,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
               <Input
                 aria-label="S3 AWS region"
                 placeholder="us-east-1"
+                disabled={isFormLocked}
                 value={s3Region}
                 onChange={(e) => setS3Region(e.target.value)}
               />
@@ -426,6 +508,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
               <Input
                 aria-label="S3 key prefix"
                 placeholder="paperclip"
+                disabled={isFormLocked}
                 value={s3KeyPrefix}
                 onChange={(e) => setS3KeyPrefix(e.target.value)}
               />
@@ -434,6 +517,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
               <Input
                 aria-label="Custom S3 endpoint"
                 placeholder="https://s3.us-east-1.amazonaws.com"
+                disabled={isFormLocked}
                 value={s3Endpoint}
                 onChange={(e) => setS3Endpoint(e.target.value)}
               />
@@ -443,6 +527,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
                 label="Use path-style S3 addressing"
                 hint="Enable for S3-compatible endpoints (such as MinIO or Ceph) that require https://endpoint/bucket/key URLs instead of virtual-hosted bucket subdomains."
                 checked={s3ForcePathStyle}
+                disabled={isFormLocked}
                 onChange={setS3ForcePathStyle}
               />
             </div>
@@ -460,6 +545,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
                 placeholder={
                   savedBackend?.provider === "s3" ? "Leave blank to keep saved" : "AKIA..."
                 }
+                disabled={isFormLocked}
                 value={s3AccessKeyId}
                 onChange={(e) => setS3AccessKeyId(e.target.value)}
               />
@@ -474,6 +560,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
                     ? "Leave blank to keep saved"
                     : "Secret key"
                 }
+                disabled={isFormLocked}
                 value={s3SecretAccessKey}
                 onChange={(e) => setS3SecretAccessKey(e.target.value)}
               />
@@ -484,6 +571,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
                   aria-label="S3 Session Token"
                   type="password"
                   autoComplete="new-password"
+                  disabled={isFormLocked}
                   value={s3SessionToken}
                   onChange={(e) => setS3SessionToken(e.target.value)}
                 />
@@ -503,6 +591,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
                 <Input
                   aria-label="Azure Blob Container URL"
                   placeholder="https://<account>.blob.core.windows.net/<container>"
+                  disabled={isFormLocked}
                   value={azureContainerUrl}
                   onChange={(e) => setAzureContainerUrl(e.target.value)}
                 />
@@ -511,6 +600,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
             <Field label="Authentication">
               <Select
                 value={azureAuthMode}
+                disabled={isFormLocked}
                 onValueChange={(val) =>
                   setAzureAuthMode(val as CompanyStorageAzureAuthMode)
                 }
@@ -530,6 +620,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
               <Input
                 aria-label="Azure key prefix"
                 placeholder="paperclip"
+                disabled={isFormLocked}
                 value={azureKeyPrefix}
                 onChange={(e) => setAzureKeyPrefix(e.target.value)}
               />
@@ -539,6 +630,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
                 <Field label="Tenant ID">
                   <Input
                     aria-label="Azure Storage Tenant ID"
+                    disabled={isFormLocked}
                     value={azureTenantId}
                     onChange={(e) => setAzureTenantId(e.target.value)}
                   />
@@ -546,6 +638,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
                 <Field label="Client ID">
                   <Input
                     aria-label="Azure Storage Client ID"
+                    disabled={isFormLocked}
                     value={azureClientId}
                     onChange={(e) => setAzureClientId(e.target.value)}
                   />
@@ -556,6 +649,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
                       aria-label="Azure Storage Client Secret"
                       type="password"
                       autoComplete="new-password"
+                      disabled={isFormLocked}
                       value={azureClientSecret}
                       onChange={(e) => setAzureClientSecret(e.target.value)}
                     />
@@ -569,6 +663,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
                     aria-label="Azure Storage Account Key"
                     type="password"
                     autoComplete="new-password"
+                    disabled={isFormLocked}
                     value={azureAccountKey}
                     onChange={(e) => setAzureAccountKey(e.target.value)}
                   />
@@ -582,6 +677,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
           label="Read historical objects from default storage"
           hint="Allow reading older attachments and logs created before BYO object storage was enabled."
           checked={fallbackReadDefault}
+          disabled={isFormLocked}
           onChange={setFallbackReadDefault}
         />
 
@@ -591,22 +687,30 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
             size="sm"
             disabled={
               !canSave ||
-              saveMutation.isPending ||
+              isFormLocked ||
               probeMutation.isPending ||
-              removeMutation.isPending ||
               (hasLocationChangeFromSaved && confirmingLocationChange)
             }
-            onClick={() => {
-              setConfirmingReset(false);
-              if (hasLocationChangeFromSaved) {
-                setConfirmingLocationChange(true);
-                return;
-              }
-              saveMutation.mutate();
-            }}
+            onClick={() => triggerSave(undefined)}
           >
             {saveMutation.isPending ? "Saving storage…" : "Save storage"}
           </Button>
+          {savedBackend?.status === "disabled" && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={
+                !canSave ||
+                isFormLocked ||
+                probeMutation.isPending ||
+                (hasLocationChangeFromSaved && confirmingLocationChange)
+              }
+              onClick={() => triggerSave("active")}
+            >
+              Enable storage
+            </Button>
+          )}
           <Button
             type="button"
             size="sm"
@@ -615,9 +719,9 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
               hasIncompleteS3Credentials ||
               (!canSave && !savedBackend) ||
               probeMutation.isPending ||
-              saveMutation.isPending
+              isFormLocked
             }
-            onClick={() => probeMutation.mutate()}
+            onClick={() => probeMutation.mutate(currentDraftProbeKey)}
           >
             {probeMutation.isPending ? "Testing storage…" : "Test storage"}
           </Button>
@@ -626,9 +730,10 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
               type="button"
               size="sm"
               variant="ghost"
-              disabled={removeMutation.isPending || saveMutation.isPending}
+              disabled={isFormLocked}
               onClick={() => {
                 setConfirmingLocationChange(false);
+                setPendingSaveStatus(undefined);
                 setConfirmingReset(true);
               }}
             >
@@ -657,8 +762,8 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
                 type="button"
                 size="sm"
                 variant="destructive"
-                disabled={saveMutation.isPending}
-                onClick={() => saveMutation.mutate()}
+                disabled={isFormLocked}
+                onClick={() => saveMutation.mutate(pendingSaveStatus)}
               >
                 {saveMutation.isPending
                   ? "Saving storage…"
@@ -668,8 +773,11 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={saveMutation.isPending}
-                onClick={() => setConfirmingLocationChange(false)}
+                disabled={isFormLocked}
+                onClick={() => {
+                  setConfirmingLocationChange(false);
+                  setPendingSaveStatus(undefined);
+                }}
               >
                 Cancel
               </Button>
@@ -697,7 +805,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
                 type="button"
                 size="sm"
                 variant="destructive"
-                disabled={removeMutation.isPending}
+                disabled={isFormLocked}
                 onClick={() => removeMutation.mutate()}
               >
                 {removeMutation.isPending
@@ -708,7 +816,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={removeMutation.isPending}
+                disabled={isFormLocked}
                 onClick={() => setConfirmingReset(false)}
               >
                 Cancel
@@ -717,12 +825,13 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
           </div>
         )}
 
-        {probeMutation.isSuccess && (
-          <p role="status" className="text-xs text-foreground">
-            Verified read/write round-trip ({probeMutation.data.latencyMs}ms · SHA-256{" "}
-            {probeMutation.data.verifiedSha256.slice(0, 12)}…)
-          </p>
-        )}
+        {probeMutation.isSuccess &&
+          verifiedProbeKey === currentDraftProbeKey && (
+            <p role="status" className="text-xs text-foreground">
+              Verified read/write round-trip ({probeMutation.data.latencyMs}ms · SHA-256{" "}
+              {probeMutation.data.verifiedSha256.slice(0, 12)}…)
+            </p>
+          )}
 
         {(saveMutation.error || probeMutation.error || removeMutation.error) && (
           <p role="alert" className="text-xs text-destructive">

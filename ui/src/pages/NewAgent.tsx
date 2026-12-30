@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { agentHarnessType } from "@paperclipai/shared";
+import { agentHarnessType, type Agent } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { ExternalAgentInviteDialog } from "@/components/new-agent/ExternalAgentInviteDialog";
 import { HireFromAwsAgentCoreDialog } from "@/components/aws-agentcore/HireFromAwsAgentCoreDialog";
@@ -70,6 +70,7 @@ export function NewAgent() {
     open: boolean;
     setupAgentId?: string;
     initialName?: string;
+    appearance?: Agent["appearance"];
   }>(() => ({
     open:
       paramAdapterType === "aws_agentcore" ||
@@ -178,6 +179,7 @@ export function NewAgent() {
         companyId={selectedCompanyId}
         setupAgentId={hireAwsAgentcore.setupAgentId}
         initialName={hireAwsAgentcore.initialName}
+        appearance={hireAwsAgentcore.appearance ?? existingAgent?.appearance}
         onClose={() => navigate("/agents/all")}
         onBack={() =>
           setHireAwsAgentcore((prev) => ({
@@ -205,6 +207,7 @@ export function NewAgent() {
                 open: true,
                 setupAgentId: draft.setupAgentId,
                 initialName: draft.name,
+                appearance: draft.appearance,
               })
           : undefined
       }

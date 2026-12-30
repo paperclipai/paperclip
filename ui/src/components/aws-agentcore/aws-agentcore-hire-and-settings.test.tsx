@@ -167,6 +167,7 @@ describe("AWS Bedrock & AgentCore UI — Hire flow, Step 1 cleanliness, roster p
       defaultOptions: { queries: { retry: false } },
     });
 
+    const customAppearance = { palette: "ocean", expression: "curious" } as any;
     activeRoot = createRoot(container);
     await act(async () => {
       activeRoot!.render(
@@ -176,6 +177,7 @@ describe("AWS Bedrock & AgentCore UI — Hire flow, Step 1 cleanliness, roster p
               open
               companyId={COMPANY_ID}
               setupAgentId="draft-setup-1"
+              appearance={customAppearance}
               onClose={() => {}}
               onHired={onHired}
             />
@@ -227,6 +229,7 @@ describe("AWS Bedrock & AgentCore UI — Hire flow, Step 1 cleanliness, roster p
       COMPANY_ID,
       expect.objectContaining({
         setupAgentId: "draft-setup-1",
+        appearance: customAppearance,
         name: "Strands Triage Runtime",
         adapterType: "paperclip_runner",
         adapterConfig: expect.objectContaining({
@@ -516,6 +519,18 @@ describe("AWS Bedrock & AgentCore UI — Hire flow, Step 1 cleanliness, roster p
       expect(container.textContent).toContain("Verified read/write round-trip");
     });
 
+    // Editing any tested field immediately clears stale "Verified read/write round-trip" status
+    await act(async () => {
+      nativeSetter?.call(bucketInput, "untested-changed-bucket");
+      bucketInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(container.textContent).not.toContain("Verified read/write round-trip");
+    await act(async () => {
+      nativeSetter?.call(bucketInput, "edited-draft-bucket");
+      bucketInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(container.textContent).toContain("Verified read/write round-trip");
+
     // Entering only one S3 credential field disables Save/Test and warns instead of silently discarding
     const accessKeyInput = container.querySelector(
       'input[aria-label="S3 Access Key ID"]',
@@ -654,6 +669,173 @@ describe("AWS Bedrock & AgentCore UI — Hire flow, Step 1 cleanliness, roster p
       (b) => b.textContent?.trim() === "Retry",
     );
     expect(retryBtn).toBeDefined();
+  });
+
+  it("CompanyByocStorageCard preserves disabled status on unrelated saves, locks fields during save, and requires explicit Enable storage", async () => {
+    vi.spyOn(storageBackendsApi, "getStatus").mockResolvedValue({
+      enabled: true,
+      effectiveProvider: "local_disk",
+      backend: {
+        id: "backend-disabled",
+        companyId: COMPANY_ID,
+        provider: "s3",
+        status: "disabled",
+        fallbackReadDefault: true,
+        config: {
+          bucket: "disabled-company-bucket",
+          region: "us-east-1",
+          endpoint: null,
+          forcePathStyle: false,
+          keyPrefix: "archive",
+        },
+        configuredCredentials: {
+          hasAccessKeyId: true,
+          hasSecretAccessKey: true,
+          hasSessionToken: false,
+        },
+        lastProbedAt: null,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    });
+
+    let resolveSave!: (value: any) => void;
+    const upsertSpy = vi
+      .spyOn(storageBackendsApi, "upsert")
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveSave = resolve;
+          }),
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(queryKeys.instance.experimentalSettings, {
+      enableByocStorage: true,
+    } as Partial<InstanceExperimentalSettingsWithManaged>);
+
+    activeRoot = createRoot(container);
+    await act(async () => {
+      activeRoot!.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <CompanyByocStorageCard companyId={COMPANY_ID} />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("AWS S3 disabled");
+    });
+
+    // Toggle fallbackReadDefault and click Save storage -> keeps status: "disabled" and locks fields while saving
+    const switches = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button[role="switch"]'),
+    );
+    const fallbackToggle = switches[1]!;
+    await act(async () => {
+      fallbackToggle.click();
+    });
+
+    const saveBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Save storage"),
+    )!;
+    await act(async () => {
+      saveBtn.click();
+    });
+
+    expect(upsertSpy).toHaveBeenCalledWith(
+      COMPANY_ID,
+      expect.objectContaining({
+        provider: "s3",
+        status: "disabled",
+        fallbackReadDefault: false,
+      }),
+    );
+    const bucketInput = container.querySelector(
+      'input[aria-label="S3 bucket"]',
+    ) as HTMLInputElement;
+    expect(bucketInput.disabled).toBe(true);
+
+    await act(async () => {
+      resolveSave({
+        enabled: true,
+        effectiveProvider: "local_disk",
+        backend: {
+          id: "backend-disabled",
+          companyId: COMPANY_ID,
+          provider: "s3",
+          status: "disabled",
+          fallbackReadDefault: false,
+          config: {
+            bucket: "disabled-company-bucket",
+            region: "us-east-1",
+            endpoint: null,
+            forcePathStyle: false,
+            keyPrefix: "archive",
+          },
+          configuredCredentials: {
+            hasAccessKeyId: true,
+            hasSecretAccessKey: true,
+            hasSessionToken: false,
+          },
+          lastProbedAt: null,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      });
+    });
+
+    await vi.waitFor(() => {
+      expect(bucketInput.disabled).toBe(false);
+    });
+
+    // Explicit "Enable storage" action sends status: "active"
+    upsertSpy.mockResolvedValueOnce({
+      enabled: true,
+      effectiveProvider: "s3",
+      backend: {
+        id: "backend-disabled",
+        companyId: COMPANY_ID,
+        provider: "s3",
+        status: "active",
+        fallbackReadDefault: false,
+        config: {
+          bucket: "disabled-company-bucket",
+          region: "us-east-1",
+          endpoint: null,
+          forcePathStyle: false,
+          keyPrefix: "archive",
+        },
+        configuredCredentials: {
+          hasAccessKeyId: true,
+          hasSecretAccessKey: true,
+          hasSessionToken: false,
+        },
+        lastProbedAt: null,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    });
+    const enableBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Enable storage",
+    )!;
+    expect(enableBtn).toBeDefined();
+    await act(async () => {
+      enableBtn.click();
+    });
+    await vi.waitFor(() => {
+      expect(upsertSpy).toHaveBeenLastCalledWith(
+        COMPANY_ID,
+        expect.objectContaining({
+          provider: "s3",
+          status: "active",
+        }),
+      );
+    });
   });
 
   it("HireFromAwsAgentCoreDialog defaults protocol to a2a and omits invocations when runtime only advertises a2a", async () => {

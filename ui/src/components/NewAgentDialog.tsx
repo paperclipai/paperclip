@@ -1,4 +1,5 @@
 import { useState } from "react";
+import type { Agent } from "@paperclipai/shared";
 import { useCompany } from "../context/CompanyContext";
 import { ExternalAgentInviteDialog } from "./new-agent/ExternalAgentInviteDialog";
 import { HireFromAwsAgentCoreDialog } from "./aws-agentcore/HireFromAwsAgentCoreDialog";
@@ -35,6 +36,7 @@ function NewAgentDialogContent({
     open: boolean;
     setupAgentId?: string;
     initialName?: string;
+    appearance?: Agent["appearance"];
   }>({ open: false });
 
   if (invite && companyId) {
@@ -53,6 +55,7 @@ function NewAgentDialogContent({
         companyId={companyId}
         setupAgentId={hireAwsAgentcore.setupAgentId}
         initialName={hireAwsAgentcore.initialName}
+        appearance={hireAwsAgentcore.appearance}
         onClose={onClose}
         onBack={() =>
           setHireAwsAgentcore((prev) => ({
@@ -83,6 +86,7 @@ function NewAgentDialogContent({
                 open: true,
                 setupAgentId: draft.setupAgentId,
                 initialName: draft.name,
+                appearance: draft.appearance,
               })
           : undefined
       }
