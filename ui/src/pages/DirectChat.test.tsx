@@ -16,12 +16,14 @@ const api = vi.hoisted(() => ({
   markRead: vi.fn(),
   experimentalSettings: vi.fn(),
   directory: vi.fn(),
+  preference: vi.fn(),
   focusShare: { id: "share-1" },
 }));
 
 vi.mock("@/api/directChats", () => ({ directChatsApi: { getThread: api.getThread, send: api.send, markRead: api.markRead } }));
 vi.mock("@/api/instanceSettings", () => ({ instanceSettingsApi: { getExperimental: api.experimentalSettings } }));
 vi.mock("@/api/access", () => ({ accessApi: { listUserDirectory: api.directory } }));
+vi.mock("@/api/workspacePreferences", () => ({ workspacePreferencesApi: { get: api.preference } }));
 vi.mock("@/api/agents", () => ({ agentsApi: { list: async () => [] } }));
 vi.mock("@/api/auth", () => ({ authApi: { getSession: async () => ({ user: { id: "user-1" }, session: { userId: "user-1" } }) } }));
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: "company-1" }) }));
@@ -62,6 +64,7 @@ describe("DirectChat", () => {
     Element.prototype.scrollIntoView = vi.fn();
     api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
     api.markRead.mockResolvedValue({ changed: true });
+    api.preference.mockResolvedValue({ userId: "user-1", submitWithModEnter: false });
     api.directory.mockResolvedValue({
       users: [{ principalId: "user-2", status: "active", user: { id: "user-2", name: "Dana Sender", email: null, image: null } }],
     });
@@ -381,5 +384,48 @@ describe("DirectChat", () => {
     await type("Lunch at noon? Or one?");
     await act(async () => { finish({ id: "m9" }); await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(field.value).toBe("Lunch at noon? Or one?");
+  });
+
+  describe("the Return key", () => {
+    async function typeAndPress(keys: KeyboardEventInit) {
+      api.getThread.mockResolvedValue(thread([]));
+      api.send.mockResolvedValue({ id: "m9" });
+      await render();
+      const field = container.querySelector("textarea")!;
+      const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+      await act(async () => {
+        setValue.call(field, "Lunch?");
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => {
+        field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...keys }));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+
+    it("sends when the person sends with Enter", async () => {
+      await typeAndPress({});
+      expect(api.send).toHaveBeenCalledTimes(1);
+      expect(container.querySelector('button[type="submit"]')?.getAttribute("title")).toBe("Send (Enter)");
+    });
+
+    it("adds a line and does not send when the person sends with Cmd/Ctrl+Enter", async () => {
+      api.preference.mockResolvedValue({ userId: "user-1", submitWithModEnter: true });
+      await typeAndPress({});
+      expect(api.send).not.toHaveBeenCalled();
+      expect(container.querySelector('button[type="submit"]')?.getAttribute("title")).toBe("Send (⌘/Ctrl+Enter)");
+    });
+
+    it("sends on Cmd/Ctrl+Enter when that is the person's shortcut", async () => {
+      api.preference.mockResolvedValue({ userId: "user-1", submitWithModEnter: true });
+      await typeAndPress({ ctrlKey: true });
+      expect(api.send).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not send while the person's shortcut is not known", async () => {
+      api.preference.mockRejectedValue(new Error("offline"));
+      await typeAndPress({});
+      expect(api.send).not.toHaveBeenCalled();
+    });
   });
 });
