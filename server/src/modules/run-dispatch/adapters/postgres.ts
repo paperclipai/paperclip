@@ -1763,12 +1763,24 @@ export function createPostgresRunDispatchAdapter(
   ): Promise<DispatchResolvedInteractionOutcome<T> | null> {
     // Only take the single-statement dispatch CTE when continuation ownership /
     // staleness gating is not requested (`enforceContinuationOwnership === false`,
-    // which is the steady-state warm chat and ordinary run path). Any run that
-    // requests continuation ownership / staleness verification (`enforceContinuationOwnership !== false`)
-    // or carries a recoveryLeaseOwner falls back to the full transactional path so
-    // `decideCurrentRunStaleness()` and `getExecutionBlocker()` evaluate pause holds,
-    // pending thread interactions, dependency blockers, review participants, and
-    // execution blockers without duplicating or drifting from those invariants.
+    // which is the steady-state warm chat and ordinary run path) AND the run is a
+    // coordinator-fenced native `paperclip_runner` execution (`runtime_mode = 'native'`
+    // with an active `native_run_finalizations` coordinator row).
+    //
+    // Why native-only is cancellation-safe without holding the DB row lock across
+    // synchronous callback entry:
+    // - Legacy adapters (such as `http`) neither call `onCancellationReady` nor
+    //   re-check durable DB cancellation before sending remote work, so they rely
+    //   on `withRunOwnershipLocks` holding `heartbeat_runs FOR UPDATE` through
+    //   synchronous `input.dispatch()` entry. All `runtime_mode !== 'native'` runs
+    //   fall back to `withRunOwnershipLocks`.
+    // - On `runtime_mode = 'native'` (`paperclip_runner`), cross-server Stop never
+    //   completes before controller acknowledgement (`native_stop_pending`), and
+    //   `executePaperclipNativeSession` immediately enters `native.coordinator.claim`,
+    //   which locks `native_run_finalizations` and `heartbeat_runs` `FOR UPDATE`
+    //   and aborts with `NativeCancellationPendingRecoveryError` before opening
+    //   any session or sending any remote provider work if Stop was recorded while
+    //   this CTE response was in transit.
     if (
       input.recoveryLeaseOwner ||
       input.enforceContinuationOwnership !== false ||
@@ -1817,7 +1829,7 @@ export function createPostgresRunDispatchAdapter(
           FOR SHARE NOWAIT
         ),
         locked_agent AS MATERIALIZED (
-          SELECT a.id, a.status, a.lifecycle_state, a.lifecycle_holds
+          SELECT a.id, a.adapter_type, a.status, a.lifecycle_state, a.lifecycle_holds
           FROM ${agents} AS a
           WHERE EXISTS (SELECT 1 FROM locked_company)
             AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project))
@@ -1831,6 +1843,8 @@ export function createPostgresRunDispatchAdapter(
             ${heartbeatRuns.companyId} AS company_id,
             ${heartbeatRuns.agentId} AS agent_id,
             ${heartbeatRuns.status} AS status,
+            ${heartbeatRuns.runtimeMode} AS runtime_mode,
+            ${heartbeatRuns.nativeIssueId} AS native_issue_id,
             ${heartbeatRuns.costAccountedAt} AS cost_accounted_at,
             ${heartbeatRuns.resultJson} AS result_json,
             ${heartbeatRuns.usageJson} AS usage_json
@@ -1868,13 +1882,26 @@ export function createPostgresRunDispatchAdapter(
             AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project AS lp WHERE lp.paused_at IS NULL))
             AND lres.project_id IS NOT DISTINCT FROM ${projectId}::uuid
             AND lr.agent_id = ${agentId}::uuid
+            AND la.adapter_type = 'paperclip_runner'
             AND la.lifecycle_state = 'ready'
             AND la.status NOT IN ('paused', 'terminated', 'pending_approval')
             AND coalesce(jsonb_array_length(la.lifecycle_holds), 0) = 0
             AND lr.status = ${input.expectedStatus}
+            AND lr.runtime_mode = 'native'
+            AND lr.native_issue_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM ${nativeRunFinalizations} AS nrf
+              WHERE nrf.company_id = lr.company_id
+                AND nrf.run_id = lr.id
+                AND nrf.issue_id = lr.native_issue_id
+                AND nrf.result_id IS NULL
+                AND nrf.phase NOT IN ('terminal_failure', 'committed', 'applied')
+            )
             AND lr.cost_accounted_at IS NULL
             AND lr.result_json->'cancellation' IS NULL
             AND lr.result_json->'startupCancellation' IS NULL
+            AND lr.result_json->'nativeCancellation' IS NULL
+            AND lr.result_json->'executionCancellation' IS NULL
             AND NOT (
               coalesce(lr.usage_json->'budgetDispatch'->>'reservationId', '') = ${input.reservationId}
               AND lr.usage_json->'budgetDispatch'->>'recoveryLeaseOwner' IS NULL

@@ -29,6 +29,7 @@ import {
   issueThreadInteractions,
   issueTreeHolds,
   issues,
+  nativeRunFinalizations,
   projects,
 } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -116,6 +117,7 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
         await db.delete(issueThreadInteractions).where(inArray(issueThreadInteractions.companyId, createdCompanyIds));
         await db.delete(issueTreeHolds).where(inArray(issueTreeHolds.companyId, createdCompanyIds));
         await db.delete(heartbeatRunEvents).where(inArray(heartbeatRunEvents.companyId, createdCompanyIds));
+        await db.delete(nativeRunFinalizations).where(inArray(nativeRunFinalizations.companyId, createdCompanyIds));
         await db.delete(activityLog).where(inArray(activityLog.companyId, createdCompanyIds));
         await db.delete(issueComments).where(inArray(issueComments.companyId, createdCompanyIds));
         await db.delete(heartbeatRuns).where(inArray(heartbeatRuns.companyId, createdCompanyIds));
@@ -138,7 +140,16 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
     }
   });
 
-  async function seedFixture(opts: { paused?: boolean; runStatus?: "queued" | "running"; agentStatus?: "idle" | "paused" } = {}) {
+  async function seedFixture(
+    opts: {
+      paused?: boolean;
+      runStatus?: "queued" | "running";
+      agentStatus?: "idle" | "paused";
+      adapterType?: string;
+      runtimeMode?: "native" | "legacy";
+      withNativeCoordinator?: boolean;
+    } = {},
+  ) {
     const companyId = randomUUID();
     createdCompanyIds.push(companyId);
     const agentId = randomUUID();
@@ -148,6 +159,9 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
     const commentId = randomUUID();
     const userId = `user-${randomUUID()}`;
     createdUserIds.push(userId);
+    const runtimeMode = opts.runtimeMode ?? "native";
+    const adapterType = opts.adapterType ?? "paperclip_runner";
+    const withNativeCoordinator = opts.withNativeCoordinator ?? runtimeMode === "native";
 
     await db.insert(authUsers).values({
       id: userId,
@@ -176,8 +190,8 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
       role: "engineer",
       status: opts.agentStatus ?? "idle",
       lifecycleState: "ready",
-      adapterType: "paperclip_runner",
-      adapterConfig: { provider: "codex" },
+      adapterType,
+      adapterConfig: adapterType === "paperclip_runner" ? { provider: "codex" } : {},
       runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
     });
     await db.insert(issues).values({
@@ -217,12 +231,13 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
       companyId,
       agentId,
       issueId,
+      nativeIssueId: runtimeMode === "native" ? issueId : null,
       wakeupRequestId,
       status: opts.runStatus ?? "running",
       invocationSource: "on_demand",
       triggerDetail: "manual",
       responsibleUserId: userId,
-      runtimeMode: "native",
+      runtimeMode,
       contextSnapshot: {
         issueId,
         wakeCommentId: commentId,
@@ -230,6 +245,14 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
         wakeReason: "issue_commented",
       },
     });
+    if (withNativeCoordinator) {
+      await db.insert(nativeRunFinalizations).values({
+        runId,
+        companyId,
+        issueId,
+        phase: "observed",
+      });
+    }
     await db
       .update(agentWakeupRequests)
       .set({ runId })
@@ -1841,5 +1864,61 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
     } finally {
       await heartbeatService(db, hbOpts).drainActiveRunExecutions();
     }
+  });
+
+  it("keeps legacy adapters (such as http) on the held-lock transactional dispatch handoff so Stop cannot complete before callback entry", async () => {
+    const httpFixture = await seedFixture({
+      runStatus: "running",
+      adapterType: "http",
+      runtimeMode: "legacy",
+    });
+    await db
+      .update(issues)
+      .set({ executionRunId: httpFixture.runId })
+      .where(eq(issues.id, httpFixture.issueId));
+
+    const reservation = await reserveRunBudget(
+      db,
+      httpFixture.companyId,
+      httpFixture.runId,
+      null,
+      { issueId: httpFixture.issueId },
+      undefined,
+      httpFixture.agentId,
+    );
+
+    const adapter = createPostgresRunDispatchAdapter(db);
+    let loggedBeforeDispatchEntry: string[] = [];
+    primaryMeter.startLog();
+    const beforeGate = readCombinedMeter();
+    const outcome = await adapter.dispatchResolvedInteractionIfCurrent({
+      companyId: httpFixture.companyId,
+      runId: httpFixture.runId,
+      expectedStatus: "running",
+      reservationId: reservation.id,
+      enforceContinuationOwnership: false,
+      now: new Date(),
+      dispatch: async () => {
+        // Snapshot statements sent on primary db up to synchronous callback entry:
+        // `withRunOwnershipLocks` must still be inside its open transaction holding
+        // `heartbeat_runs FOR UPDATE` (BEGIN + FOR UPDATE + UPDATE, before COMMIT).
+        loggedBeforeDispatchEntry = primaryMeter.stopLog().map((entry) => entry.sql.trim());
+        return "http-dispatched-under-lock";
+      },
+    });
+    const afterGate = readCombinedMeter();
+
+    expect(outcome.dispatched).toBe(true);
+    if (outcome.dispatched) {
+      expect(await outcome.resultPromise).toBe("http-dispatched-under-lock");
+    }
+    // Legacy `http` run fell back to the 2-phase transactional handoff (not the 0-tx CTE)
+    expect(afterGate.transactions - beforeGate.transactions).toBeGreaterThanOrEqual(2);
+    expect(
+      loggedBeforeDispatchEntry.some((stmt) => /for\s+update/i.test(stmt) && /"heartbeat_runs"/i.test(stmt)),
+    ).toBe(true);
+    // The final statement observed synchronously at `input.dispatch` entry is the
+    // handedOffAt UPDATE, NOT COMMIT — proving the row lock is still held at callback entry.
+    expect(loggedBeforeDispatchEntry.at(-1) ?? "").toMatch(/^update\s+"heartbeat_runs"/i);
   });
 });
