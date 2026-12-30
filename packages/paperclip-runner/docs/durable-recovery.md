@@ -36,13 +36,17 @@ Supporting runners send `lease_renew` halfway through the remaining lease,
 independently of provider output. After a reconnect they send it at once,
 because no renewal happens while the runner is disconnected. Otherwise a run
 of controller restarts with short connected windows between them could use up
-the lease without a renewal. The request carries the current expiry and
-revocation epoch under the exact connection, lease, and run identity. The
-controller persists an extended expiry before returning `lease_renewed`, which
-also echoes the request's previous expiry. The runner updates its in-memory
-lease without replacing its process, provider, thread, turn, token, or epoch.
-Retries of the same observed expiry replay the persisted extension. Renewal
-never admits an expired, revoked, or differently bound credential.
+the lease without a renewal. When the welcome carries commands, the runner
+waits up to two seconds for `lease_renewed` before it runs them, so a slow
+command cannot delay the renewal. Control frames that arrive during this wait
+keep their order and are processed after the welcome commands. The request
+carries the current expiry and revocation epoch under the exact connection,
+lease, and run identity. The controller persists an extended expiry before
+returning `lease_renewed`, which also echoes the request's previous expiry.
+The runner updates its in-memory lease without replacing its process,
+provider, thread, turn, token, or epoch. Retries of the same observed expiry
+replay the persisted extension. Renewal never admits an expired, revoked, or
+differently bound credential.
 
 The controller answers `lease_renew` (and `pong`) as soon as the frame is
 decrypted, outside the per-connection chain that serializes events, command

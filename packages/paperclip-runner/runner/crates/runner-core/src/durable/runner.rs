@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -47,6 +48,8 @@ enum CommandLifecycle {
 }
 
 const TERMINAL_RESULT_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+const RECONNECT_LEASE_RENEWAL_TIMEOUT: Duration = Duration::from_secs(2);
+const RECONNECT_LEASE_RENEWAL_MAX_DEFERRED_FRAMES: usize = 64;
 const HOST_PARK_PREPARATION_BUDGET: Duration = Duration::from_secs(20);
 const IDLE_PREPARATION_BUDGET: Duration = Duration::from_secs(12);
 const IDLE_PREPARATION_QUIET: Duration = Duration::from_millis(400);
@@ -1044,6 +1047,42 @@ fn run_durable_runner_session<E: CommandExecutor>(
         if let Some(notifications) = notifications.as_mut() {
             notifications.poll(&config, &mut state, &store);
         }
+        let mut deferred_control = VecDeque::new();
+        if reconnected
+            && welcome.lease_renewal_version == Some(1)
+            && state.warm_transition.is_none()
+            && welcome.pending_commands.first().is_some_and(|command| {
+                CommandLifecycle::for_terminal(command) == CommandLifecycle::Continue
+            })
+        {
+            if let Some(credential) = lease.as_mut() {
+                let renewal = renew_lease_before_welcome_commands(
+                    &mut transport,
+                    &state,
+                    &mut connection,
+                    credential,
+                    &mut deferred_control,
+                )?;
+                let now = current_unix_ms()?;
+                match renewal {
+                    ReconnectLeaseRenewal::Renewed => {
+                        next_lease_renewal =
+                            lease_renewal_deadline(now, connection.expires_at_unix_ms);
+                    }
+                    ReconnectLeaseRenewal::Unanswered => {
+                        next_lease_renewal =
+                            lease_renewal_retry_deadline(now, connection.expires_at_unix_ms);
+                    }
+                    ReconnectLeaseRenewal::Disconnected(error) => {
+                        state.record_diagnostic(format!(
+                            "lease renewal reconnect scheduled: {error}"
+                        ));
+                        schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
+                        continue;
+                    }
+                }
+            }
+        }
         let mut sent_source_seq = state.acked_source_seq;
         let mut replayed_through_source_seq = state.highest_source_seq();
         let mut quiet_through_command_seq = state.last_controller_command_seq;
@@ -1295,15 +1334,8 @@ fn run_durable_runner_session<E: CommandExecutor>(
                     break;
                 }
                 // Retry a lost reply before expiry without flooding the channel.
-                next_lease_renewal = now.saturating_add(
-                    5_000.min(
-                        connection
-                            .expires_at_unix_ms
-                            .saturating_sub(now)
-                            .saturating_div(2)
-                            .max(1),
-                    ),
-                );
+                next_lease_renewal =
+                    lease_renewal_retry_deadline(now, connection.expires_at_unix_ms);
             }
             // Read control before starting another fsynced provider batch.
             // Consuming the last cumulative ACK must not let a new output
@@ -1345,7 +1377,9 @@ fn run_durable_runner_session<E: CommandExecutor>(
                 && executor
                     .retained_output_command_seq()
                     .is_some_and(|seq| seq > quiet_through_command_seq);
-            let control_message = if live_output || retained_output {
+            let control_message = if let Some(message) = deferred_control.pop_front() {
+                Ok(Some(message))
+            } else if live_output || retained_output {
                 transport.receive_queued_json()
             } else {
                 transport.receive_json()
@@ -1817,6 +1851,60 @@ fn host_park_checkpoint_is_settled(state: &DurableState) -> bool {
 
 fn lease_renewal_deadline(now: u64, expires_at: u64) -> u64 {
     now.saturating_add(expires_at.saturating_sub(now) / 2)
+}
+
+fn lease_renewal_retry_deadline(now: u64, expires_at: u64) -> u64 {
+    now.saturating_add(5_000.min(expires_at.saturating_sub(now).saturating_div(2).max(1)))
+}
+
+enum ReconnectLeaseRenewal {
+    Renewed,
+    Unanswered,
+    Disconnected(DurableRunnerError),
+}
+
+fn renew_lease_before_welcome_commands(
+    transport: &mut AuthenticatedTransport,
+    state: &DurableState,
+    connection: &mut ConnectionMetadata,
+    credential: &mut LeaseCredential,
+    deferred: &mut VecDeque<Value>,
+) -> Result<ReconnectLeaseRenewal, DurableRunnerError> {
+    credential.renewal_requested = true;
+    if let Err(error) = transport.send_json(&control_envelope(
+        state,
+        connection,
+        "lease_renew",
+        json!({
+            "connectionLeaseExpiresAtUnixMs": connection.expires_at_unix_ms,
+            "connectionLeaseRevocationEpoch": connection.revocation_epoch,
+        }),
+    )) {
+        return Ok(ReconnectLeaseRenewal::Disconnected(error));
+    }
+    let deadline = Instant::now() + RECONNECT_LEASE_RENEWAL_TIMEOUT;
+    while Instant::now() < deadline && deferred.len() < RECONNECT_LEASE_RENEWAL_MAX_DEFERRED_FRAMES
+    {
+        let message = match transport.receive_json() {
+            Ok(Some(message)) => message,
+            Ok(None) => continue,
+            Err(error) => return Ok(ReconnectLeaseRenewal::Disconnected(error)),
+        };
+        if message.get("kind").and_then(Value::as_str) != Some("lease_renewed") {
+            deferred.push_back(message);
+            continue;
+        }
+        if let Err(error) = validate_control_identity(&message, state, Some(connection)) {
+            return Ok(ReconnectLeaseRenewal::Disconnected(
+                DurableRunnerError::invalid(format!(
+                    "control identity mismatch closed the connection: {error}"
+                )),
+            ));
+        }
+        apply_lease_renewal(&message, connection, credential)?;
+        return Ok(ReconnectLeaseRenewal::Renewed);
+    }
+    Ok(ReconnectLeaseRenewal::Unanswered)
 }
 
 fn apply_lease_renewal(
