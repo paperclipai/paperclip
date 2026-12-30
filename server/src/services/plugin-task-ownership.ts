@@ -603,7 +603,7 @@ export function buildRunnerTaskIdentityMetadata(
 
 type WarmSyncedLeaseIdentityProof = {
   dispose: () => void;
-  signal: AbortSignal;
+  signal?: AbortSignal;
   isActive?: () => boolean;
 };
 
@@ -626,24 +626,24 @@ function warmSyncedLeaseIdentityKey(
 }
 
 /**
- * Records a single-use, operation-scoped proof immediately after a post-RPC
- * `environment_leases` update has verified active non-retiring lease ownership
- * and persisted `runnerTaskIdentity`. Bound strictly to the active startup
- * operation (`signal` + `onFinish` lifecycle) with no time-based TTL, and
- * revoked immediately when the startup context finishes/aborts or any lease
- * retirement/cleanup writer clears the lease.
+ * Records a single-use proof that `WARM_ATTACHMENT_PREPARE_FAST_SQL` (or a
+ * post-RPC `check_project_auth` lease update) has verified active non-retiring
+ * lease ownership and persisted `runnerTaskIdentity` for this exact `(companyId,
+ * leaseId, runId, taskId)` attach operation. Uses no time-based TTL; cleared on
+ * consumption, on `signal` abort, and by every lease error, stop, release,
+ * resume, or retirement writer.
  */
 export function noteWarmPreparedLeaseIdentitySynced(
   db: Db,
   binding: { companyId: string; leaseId: string; runId: string; taskId: string },
   runnerTaskIdentity: Record<string, unknown>,
-  scope: {
-    signal: AbortSignal;
+  scope?: {
+    signal?: AbortSignal;
     isActive?: () => boolean;
-    onFinish?: (listener: () => void) => () => void;
   },
 ): void {
-  if (scope.signal.aborted || (scope.isActive && !scope.isActive())) return;
+  const signal = scope?.signal;
+  if (signal?.aborted || (scope?.isActive && !scope.isActive())) return;
   let entries = warmSyncedLeaseIdentitiesByDb.get(db);
   if (!entries) {
     entries = new Map();
@@ -668,14 +668,12 @@ export function noteWarmPreparedLeaseIdentitySynced(
       entries.delete(key);
     }
   };
-  scope.signal.addEventListener("abort", revoke, { once: true });
-  const removeFinish = scope.onFinish ? scope.onFinish(revoke) : () => {};
+  if (signal) signal.addEventListener("abort", revoke, { once: true });
   proof = {
-    signal: scope.signal,
-    isActive: scope.isActive,
+    signal,
+    isActive: scope?.isActive,
     dispose: () => {
-      scope.signal.removeEventListener("abort", revoke);
-      removeFinish();
+      if (signal) signal.removeEventListener("abort", revoke);
     },
   };
   entries.set(key, proof);
@@ -708,7 +706,7 @@ function takeWarmPreparedLeaseIdentitySynced(
   if (!proof) return false;
   proof.dispose();
   entries.delete(key);
-  return !proof.signal.aborted && (!proof.isActive || proof.isActive());
+  return !proof.signal?.aborted && (!proof.isActive || proof.isActive());
 }
 
 /**

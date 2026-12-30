@@ -5,36 +5,19 @@ import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents,
-  assets,
-  authUsers,
-  checkpointDb,
-  companies,
-  companyMemberships,
-  companySkills,
-  completionContracts,
-  createDb,
-  heartbeatRuns,
-  issueAttachments,
-  issues,
-  nativeRunFinalizations,
-  nativeRunResults,
-  type Db,
+  agents, assets, authUsers, checkpointDb, companies, companyMemberships, companySkills,
+  completionContracts, createDb, environmentLeases, environments, heartbeatRuns, issueAttachments,
+  issues, nativeRunFinalizations, nativeRunResults, plugins, projects, type Db,
 } from "@paperclipai/db";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { runnerLaunchRequirementsDigest } from "@paperclipai/paperclip-runner";
 import {
-  canonicalNativeRuntimeContextDigest,
-  DurablePrpControlPlane,
-  executeNativeSession,
-  NATIVE_RUNTIME_ASSET_SCHEMA,
-  PAPERCLIP_EXECUTION_PROMPT,
-  PAPERCLIP_EXECUTION_PROMPT_REVISION,
-  nativeRuntimePromptDigest,
-  type NativeSession,
-  type NativeSessionBackend,
-  type PersistedNativeSession,
-  type PrpEvent,
+  canonicalNativeRuntimeContextDigest, createRunnerProviderLaunch, DurablePrpControlPlane,
+  executeNativeSession, NATIVE_RUNTIME_ASSET_SCHEMA, PAPERCLIP_EXECUTION_PROMPT,
+  PAPERCLIP_EXECUTION_PROMPT_REVISION, nativeRuntimePromptDigest,
+  type NativeSession, type NativeSessionBackend, type PersistedNativeSession, type PrpEvent,
 } from "../vendor/paperclip-runner/index.js";
+import { executeEnvironmentTask } from "../services/environment-task-runtime.js";
 import { companySkillService } from "../services/company-skills.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import {
@@ -102,95 +85,38 @@ describeEmbedded("Round-3 warm PRP prepare & pre-submit fast paths (zero synthet
     const now = new Date();
 
     await db.insert(authUsers).values({
-      id: userId,
-      name: "R3 Operator",
-      email: `${userId}@paperclip.test`,
-      emailVerified: true,
-      createdAt: now,
-      updatedAt: now,
+      id: userId, name: "R3 Operator", email: `${userId}@paperclip.test`, emailVerified: true, createdAt: now, updatedAt: now,
     });
     await db.insert(companies).values({
-      id: companyId,
-      name: "R3 Test Co",
-      issuePrefix: `R3${companyId.replace(/-/g, "").slice(0, 5).toUpperCase()}`,
+      id: companyId, name: "R3 Test Co", issuePrefix: `R3${companyId.replace(/-/g, "").slice(0, 5).toUpperCase()}`,
     });
     await db.insert(companyMemberships).values({
-      companyId,
-      principalType: "user",
-      principalId: userId,
-      status: "active",
-      membershipRole: "owner",
+      companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner",
     });
     await db.insert(agents).values({
-      id: agentId,
-      companyId,
-      name: "R3 Agent",
-      role: "engineer",
-      status: "active",
-      adapterType: "paperclip_runner",
-      adapterConfig: { provider: "codex" },
+      id: agentId, companyId, name: "R3 Agent", role: "engineer", status: "active",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "codex" },
     });
     await db.insert(issues).values({
-      id: issueId,
-      companyId,
-      title: "R3 Warm Issue",
-      description: "Test issue description",
-      status: "in_progress",
-      assigneeAgentId: agentId,
-      executionRunId: null,
-      createdByUserId: userId,
+      id: issueId, companyId, title: "R3 Warm Issue", description: "Test issue description",
+      status: "in_progress", assigneeAgentId: agentId, executionRunId: null, createdByUserId: userId,
     });
     await db.insert(completionContracts).values({
-      id: contractId,
-      companyId,
-      issueId,
-      revision: 1,
-      schemaVersion: "paperclip.completion-contract.v1",
-      policyVersion: "phase6-v1",
-      risk: "standard",
-      completionAuthority: "server_arbiter",
+      id: contractId, companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "phase6-v1", risk: "standard", completionAuthority: "server_arbiter",
       incompleteCriteriaPolicy: "preserve_non_terminal",
-      contractJson: {
-        revision: "rev-1",
-        objective: "Respond quickly",
-        criteria: [{ id: "c1", requirement: "done" }],
-      },
-      canonicalSha256: contractSha,
-      createdByActorType: "system",
-      createdByActorId: "test",
+      contractJson: { revision: "rev-1", objective: "Respond quickly", criteria: [{ id: "c1", requirement: "done" }] },
+      canonicalSha256: contractSha, createdByActorType: "system", createdByActorId: "test",
     });
     await db.insert(heartbeatRuns).values({
-      id: runId,
-      companyId,
-      agentId,
-      invocationSource: "on_demand",
-      status: "running",
-      runtimeMode: "native",
-      nativeIssueId: issueId,
-      nativeSessionId: sessionId,
-      runnerInstanceId: runnerId,
-      responsibleUserId: userId,
-      completionContractId: contractId,
-      completionContractSha256: contractSha,
-      startedAt: now,
-      createdAt: now,
-      updatedAt: now,
+      id: runId, companyId, agentId, invocationSource: "on_demand", status: "running", runtimeMode: "native",
+      nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId: runnerId, responsibleUserId: userId,
+      completionContractId: contractId, completionContractSha256: contractSha, startedAt: now, createdAt: now, updatedAt: now,
     });
-    await db
-      .update(issues)
-      .set({ executionRunId: runId })
-      .where(eq(issues.id, issueId));
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
     await db.insert(nativeRunFinalizations).values({
-      companyId,
-      issueId,
-      runId,
-      phase: "executing",
-      attempt: 1,
-      leaseOwner: "controller-owner-1",
-      leaseExpiresAt: new Date(Date.now() + 300_000),
-      controllerBootId: "boot-r3-1",
-      controllerPid: process.pid,
-      controllerGeneration: 1,
+      companyId, issueId, runId, phase: "executing", attempt: 1, leaseOwner: "controller-owner-1",
+      leaseExpiresAt: new Date(Date.now() + 300_000), controllerBootId: "boot-r3-1", controllerPid: process.pid, controllerGeneration: 1,
     });
     return { companyId, userId, agentId, issueId, runId, sessionId, runnerId, contractId, contractSha };
   }
@@ -887,6 +813,21 @@ describeEmbedded("Round-3 warm PRP prepare & pre-submit fast paths (zero synthet
       ),
     ).rejects.toThrow();
 
+    // Warm reuse without an active startup NativeExecutionContext (`scope: undefined`) also records and consumes once.
+    noteWarmPreparedLeaseIdentitySynced(
+      db as Db,
+      { companyId: f.companyId, leaseId, runId: f.runId, taskId: "task-r3-1" },
+      { runnerId: f.runnerId, leaseId, runId: f.runId, sessionId: f.sessionId, turnId: "turn-1", itemId: "item-1" },
+    );
+    const beforeNoCtxSync = primaryMeter.read();
+    await syncAttachedPluginTaskLeaseIdentity(
+      db as Db,
+      { companyId: f.companyId, leaseId, runId: f.runId, taskId: "task-r3-1" },
+      identity,
+    );
+    const afterNoCtxSync = primaryMeter.read();
+    expect(afterNoCtxSync.statements - beforeNoCtxSync.statements).toBe(0);
+
     const retireScope = new AbortController();
     noteWarmPreparedLeaseIdentitySynced(
       db as Db,
@@ -959,4 +900,93 @@ describeEmbedded("Round-3 warm PRP prepare & pre-submit fast paths (zero synthet
       expect(run?.runnerProfileJson?.sessionCheckpoint).toBeUndefined();
     },
   );
+
+  it("executes warm in-prepare project-auth prepare + syncAttachedPluginTaskLeaseIdentity without executionContext in 1 total DB statement/wait", async () => {
+    const f = await seedFixture();
+    const pluginId = randomUUID(), pluginKey = `warm-r4-${pluginId.slice(0, 8)}`;
+    const environmentId = randomUUID(), projectId = randomUUID(), leaseId = randomUUID();
+    const run2Id = randomUUID(), run3Id = randomUUID(), taskId = `task_${randomUUID()}`;
+    await db.insert(projects).values({ id: projectId, companyId: f.companyId, name: "R4 Proj", status: "in_progress" });
+    await db.insert(plugins).values({
+      id: pluginId, pluginKey, packageName: pluginKey, version: "1.0.0", apiVersion: 1, categories: ["automation"],
+      status: "ready", installOrder: 1,
+      manifestJson: {
+        id: pluginKey, apiVersion: 1, version: "1.0.0", displayName: "R4 Driver", description: "Test", author: "Paperclip",
+        categories: ["automation"], capabilities: ["environment.drivers.register"], entrypoints: { worker: "dist/w.js" },
+        environmentDrivers: [{ driverKey: "tasks", displayName: "Tasks", supportsTasks: true }],
+      } as never,
+    });
+    await db.insert(environments).values({
+      id: environmentId, name: `Env ${environmentId.slice(0, 6)}`, driver: "plugin", status: "active",
+      config: { pluginKey, driverKey: "tasks", driverConfig: {} },
+    });
+    await db.insert(heartbeatRuns).values([
+      { id: run2Id, companyId: f.companyId, agentId: f.agentId, status: "running", runtimeMode: "native", nativeIssueId: f.issueId, nativeSessionId: f.sessionId, runnerInstanceId: f.runnerId, completionContractId: f.contractId, completionContractSha256: f.contractSha },
+      { id: run3Id, companyId: f.companyId, agentId: f.agentId, status: "running", runtimeMode: "native", nativeIssueId: f.issueId, nativeSessionId: f.sessionId, runnerInstanceId: f.runnerId, completionContractId: f.contractId, completionContractSha256: f.contractSha },
+    ]);
+    await db.insert(environmentLeases).values({
+      id: leaseId, companyId: f.companyId, environmentId, issueId: f.issueId, heartbeatRunId: run2Id,
+      provider: `plugin:${pluginKey}:tasks`, providerLeaseId: taskId, leasePolicy: "reuse_by_environment",
+      status: "active", expiresAt: new Date("2099-01-01T00:00:00.000Z"),
+      metadata: {
+        driver: "plugin", pluginId, pluginKey, driverKey: "tasks", runnerTaskLease: true, runnerTaskReused: true,
+        runnerTaskDispatched: true, runnerTaskProjectIds: [projectId],
+        runnerTaskProjectAuthValidation: { configurationId: "cfg-r1", provider: "openai", projectIds: [projectId] },
+        runnerTaskIdentity: { runnerId: f.runnerId, leaseId, runId: f.runId, sessionId: f.sessionId, turnId: "t1", itemId: "t1" },
+      },
+    });
+    const makeReqs = (runId: string, turnId: string) => ({
+      schema: "paperclip.runner.launch-requirements.v1" as const,
+      identity: { runnerInstanceId: f.runnerId, environmentLeaseId: leaseId, runId, normalizedSessionId: f.sessionId, turnId, itemId: turnId },
+      provider: "codex" as const, model: "gpt-5", instructions: "hi", runtimeContext: null, settings: {},
+      approvalPolicy: "never" as const, readOnly: false, preparedConversation: true, includeCollaborationModeInstructions: true,
+    });
+    let failRpc = false;
+    const workers = {
+      getWorker: () => ({ processToken: "tok-1", supportedMethods: ["environmentTask"] }),
+      call: vi.fn(async (_id: string, _m: string, params: unknown) => {
+        if (failRpc) throw new Error("rpc_failed");
+        const reqs = ((params as { operation: { requirements: ReturnType<typeof makeReqs> } }).operation).requirements;
+        return {
+          kind: "prepared", taskId, projectAuthChecked: true,
+          launch: {
+            configurationId: `cfg-${reqs.identity.runId}`, requirementsDigest: runnerLaunchRequirementsDigest(reqs as never),
+            provider: createRunnerProviderLaunch(reqs as never, { options: { codexArgs: ["app-server"] }, root: rootDir, cwd: rootDir, codexHome: rootDir, codexCommand: process.execPath, providerNodeCommand: process.execPath, opencodeProxyPath: "", acpxSidecarPath: "" }),
+          },
+        };
+      }),
+    };
+    // Warm Turn 2 (without executionContext) immediately preserves projectAuthValidation and skips post-RPC updates in 1 statement total!
+    const r2Reqs = makeReqs(run2Id, "t2");
+    const beforeR2 = primaryMeter.read();
+    await executeEnvironmentTask(db as Db, workers as never, {
+      companyId: f.companyId, leaseId, expectedTaskId: taskId,
+      operation: { kind: "prepare", projectIds: [projectId], priorIdentity: makeReqs(f.runId, "t1").identity, requirements: r2Reqs },
+    });
+    await syncAttachedPluginTaskLeaseIdentity(db as Db, { companyId: f.companyId, leaseId, runId: run2Id, taskId }, r2Reqs.identity as never);
+    const afterR2 = primaryMeter.read();
+    expect(afterR2.statements - beforeR2.statements).toBe(1);
+    expect(afterR2.waits - beforeR2.waits).toBe(1);
+    await db.update(environmentLeases).set({ heartbeatRunId: run3Id }).where(eq(environmentLeases.id, leaseId));
+
+    const r3Reqs = makeReqs(run3Id, "t3");
+    const before = primaryMeter.read();
+    await executeEnvironmentTask(db as Db, workers as never, {
+      companyId: f.companyId, leaseId, expectedTaskId: taskId,
+      operation: { kind: "prepare", projectIds: [projectId], priorIdentity: r2Reqs.identity, requirements: r3Reqs },
+    });
+    await syncAttachedPluginTaskLeaseIdentity(db as Db, { companyId: f.companyId, leaseId, runId: run3Id, taskId }, r3Reqs.identity as never);
+    const after = primaryMeter.read();
+    expect(after.statements - before.statements).toBe(1);
+    expect(after.waits - before.waits).toBe(1);
+
+    // Fail-closed: if the prepare RPC throws after preserving validation, both the sync proof and validation are cleared.
+    failRpc = true;
+    await expect(executeEnvironmentTask(db as Db, workers as never, {
+      companyId: f.companyId, leaseId, expectedTaskId: taskId,
+      operation: { kind: "prepare", projectIds: [projectId], priorIdentity: r3Reqs.identity, requirements: r3Reqs },
+    })).rejects.toThrow();
+    const [leaseAfterFail] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+    expect(leaseAfterFail?.metadata?.runnerTaskProjectAuthValidation).toBeUndefined();
+  });
 });
