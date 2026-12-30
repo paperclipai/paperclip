@@ -3,7 +3,7 @@ import { privateIdentityBrowser } from "./identity-private-browser.js";
 import { pollUntil } from "../api.js";
 import type { AiConnectionList } from "../../../packages/shared/src/ai-connections.js";
 import type { ConnectionGrantsResponse, ToolConnectionInstall } from "../../../packages/shared/src/types/tool-access.js";
-import { NEW_COMPANY_MODEL, NativeProofFailure, nativeSetupRequest, requireNativeFirstAgentProof,
+import { NEW_COMPANY_MODEL, NativeProofFailure, nativeProbeCause, nativeProbeFailureReason, nativeSetupRequest, requireNativeFirstAgentProof,
   type NativeCompany, type NativeFirstAgent, type NativeSetupProbe, type NativeSetupRequest, type NewCompanyNativeReceipt } from "./identity-new-company-native-proof.js";
 import type { IdentityPrivateStep } from "./identity-private-browser-steps.js";
 export type { NewCompanyNativeReceipt } from "./identity-new-company-native-proof.js";
@@ -83,7 +83,7 @@ export async function runNativeNewCompanyInPrivateBrowser(input: Input & {
       }
       const request = nativeSetupRequest({ companyId: company.id, adapterType: probe ? decodeURIComponent(probe[1]!) : String(body.adapterType ?? ""), body, sequence }, input.credential);
       if (probe) probes.push({ ...request, httpStatus: response.status(), resultAdapterType: String(result.adapterType ?? ""), status: String(result.status ?? ""),
-        checks: Array.isArray(result.checks) ? result.checks.map(row => ({ code: String(row.code ?? ""), level: String(row.level ?? "") })) : [] });
+        checks: Array.isArray(result.checks) ? result.checks.map(row => ({ code: String(row.code ?? ""), level: String(row.level ?? "") })) : [], cause: nativeProbeCause(result.checks) });
       else hires.push({ ...request, httpStatus: response.status(), resultAgentId: String((result.agent as { id?: string } | undefined)?.id ?? "") });
     })(); reads.add(pending); void pending.catch(error => errors.push(error)).finally(() => reads.delete(pending));
   };
@@ -103,7 +103,12 @@ export async function runNativeNewCompanyInPrivateBrowser(input: Input & {
     if (!connection) throw new Error("Public new-company account creation receipt missing");
     step("new-company-model"); await page.getByRole("combobox", { name: "Model", exact: true }).selectOption(NEW_COMPANY_MODEL);
     step("new-company-connect"); await page.getByRole("button", { name: "Connect", exact: true }).click();
-    await expect(page.getByRole("button", { name: "Get started", exact: true })).toBeVisible({ timeout: remaining() }); await settleReads();
+    const started = page.getByRole("button", { name: "Get started", exact: true });
+    await pollUntil({ label: "first-agent model test result", deadlineAt: Date.now() + remaining(),
+      load: async () => errors.length > 0 || probes.some(probe => nativeProbeFailureReason(probe)) || await started.isVisible(), accept: settled => settled });
+    await settleReads();
+    const failed = probes.map(probe => nativeProbeFailureReason(probe)).find(reason => reason !== undefined);
+    if (failed) step(`new-company-test-${failed}`);
     if (probes.length !== 1 || probes[0]?.status !== "pass") throw new Error("The selected native account/model test did not pass");
   } finally { page.off("response", onResponse); }
   step("new-company-readback"); const agents = await get<NativeFirstAgent[]>(`/api/companies/${company.id}/agents`);

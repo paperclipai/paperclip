@@ -12,7 +12,7 @@ import type {
 } from "../../packages/shared/src/types/issue.js";
 import type { LiveFixtureValues } from "./live-fixtures.js";
 import type { MatrixExecution } from "./types.js";
-import { chatProviderRuns, classifyPreDispatchExecutionWait, isAssigneeChangedUnstartedRun, isBlockedUnstartedWake, verifyChatAdmissionWaitCoverage, type ChatAdmissionWait } from "./non-execution-wake.js";
+import { chatCompletionReportSkipped, chatProviderRuns, classifyPreDispatchExecutionWait, isAssigneeChangedUnstartedRun, isBlockedUnstartedWake, verifyChatAdmissionWaitCoverage, type ChatAdmissionWait } from "./non-execution-wake.js";
 import { collectRunEvents } from "./run-observations.js";
 import { chatMarker } from "./chat-cases.js";
 import { assertChatRememberedAfterRestart, assertChatStartupStopped, isChatStopReady, runChatHardeningFlow } from "./chat-hardening.js";
@@ -327,14 +327,16 @@ export async function collectChatRunEvidence(
   const reassignedBeforeStart = isAssigneeChangedUnstartedRun(run);
   const terminalBeforeStart = run.status === "cancelled" && run.errorCode === "issue_terminal_status" &&
     run.startedAt === null && run.logStore === null && run.logRef === null;
+  const reportSkipped = chatCompletionReportSkipped(run) && run.logStore == null && run.logRef == null;
   return {
     runId: run.id,
     ...(providerNeverStarted ? { logOmissionReason: "provider_not_started" } : {}),
     ...(admissionWait ? { logOmissionReason: "pre_dispatch_execution_wait" } : {}),
     ...(reassignedBeforeStart ? { logOmissionReason: "assignee_changed_before_start" } : {}),
     ...(terminalBeforeStart ? { logOmissionReason: "issue_terminal_before_start" } : {}),
+    ...(reportSkipped ? { logOmissionReason: "chat_completion_already_reported" } : {}),
     log: isResetRun(run) || isBlockedUnstartedWake({ ...run }) || providerNeverStarted || admissionWait || reassignedBeforeStart
-      || terminalBeforeStart
+      || terminalBeforeStart || reportSkipped
       ? null
       : await api.get(`/api/heartbeat-runs/${run.id}/log?limitBytes=1048576`),
     events: admissionEvents ?? await collectRunEvents((afterSeq, limit) =>

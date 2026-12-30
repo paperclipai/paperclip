@@ -1,6 +1,6 @@
 import type { ChatCatalogCase, ChatCatalogGrade } from "./chat-catalog-contract.js";
 import type { ChatIssue, ChatRun } from "./chat-flow.js";
-import { isAssigneeChangedUnstartedRun } from "./non-execution-wake.js";
+import { chatCompletionReportSkipped, isAssigneeChangedUnstartedRun } from "./non-execution-wake.js";
 type CancellationCase = Pick<ChatCatalogCase, "runPolicy"> & Partial<Pick<ChatCatalogCase, "scenarioId" | "expectedCancelledWorkerRun">>;
 export function assertExpectedWorkerCancellation(implementation: CancellationCase) {
   const flag = implementation.runPolicy?.kind === "source-settled-with-active-work"
@@ -71,8 +71,21 @@ export function chatCatalogSupersededQueuedRuns(runs: ChatRun[], source?: ChatIs
 }
 /** The raw ledger without superseded queued runs: the runs that count as provider work. */
 export function chatCatalogProviderRuns(runs: ChatRun[], source?: ChatIssue): ChatRun[] {
-  const superseded = new Set(chatCatalogSupersededQueuedRuns(runs, source).map(run => run.id));
+  const superseded = new Set([...chatCatalogSupersededQueuedRuns(runs, source), ...chatCatalogSkippedReportRuns(runs, source)].map(run => run.id));
   return runs.filter(run => !superseded.has(run.id));
+}
+export function chatCatalogSkippedReportRuns(runs: ChatRun[], source?: ChatIssue): ChatRun[] {
+  if (!source) return [];
+  const finished = runs.filter(run => typeof taskId(run) === "string" && taskId(run) !== source.id && run.status === "succeeded").length;
+  const used = new Set<string>(), skipped: ChatRun[] = [];
+  for (const run of runs) {
+    const reported = record(run.contextSnapshot).chatCompletionAlreadyReported;
+    if (skipped.length >= finished || !chatCompletionReportSkipped(run) || taskId(run) !== source.id || !Array.isArray(reported) || reported.some(id => used.has(id))
+      || !runs.some(other => other.id !== run.id && other.agentId === run.agentId && other.companyId === run.companyId && taskId(other) === source.id
+        && other.status === "succeeded" && !chatCompletionReportSkipped(other))) continue;
+    reported.forEach(id => used.add(id)); skipped.push(run);
+  }
+  return skipped;
 }
 const AGENT_TOOL_CALL_LOOP = "agent_tool_call_loop";
 export const CHAT_CATALOG_MAX_CONTINUED_TURNS = 1;
