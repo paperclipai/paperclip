@@ -5938,7 +5938,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         ? Promise.resolve()
         : this.#awaitWarmRunAttachmentReady();
     const canOverlapReadinessWithRegistration =
-      !isSourceReconciliation && !this.#releaseEpisode && !usedQuiescentReadinessFastPath && Boolean(this.options.controlPlaneRegistration);
+      !retainingSource && !this.#releaseEpisode && !this.options.prepareLaunch && !usedQuiescentReadinessFastPath && Boolean(this.options.controlPlaneRegistration);
     let overlappedRegistration: ControlPlaneRegistration | null = null;
     if (!canOverlapReadinessWithRegistration) {
       if (this.#releaseEpisode) await this.#resumeReleasedRunner(input.runId);
@@ -6061,7 +6061,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       usedQuiescentReadinessFastPath &&
       Boolean(this.options.controlPlaneRegistration) &&
       this.options.canOverlapWarmHostPrepareWithAttach?.(core) === true;
-    const skipRemotePrepareLaunch = cachedPreparedLaunch !== null && !needsHostIdentityPrepare;
+    const skipRemotePrepareLaunch =
+      cachedPreparedLaunch !== null && !needsHostIdentityPrepare && !retainingSource;
 
     let prefetchedEndpointStarted = overlappedRegistration !== null;
     const registerAndPrefetch = async (): Promise<ControlPlaneRegistration> => {
@@ -6183,7 +6184,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       let commandId = baseCommandId;
       this.#assertStartupOpen();
       this.#runAttachTemplate = structuredClone(runAttachTemplate);
-      if (!staged && (this.options.provider ?? "codex") === "codex" && !this.options.prepareLaunch && this.options.onStagedRunAttachment) {
+      const isStagedRunAttachment =
+        Boolean(staged) ||
+        ((this.options.provider ?? "codex") === "codex" &&
+          !this.options.prepareLaunch &&
+          Boolean(this.options.onStagedRunAttachment));
+      if (!staged && isStagedRunAttachment) {
         // Registration already installed the target writer. Stage and queue
         // share the existing attachment checkpoint; no duplicate owner reads.
         core.stageRunAttachment(desired, runAttachTemplate);
@@ -6191,6 +6197,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const payload = {
         ...runAttachTemplate,
         paperclipNextAuthority: { identity: desired, connection,
+          ...(isStagedRunAttachment ? { staged: true as const } : {}),
           ...(this.options.acpxCandidateAdmission?.agent === "kimi"
             ? { candidateAdmission: bindAcpxCandidateAdmission(this.options.acpxCandidateAdmission, desired) } : {}),
         },

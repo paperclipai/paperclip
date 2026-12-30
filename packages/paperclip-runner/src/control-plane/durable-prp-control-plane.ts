@@ -3912,7 +3912,12 @@ export class DurablePrpControlPlane {
     connection: AuthorityConnection,
     value: unknown,
   ): boolean {
-    if (connection.warmTransitionInPlaceVersion !== 1 || !isRecord(value) || value.kind !== "command") {
+    if (
+      connection.warmTransitionInPlaceVersion !== 1 ||
+      this.#store.state.stagedRunAttachment !== undefined ||
+      !isRecord(value) ||
+      value.kind !== "command"
+    ) {
       return false;
     }
     const wireCommand = value.payload;
@@ -4020,7 +4025,8 @@ export class DurablePrpControlPlane {
     if (
       this.#protocolIntegrityError !== null ||
       this.#checkpointPersistenceFailed ||
-      this.#store.state.warmTransition !== undefined
+      this.#store.state.warmTransition !== undefined ||
+      this.#store.state.stagedRunAttachment !== undefined
     ) {
       return false;
     }
@@ -6416,6 +6422,7 @@ export class DurablePrpControlPlane {
         }
         const canActivateReplayInPlace =
           connection.warmTransitionInPlaceVersion === 1 &&
+          this.#store.state.stagedRunAttachment === undefined &&
           isRecord(receipt.connection) &&
           receipt.connection.mode === "external";
         const replayIdentity = receipt.oldIdentity;
@@ -6549,8 +6556,10 @@ export class DurablePrpControlPlane {
           : null;
       const canActivateInPlace =
         connection.warmTransitionInPlaceVersion === 1 &&
+        this.#store.state.stagedRunAttachment === undefined &&
         nextConnection?.mode === "external";
       const deferredAckEnvelope =
+        canActivateInPlace &&
         connection.unacknowledgedEvents > 0
           ? this.#controlEnvelope(
               connection,
@@ -7045,7 +7054,9 @@ export class DurablePrpControlPlane {
     this.#eventCommittedAt = Date.now();
     const canDeferAck = !critical || attachBurstCoalescibleEventTypes.has(eventType);
     const deferAcrossWarmAttachPackets =
-      (eventType !== "run.attached" || connection.warmTransitionInPlaceVersion === 1) &&
+      (eventType !== "run.attached" ||
+        (connection.warmTransitionInPlaceVersion === 1 &&
+          this.#store.state.stagedRunAttachment === undefined)) &&
       attachBurstCoalescibleEventTypes.has(eventType) &&
       this.#hasPendingWarmRunAttachCommand() &&
       connection.unacknowledgedEvents + 1 < maxEventsPerAck;

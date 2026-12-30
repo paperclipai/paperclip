@@ -235,18 +235,11 @@ const FAST_SEAL_EMPTY_FIRST_TURN_QUEUED_INPUT_SQL = `
         or i.conversation_agent_id is not null
         or i.execution_run_id is distinct from r.id
         or (r.context_snapshot ->> 'antigravitySwarmCommentId') is not null
-        or not exists (
-          select 1 from agent_wakeup_requests w
-          where w.company_id = $1::uuid
-            and w.agent_id = $4::uuid
-            and w.status = $6::text
-            and (w.payload ->> 'issueId') = $2::text
-        )
       )
   ), updated_run as (
     update heartbeat_runs r
-    set context_snapshot = coalesce(r.context_snapshot, '{}'::jsonb) || $7::jsonb,
-        updated_at = $8::timestamptz
+    set context_snapshot = coalesce(r.context_snapshot, '{}'::jsonb) || $6::jsonb,
+        updated_at = $7::timestamptz
     from eligible_empty e
     where r.id = e.id
     returning 1
@@ -285,7 +278,6 @@ export async function claimFirstTurnQueuedInput(
           binding.runId,
           binding.agentId,
           FIRST_TURN_QUEUED_INPUT_KEY,
-          DEFERRED_WAKE_STATUS,
           JSON.stringify({ [FIRST_TURN_QUEUED_INPUT_KEY]: emptyReceipt }),
           now.toISOString(),
         ],

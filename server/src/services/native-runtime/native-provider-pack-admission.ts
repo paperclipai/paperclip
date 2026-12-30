@@ -206,6 +206,10 @@ export async function recordNativeProviderPackAdmission(db: Db, input: Admission
 const FAST_ADMISSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const pendingBackgroundAdmissions = new Map<string, Promise<void>>();
 
+export function hasPendingNativeProviderPackAdmission(runId: string): boolean {
+  return pendingBackgroundAdmissions.has(runId);
+}
+
 export async function settlePendingNativeProviderPackAdmission(runId: string): Promise<void> {
   const pending = pendingBackgroundAdmissions.get(runId);
   if (!pending) return;

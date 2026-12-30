@@ -362,7 +362,7 @@ describeEmbedded("warm PRP attach & pre-turn statement/RPC budgets (meterDatabas
     };
   }
 
-  it("executes warm attachment prepare in 1 primary DB statement/wait and 1 plugin RPC while preserving projectAuthChecked and lifecycle scope checks", async () => {
+  it("executes warm attachment prepare in 1 primary DB statement/wait + 1 RPC without synthesizing stale projectAuthChecked, fast check_project_auth in 2 statements/waits, and rejects retiring leases", async () => {
     const f = await seedBaseFixture();
     const priorIdentity = {
       runnerInstanceId: f.runnerId,
@@ -417,6 +417,17 @@ describeEmbedded("warm PRP attach & pre-turn statement/RPC budgets (meterDatabas
           try {
             const record = params as Record<string, unknown>;
             rpcCalls.push({ method, params: record });
+            const rawOp = record.operation as { kind?: string };
+            if (rawOp.kind === "check_project_auth") {
+              const authOp = record.operation as { configurationId: string; provider: string };
+              return {
+                kind: "project_auth",
+                taskId: f.taskId,
+                configurationId: authOp.configurationId,
+                provider: authOp.provider,
+                allowed: true,
+              };
+            }
             const op = record.operation as {
               requirements: Parameters<typeof runnerLaunchRequirementsDigest>[0] &
                 Parameters<typeof createRunnerProviderLaunch>[0];
@@ -487,7 +498,6 @@ describeEmbedded("warm PRP attach & pre-turn statement/RPC budgets (meterDatabas
       },
     });
     const after = primaryMeter.read();
-    executionContext.finish();
 
     expect(after.statements - before.statements).toBe(1);
     expect(after.waits - before.waits).toBe(1);
@@ -495,14 +505,101 @@ describeEmbedded("warm PRP attach & pre-turn statement/RPC budgets (meterDatabas
     expect(prepared).toMatchObject({
       kind: "prepared",
       taskId: f.taskId,
-      projectAuthChecked: true,
     });
+    // Must NOT synthesize projectAuthChecked: true from prior turn's cfg-turn-1 proof!
+    expect((prepared as { projectAuthChecked?: boolean }).projectAuthChecked).toBeUndefined();
+    const [leaseAfterPrepare] = await db
+      .select()
+      .from(environmentLeases)
+      .where(eq(environmentLeases.id, f.leaseId));
+    expect(leaseAfterPrepare?.metadata?.runnerTaskProjectAuthValidation).toBeUndefined();
     expect(rpcCalls[0]?.params.executionContext).toMatchObject({
       transport: {
         instanceSecrets: {},
         configuration: { region: "us-east-1" },
       },
     });
+
+    // Follow-up check_project_auth runs in 2 DB statements/waits (1 pre-RPC clear/load + 1 post-RPC save) and 1 RPC.
+    const beforeAuth = primaryMeter.read();
+    const authResult = await executeEnvironmentTask(db, workers as never, {
+      companyId: f.companyId,
+      leaseId: f.leaseId,
+      expectedTaskId: f.taskId,
+      executionContext,
+      operation: {
+        kind: "check_project_auth",
+        configurationId: "cfg-turn-2",
+        provider: "openai",
+        projectIds: [f.projectId],
+      },
+    });
+    const afterAuth = primaryMeter.read();
+    executionContext.finish();
+    expect(authResult).toMatchObject({
+      kind: "project_auth",
+      configurationId: "cfg-turn-2",
+      provider: "openai",
+      allowed: true,
+    });
+    expect(afterAuth.statements - beforeAuth.statements).toBe(2);
+    expect(afterAuth.waits - beforeAuth.waits).toBe(2);
+    expect(rpcCalls).toHaveLength(2);
+    const [leaseAfterAuth] = await db
+      .select()
+      .from(environmentLeases)
+      .where(eq(environmentLeases.id, f.leaseId));
+    expect(leaseAfterAuth?.metadata?.runnerTaskProjectAuthValidation).toEqual({
+      configurationId: "cfg-turn-2",
+      provider: "openai",
+      projectIds: [f.projectId],
+    });
+
+    // Retiring lease must reject warm attachment prepare instead of proceeding after retirement.
+    await db
+      .update(environmentLeases)
+      .set({
+        metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || '{"runnerTaskRetiring": true}'::jsonb`,
+      })
+      .where(eq(environmentLeases.id, f.leaseId));
+    const retiringContext = new NativeExecutionContext(
+      {
+        binding: {
+          companyId: f.companyId,
+          agentId: f.agentId,
+          issueId: f.issueId,
+          runId: f.run2Id,
+          executionWorkspaceId: null,
+        },
+      } as never,
+      60_000,
+    );
+    retiringContext.pluginSupported = true;
+    try {
+      await expect(
+        executeEnvironmentTask(db, workers as never, {
+          companyId: f.companyId,
+          leaseId: f.leaseId,
+          expectedTaskId: f.taskId,
+          executionContext: retiringContext,
+          operation: {
+            kind: "prepare",
+            projectIds: [f.projectId],
+            accountIdentity: "acct-warm-1",
+            priorIdentity,
+            requirements,
+          },
+        }),
+      ).rejects.toThrow(/retiring|not active|lost authority/i);
+    } finally {
+      retiringContext.finish();
+    }
+    await db
+      .update(environmentLeases)
+      .set({
+        metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskRetiring'`,
+      })
+      .where(eq(environmentLeases.id, f.leaseId));
 
     // Unauthorized lifecycle plugin must still be rejected cleanly without bypassing assertOwningLifecyclePlugin.
     await db
@@ -593,8 +690,8 @@ describeEmbedded("warm PRP attach & pre-turn statement/RPC budgets (meterDatabas
     expect(postOpenAndFlush.statements - postPrefetch.statements).toBe(0);
     expect(postOpenAndFlush.waits - postPrefetch.waits).toBe(0);
 
-    // 2. Pre-result checkpointSession() runs 1 primary statement/wait and 0 runEvents statements,
-    //    and recovery_only appendHeartbeatRunEvent runs 1 runEvents statement/wait (0 primary statements).
+    // 2. Pre-result checkpointSession() runs in 1 cancellation-safe transaction (BEGIN + SELECT FOR UPDATE + UPDATE + COMMIT = 4 statements)
+    //    and 0 runEvents statements, and recovery_only appendHeartbeatRunEvent runs 1 runEvents statement/wait (0 primary statements).
     const preSessionCpPrimary = primaryMeter.read();
     const preSessionCpEvents = runEventsMeter.read();
     await port.checkpointSession({
@@ -618,8 +715,8 @@ describeEmbedded("warm PRP attach & pre-turn statement/RPC budgets (meterDatabas
     } as never);
     const postSessionCpPrimary = primaryMeter.read();
     const postSessionCpEvents = runEventsMeter.read();
-    expect(postSessionCpPrimary.statements - preSessionCpPrimary.statements).toBe(1);
-    expect(postSessionCpPrimary.waits - preSessionCpPrimary.waits).toBe(1);
+    expect(postSessionCpPrimary.transactions - preSessionCpPrimary.transactions).toBe(1);
+    expect(postSessionCpPrimary.statements - preSessionCpPrimary.statements).toBe(4);
     expect(postSessionCpEvents.statements - preSessionCpEvents.statements).toBe(0);
 
     await appendHeartbeatRunEvent(db, {
@@ -638,7 +735,15 @@ describeEmbedded("warm PRP attach & pre-turn statement/RPC budgets (meterDatabas
     expect(postRecoveryEventEvents.statements - postSessionCpEvents.statements).toBe(1);
     expect(postRecoveryEventEvents.waits - postSessionCpEvents.waits).toBe(1);
 
-    // 3. claimFirstTurnQueuedInput() seals empty queued input in 1 statement/wait.
+    // 3. claimFirstTurnQueuedInput() seals conversation turn queued input in 1 statement/wait.
+    await db
+      .update(issues)
+      .set({
+        conversationAgentId: f.agentId,
+        conversationUserId: f.userId,
+        conversationState: "active",
+      })
+      .where(eq(issues.id, f.issueId));
     const preQueued = primaryMeter.read();
     const emptyQueued = await claimFirstTurnQueuedInput(db, {
       companyId: f.companyId,
@@ -651,7 +756,15 @@ describeEmbedded("warm PRP attach & pre-turn statement/RPC budgets (meterDatabas
     expect(postQueued.statements - preQueued.statements).toBe(1);
     expect(postQueued.waits - preQueued.waits).toBe(1);
 
-    // Verify fallback equivalence when a deferred user comment IS waiting on another run.
+    // Standard task issues (conversationAgentId: null) use the post-lock transactional snapshot so concurrent deferred wakes never miss the turn.
+    await db
+      .update(issues)
+      .set({
+        conversationAgentId: null,
+        conversationUserId: null,
+        conversationState: null,
+      })
+      .where(eq(issues.id, f.issueId));
     const run3Id = randomUUID();
     const commentId = randomUUID();
     const wakeId = randomUUID();

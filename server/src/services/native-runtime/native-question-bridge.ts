@@ -313,20 +313,6 @@ export async function flushNativeQuestionResponses(
   if (confirmedNoQuestionInteractions.delete(runId)) {
     return;
   }
-  const hasAnswered = await db
-    .select({ id: issueThreadInteractions.id })
-    .from(issueThreadInteractions)
-    .where(
-      and(
-        eq(issueThreadInteractions.companyId, target.binding.companyId),
-        eq(issueThreadInteractions.issueId, target.binding.issueId),
-        eq(issueThreadInteractions.sourceRunId, runId),
-        eq(issueThreadInteractions.kind, "ask_user_questions"),
-        eq(issueThreadInteractions.status, "answered"),
-      ),
-    )
-    .limit(1);
-  if (hasAnswered.length === 0) return;
   const interactions = await issueThreadInteractionService(db).listForIssue(target.binding.issueId);
   for (const interaction of interactions) {
     if (

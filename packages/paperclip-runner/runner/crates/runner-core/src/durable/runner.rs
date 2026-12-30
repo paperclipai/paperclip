@@ -339,6 +339,11 @@ fn command_requests_external_next_authority(command: &Command) -> bool {
         .pointer("/paperclipNextAuthority/connection/mode")
         .and_then(Value::as_str)
         == Some("external")
+        && command
+            .payload
+            .pointer("/paperclipNextAuthority/staged")
+            .and_then(Value::as_bool)
+            != Some(true)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

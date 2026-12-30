@@ -3776,7 +3776,7 @@ export async function executeNativeSession(
           ) {
             await settleDeferredWarmCheckpoint();
             if (!warmInputsCoveredByDeferredCheckpoint) {
-              await persistCheckpoint(recoveredSnapshot);
+              await checkpoint();
             }
           }
           const startedTaskTurn = await session.startTurn({
