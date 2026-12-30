@@ -15320,10 +15320,12 @@ const dotInvitationResponseSchema = z.object({
   agent: z.object({ id: z.string().uuid(), name: z.string(), status: z.string() }),
   approvalId: z.string().uuid().nullable(),
   binding: z.object({
-    id: z.string().uuid(), status: z.string(), connected: z.boolean(),
+    id: z.string().uuid(), generation: z.number().int().positive().optional(), status: z.string(), connected: z.boolean(),
     subscriptionVerified: z.boolean(), subscriptionExpired: z.boolean().optional(), hasPendingChallenge: z.boolean(),
     subscriptionExpiresInMs: z.number().int().positive().nullable().optional(),
     assignment: z.object({ status: z.string(), attentionRequired: z.boolean() }).nullable().optional(),
+    pickupOffer: z.object({ assignmentId: z.string().uuid(), runId: z.string().uuid(),
+      operatorId: z.string(), expiresInMs: z.number().int().positive() }).optional(),
     pairingExpiresAt: z.string().datetime().nullable(), challengeExpiresAt: z.string().datetime().nullable(),
   }).nullable(),
 });

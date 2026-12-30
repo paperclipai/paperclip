@@ -3,6 +3,7 @@ import { useProjectChatLaneSlot } from "@/components/project-chat/project-chat-f
 import { useProjectChatRecipient } from "@/components/project-chat/project-chat-room";
 import { isReplyResult } from "@/lib/reply-result";
 import { DuetRunPickup } from "./DuetRunPickup";
+import { DotRunPickup } from "./DotRunPickup";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import {
   hasIndexedVisibleRunAnswer,
@@ -3245,6 +3246,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
             </a>
             {museOfferHeld ? ". To cancel this assignment, use Stop in Paperclip." : " for a request or safety notice."}
           </span>
+        )}
+        {externalProvider === "openai_dot" && delayedExternalPickup && conversationMode && connectionStatus === "online" && !stopPending
+          && companyId && issueId && currentUserId && liveRun?.agentId === tailAgent.id
+          && tailAgent.companyId === companyId && liveRun.adapterType === "paperclip_runner" && (
+          <DotRunPickup companyId={companyId} issueId={issueId} agentId={tailAgent.id} runId={liveRun.id} userId={currentUserId} />
         )}
         <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
           {queuedExternalChat && externalProvider === "grok_bot" ? "Check Grok Bot connection" : `View ${providerLabel} connection`}
