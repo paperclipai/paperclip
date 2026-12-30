@@ -9,6 +9,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { recordAgentSelfHandoff } from "../services/agent-self-handoff.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { runningProcesses } from "../adapters/index.js";
+import { readAgentSelfHandoff } from "../run-task-ownership.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const hooks = vi.hoisted(() => ({ beforeUpdate: null as null | (() => Promise<void>) }));
@@ -32,7 +33,13 @@ vi.mock("../services/index.js", async (importOriginal) => {
   };
 });
 
+vi.mock("../services/workspace-runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/workspace-runtime.js")>()),
+  persistAdapterManagedRuntimeServices: vi.fn(async () => [{ id: "svc-1", url: "http://127.0.0.1:4100" }]),
+}));
+
 const { issueService } = await import("../services/index.js");
+const { recordHeartbeatAdapterRuntimeServices } = await import("../services/heartbeat/runtime-services.js");
 
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("agent self-handoff route/service fence", () => {
@@ -78,7 +85,7 @@ const support = await getEmbeddedPostgresTestSupport();
         assigneeAgentId: peer!.id, status: "todo", actorAgentId: owner!.id, actorRunId: run!.id,
       });
     };
-    return { app, issue: issue!, ownerId: owner!.id, runId: run!.id, peerId: peer!.id, handOff };
+    return { app, issue: issue!, owner: owner!, runId: run!.id, peerId: peer!.id, handOff };
   }
 
   it.each([
@@ -111,7 +118,7 @@ const support = await getEmbeddedPostgresTestSupport();
   });
 
   it("rejects a task write after a same-task wake coalesced into the run while the hand-off committed", async () => {
-    const { app, issue, ownerId, runId, peerId, handOff } = await fixture();
+    const { app, issue, owner: { id: ownerId }, runId, peerId, handOff } = await fixture();
     runningProcesses.set(runId, { child: {} as never, graceSec: 0, processGroupId: null });
     let handedOff = false;
     let readRun = false;
@@ -165,5 +172,20 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(response.body.details).toMatchObject({ code: "issue_handed_off" });
     const [saved] = await db.select().from(issues).where(eq(issues.id, issue.id));
     expect(saved).toMatchObject({ assigneeAgentId: peerId, status: "todo" });
+  });
+
+  it("keeps a hand-off recorded during the turn when adapter runtime services are saved", async () => {
+    const { issue, owner, runId, handOff } = await fixture();
+    await handOff();
+
+    await recordHeartbeatAdapterRuntimeServices(db, {
+      run: { id: runId }, agent: owner, issueId: null, issueRef: null, executionWorkspace: {} as never,
+      context: { issueId: issue.id, taskId: issue.id }, issuesSvc: {} as never, onLog: async () => {},
+      adapterResult: { runtimeServices: [{ serviceName: "web" }] as never }, runtimeServices: [],
+    });
+
+    const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(saved!.contextSnapshot).toMatchObject({ paperclipRuntimePrimaryUrl: "http://127.0.0.1:4100" });
+    expect(readAgentSelfHandoff(saved!.contextSnapshot)).toEqual({ issueId: issue.id, fromAgentId: owner.id });
   });
 });
