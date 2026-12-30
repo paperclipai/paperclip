@@ -482,7 +482,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     expect(questions.description).toContain("resolve-from-comment");
     expect(questions.description).toContain("Existing resolver permissions still apply");
     expect(questions.description).toContain("Do not fabricate answer links");
-    expect(questions.description).toContain("put a Markdown link to that page in the card's description");
+    expect(questions.description).toContain("put a Markdown link to that page in prompt or, for questions, in payload.questionSet.description");
     expect(JSON.stringify(questions.inputSchema)).toContain("at least two meaningful options");
     expect(questions.inputSchema).toMatchObject({ properties: { payload: { properties: { questionSet: {
       properties: { questions: { items: { properties: { answerMode: { enum: ["single_select", "multi_select", "text"] } } } } },
