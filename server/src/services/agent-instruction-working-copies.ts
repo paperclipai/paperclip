@@ -69,11 +69,41 @@ function serializeCopySave<T>(db: Db, companyId: string, runId: string, save: ()
 
 
 /** Finish only bounded immediate collection work; deferred ownership remains pending. */
-export async function collectStoppedInstructionCopyWithRetries<T extends Pick<Copy, "state" | "attempts" | "nextAttemptAt">>(collect: () => Promise<T | null>): Promise<T | null> {
+export async function collectStoppedInstructionCopyWithRetries<T extends Pick<Copy, "state" | "attempts" | "nextAttemptAt">>(
+  collect: () => Promise<T | null>,
+  options: {
+    maxBusyAttempts?: number;
+    initialDelayMs?: number;
+    maxDelayMs?: number;
+    sleep?: (ms: number) => Promise<void>;
+  } = {},
+): Promise<T | null> {
+  const maxBusyAttempts = options.maxBusyAttempts ?? 6;
+  const sleep = options.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  let busyDelayMs = options.initialDelayMs ?? 100;
+  const maxDelayMs = options.maxDelayMs ?? 2_000;
   let saved: T | null = null;
   let previousAttempts = -1;
+
   for (let calls = 0; calls < MAX_COLLECTION_ATTEMPTS; calls++) {
-    saved = await collect();
+    let collected: T | null = null;
+    let busyAttempts = 0;
+    for (;;) {
+      try {
+        collected = await collect();
+        break;
+      } catch (error) {
+        if (!(error instanceof AgentDirectoryOperationBusyError)) throw error;
+        busyAttempts += 1;
+        if (busyAttempts >= maxBusyAttempts) {
+          logger.warn({ err: error }, "Post-turn agent directory collection remained busy after retries; deferring to recovery sweep");
+          return null;
+        }
+        await sleep(busyDelayMs);
+        busyDelayMs = Math.min(busyDelayMs * 2, maxDelayMs);
+      }
+    }
+    saved = collected;
     if (!saved || saved.state !== "pending_collection" || saved.nextAttemptAt === null
       || saved.attempts >= MAX_COLLECTION_ATTEMPTS || saved.attempts <= previousAttempts) break;
     previousAttempts = saved.attempts;
