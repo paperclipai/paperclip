@@ -27,6 +27,7 @@ import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js"
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
 import { hasActiveAcceptedNativeSuccessResult } from "../../../services/native-runtime/native-workspace-finalization-state.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { inTextArray, inUuidArray } from "../../../database-id-filter.js";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
@@ -768,7 +769,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async isImmediateRecoverySourceBlocked({ companyId, runId }) {
-      if (companyId !== run.companyId || runId !== run.id) {
+      if (!run || companyId !== run.companyId || runId !== run.id) {
         throw new Error(
           "wake-queue: recovery source does not match the locked execution",
         );
@@ -1678,8 +1679,8 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
               eq(heartbeatRuns.companyId, input.companyId),
               sql`${heartbeatRuns.id} <> ${run.id}`,
               or(
-                inArray(heartbeatRuns.nativeIssueId, secondaryIds),
-                inArray(sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`, secondaryIds),
+                inUuidArray(heartbeatRuns.nativeIssueId, secondaryIds),
+                inTextArray(sql<string>`(${heartbeatRuns.contextSnapshot}->>'issueId')`, secondaryIds),
               ),
               inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
             ));
