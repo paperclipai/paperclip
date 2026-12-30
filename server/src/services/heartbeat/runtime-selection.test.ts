@@ -857,13 +857,13 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(plan).toContainEqual(expect.objectContaining({ index: "activity_log_company_issue_brief_idx" }));
   });
 
-  it.each(["status only", "unchanged", "agent edit", "old text", "newer comment", "with comment", "explicit wake", "batched wake", "conversation"] as const)(
+  it.each(["status only", "unchanged", "agent edit", "old text", "newer comment", "same time", "with comment", "explicit wake", "batched wake", "conversation"] as const)(
     "keeps the user comment as the objective for %s", async (scenario) => {
       const { issue, agent } = await fixture();
       const scope = { companyId: issue.companyId, issueId: issue.id };
       const [comment] = await db.insert(issueComments).values({
         ...scope, authorType: "user", authorUserId: "board", body: "Preserve the approved shortlist.",
-        createdAt: new Date(1000), updatedAt: new Date(scenario === "newer comment" ? 3000 : 1000),
+        createdAt: new Date(1000), updatedAt: new Date(scenario === "newer comment" ? 3000 : scenario === "same time" ? 2000 : 1000),
       }).returning();
       if (scenario === "conversation") {
         await db.update(issues).set({ conversationAgentId: agent.id, conversationUserId: "board", conversationState: "active" })

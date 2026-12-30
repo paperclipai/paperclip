@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   activityLog,
@@ -320,8 +320,9 @@ async function requeuedWakeReason(db: Db, input: {
   return null;
 }
 
-async function boardRevisedBrief(db: Db, issue: typeof issues.$inferSelect, after: string) {
+async function latestDescriptionEdit(db: Db, companyId: string, issueId: string) {
   const [edit] = await db.select({
+    createdMs: sql`extract(epoch from ${activityLog.createdAt}) * 1000`.mapWith(Number),
     boardEdit: sql<boolean>`
       ${activityLog.actorType} = 'user' and ${activityLog.agentId} is null and ${activityLog.runId} is null
       and ${activityLog.details}->>'source' is distinct from 'comment'`,
@@ -332,13 +333,20 @@ async function boardRevisedBrief(db: Db, issue: typeof issues.$inferSelect, afte
           or ${activityLog.details}#>>'{_previous,description}' is distinct from ${activityLog.details}->>'description')
         then ${activityLog.details}->>'description' end`,
   }).from(activityLog).where(and(
-    eq(activityLog.companyId, issue.companyId),
+    eq(activityLog.companyId, companyId),
     sql`${activityLog.entityType} = 'issue' AND ${activityLog.action} = 'issue.updated'
         AND (${activityLog.details}->'_previous') ? 'description'`,
-    eq(activityLog.entityId, issue.id),
-    gt(activityLog.createdAt, new Date(after)),
+    eq(activityLog.entityId, issueId),
   )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
-  if (!edit?.boardEdit || !issue.description) return false;
+  return edit;
+}
+
+function boardRevisedBrief(
+  edit: Awaited<ReturnType<typeof latestDescriptionEdit>> | null,
+  issue: typeof issues.$inferSelect,
+  after: string,
+) {
+  if (!edit?.boardEdit || !issue.description || !(edit.createdMs > Date.parse(after))) return false;
   if (edit.revision === null) return edit.legacyDescription === issue.description;
   return edit.revision === issueDescriptionRevision(issue.companyId, issue.id, issue.description);
 }
@@ -372,7 +380,10 @@ export async function buildExecutionContinuation(input: {
     .from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id)))
   )[0];
+  const hasWakeComment = deriveCommentId(input.context) || string(input.context.latestCommentId) ||
+    (Array.isArray(input.context.commentIds) && input.context.commentIds.some((id) => string(id)));
   const [
+    descriptionEdit,
     [issue],
     rows,
     interactions,
@@ -383,6 +394,7 @@ export async function buildExecutionContinuation(input: {
     retriedCandidate,
     earlyResumeCandidate,
   ] = await Promise.all([
+    hasWakeComment ? null : latestDescriptionEdit(db, companyId, issueId),
     db
       .select()
       .from(issues)
@@ -641,10 +653,8 @@ export async function buildExecutionContinuation(input: {
     (row) =>
       row.authorType === "user" && !row.createdByRunId && !row.deleted && row.body.trim().length > 0,
   );
-  const hasWakeComment = deriveCommentId(input.context) || string(input.context.latestCommentId) ||
-    (Array.isArray(input.context.commentIds) && input.context.commentIds.some((id) => string(id)));
-  const revisedBrief = latestComment && issue.description?.trim() && !isConversation(issue) && !triggerInteraction && !hasWakeComment
-    ? await boardRevisedBrief(db, issue, latestComment.updatedAt)
+  const revisedBrief = latestComment && issue.description?.trim() && !isConversation(issue) && !triggerInteraction
+    ? boardRevisedBrief(descriptionEdit, issue, latestComment.updatedAt)
     : false;
   const latestRequest = revisedBrief ? undefined : latestComment;
   const hashObjectiveSource = (value: string) => createHash("sha256").update(value.trim()).digest("hex");
