@@ -3,6 +3,7 @@ import type { IssueComment } from "@paperclipai/shared";
 import {
   QUEUED_INTERACTION_DISCARD_REASON,
   discardableQueuedInteractionUserId,
+  isVerifiedDependencyInteractionResponse,
   queuedInteractionEntry,
   type QueuedInteractionResponse,
 } from "./queued-interaction-response.js";
@@ -101,5 +102,52 @@ describe("discardableQueuedInteractionUserId & queuedInteractionEntry", () => {
 
   it("keeps the interaction discard reason aligned with wake-queue", () => {
     expect(QUEUED_INTERACTION_DISCARD_REASON).toBe(QUEUED_MESSAGE_DISCARD_REASON);
+  });
+});
+
+describe("isVerifiedDependencyInteractionResponse", () => {
+  const interactionId = "123e4567-e89b-12d3-a456-426614174000";
+  const context = {
+    interactionId,
+    interactionKind: "request_confirmation",
+    interactionStatus: "accepted",
+    wakeReason: "issue_commented",
+  };
+  const row = {
+    status: "accepted",
+    kind: "request_confirmation",
+    resolvedByUserId: "user-1",
+    resolvedAt: new Date("2026-12-30T10:00:00.000Z"),
+  };
+  const fakeDb = (result: typeof row | null) => ({
+    select: () => ({
+      from: () => ({
+        where: () => ({
+          limit: async () => (result ? [result] : []),
+        }),
+      }),
+    }),
+  }) as unknown as Parameters<typeof isVerifiedDependencyInteractionResponse>[0];
+  const input = { companyId: "company-1", issueId: "issue-1", agentId: "agent-1" };
+
+  it("verifies a human-accepted confirmation whose run context has no mutation marker", async () => {
+    await expect(isVerifiedDependencyInteractionResponse(fakeDb(row), { ...input, context })).resolves.toBe(true);
+  });
+
+  it("rejects an external chat continuation", async () => {
+    await expect(isVerifiedDependencyInteractionResponse(fakeDb(row), {
+      ...input,
+      context: { ...context, mutation: "interaction", externalChatContinuation: true },
+    })).resolves.toBe(false);
+  });
+
+  it.each([
+    { ...row, resolvedByUserId: null },
+    { ...row, resolvedAt: null },
+    { ...row, status: "rejected" },
+    { ...row, kind: "ask_user_questions" },
+    null,
+  ])("rejects a stored interaction that does not prove a human answer: %j", async (result) => {
+    await expect(isVerifiedDependencyInteractionResponse(fakeDb(result), { ...input, context })).resolves.toBe(false);
   });
 });
