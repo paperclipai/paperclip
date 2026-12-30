@@ -175,7 +175,8 @@ describe("responsibility tools", () => {
       [`/companies/${COMPANY}/responsibility-links/lookup?routineId=${ROUTINE}`]: { status: 404, body: { error: "Responsibilities are not enabled", code: "responsibilities_disabled" } },
     });
     await expect(callResponsibilityTool({ ...base, name: "find_responsibilities_for", arguments: { kind: "routine", id: ROUTINE } }, api.fetcher))
-      .rejects.toMatchObject({ status: 404, message: responsibilitiesOffGuidance(), details: { code: "responsibilities_disabled" } });
+      .rejects.toMatchObject({ status: 404, message: responsibilitiesOffGuidance("PAP"), details: { code: "responsibilities_disabled" } });
+    expect(responsibilitiesOffGuidance("PAP")).toContain("](/PAP/company/settings/instance/experimental)");
   });
 
   it("passes route denials through and refuses malformed input before calling the API", async () => {

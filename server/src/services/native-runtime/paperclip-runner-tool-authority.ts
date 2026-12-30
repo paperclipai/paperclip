@@ -1403,7 +1403,7 @@ export class PaperclipRunnerToolAuthority {
       case "file_under_responsibility":
       case "remove_from_responsibility": {
         // Hidden tools stay refused when called by name; the routes also re-check the live setting.
-        if (this.binding.responsibilitiesEnabled !== true) throw responsibilityToolsDisabledError();
+        if (this.binding.responsibilitiesEnabled !== true) throw responsibilityToolsDisabledError(context.companyPrefix);
         const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
         const token = this.#apiToken(context);
         if (!apiUrl || !token) throw new Error("Responsibility tool authentication is unavailable");

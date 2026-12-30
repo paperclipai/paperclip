@@ -7,10 +7,11 @@ export const RESPONSIBILITIES_DISABLED_CODE = "responsibilities_disabled";
  * What an agent is told while the feature is off: in the route's error, the
  * tools' error and the chat prompt alike.
  */
-export function responsibilitiesOffGuidance() {
+export function responsibilitiesOffGuidance(companyPrefix?: string | null) {
+  const page = `/${companyPrefix ? encodeURIComponent(companyPrefix) : "<prefix>"}/company/settings/instance/experimental`;
   const control = getHiddenSettings().has("instance.experimental")
     ? "the hosting operator controls them"
-    : "an instance admin turns them on with Responsibilities on [Experimental settings](/<prefix>/company/settings/instance/experimental); give the person that link";
+    : `an instance admin turns them on with Responsibilities on [Experimental settings](${page}); give the person that link`;
   return `Areas and responsibilities are turned off on this instance; ${control}. Agent credentials cannot change that setting. This is not an empty list: `
     + "tell the person the feature is off instead of saying they have no responsibilities, and do not look for them through other tools.";
 }
