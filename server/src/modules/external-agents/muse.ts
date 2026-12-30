@@ -1,6 +1,9 @@
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { renderAgentChatDirective } from "../../services/agent-conversations.js";
 import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
+import { publishLiveEvent } from "../../services/live-events.js";
+import { notifyWaitingMuseRuns } from "./muse-dispatch.js";
+import { heldMuseOffer, previousMuseOffer } from "./muse-offer-delivery.js";
 import { pendingMuseTerminalAssignmentCondition, releaseCommittedMuseResult } from "./muse-terminal-settlement.js";
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage } from "./direct-chat.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
@@ -9,12 +12,12 @@ import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, sq
 import { isCanonicalUuid } from "../../database-id-filter.js";
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
-import { agents, companies, projects, activityLog, heartbeatRuns, issues, issueComments, issueDocuments, documents, nativeRunFinalizations, agentWakeupRequests,
+import { agents, companies, activityLog, heartbeatRuns, issues, issueComments, issueDocuments, documents, nativeRunFinalizations,
   museAgentBindings as bindings, museCredentials as credentials, museRunnerAssignments as assignments, museRunnerOperations as operations,
-  museMailboxItems as mailbox, museInputDeliveries as inputs, museIdleReceipts as idleReceipts, externalAgentHolds as holds,
+  museMailboxItems as mailbox, museInputDeliveries as inputs, externalAgentHolds as holds,
   museReceiverContactBuckets, mcpOauthGrants, mcpOauthTokens, type Db } from "@paperclipai/db";
-import { MUSE_TICKET_TTL_MS, MUSE_CLEANUP_TTL_MS, MUSE_RESOURCE_PATH, museStopBoundarySchema, MUSE_ASSET_VERSION, type AgentConnectionSubject, type MuseBinding, type MuseCommand,
-  type MuseQuery, type MusePairing, type MuseStopBoundary, type MuseQualificationEvidence, type MuseQualificationBeginResult, museDetectorCleanupAttestationSchema, type MuseDetectorCleanupEvidence, type MuseDetectorCleanupAttestationInput } from "@paperclipai/shared";
+import { MUSE_TICKET_TTL_MS, MUSE_CLEANUP_TTL_MS, MUSE_RESOURCE_PATH, MUSE_SUPPORTED_CLIENT_VERSIONS, MUSE_IDLE_OPERATIONS, MUSE_TASK_ACCESS_OPERATIONS, MUSE_TASK_ACCESS_CLIENT_VERSION, museStopBoundarySchema, MUSE_ASSET_VERSION, type AgentConnectionSubject, type MuseBinding, type MuseCommand,
+  type MuseQuery, type MusePairing, type MuseStopBoundary, type MuseQualificationEvidence, type MuseQualificationBeginResult, isMuseDetectorHookScript, museDetectorCleanupAttestationSchema, type MuseDetectorCleanupEvidence, type MuseDetectorCleanupAttestationInput } from "@paperclipai/shared";
 import { externalOperationDigest, parsePaperclipQuestionSet, type MuseBindingSnapshot, type ExternalProviderPort, type ExternalProviderOperation } from "../../vendor/paperclip-runner/index.js";
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../../errors.js";
 import { museIdentity, museCredentialHash, assertMuseCurrentAuthority, assertMuseSubjectCredential, inspectMuseConnectionCredential, assertMuseCleanupCredential, museCleanupBoundaryIds, assertMuseDisabledStopControlCredential, museStopControlBoundaryIds } from "../../services/muse-identity.js";
@@ -24,13 +27,10 @@ import { canConfigureAgentConnection, requestAgentLifecycleRecheckInTransaction 
 import { authorizationService, canActorReadIssuePrivacy, issueReadSqlCondition, type AuthorizationActor } from "../../services/authorization.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
 import { issueService } from "../../services/issues.js";
-import { resolveCoreTrustPreset } from "../../services/trust-preset-resolver.js";
-import { assertLowTrustTaskCreationAllowed, assertLowTrustTaskWriteAllowed } from "../../services/low-trust-privacy.js";
-import { normalizeIssueExecutionPolicy } from "../../services/issue-execution-policy.js";
+import { assertMuseDirectRead, musePauseRecovery, requireTaskClient } from "./muse-direct-access.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
-import { withExternalAdmissionGuard, assertNoExternalOverlap, type ExternalAdmissionTransaction } from "./admission.js";
+import { withExternalAdmissionGuard, type ExternalAdmissionTransaction } from "./admission.js";
 import { createNativeExternalBroker } from "./native-broker.js";
-import { consumeMuseHistoryReceipt } from "../../services/muse-assignment-follow-up.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
 import { buildMuseSetupInstruction, musePublicOrigin } from "../../services/muse-setup.js";
 import type { LiveOrigin } from "../../services/live-origin.js";
@@ -154,7 +154,6 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
   const connectionResource=()=>{try{return musePublicOrigin(publicOrigin)+MUSE_RESOURCE_PATH;}catch{return "";}};
   async function heartbeat() { const configured=heartbeatContexts.get(db); if(configured)return configured; return (await import("../../services/heartbeat.js")).heartbeatService(db); }
   function agentActor(s:AgentConnectionSubject,runId?:string,responsibleUserId?:string|null):AuthorizationActor {return {type:"agent",agentId:s.agentId,companyId:s.companyId,runId,authorizingUserId:s.authorizingUserId,onBehalfOfUserId:responsibleUserId};}
-  function authorizerActor(s:AgentConnectionSubject):AuthorizationActor { return {type:"board",userId:s.authorizingUserId,source:"session",ignoreInstanceAdmin:true}; }
   async function subjectContext(s:AgentConnectionSubject,ready=true,paused=false,stopControl=false) {
     const b=await assertMuseSubjectCredential(db,s,s.credentialSource==="oauth"?connectionResource():undefined);
     if(!await identity.enabled()) {
@@ -168,31 +167,50 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
   async function subjectBinding(s:AgentConnectionSubject,ready=true) {
     return (await subjectContext(s,ready)).binding;
   }
-  async function canReadIssue(authorization:ReturnType<typeof authorizationService>,actor:AuthorizationActor,issue:Pick<typeof issues.$inferSelect,"id"|"companyId"|"projectId"|"parentId"|"assigneeAgentId"|"assigneeUserId"|"status"|"originKind"|"originId">) {
-    const scope={issueId:issue.id,projectId:issue.projectId,parentIssueId:issue.parentId,assigneeAgentId:issue.assigneeAgentId,assigneeUserId:issue.assigneeUserId};
-    // decide intersects the agent, responsible user and current authorizer;
-    // privacy SQL alone does not enforce the ordinary work/trust boundary.
-    return (await authorization.decide({actor,action:"issue:read",resource:{type:"issue",companyId:issue.companyId,...scope,status:issue.status,originKind:issue.originKind,originId:issue.originId},scope})).allowed;
+  function readResource(issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "projectId" | "parentId" |
+    "assigneeAgentId" | "assigneeUserId" | "status" | "originKind" | "originId">) {
+    return { type: "issue" as const, companyId: issue.companyId, issueId: issue.id, projectId: issue.projectId,
+      parentIssueId: issue.parentId, assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId,
+      status: issue.status, originKind: issue.originKind, originId: issue.originId };
   }
   async function assertIssue(s:AgentConnectionSubject,issueId:string,runResponsibleUserId?:string|null,database:Db|ExternalAdmissionTransaction=db,runId?:string) {
     const actor=agentActor(s,runId,runResponsibleUserId);
     const conditions=[eq(issues.companyId,s.companyId),eq(issues.id,issueId),await issueReadSqlCondition(database,actor),isNull(issues.hiddenAt),isNull(issues.harnessKind)];
     const [issue]=await database.select().from(issues).where(and(...conditions));
-    if(!issue||!await canReadIssue(authorizationService(database),actor,issue)) throw notFound("Task is unavailable to the current Muse agent and authorizer.");
+    // The batch decision reads current issue, actor and policy state together.
+    // A SQL privacy predicate alone cannot authorize a task outside a trust boundary.
+    const [decision] = issue ? await authorizationService(database).decideReads(actor, [readResource(issue)], { requireExistingIssues: true }) : [];
+    if (!issue || !decision?.allowed) throw notFound("Task is unavailable to the current Muse agent and authorizer.");
     return issue;
   }
-  async function listReadableIssues(s:AgentConnectionSubject,q:Extract<MuseQuery,{query:"task.list"|"task.search"}>) {
+  function taskUrl(prefix: string, issue: Pick<typeof issues.$inferSelect, "id" | "identifier">) {
+    const origin = connectionResource().slice(0, -MUSE_RESOURCE_PATH.length);
+    return `${origin}/${encodeURIComponent(prefix)}/issues/${encodeURIComponent(issue.identifier ?? issue.id)}`;
+  }
+  async function directTask(s: AgentConnectionSubject, id: string, database: Db | ExternalAdmissionTransaction = db) {
+    const issue = await assertIssue(s, id, undefined, database);
+    const { isOrdinaryMuseTask } = await import("./muse-direct.js");
+    if (!isOrdinaryMuseTask(issue)) throw notFound("Task is unavailable to the current Muse agent and authorizer.");
+    return issue;
+  }
+  async function listReadableIssues(s:AgentConnectionSubject,q:Extract<MuseQuery,{query:"task.list"|"task.search"}>,prefix:string) {
     const actor=agentActor(s),condition=await issueReadSqlCondition(db,actor),authorization=authorizationService(db);
-    const tasks:Array<Pick<typeof issues.$inferSelect,"id"|"identifier"|"title"|"status"|"assigneeAgentId">>=[];
+    const { isOrdinaryMuseTask } = await import("./muse-direct.js");
+    const limit=q.limit??50;
+    const tasks:Array<Pick<typeof issues.$inferSelect,"id"|"identifier"|"title"|"status"|"assigneeAgentId"|"assigneeUserId"> & {url:string}>=[];
     let cursor=q.after,scanned=0;
     // Bound ordinary decisions without exposing the last denied candidate as
     // a cursor. Search can narrow collections beyond this 200-candidate limit.
     while(scanned<200) {
-      const candidates=await db.select({id:issues.id,companyId:issues.companyId,identifier:issues.identifier,title:issues.title,status:issues.status,projectId:issues.projectId,parentId:issues.parentId,assigneeAgentId:issues.assigneeAgentId,assigneeUserId:issues.assigneeUserId,originKind:issues.originKind,originId:issues.originId}).from(issues).where(and(eq(issues.companyId,s.companyId),condition,isNull(issues.hiddenAt),isNull(issues.harnessKind),cursor?gt(issues.id,cursor):undefined,q.query==="task.search"?sql`(${issues.title} ilike ${`%${q.text}%`} or ${issues.description} ilike ${`%${q.text}%`})`:undefined)).orderBy(asc(issues.id)).limit(50);
-      for(const issue of candidates) {
+      const candidates=await db.select({id:issues.id,companyId:issues.companyId,identifier:issues.identifier,title:issues.title,status:issues.status,projectId:issues.projectId,parentId:issues.parentId,assigneeAgentId:issues.assigneeAgentId,assigneeUserId:issues.assigneeUserId,originKind:issues.originKind,originId:issues.originId,scope:issues.scope,conversationAgentId:issues.conversationAgentId,conversationUserId:issues.conversationUserId}).from(issues).where(and(eq(issues.companyId,s.companyId),condition,isNull(issues.hiddenAt),isNull(issues.harnessKind),cursor?gt(issues.id,cursor):undefined,q.query==="task.search"?sql`(${issues.title} ilike ${`%${q.text}%`} or ${issues.description} ilike ${`%${q.text}%`})`:undefined)).orderBy(asc(issues.id)).limit(50);
+      const decisions = await authorization.decideReads(actor, candidates.map(readResource), { requireExistingIssues: true });
+      for (const [index, issue] of candidates.entries()) {
         scanned++;cursor=issue.id;
-        if(await canReadIssue(authorization,actor,issue))tasks.push({id:issue.id,identifier:issue.identifier,title:issue.title,status:issue.status,assigneeAgentId:issue.assigneeAgentId});
-        if(tasks.length===50)return {tasks,nextCursor:tasks.at(-1)!.id};
+        if(isOrdinaryMuseTask(issue) && decisions[index]?.allowed) tasks.push({
+          id:issue.id,identifier:issue.identifier,title:issue.title,status:issue.status,
+          assigneeAgentId:issue.assigneeAgentId,assigneeUserId:issue.assigneeUserId,url:taskUrl(prefix,issue),
+        });
+        if(tasks.length===limit)return {tasks,nextCursor:tasks.at(-1)!.id};
       }
       if(candidates.length<50)return {tasks,nextCursor:tasks.at(-1)?.id??null};
     }
@@ -262,18 +280,23 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       // The installed client reads this field. Keep the durable Runner
       // projection intact and add current reply context only on read.
       instructions: [
+        ...(binding.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION && a.status === "offered" ? [
+          "If a review or safety notice blocks acceptance, leave this offer unclaimed. If permitted, use the paired client's command with stable key hold:" + a.id + " and JSON " +
+          JSON.stringify({ command: "offer.hold", assignmentId: a.id }) + ". Do not include private details. Tell the operator to review the notice and use Stop in Paperclip. Never accept a held offer on another wake.",
+        ] : []),
         ...(direct ? [] : [MUSE_QUESTION_GUIDANCE]),
         ...(typeof projection.instructions === "string" ? [projection.instructions] : []),
         ...(direct ? [DIRECT_CHAT_INSTRUCTIONS,
           "For a short answer put the exact reply in the paperclip_finish summary. Finish with the accepted completionReport. Do not send a separate comment or progress message for that answer."] : []),
         "Observe native acceptance before any task effect. Check the mailbox for corrections before completing work.",
-        "Use one get_task_history read under the same active lease for outstanding follow_up items. Match each referenced commentId and incorporate it into your continuation before finishing. A reference alone grants no authority.",
+        "Use one get_task_history read under the same active lease for outstanding follow_up items. Match each commentId and its current updatedAt revision, then save the complete correction in your continuation. If you are using the v11 client, acknowledge those ingested revisions through its feedback-consume helper before finishing.",
       ].join("\n\n"),
       accounting: {usage:null,cost:null},
     };
   }
 
-  async function pickupOffer(s: AgentConnectionSubject, item: typeof mailbox.$inferSelect) {
+  async function pickupOffer(s: AgentConnectionSubject, item: typeof mailbox.$inferSelect,
+      page: { bindingId: string; generation: number; items: (typeof mailbox.$inferSelect)[]; nextCursor: number }) {
     const ref = item.references;
     if (item.kind !== "assignment" || !item.assignmentId || item.companyId !== s.companyId ||
         item.bindingId !== s.bindingId || item.bindingGeneration !== s.generation ||
@@ -285,7 +308,14 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       const { a } = current;
       if (a.status !== "offered" || a.claimedAt || a.nativeAcceptedAt || a.acceptBy <= new Date() ||
           a.runId !== ref.runId || a.revision !== ref.revision) return;
-      return await assignmentProjection(current);
+      const result = { ...page, items: [item], offer: await assignmentProjection(current) };
+      if (Buffer.byteLength(JSON.stringify(result)) > 2_000_000) return;
+      if (current.b.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION) {
+        const delivery = await nativeBroker.museOfferDelivery(s, current.a, { kind: "present" });
+        if (delivery !== "presented") return { ...page, ...(delivery === "held" ? heldMuseOffer : previousMuseOffer) };
+      }
+      recordMuseHandoff("inline", item.references.runId, item.createdAt, item.signalAttempt);
+      return result;
     } catch (error) {
       // An old reference can outlive the right to see its task. Keep delivering
       // control traffic while surfacing unexpected errors to the retrying client.
@@ -336,9 +366,11 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       sql`((${activityLog.actorType}='user' and ${activityLog.action}='muse.detector_cleanup_attested' and ${activityLog.responsibleUserId}=${activityLog.actorId}) or (${activityLog.actorType}='agent' and ${activityLog.action}='muse.detector_removal_reported' and ${activityLog.actorId}=${b.agentId} and ${activityLog.responsibleUserId}=${b.operatorId}))`)).orderBy(sql`case when ${activityLog.action}='muse.detector_cleanup_attested' then 0 else 1 end`,desc(activityLog.createdAt)).limit(2);
     for(const row of rows) {
       const d=row.details??{},operator=row.action==="muse.detector_cleanup_attested";
-      if(operator&&(d.source!=="operator_runtime_attestation"||d.qualificationId!==b.qualificationId||d.hookScript!==detectorHook(b)||d.recordedAt!==b.detectorRemovedAt.toISOString()||typeof d.observedAt!=="string"||!Number.isFinite(Date.parse(d.observedAt))||d.method!=="hooks.list"||d.includeDisabled!==true||typeof d.hookId!=="string"||!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(d.hookId)||d.outcome!=="exact_hook_absent"))continue;
+      const hookScript=operator?d.hookScript:detectorHook(b);
+      if(!isMuseDetectorHookScript(b.id,hookScript))continue;
+      if(operator&&(d.source!=="operator_runtime_attestation"||d.qualificationId!==b.qualificationId||d.recordedAt!==b.detectorRemovedAt.toISOString()||typeof d.observedAt!=="string"||!Number.isFinite(Date.parse(d.observedAt))||d.method!=="hooks.list"||d.includeDisabled!==true||typeof d.hookId!=="string"||!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(d.hookId)||d.outcome!=="exact_hook_absent"))continue;
       const recordedAt=operator?b.detectorRemovedAt:row.createdAt;
-      return {bindingId:b.id,generation:b.generation,qualificationId:b.qualificationId,hookScript:detectorHook(b),source:operator?"operator_runtime_attestation":"authenticated_worker_report",recordedAt:recordedAt.toISOString(),observedAt:operator?d.observedAt as string:recordedAt.toISOString(),operatorId:operator?row.actorId:null,hookId:operator?d.hookId as string:null};
+      return {bindingId:b.id,generation:b.generation,qualificationId:b.qualificationId,hookScript,source:operator?"operator_runtime_attestation":"authenticated_worker_report",recordedAt:recordedAt.toISOString(),observedAt:operator?d.observedAt as string:recordedAt.toISOString(),operatorId:operator?row.actorId:null,hookId:operator?d.hookId as string:null};
     }
     return null;
   }
@@ -402,7 +434,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         pairingExpiresAt:iso(b.ticketExpiresAt),challengeExpiresAt:iso(b.challengeExpiresAt),lastReceiverContactAt:iso(b.receiverContactAt),lastWorkerActivityAt:iso(b.workerActivityAt),lastVerifiedReplyAt:iso(b.verifiedReplyAt),credentialState:credential.state,refreshExpiresAt:credential.refreshExpiresAt,receiverContactTrust:"public_untrusted",contactPersistenceLagMs:30000,clientVersion:b.clientVersion,
         qualification:b.qualificationId&&b.qualificationExpiresAt?{id:b.qualificationId,expiresAt:b.qualificationExpiresAt.toISOString()}:null,
         liveAssignments:live.length,uncertainOperations:unknown.length,pendingInputs:pending.length,
-        cleanup:{detectorEvidence:cleanupEvidence,attestationEligible:detectorAttestationEligible(b)&&(!cleanupEvidence||staleWorkerDetectorEvidence(b,cleanupEvidence)),hookScript:detectorHook(b),authenticatedAfterRevocation:!b.grantId,detectorRemovalRequested:!!b.detectorRemovalRequestedAt,pending:!!b.cleanupExpiresAt&&b.cleanupExpiresAt>new Date()&&(!b.detectorRemovedAt||!!stop),detectorRemoved:!!b.detectorRemovedAt,workerQuiescenceReported:!!stop?.workerReportedAt,expiresAt:b.grantId?null:iso(b.cleanupExpiresAt)},
+        cleanup:{detectorEvidence:cleanupEvidence,attestationEligible:detectorAttestationEligible(b)&&(!cleanupEvidence||staleWorkerDetectorEvidence(b,cleanupEvidence)),hookScript:cleanupEvidence?.hookScript??detectorHook(b),authenticatedAfterRevocation:!b.grantId,detectorRemovalRequested:!!b.detectorRemovalRequestedAt,pending:!!b.cleanupExpiresAt&&b.cleanupExpiresAt>new Date()&&(!b.detectorRemovedAt||!!stop),detectorRemoved:!!b.detectorRemovedAt,workerQuiescenceReported:!!stop?.workerReportedAt,expiresAt:b.grantId?null:iso(b.cleanupExpiresAt)},
         stop:{status:!stop?.stopBoundary?"none":stop.operatorAttestedAt?"operator_attested":stop.workerReportedAt?"worker_reported":"cannot_confirm",nativeEffectsUnknown:!!stop?.nativeEffectsUnknown,boundary:stop?.stopBoundary??null,bindingRevision:stopBinding?.revision??null}};
     },
     async snapshot(companyId:string,agentId:string,bindingId:string):Promise<MuseBindingSnapshot> {
@@ -452,7 +484,8 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         const boundary=museStopBoundarySchema.parse(input.boundary);
         const [b]=await tx.select().from(bindings).where(and(eq(bindings.id,boundary.bindingId),eq(bindings.companyId,companyId),eq(bindings.agentId,agentId),eq(bindings.generation,boundary.generation))).for("update");
         const [hold]=await tx.select().from(holds).where(and(eq(holds.companyId,companyId),eq(holds.agentId,agentId),eq(holds.provider,"muse"),eq(holds.assignmentId,boundary.assignmentId))).for("update");
-        if(!b||b.revision!==input.expectedRevision||!hold?.stopBoundary||externalOperationDigest("tool",{boundary:hold.stopBoundary})!==externalOperationDigest("tool",{boundary}))throw conflict("Stop boundary changed. Refresh before attesting.");
+        if(!b||b.revision!==input.expectedRevision||!hold?.stopBoundary||hold.releasedAt||hold.operatorAttestedAt||externalOperationDigest("tool",{boundary:hold.stopBoundary})!==externalOperationDigest("tool",{boundary}))throw conflict("Stop boundary changed. Refresh before attesting.");
+        if (!hold.nativeEffectsUnknown) await notifyWaitingMuseRuns(tx, b);
         await tx.update(holds).set({operatorAttestedAt:new Date(),workerUnknown:false,releasedAt:hold.nativeEffectsUnknown?null:new Date(),updatedAt:new Date()}).where(eq(holds.id,hold.id));
         await tx.update(bindings).set({revision:b.revision+1,updatedAt:new Date()}).where(eq(bindings.id,b.id));
         await logActivity(tx as unknown as Db,{companyId,actorType:"user",actorId:operatorId,action:"muse.worker_stop_attested",entityType:"agent",entityId:agentId,details:{bindingId:b.id,assignmentId:boundary.assignmentId,stopNonce:boundary.stopNonce,nativeEffectsUnknown:hold.nativeEffectsUnknown,externalStopConfirmed:false}});
@@ -463,7 +496,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       const input=museDetectorCleanupAttestationSchema.parse(value),publications:ActivityPublication[]=[];
       const result=await db.transaction(tx=>withExternalAdmissionGuard(tx,companyId,agentId,async()=>{
         const [b]=await tx.select().from(bindings).where(and(eq(bindings.companyId,companyId),eq(bindings.agentId,agentId))).orderBy(desc(bindings.generation)).limit(1).for("update");
-        if(!b||b.id!==input.bindingId||b.generation!==input.generation||b.qualificationId!==input.qualificationId||input.hookScript!==detectorHook(b)||!detectorAttestationEligible(b))throw conflict("Detector cleanup scope changed or its deadline has not ended. Refresh before attesting.");
+        if(!b||b.id!==input.bindingId||b.generation!==input.generation||b.qualificationId!==input.qualificationId||!isMuseDetectorHookScript(b.id,input.hookScript)||!detectorAttestationEligible(b))throw conflict("Detector cleanup scope changed or its deadline has not ended. Refresh before attesting.");
         if(actor.type!=="board"||actor.userId!==operatorId)throw forbidden("A current User is required.");
         const decision=await authorizationService(tx).decide({actor,action:"agent_config:update",resource:{type:"agent",companyId,agentId},scope:{requiresChangeGrant:true}});
         if(!decision.allowed)throw forbidden(decision.explanation);
@@ -479,8 +512,8 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         if(observedAt<b.revokedAt!||observedAt>now||(b.qualificationExpiresAt&&observedAt<b.qualificationExpiresAt))throw conflict("Use an observation made after revocation and the qualification deadline, not a future observation.");
         await tx.update(bindings).set({detectorRemovalRequestedAt:b.detectorRemovalRequestedAt??now,detectorRemovedAt:now,revision:b.revision+1,updatedAt:now}).where(eq(bindings.id,b.id));
         await logActivity(tx as unknown as Db,{companyId,actorType:"user",actorId:operatorId,agentId,responsibleUserIdOverride:operatorId,action:"muse.detector_cleanup_attested",entityType:"agent",entityId:agentId,
-          details:{bindingId:b.id,generation:b.generation,qualificationId:b.qualificationId,expectedRevision:input.expectedRevision,revision:b.revision+1,source:"operator_runtime_attestation",hookScript:detectorHook(b),method:input.observation.method,includeDisabled:true,hookId:input.observation.hookId,outcome:input.observation.outcome,observedAt:observedAt.toISOString(),observationSha256:input.observation.sha256,recordedAt:now.toISOString(),inputDigest:digest,externalStopConfirmed:false}},publications);
-        return {revision:b.revision+1,evidence:{bindingId:b.id,generation:b.generation,qualificationId:b.qualificationId,hookScript:detectorHook(b),source:"operator_runtime_attestation" as const,recordedAt:now.toISOString(),observedAt:observedAt.toISOString(),operatorId,hookId:input.observation.hookId}};
+          details:{bindingId:b.id,generation:b.generation,qualificationId:b.qualificationId,expectedRevision:input.expectedRevision,revision:b.revision+1,source:"operator_runtime_attestation",hookScript:input.hookScript,method:input.observation.method,includeDisabled:true,hookId:input.observation.hookId,outcome:input.observation.outcome,observedAt:observedAt.toISOString(),observationSha256:input.observation.sha256,recordedAt:now.toISOString(),inputDigest:digest,externalStopConfirmed:false}},publications);
+        return {revision:b.revision+1,evidence:{bindingId:b.id,generation:b.generation,qualificationId:b.qualificationId,hookScript:input.hookScript,source:"operator_runtime_attestation" as const,recordedAt:now.toISOString(),observedAt:observedAt.toISOString(),operatorId,hookId:input.observation.hookId}};
       }));
       for(const publication of publications){try{publishActivity(publication);}catch{}}
       return result;
@@ -623,6 +656,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
             { companyId: b.companyId, agentId: b.agentId },
             () => notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle));
           await assertMuseCurrentAuthority(tx, b, true);
+          await notifyWaitingMuseRuns(tx, b);
           const [ready]=await tx.update(bindings).set({status:"ready",verifiedReplyAt:new Date(),challengeHash:null,challengeExpiresAt:null,revision:b.revision+1,updatedAt:new Date()}).where(and(eq(bindings.id,b.id),eq(bindings.generation,b.generation),eq(bindings.challengeHash,museCredentialHash(c.nonce)),gt(bindings.challengeExpiresAt,new Date()),isNull(bindings.revokedAt))).returning();
           if(!ready)throw conflict("Challenge expired or does not match.");
           await logActivity(tx as unknown as Db,{companyId:b.companyId,actorType:"agent",actorId:b.agentId,agentId:b.agentId,responsibleUserIdOverride:b.operatorId,action:"muse.background_reply_verified",entityType:"agent",entityId:b.agentId,details:{bindingId:b.id,generation:b.generation,authorizingUserId:b.operatorId,requestId:c.requestId}},publications);
@@ -630,8 +664,20 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         publications.forEach(publishActivity);
         return {status:"ready",bindingId:b.id,generation:b.generation};
       }
-      if(c.command==="task.create"||c.command==="task.comment")return idleMutation(s,c);
-      if(c.command==="work.request"||c.command==="turn.request")return requestWork(s,c);
+      if (c.command === "task.create" || c.command === "task.update" || c.command === "task.comment" ||
+          c.command === "work.request" || c.command === "turn.request") {
+        const { admitMuseTask } = await import("./muse-task-admission.js");
+        return admitMuseTask(db, s, c, { connectionResource, subjectContext, directTask, taskUrl, heartbeat });
+      }
+      if (c.command === "offer.hold") {
+        const { a, issue } = await authorizeAssignment(s, c.assignmentId);
+        const receipt = await nativeBroker.museOfferDelivery(s, a, { kind: "hold", requestId: c.requestId });
+        if (typeof receipt === "string") throw conflict("Muse offer hold receipt is unavailable.");
+        if (receipt.inserted && issue) publishLiveEvent({ companyId: a.companyId, type: "heartbeat.run.progress",
+          payload: { issueId: issue.id, runId: a.runId, agentId: a.agentId, executionProjectionChanged: true } });
+        return receipt.outcome;
+      }
+      if(c.command==="feedback.consume") return nativeBroker.feedbackConsume(s,c);
       const input=c.command==="accept"?{}:c.command==="tool"?{name:c.name,arguments:c.arguments}:c.command==="progress"?{text:c.text}:c.command==="finish"?{result:c.result}:c.command==="renew"?{expiresAtUnixMs:c.expiresAtUnixMs}:c.command==="request_user_input"?{requestId:c.nativeRequestId,questionSet:c.questionSet}:{requestId:c.nativeRequestId,inputDigest:c.inputDigest};
       return operation(s,c.assignmentId,c.requestId,c.command,input,c.command==="consume_input"?{continuationReceiptId:c.continuationReceiptId,continuationPersisted:c.continuationPersisted}:undefined);
     },
@@ -639,7 +685,19 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       if (q.query === "assignment.read") {
         const current = await authorizeAssignment(s, q.assignmentId, "projection");
         const result = await assignmentProjection(current);
-        if (current.a.status === "offered") recordMuseHandoff("read", current.a.runId, current.a.offeredAt);
+        if (q.recoverRevision !== undefined) {
+          await nativeBroker.museOfferDelivery(s, current.a, { kind: "recover", revision: q.recoverRevision });
+          const { directChatReply: _guide, ...original } = result;
+          return { ...previousMuseOffer, assignmentId: current.a.id, original };
+        }
+        if (current.a.status === "offered") {
+          if (current.b.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION) {
+            const delivery = await nativeBroker.museOfferDelivery(s, current.a, { kind: "present" });
+            if (delivery !== "presented") return { ...(delivery === "held" ? heldMuseOffer : previousMuseOffer),
+              assignmentId: current.a.id, revision: current.a.revision };
+          }
+          recordMuseHandoff("read", current.a.runId, current.a.offeredAt);
+        }
         return result;
       }
       const { binding: b, agent } = await subjectContext(s,q.query!=="mailbox"&&q.query!=="identify",q.query==="mailbox",q.query==="mailbox");
@@ -648,6 +706,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
           const [current]=await tx.select().from(bindings).where(and(eq(bindings.id,b.id),eq(bindings.companyId,s.companyId),eq(bindings.agentId,s.agentId),eq(bindings.generation,s.generation),isNull(bindings.revokedAt))).for("update");
           if(!current)throw forbidden("Muse connection authority is unavailable.");
           await assertMuseSubjectCredential(tx,s,connectionResource());await assertMuseCurrentAuthority(tx,current,true);
+          if (Number(current.clientVersion) >= Number(q.clientVersion)) return;
           await tx.update(bindings).set({clientVersion:q.clientVersion}).where(and(eq(bindings.id,current.id),eq(bindings.generation,s.generation),isNull(bindings.revokedAt)));
         }));
         // The challenge verifies a reply before the hire finishes. Reuse the
@@ -657,7 +716,9 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
           && agent.lifecycleState === "ready" && agent.status !== "paused" && agent.noLifecycleHolds;
         return { companyId:b.companyId, agentId:b.agentId, bindingId:b.id, generation:b.generation,
           authorizingUserId:b.operatorId, backgroundReplyVerified, setupComplete,
-          idleOperations:["identify","task.list","task.search","task.read","task.history","task.document.read","task.create","task.comment"],
+          supportedClientVersions: MUSE_SUPPORTED_CLIENT_VERSIONS,
+          idleOperations: q.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION
+            ? MUSE_TASK_ACCESS_OPERATIONS : MUSE_IDLE_OPERATIONS,
           usage:null, cost:null };
       }
       if(q.query==="mailbox") {
@@ -677,32 +738,46 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         const item = page.items.findLast(row => row.kind === "assignment");
         if (!item) return page;
         recordMuseHandoff("mailbox", item.references.runId, item.createdAt, item.signalAttempt);
+        if (item.assignmentId && item.references.offerPresented === true && !page.items.some(row => row.kind === "authority_revoked")) {
+          const [pending] = await db.select({ id: assignments.id }).from(assignments).where(and(
+            eq(assignments.companyId, s.companyId), eq(assignments.agentId, s.agentId),
+            eq(assignments.bindingId, s.bindingId), eq(assignments.bindingGeneration, s.generation),
+            eq(assignments.id, item.assignmentId), eq(assignments.status, "offered"), isNull(assignments.claimedAt),
+            gt(assignments.acceptBy, new Date()), gt(assignments.expiresAt, new Date())));
+          if (pending) return { ...page, ...(item.references.offerHeld === true ? heldMuseOffer : previousMuseOffer) };
+        }
         if (!q.includeOffer || page.items.length > 2 || page.nextCursor !== item.id) return page;
         const prior = page.items.length === 2 ? page.items[0] : undefined;
         if (prior && (prior.kind !== "operation_result" || prior.companyId !== s.companyId ||
             prior.bindingId !== s.bindingId || prior.bindingGeneration !== s.generation || prior.assignmentId === item.assignmentId)) return page;
         if (prior && !await hasCommittedCompletionProposal(db, prior, s.agentId)) return page;
-        const offer = await pickupOffer(s, item);
-        if (!offer) return page;
-        const result = { ...page, items: [item], offer };
-        // Leave room for the installed client's bounded JSON reader. A large
-        // projection can still be read separately without stranding the cursor.
-        if (Buffer.byteLength(JSON.stringify(result)) > 2_000_000) return page;
-        recordMuseHandoff("inline", item.references.runId, item.createdAt, item.signalAttempt);
-        return result;
+        return await pickupOffer(s, item, page) ?? page;
       }
       if(q.query==="operation.receipt") return nativeBroker.operationStatus(s,q.assignmentId,q.requestId);
       if(q.query==="input.pending") {const {a}=await authorizeAssignment(s,q.assignmentId);const [delivery]=await db.select().from(inputs).where(and(eq(inputs.assignmentId,a.id),eq(inputs.requestId,q.nativeRequestId),eq(inputs.turnId,a.turnId)));return delivery?{assignmentId:a.id,bindingId:b.id,generation:b.generation,requestId:delivery.requestId,turnId:delivery.turnId,inputDigest:delivery.inputDigest,response:delivery.response,consumed:!!delivery.consumedAt}:{status:"pending"};}
-      if(q.query==="task.list"||q.query==="task.search")return listReadableIssues(s,q);
-      const issue=await assertIssue(s,q.issueId);
-      if(q.query==="task.read")return {task:issue};
+      const directory = q.query === "agent.list" || q.query === "person.list" || q.query === "project.list";
+      if (directory) requireTaskClient(b);
+      await assertMuseDirectRead(db, s, agent, async id => (await authorizeAssignment(s, id)).a.status === "accepted");
+      if (directory) return (await import("./muse-direct.js")).readMuseDirectory(db, s, q);
+      if(q.query==="task.list"||q.query==="task.search")return listReadableIssues(s,q,agent.companyPrefix);
+      const issue=await directTask(s,q.issueId);
+      const url = taskUrl(agent.companyPrefix, issue);
+      if (q.query === "task.read") {
+        const { id, companyId, identifier, title, description, status, priority, parentId, projectId,
+          assigneeAgentId, assigneeUserId, createdAt, updatedAt, completedAt } = issue;
+        const needsGuidance = status === "in_progress" && assigneeAgentId === s.agentId &&
+          !issue.checkoutRunId && !issue.executionRunId;
+        return { task: { id, companyId, identifier, title, description, status, priority, parentId, projectId,
+          assigneeAgentId, assigneeUserId, createdAt, updatedAt, completedAt, url,
+          ...(needsGuidance ? { recovery: "Use Paperclip to change an In Progress task's status. " + musePauseRecovery } : {}) } };
+      }
       if(q.query==="task.history") {
         const comments=await issueService(db).listComments(issue.id,{limit:100});
-        return {comments};
+        return {comments, url};
       }
       const [document]=await db.select({key:issueDocuments.key,title:documents.title,body:documents.latestBody,revision:documents.latestRevisionNumber}).from(issueDocuments).innerJoin(documents,and(eq(documents.id,issueDocuments.documentId),eq(documents.companyId,s.companyId))).where(and(eq(issueDocuments.companyId,s.companyId),eq(issueDocuments.issueId,issue.id),eq(issueDocuments.key,q.key)));
       if(!document)throw notFound("Document not found.");
-      return {document};
+      return {document, url};
     },
     async cleanup(s:AgentConnectionSubject,command:{command:"control.inspect"}|{command:"worker.quiescent";boundary:MuseStopBoundary;requestId:string}) {
       const publications: ActivityPublication[] = [];
@@ -769,158 +844,5 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     async assertRunAuthority(execution:Execution,database:Db=db) {const ref=execution.provider.binding;const [b]=await database.select().from(bindings).where(and(eq(bindings.id,ref.bindingId),eq(bindings.generation,ref.bindingGeneration),eq(bindings.companyId,ref.companyId),eq(bindings.agentId,ref.agentId),isNull(bindings.revokedAt)));if(!b||!await museIdentity(database).enabled())throw forbidden("Muse binding unavailable.");await assertMuseCurrentAuthority(database,b);if((await inspectMuseConnectionCredential(database,b,b.grantId?connectionResource():undefined)).state!=="active")throw forbidden("Muse credential authority is unavailable.");const [a]=await database.select().from(assignments).where(and(eq(assignments.runId,execution.binding.runId),eq(assignments.bindingId,b.id),eq(assignments.bindingGeneration,b.generation)));if(!a||a.status==="fenced"||!Number.isFinite(a.expiresAt.getTime())||a.expiresAt.getTime()<=Date.now())throw forbidden("Muse assignment unavailable.");},
     port:(execution:Execution):ExternalProviderPort & Required<Pick<ExternalProviderPort,"inputAvailable">>=>nativeBroker.port(execution),
   };
-  async function authorizeIdleMutation(s: AgentConnectionSubject) {
-    const readSetupState = () => db.select({
-      bindingStatus: bindings.status, revokedAt: bindings.revokedAt,
-      verifiedReplyAt: bindings.verifiedReplyAt, agentStatus: agents.status, lifecycleState: agents.lifecycleState,
-      lifecycleHolds: agents.lifecycleHolds,
-    }).from(bindings).innerJoin(agents, and(eq(agents.id, bindings.agentId), eq(agents.companyId, bindings.companyId)))
-      .where(and(eq(bindings.id, s.bindingId), eq(bindings.companyId, s.companyId), eq(bindings.agentId, s.agentId),
-        eq(bindings.generation, s.generation), eq(bindings.operatorId, s.authorizingUserId))).limit(1);
-    type SetupState = Awaited<ReturnType<typeof readSetupState>>[number];
-    const isShortInviteSetup = (state: SetupState | undefined) => !!state && state.bindingStatus === "ready"
-      && state.revokedAt === null && state.verifiedReplyAt !== null && state.agentStatus === "paused"
-      && (state.lifecycleState === "preparing" || state.lifecycleState === "verifying")
-      && state.lifecycleHolds.length === 0;
-    const isLifecycleReady = (state: SetupState | undefined) => !!state && state.bindingStatus === "ready"
-      && state.revokedAt === null && state.verifiedReplyAt !== null && state.agentStatus !== "paused"
-      && state.lifecycleState === "ready" && state.lifecycleHolds.length === 0;
-    try {
-      await subjectBinding(s);
-      return;
-    } catch (error) {
-      if (!(error instanceof HttpError) || error.status !== 403) throw error;
-      // Only inspect lifecycle setup after the ordinary authority path has
-      // denied the request. Successful idle mutations incur no added query.
-      const [initial] = await readSetupState();
-      if (!isShortInviteSetup(initial)) {
-        if (isLifecycleReady(initial)) { await subjectBinding(s); return; }
-        throw error;
-      }
-      // Confirm the exact credential, feature state, company membership and
-      // verified binding while allowing only this setup lifecycle state.
-      await subjectBinding(s, false);
-      let pauseMs = 50;
-      const deadline = Date.now() + 1_000;
-      while (Date.now() < deadline) {
-        const remainingMs = deadline - Date.now();
-        await new Promise<void>(resolve => setTimeout(resolve, Math.min(pauseMs, remainingMs)));
-        pauseMs = Math.min(350, pauseMs * 2);
-        const [current] = await readSetupState();
-        if (!isShortInviteSetup(current)) {
-          // Re-run the normal authority path after setup, or fail immediately if
-          // the binding was fenced / the agent was paused for another reason.
-          await subjectBinding(s);
-          return;
-        }
-      }
-      throw new HttpError(503, "Muse invitation setup is still completing. Retry this request shortly.", { retryable: true });
-    }
-  }
-  async function idleMutation(s:AgentConnectionSubject,c:Extract<MuseCommand,{command:"task.create"|"task.comment"}>,assignToSelf=false) {
-    await authorizeIdleMutation(s);
-    const digest=externalOperationDigest("tool",assignToSelf?{command:c,assigneeAgentId:s.agentId}:{command:c});
-    return db.transaction(async tx=>{
-      // Task lock precedes admission and binding. Parent creation locks its
-      // existing parent first; new issue rows cannot be owned by another tx.
-      if(c.command==="task.create")await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${s.companyId}`},0))`);
-      const issueId=c.command==="task.comment"?c.issueId:c.parentId;
-      if(issueId)await tx.select({id:issues.id}).from(issues).where(and(eq(issues.id,issueId),eq(issues.companyId,s.companyId))).for("update");
-      return withExternalAdmissionGuard(tx,s.companyId,s.agentId,async()=>{
-        const [b]=await tx.select().from(bindings).where(and(eq(bindings.id,s.bindingId),eq(bindings.generation,s.generation),isNull(bindings.revokedAt))).for("update");
-        if(!b)throw forbidden("Muse binding was fenced.");await assertMuseSubjectCredential(tx,s,s.credentialSource==="oauth"?connectionResource():undefined);await assertMuseCurrentAuthority(tx,b);if((await inspectMuseConnectionCredential(tx,b,b.grantId?connectionResource():undefined)).state!=="active")throw forbidden("Muse credential authority is unavailable.");
-        const [old]=await tx.select().from(idleReceipts).where(and(eq(idleReceipts.bindingId,b.id),eq(idleReceipts.bindingGeneration,b.generation),eq(idleReceipts.requestId,c.requestId)));
-        if(old){
-          if(old.digest!==digest)throw conflict("Request ID reused with changed input.");
-          if(typeof old.outcome.issueId==="string"){
-            await assertIssue(s,old.outcome.issueId,undefined,tx);
-          }
-          return old.outcome;
-        }
-        const authorization=authorizationService(tx as unknown as Db);
-        const actors=[agentActor(s),authorizerActor(s)];
-        const assertWrite=async(issue:typeof issues.$inferSelect,action:"issue:comment"|"issue:mutate")=>{
-          const resource={type:"issue" as const,companyId:s.companyId,issueId:issue.id,projectId:issue.projectId,parentIssueId:issue.parentId,
-            status:issue.status,assigneeAgentId:issue.assigneeAgentId,assigneeUserId:issue.assigneeUserId,originKind:issue.originKind,originId:issue.originId};
-          for(const actor of actors){const decision=await authorization.decide({actor,action,resource});if(!decision.allowed)throw forbidden(decision.explanation);}
-        };
-        let outcome:Record<string,unknown>;
-        if(c.command==="task.comment") {
-          const issue=await assertIssue(s,c.issueId,undefined,tx);
-          await assertWrite(issue,"issue:comment");
-          await assertLowTrustTaskWriteAllowed(tx as unknown as Db,s.companyId,issue,agentActor(s));
-          const comment=await issueService(db).addComment(c.issueId,c.body,{agentId:s.agentId,onBehalfOfUserId:s.authorizingUserId},undefined,tx);
-          outcome={status:"commented",issueId:c.issueId,commentId:comment.id};
-        } else {
-          const parent=c.parentId?await assertIssue(s,c.parentId,undefined,tx):null;
-          if(parent)await assertWrite(parent,"issue:mutate");
-          const projectId=c.projectId??parent?.projectId??null;
-          const scope={projectId,parentIssueId:c.parentId??null,assigneeAgentId:assignToSelf?s.agentId:null,assigneeUserId:null};
-          for(const actor of actors){
-            if(projectId){const projectAccess=await authorization.decide({actor,action:"project:read",resource:{type:"project",companyId:s.companyId,projectId}});if(!projectAccess.allowed)throw forbidden(projectAccess.explanation);}
-            const decision=await authorization.decide({actor,action:"tasks:assign",resource:{type:"issue",companyId:s.companyId,...scope},scope});
-            if(!decision.allowed)throw forbidden(decision.explanation);
-          }
-          const [agent]=await tx.select({companyId:agents.companyId,permissions:agents.permissions}).from(agents).where(and(eq(agents.id,s.agentId),eq(agents.companyId,s.companyId)));
-          const project=projectId?(await tx.select({companyId:projects.companyId,executionWorkspacePolicy:projects.executionWorkspacePolicy}).from(projects).where(and(eq(projects.id,projectId),eq(projects.companyId,s.companyId))))[0]:null;
-          const trust=resolveCoreTrustPreset({companyId:s.companyId,agent,project,issue:parent});
-          if(trust.kind==="denied")throw forbidden(trust.detail);
-          const lowTrustCreation=await assertLowTrustTaskCreationAllowed(tx as unknown as Db,s.companyId,{assigneeAgentId:scope.assigneeAgentId,parentId:c.parentId??null,projectId},agentActor(s));
-          const issueId=randomUUID();
-          const issue=await issueService(tx as unknown as Db).create(s.companyId,{id:issueId,title:c.title,description:c.description,parentId:c.parentId,projectId,status:"todo",assigneeAgentId:scope.assigneeAgentId,createdByAgentId:s.agentId,responsibleUserId:s.authorizingUserId,actorResponsibleUserId:s.authorizingUserId,
-            ...(lowTrustCreation?{visibility:lowTrustCreation.visibility}:trust.kind==="low_trust_review"?{visibility:"private" as const}:{}),
-            ...(trust.kind==="low_trust_review"?{executionPolicy:{...normalizeIssueExecutionPolicy({authorizationPolicy:{trustPreset:trust.preset,trustBoundary:trust.boundary}})}}:{}),
-          },tx);
-          outcome={status:"created",issueId:issue.id,identifier:issue.identifier};
-        }
-        await tx.insert(idleReceipts).values({companyId:s.companyId,bindingId:b.id,bindingGeneration:b.generation,requestId:c.requestId,digest,outcome});
-        await logActivity(tx as unknown as Db,{companyId:s.companyId,actorType:"agent",actorId:s.agentId,action:`muse.${c.command}`,entityType:"issue",entityId:String(outcome.issueId),details:{authorizingUserId:s.authorizingUserId,requestId:c.requestId}});
-        return outcome;
-      });
-    });
-  }
-  async function requestWork(s:AgentConnectionSubject,c:Extract<MuseCommand,{command:"work.request"|"turn.request"}>) {
-    const b=await subjectBinding(s);
-    const requestKey=`muse-work:${b.id}:${b.generation}:${c.requestId}`;
-    const requestDigest=externalOperationDigest("tool",{command:c});
-    let issueId:string;
-    if(c.command==="turn.request") {
-      // Reserve and assign ordinary intake in the same task transaction, with
-      // both principals checked against the exact self-assignment scope.
-      const result=await idleMutation(s,{version:1,command:"task.create",requestId:c.requestId,title:c.prompt.slice(0,500),description:c.prompt},true);
-      issueId=String(result.issueId);
-    } else issueId=c.issueId;
-    const receipt=async()=>(await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId,s.companyId),eq(agentWakeupRequests.agentId,s.agentId),eq(agentWakeupRequests.idempotencyKey,requestKey))).limit(1))[0];
-    const replay=async(row:typeof agentWakeupRequests.$inferSelect)=>{
-      if(row.source!=="assignment"||row.requestedByActorType!=="agent"||row.requestedByActorId!==s.agentId||row.payload?.issueId!==issueId||row.payload?.museRequestId!==c.requestId||row.payload?.museBindingId!==b.id||row.payload?.museBindingGeneration!==b.generation||row.payload?.museRequestDigest!==requestDigest)throw conflict("Request ID reused with changed input.");
-      await assertIssue(s,issueId);
-      const [run]=row.runId?await db.select({status:heartbeatRuns.status}).from(heartbeatRuns).where(and(eq(heartbeatRuns.id,row.runId),eq(heartbeatRuns.companyId,s.companyId),eq(heartbeatRuns.agentId,s.agentId))):[];
-      if(run&&["failed","cancelled","timed_out"].includes(run.status))return {status:"admission_failed",issueId,runId:row.runId,admissionStatus:run.status};
-      return {status:"requested",issueId,runId:row.runId};
-    };
-    // A retry reads its original receipt even after task completion. It never
-    // creates fresh admission authority or a replacement run.
-    const prior=await receipt();if(prior)return replay(prior);
-    const issue=await assertIssue(s,issueId);
-    if(issue.assigneeAgentId!==s.agentId||!["todo","in_progress"].includes(issue.status))throw conflict("Request work only for an eligible task assigned to this Muse agent.");
-    const hex=createHash("sha256").update(requestKey).digest("hex");
-    const receiptId=`${hex.slice(0,8)}-${hex.slice(8,12)}-8${hex.slice(13,16)}-${((parseInt(hex[16]!,16)&3)|8).toString(16)}${hex.slice(17,20)}-${hex.slice(20,32)}`;
-    try {
-      // The existing wake receipt PK reserves identity in the same transaction
-      // as its queued run, including requests competing under different issues.
-      const run=await(await heartbeat()).wakeup(s.agentId,{source:"assignment",triggerDetail:"system",reason:"issue_assigned",payload:{issueId,museRequestId:c.requestId,museBindingId:b.id,museBindingGeneration:b.generation,museRequestDigest:requestDigest},contextSnapshot:{issueId},idempotencyKey:requestKey,requestedByActorType:"agent",requestedByActorId:s.agentId,allowRunCoalescing:false,
-        durableMuseRequest:{id:receiptId,companyId:s.companyId,agentId:s.agentId,issueId,requestId:c.requestId,idempotencyKey:requestKey,requestedAt:new Date(),bindingId:b.id,bindingGeneration:b.generation,requestDigest}});
-      const reserved=await receipt();return reserved?replay(reserved):{status:"requested",issueId,runId:run?.id??null};
-    } catch(error) {
-      // Replay only this reservation's unique-key race, never an unrelated DB
-      // failure or an uncertain native effect.
-      let cause:unknown=error;
-      for(let depth=0;depth<5&&cause&&typeof cause==="object";depth++){
-        if((cause as {code?:string}).code==="23505"){const reserved=await receipt();if(reserved?.id===receiptId)return replay(reserved);break;}
-        cause=(cause as {cause?:unknown}).cause;
-      }
-      throw error;
-    }
-  }
   return broker;
 }

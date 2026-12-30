@@ -86,6 +86,7 @@ function harnessLabel(agent: Agent | undefined): string {
 function unavailableModelReason(agent: Agent | undefined): string {
   if (!agent) return "Choose an agent to select its model and effort.";
   if (agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "muse") return "Muse chooses its model and effort. Paperclip has no per-task override.";
+  if (agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "claude_duet") return "Manage model and effort in Claude Duet.";
   if (agent?.adapterType === "process") return "This agent runs a command. Its harness does not expose a model or effort setting.";
   if (agent?.adapterType === "http") return "This agent calls an HTTP endpoint. The destination service chooses its model.";
   return "This gateway chooses its model remotely; Paperclip has no per-task model setting for it.";
@@ -139,10 +140,10 @@ export function ComposerRunSettingsPicker({
     ? "settings"
     : requestedView;
   const provider = composerCatalogProvider(agent);
-  const isMuseRunner = agent?.adapterType === "paperclip_runner" && provider === "muse";
+  const providerControlsModel = agent?.adapterType === "paperclip_runner" && !supportsComposerModel(agent);
   useEffect(() => {
-    if (isMuseRunner && settings !== null) onSettingsChange(null);
-  }, [isMuseRunner, settings, onSettingsChange]);
+    if (providerControlsModel && settings !== null) onSettingsChange(null);
+  }, [providerControlsModel, settings, onSettingsChange]);
   const binding = aiRuntimeConnectionBindingSchema.safeParse(agent?.runtimeConfig?.aiConnection).data;
   const poolId = binding?.mode === "router" ? binding.connectionId : undefined;
   const nativeCatalog = nativeTaskModelCatalogOptions(agent);

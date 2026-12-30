@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { readSkillVersionHistory } from "./integrator-skill-versions.js";
 import { saveSkillConversationContext } from "./integrator-skill-context.js";
 import { factualContextQueryAttachment } from "../chat-query-attachments.js";
@@ -177,7 +178,7 @@ export const integratorSkillStudioCases = [integratorDefinition("skills", "skill
   await expect(ctx.input.page.getByText("Output snapshot", { exact: true })).toBeVisible();
   await expect(ctx.input.page.getByText(/trial-email|email (?:input|field)/i).first()).toBeVisible();
   await ctx.input.evidence("chat-skill-studio-visible-result.json", { skillId: o.skill.id, testRunId: run.id, status: run.status, issueId: run.issueId, interactions: run.interactions, url: ctx.input.page.url() });
-  await ctx.input.page.goto(source); await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+  await ctx.input.page.goto(source); await expect(conversationComposer(ctx.input.page)).toBeVisible();
 }, { authentication: "human-session", queryAttachments: factualContextQueryAttachment("skill-context.md"), sourceFiles: ["chat-catalog-domains/integrator-skill-versions.ts", "../../server/src/services/chat-completion-delivery.ts", "chat-catalog-domains/integrator-skill-studio.ts", "chat-catalog-domains/integrator-support.ts", "chat-catalog-domains/internal-support.ts", "chat-catalog-domains/internal-definition.ts", "chat-scenarios/skills.yaml"],
   oracleVersion: "paperclip.chat-catalog.skill-studio.v5", expectedRunCount: 3, minimumRunCount: 2, attemptTimeoutMs: 540_000,
   async act(ctx, state) {

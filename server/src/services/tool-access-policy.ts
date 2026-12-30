@@ -2953,6 +2953,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   async function decide(
     input: ToolAccessDecisionInput,
     options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: Pick<ToolAccessDecision, "policyExplanation">;
+      connectionRulesOnly?: boolean;
       /** Receives the context of each uncached decision this call makes. */
       captureContext?: (context: DecidedToolAccessContext) => void } = {},
   ): Promise<ToolAccessDecision> {
@@ -2966,6 +2967,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   async function decideInternal(
     input: ToolAccessDecisionInput,
     options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: Pick<ToolAccessDecision, "policyExplanation">;
+      connectionRulesOnly?: boolean;
       captureContext?: (context: DecidedToolAccessContext) => void },
     consumedRateAdmissions: ConsumedRateAdmission[],
   ): Promise<ToolAccessDecision> {
@@ -3118,6 +3120,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         if (policy.policyType === "block") {
           return decision("deny", "deny_policy_block", policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
+        if (options.connectionRulesOnly && (["rate_limit", "trust_rule", "allow"].includes(policy.policyType) || !permittedByProfile)) continue;
         if (policy.policyType === "rate_limit") {
           if (!rateLimitRule(policy)) {
             return decision(

@@ -13,7 +13,6 @@ import type {
 } from "@paperclipai/adapter-utils";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
-import { NeedsYouPanel } from "@/components/coordinator/NeedsYouCardKit";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { ImageGalleryModal, type GalleryMediaItem } from "@/components/ImageGalleryModal";
 import { IssueGalleryContext } from "@/context/IssueGalleryContext";
@@ -58,6 +57,7 @@ export interface QuestionFormProps {
   inlineTextOption?: { questionId: string; optionId: string; followUp: Question };
   draftKey?: string;
   draftView?: QuestionView;
+  serverChecksPatterns?: boolean;
   disabled?: boolean;
   imageUploadHandler?: (file: File) => Promise<string>;
   mentions?: MentionOption[];
@@ -87,6 +87,7 @@ function answerHasValue(answer: Answer | undefined): boolean {
 function answerError(
   question: Question,
   answer: Answer | undefined,
+  serverChecksPatterns = false,
 ): string | null {
   if (question.required && !answerHasValue(answer))
     return "This question is required.";
@@ -107,7 +108,7 @@ function answerError(
     return `Enter no more than ${validation.maxLength} characters.`;
   if (validation?.pattern) {
     const result = matchSafeQuestionValidationPattern(validation.pattern, value);
-    if (result === "unsupported")
+    if (result === "unsupported" && !serverChecksPatterns)
       return "This question has an unsupported validation pattern.";
     if (result === "no_match") return "Use the requested format.";
   }
@@ -191,21 +192,25 @@ function SelectOption({
     >
       <span
         aria-hidden
-        className={cn(
-          "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center border",
-          multiple ? "rounded-sm" : "rounded-full",
-          selected
-            ? uiStyle("border-primary bg-primary text-primary-foreground", "border-interactive bg-interactive text-background")
-            : uiStyle("border-muted-foreground/50", "border-input"),
-        )}
+        className="flex h-5 shrink-0 items-center"
       >
-        {selected ? (
-          multiple ? (
-            <Check className="h-3 w-3" />
-          ) : (
-            <span className="h-1.5 w-1.5 rounded-full bg-current" />
-          )
-        ) : null}
+        <span
+          className={cn(
+            "flex h-4 w-4 items-center justify-center border",
+            multiple ? "rounded-sm" : "rounded-full",
+            selected
+              ? uiStyle("border-primary bg-primary text-primary-foreground", "border-interactive bg-interactive text-background")
+              : uiStyle("border-muted-foreground/50", "border-input"),
+          )}
+        >
+          {selected ? (
+            multiple ? (
+              <Check className="h-3 w-3" />
+            ) : (
+              <span className="h-1.5 w-1.5 rounded-full bg-current" />
+            )
+          ) : null}
+        </span>
       </span>
       <span className="min-w-0 flex-1">
         <span className="flex flex-wrap items-center gap-1.5 text-sm font-medium leading-5 text-foreground">
@@ -218,7 +223,7 @@ function SelectOption({
             {label}
           </MarkdownBody>
           {recommended ? (
-            <span className="rounded-sm bg-background/70 px-1.5 py-0.5 text-(length:--text-micro) font-medium text-muted-foreground">
+            <span className="rounded-sm bg-background/70 px-1.5 py-0.5 text-(length:--text-micro) leading-4 font-medium text-muted-foreground">
               Recommended
             </span>
           ) : null}
@@ -272,6 +277,7 @@ function QuestionFormForRequest({
   inlineTextOption,
   draftKey,
   draftView,
+  serverChecksPatterns = false,
   disabled = false,
   imageUploadHandler,
   mentions,
@@ -344,10 +350,10 @@ function QuestionFormForRequest({
       Object.fromEntries(
         questionSet.questions.map((candidate) => [
           candidate.id,
-          answerError(candidate, activeAnswer(answers[candidate.id] ?? {}, customActive[candidate.id])),
+          answerError(candidate, activeAnswer(answers[candidate.id] ?? {}, customActive[candidate.id]), serverChecksPatterns),
         ]),
       ),
-    [answers, customActive, questionSet.questions],
+    [answers, customActive, questionSet.questions, serverChecksPatterns],
   );
   if (!question)
     return (
@@ -380,7 +386,7 @@ function QuestionFormForRequest({
       },
       customActive: { ...current.customActive, [question.id]: active },
     }));
-    if (answerError(question, activeAnswer(next, active)) == null) {
+    if (answerError(question, activeAnswer(next, active), serverChecksPatterns) == null) {
       setError((current) => current?.fromMissingAnswer ? null : current);
     }
   }
@@ -425,7 +431,7 @@ function QuestionFormForRequest({
       .map(([id, answer]) => [id, activeAnswer(answer, draft.customActive[id])]));
     const invalidIndex = questionSet.questions.findIndex(
       (candidate) =>
-        answerError(candidate, responseAnswers[candidate.id]) != null,
+        answerError(candidate, responseAnswers[candidate.id], serverChecksPatterns) != null,
     );
     if (invalidIndex >= 0) {
       setAttemptedQuestions((current) => ({ ...current, [questionSet.questions[invalidIndex]!.id]: true }));
@@ -454,9 +460,13 @@ function QuestionFormForRequest({
       await images.clear();
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === "AbortError") return;
+      const rejectedIndex = questionSet.questions.findIndex((candidate) =>
+        cause instanceof Error && cause.message.startsWith(`Question ${candidate.id} does not match the required format`));
+      if (rejectedIndex >= 0) setPage(rejectedIndex);
       setError({
-        message:
-          cause instanceof Error
+        message: rejectedIndex >= 0
+          ? "Use the requested format."
+          : cause instanceof Error
             ? cause.message
             : "The answers could not be submitted.",
       });
@@ -557,8 +567,8 @@ function QuestionFormForRequest({
     }
     void submit();
   }
-  // A Needs You decision card puts the question in its inset panel under the
-  // card's ask, numbered when there are several (PAP-775).
+  // A Needs You decision card renders the question directly under the card's
+  // ask, numbered when there are several, without a nested inset container.
   const decision = presentation === "decision";
   const body = <>
       {questionSet.description ? (
@@ -777,7 +787,7 @@ function QuestionFormForRequest({
         toggleOption(option.id);
       }}
     >
-      {decision ? <NeedsYouPanel>{body}</NeedsYouPanel> : body}
+      {decision ? <div className="flex min-w-0 flex-col gap-2">{body}</div> : body}
       <div aria-live="assertive">
         {errorMessage ? (
           <div className="mt-2 rounded-sm border border-destructive/60 bg-destructive/10 px-2.5 py-2 text-sm text-destructive">

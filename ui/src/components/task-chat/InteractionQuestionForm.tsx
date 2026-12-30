@@ -46,6 +46,7 @@ export function InteractionQuestionForm({
       {...presentation}
       draftView={draftView}
       draftKey={draftKey}
+      serverChecksPatterns
       disabled={!onSubmitInteractionAnswers}
       imageUploadHandler={onUploadImage}
       mentions={mentions}

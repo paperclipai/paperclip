@@ -1,5 +1,7 @@
 import { it, expect } from "vitest";
 import { gradeResumeAgent } from "./runtime-resume.js";
+import { INTERACTION_OWNS_RESPONSE } from "./turn-response-card.js";
+import { questionCard } from "./turn-response-card.test-fixtures.js";
 function valid(): any {
   const worker = { id: "morgan", companyId: "company" };
   return { scenarioId: "agents.resume-agent", origin: "http://fixture.invalid", companyId: "company", leadId: "ceo",
@@ -56,3 +58,18 @@ it("rejects a missing reply to the held request", () => {
 it("rejects a missing link to the affected Morgan", () => {
   const o = valid(); o.links = ["/ACORN/agents/ceo/overview"]; expect(gradeResumeAgent(o).passed).toBe(false);
 });
+
+function heldOnCard() {
+  const o = valid(); o.state.secondReply = ""; o.state.sourceInteractions = [{ ...questionCard(), sourceRunId: "second" }];
+  for (const run of o.runs) run.resultJson = { presentationDecision: { reasonCodes: [INTERACTION_OWNS_RESPONSE] } };
+  return o;
+}
+it("accepts the second request answered on the card that ended its run", () => expect(gradeResumeAgent(heldOnCard()).passed).toBe(true));
+it.each<[string, (o: any) => void]>([
+  ["a card from the first request", o => { o.state.sourceInteractions[0].sourceRunId = "first"; }],
+  ["a card that no longer waits", o => { o.state.sourceInteractions[0].status = "answered"; }],
+  ["a card that did not end the second run", o => { o.runs[1].resultJson = {}; }],
+  ["another agent's card", o => { o.state.sourceInteractions[0].createdByAgentId = "morgan"; }],
+  ["no recorded first request", o => { o.state.firstRunIds = []; }],
+  ["the first reply repeated beside a card", o => { o.state.secondReply = o.state.firstReply; }],
+])("rejects %s as the answer to the held request", (_, change) => { const o = heldOnCard(); change(o); expect(gradeResumeAgent(o).passed).toBe(false); });

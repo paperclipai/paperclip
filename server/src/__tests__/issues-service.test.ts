@@ -3188,6 +3188,29 @@ describeEmbeddedPostgres("issueService.findOpenAncestorCreatedByAgent", () => {
     expect(await svc.findOpenAncestorCreatedByAgent(midId, delegatorId)).toBeNull();
   });
 
+  it("stops a delegation ancestor walk at a malformed cross-company parent edge", async () => {
+    const { companyId, delegatorId, rootId, midId } = await seedChain();
+    const otherCompanyId = randomUUID();
+    const otherAgentId = randomUUID();
+    await seedIssueCompany(db, otherCompanyId);
+    await seedCodexCoder(db, otherCompanyId, otherAgentId);
+    const [foreignParent] = await db.insert(issues).values({ companyId: otherCompanyId,
+      title: "Foreign parent", status: "todo", parentId: midId, createdByAgentId: otherAgentId,
+    }).returning({ id: issues.id });
+    await db.update(issues).set({ parentId: foreignParent.id }).where(eq(issues.id, rootId));
+
+    expect(await svc.findOpenAncestorCreatedByAgent(rootId, otherAgentId)).toBeNull();
+    // An anchor-company result filter alone would still return midId after
+    // traversing the foreign parent. The walk must stop at that edge.
+    expect(await svc.findOpenAncestorCreatedByAgent(rootId, delegatorId, companyId)).toBeNull();
+  });
+
+  it("requires a delegation ancestor anchor to match the supplied company", async () => {
+    const { companyId, delegatorId, midId } = await seedChain();
+    expect(await svc.findOpenAncestorCreatedByAgent(midId, delegatorId, companyId)).toMatchObject({ id: midId });
+    expect(await svc.findOpenAncestorCreatedByAgent(midId, delegatorId, randomUUID())).toBeNull();
+  });
+
   it("finds the ancestor through an arbitrarily deep chain", async () => {
     const { companyId, delegatorId, midId } = await seedChain();
     // Extend the chain 60 levels below the delegator-created ancestor so the

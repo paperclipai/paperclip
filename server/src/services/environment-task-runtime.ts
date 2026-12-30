@@ -21,9 +21,11 @@ import {
   type PluginTaskCredentialWritebackDiagnostic,
 } from "./plugin-task-credential-writeback.js";
 import { logger } from "../middleware/logger.js";
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, is, isNull, ne, sql } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import { resolveReusableLeaseChainLatest } from "./environment-lease-handoff.js";
 import { environmentLeases, executionWorkspaces, environments, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
+import { executeUnsafeSql, getUnsafeSqlClient } from "./prepared-statements.js";
 import { freshWorkspaceSchema, environmentTaskOperationSchema, parseEnvironmentTaskResult,
   environmentTaskErrorData, readEnvironmentTaskErrorDiagnostic, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES,
   type HostToWorkerMethodName, type HostToWorkerMethods, type PluginEnvironmentTaskCredential, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult } from "@paperclipai/plugin-sdk";
@@ -36,7 +38,15 @@ import { defaultPluginTaskDescribeCache } from "./native-runtime/plugin-task-des
 import { runnerStateRequestsFreshBootstrap } from "./native-runtime/remote-runner-recovery-diagnostics.js";
 import { pluginAgentRuntimeIdentity } from "./plugin-agent-runtime-state.js";
 import { runnerLaunchPreparationDigest, runnerLaunchRunDigest } from "../vendor/paperclip-runner/index.js";
-import { assertPluginTaskOwnershipDispatch, PluginTaskOwnershipPendingError, readyPortableTaskSource, reconcilePluginTaskAdmission, withoutPortableTaskHandoff } from "./plugin-task-ownership.js";
+import {
+  assertPluginTaskOwnershipDispatch,
+  clearWarmPreparedLeaseIdentitySynced,
+  noteWarmPreparedLeaseIdentitySynced,
+  PluginTaskOwnershipPendingError,
+  readyPortableTaskSource,
+  reconcilePluginTaskAdmission,
+  withoutPortableTaskHandoff,
+} from "./plugin-task-ownership.js";
 import { withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
 import { openPluginStartupWindow } from "./run-startup-stage.js";
 
@@ -174,6 +184,373 @@ export async function pluginEnvironmentSupportsTasks(db: Db, workers: PluginWork
  * never a plugin identity, resource endpoint, or agent/project authority.
  * A timeout is ambiguous: retry the same operation against the same lease.
  */
+const UUID_PATTERN_SQL = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+
+function warmPrepareAuthProvider(operation: Extract<PluginEnvironmentTaskOperation, { kind: "prepare" }>): string | null {
+  const harness = operation.requirements.provider === "acpx"
+    ? operation.requirements.settings.acpxAgent
+    : operation.requirements.provider;
+  if (!harness) return null;
+  return harness === "codex" ? "openai" : harness === "claude" ? "anthropic" : harness;
+}
+
+function matchesProjectAuthValidation(
+  existing: unknown,
+  expected: { configurationId: string; provider: string; projectIds: string[]; atSubmit?: boolean },
+): boolean {
+  if (!existing || typeof existing !== "object" || Array.isArray(existing)) return false;
+  const record = existing as Record<string, unknown>;
+  if (record.configurationId !== expected.configurationId) return false;
+  if (record.provider !== expected.provider) return false;
+  if (Boolean(record.atSubmit) !== Boolean(expected.atSubmit)) return false;
+  if (!Array.isArray(record.projectIds) || record.projectIds.length !== expected.projectIds.length) return false;
+  return record.projectIds.every((id, index) => id === expected.projectIds[index]);
+}
+
+const WARM_ATTACHMENT_PREPARE_FAST_SQL = `
+  with candidate as (
+    select
+      el.id as lease_id,
+      el.provider_lease_id as task_id,
+      el.issue_id,
+      el.execution_workspace_id,
+      el.environment_id,
+      el.metadata as lease_metadata,
+      env.config as env_config,
+      r.id as run_id,
+      r.agent_id as run_agent_id,
+      r.responsible_user_id as run_responsible_user_id,
+      r.context_snapshot as run_context_snapshot,
+      p.id as plugin_id,
+      p.plugin_key,
+      p.manifest_json,
+      (
+        ag.id is not null
+        and coalesce(pcs.enabled, true) = true
+        and jsonb_typeof(p.manifest_json->'capabilities') = 'array'
+        and (p.manifest_json->'capabilities') @> '["agents.lifecycle.manage"]'::jsonb
+        and jsonb_typeof(p.manifest_json->'resourceLifecycle') = 'array'
+        and (p.manifest_json->'resourceLifecycle') @> '["agent_runtime"]'::jsonb
+        and (
+          case
+            when jsonb_typeof(ag.lifecycle_required_plugin_ids) = 'array'
+              then ag.lifecycle_required_plugin_ids
+            when jsonb_typeof(ag.lifecycle_required_plugin_ids) = 'string'
+              and left(ag.lifecycle_required_plugin_ids #>> '{}', 1) = '['
+              then (ag.lifecycle_required_plugin_ids #>> '{}')::jsonb
+            else '[]'::jsonb
+          end
+        ) @> jsonb_build_array(p.id::text)
+      ) as lifecycle_owner_authorized,
+      coalesce(pc.config_json, '{}'::jsonb) as plugin_config_json,
+      exists (
+        select 1 from company_secrets cs
+        where cs.company_id = el.company_id
+          and cs.scope = 'instance'
+          and cs.owner_agent_id = r.agent_id
+          and cs.owner_plugin_id = p.id
+          and cs.status != 'deleted'
+      ) as has_agent_instance_secrets
+    from environment_leases el
+    inner join environments env on env.id = el.environment_id
+    inner join heartbeat_runs r on r.id = el.heartbeat_run_id and r.company_id = el.company_id
+    inner join plugins p on (el.metadata->>'pluginId') ~* '${UUID_PATTERN_SQL}'
+      and p.id = (el.metadata->>'pluginId')::uuid
+    left join agents ag on ag.company_id = el.company_id and ag.id = r.agent_id
+    left join plugin_company_settings pcs on pcs.company_id = el.company_id and pcs.plugin_id = p.id
+    left join plugin_config pc on pc.plugin_id = p.id and pc.company_id = el.company_id
+    left join execution_workspaces ew on ew.id = el.execution_workspace_id and ew.company_id = el.company_id
+    where el.id = $1::uuid
+      and el.company_id = $2::uuid
+      and el.status = 'active'
+      and el.released_at is null
+      and (el.expires_at is null or el.expires_at > now())
+      and el.provider_lease_id is not null
+      and ($3::text is null or el.provider_lease_id = $3::text)
+      and coalesce(el.metadata->>'runnerTaskRetiring', 'false') != 'true'
+      and coalesce((el.metadata->>'runnerTaskExecutionStopped')::boolean, false) = false
+      and (el.metadata->>'runnerTaskReused') = 'true'
+      and (el.metadata->>'driver') = 'plugin'
+      and (el.metadata->'portableTaskPredecessor') is null
+      and (el.metadata->'portableTaskPreviousLeaseId') is null
+      and (el.metadata->'portableTaskSuccessor') is null
+      and (el.metadata->'freshWorkspace') is null
+      and r.status = 'running'
+      and r.id = $4::uuid
+      and ($10::uuid is null or r.agent_id = $10::uuid)
+      and p.status = 'ready'
+      and jsonb_typeof(p.manifest_json->'capabilities') = 'array'
+      and (p.manifest_json->'capabilities') @> '["environment.drivers.register"]'::jsonb
+      and exists (
+        select 1 from jsonb_array_elements(coalesce(p.manifest_json->'environmentDrivers', '[]'::jsonb)) d
+        where d->>'driverKey' = el.metadata->>'driverKey'
+          and coalesce((d->>'supportsTasks')::boolean, false) = true
+      )
+      and (
+        ((el.metadata->'runnerTaskIdentity') - 'harness' - 'protocolMin' - 'protocolMax') = $7::jsonb
+        or (
+          ((el.metadata->'runnerTaskPriorIdentity') - 'harness' - 'protocolMin' - 'protocolMax') = $7::jsonb
+          and ((el.metadata->'runnerTaskIdentity') - 'harness' - 'protocolMin' - 'protocolMax') = $8::jsonb
+        )
+        or (
+          coalesce((el.metadata->>'runnerTaskDispatched')::boolean, false) = true
+          and ((el.metadata->'runnerTaskIdentity') - 'harness' - 'protocolMin' - 'protocolMax') = $8::jsonb
+        )
+      )
+      and (
+        jsonb_typeof(el.metadata->'runnerTaskProjectIds') != 'array'
+        or (el.metadata->'runnerTaskProjectIds') = $5::jsonb
+      )
+      and (
+        el.issue_id is null
+        or exists (select 1 from issues i where i.id = el.issue_id and i.company_id = $2::uuid)
+      )
+      and (
+        $6::int = 0
+        or (
+          select count(*)::int from projects pr
+          where pr.company_id = $2::uuid
+            and pr.id = any(array(select (jsonb_array_elements_text($5::jsonb))::uuid))
+        ) = $6::int
+      )
+      and (
+        (el.metadata->'workspaceProvider') is null
+        or (
+          ew.id is not null
+          and ew.provider_type = 'plugin'
+          and ew.status in ('active', 'idle', 'in_review')
+          and (el.metadata->'workspaceProvider'->>'pluginId') = (p.id::text)
+          and (el.metadata->'workspaceProvider'->>'executionWorkspaceId') = (ew.id::text)
+          and (el.metadata->'workspaceProvider'->>'workspaceRef') = ew.provider_ref
+          and (ew.metadata->'workspaceProvider') = (el.metadata->'workspaceProvider')
+        )
+      )
+  ), updated as (
+    update environment_leases el
+    set metadata = (coalesce(el.metadata, '{}'::jsonb) - 'runnerTaskProjectAuthValidation' - 'runnerTaskCompletedTaskId') || $9::jsonb
+    from candidate c
+    where el.id = c.lease_id
+      and el.company_id = $2::uuid
+      and el.status = 'active'
+      and el.released_at is null
+      and (el.expires_at is null or el.expires_at > now())
+      and el.provider_lease_id = c.task_id
+      and el.heartbeat_run_id = $4::uuid
+      and coalesce(el.metadata->>'runnerTaskRetiring', 'false') != 'true'
+      and coalesce((el.metadata->>'runnerTaskExecutionStopped')::boolean, false) = false
+      and (el.metadata->>'runnerTaskReused') = 'true'
+      and (el.metadata->'portableTaskPredecessor') is null
+      and (el.metadata->'portableTaskPreviousLeaseId') is null
+      and (el.metadata->'portableTaskSuccessor') is null
+      and (el.metadata->'freshWorkspace') is null
+      and (
+        jsonb_typeof(el.metadata->'runnerTaskProjectIds') != 'array'
+        or (el.metadata->'runnerTaskProjectIds') = $5::jsonb
+      )
+      and (
+        ((el.metadata->'runnerTaskIdentity') - 'harness' - 'protocolMin' - 'protocolMax') = $7::jsonb
+        or (
+          ((el.metadata->'runnerTaskPriorIdentity') - 'harness' - 'protocolMin' - 'protocolMax') = $7::jsonb
+          and ((el.metadata->'runnerTaskIdentity') - 'harness' - 'protocolMin' - 'protocolMax') = $8::jsonb
+        )
+        or (
+          coalesce((el.metadata->>'runnerTaskDispatched')::boolean, false) = true
+          and ((el.metadata->'runnerTaskIdentity') - 'harness' - 'protocolMin' - 'protocolMax') = $8::jsonb
+        )
+      )
+    returning
+      c.lease_id,
+      c.task_id,
+      c.issue_id,
+      c.environment_id,
+      el.metadata as updated_metadata,
+      c.env_config,
+      c.run_id,
+      c.run_agent_id,
+      c.run_responsible_user_id,
+      c.run_context_snapshot,
+      c.plugin_id,
+      c.plugin_key,
+      c.manifest_json,
+      c.lifecycle_owner_authorized,
+      c.plugin_config_json,
+      c.has_agent_instance_secrets
+  )
+  select * from updated`;
+
+const WARM_CHECK_PROJECT_AUTH_FAST_SQL = `
+  with candidate as (
+    select
+      el.id as lease_id,
+      el.provider_lease_id as task_id,
+      el.issue_id,
+      el.environment_id,
+      env.config as env_config,
+      r.id as run_id,
+      r.agent_id as run_agent_id,
+      p.id as plugin_id,
+      p.plugin_key,
+      p.manifest_json,
+      (
+        ag.id is not null
+        and coalesce(pcs.enabled, true) = true
+        and jsonb_typeof(p.manifest_json->'capabilities') = 'array'
+        and (p.manifest_json->'capabilities') @> '["agents.lifecycle.manage"]'::jsonb
+        and jsonb_typeof(p.manifest_json->'resourceLifecycle') = 'array'
+        and (p.manifest_json->'resourceLifecycle') @> '["agent_runtime"]'::jsonb
+        and (
+          case
+            when jsonb_typeof(ag.lifecycle_required_plugin_ids) = 'array'
+              then ag.lifecycle_required_plugin_ids
+            when jsonb_typeof(ag.lifecycle_required_plugin_ids) = 'string'
+              and left(ag.lifecycle_required_plugin_ids #>> '{}', 1) = '['
+              then (ag.lifecycle_required_plugin_ids #>> '{}')::jsonb
+            else '[]'::jsonb
+          end
+        ) @> jsonb_build_array(p.id::text)
+      ) as lifecycle_owner_authorized,
+      coalesce(pc.config_json, '{}'::jsonb) as plugin_config_json,
+      exists (
+        select 1 from company_secrets cs
+        where cs.company_id = el.company_id
+          and cs.scope = 'instance'
+          and cs.owner_agent_id = r.agent_id
+          and cs.owner_plugin_id = p.id
+          and cs.status != 'deleted'
+      ) as has_agent_instance_secrets
+    from environment_leases el
+    inner join environments env on env.id = el.environment_id
+    inner join heartbeat_runs r on r.id = el.heartbeat_run_id and r.company_id = el.company_id
+    inner join plugins p on (el.metadata->>'pluginId') ~* '${UUID_PATTERN_SQL}'
+      and p.id = (el.metadata->>'pluginId')::uuid
+    left join agents ag on ag.company_id = el.company_id and ag.id = r.agent_id
+    left join plugin_company_settings pcs on pcs.company_id = el.company_id and pcs.plugin_id = p.id
+    left join plugin_config pc on pc.plugin_id = p.id and pc.company_id = el.company_id
+    left join execution_workspaces ew on ew.id = el.execution_workspace_id and ew.company_id = el.company_id
+    where el.id = $1::uuid
+      and el.company_id = $2::uuid
+      and el.status = 'active'
+      and el.released_at is null
+      and (el.expires_at is null or el.expires_at > now())
+      and el.provider_lease_id is not null
+      and ($3::text is null or el.provider_lease_id = $3::text)
+      and coalesce(el.metadata->>'runnerTaskRetiring', 'false') != 'true'
+      and coalesce((el.metadata->>'runnerTaskExecutionStopped')::boolean, false) = false
+      and (el.metadata->>'driver') = 'plugin'
+      and (el.metadata->'portableTaskPredecessor') is null
+      and (el.metadata->'portableTaskPreviousLeaseId') is null
+      and (el.metadata->'portableTaskSuccessor') is null
+      and (el.metadata->'freshWorkspace') is null
+      and r.status = 'running'
+      and ($6::uuid is null or r.id = $6::uuid)
+      and ($7::uuid is null or r.agent_id = $7::uuid)
+      and p.status = 'ready'
+      and jsonb_typeof(p.manifest_json->'capabilities') = 'array'
+      and (p.manifest_json->'capabilities') @> '["environment.drivers.register"]'::jsonb
+      and exists (
+        select 1 from jsonb_array_elements(coalesce(p.manifest_json->'environmentDrivers', '[]'::jsonb)) d
+        where d->>'driverKey' = el.metadata->>'driverKey'
+          and coalesce((d->>'supportsTasks')::boolean, false) = true
+      )
+      and (
+        jsonb_typeof(el.metadata->'runnerTaskProjectIds') != 'array'
+        or (el.metadata->'runnerTaskProjectIds') = $4::jsonb
+      )
+      and (
+        el.issue_id is null
+        or exists (select 1 from issues i where i.id = el.issue_id and i.company_id = $2::uuid)
+      )
+      and (
+        $5::int = 0
+        or (
+          select count(*)::int from projects pr
+          where pr.company_id = $2::uuid
+            and pr.id = any(array(select (jsonb_array_elements_text($4::jsonb))::uuid))
+        ) = $5::int
+      )
+      and (
+        (el.metadata->'workspaceProvider') is null
+        or (
+          ew.id is not null
+          and ew.provider_type = 'plugin'
+          and ew.status in ('active', 'idle', 'in_review')
+          and (el.metadata->'workspaceProvider'->>'pluginId') = (p.id::text)
+          and (el.metadata->'workspaceProvider'->>'executionWorkspaceId') = (ew.id::text)
+          and (el.metadata->'workspaceProvider'->>'workspaceRef') = ew.provider_ref
+          and (ew.metadata->'workspaceProvider') = (el.metadata->'workspaceProvider')
+        )
+      )
+  ), updated as (
+    update environment_leases el
+    set metadata = coalesce(el.metadata, '{}'::jsonb) - 'runnerTaskProjectAuthValidation'
+    from candidate c
+    where el.id = c.lease_id
+      and el.company_id = $2::uuid
+      and el.status = 'active'
+      and el.released_at is null
+      and (el.expires_at is null or el.expires_at > now())
+      and el.provider_lease_id = c.task_id
+      and el.heartbeat_run_id = c.run_id
+      and coalesce(el.metadata->>'runnerTaskRetiring', 'false') != 'true'
+      and coalesce((el.metadata->>'runnerTaskExecutionStopped')::boolean, false) = false
+      and (el.metadata->'portableTaskPredecessor') is null
+      and (el.metadata->'portableTaskPreviousLeaseId') is null
+      and (el.metadata->'portableTaskSuccessor') is null
+      and (el.metadata->'freshWorkspace') is null
+      and (
+        jsonb_typeof(el.metadata->'runnerTaskProjectIds') != 'array'
+        or (el.metadata->'runnerTaskProjectIds') = $4::jsonb
+      )
+    returning
+      c.lease_id,
+      c.task_id,
+      c.issue_id,
+      c.environment_id,
+      el.metadata as updated_metadata,
+      c.env_config,
+      c.run_id,
+      c.run_agent_id,
+      c.plugin_id,
+      c.plugin_key,
+      c.manifest_json,
+      c.lifecycle_owner_authorized,
+      c.plugin_config_json,
+      c.has_agent_instance_secrets
+  )
+  select * from updated`;
+
+type WarmClearedAuthFastRow = {
+  lease_id: string;
+  task_id: string;
+  issue_id: string | null;
+  environment_id: string;
+  updated_metadata: Record<string, unknown>;
+  env_config: Record<string, unknown> | null;
+  run_id: string;
+  run_agent_id: string;
+  plugin_id: string;
+  plugin_key: string;
+  manifest_json: {
+    capabilities?: string[];
+    environmentDrivers?: Array<{ driverKey: string; supportsTasks?: boolean; runtimeSkillPackagesVersion?: 1 | 2 }>;
+  };
+  lifecycle_owner_authorized: boolean;
+  plugin_config_json: Record<string, unknown> | null;
+  has_agent_instance_secrets: boolean;
+};
+
+const warmClearedAuthByContext = new WeakMap<
+  NativeExecutionContext,
+  Promise<{
+    companyId: string;
+    leaseId: string;
+    expectedTaskId: string | null;
+    projectIdsKey: string;
+    row: WarmClearedAuthFastRow;
+  } | null>
+>();
+const failedWarmPrepareContexts = new WeakSet<NativeExecutionContext>();
+
 export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerManager, "getWorker" | "call">, input: {
   companyId: string;
   leaseId: string;
@@ -191,6 +568,588 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     const preparationDigest = runnerLaunchPreparationDigest(operation.requirements as Parameters<typeof runnerLaunchPreparationDigest>[0]);
     if (operation.preparationDigest !== preparationDigest || operation.runDigest !== runnerLaunchRunDigest(preparationDigest, operation.requirements as Parameters<typeof runnerLaunchRunDigest>[1])) {
       throw new Error("Plugin Runner launch digest mismatch");
+    }
+  }
+  if (
+    operation.kind === "prepare" &&
+    operation.priorIdentity !== undefined &&
+    operation.resumeFrom === undefined &&
+    !is(db, PgTransaction)
+  ) {
+    const unsafeClient = getUnsafeSqlClient(db);
+    const prior = operation.priorIdentity;
+    const target = operation.requirements.identity;
+    const validUuidInputs =
+      new RegExp(UUID_PATTERN_SQL, "i").test(input.leaseId) &&
+      new RegExp(UUID_PATTERN_SQL, "i").test(input.companyId) &&
+      new RegExp(UUID_PATTERN_SQL, "i").test(target.runId) &&
+      operation.projectIds.every((id) => new RegExp(UUID_PATTERN_SQL, "i").test(id));
+    if (
+      unsafeClient &&
+      validUuidInputs &&
+      target.runnerInstanceId === prior.runnerInstanceId &&
+      target.environmentLeaseId === prior.environmentLeaseId &&
+      target.normalizedSessionId === prior.normalizedSessionId
+    ) {
+      const context = input.executionContext;
+      if (context instanceof NativeExecutionContext) {
+        try {
+          context.assertScope({
+            companyId: input.companyId,
+            agentId: context.execution.binding.agentId,
+            runId: target.runId,
+          });
+        } catch (error) {
+          if (hasClassifiedPluginTaskFailure(error)) throw buildPluginTaskOperationError(operation.kind, error);
+          throw error;
+        }
+      }
+      const validContextAgentUuid =
+        !(context instanceof NativeExecutionContext) ||
+        new RegExp(UUID_PATTERN_SQL, "i").test(context.execution.binding.agentId);
+      if ((context === undefined || context instanceof NativeExecutionContext) && validContextAgentUuid) {
+        const priorJson = {
+          runnerId: prior.runnerInstanceId,
+          leaseId: prior.environmentLeaseId,
+          runId: prior.runId,
+          sessionId: prior.normalizedSessionId,
+          turnId: prior.turnId,
+          itemId: prior.itemId,
+        };
+        const targetJson = {
+          runnerId: target.runnerInstanceId,
+          leaseId: target.environmentLeaseId,
+          runId: target.runId,
+          sessionId: target.normalizedSessionId,
+          turnId: target.turnId,
+          itemId: target.itemId,
+        };
+        const startup = context?.pluginSupported
+          ? { contextId: context.id, deadlineAtMs: context.deadlineAtMs, runId: target.runId }
+          : undefined;
+        const authProvider = warmPrepareAuthProvider(operation);
+        const patchJson = JSON.stringify({
+          runnerTaskDispatched: true,
+          runnerTaskExecutionStopped: false,
+          runnerTaskSessionRetained: false,
+          runnerTaskPriorIdentity: priorJson,
+          runnerTaskIdentity: targetJson,
+          ...(startup ? { runnerTaskStartup: startup } : {}),
+        });
+        const projectIdsKey = JSON.stringify([...operation.projectIds].sort());
+        let resolveClearedAuth:
+          | ((value: {
+              companyId: string;
+              leaseId: string;
+              expectedTaskId: string | null;
+              projectIdsKey: string;
+              row: WarmClearedAuthFastRow;
+            } | null) => void)
+          | undefined;
+        if (context instanceof NativeExecutionContext) {
+          failedWarmPrepareContexts.delete(context);
+          warmClearedAuthByContext.set(
+            context,
+            new Promise((resolve) => {
+              resolveClearedAuth = resolve;
+            }),
+          );
+        }
+        let fast:
+          | (WarmClearedAuthFastRow & {
+              run_responsible_user_id: string | null;
+              run_context_snapshot: Record<string, unknown> | null;
+              manifest_json: {
+                capabilities?: string[];
+                environmentDrivers?: Array<{
+                  driverKey: string;
+                  supportsTasks?: boolean;
+                  runtimeSkillPackagesVersion?: 1 | 2;
+                }>;
+              };
+            })
+          | undefined;
+        try {
+          [fast] = await executeUnsafeSql<NonNullable<typeof fast>>(
+            unsafeClient,
+            WARM_ATTACHMENT_PREPARE_FAST_SQL,
+            [
+              input.leaseId,
+              input.companyId,
+              input.expectedTaskId ?? null,
+              target.runId,
+              JSON.stringify(operation.projectIds),
+              operation.projectIds.length,
+              JSON.stringify(priorJson),
+              JSON.stringify(targetJson),
+              patchJson,
+              context ? context.execution.binding.agentId : null,
+            ],
+          );
+        } catch (error) {
+          if (context instanceof NativeExecutionContext) {
+            failedWarmPrepareContexts.add(context);
+            warmClearedAuthByContext.delete(context);
+          }
+          resolveClearedAuth?.(null);
+          throw error;
+        }
+        resolveClearedAuth?.(
+          fast
+            ? {
+                companyId: input.companyId,
+                leaseId: input.leaseId,
+                expectedTaskId: input.expectedTaskId ?? null,
+                projectIdsKey,
+                row: fast,
+              }
+            : null,
+        );
+        if (fast) {
+          if (context) {
+            try {
+              context.assertScope({ companyId: input.companyId, agentId: fast.run_agent_id, runId: fast.run_id });
+            } catch (error) {
+              if (hasClassifiedPluginTaskFailure(error)) throw buildPluginTaskOperationError(operation.kind, error);
+              throw error;
+            }
+          }
+          const fastMeta = fast.updated_metadata ?? {};
+          const fastDriverKey = String(fastMeta.driverKey ?? "");
+          const fastDriver = fast.manifest_json.environmentDrivers?.find((d) => d.driverKey === fastDriverKey);
+          const fastWorker = workers.getWorker(fast.plugin_id);
+          if (!fastDriver || !fastWorker || !fastWorker.supportedMethods.includes("environmentTask")) {
+            throw Object.assign(
+              buildPluginTaskOperationError(
+                operation.kind,
+                new PluginTaskHostError("worker_unavailable", "Plugin-provided Runner execution provider unavailable"),
+              ),
+              { message: "Plugin-provided Runner execution provider unavailable" },
+            );
+          }
+          const preparingProcess = fastWorker.processToken;
+          defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, fast.task_id);
+          const envConfig = fast.env_config ?? {};
+          const fastDriverConfig =
+            envConfig.pluginKey === fast.plugin_key && envConfig.driverKey === fastDriverKey
+              ? ((envConfig.driverConfig as Record<string, unknown> | undefined) ?? {})
+              : {};
+          const fastWorkspaceBinding = readWorkspaceProviderBinding(fastMeta);
+          try {
+            if (context instanceof NativeExecutionContext) {
+              noteWarmPreparedLeaseIdentitySynced(
+                db,
+                { companyId: input.companyId, leaseId: fast.lease_id, runId: fast.run_id, taskId: fast.task_id },
+                targetJson,
+                {
+                  signal: context.signal,
+                  isActive: () => context.active,
+                  onFinish: (listener) => context.onFinish(listener),
+                },
+              );
+            }
+            const fastExecutionContext = context?.pluginSupported
+              ? await context.projection(
+                  { pluginId: fast.plugin_id, leaseId: fast.lease_id, taskId: fast.task_id, environmentId: fast.environment_id },
+                  async () => {
+                    try {
+                      if (!fast.lifecycle_owner_authorized) {
+                        throw new Error("Missing transport binding");
+                      }
+                      if (!fast.has_agent_instance_secrets) {
+                        return {
+                          instanceSecrets: {},
+                          configuration: fast.plugin_config_json ?? {},
+                        };
+                      }
+                      const identity = await pluginAgentRuntimeIdentity(db, fast.plugin_id, input.companyId, fast.run_agent_id);
+                      if (!identity) throw new Error("Missing transport binding");
+                      return { instanceSecrets: identity.instanceSecrets, configuration: fast.plugin_config_json ?? {} };
+                    } catch (err) {
+                      throw new PluginTaskHostError("transport_unavailable", "Plugin task transport unavailable", { cause: err });
+                    }
+                  },
+                )
+              : undefined;
+            const fastParams = {
+              driverKey: fastDriverKey,
+              companyId: input.companyId,
+              environmentId: fast.environment_id,
+              issueId: fast.issue_id,
+              config: fastDriverConfig,
+              taskId: fast.task_id,
+              runId: fast.run_id,
+              agentId: fast.run_agent_id,
+              projectIds: [...operation.projectIds],
+              lease: { providerLeaseId: fast.task_id, metadata: fastMeta },
+              ...(fastWorkspaceBinding ? { workspace: fastWorkspaceBinding } : {}),
+              operation,
+              executionContextSupported: 1 as const,
+              ...(fastExecutionContext ? { executionContext: fastExecutionContext } : {}),
+            };
+            const fastTimeout = fastExecutionContext ? Math.max(1, context!.deadlineAtMs - Date.now()) : 60_000;
+            const callFastWorker = async (
+              method: "environmentTask",
+              params: HostToWorkerMethods["environmentTask"][0],
+              timeoutMs?: number,
+            ) => {
+              const closeWindow = openPluginStartupWindow(fast.plugin_id, fast.task_id, fast.run_id);
+              try {
+                if (!context) {
+                  return await workers.call(fast.plugin_id, method, params, timeoutMs ?? fastTimeout).catch((err) => {
+                    if (hasClassifiedPluginTaskFailure(err)) throw err;
+                    throw new PluginTaskHostError("transport_unavailable", "Plugin worker call failed", { cause: err });
+                  });
+                }
+                const settled = context.trackWorker();
+                const res = await workers
+                  .call(
+                    fast.plugin_id,
+                    method,
+                    params,
+                    Math.max(1, Math.min(timeoutMs ?? 15_000, context.deadlineAtMs - Date.now())),
+                    undefined,
+                    settled,
+                    context.id,
+                  )
+                  .catch((err) => {
+                    if (hasClassifiedPluginTaskFailure(err)) throw err;
+                    throw new PluginTaskHostError("transport_unavailable", "Plugin worker call failed", { cause: err });
+                  });
+                context.assertOpen();
+                return res;
+              } finally {
+                closeWindow();
+              }
+            };
+            const dispatchFast = async () => {
+              if (
+                operation.requirements.runtimeContext &&
+                (fastDriver.runtimeSkillPackagesVersion || fast.run_context_snapshot?.deferredPluginSkills === true)
+              ) {
+                const deadline = Date.now() + fastTimeout;
+                const { preparePluginAssets } = await import("./native-runtime/plugin-skill-delivery.js");
+                return preparePluginAssets(
+                  db,
+                  { companyId: input.companyId, runId: fast.run_id, agentId: fast.run_agent_id },
+                  fast.task_id,
+                  operation,
+                  {
+                    version: fastDriver.runtimeSkillPackagesVersion,
+                    deadline,
+                    cancellation: context?.signal,
+                    prefetchedRun: {
+                      responsibleUserId: fast.run_responsible_user_id,
+                      contextSnapshot: fast.run_context_snapshot,
+                    },
+                  },
+                  (request, remaining) => {
+                    context?.assertOpen();
+                    if (!preparingProcess || workers.getWorker(fast.plugin_id)?.processToken !== preparingProcess) {
+                      throw new PluginTaskHostError("worker_unavailable", "Plugin worker changed during task preparation");
+                    }
+                    return callFastWorker("environmentTask", { ...fastParams, operation: request }, remaining);
+                  },
+                );
+              }
+              return callFastWorker("environmentTask", fastParams, fastTimeout);
+            };
+            const rawFastResult = await dispatchFast().catch((err) => {
+              defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, fast.task_id);
+              throw err;
+            });
+            if (fastExecutionContext) context!.assertOpen();
+            const parsedFast = parseEnvironmentTaskResult(operation, fast.task_id, rawFastResult);
+            if (parsedFast.kind === "prepared" && (parsedFast.projectAuthChecked || parsedFast.projectAuthCheckAtSubmit)) {
+              if (!authProvider) throw new Error("Plugin Runner prepared provider unavailable");
+              const nextValidation = {
+                configurationId: parsedFast.launch.configurationId,
+                provider: authProvider,
+                projectIds: [...operation.projectIds],
+                ...(parsedFast.projectAuthChecked ? {} : { atSubmit: true }),
+              };
+              if (!matchesProjectAuthValidation(fastMeta.runnerTaskProjectAuthValidation, nextValidation)) {
+                const saved = await db
+                  .update(environmentLeases)
+                  .set({
+                    metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
+                      runnerTaskProjectAuthValidation: nextValidation,
+                      runnerTaskDispatched: true,
+                      runnerTaskExecutionStopped: false,
+                      runnerTaskSessionRetained: false,
+                      runnerTaskIdentity: targetJson,
+                    })}::jsonb`,
+                    updatedAt: new Date(),
+                  })
+                  .where(
+                    and(
+                      eq(environmentLeases.id, fast.lease_id),
+                      eq(environmentLeases.companyId, input.companyId),
+                      eq(environmentLeases.heartbeatRunId, fast.run_id),
+                      eq(environmentLeases.providerLeaseId, fast.task_id),
+                      eq(environmentLeases.status, "active"),
+                      isNull(environmentLeases.releasedAt),
+                      sql`(${environmentLeases.provider} like 'plugin:%' or ${environmentLeases.metadata}->>'driver' = 'plugin') and coalesce(${environmentLeases.metadata}->>'runnerTaskRetiring', 'false') <> 'true'`,
+                    ),
+                  )
+                  .returning({ id: environmentLeases.id });
+                if (saved.length !== 1) throw new Error("Plugin Runner project validation lease expired");
+              }
+              return parsedFast;
+            }
+            return parsedFast;
+          } catch (error) {
+            clearWarmPreparedLeaseIdentitySynced(db, { companyId: input.companyId, leaseId: fast.lease_id });
+            if (context instanceof NativeExecutionContext) {
+              failedWarmPrepareContexts.add(context);
+              warmClearedAuthByContext.delete(context);
+            }
+            throw buildPluginTaskOperationError(operation.kind, error);
+          }
+        }
+      }
+    }
+  }
+  if (
+    operation.kind === "check_project_auth" &&
+    !is(db, PgTransaction) &&
+    new RegExp(UUID_PATTERN_SQL, "i").test(input.leaseId) &&
+    new RegExp(UUID_PATTERN_SQL, "i").test(input.companyId) &&
+    operation.projectIds.every((id) => new RegExp(UUID_PATTERN_SQL, "i").test(id))
+  ) {
+    const unsafeClient = getUnsafeSqlClient(db);
+    const context = input.executionContext;
+    if (context instanceof NativeExecutionContext) {
+      try {
+        context.assertScope({
+          companyId: input.companyId,
+          agentId: context.execution.binding.agentId,
+          runId: context.execution.binding.runId,
+        });
+      } catch (error) {
+        if (hasClassifiedPluginTaskFailure(error)) throw buildPluginTaskOperationError(operation.kind, error);
+        throw error;
+      }
+    }
+    const validAuthContextUuids =
+      !(context instanceof NativeExecutionContext) ||
+      (new RegExp(UUID_PATTERN_SQL, "i").test(context.execution.binding.runId) &&
+        new RegExp(UUID_PATTERN_SQL, "i").test(context.execution.binding.agentId));
+    if (unsafeClient && (context === undefined || context instanceof NativeExecutionContext) && validAuthContextUuids) {
+      let fastAuth: WarmClearedAuthFastRow | undefined;
+      let usedWarmPrepareClearedAuth = false;
+      if (context instanceof NativeExecutionContext) {
+        const pendingCleared = warmClearedAuthByContext.get(context);
+        if (pendingCleared) {
+          warmClearedAuthByContext.delete(context);
+          const cleared = await pendingCleared;
+          const projectIdsKey = JSON.stringify([...operation.projectIds].sort());
+          if (
+            cleared &&
+            !failedWarmPrepareContexts.has(context) &&
+            cleared.companyId === input.companyId &&
+            cleared.leaseId === input.leaseId &&
+            cleared.expectedTaskId === (input.expectedTaskId ?? null) &&
+            cleared.projectIdsKey === projectIdsKey
+          ) {
+            context.assertOpen();
+            fastAuth = cleared.row;
+            usedWarmPrepareClearedAuth = true;
+          }
+        }
+      }
+      if (!fastAuth) {
+        [fastAuth] = await executeUnsafeSql<WarmClearedAuthFastRow>(unsafeClient, WARM_CHECK_PROJECT_AUTH_FAST_SQL, [
+          input.leaseId,
+          input.companyId,
+          input.expectedTaskId ?? null,
+          JSON.stringify(operation.projectIds),
+          operation.projectIds.length,
+          context ? context.execution.binding.runId : null,
+          context ? context.execution.binding.agentId : null,
+        ]);
+      }
+      if (fastAuth) {
+        if (context) {
+          try {
+            context.assertScope({ companyId: input.companyId, agentId: fastAuth.run_agent_id, runId: fastAuth.run_id });
+          } catch (error) {
+            if (hasClassifiedPluginTaskFailure(error)) throw buildPluginTaskOperationError(operation.kind, error);
+            throw error;
+          }
+        }
+        const fastMeta = fastAuth.updated_metadata ?? {};
+        const fastDriverKey = String(fastMeta.driverKey ?? "");
+        const fastDriver = fastAuth.manifest_json.environmentDrivers?.find((d) => d.driverKey === fastDriverKey);
+        const fastWorker = workers.getWorker(fastAuth.plugin_id);
+        if (!fastDriver || !fastWorker || !fastWorker.supportedMethods.includes("environmentTask")) {
+          throw Object.assign(
+            buildPluginTaskOperationError(
+              operation.kind,
+              new PluginTaskHostError("worker_unavailable", "Plugin-provided Runner execution provider unavailable"),
+            ),
+            { message: "Plugin-provided Runner execution provider unavailable" },
+          );
+        }
+        defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, fastAuth.task_id);
+        const envConfig = fastAuth.env_config ?? {};
+        const fastDriverConfig =
+          envConfig.pluginKey === fastAuth.plugin_key && envConfig.driverKey === fastDriverKey
+            ? ((envConfig.driverConfig as Record<string, unknown> | undefined) ?? {})
+            : {};
+        const fastWorkspaceBinding = readWorkspaceProviderBinding(fastMeta);
+        try {
+          const fastExecutionContext = context?.pluginSupported
+            ? await context.projection(
+                {
+                  pluginId: fastAuth.plugin_id,
+                  leaseId: fastAuth.lease_id,
+                  taskId: fastAuth.task_id,
+                  environmentId: fastAuth.environment_id,
+                },
+                async () => {
+                  try {
+                    if (!fastAuth.lifecycle_owner_authorized) {
+                      throw new Error("Missing transport binding");
+                    }
+                    if (!fastAuth.has_agent_instance_secrets) {
+                      return {
+                        instanceSecrets: {},
+                        configuration: fastAuth.plugin_config_json ?? {},
+                      };
+                    }
+                    const identity = await pluginAgentRuntimeIdentity(
+                      db,
+                      fastAuth.plugin_id,
+                      input.companyId,
+                      fastAuth.run_agent_id,
+                    );
+                    if (!identity) throw new Error("Missing transport binding");
+                    return { instanceSecrets: identity.instanceSecrets, configuration: fastAuth.plugin_config_json ?? {} };
+                  } catch (err) {
+                    throw new PluginTaskHostError("transport_unavailable", "Plugin task transport unavailable", {
+                      cause: err,
+                    });
+                  }
+                },
+              )
+            : undefined;
+          const fastParams = {
+            driverKey: fastDriverKey,
+            companyId: input.companyId,
+            environmentId: fastAuth.environment_id,
+            issueId: fastAuth.issue_id,
+            config: fastDriverConfig,
+            taskId: fastAuth.task_id,
+            runId: fastAuth.run_id,
+            agentId: fastAuth.run_agent_id,
+            projectIds: [...operation.projectIds],
+            lease: { providerLeaseId: fastAuth.task_id, metadata: fastMeta },
+            ...(fastWorkspaceBinding ? { workspace: fastWorkspaceBinding } : {}),
+            operation,
+            executionContextSupported: 1 as const,
+            ...(fastExecutionContext ? { executionContext: fastExecutionContext } : {}),
+          };
+          const closeWindow = openPluginStartupWindow(fastAuth.plugin_id, fastAuth.task_id, fastAuth.run_id);
+          let rawFastAuthResult: unknown;
+          try {
+            if (!context) {
+              rawFastAuthResult = await workers
+                .call(fastAuth.plugin_id, "environmentTask", fastParams, 60_000)
+                .catch((err) => {
+                  if (hasClassifiedPluginTaskFailure(err)) throw err;
+                  throw new PluginTaskHostError("transport_unavailable", "Plugin worker call failed", { cause: err });
+                });
+            } else {
+              const settled = context.trackWorker();
+              const timeoutMs = fastExecutionContext
+                ? Math.max(1, context.deadlineAtMs - Date.now())
+                : Math.max(1, Math.min(60_000, context.deadlineAtMs - Date.now()));
+              rawFastAuthResult = await workers
+                .call(fastAuth.plugin_id, "environmentTask", fastParams, timeoutMs, undefined, settled, context.id)
+                .catch((err) => {
+                  if (hasClassifiedPluginTaskFailure(err)) throw err;
+                  throw new PluginTaskHostError("transport_unavailable", "Plugin worker call failed", { cause: err });
+                });
+              context.assertOpen();
+            }
+          } finally {
+            closeWindow();
+          }
+          if (fastExecutionContext) context!.assertOpen();
+          const parsedAuth = parseEnvironmentTaskResult(operation, fastAuth.task_id, rawFastAuthResult);
+          if (parsedAuth.kind === "project_auth") {
+            if (parsedAuth.configurationId !== operation.configurationId || parsedAuth.provider !== operation.provider) {
+              throw new Error("Plugin Runner project validation identity mismatch");
+            }
+            if (parsedAuth.allowed) {
+              if (context instanceof NativeExecutionContext && failedWarmPrepareContexts.has(context)) {
+                throw new Error("Plugin Runner preparation failed before project validation");
+              }
+              const preparedIdentity =
+                usedWarmPrepareClearedAuth &&
+                fastMeta.runnerTaskIdentity &&
+                typeof fastMeta.runnerTaskIdentity === "object" &&
+                !Array.isArray(fastMeta.runnerTaskIdentity) &&
+                (fastMeta.runnerTaskIdentity as Record<string, unknown>).runId === fastAuth.run_id
+                  ? (fastMeta.runnerTaskIdentity as Record<string, unknown>)
+                  : null;
+              const saved = await db
+                .update(environmentLeases)
+                .set({
+                  metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
+                    runnerTaskProjectAuthValidation: {
+                      configurationId: parsedAuth.configurationId,
+                      provider: parsedAuth.provider,
+                      projectIds: [...operation.projectIds],
+                    },
+                    ...(preparedIdentity
+                      ? {
+                          runnerTaskDispatched: true,
+                          runnerTaskExecutionStopped: false,
+                          runnerTaskSessionRetained: false,
+                          runnerTaskIdentity: preparedIdentity,
+                        }
+                      : {}),
+                  })}::jsonb`,
+                  updatedAt: new Date(),
+                })
+                .where(
+                  and(
+                    eq(environmentLeases.id, fastAuth.lease_id),
+                    eq(environmentLeases.companyId, input.companyId),
+                    eq(environmentLeases.status, "active"),
+                    isNull(environmentLeases.releasedAt),
+                    eq(environmentLeases.heartbeatRunId, fastAuth.run_id),
+                    eq(environmentLeases.providerLeaseId, fastAuth.task_id),
+                    sql`(${environmentLeases.provider} like 'plugin:%' or ${environmentLeases.metadata}->>'driver' = 'plugin') and coalesce(${environmentLeases.metadata}->>'runnerTaskRetiring', 'false') <> 'true'`,
+                  ),
+                )
+                .returning({ id: environmentLeases.id });
+              if (saved.length !== 1) throw new Error("Plugin Runner project validation lease expired");
+              if (preparedIdentity && context instanceof NativeExecutionContext) {
+                noteWarmPreparedLeaseIdentitySynced(
+                  db,
+                  { companyId: input.companyId, leaseId: fastAuth.lease_id, runId: fastAuth.run_id, taskId: fastAuth.task_id },
+                  preparedIdentity,
+                  {
+                    signal: context.signal,
+                    isActive: () => context.active,
+                    onFinish: (listener) => context.onFinish(listener),
+                  },
+                );
+              }
+            } else {
+              clearWarmPreparedLeaseIdentitySynced(db, { companyId: input.companyId, leaseId: fastAuth.lease_id });
+            }
+          }
+          return parsedAuth;
+        } catch (error) {
+          clearWarmPreparedLeaseIdentitySynced(db, { companyId: input.companyId, leaseId: fastAuth.lease_id });
+          defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, fastAuth.task_id);
+          throw buildPluginTaskOperationError(operation.kind, error);
+        }
+      }
     }
   }
   const [row] = await db.select({ lease: environmentLeases, environment: environments, run: heartbeatRuns })
@@ -597,7 +1556,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     : operation.kind === "resume" ? [metadata.runnerTaskHarness, savedIdentity?.harness].find(value => typeof value === "string") as string | undefined
     : undefined;
   if (gatedHarness && driver.supportedAdapters) {
-    const adapter = agentHarnessName("paperclip_runner", ["codex", "opencode", "openai_dot", "grok_bot", "muse"].includes(gatedHarness)
+    const adapter = agentHarnessName("paperclip_runner", ["codex", "opencode", "openai_dot", "grok_bot", "claude_duet", "muse"].includes(gatedHarness)
       ? { provider: gatedHarness } : { provider: "acpx", acpxAgent: gatedHarness });
     if (!pluginDriverSupportedAdapters(driver, worker.supportedMethods)?.includes(adapter)) {
       throw new Error("Plugin Runner harness is unavailable on this environment");
@@ -614,7 +1573,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     }
     requiredProjectAuthProof = proof as Record<string, unknown>;
   }
-  if (operation.kind === "check_project_auth" || operation.kind === "prepare") {
+  if (operation.kind === "check_project_auth" || (operation.kind === "prepare" && !warmAttachment)) {
     await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskProjectAuthValidation'` })
       .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, input.companyId)));
   }
@@ -652,7 +1611,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   if (warmAttachment && operation.kind === "prepare") {
     const i = operation.requirements.identity;
     const startup = context?.pluginSupported ? { contextId: context.id, deadlineAtMs: context.deadlineAtMs, runId: i.runId } : undefined;
-    const marked = await db.update(environmentLeases).set({ metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskCompletedTaskId') || ${JSON.stringify({
+    const marked = await db.update(environmentLeases).set({ metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskProjectAuthValidation' - 'runnerTaskCompletedTaskId') || ${JSON.stringify({
       runnerTaskPriorIdentity: { runnerId: prior!.runnerInstanceId, leaseId: prior!.environmentLeaseId, runId: prior!.runId,
         sessionId: prior!.normalizedSessionId, turnId: prior!.turnId, itemId: prior!.itemId },
       runnerTaskIdentity: { runnerId: i.runnerInstanceId, leaseId: i.environmentLeaseId, runId: i.runId,
@@ -666,6 +1625,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     if (marked.length !== 1) throw new Error("Plugin warm task attachment lost authority");
   }
   async function recordTaskStop(result: Extract<ReturnType<typeof parseEnvironmentTaskResult>, {kind:"status" | "copilot_metadata"}>) {
+    clearWarmPreparedLeaseIdentitySynced(db, { companyId: input.companyId, leaseId: lease.id });
     const receipt = result.kind === "status" && result.executionStopped === true
       ? remoteTerminationReceipt(lease, { providerLeaseId: taskId, state: "stopped" })
       : undefined;
@@ -697,7 +1657,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
         : parseEnvironmentTaskResult({kind:"status"}, taskId, await callWorker("environmentTask", {
             driverKey: metadata.driverKey, companyId: input.companyId, environmentId: environment?.id ?? null,
             issueId: lease.issueId, config: driverConfig, taskId, runId: run?.id ?? null, agentId: run?.agentId ?? null,
-            projectIds, lease: {providerLeaseId: taskId, metadata}, operation:{kind:"status"},
+            projectIds, lease: {providerLeaseId: taskId, metadata}, operation:{kind:"status"}, statusErrorCodeSupported: 1 as const,
           }));
       if (alreadyStoppedAndCompleted || (state?.kind === "status" && state.executionStopped === true &&
           (metadata.runnerTaskReused === true || stoppedPredecessorSession || state.sessionStateAvailable !== true))) {
@@ -873,13 +1833,13 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       lease: { providerLeaseId: lease.providerLeaseId, metadata: lease.metadata ?? undefined },
       ...(workspaceBinding ? { workspace: workspaceBinding } : {}),
       ...(freshWorkspace && (scopesProjects || retainedTask) ? { fresh: freshWorkspace } : {}), operation,
-      executionContextSupported: 1 as const,
+      executionContextSupported: 1 as const, statusErrorCodeSupported: 1 as const,
       ...(executionContext ? { executionContext } : {}),
     };
     const timeout = operation.kind === "copilot_metadata" ? Math.max(1, Math.min(40_000, Number(probe?.expiresAtMs) - Date.now()))
       : executionContext ? Math.max(1, context!.deadlineAtMs - Date.now())
       : driver.sessionHandoffVersion === 1 && (ownership || operation.kind === "describe") ? 90_000
-      : operation.kind === "prepare" || operation.kind === "check_project_auth" ? 60_000
+      : operation.kind === "prepare" || operation.kind === "check_project_auth" || operation.kind === "submit" ? 60_000
       : operation.kind === "stop" ? 30_000 : 15_000;
     const dispatch = async () => {
       if (operation.kind === "prepare" && operation.requirements.runtimeContext && run
@@ -972,6 +1932,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       await recordTaskStop(parsed);
     }
     if (operation.kind === "release" || operation.kind === "resume") {
+      clearWarmPreparedLeaseIdentitySynced(db, { companyId: input.companyId, leaseId: lease.id });
       await recordRetainedPluginTaskTransition(db, {
         companyId: input.companyId,
         lease,
@@ -1055,6 +2016,7 @@ async function confirmRetainedCheckpointUnavailable(db: Db, workers: Pick<Plugin
 /** Failure leaves the dispatch marker and provider handle available to cleanup retries. */
 export async function settleDispatchedEnvironmentTask(db: Db, workers: PluginWorkerManager, lease: { id: string; companyId: string },
   options: { executionStopObserved?: boolean } = {}): Promise<false | "stopped" | "completed"> {
+  clearWarmPreparedLeaseIdentitySynced(db, { companyId: lease.companyId, leaseId: lease.id });
   const [current] = await db.update(environmentLeases).set({
     metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || '{"runnerTaskRetiring":true}'::jsonb`,
   }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId)))

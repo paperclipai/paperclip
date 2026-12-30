@@ -97,23 +97,24 @@ export function listAttentionExhaustedRuns(
     ),
     "candidate_runs" as materialized (
       select
-        ${heartbeatRuns.id} as "run_id",
-        ${agents.name} as "agent_name",
+        "matched_candidate"."run_id" as "run_id",
         "latest_exhaustion"."event_id" as "event_id",
         "latest_exhaustion"."message" as "exhaustion_message"
       from "latest_exhaustion"
-      inner join ${heartbeatRuns}
-        on ${heartbeatRuns.id} = "latest_exhaustion"."run_id"
-        and ${heartbeatRuns.companyId} = ${companyId}
-      inner join ${agents}
-        on ${heartbeatRuns.agentId} = ${agents.id}
-        and ${agents.companyId} = ${companyId}
-      ${closedIssuesJoin}
-      where ${agents.status} <> 'terminated'
-        and ${heartbeatRuns.status} in ('failed', 'timed_out')
-        ${closedIssuesPredicate}
+      inner join lateral (
+        select
+          ${heartbeatRuns.id} as "run_id"
+        from ${heartbeatRuns}
+        ${closedIssuesJoin}
+        where ${heartbeatRuns.id} = "latest_exhaustion"."run_id"
+          and ${heartbeatRuns.companyId} = ${companyId}
+          and ${heartbeatRuns.status} in ('failed', 'timed_out')
+          ${closedIssuesPredicate}
+        limit 1
+        offset 0
+      ) as "matched_candidate" on true
     )
-    select "run_id", "agent_name", "event_id", "exhaustion_message"
+    select "run_id", "event_id", "exhaustion_message"
     from "candidate_runs"
   ) as "candidate_runs"`;
 
@@ -136,7 +137,7 @@ export function listAttentionExhaustedRuns(
       ${heartbeatRuns.id} as "id",
       ${heartbeatRuns.companyId} as "company_id",
       ${heartbeatRuns.agentId} as "agent_id",
-      "candidate_runs"."agent_name" as "agent_name",
+      ${agents.name} as "agent_name",
       ${heartbeatRuns.status} as "status",
       ${options.compact ? sql`null::text` : heartbeatRuns.error} as "error",
       ${heartbeatRuns.errorCode} as "error_code",
@@ -162,9 +163,18 @@ export function listAttentionExhaustedRuns(
       "candidate_runs"."event_id" as "event_id",
       ${options.compact ? sql`null::text` : sql`"candidate_runs"."exhaustion_message"`} as "exhaustion_message"
     from ${candidateRunsSubquery}
-    inner join ${heartbeatRuns}
-      on ${heartbeatRuns.companyId} = ${companyId}
-      and ${heartbeatRuns.id} = "candidate_runs"."run_id"
+    inner join lateral (
+      select *
+      from ${heartbeatRuns}
+      where ${heartbeatRuns.id} = "candidate_runs"."run_id"
+        and ${heartbeatRuns.companyId} = ${companyId}
+      limit 1
+      offset 0
+    ) as "heartbeat_runs" on true
+    inner join ${agents}
+      on ${agents.id} = ${heartbeatRuns.agentId}
+      and ${agents.companyId} = ${companyId}
+    where ${agents.status} <> 'terminated'
     offset 0
   ) as "run_rows"`;
 

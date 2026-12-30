@@ -67,7 +67,7 @@ test("a routine delivers a first digest, unread state, source link and replyable
     await expect(page).toHaveURL(new RegExp(`${f.route}$`));
     const trail = page.getByRole("navigation", { name: "Right panel breadcrumb" });
     await expect(trail.getByText(source.identifier, { exact: true })).toBeVisible();
-    await trail.getByRole("button", { name: "Tasks", exact: true }).click();
+    await trail.getByRole("button", { name: "Back to Tasks", exact: true }).click();
     await expect(beside).toHaveCount(0);
     await expect(page.getByRole("region", { name: "Tasks from this conversation" })).toBeVisible();
     await sourceLink.click();
