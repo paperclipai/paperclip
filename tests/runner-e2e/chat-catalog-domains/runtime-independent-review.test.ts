@@ -83,3 +83,38 @@ it("still rejects extra or duplicate work around the owner-routed path", () => {
   // The grade counts the continuation only when it was recorded as the admitted owner run.
   const o = valid(); o.runs.splice(3, 0, { id: "continuation", agentId: "morgan", status: "succeeded" }); expect(gradeIndependentReview(o).passed).toBe(false);
 });
+
+const completionReport = (extra: Record<string, unknown> = {}) => ({ id: "report", agentId: "ceo", status: "running", nativeIssueId: "chat", createdAt: "2026-12-30T01:52:15.188Z",
+  contextSnapshot: { issueId: "chat", wakeReason: "chat_task_completed", wakeSource: "automation", chatCompletionDeliveryIds: ["delivery"], chatCompletionUpdates: [{ id: "website", status: "done", outcome: "done" }], ...extra } });
+function reviewedRoles() {
+  const value = retainedRoles(); value.runs[4]!.status = "succeeded";
+  return { ...value, runs: value.runs as Array<{ id: string; agentId: string; status: string; nativeIssueId?: string; createdAt?: string; contextSnapshot: Record<string, unknown> }> };
+}
+it("sets aside the product's one report of the approved task, while it runs and after it finishes", () => {
+  for (const status of ["queued", "running", "succeeded"]) {
+    const value = reviewedRoles(); value.runs.push({ ...completionReport(), status });
+    const roles = independentReviewRoles(value);
+    expect(roles.valid, status).toBe(true); expect(roles.reports.map(run => run.id)).toEqual(["report"]); expect(roles.canonical.map(run => run.id)).toEqual(["canonical"]);
+  }
+  const later = reviewedRoles(); later.runs.push(completionReport(), { ...later.runs[2]!, id: "answer" });
+  expect(independentReviewRoles(later).canonical.map(run => run.id)).toEqual(["canonical", "answer"]);
+});
+it("still counts a repeated report, a report of another task and an unprompted chat turn as extra work", () => {
+  const twice = reviewedRoles(); twice.runs.push(completionReport(), { ...completionReport({ chatCompletionDeliveryIds: ["delivery-2"] }), id: "second" });
+  expect(independentReviewRoles(twice).valid).toBe(false);
+  for (const extra of [{ chatCompletionUpdates: [{ id: "other" }] }, { wakeReason: "issue_commented" }, { chatCompletionDeliveryIds: [] }]) {
+    const value = reviewedRoles(); value.runs.push(completionReport(extra)); expect(independentReviewRoles(value).canonical).toHaveLength(2);
+  }
+});
+it("grades a finished report outside the declared work, and rejects one that failed or repeated", () => {
+  const graded = (...reports: Array<Record<string, unknown>>) => {
+    const o = valid(); (o.state as Record<string, unknown>).sourceId = "chat";
+    for (const run of o.runs) if (run.agentId !== "ceo") (run as Record<string, unknown>).nativeIssueId = "website";
+    o.runs.push(...reports as typeof o.runs); return gradeIndependentReview(o).passed;
+  };
+  const done = { ...completionReport(), id: "task-report", status: "succeeded" };
+  expect(graded()).toBe(true); expect(graded(done)).toBe(true);
+  expect(graded({ ...done, status: "cancelled" })).toBe(false);
+  expect(graded(done, { ...done, id: "second", contextSnapshot: { ...done.contextSnapshot, chatCompletionDeliveryIds: ["delivery-2"] } })).toBe(false);
+  expect(graded({ ...done, contextSnapshot: { issueId: "chat", wakeReason: "issue_commented" } })).toBe(false);
+});
