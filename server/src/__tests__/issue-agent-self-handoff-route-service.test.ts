@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
@@ -118,55 +118,50 @@ const support = await getEmbeddedPostgresTestSupport();
   });
 
   it("rejects a task write after a same-task wake coalesced into the run while the hand-off committed", async () => {
-    const { app, issue, owner: { id: ownerId }, runId, peerId, handOff } = await fixture();
+    const { app, issue, owner: { id: ownerId }, runId, peerId } = await fixture();
     runningProcesses.set(runId, { child: {} as never, graceSec: 0, processGroupId: null });
-    let handedOff = false;
-    let readRun = false;
-    const hasProcess = runningProcesses.has.bind(runningProcesses);
-    vi.spyOn(runningProcesses, "has").mockImplementation((id) => {
-      if (id === runId) readRun = true;
-      return hasProcess(id);
+    let release!: () => void;
+    let ready!: () => void;
+    const lockReady = new Promise<void>((resolve) => { ready = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const handOffDb = createDb(temporary.connectionString, { maxConnections: 1 });
+    let holderPid = 0;
+    const handOff = handOffDb.transaction(async (tx) => {
+      expect(await recordAgentSelfHandoff(tx as unknown as Db, {
+        companyId: issue.companyId, runId, agentId: ownerId, issueId: issue.id, assigneeAgentId: peerId,
+      })).toBe(true);
+      holderPid = (await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`))[0]!.pid;
+      ready();
+      await gate;
     });
-    const fire = async () => {
-      if (!readRun || handedOff) return;
-      handedOff = true;
-      await handOff();
-    };
-    const delayed = <T extends object>(builder: T): T => new Proxy(builder, {
-      get(target, key) {
-        const value = Reflect.get(target, key);
-        if (typeof value !== "function") return value;
-        if (key === "then") {
-          return (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) =>
-            fire().then(() => value.call(target, resolve, reject), reject);
-        }
-        return (...args: unknown[]) => {
-          const next = value.apply(target, args);
-          return next && typeof next === "object" ? delayed(next) : next;
-        };
-      },
-    });
-    const racingDb = new Proxy(db, {
-      get(target, key) {
-        const value = Reflect.get(target, key);
-        if (key === "transaction") {
-          return async (...args: Parameters<Db["transaction"]>) => { await fire(); return target.transaction(...args); };
-        }
-        if (key === "update") {
-          return (table: Parameters<Db["update"]>[0]) =>
-            table === heartbeatRuns ? delayed(target.update(table)) : target.update(table);
-        }
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    }) as Db;
-
-    const wake = await heartbeatService(racingDb).wakeup(ownerId, {
+    await lockReady;
+    const wake = heartbeatService(db).wakeup(ownerId, {
       source: "on_demand", triggerDetail: "manual", requestedByActorType: "agent", requestedByActorId: ownerId,
       payload: { taskKey: issue.id }, contextSnapshot: { triggeredBy: "agent", actorId: ownerId },
     });
+    let waiting = false;
+    try {
+      const deadline = Date.now() + 5_000;
+      while (!waiting && Date.now() < deadline) {
+        const [result] = await db.execute<{ waiting: boolean }>(sql`
+          select exists (select 1 from pg_stat_activity
+            where datname = current_database() and wait_event_type = 'Lock'
+              and ${holderPid} = any(pg_blocking_pids(pid))) as waiting
+        `);
+        waiting = result!.waiting;
+        if (!waiting) await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    } finally {
+      release();
+      await handOff;
+      await handOffDb.$client.end({ timeout: 2 });
+    }
+    expect(waiting, "the coalesce must wait at the run row lock held by the hand-off").toBe(true);
+    expect((await wake)?.id).toBe(runId);
+    await issueService(db).update(issue.id, {
+      assigneeAgentId: peerId, status: "todo", actorAgentId: ownerId, actorRunId: runId,
+    });
 
-    expect(handedOff).toBe(true);
-    expect(wake?.id).toBe(runId);
     const response = await request(app).patch(`/api/issues/${issue.id}`).send({ status: "in_progress" });
     expect(response.status, JSON.stringify(response.body)).toBe(403);
     expect(response.body.details).toMatchObject({ code: "issue_handed_off" });
