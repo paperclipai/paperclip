@@ -233,7 +233,7 @@ describe("plugin-provided Runner execution", () => {
     Object.assign(state.plugin.manifestJson.environmentDrivers[0], { freshWorkspaceVersion: 1 });
     const workers = worker();
     await executeEnvironmentTask(database(value, []).db, workers as never, { companyId: "company", leaseId, operation: { ...submit, projectIds: [] } });
-    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ fresh }), 15_000);
+    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ fresh }), 60_000);
     delete state.plugin.manifestJson.environmentDrivers[0].freshWorkspaceVersion;
     const denied = worker();
     await expect(executeEnvironmentTask(database(value, []).db, denied as never, { companyId: "company", leaseId,
@@ -275,7 +275,7 @@ describe("plugin-provided Runner execution", () => {
       status: "active", metadata: { workspaceProvider: binding } };
     const workers = worker();
     await executeEnvironmentTask(database(value, [], [workspace]).db, workers as never, { companyId: "company", leaseId, operation: { ...submit, projectIds: [] } });
-    expect(workers.call).toHaveBeenCalledWith(binding.pluginId, "environmentTask", expect.objectContaining({ workspace: binding }), 15_000);
+    expect(workers.call).toHaveBeenCalledWith(binding.pluginId, "environmentTask", expect.objectContaining({ workspace: binding }), 60_000);
     const denied = worker(); workspace.providerRef = "foreign";
     await expect(executeEnvironmentTask(database(value, [], [workspace]).db, denied as never, { companyId: "company", leaseId, operation: { ...submit, projectIds: [] } })).rejects.toThrow("binding changed");
     expect(denied.call).not.toHaveBeenCalled();
@@ -621,7 +621,7 @@ describe("plugin-provided Runner execution", () => {
       } };
     const workers = worker();
     await expect(executeEnvironmentTask(database(value).db, workers as never, { companyId: "company", leaseId, operation })).resolves.toMatchObject({ kind: "accepted" });
-    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ runId: "probe-run", projectIds: [] }), 15_000);
+    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ runId: "probe-run", projectIds: [] }), 60_000);
     const lifetime = (workers.call.mock.calls[0] as unknown as [string, string, { operation: typeof operation }])[2].operation.launch.maxRuntimeMs;
     expect(lifetime).toBeGreaterThan(0); expect(lifetime).toBeLessThanOrEqual(60_000);
     expect((workers.call.mock.calls[0] as unknown as [string, string, { operation: typeof operation }])[2].operation.launch).not.toHaveProperty("maxLifetimeMs");
@@ -651,7 +651,7 @@ describe("plugin-provided Runner execution", () => {
     expect(scope.params).toEqual([leaseId, "company"]);
     expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({
       taskId: "attempt-1", companyId: "company", agentId: "agent", projectIds: [projectId], runId: "run", operation: submit,
-    }), 15_000);
+    }), 60_000);
   });
   it("validates every requested project in the task company before dispatch", async () => {
     const operation = { ...submit, projectIds: [projectId, secondProjectId] };
@@ -659,7 +659,7 @@ describe("plugin-provided Runner execution", () => {
     const { db, query } = database(value, [{ id: projectId }, { id: secondProjectId }]);
     const workers = worker();
     await executeEnvironmentTask(db, workers as never, { companyId: "company", leaseId, operation });
-    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ projectIds: operation.projectIds }), 15_000);
+    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ projectIds: operation.projectIds }), 60_000);
     const scope = new PgDialect().sqlToQuery(query.where.mock.calls[2][0]);
     expect(scope.sql).toContain('"projects"."company_id" =');
     expect(scope.params).toEqual(["company", projectId, secondProjectId]);
@@ -674,7 +674,7 @@ describe("plugin-provided Runner execution", () => {
     const workers = worker();
     const value = row(); value.lease.metadata.runnerTaskProjectAuthValidation.projectIds = [];
     await executeEnvironmentTask(database(value).db, workers as never, { companyId: "company", leaseId, operation: { ...submit, projectIds: [] } });
-    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ projectIds: [] }), 15_000);
+    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ projectIds: [] }), 60_000);
   });
   it.each(["release", "resume"] as const)("sends the prepared project and fresh scope with a retained %s", async kind => {
     const identity = { runnerInstanceId: "runner", environmentLeaseId: leaseId, runId: "run", normalizedSessionId: "session", turnId: "turn", itemId: "item" };
