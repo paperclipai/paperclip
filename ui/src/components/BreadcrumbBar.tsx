@@ -19,7 +19,6 @@ import { PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
 import { PluginLauncherOutlet, usePluginLaunchers } from "@/plugins/launchers";
 import { ANALYTICS_WORK_CONTENT_CLASS, breadcrumbWorkContentClass } from "@/lib/analytics/privacy";
 import { cn } from "../lib/utils";
-import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
 
 type GlobalToolbarContext = { companyId: string | null; companyPrefix: string | null };
 
@@ -69,7 +68,6 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
   titleAddon?: ReactNode;
   toolbarAction?: ReactNode;
 }) {
-  const coordinatorEnabled = useCoordinatorPresentation();
   const {
     breadcrumbs,
     breadcrumbToolbar,
@@ -296,11 +294,28 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
             <h1 className={uiStyle("min-w-0 text-sm font-semibold uppercase tracking-wider", "min-w-0 text-section font-semibold tracking-title")}>{breadcrumbs[0].control}</h1>
           ) : breadcrumbs[0].leading || breadcrumbs[0].identifier ? (
             <h1 className={`flex items-baseline gap-1.5 ${uiStyle("text-sm font-semibold uppercase tracking-wider", "text-section font-semibold tracking-title")}`}>
-              {breadcrumbs[0].leading && (
-                <span className="flex shrink-0 items-center self-center">{breadcrumbs[0].leading}</span>
+              {breadcrumbs[0].href ? (
+                <Link
+                  to={breadcrumbs[0].href}
+                  onClick={breadcrumbs[0].onClick}
+                  title={breadcrumbs[0].label}
+                  className="inline-flex min-w-0 items-baseline gap-1.5 rounded-sm transition-colors hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  {breadcrumbs[0].leading && (
+                    <span className="flex shrink-0 items-center self-center">{breadcrumbs[0].leading}</span>
+                  )}
+                  <CrumbIdentifier identifier={breadcrumbs[0].identifier} />
+                  <span className={cn("truncate", breadcrumbWorkContentClass(breadcrumbs, breadcrumbs[0], { isTask: isTaskTrail }))}>{isTaskTrail ? taskTitleLabel(breadcrumbs[0].label) : breadcrumbs[0].label}</span>
+                </Link>
+              ) : (
+                <>
+                  {breadcrumbs[0].leading && (
+                    <span className="flex shrink-0 items-center self-center">{breadcrumbs[0].leading}</span>
+                  )}
+                  <CrumbIdentifier identifier={breadcrumbs[0].identifier} />
+                  <span className={cn("truncate", breadcrumbWorkContentClass(breadcrumbs, breadcrumbs[0], { isTask: isTaskTrail }))} title={breadcrumbs[0].label}>{isTaskTrail ? taskTitleLabel(breadcrumbs[0].label) : breadcrumbs[0].label}</span>
+                </>
               )}
-              <CrumbIdentifier identifier={breadcrumbs[0].identifier} />
-              <span className={cn("truncate", breadcrumbWorkContentClass(breadcrumbs, breadcrumbs[0], { isTask: isTaskTrail }))} title={breadcrumbs[0].label}>{isTaskTrail ? taskTitleLabel(breadcrumbs[0].label) : breadcrumbs[0].label}</span>
             </h1>
           ) : (
             <h1 className={uiStyle("text-sm font-semibold uppercase tracking-wider truncate", "text-section font-semibold tracking-title truncate")}>
@@ -308,7 +323,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
             </h1>
           )}
         </div>
-        {coordinatorEnabled && !breadcrumbs[0].control && breadcrumbs[0].trailing ? (
+        {!breadcrumbs[0].control && breadcrumbs[0].trailing ? (
           <span className="ml-2 flex shrink-0 items-center">{breadcrumbs[0].trailing}</span>
         ) : null}
         {globalToolbarSlots}

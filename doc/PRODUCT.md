@@ -216,9 +216,11 @@ no results yet, both keys leave the draft unchanged. Hover over a task chip
 to see its title, status and assignee.
 
 Task reply and new-task composers submit with Enter by default; Shift+Enter
-adds a new line. Settings → Experimental → **Command/Ctrl+Enter to Submit**
-restores the previous behavior, where Enter adds a new line and Command/Ctrl+Enter
-submits.
+adds a new line. Each person can turn on **Use ⌘+Enter to send** (Ctrl+Enter on
+Windows and Linux) in Settings → Profile. Enter then adds a new line in every
+multiline input that sends on Enter. On mobile, Return always adds a new line and
+the send button sends. The instance setting `enableLegacyComposerSubmit` is only
+the default for people who have not chosen.
 
 New-task submission closes the composer immediately and saves in the background.
 The person can start another task while earlier requests are pending. A failed

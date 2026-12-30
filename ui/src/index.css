@@ -493,7 +493,22 @@
   --motion-plan-check: var(--motion-duration-fast);
   --motion-question-fold: 400ms;
   --motion-question-fold-delay: 60ms;
-  --motion-question-page-enter: var(--motion-duration-instant);
+  --motion-question-page-enter: var(--motion-duration-fast);
+  --motion-interaction-option-pop: 240ms;
+  --motion-interaction-option-ring: 320ms;
+  --motion-interaction-celebrate-check: 420ms;
+  --motion-interaction-celebrate-burst: 580ms;
+  --motion-interaction-celebrate-pulse: 540ms;
+  --motion-interaction-celebrate-spark-distance-near: 0.875rem;
+  --motion-interaction-celebrate-spark-distance-mid: 1.0625rem;
+  --motion-interaction-celebrate-spark-distance-far: 1.125rem;
+  --motion-interaction-celebrate-spark-delay-1: 5ms;
+  --motion-interaction-celebrate-spark-delay-2: 10ms;
+  --motion-interaction-celebrate-spark-delay-3: 15ms;
+  --motion-interaction-celebrate-spark-delay-4: 25ms;
+  --motion-interaction-celebrate-spark-delay-5: 30ms;
+  --motion-interaction-celebrate-spark-delay-6: 35ms;
+  --motion-ease-spring-pop: cubic-bezier(0.34, 1.56, 0.64, 1);
   --motion-count-tween: var(--motion-duration-slow);
   --motion-streaming-cursor-blink: 1.1s;
   /* Synthetic thread playback cadence; no provider or runtime is involved. */
@@ -590,6 +605,12 @@
   --artifact-row-radius: 6.4px;
   --artifact-row-gap: 12px;
   --artifact-play-scrim: rgba(0, 0, 0, 0.55);
+  --artifact-row-play-overlay-inset: 9px;
+  --artifact-row-play-overlay-size: 22px;
+  --artifact-row-play-overlay-icon: 10px;
+  --artifact-row-play-overlay-small-inset: 7px;
+  --artifact-row-play-overlay-small-size: 18px;
+  --artifact-row-play-overlay-small-icon: 9px;
   --artifact-hover-ease: 300ms cubic-bezier(0.3, 0, 0.1, 1);
   --tc-interaction-card-max-h: 72dvh;
   --tc-mobile-interaction-card-max-h: var(--tc-interaction-card-max-h);
@@ -2099,8 +2120,219 @@ html[data-fixed-task-viewport] #root {
   50% { box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 18%, transparent); }
 }
 :where([data-ui-refresh]) .tc-question-icon { color: var(--interactive); }
-.tc-question-option { transition-duration: var(--motion-duration-instant); }
+.tc-question-option {
+  transition-property: color, background-color, border-color, box-shadow, transform;
+  transition-duration: var(--motion-duration-instant);
+  transition-timing-function: var(--motion-ease-standard);
+}
+.tc-question-option:not([aria-disabled="true"]):active {
+  transform: scale(var(--press-scale, 0.986));
+}
+.tc-option-indicator {
+  position: relative;
+  transition: background-color var(--motion-duration-instant) var(--motion-ease-standard),
+    border-color var(--motion-duration-instant) var(--motion-ease-standard),
+    transform var(--motion-interaction-option-pop) var(--motion-ease-spring-pop);
+}
+.tc-option-indicator[data-selected="true"] {
+  animation: tc-option-indicator-pop var(--motion-interaction-option-pop) var(--motion-ease-spring-pop) both;
+}
+.tc-option-indicator[data-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border-radius: inherit;
+  border: 1.5px solid color-mix(in oklab, var(--interactive) 65%, transparent);
+  pointer-events: none;
+  animation: tc-option-select-ring var(--motion-interaction-option-ring) var(--motion-ease-out-expo) both;
+}
+@keyframes tc-option-indicator-pop {
+  0% { transform: scale(0.7); }
+  58% { transform: scale(1.16); }
+  100% { transform: scale(1); }
+}
+@keyframes tc-option-select-ring {
+  0% { transform: scale(0.85); opacity: 0.65; }
+  100% { transform: scale(1.9); opacity: 0; }
+}
 .tc-question-page { animation: tc-fade-in var(--motion-question-page-enter) var(--motion-ease-standard) both; }
+.tc-question-page[data-direction="next"] {
+  animation: tc-question-step-next var(--motion-question-page-enter) var(--motion-ease-out-expo) both;
+}
+.tc-question-page[data-direction="prev"] {
+  animation: tc-question-step-prev var(--motion-question-page-enter) var(--motion-ease-out-expo) both;
+}
+@keyframes tc-question-step-next {
+  from { opacity: 0; transform: translate3d(10px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@keyframes tc-question-step-prev {
+  from { opacity: 0; transform: translate3d(-10px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+.tc-question-page-counter {
+  display: inline-block;
+  animation: tc-counter-pop var(--motion-interaction-option-pop) var(--motion-ease-spring-pop) both;
+}
+@keyframes tc-counter-pop {
+  0% { transform: scale(0.84); opacity: 0.65; }
+  60% { transform: scale(1.1); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+/* Celebratory micro-animations for confirmed & answered interaction cards (crisp tactile motion, no shimmer) */
+.interaction-celebrate-card {
+  position: relative;
+  animation:
+    interaction-celebrate-card-settle var(--motion-interaction-celebrate-check) var(--motion-ease-spring-pop) both,
+    interaction-celebrate-card-pulse var(--motion-interaction-celebrate-pulse) var(--motion-ease-out-expo) both;
+}
+.interaction-celebrate-button {
+  background-color: var(--success) !important;
+  color: var(--background) !important;
+  border-color: var(--success) !important;
+  animation:
+    interaction-celebrate-button-pop var(--motion-interaction-celebrate-check) var(--motion-ease-spring-pop) both,
+    interaction-celebrate-button-pulse var(--motion-interaction-celebrate-pulse) var(--motion-ease-out-expo) both;
+}
+.interaction-celebrate-icon-slot {
+  isolation: isolate;
+}
+.interaction-celebrate-badge {
+  animation: interaction-celebrate-badge-pop var(--motion-interaction-celebrate-check) var(--motion-ease-spring-pop) both;
+}
+.interaction-celebrate-check {
+  animation: interaction-celebrate-check-pop var(--motion-interaction-celebrate-check) var(--motion-ease-spring-pop) both;
+}
+.interaction-celebrate-check-path {
+  stroke-dasharray: 28;
+  stroke-dashoffset: 0;
+  animation: interaction-celebrate-check-draw var(--motion-interaction-celebrate-check) var(--motion-ease-out-expo) both;
+}
+.interaction-celebrate-ring {
+  position: absolute;
+  inset: -2px;
+  border-radius: 9999px;
+  border: 1.5px solid color-mix(in oklab, var(--success) 80%, transparent);
+  pointer-events: none;
+  animation: interaction-celebrate-ring-burst var(--motion-interaction-celebrate-burst) var(--motion-ease-out-expo) both;
+}
+.interaction-celebrate-spark {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 2.5px;
+  height: 7px;
+  margin-left: -1.25px;
+  margin-top: -3.5px;
+  border-radius: 9999px;
+  background-color: var(--success);
+  pointer-events: none;
+  transform-origin: center center;
+  animation: interaction-celebrate-spark-burst var(--motion-interaction-celebrate-burst) var(--motion-ease-out-expo) var(--spark-delay, 0ms) both;
+}
+.interaction-celebrate-spark[data-spark-shape="dot"] {
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  margin-top: -2px;
+}
+.interaction-celebrate-spark[data-spark-tone="interactive"] {
+  background-color: var(--interactive);
+}
+.interaction-celebrate-spark[data-spark-index="0"] {
+  --spark-angle: 15deg;
+  --spark-distance: var(--motion-interaction-celebrate-spark-distance-mid);
+  --spark-delay: 0ms;
+}
+.interaction-celebrate-spark[data-spark-index="1"] {
+  --spark-angle: 60deg;
+  --spark-distance: var(--motion-interaction-celebrate-spark-distance-near);
+  --spark-delay: var(--motion-interaction-celebrate-spark-delay-5);
+}
+.interaction-celebrate-spark[data-spark-index="2"] {
+  --spark-angle: 105deg;
+  --spark-distance: var(--motion-interaction-celebrate-spark-distance-far);
+  --spark-delay: var(--motion-interaction-celebrate-spark-delay-2);
+}
+.interaction-celebrate-spark[data-spark-index="3"] {
+  --spark-angle: 150deg;
+  --spark-distance: var(--motion-interaction-celebrate-spark-distance-near);
+  --spark-delay: var(--motion-interaction-celebrate-spark-delay-6);
+}
+.interaction-celebrate-spark[data-spark-index="4"] {
+  --spark-angle: 195deg;
+  --spark-distance: var(--motion-interaction-celebrate-spark-distance-mid);
+  --spark-delay: var(--motion-interaction-celebrate-spark-delay-3);
+}
+.interaction-celebrate-spark[data-spark-index="5"] {
+  --spark-angle: 240deg;
+  --spark-distance: var(--motion-interaction-celebrate-spark-distance-near);
+  --spark-delay: var(--motion-interaction-celebrate-spark-delay-4);
+}
+.interaction-celebrate-spark[data-spark-index="6"] {
+  --spark-angle: 285deg;
+  --spark-distance: var(--motion-interaction-celebrate-spark-distance-far);
+  --spark-delay: var(--motion-interaction-celebrate-spark-delay-1);
+}
+.interaction-celebrate-spark[data-spark-index="7"] {
+  --spark-angle: 330deg;
+  --spark-distance: var(--motion-interaction-celebrate-spark-distance-near);
+  --spark-delay: var(--motion-interaction-celebrate-spark-delay-5);
+}
+@keyframes interaction-celebrate-card-settle {
+  0% { transform: translate3d(0, 4px, 0) scale(0.986); }
+  56% { transform: translate3d(0, -1px, 0) scale(1.007); }
+  100% { transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes interaction-celebrate-card-pulse {
+  0% {
+    border-color: color-mix(in oklab, var(--success) 62%, var(--border));
+    box-shadow: 0 0 0 0 color-mix(in oklab, var(--success) 32%, transparent);
+  }
+  42% {
+    border-color: color-mix(in oklab, var(--success) 42%, var(--border));
+    box-shadow: 0 0 0 4px color-mix(in oklab, var(--success) 10%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 6px transparent;
+  }
+}
+@keyframes interaction-celebrate-button-pop {
+  0% { transform: scale(0.94); }
+  52% { transform: scale(1.04); }
+  80% { transform: scale(0.99); }
+  100% { transform: scale(1); }
+}
+@keyframes interaction-celebrate-button-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in oklab, var(--success) 44%, transparent); }
+  100% { box-shadow: 0 0 0 7px transparent; }
+}
+@keyframes interaction-celebrate-badge-pop {
+  0% { transform: scale(0.35); opacity: 0; }
+  58% { transform: scale(1.18); opacity: 1; }
+  82% { transform: scale(0.95); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+@keyframes interaction-celebrate-check-pop {
+  0% { transform: scale(0.45) rotate(-14deg); opacity: 0; }
+  58% { transform: scale(1.18) rotate(5deg); opacity: 1; }
+  82% { transform: scale(0.96) rotate(-1deg); opacity: 1; }
+  100% { transform: scale(1) rotate(0deg); opacity: 1; }
+}
+@keyframes interaction-celebrate-check-draw {
+  0% { stroke-dashoffset: 28; }
+  100% { stroke-dashoffset: 0; }
+}
+@keyframes interaction-celebrate-ring-burst {
+  0% { transform: scale(0.65); opacity: 0.9; }
+  100% { transform: scale(2.3); opacity: 0; }
+}
+@keyframes interaction-celebrate-spark-burst {
+  0% { transform: rotate(var(--spark-angle, 0deg)) translate3d(0, -4px, 0) scale(0.4); opacity: 0; }
+  24% { opacity: 1; transform: rotate(var(--spark-angle, 0deg)) translate3d(0, calc(var(--spark-distance, 16px) * -0.62), 0) scale(1.12); }
+  100% { transform: rotate(var(--spark-angle, 0deg)) translate3d(0, calc(var(--spark-distance, 16px) * -1), 0) scale(0.15); opacity: 0; }
+}
 .paperclip-markdown.tc-question-markdown {
   font-size: inherit;
   line-height: inherit;
@@ -2329,7 +2561,20 @@ html[data-fixed-task-viewport] #root {
   .tc-reveal-diff,
   .tc-scroll-pill-in,
   .tc-scroll-pill-out,
-  .tc-enter-plan-entry { animation: none; }
+  .tc-enter-plan-entry,
+  .tc-option-indicator,
+  .tc-option-indicator::after,
+  .tc-question-page,
+  .tc-question-page[data-direction],
+  .tc-question-page-counter,
+  .interaction-celebrate-card,
+  .interaction-celebrate-button,
+  .interaction-celebrate-badge,
+  .interaction-celebrate-check,
+  .interaction-celebrate-check-path { animation: none; }
+  .tc-question-option:not([aria-disabled="true"]):active { transform: none; }
+  .interaction-celebrate-ring,
+  .interaction-celebrate-spark { display: none; }
   .tc-turn-fold,
   .tc-turn-metrics,
   .tc-line-scroll-inner,
@@ -3729,6 +3974,9 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   --question-markdown-image-margin-y: calc(var(--spacing) * 1.5);
   --question-markdown-inline-image-max-h: calc(var(--spacing) * 16);
   --question-markdown-inline-image-margin-y: calc(var(--spacing) * 0.5);
+  --thread-inline-image-max-h: min(33vh, 22.5rem);
+  --thread-inline-image-row-max-h: min(26vh, 15rem);
+  --thread-inline-image-row-gap: calc(var(--spacing) * 2);
 }
 :root:where([data-ui-refresh]) {
   --link-preview-conflicts: var(--priority-high);
@@ -3805,6 +4053,44 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
 .paperclip-markdown img {
   border-radius: calc(var(--radius) + 2px);
   box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--foreground) 10%, transparent);
+}
+
+.paperclip-markdown-thread-images img {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: var(--thread-inline-image-max-h);
+  object-fit: contain;
+  margin-block: calc(var(--spacing) * 2);
+}
+
+.paperclip-markdown-thread-images img[role="button"]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.paperclip-markdown-image-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--thread-inline-image-row-gap);
+  margin-block: calc(var(--spacing) * 2.5);
+}
+
+.paperclip-markdown-image-row > a {
+  display: inline-flex;
+  max-width: 100%;
+}
+
+.paperclip-markdown-thread-images .paperclip-markdown-image-row img,
+.paperclip-markdown-image-row img {
+  display: block;
+  margin: 0;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: var(--thread-inline-image-row-max-h);
+  object-fit: contain;
 }
 
 .paperclip-markdown-table-scroll {
@@ -8868,6 +9154,12 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
 
 .pinned-agent-tile-settle {
   animation: pinned-agent-tile-settle var(--motion-duration-slow) var(--motion-ease-out-expo) var(--motion-duration-instant) both;
+}
+
+/* Opaque, so the hover-only Pin button in the same corner does not show through. */
+.sidebar-shortcut-hint {
+  border-color: color-mix(in oklab, var(--foreground) 28%, var(--sidebar));
+  background: color-mix(in oklab, var(--foreground) 14%, var(--sidebar));
 }
 
 @keyframes pinned-agent-working-glow-pulse {

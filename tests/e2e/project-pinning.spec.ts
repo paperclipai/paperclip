@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test("pin a project from the Projects list and navigate directly to its tasks page from the sidebar", async ({ page, request }) => {
+test("pin a project from the Projects list and navigate directly to its page from the sidebar", async ({ page, request }) => {
   const createdCompany = await request.post("/api/companies", { data: { name: "Project pinning" } });
   expect(createdCompany.ok()).toBe(true);
   const company = await createdCompany.json();
@@ -53,6 +53,10 @@ test("pin a project from the Projects list and navigate directly to its tasks pa
   await projectLink.click();
   await expect(page).toHaveURL((url) => url.pathname === `/${company.issuePrefix}/projects/${project.urlKey ?? project.id}/issues`);
   await expect(nav.getByRole("link", { name: taskTitle })).toHaveCount(0);
+  await expect(page.getByRole("main")).toContainText(projectName);
+
+  await page.getByTestId("project-chat-actions-menu").click();
+  await page.getByTestId("project-tasks-link").click();
   await expect(page.getByRole("main")).toContainText(taskTitle);
 
   await page.goto(projectsPath);
