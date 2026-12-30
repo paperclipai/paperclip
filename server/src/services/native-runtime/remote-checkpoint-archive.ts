@@ -249,8 +249,9 @@ function expandedByteLimiter(maxExpandedBytes: number): Transform {
 
 /**
  * Rewrite a gzip checkpoint archive, omitting absolute or escaping symlinks and
- * special files. Hard links become regular files. Member-name traversal still
- * fails closed. Never follows a link.
+ * special files. Hard links become regular files. Rewritten file bodies,
+ * including each hard-link copy, count against maxExpandedBytes. Member-name
+ * traversal still fails closed. Never follows a link.
  */
 export async function omitUnsafeRemoteCheckpointEntries(
   archive: Buffer,
@@ -269,6 +270,14 @@ export async function omitUnsafeRemoteCheckpointEntries(
   const symlinkTargets = new Map<string, string>();
   let entries = 0;
   let expandedBytes = 0;
+  let rewrittenBytes = 0;
+  const keep = (entry: { header: tar.Headers; body: Buffer }) => {
+    rewrittenBytes += entry.body.length;
+    if (rewrittenBytes > limits.maxExpandedBytes) {
+      throw new Error("runner_remote_checkpoint_archive_expanded_too_large");
+    }
+    kept.push(entry);
+  };
   const extract = tar.extract();
   extract.on("entry", (header, stream, next) => {
     const chunks: Buffer[] = [];
@@ -312,7 +321,7 @@ export async function omitUnsafeRemoteCheckpointEntries(
         } else if (type === "link") {
           if (relative) pendingHardlinks.push({ header, relative });
         } else if (type === "file" || type === "directory") {
-          kept.push({ header, body });
+          keep({ header, body });
         }
         next();
       } catch (error) {
@@ -334,7 +343,7 @@ export async function omitUnsafeRemoteCheckpointEntries(
   const lookup: CheckpointSymlinkLookup = (relativePath) => symlinkTargets.get(relativePath) ?? null;
   for (const pending of pendingSymlinks) {
     if (isConfinedCheckpointSymlinkChain(pending.relative, pending.target, lookup)) {
-      kept.push({ header: pending.header, body: pending.body });
+      keep({ header: pending.header, body: pending.body });
     }
   }
   const fileBodies = new Map<string, Buffer>();
@@ -349,15 +358,24 @@ export async function omitUnsafeRemoteCheckpointEntries(
       ? fileBodies.get(targetName)
       : undefined;
     if (!body) continue;
-    kept.push({
+    keep({
       header: { ...pending.header, type: "file", size: body.length, linkname: undefined },
       body,
     });
   }
   const pack = tar.pack();
   const chunks: Buffer[] = [];
+  let packedBytes = 0;
+  const maxPackedBytes = limits.maxExpandedBytes + limits.maxEntries * 2048;
   const collected = pipeline(pack, async function* (source) {
-    for await (const chunk of source) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    for await (const chunk of source) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      packedBytes += buffer.length;
+      if (packedBytes > maxPackedBytes) {
+        throw new Error("runner_remote_checkpoint_archive_expanded_too_large");
+      }
+      chunks.push(buffer);
+    }
   });
   for (const entry of kept) {
     await new Promise<void>((resolve, reject) => {

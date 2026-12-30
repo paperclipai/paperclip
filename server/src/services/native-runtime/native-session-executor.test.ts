@@ -6989,6 +6989,35 @@ describe("remote provider checkpoint snapshots", () => {
       }),
     ).rejects.toThrow("runner_remote_checkpoint_archive_expanded_too_large");
   });
+
+  it("rejects rewriting a checkpoint archive whose hard links expand past the byte limit", async () => {
+    const pack = tar.pack();
+    const chunks: Buffer[] = [];
+    const gzip = createGzip();
+    const collected = pipeline(
+      pack,
+      gzip,
+      new Writable({
+        write(chunk, _encoding, callback) {
+          chunks.push(Buffer.from(chunk));
+          callback();
+        },
+      }),
+    );
+    pack.entry({ name: "shared", type: "file" }, Buffer.alloc(16, 1));
+    for (let index = 0; index < 4; index += 1) {
+      pack.entry({ name: `alias-${index}`, type: "link", linkname: "shared" });
+    }
+    pack.finalize();
+    await collected;
+    await expect(
+      omitUnsafeRemoteCheckpointEntries(Buffer.concat(chunks), {
+        maxArchiveBytes: 1024,
+        maxExpandedBytes: 40,
+        maxEntries: 10,
+      }),
+    ).rejects.toThrow("runner_remote_checkpoint_archive_expanded_too_large");
+  });
 });
 
 describe("remote provider checkpoint restores", () => {

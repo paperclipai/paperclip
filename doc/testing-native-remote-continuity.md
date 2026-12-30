@@ -631,7 +631,9 @@ through `syncRemoteRunnerDirectoryOut`. Capture never follows a symlink.
 A relative link whose resolved target stays inside the checkpoint root is kept,
 including a dangling confined link. An absolute link, a `..` escape, a socket,
 FIFO, or other special file is omitted so one disposable runtime entry cannot
-fail the save. SSH capture rewrites the received archive before extract.
+fail the save. SSH capture rewrites the received archive before extract and
+rejects a rewrite whose file bodies, including each hard-link copy, exceed the
+checkpoint expanded-byte limit.
 Sandbox capture snapshots, sanitizes the copy, and leaves the live tree
 untouched. Restore still fails closed: a received archive or durable backup
 that still names an absolute or escaping link is refused. A saved tree that
