@@ -27,7 +27,7 @@ import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arb
 import { isExternalRunnerControllerHandoff } from "./native-runtime/native-runner-recovery-contract.js";
 import { activeNativeReviewRunIds, readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
-import { duetPickupStatesForRuns, museQueueWaitsByAgent, type MuseQueueWait } from "../modules/external-agents/index.js";
+import { duetPickupStatesForRuns, museOfferHeldSql, museQueueWaitsByAgent, type MuseQueueWait } from "../modules/external-agents/index.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { ACPX_STALLED_TOOL_ERROR_CODE } from "./native-runtime/native-provider-failure.js";
@@ -109,7 +109,7 @@ const externalProviderLabels = {
   claude_duet: "Claude Duet",
 } as const;
 type ExternalProviderWait =
-  | { provider: keyof typeof externalProviderLabels; offeredAt?: Date; reconnecting?: false }
+  | { provider: keyof typeof externalProviderLabels; offeredAt?: Date; reconnecting?: false; held?: boolean }
   | { provider: "grok_bot"; reconnecting: true };
 type Recovery = Pick<
   typeof issueRecoveryActions.$inferSelect,
@@ -295,7 +295,7 @@ export async function executionProjectionsForRuns(
     // Read each provider journal once for the batch, never once per task.
     museRunIds.length
       ? read(async () => db
-        .select({ runId: museRunnerAssignments.runId, offeredAt: museRunnerAssignments.offeredAt })
+        .select({ runId: museRunnerAssignments.runId, offeredAt: museRunnerAssignments.offeredAt, held: museOfferHeldSql() })
         .from(museRunnerAssignments)
         .innerJoin(museAgentBindings, and(
           eq(museAgentBindings.id, museRunnerAssignments.bindingId),
@@ -489,7 +489,7 @@ export async function executionProjectionsForRuns(
   const duetOffers = new Map<string, string>();
   const coordinatorByRun = new Map(coordinators.map(row => [row.runId, row]));
   const waitingByRun = new Map<string, ExternalProviderWait>();
-  for (const { runId, offeredAt } of museOffered) waitingByRun.set(runId, { provider: "muse", offeredAt });
+  for (const { runId, offeredAt, held } of museOffered) waitingByRun.set(runId, { provider: "muse", offeredAt, held });
   const reviewHandoffs: string[] = [];
   for (const assignment of dotJournalAssignments) {
     const { runId, provider, offeredAt, offered, matchingGrokSession, controllerGeneration, phase } = assignment;
@@ -917,6 +917,11 @@ export function projectExecution(
         projection.nextAction = "Ask Claude Duet to read and accept the current Paperclip assignment.";
       }
       if (waitingForProvider.offeredAt) projection.lastConfirmedActivityAt = waitingForProvider.offeredAt.toISOString();
+      if (waitingForProvider.provider === "muse" && waitingForProvider.held) {
+        projection.cause = "muse_offer_held";
+        projection.nextAction = "Check the notice in Muse’s main chat and use Stop in Paperclip.";
+        return set("waiting_for_provider", "Muse paused for review");
+      }
       return set("waiting_for_provider", `Waiting for ${externalProviderLabels[waitingForProvider.provider]}`);
     }
     return leaseConfirmed || processConfirmed

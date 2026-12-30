@@ -81,6 +81,14 @@ export async function openRuntimeAgentProfile(ctx: ChatCatalogContext, agent: Ru
 export async function settleAgentProfileRoute(page: Page, ref: string, options: { timeout?: number } = {}) {
   await settleRouteKey(page, "agents", ref, options);
 }
+export async function clickAgentMenuItem(page: Page, agent: Pick<RuntimeAgent, "name">, item: RegExp, options: { timeout?: number } = {}) {
+  const opener = page.getByRole("main").getByRole("button", { name: `Open actions for ${agent.name}`, exact: true });
+  const target = page.getByRole("button", { name: item });
+  await expect(async () => {
+    if (!(await target.isVisible())) await opener.click({ timeout: 2_000 });
+    await target.click({ timeout: 2_000 });
+  }).toPass({ timeout: options.timeout ?? 30_000 });
+}
 /** Wait until the URL's `/<segment>/<key>` part names the canonical key the app rewrites id routes to. */
 export async function settleRouteKey(page: Page, segment: string, ref: string, options: { timeout?: number } = {}) {
   await page.waitForURL(url => {
