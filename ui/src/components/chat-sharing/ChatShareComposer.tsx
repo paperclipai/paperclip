@@ -232,10 +232,12 @@ export function ChatShareComposer({
           .join(",");
         const savedQuoted = request.excerpts.get(savedKey) ?? quoted;
         const savedBody = [saved.note?.trim(), `Shared from ${taskLabel || "a task"}:`, savedQuoted].filter(Boolean).join("\n\n");
-        for (const person of owed) {
-          if (!named.has(person.id)) continue;
-          done.recorded.add(person.id);
-          if (person.kind === "agent") done.messages.set(person.id, savedBody);
+        // Everyone the share names is remembered, also a recipient the sender
+        // has removed from the form since. If they are added again, they are
+        // on a share already and get no second one.
+        for (const recipient of saved.recipients) {
+          done.recorded.add(recipient.id);
+          if (recipient.type === "agent") done.messages.set(recipient.id, savedBody);
         }
         owed = rest;
       }

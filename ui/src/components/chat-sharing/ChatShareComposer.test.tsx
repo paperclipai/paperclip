@@ -498,6 +498,33 @@ describe("chat share composer", () => {
     expect(api.addComment.mock.calls[0]![1]).not.toContain("Second message.");
   });
 
+  it("makes no second share for a recipient removed and added again after a lost answer", async () => {
+    // The first save reached the server for Maya and the agent, and its answer was lost.
+    api.create.mockRejectedValueOnce(new Error("network down"));
+    api.create.mockResolvedValueOnce({
+      id: "s1",
+      recipients: [{ type: "user", id: "maya" }, { type: "agent", id: "buyer" }],
+      note: null,
+      items: [{ type: "comment", sourceId: COMMENT, position: 0 }],
+    });
+    // The retry gets that share back, and then the message to the agent fails.
+    api.addComment.mockRejectedValueOnce(new Error("agent paused"));
+    await mount("open");
+    await add("may", "Maya Okafor");
+    await add("print", "Print Buyer");
+    await click(container.querySelector('button[aria-label="Send"]'));
+    await click(container.querySelector('button[aria-label="Remove Maya Okafor"]'));
+    await click(container.querySelector('button[aria-label="Send"]'));
+    expect(container.querySelector("[role=alert]")?.textContent).toContain("agent paused");
+    await add("may", "Maya Okafor");
+    await click(container.querySelector('button[aria-label="Send"]'));
+
+    // Maya is on the share that came back. She gets no share of her own.
+    expect(api.create).toHaveBeenCalledTimes(2);
+    expect(api.addComment).toHaveBeenCalledTimes(2);
+    expect(api.pushToast).toHaveBeenCalledTimes(1);
+  });
+
   it("saves a share for new recipients when all recipients were replaced after a lost answer", async () => {
     // The first save reached the server for Maya, and its answer was lost.
     api.create.mockRejectedValueOnce(new Error("network down"));
