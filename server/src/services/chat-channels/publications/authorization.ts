@@ -12,6 +12,7 @@ import { authorizeTeamsBoardPublication } from "../microsoft-teams/board-authori
 
 import { slackPublicationAllowed } from "../../connectors/slack-access.js";
 import { teamsPublicationAllowed } from "../../connectors/microsoft-teams-access.js";
+import { discordPublicationAllowed } from "../../connectors/discord-access.js";
 
 import {
   and,
@@ -206,6 +207,7 @@ export function createChatPublicationAuthorization(db: Db, options: PublicationA
         conversation !== null &&
         (endpoint.provider !== "slack" || await slackPublicationAllowed(tx, endpoint.companyId, endpoint.id, input.publication.issueId, conversation.externalConversationId, null)) &&
         (endpoint.provider !== "microsoft-teams" || await teamsPublicationAllowed(tx, endpoint.companyId, endpoint.id, input.publication.issueId, conversation.externalThreadId || conversation.externalConversationId, null)) &&
+        (endpoint.provider !== "discord" || await discordPublicationAllowed(tx, endpoint.companyId, endpoint.id, input.publication.issueId, conversation.externalThreadId || conversation.externalConversationId, conversation.isDirectMessage)) &&
         (conversation.isDirectMessage
           ? endpoint.allowDirectMessages
           : nonDirectDestinationAllowed(endpoint, resource));
