@@ -14,7 +14,6 @@ describe("priceCodexReceipt", () => {
       model: "gpt-5.6-sol",
       usage: { inputTokens: 2 * MTOK, cacheWriteTokens: MTOK, cachedInputTokens: MTOK, outputTokens: MTOK },
     });
-    // $5 input + $0.50 cached input + $6.25 cache write + $30 output
     expect(Number(priced.costUsdExact)).toBe(41.75);
   });
 });
