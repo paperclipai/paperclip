@@ -569,6 +569,52 @@ describe("AWS Bedrock & AgentCore core services — SigV4, EventStream, STS cach
     expect(rt0.protocols).toEqual(["invocations"]);
     expect(rt1.protocols).toEqual(["invocations", "a2a"]);
     expect(rt29.protocols).toEqual(["a2a"]);
+
+    // Verify shared enrichment deadline stops slow GetAgentRuntime detail fetches early and returns unknown protocols selectable
+    const slowControl = http.createServer((req, res) => {
+      if (req.method === "POST" && req.url?.startsWith("/runtimes/")) {
+        const items = Array.from({ length: 24 }, (_, i) => ({
+          agentRuntimeArn: `arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/slow_${i}-abc`,
+          agentRuntimeId: `slow_${i}-abc`,
+          agentRuntimeName: `slow_${i}`,
+          agentRuntimeVersion: "1",
+          status: "READY",
+        }));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ agentRuntimes: items }));
+        return;
+      }
+      setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ protocolConfiguration: { serverProtocol: "A2A" } }));
+        }
+      }, 250);
+    });
+    await new Promise<void>((resolve) =>
+      slowControl.listen(0, "127.0.0.1", () => resolve()),
+    );
+    servers.push(slowControl);
+    const slowOrigin = `http://127.0.0.1:${(slowControl.address() as { port: number }).port}`;
+    const deadlineClient = new AwsAgentCoreClient(
+      {
+        region: "us-east-1",
+        authMode: "iam_access_key",
+        accessKeyId: "AKIAEXAMPLE123456789",
+      },
+      "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+      { companyId: "11111111-1111-4111-8111-111111111111" },
+      {
+        timeoutMs: 120,
+        awsOriginsForTest: { agentCoreControlOrigin: slowOrigin },
+      },
+    );
+    const startedAt = Date.now();
+    const slowRuntimes = await deadlineClient.listRuntimes();
+    const elapsedMs = Date.now() - startedAt;
+    expect(slowRuntimes).toHaveLength(24);
+    expect(elapsedMs).toBeLessThan(350);
+    expect(slowRuntimes[23]!.protocols).toEqual(["invocations", "a2a"]);
   });
 
   it("includes Bedrock Responses API project/* resources and GetInvoke/DeleteInvoke permissions in generated CloudFormation role setup", () => {

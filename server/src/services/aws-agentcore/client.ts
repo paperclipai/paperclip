@@ -292,6 +292,7 @@ export class AwsAgentCoreClient {
     service: string;
     headers?: Record<string, string>;
     body?: string;
+    timeoutMs?: number;
   }): Promise<
     | { ok: true; status: number; text: string }
     | { ok: false; status: number; message: string }
@@ -312,6 +313,10 @@ export class AwsAgentCoreClient {
       body: input.body ?? "",
     });
 
+    const effectiveTimeoutMs = Math.max(
+      1,
+      Math.min(this.timeoutMs, input.timeoutMs ?? this.timeoutMs),
+    );
     let response: Response;
     try {
       response = await this.fetchImpl(input.url, {
@@ -319,7 +324,7 @@ export class AwsAgentCoreClient {
         headers: signedHeaders,
         ...(input.body !== undefined ? { body: input.body } : {}),
         redirect: "error",
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal: AbortSignal.timeout(effectiveTimeoutMs),
       });
     } catch (error) {
       const timedOut = error instanceof Error && error.name === "TimeoutError";
@@ -600,14 +605,22 @@ export class AwsAgentCoreClient {
     ).slice(0, MAX_RUNTIMES);
     const runtimes = new Map<string, AwsAgentCoreDiscoveredRuntime>();
 
-    // Enrich all returned runtimes with bounded concurrency via GetAgentRuntime so
-    // runtimes past index 25 accurately reflect `protocolConfiguration` (HTTP vs A2A).
+    // Enrich returned runtimes that omit inline protocol metadata via bounded-concurrency
+    // GetAgentRuntime calls under a shared deadline well below the 20s UI request timeout.
+    const enrichmentBudgetMs = Math.min(this.timeoutMs, 5_000);
+    const enrichmentDeadlineMs = Date.now() + enrichmentBudgetMs;
     const enrichedDetails = await mapWithConcurrency(
       rawItems,
       8,
       async (raw) => {
         const rec = asRecord(raw);
-        const runtimeId = nonEmptyString(rec?.agentRuntimeId, 256);
+        if (!rec) return null;
+        if (asRecord(rec.protocolConfiguration) || Array.isArray(rec.protocols)) {
+          return null;
+        }
+        const remainingMs = enrichmentDeadlineMs - Date.now();
+        if (remainingMs <= 25) return null;
+        const runtimeId = nonEmptyString(rec.agentRuntimeId, 256);
         if (!runtimeId) return null;
         const detailUrl = `${this.endpoints.agentCoreControlOrigin.replace(/\/+$/, "")}/runtimes/${encodeURIComponent(runtimeId)}/`;
         const detailRes = await this.signedFetch({
@@ -615,6 +628,7 @@ export class AwsAgentCoreClient {
           url: detailUrl,
           service: "bedrock-agentcore",
           headers: { Accept: "application/json" },
+          timeoutMs: Math.min(remainingMs, 3_000),
         }).catch(() => null);
         if (!detailRes || !detailRes.ok) return null;
         try {
