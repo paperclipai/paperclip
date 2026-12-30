@@ -2531,7 +2531,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/archive",
   tags: ["companies"],
   summary: "Archive a company",
-  description: "User-only. A person archives a company on its settings page at /<prefix>/company/settings. Archiving keeps its data. An archived company is hidden from the company switcher; a person restores it with Unarchive on the Organizations page at /<prefix>/companies. Link both pages when the person wants to restore it later.",
+  description: "User-only. A person archives a company on its settings page at /<prefix>/company/settings. Archiving keeps its data, but it stops its agents and cancels their queued and running work; say so when you explain it. An archived company is hidden from the company switcher; a person restores it with Unarchive on the Organizations page at /<prefix>/companies. Link both pages when the person wants to restore it later.",
   request: { params: z.object({ companyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
@@ -2590,11 +2590,14 @@ registry.registerPath({
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
 
+const FEEDBACK_EXPORT_GUIDANCE = "The web app has no feedback export control. A person exports feedback votes and trace bundles with `paperclipai feedback export` in a terminal.";
+
 registry.registerPath({
   method: "get",
   path: "/api/companies/{companyId}/feedback-traces",
   tags: ["companies"],
   summary: "List company feedback traces",
+  description: FEEDBACK_EXPORT_GUIDANCE,
   request: { params: z.object({ companyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
@@ -5689,6 +5692,7 @@ registry.registerPath({
   path: "/api/issues/{id}/feedback-traces",
   tags: ["issues"],
   summary: "List issue feedback traces",
+  description: FEEDBACK_EXPORT_GUIDANCE,
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
@@ -6329,7 +6333,7 @@ registry.registerPath({
   path: "/api/routines/{id}",
   tags: ["routines"],
   summary: "Update a routine",
-  description: `Agents can update routines assigned to them, routines the person they work for is responsible for, routines their shared team owns, and routines of agents that report directly to them when that person may assign tasks. Changing who runs a routine always needs that person to be allowed to assign tasks, also when you run it yourself. Turning on a routine that another agent runs, or changing its schedule, needs the same. After a change, link the routine at /<prefix>/routines/<routineId>. ${PLUGIN_MANAGED_ROUTINE_GUIDANCE}`,
+  description: `Agents can update routines assigned to them, routines the person they work for is responsible for, routines their shared team owns, and routines of agents that report directly to them when that person may assign tasks. Changing who runs a routine always needs that person to be allowed to assign tasks, also when you run it yourself. Turning on a routine that another agent runs, or changing its schedule, needs the same. Pausing stops new runs only. A task that the routine already started keeps running: read activeIssue in the routine details and, when it is not null, tell the person and link that task. After a change, link the routine at /<prefix>/routines/<routineId>. ${PLUGIN_MANAGED_ROUTINE_GUIDANCE}`,
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(updateRoutineSchema),
@@ -9972,7 +9976,7 @@ registry.registerPath({
   path: "/api/issues/{id}/tree-holds",
   tags: ["issues"],
   summary: "Create an issue tree hold",
-  description: "User-only. An agent cannot pause, cancel or resume a task tree, and this denial is final for agents. A person pauses the parent task and all of its subtasks on the company-prefixed task page /{prefix}/issues/{identifier}: More task actions, then Pause subtree. The person resumes it later on the same page with Resume subtree. Link that task page. Moving tasks to backlog or changing assignees is not a tree pause.",
+  description: "User-only. An agent cannot pause, cancel or resume a task tree, and this denial is final for agents. A person pauses the parent task and all of its subtasks on the company-prefixed task page /{prefix}/issues/{identifier}: More task actions, then Pause subtree. The person resumes it later on the same page with Resume subtree. Link that task page. Before you say what is running, list the parent's subtasks; the parent alone does not show it. Moving tasks to backlog or changing assignees is not a tree pause.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(createIssueTreeHoldSchema),
@@ -12255,7 +12259,7 @@ registerCurrentRoute({
   path: "/api/health/dev-server/restart",
   tags: ["health"],
   summary: "Request a managed dev-server instance restart",
-  description: "Request a restart of this Paperclip instance through its managed development-server supervisor. In authenticated deployments this requires a user account; an agent credential does not inherit user access from its responsible user or from a chat request. Hand that operation to an authorized user when the route denies the current agent. Returns 404 when no managed supervisor is available and 409 when no restart is required. Acceptance is not proof that the restart completed. This operation does not delete stored conversations or task comments.",
+  description: "Request a restart of this Paperclip instance through its managed development-server supervisor. In authenticated deployments this requires a user account; an agent credential does not inherit user access from its responsible user or from a chat request. Hand that operation to an authorized user when the route denies the current agent. Returns 404 when no managed supervisor is available and 409 when no restart is required. No settings page has a restart control. The web app shows a Restart Required banner with the control only while this development server needs a restart; at other times the person who runs the server restarts it there, for example with `paperclipai service restart` when it is installed as a background service. Acceptance is not proof that the restart completed. This operation does not delete stored conversations or task comments.",
   responses: {
     202: r.ok(),
     403: r.forbidden,
