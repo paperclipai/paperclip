@@ -381,6 +381,20 @@ function loadSpecRoutes() {
 }
 
 describe("openapi routes", () => {
+  it("sends a person only to controls that exist for permissions, budget approvals and CLI sign-in", () => {
+    const { paths } = buildOpenApiSpec();
+    for (const [path, method] of [["/api/companies/{companyId}/members", "get"], ["/api/companies/{companyId}/members/{memberId}/permissions", "patch"]] as const) {
+      expect(paths[path][method].description).toContain("no control for a single permission");
+      expect(paths[path][method].description).toContain("npx paperclipai member permissions <memberId>");
+      expect(paths[path][method].description).toContain("replaces every explicit permission");
+    }
+    expect(paths["/api/companies/{companyId}/members/{memberId}/archive"].post.description).not.toContain("member permissions");
+    for (const [path, method] of [["/api/companies/{companyId}/approvals", "get"], ["/api/approvals/{id}", "get"], ["/api/approvals/{id}/approve", "post"]] as const) {
+      expect(paths[path][method].description).toContain("[Open budgets](/<prefix>/activity/budgets)");
+    }
+    expect(paths["/api/cli-auth/challenges"].post.description).toContain("context set --profile <name>");
+  });
+
   it("does not tell agents to turn on fast responses in a setting that no longer exists", () => {
     const { description } = buildOpenApiSpec().paths["/api/companies/{companyId}/fast-response"].get;
     expect(description).toContain("/<prefix>/company/settings/connections");
