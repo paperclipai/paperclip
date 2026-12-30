@@ -1799,6 +1799,10 @@ async function startServerWithDatabaseTeardown(
       workspaceCompactionDelayMs: config.workspaceCompactionDelayHours === null
         ? null
         : config.workspaceCompactionDelayHours * 60 * 60 * 1000,
+      pluginWorkspaceIdleExpirationMs: config.pluginWorkspaceIdleExpirationDays > 0
+        ? config.pluginWorkspaceIdleExpirationDays * 24 * 60 * 60 * 1000
+        : null,
+      pluginWorkspaceIdlePrunePerSweep: config.pluginWorkspaceIdlePrunePerSweep,
       terminalWorkspaceInspectionBackoffMs: TERMINAL_WORKSPACE_RETRY_MS,
     });
     registerMergeConfirmationWork(deliveryWork, mergedPullRequestConfirmations,
