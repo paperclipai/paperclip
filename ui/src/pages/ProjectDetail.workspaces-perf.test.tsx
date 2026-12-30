@@ -23,6 +23,7 @@ const api = vi.hoisted(() => ({
   listUserDirectory: vi.fn(),
   listExecutionWorkspaces: vi.fn(),
   listExecutionWorkspaceSummaries: vi.fn(),
+  listExecutionWorkspacesByIds: vi.fn(),
   listAgents: vi.fn(),
   liveRuns: vi.fn(),
   experimentalSettings: vi.fn(),
@@ -60,6 +61,7 @@ vi.mock("@/api/execution-workspaces", () => ({
   executionWorkspacesApi: {
     list: api.listExecutionWorkspaces,
     listSummaries: api.listExecutionWorkspaceSummaries,
+    listByIds: api.listExecutionWorkspacesByIds,
   },
 }));
 vi.mock("@/api/agents", () => ({ agentsApi: { list: api.listAgents } }));
@@ -241,6 +243,11 @@ function makeExecutionWorkspace(id: string): ExecutionWorkspace {
   };
 }
 
+function makeExecutionWorkspaceSummary(id: string) {
+  const { mode, status, projectWorkspaceId, name, cwd, branchName, lastUsedAt } = makeExecutionWorkspace(id);
+  return { id, mode, status, projectWorkspaceId, name, cwd, branchName, lastUsedAt };
+}
+
 describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", () => {
   let client: QueryClient;
   let container: HTMLDivElement;
@@ -262,8 +269,12 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
     api.listCompactIssues.mockResolvedValue([]);
     api.listLabels.mockResolvedValue([]);
     api.listUserDirectory.mockResolvedValue({ users: [] });
-    api.listExecutionWorkspaces.mockResolvedValue([makeExecutionWorkspace("exec-ws-1")]);
-    api.listExecutionWorkspaceSummaries.mockResolvedValue([]);
+    api.listExecutionWorkspaces.mockResolvedValue([]);
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([
+      makeExecutionWorkspaceSummary("exec-ws-1"),
+      makeExecutionWorkspaceSummary("exec-ws-recovered"),
+    ]);
+    api.listExecutionWorkspacesByIds.mockResolvedValue([makeExecutionWorkspace("exec-ws-1")]);
     api.listAgents.mockImplementation(never);
     api.liveRuns.mockImplementation(never);
     api.budgetsOverview.mockImplementation(never);
@@ -286,7 +297,7 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
   });
 
   it("reuses the 30s execution-workspaces and project-issues cache across tab switches, disables refetchOnWindowFocus, and forwards AbortSignal", async () => {
-    // 1. Open Workspaces tab -> fetches executionWorkspacesApi.list with AbortSignal.
+    // 1. Open Workspaces tab -> reads summaries, then full records for the shown ids, with AbortSignal.
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -298,18 +309,35 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain("execution:exec-ws-1");
     });
 
-    expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
-    expect(api.listExecutionWorkspaces).toHaveBeenCalledWith(
+    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledWith(
       COMPANY_ID,
       { projectId: PROJECT_ID },
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
+    expect(api.listExecutionWorkspacesByIds).toHaveBeenCalledTimes(1);
+    expect(api.listExecutionWorkspacesByIds).toHaveBeenCalledWith(
+      COMPANY_ID,
+      ["exec-ws-1", "exec-ws-recovered"],
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
 
-    const execWsQuery = client.getQueryCache().find({
-      queryKey: queryKeys.executionWorkspaces.list(COMPANY_ID, { projectId: PROJECT_ID }),
+    const summaryQuery = client.getQueryCache().find({
+      queryKey: [...queryKeys.executionWorkspaces.list(COMPANY_ID, { projectId: PROJECT_ID }), "summary"],
+      exact: true,
     });
-    expect(execWsQuery?.observers[0]?.options.staleTime).toBe(30_000);
-    expect(execWsQuery?.observers[0]?.options.refetchOnWindowFocus).toBe(false);
+    const fullRecordsQuery = client.getQueryCache().find({
+      queryKey: queryKeys.executionWorkspaces.list(COMPANY_ID, {
+        projectId: PROJECT_ID,
+        projectTabIds: "exec-ws-1,exec-ws-recovered",
+      }),
+      exact: true,
+    });
+    for (const execWsQuery of [summaryQuery, fullRecordsQuery]) {
+      expect(execWsQuery?.observers[0]?.options.staleTime).toBe(30_000);
+      expect(execWsQuery?.observers[0]?.options.refetchOnWindowFocus).toBe(false);
+    }
 
     expect(api.listAllIssues).toHaveBeenCalledTimes(1);
     expect(api.listAllIssues).toHaveBeenCalledWith(
@@ -346,7 +374,8 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       );
     });
 
-    expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
+    expect(api.listExecutionWorkspacesByIds).toHaveBeenCalledTimes(1);
     expect(api.listAllIssues).toHaveBeenCalledTimes(1);
 
     route.pathname = "/ACME/projects/platform-core/issues";
@@ -374,9 +403,9 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
 
   it("aborts a pending execution-workspaces request on tab switch away and loads cleanly when returning", async () => {
     let firstSignal: AbortSignal | undefined;
-    api.listExecutionWorkspaces
+    api.listExecutionWorkspacesByIds
       .mockImplementationOnce(
-        (_companyId: string, _filters: unknown, options?: { signal?: AbortSignal }) =>
+        (_companyId: string, _ids: unknown, options?: { signal?: AbortSignal }) =>
           new Promise<ExecutionWorkspace[]>((_resolve, reject) => {
             firstSignal = options?.signal;
             options?.signal?.addEventListener(
@@ -388,7 +417,7 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       )
       .mockResolvedValueOnce([makeExecutionWorkspace("exec-ws-recovered")]);
 
-    // 1. Open Workspaces tab while execution-workspaces request stays pending.
+    // 1. Open Workspaces tab while the full-records request stays pending.
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -397,7 +426,7 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       );
     });
     await vi.waitFor(() => {
-      expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
+      expect(api.listExecutionWorkspacesByIds).toHaveBeenCalledTimes(1);
     });
     expect(firstSignal).toBeInstanceOf(AbortSignal);
     expect(firstSignal?.aborted).toBe(false);
@@ -429,7 +458,8 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
         "execution:exec-ws-recovered",
       );
     });
-    expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(2);
+    expect(api.listExecutionWorkspacesByIds).toHaveBeenCalledTimes(2);
+    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
     expect(container.textContent).not.toMatch(/failed|could not load/i);
   });
 
@@ -547,5 +577,63 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       },
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
+  });
+
+  function renderPage() {
+    return act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+  }
+
+  function pendingAbortableSummaries(onSignal: (signal: AbortSignal | undefined) => void) {
+    return (_companyId: string, _filters: unknown, options?: { signal?: AbortSignal }) =>
+      new Promise<never>((_resolve, reject) => {
+        onSignal(options?.signal);
+        options?.signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      });
+  }
+
+  it("aborts a pending summaries request when leaving Workspaces for a tab that needs no discovery, then refetches on return", async () => {
+    let firstSignal: AbortSignal | undefined;
+    api.listExecutionWorkspaceSummaries
+      .mockImplementationOnce(pendingAbortableSummaries((signal) => { firstSignal = signal; }))
+      .mockResolvedValueOnce([makeExecutionWorkspaceSummary("exec-ws-recovered")]);
+    api.listExecutionWorkspacesByIds.mockResolvedValue([makeExecutionWorkspace("exec-ws-recovered")]);
+
+    await renderPage();
+    await vi.waitFor(() => {
+      expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
+    });
+    expect(firstSignal?.aborted).toBe(false);
+
+    route.pathname = "/ACME/projects/platform-core/issues";
+    await renderPage();
+    await vi.waitFor(() => {
+      expect(firstSignal?.aborted).toBe(true);
+    });
+
+    route.pathname = "/ACME/projects/platform-core/workspaces";
+    await renderPage();
+    await vi.waitFor(() => {
+      expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain(
+        "execution:exec-ws-recovered",
+      );
+    });
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(2);
+    expect(api.listExecutionWorkspacesByIds).toHaveBeenCalledWith(
+      COMPANY_ID,
+      ["exec-ws-recovered"],
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
+    expect(container.textContent).not.toMatch(/failed|could not load/i);
   });
 });

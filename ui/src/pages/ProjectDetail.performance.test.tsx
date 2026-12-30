@@ -4,16 +4,14 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExecutionWorkspace, Issue, Project, ProjectWorkspace } from "@paperclipai/shared";
+import type { ExecutionWorkspace, Issue, Project } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
 import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
 import { ProjectDetail } from "./ProjectDetail";
 import { ProjectSettingsSidebar } from "@/components/ProjectSettingsSidebar";
+import { COMPANY_ID, makeProject, makeWorkspace, PROJECT_ID } from "@/test-support/project-detail-test-fixtures";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
-const COMPANY_ID = "company-1";
-const PROJECT_ID = "22222222-2222-4222-8222-222222222222";
 
 const api = vi.hoisted(() => ({
   getProject: vi.fn(),
@@ -25,6 +23,7 @@ const api = vi.hoisted(() => ({
   listUserDirectory: vi.fn(),
   listExecutionWorkspaces: vi.fn(),
   listExecutionWorkspaceSummaries: vi.fn(),
+  listExecutionWorkspacesByIds: vi.fn(),
   listAgents: vi.fn(),
   liveRuns: vi.fn(),
   experimentalSettings: vi.fn(),
@@ -63,6 +62,7 @@ vi.mock("@/api/execution-workspaces", () => ({
   executionWorkspacesApi: {
     list: api.listExecutionWorkspaces,
     listSummaries: api.listExecutionWorkspaceSummaries,
+    listByIds: api.listExecutionWorkspacesByIds,
   },
 }));
 vi.mock("@/api/agents", () => ({ agentsApi: { list: api.listAgents } }));
@@ -155,74 +155,6 @@ vi.mock("@/lib/router", () => ({
   ),
 }));
 
-function makeWorkspace(overrides: Partial<ProjectWorkspace> = {}): ProjectWorkspace {
-  return {
-    id: "workspace-primary",
-    companyId: COMPANY_ID,
-    projectId: PROJECT_ID,
-    name: "platform-core",
-    sourceType: "git_repo",
-    cwd: null,
-    repoUrl: "https://github.com/example/platform-core",
-    repoRef: "main",
-    defaultRef: "main",
-    visibility: "default",
-    setupCommand: null,
-    cleanupCommand: null,
-    remoteProvider: null,
-    remoteWorkspaceRef: null,
-    sharedWorkspaceKey: null,
-    metadata: null,
-    runtimeConfig: null,
-    isPrimary: true,
-    runtimeServices: [],
-    createdAt: new Date("2026-04-01T00:00:00.000Z"),
-    updatedAt: new Date("2026-04-01T00:00:00.000Z"),
-    ...overrides,
-  };
-}
-
-function makeProject(overrides: Partial<Project> = {}): Project {
-  const primaryWorkspace = makeWorkspace();
-  return {
-    id: PROJECT_ID,
-    companyId: COMPANY_ID,
-    urlKey: "platform-core",
-    goalId: null,
-    goalIds: [],
-    goals: [],
-    name: "Platform Core",
-    description: "Core infrastructure",
-    status: "in_progress",
-    leadAgentId: null,
-    targetDate: null,
-    color: "#6366f1",
-    icon: "folder",
-    env: null,
-    pauseReason: null,
-    pausedAt: null,
-    executionWorkspacePolicy: null,
-    codebase: {
-      workspaceId: primaryWorkspace.id,
-      repoUrl: primaryWorkspace.repoUrl,
-      repoRef: "main",
-      defaultRef: "main",
-      repoName: "platform-core",
-      localFolder: null,
-      managedFolder: "/tmp/platform-core",
-      effectiveLocalFolder: "/tmp/platform-core",
-      origin: "managed_checkout",
-    },
-    workspaces: [primaryWorkspace],
-    primaryWorkspace,
-    managedByPlugin: null,
-    archivedAt: null,
-    createdAt: new Date("2026-04-01T00:00:00.000Z"),
-    updatedAt: new Date("2026-04-01T00:00:00.000Z"),
-    ...overrides,
-  };
-}
-
 function PendingBackgroundQueries() {
   useQuery({
     queryKey: [...queryKeys.attention(COMPANY_ID), "user-1", "summary"],
@@ -258,6 +190,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     api.listUserDirectory.mockResolvedValue({ users: [] });
     api.listExecutionWorkspaces.mockResolvedValue([]);
     api.listExecutionWorkspaceSummaries.mockResolvedValue([]);
+    api.listExecutionWorkspacesByIds.mockResolvedValue([]);
     api.listAgents.mockImplementation(never);
     api.liveRuns.mockImplementation(never);
     api.budgetsOverview.mockImplementation(never);
@@ -504,7 +437,19 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     api.getProject.mockResolvedValue(bareProject);
     // All issues had executionWorkspaceId cleared (e.g. after fresh_isolated_workspace recovery).
     api.listIssues.mockResolvedValue([]);
-    api.listExecutionWorkspaces.mockResolvedValue([
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([
+      {
+        id: "exec-ws-orphaned",
+        projectWorkspaceId: null,
+        mode: "isolated_workspace",
+        name: "orphaned-worktree",
+        status: "active",
+        cwd: "/workspace/wt-orphaned",
+        branchName: "feat/orphaned",
+        lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
+      },
+    ]);
+    api.listExecutionWorkspacesByIds.mockResolvedValue([
       {
         id: "exec-ws-orphaned",
         companyId: COMPANY_ID,
@@ -548,6 +493,12 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain("execution:exec-ws-orphaned");
     });
     expect(container.querySelector("[data-navigate]")).toBeNull();
+    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
+    expect(api.listExecutionWorkspacesByIds).toHaveBeenCalledWith(
+      COMPANY_ID,
+      ["exec-ws-orphaned"],
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
   });
 
   it("discovers Workspaces tab on a cold Configuration route for a non-primary project workspace linked to a task", async () => {
@@ -811,7 +762,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     expect(readPageContentGates().lastContentReadyAt).not.toBeNull();
   });
 
-  it("uses lightweight listSummaries on non-workspaces tabs and fetches full list only on the Workspaces tab", async () => {
+  it("uses lightweight listSummaries on non-workspaces tabs and fetches full records only for shown ids on the Workspaces tab", async () => {
     const bareProject = makeProject({ workspaces: [], primaryWorkspace: null });
     route.params = { companyPrefix: "ACME", projectId: "platform-core" };
     route.pathname = "/ACME/projects/platform-core/configuration";
@@ -830,7 +781,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
         lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
       },
     ]);
-    api.listExecutionWorkspaces.mockResolvedValue([
+    api.listExecutionWorkspacesByIds.mockResolvedValue([
       {
         id: "exec-ws-summary-1",
         companyId: COMPANY_ID,
@@ -899,16 +850,17 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await vi.waitFor(() => {
       expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain("execution:exec-ws-summary-1");
     });
-    expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
-    expect(api.listExecutionWorkspaces).toHaveBeenCalledWith(
+    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
+    expect(api.listExecutionWorkspacesByIds).toHaveBeenCalledTimes(1);
+    expect(api.listExecutionWorkspacesByIds).toHaveBeenCalledWith(
       COMPANY_ID,
-      { projectId: PROJECT_ID },
+      ["exec-ws-summary-1"],
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
 
     api.listExecutionWorkspaceSummaries.mockResolvedValue([]);
-    api.listExecutionWorkspaces.mockResolvedValue([]);
+    api.listExecutionWorkspacesByIds.mockResolvedValue([]);
     await act(async () => {
       await client.invalidateQueries({ queryKey: queryKeys.executionWorkspaces.list(COMPANY_ID, { projectId: PROJECT_ID }) });
     });
@@ -933,61 +885,5 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await vi.waitFor(() => {
       expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(3);
     });
-  });
-
-  it("fetches only full execution workspaces once on a cold Workspaces load with both ProjectSettingsSidebar and ProjectDetail mounted", async () => {
-    const bareProject = makeProject({ workspaces: [], primaryWorkspace: null });
-    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
-    route.pathname = "/ACME/projects/platform-core/workspaces";
-    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [bareProject]);
-    client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
-    api.getProject.mockResolvedValue(bareProject);
-    api.listAllIssues.mockResolvedValue([]);
-    api.listExecutionWorkspaces.mockResolvedValue([
-      {
-        id: "exec-ws-cold-1",
-        companyId: COMPANY_ID,
-        projectId: PROJECT_ID,
-        projectWorkspaceId: null,
-        mode: "isolated_workspace",
-        strategyType: "git_worktree",
-        name: "cold-worktree",
-        status: "active",
-        deliveryState: "unknown",
-        cwd: "/workspace/wt-cold",
-        repoUrl: null,
-        baseRef: null,
-        branchName: "feat/cold",
-        providerType: "local_fs",
-        providerRef: null,
-        sourceIssueId: null,
-        derivedFromExecutionWorkspaceId: null,
-        lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
-        openedAt: new Date("2026-04-02T00:00:00.000Z"),
-        closedAt: null,
-        cleanupEligibleAt: null,
-        cleanupReason: null,
-        config: null,
-        metadata: null,
-        runtimeServices: [],
-        createdAt: new Date("2026-04-02T00:00:00.000Z"),
-        updatedAt: new Date("2026-04-02T00:00:00.000Z"),
-      } satisfies ExecutionWorkspace,
-    ]);
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={client}>
-          <ProjectSettingsSidebar projectRef="platform-core" />
-          <ProjectDetail />
-        </QueryClientProvider>,
-      );
-    });
-
-    await vi.waitFor(() => {
-      expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain("execution:exec-ws-cold-1");
-    });
-    expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
-    expect(api.listExecutionWorkspaceSummaries).not.toHaveBeenCalled();
   });
 });

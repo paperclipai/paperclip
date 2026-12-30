@@ -4,7 +4,7 @@ import type { ExecutionWorkspace, ExecutionWorkspaceSummary, Issue, Project } fr
 import { executionWorkspacesApi } from "@/api/execution-workspaces";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { useQueryView } from "@/components/QueryView";
-import { buildProjectWorkspaceSummaries } from "@/lib/project-workspaces-tab";
+import { buildProjectWorkspaceSummaries, selectProjectTabExecutionWorkspaceIds } from "@/lib/project-workspaces-tab";
 import { queryKeys } from "@/lib/queryKeys";
 import {
   PROJECT_ISSUES_STALE_TIME_MS,
@@ -50,35 +50,25 @@ export function useProjectWorkspacesVisibility({
   const needsFallbackWorkspaceProbe =
     enabled && Boolean(project) && isolatedWorkspacesEnabled && !intrinsicWorkspaceTab && mode === "probe";
 
-  const executionWorkspacesQuery = useQuery<Array<ExecutionWorkspace | ExecutionWorkspaceSummary>>({
+  const executionWorkspaceRecordsEnabled = Boolean(
+    enabled &&
+      companyId &&
+      projectId &&
+      isolatedWorkspacesEnabled &&
+      (needsFullWorkspaceSummaries || needsFallbackWorkspaceProbe),
+  );
+  const executionWorkspaceSummariesQuery = useQuery<ExecutionWorkspaceSummary[]>({
     queryKey:
-      enabled && projectId && companyId
-        ? needsFullWorkspaceSummaries
-          ? queryKeys.executionWorkspaces.list(companyId, { projectId })
-          : ([...queryKeys.executionWorkspaces.list(companyId, { projectId }), "summary"] as const)
-        : ["execution-workspaces", "__workspace-tab__", "disabled"],
+      executionWorkspaceRecordsEnabled && projectId && companyId
+        ? ([...queryKeys.executionWorkspaces.list(companyId, { projectId }), "summary"] as const)
+        : ["execution-workspaces", "__workspace-tab__", "summaries", "disabled"],
     queryFn: ({ signal }) =>
-      (needsFullWorkspaceSummaries ? executionWorkspacesApi.list : executionWorkspacesApi.listSummaries)(
-        companyId!,
-        { projectId: projectId! },
-        { signal },
-      ),
+      executionWorkspacesApi.listSummaries(companyId!, { projectId: projectId! }, { signal }),
     staleTime: PROJECT_ISSUES_STALE_TIME_MS,
     refetchOnWindowFocus: false,
-    enabled: Boolean(
-      enabled &&
-        companyId &&
-        projectId &&
-        isolatedWorkspacesEnabled &&
-        (needsFullWorkspaceSummaries || needsFallbackWorkspaceProbe),
-    ),
+    enabled: executionWorkspaceRecordsEnabled,
   });
-
-  const {
-    data: executionWorkspaces = EMPTY_PROJECT_EXECUTION_WORKSPACES,
-    isLoading: isExecutionWorkspacesLoading,
-  } = executionWorkspacesQuery;
-  const executionWorkspacesView = useQueryView(executionWorkspacesQuery);
+  const executionWorkspaceSummariesView = useQueryView(executionWorkspaceSummariesQuery);
 
   const shouldFetchUnfilteredWorkspaceIssues =
     enabled &&
@@ -107,6 +97,51 @@ export function useProjectWorkspacesVisibility({
   const { data: workspaceIssues = EMPTY_PROJECT_ISSUES, isLoading: isWorkspaceIssuesLoading } = workspaceIssuesQuery;
   const workspaceIssuesView = useQueryView(workspaceIssuesQuery);
 
+  const shownExecutionWorkspaceIds = useMemo(
+    () =>
+      executionWorkspaceRecordsEnabled &&
+      needsFullWorkspaceSummaries &&
+      project &&
+      workspaceIssuesQuery.data &&
+      executionWorkspaceSummariesQuery.data
+        ? selectProjectTabExecutionWorkspaceIds({
+            project,
+            issues: workspaceIssuesQuery.data,
+            summaries: executionWorkspaceSummariesQuery.data,
+          })
+        : null,
+    [
+      executionWorkspaceRecordsEnabled,
+      needsFullWorkspaceSummaries,
+      project,
+      workspaceIssuesQuery.data,
+      executionWorkspaceSummariesQuery.data,
+    ],
+  );
+  const shownExecutionWorkspacesQuery = useQuery<ExecutionWorkspace[]>({
+    queryKey:
+      shownExecutionWorkspaceIds !== null && projectId && companyId
+        ? queryKeys.executionWorkspaces.list(companyId, {
+            projectId,
+            projectTabIds: shownExecutionWorkspaceIds.join(","),
+          })
+        : ["execution-workspaces", "__workspace-tab__", "disabled"],
+    queryFn: ({ signal }) =>
+      shownExecutionWorkspaceIds && shownExecutionWorkspaceIds.length > 0
+        ? executionWorkspacesApi.listByIds(companyId!, shownExecutionWorkspaceIds, { signal })
+        : Promise.resolve([]),
+    staleTime: PROJECT_ISSUES_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+    enabled: shownExecutionWorkspaceIds !== null,
+  });
+  const shownExecutionWorkspacesView = useQueryView(shownExecutionWorkspacesQuery);
+
+  const executionWorkspaces: Array<ExecutionWorkspace | ExecutionWorkspaceSummary> =
+    (needsFullWorkspaceSummaries ? shownExecutionWorkspacesQuery.data : executionWorkspaceSummariesQuery.data) ??
+    EMPTY_PROJECT_EXECUTION_WORKSPACES;
+  const isExecutionWorkspacesLoading =
+    executionWorkspaceSummariesQuery.isLoading || shownExecutionWorkspacesQuery.isLoading;
+
   const workspaceSummaries = useMemo(() => {
     if (!project || !isolatedWorkspacesEnabled) return [];
     return buildProjectWorkspaceSummaries({
@@ -116,9 +151,10 @@ export function useProjectWorkspacesVisibility({
     });
   }, [project, isolatedWorkspacesEnabled, shouldFetchUnfilteredWorkspaceIssues, workspaceIssues, executionWorkspaces]);
 
-  const showWorkspaces = isolatedWorkspacesEnabled && (intrinsicWorkspaceTab || workspaceSummaries.length > 0);
   const reconnecting =
-    workspaceIssuesView.kind === "reconnecting" || executionWorkspacesView.kind === "reconnecting";
+    workspaceIssuesView.kind === "reconnecting" ||
+    executionWorkspaceSummariesView.kind === "reconnecting" ||
+    shownExecutionWorkspacesView.kind === "reconnecting";
   const decisionLoaded = !enabled
     ? false
     : needsFullWorkspaceSummaries
@@ -133,11 +169,29 @@ export function useProjectWorkspacesVisibility({
             !reconnecting));
 
   const failure =
-    workspaceIssuesView.kind === "error"
-      ? workspaceIssuesView
-      : executionWorkspacesView.kind === "error"
-        ? executionWorkspacesView
-        : null;
+    [workspaceIssuesView, executionWorkspaceSummariesView, shownExecutionWorkspacesView].find(
+      (view) => view.kind === "error",
+    ) ?? null;
+
+  const pendingRecordsWillShow = useMemo(() => {
+    if (!needsFullWorkspaceSummaries || !project || shownExecutionWorkspacesQuery.data) return false;
+    if (shownExecutionWorkspaceIds) return shownExecutionWorkspaceIds.length > 0;
+    return (executionWorkspaceSummariesQuery.data ?? []).some(
+      (summary) => summary.status !== "archived" && summary.mode !== "shared_workspace",
+    );
+  }, [
+    needsFullWorkspaceSummaries,
+    project,
+    shownExecutionWorkspacesQuery.data,
+    shownExecutionWorkspaceIds,
+    executionWorkspaceSummariesQuery.data,
+  ]);
+  const showWorkspaces =
+    isolatedWorkspacesEnabled &&
+    (intrinsicWorkspaceTab ||
+      workspaceSummaries.length > 0 ||
+      pendingRecordsWillShow ||
+      (needsFullWorkspaceSummaries && failure !== null));
 
   return {
     isolatedWorkspacesEnabled,

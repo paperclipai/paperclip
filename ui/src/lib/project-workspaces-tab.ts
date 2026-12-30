@@ -1,4 +1,4 @@
-import type { ExecutionWorkspace, Issue, Project } from "@paperclipai/shared";
+import type { ExecutionWorkspace, ExecutionWorkspaceSummary, Issue, Project } from "@paperclipai/shared";
 
 type ProjectWorkspaceLike = Pick<Project, "workspaces" | "primaryWorkspace">;
 
@@ -85,6 +85,29 @@ function runtimeServiceSummary(
     primaryServiceUrl: primaryService?.url ?? null,
     primaryServiceUrlRunning: primaryService?.status === "running",
   };
+}
+
+export function selectProjectTabExecutionWorkspaceIds(input: {
+  project: ProjectWorkspaceLike;
+  issues: readonly Pick<ProjectWorkspaceLinkedIssue, "executionWorkspaceId" | "projectWorkspaceId">[];
+  summaries: readonly Pick<ExecutionWorkspaceSummary, "id" | "mode" | "status" | "projectWorkspaceId">[];
+}): string[] {
+  const primaryId = primaryWorkspaceId(input.project);
+  const summariesById = new Map(input.summaries.map((summary) => [summary.id, summary] as const));
+  const ids = new Set<string>();
+  for (const issue of input.issues) {
+    if (!issue.executionWorkspaceId || ids.has(issue.executionWorkspaceId)) continue;
+    const summary = summariesById.get(issue.executionWorkspaceId);
+    if (!summary || summary.status === "archived") continue;
+    const linkedProjectWorkspaceId = summary.projectWorkspaceId ?? issue.projectWorkspaceId ?? null;
+    if (summary.mode === "shared_workspace" && linkedProjectWorkspaceId === primaryId) continue;
+    ids.add(summary.id);
+  }
+  for (const summary of input.summaries) {
+    if (summary.status === "archived" || summary.mode === "shared_workspace") continue;
+    ids.add(summary.id);
+  }
+  return [...ids].sort();
 }
 
 export function buildProjectWorkspaceSummaries(input: {
