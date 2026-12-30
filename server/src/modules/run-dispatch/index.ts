@@ -30,6 +30,7 @@ export {
   wakeChatConversationsConflict,
   RESOLVED_INTERACTION_CONTINUATION_STATUSES,
   isNonAssigneeWorkspaceBusyRetry,
+  wasAdmittedAsNonAssignee,
   WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
   WORKSPACE_BUSY_WAIT_KEY,
   readWorkspaceBusyWait,

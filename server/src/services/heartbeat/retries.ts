@@ -93,6 +93,7 @@ import {
   workspaceBusyWaitKey,
   type WorkspaceBusyWait,
   isNonAssigneeWorkspaceBusyRetry,
+  wasAdmittedAsNonAssignee,
   isResolvedInteractionContinuationWakeContext,
   isPreparationWaitRetryReason,
 } from "../../modules/run-dispatch/index.js";
@@ -945,6 +946,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           : { wakeReason, retryReason }),
         ...(opts?.forceFreshSession ? { forceFreshSession: true } : {}),
         ...(interactionRunnerWait ? { mutation: "interaction" } : {}),
+        ...(isPreparationWaitRetryReason(retryReason)
+          ? { preparationWaitDeferredWhileAssignee: !wasAdmittedAsNonAssignee(run) } : {}),
         ...(retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
           ? { [ENVIRONMENT_PROVIDER_WAIT_KEY]: environmentProviderWaitFor(run, now) }
           : {}),
@@ -1845,8 +1848,6 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (executionRetryAttemptCount(run, AGENT_DIRECTORY_BUSY_RETRY_REASON) >= AGENT_DIRECTORY_BUSY_MAX_DEFERRALS) return false;
     const now = new Date();
     const runContext = parseObject(run.contextSnapshot);
-    const admittedNonAssignee = parseObject(run.runnerProfileJson).aiConnectionNonAssigneeCommentWake === true
-      || isNonAssigneeWorkspaceBusyRetry(run.scheduledRetryReason, runContext);
     const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
       error: deferral.message, errorCode: AGENT_DIRECTORY_BUSY_ERROR_CODE, finishedAt: now,
       resultJson: {
@@ -1859,7 +1860,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           recordedAt: now.toISOString(),
         },
       },
-      contextSnapshot: { ...runContext, preparationWaitDeferredWhileAssignee: !admittedNonAssignee },
+      contextSnapshot: { ...runContext, preparationWaitDeferredWhileAssignee: !wasAdmittedAsNonAssignee(run) },
     });
     if (!cancelled.updated) return true;
     await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: deferral.message }).catch(() => undefined);

@@ -122,8 +122,22 @@ export function isNonAssigneeWorkspaceBusyRetry(
       contextSnapshot.workspaceBusyDeferredWhileAssignee === false) ||
     ((retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON || retryReason === PROVIDER_LIMIT_WAIT_RETRY_REASON) &&
       contextSnapshot.aiConnectionBusyDeferredWhileAssignee === false) ||
-    (retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON && contextSnapshot.preparationWaitDeferredWhileAssignee === false)
+    ((retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON || isPreparationWaitRetryReason(retryReason)) &&
+      contextSnapshot.preparationWaitDeferredWhileAssignee === false)
   );
+}
+
+/**
+ * True when a run was admitted for an agent that does not own the task: from
+ * the marker that dispatch saved for a mention, or through an earlier wait.
+ */
+export function wasAdmittedAsNonAssignee(run: {
+  runnerProfileJson?: unknown;
+  scheduledRetryReason?: string | null;
+  contextSnapshot?: unknown;
+}): boolean {
+  return parseObject(run.runnerProfileJson).aiConnectionNonAssigneeCommentWake === true
+    || isNonAssigneeWorkspaceBusyRetry(run.scheduledRetryReason, parseObject(run.contextSnapshot));
 }
 
 export function extractWakeCommentIds(
