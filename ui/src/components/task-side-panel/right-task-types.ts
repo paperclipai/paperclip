@@ -12,6 +12,7 @@ export type RightTaskSubView =
       hash?: string | null;
       hashKey?: number;
       handledDocumentHashKey?: number;
+      handledAttachmentHashKey?: number;
     }
   | { kind: "properties"; label: string }
   | { kind: "subtasks"; label: string }
@@ -94,6 +95,10 @@ export interface EmbeddedTaskPanelHost {
   documentHashHandled?: boolean;
   /** Notifies the host that targetHashKey's document deep-link has been applied so remounts do not replay it. */
   onDocumentHashHandled?: (hashKey: number) => void;
+  /** True when targetHash's attachment deep-link has already been applied for targetHashKey. */
+  attachmentHashHandled?: boolean;
+  /** Notifies the host that targetHashKey's attachment deep-link has been applied so remounts do not replay it. */
+  onAttachmentHashHandled?: (hashKey: number) => void;
   /** Opens any right-panel resource inside the same right panel with a breadcrumb. */
   onOpenPanelView: (view: RightTaskSubView) => void;
   /** Reports loaded issue metadata & sub-panel context to the right-panel host. */
@@ -108,6 +113,18 @@ export interface EmbeddedTaskPanelHost {
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Allocates strictly decreasing negative hash keys for nested/subview task opens
+ * so they can never collide with positive root `initialHashKey` values (1, 2, ...)
+ * or repeat across remounts.
+ */
+let nextNestedRightTaskHashKey = 0;
+
+export function allocateRightTaskHashKey(): number {
+  nextNestedRightTaskHashKey -= 1;
+  return nextNestedRightTaskHashKey;
+}
 
 export function rightTaskEntryId(ownerTaskRef: string, view: RightTaskSubView): string {
   switch (view.kind) {

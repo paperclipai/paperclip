@@ -40,6 +40,7 @@ import { TaskSkillPanel } from "./TaskSkillPanel";
 import { TaskWorkspaceFilePanel } from "./TaskWorkspaceFilePanel";
 import {
   activeRightTaskOwner,
+  allocateRightTaskHashKey,
   createRightTaskStack,
   popRightTaskStackOne,
   popRightTaskStackTo,
@@ -155,8 +156,9 @@ export function RightTaskPanel({
         view: {
           ...root.view,
           hash: nextHash,
-          hashKey: initialHashKey || ((root.view.hashKey ?? 0) + 1),
+          hashKey: initialHashKey > 0 ? initialHashKey : Math.max(1, (root.view.hashKey ?? 0) + 1),
           handledDocumentHashKey: undefined,
+          handledAttachmentHashKey: undefined,
         },
       }];
     });
@@ -230,6 +232,28 @@ export function RightTaskPanel({
           return {
             ...entry,
             view: { ...entry.view, handledDocumentHashKey: hashKey },
+          };
+        }
+        return entry;
+      });
+      return changed ? next : previous;
+    });
+  }, []);
+
+  const handleAttachmentHashHandled = useCallback((ownerTaskRef: string, hashKey: number) => {
+    setStack((previous) => {
+      let changed = false;
+      const next = previous.map((entry) => {
+        if (
+          entry.view.kind === "task" &&
+          entry.view.taskRef === ownerTaskRef &&
+          (entry.view.hashKey ?? 0) === hashKey &&
+          entry.view.handledAttachmentHashKey !== hashKey
+        ) {
+          changed = true;
+          return {
+            ...entry,
+            view: { ...entry.view, handledAttachmentHashKey: hashKey },
           };
         }
         return entry;
@@ -411,12 +435,11 @@ export function RightTaskPanel({
 
   const topIsTask = topEntry.view.kind === "task";
 
-  const subViewHashKeyRef = useRef(0);
   const subViewTaskPeek = useMemo<TaskPanelPeek>(() => {
     const activeAliases = knownTaskAliases.get(activeOwner.taskRef) ?? [activeOwner.taskRef];
     return {
       open: (target: TaskPanelPeekTarget) => {
-        const hashKey = target.hash ? ++subViewHashKeyRef.current : undefined;
+        const hashKey = target.hash ? allocateRightTaskHashKey() : undefined;
         pushView(activeOwner.taskRef, {
           kind: "task",
           taskRef: target.taskRef,
@@ -733,10 +756,15 @@ export function RightTaskPanel({
                 entry.view.handledDocumentHashKey !== undefined &&
                 entry.view.handledDocumentHashKey === (entry.view.hashKey ?? 0)
               }
+              attachmentHashHandled={
+                entry.view.handledAttachmentHashKey !== undefined &&
+                entry.view.handledAttachmentHashKey === (entry.view.hashKey ?? 0)
+              }
               active={isActiveSurface}
               activePluginPanelId={activePluginPanelId}
               onOpenPanelView={pushView}
               onDocumentHashHandled={handleDocumentHashHandled}
+              onAttachmentHashHandled={handleAttachmentHashHandled}
               onClosePluginPanel={handleClosePluginPanel}
               onTaskHidden={handleTaskHidden}
               onSubPanelContextChange={handleSubPanelContextChange}

@@ -328,9 +328,10 @@ import {
 import type { ExternalComposerDraft } from "../components/chat/ExternallyConnectedTaskBanner";
 import type { IssuePropertiesDocumentDeepLink } from "../components/IssueProperties";
 import type { TaskSidePanelProps } from "../components/task-side-panel";
-import type {
-  EmbeddedTaskPanelHost,
-  EmbeddedTaskSubPanelContext,
+import {
+  allocateRightTaskHashKey,
+  type EmbeddedTaskPanelHost,
+  type EmbeddedTaskSubPanelContext,
 } from "../components/task-side-panel/right-task-types";
 import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { documentDisplayTitle } from "@/lib/issue-artifacts";
@@ -4117,7 +4118,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         kind: "task",
         taskRef: target.taskRef,
         title: target.title,
-        ...(target.hash ? { hash: target.hash, hashKey: Date.now() } : {}),
+        ...(target.hash ? { hash: target.hash, hashKey: allocateRightTaskHashKey() } : {}),
       });
       return;
     }
@@ -4160,6 +4161,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     if (isMobile) setMobilePropsOpen(true);
     else openTaskSidePanel();
   }, [issue?.id, openTaskSidePanel, isMobile]);
+  const embeddedAttachmentHashHandled = Boolean(embeddedPanel?.attachmentHashHandled);
   const decisionAttachmentOpened = useRef<string | null>(null);
   useEffect(() => {
     if (behindPage || !issue?.id) return;
@@ -4167,13 +4169,17 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     const params = new URLSearchParams(activeHash.split("&").slice(1).join("&"));
     const attachmentId = params.get("attachment") ?? (!isEmbeddedPanel ? new URLSearchParams(location.search).get("attachmentId") : null);
     if (!attachmentId) { decisionAttachmentOpened.current = null; return; }
+    if (isEmbeddedPanel && embeddedAttachmentHashHandled) return;
     const key = `${issue.id}:${activeHashKey}:${attachmentId}`;
     if (decisionAttachmentOpened.current === key) return;
     const attachment = attachments?.find(item => item.id === attachmentId);
     if (!attachment) return;
     decisionAttachmentOpened.current = key;
+    if (isEmbeddedPanel) {
+      embeddedPanelRef.current?.onAttachmentHashHandled?.(embeddedPanelRef.current.targetHashKey ?? 0);
+    }
     handleOpenTextAttachment(attachment.id, attachment.originalFilename ?? "Attachment");
-  }, [isEmbeddedPanel, behindPage, coordinatorWorkspaceEnabled, issue?.id, activeHash, location.search, activeHashKey, attachments, handleOpenTextAttachment]);
+  }, [isEmbeddedPanel, behindPage, coordinatorWorkspaceEnabled, issue?.id, activeHash, location.search, activeHashKey, attachments, handleOpenTextAttachment, embeddedAttachmentHashHandled]);
 
   // History links restore the exact point of decision while its artifact opens
   // in the side pane. Wait for the real thread to mount, without guessing a row.

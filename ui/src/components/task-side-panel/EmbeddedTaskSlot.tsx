@@ -15,10 +15,12 @@ export interface EmbeddedTaskSlotProps {
   targetHash?: string | null;
   targetHashKey?: number;
   documentHashHandled?: boolean;
+  attachmentHashHandled?: boolean;
   active: boolean;
   activePluginPanelId: string | null;
   onOpenPanelView: (ownerTaskRef: string, view: RightTaskSubView) => void;
   onDocumentHashHandled: (ownerTaskRef: string, hashKey: number) => void;
+  onAttachmentHashHandled: (ownerTaskRef: string, hashKey: number) => void;
   onClosePluginPanel: (ownerTaskRef: string, panelId: string) => void;
   onTaskHidden: (taskRef: string) => void;
   onSubPanelContextChange: (taskRef: string, context: EmbeddedTaskSubPanelContext | null) => void;
@@ -30,10 +32,12 @@ export function EmbeddedTaskSlot({
   targetHash,
   targetHashKey,
   documentHashHandled = false,
+  attachmentHashHandled = false,
   active,
   activePluginPanelId,
   onOpenPanelView,
   onDocumentHashHandled,
+  onAttachmentHashHandled,
   onClosePluginPanel,
   onTaskHidden,
   onSubPanelContextChange,
@@ -46,6 +50,10 @@ export function EmbeddedTaskSlot({
   const handleDocumentHashHandled = useCallback(
     (hashKey: number) => onDocumentHashHandled(taskRef, hashKey),
     [onDocumentHashHandled, taskRef],
+  );
+  const handleAttachmentHashHandled = useCallback(
+    (hashKey: number) => onAttachmentHashHandled(taskRef, hashKey),
+    [onAttachmentHashHandled, taskRef],
   );
   const handleClosePlugin = useCallback(
     (panelId: string) => onClosePluginPanel(taskRef, panelId),
@@ -66,6 +74,8 @@ export function EmbeddedTaskSlot({
       targetHashKey: targetHashKey ?? 0,
       documentHashHandled,
       onDocumentHashHandled: handleDocumentHashHandled,
+      attachmentHashHandled,
+      onAttachmentHashHandled: handleAttachmentHashHandled,
       onOpenPanelView: handleOpen,
       onSubPanelContextChange: handleContext,
       activePluginPanelId,
@@ -79,6 +89,8 @@ export function EmbeddedTaskSlot({
       targetHashKey,
       documentHashHandled,
       handleDocumentHashHandled,
+      attachmentHashHandled,
+      handleAttachmentHashHandled,
       handleOpen,
       handleContext,
       activePluginPanelId,
