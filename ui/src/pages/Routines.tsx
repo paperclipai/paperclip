@@ -835,6 +835,7 @@ export function Routines() {
                         configureHref={routineEditPath(routine.id)}
                         runNowButton
                         divider={false}
+                        indented={Boolean(group.label)}
                         onRunNow={handleRunNow}
                         onToggleEnabled={handleToggleEnabled}
                         onToggleArchived={handleToggleArchived}

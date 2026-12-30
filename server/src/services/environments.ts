@@ -1,4 +1,8 @@
 import { createReusableLeaseHandoff, preserveReusableLeaseHandoff, SUPERSEDED_REUSABLE_SANDBOX_KEY, withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
+import {
+  clearWarmPreparedLeaseIdentitySynced,
+  ensureWarmSyncedLeaseIdentityCacheHooks,
+} from "./plugin-task-ownership.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { clearRemoteWorkspaceLocationForReleasedLease } from "./remote-workspace-snapshot-retention.js";
 import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
@@ -82,6 +86,7 @@ import {
   type ManagedPluginEnvironmentInput,
   type ManagedPluginEnvironmentReconcileAction,
 } from "./managed-plugin-environments.js";
+import { MANAGED_ENVIRONMENT_ARCHIVE_TOKEN_METADATA_KEY } from "./managed-environment-archive.js";
 
 /** Lease policies whose sandbox outlives its run: a reusable warm sandbox, and a
  * retain-on-failure sandbox kept stopped as a workspace-restore source. The
@@ -485,7 +490,6 @@ const MANAGED_ENVIRONMENT_BUNDLE_KEY = "managed-sandbox-environment";
 const MANAGED_ENVIRONMENT_RESOURCE_KIND = "environment";
 const MANAGED_ENVIRONMENT_RESOURCE_KEY = "managed-sandbox";
 const MANAGED_ENVIRONMENT_STOCK_VERSION = "managed-environment-v1";
-const MANAGED_ENVIRONMENT_ARCHIVE_TOKEN_METADATA_KEY = "_paperclipManagedArchiveToken";
 const MANAGED_ENVIRONMENT_ARCHIVE_TOKEN_DEFAULTS_KEY = "_paperclipManagedArchiveToken";
 
 function managedEnvironmentBaselineDefaults(
@@ -564,6 +568,7 @@ function preserveInvalidatedSnapshotProofs(replacement: SQL): SQL {
 }
 
 export function environmentService(db: Db) {
+  ensureWarmSyncedLeaseIdentityCacheHooks(db);
   /**
    * Idempotently ensure THE Paperclip-managed sandbox environment for this
    * instance, configured for an arbitrary sandbox provider plugin. Mirrors
@@ -2222,6 +2227,13 @@ export function environmentService(db: Db) {
           "A reusable lease cannot be replaced and reacquired in the same operation.",
         );
       }
+      const mutatedLeaseId = input.replacesReusableLeaseId ?? input.reusesReusableLeaseId;
+      if (mutatedLeaseId) {
+        clearWarmPreparedLeaseIdentitySynced(db, {
+          companyId: input.companyId,
+          leaseId: mutatedLeaseId,
+        });
+      }
       const row =
         input.assertCompanyBinding ||
         input.replacesReusableLeaseId ||
@@ -2473,6 +2485,13 @@ export function environmentService(db: Db) {
       if (!row) {
         throw new Error("Failed to acquire environment lease");
       }
+      if (mutatedLeaseId) {
+        clearWarmPreparedLeaseIdentitySynced(
+          db,
+          { companyId: input.companyId, leaseId: mutatedLeaseId },
+          { publish: true, reason: "acquireLease:reusable" },
+        );
+      }
       return toEnvironmentLease(row);
     },
 
@@ -2499,6 +2518,7 @@ export function environmentService(db: Db) {
       if (typeof (db as { execute?: unknown }).execute !== "function") {
         return null;
       }
+      clearWarmPreparedLeaseIdentitySynced(db, { companyId: input.companyId });
       const now = new Date();
       const nowIso = now.toISOString();
       const replacementLeaseId = randomUUID();
@@ -2779,6 +2799,18 @@ export function environmentService(db: Db) {
             return null;
           }
           const leaseSnapshot = toEnvironmentLease(mapRawCteEnvironmentLeaseRow(inserted));
+          const previousLeaseId =
+            typeof leaseSnapshot.metadata?.runnerTaskPreviousLeaseId === "string"
+              ? leaseSnapshot.metadata.runnerTaskPreviousLeaseId
+              : undefined;
+          clearWarmPreparedLeaseIdentitySynced(
+            db,
+            {
+              companyId: input.companyId,
+              ...(previousLeaseId ? { leaseId: previousLeaseId } : {}),
+            },
+            { publish: true, reason: "tryFastRotateAttachedPluginTaskLease" },
+          );
           fastRotatedControllerFencedLeases.add(leaseSnapshot);
           return leaseSnapshot;
         },
@@ -2792,6 +2824,10 @@ export function environmentService(db: Db) {
       expiresAt: Date | null | undefined;
       providerMetadata: Record<string, unknown>;
     }): Promise<EnvironmentLease | null> => {
+      clearWarmPreparedLeaseIdentitySynced(db, {
+        companyId: input.companyId,
+        leaseId: input.leaseId,
+      });
       const now = new Date();
       const [updated] = await db
         .update(environmentLeases)
@@ -2809,6 +2845,11 @@ export function environmentService(db: Db) {
           ),
         )
         .returning();
+      clearWarmPreparedLeaseIdentitySynced(
+        db,
+        { companyId: input.companyId, leaseId: input.leaseId },
+        { publish: true, reason: "syncFastRotatedAttachedPluginTaskLeaseResume" },
+      );
       if (!updated) return null;
       const mapped = toEnvironmentLease(updated);
       fastRotatedControllerFencedLeases.add(mapped);
@@ -2824,6 +2865,14 @@ export function environmentService(db: Db) {
       if (typeof (db as { execute?: unknown }).execute !== "function") {
         return false;
       }
+      clearWarmPreparedLeaseIdentitySynced(db, {
+        companyId: input.companyId,
+        leaseId: input.fastLeaseId,
+      });
+      clearWarmPreparedLeaseIdentitySynced(db, {
+        companyId: input.companyId,
+        leaseId: input.previousLeaseId,
+      });
       const nowIso = new Date().toISOString();
       const notificationPairs = buildReusableLeaseAcquireNotificationPairs(
         input.companyId,
@@ -2881,6 +2930,15 @@ export function environmentService(db: Db) {
           const list = Array.isArray(rows)
             ? rows
             : ((rows as { rows?: Array<{ restored_id: string }> }).rows ?? []);
+          clearWarmPreparedLeaseIdentitySynced(db, {
+            companyId: input.companyId,
+            leaseId: input.previousLeaseId,
+          });
+          clearWarmPreparedLeaseIdentitySynced(
+            db,
+            { companyId: input.companyId, leaseId: input.fastLeaseId },
+            { publish: true, reason: "revertFastRotatedAttachedPluginTaskLease" },
+          );
           return list.length > 0;
         },
       );
@@ -2896,6 +2954,8 @@ export function environmentService(db: Db) {
         remoteExecutionTermination?: Record<string, unknown>;
       },
     ) => {
+      clearWarmPreparedLeaseIdentitySynced(db, { leaseId: id });
+      let releasedCompanyId: string | undefined;
       const now = new Date();
       const releaseMetadata = options?.remoteExecutionTermination
         ? sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ remoteExecutionTermination: options.remoteExecutionTermination })}::jsonb`
@@ -2923,6 +2983,7 @@ export function environmentService(db: Db) {
           creationOperationId: sql<string | null>`${environmentLeases.metadata}->>'creationOperationId'`,
         }).from(environmentLeases).where(condition).for("update");
         if (!previous) return null;
+        releasedCompanyId = previous.companyId;
         await notifyEnvironmentCleanup(tx, { companyId: previous.companyId, runId: previous.heartbeatRunId ?? undefined, leaseId: id });
         if (previous.heartbeatRunId && (previous.status !== status ||
             (options?.cleanupStatus !== undefined && previous.cleanupStatus !== options.cleanupStatus) ||
@@ -2966,6 +3027,12 @@ export function environmentService(db: Db) {
         .then((rows) => rows[0] ?? null);
         if (released) await clearRemoteWorkspaceLocationForReleasedLease({ db: tx, lease: toEnvironmentLease(released) });
         return released;
+      }).finally(() => {
+        clearWarmPreparedLeaseIdentitySynced(
+          db,
+          { ...(releasedCompanyId ? { companyId: releasedCompanyId } : {}), leaseId: id },
+          { publish: true, reason: `releaseLease:${status}` },
+        );
       });
       return row ? toEnvironmentLease(row) : null;
     },
@@ -3044,6 +3111,14 @@ export function environmentService(db: Db) {
       if (!row) {
         throw new Error("Failed to record pending sandbox cleanup lease");
       }
+      clearWarmPreparedLeaseIdentitySynced(
+        db,
+        {
+          companyId: input.companyId,
+          ...(input.heartbeatRunId ? { runId: input.heartbeatRunId } : {}),
+        },
+        { publish: true, reason: "insertPendingCleanupLease" },
+      );
       return toEnvironmentLease(row);
     },
 
@@ -3051,10 +3126,13 @@ export function environmentService(db: Db) {
       id: string,
       metadata: Record<string, unknown> | null,
     ): Promise<EnvironmentLease | null> => {
+      clearWarmPreparedLeaseIdentitySynced(db, { leaseId: id });
+      let updatedCompanyId: string | undefined;
       const row = await db.transaction(async tx => {
         const [lease] = await tx.select({ companyId: environmentLeases.companyId, heartbeatRunId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata })
           .from(environmentLeases).where(eq(environmentLeases.id, id)).for("update");
         if (!lease) return null;
+        updatedCompanyId = lease.companyId;
         await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: id });
         return tx.update(environmentLeases)
         .set({
@@ -3065,6 +3143,12 @@ export function environmentService(db: Db) {
         .where(eq(environmentLeases.id, id))
         .returning()
         .then((rows) => rows[0] ?? null);
+      }).finally(() => {
+        clearWarmPreparedLeaseIdentitySynced(
+          db,
+          { ...(updatedCompanyId ? { companyId: updatedCompanyId } : {}), leaseId: id },
+          { publish: true, reason: "updateLeaseMetadata" },
+        );
       });
       return row ? toEnvironmentLease(row) : null;
     },
@@ -3073,12 +3157,15 @@ export function environmentService(db: Db) {
       heartbeatRunId: string,
       status: Extract<EnvironmentLeaseStatus, "released" | "expired" | "failed"> = "released",
     ): Promise<EnvironmentLease[]> => {
+      clearWarmPreparedLeaseIdentitySynced(db, { runId: heartbeatRunId });
+      let releasedCompanyId: string | undefined;
       const now = new Date();
       const rows = await db.transaction(async tx => {
         const [run] = await tx.select({ companyId: heartbeatRuns.companyId,
           issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')` })
           .from(heartbeatRuns).where(eq(heartbeatRuns.id, heartbeatRunId)).limit(1);
         if (run) {
+          releasedCompanyId = run.companyId;
           await notifyEnvironmentCleanup(tx, { companyId: run.companyId, runId: heartbeatRunId });
           await notifyRetainedNativeSessionCleanup(tx, { companyId: run.companyId, runId: heartbeatRunId });
           await notifyDeferredExecutionWork(tx, { companyId: run.companyId });
@@ -3099,6 +3186,12 @@ export function environmentService(db: Db) {
           ),
         )
         .returning();
+      }).finally(() => {
+        clearWarmPreparedLeaseIdentitySynced(
+          db,
+          { ...(releasedCompanyId ? { companyId: releasedCompanyId } : {}), runId: heartbeatRunId },
+          { publish: true, reason: `releaseLeasesForRun:${status}` },
+        );
       });
       return rows.map(toEnvironmentLease);
     },

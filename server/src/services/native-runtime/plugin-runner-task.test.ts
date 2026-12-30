@@ -12,7 +12,9 @@ import type { RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-ru
 import { QUALIFIED_ACPX_PROFILES, runnerLaunchPreparationDigest, runnerLaunchRunDigest, type RunnerProcessLaunchSpec } from "../../vendor/paperclip-runner/index.js";
 import { buildPluginTaskOperationError, readPluginTaskError } from "../plugin-task-error.js";
 import {
+  PROJECT_AUTH_MAX_ATTEMPTS,
   createPluginRunnerTaskOwner,
+  projectAuthRetryBackoffMs,
   verifyPluginRunnerTaskReattachment,
 } from "./plugin-runner-task.js";
 import { retireResumedPluginRunnerTask } from "./plugin-runner-task-retirement.js";
@@ -3624,6 +3626,57 @@ describe("plugin runner task error cause preservation", () => {
       }
     });
 
+    it("keeps retrying while the Launcher answers 409 for its whole 20s mount refresh, then adopts the Runner", async () => {
+      const recordedDelays: number[] = [];
+      let clock = 1_000_000;
+      const refreshEndsAt = clock + 20_000;
+      const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+      timerDelays.capture = recordedDelays;
+      timerDelays.onDelay = ms => {
+        clock += ms;
+      };
+      try {
+        const { task } = provider();
+        const perform = task.getMockImplementation()!;
+        let attempts = 0;
+        task.mockImplementation(async op => {
+          if (op.kind === "check_project_auth") {
+            attempts += 1;
+            clock += 1_300;
+            if (clock < refreshEndsAt) throw retryableCheckAuthError();
+          }
+          return perform(op);
+        });
+        const owner = createPluginRunnerTaskOwner({
+          taskId: "task",
+          task,
+          projectIds: ["project-retained"],
+          harness: "antigravity",
+          projectAuthCheckVersion: 1,
+          adoptIdentity: requirements.identity,
+        });
+
+        await expect(
+          owner.driver.authorizeRunnerAdoption!("retained-configuration", requirements.identity),
+        ).resolves.toBeUndefined();
+        expect(clock).toBeGreaterThanOrEqual(refreshEndsAt);
+        expect(attempts).toBeGreaterThan(3);
+        expect(recordedDelays).toEqual(
+          Array.from({ length: attempts - 1 }, (_, attempt) => projectAuthRetryBackoffMs(attempt)),
+        );
+      } finally {
+        now.mockRestore();
+        timerDelays.onDelay = null;
+        timerDelays.capture = null;
+      }
+    });
+
+    it("spreads the default check_project_auth backoff across the Launcher's 20s mount refresh", () => {
+      const delays = Array.from({ length: PROJECT_AUTH_MAX_ATTEMPTS - 1 }, (_, attempt) => projectAuthRetryBackoffMs(attempt));
+      expect(delays.reduce((total, next) => total + next, 0)).toBeGreaterThanOrEqual(20_000);
+      expect(delays.reduce((total, next) => total + next, 0)).toBeLessThan(45_000);
+    });
+
     it("retries transient retryable worker_exception during prepareLaunch check_project_auth", async () => {
       const { task } = provider();
       const perform = task.getMockImplementation()!;
@@ -3741,7 +3794,7 @@ describe("plugin runner task error cause preservation", () => {
       expect(attempts).toBe(1);
     });
 
-    it("stops after bounded attempt exhaustion (3 attempts) on persistent retryable check_project_auth failures", async () => {
+    it("stops after bounded attempt exhaustion on persistent retryable check_project_auth failures", async () => {
       const { task } = provider();
       const perform = task.getMockImplementation()!;
       let attempts = 0;
@@ -3765,7 +3818,7 @@ describe("plugin runner task error cause preservation", () => {
       await expect(
         owner.driver.authorizeRunnerAdoption!("retained-configuration", requirements.identity),
       ).rejects.toThrow("Plugin-provided Runner execution operation unavailable");
-      expect(attempts).toBe(3);
+      expect(attempts).toBe(PROJECT_AUTH_MAX_ATTEMPTS);
     });
 
     it("does not retry once the 45s retry window is exceeded (e.g. a 60s rpc_timeout)", async () => {

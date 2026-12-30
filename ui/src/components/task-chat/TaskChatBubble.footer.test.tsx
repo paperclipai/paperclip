@@ -98,6 +98,7 @@ describe("TaskChatBubble hover-revealed right-aligned footer", () => {
     expect(children).toHaveLength(2);
     expect(children[0]?.textContent).toBe("1h ago");
     expect(children[1]?.getAttribute("data-testid")).toBe("task-chat-bubble-actions");
+    expect(children[1]?.querySelector('[data-testid="task-chat-copy-link"]')).not.toBeNull();
   });
 
   it("places own-message timestamp next to action tools on the right and hides both until hover/focus/open", () => {
@@ -130,6 +131,7 @@ describe("TaskChatBubble hover-revealed right-aligned footer", () => {
     const children = Array.from(footer?.children ?? []);
     expect(children[0]?.textContent).toBe("2m ago");
     expect(children[1]?.querySelector('[data-testid="task-chat-bubble-actions"]')).not.toBeNull();
+    expect(children[1]?.querySelector('[data-testid="task-chat-copy-link"]')).not.toBeNull();
   });
 
   it("right-aligns and hover-reveals actionless message timestamps while keeping optimistic status always visible", () => {

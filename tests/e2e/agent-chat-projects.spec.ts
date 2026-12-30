@@ -113,7 +113,10 @@ for (const direct of [false, true])
         .click();
       await expect(page).toHaveURL(/\/projects\/[^/]+$/);
       await page
-        .getByRole("link", { name: "Project settings", exact: true })
+        .getByRole("button", { name: "More actions for Browser repositories", exact: true })
+        .click();
+      await page
+        .getByRole("menuitem", { name: "Project settings", exact: true })
         .click();
       await page
         .getByRole("link", { name: "Context", exact: true })

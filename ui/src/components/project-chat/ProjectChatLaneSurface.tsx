@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Agent, Issue, MinichatPageContextPayload } from "@paperclipai/shared";
 import { projectsApi } from "@/api/projects";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import type { TaskPanelPeekTarget } from "@/context/TaskPanelPeekContext";
 import { useAgentPrewarm } from "@/hooks/useAgentPrewarm";
 import { startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { isColdIssueChat } from "@/lib/issueDetailCache";
@@ -40,6 +41,7 @@ export interface ProjectChatLaneSurfaceProps {
   onTakePage: (agentId: string) => void;
   onFocusComposer: () => void;
   onIssue: (agentId: string, issueId: string | null) => void;
+  onRegisterTaskPeek: (agentId: string, open: ((target: TaskPanelPeekTarget) => void) | null) => void;
   select: ProjectChatRecipient["select"];
   registerComposer: (value: ProjectChatRecipientValue, handle: RefObject<ProjectChatComposerHandle>) => () => void;
   flush: (value: ProjectChatRecipientValue, sent: boolean) => void;
@@ -47,7 +49,7 @@ export interface ProjectChatLaneSurfaceProps {
 
 export const ProjectChatLaneSurface = memo(function ProjectChatLaneSurface({
   feed, shell, companyId, projectId, userId, agent, agents, draftKey, enabled, active, docked, dockReady, ownsPage,
-  pageContext, onTakePage, onFocusComposer, onIssue, select, registerComposer, flush,
+  pageContext, onTakePage, onFocusComposer, onIssue, onRegisterTaskPeek, select, registerComposer, flush,
 }: ProjectChatLaneSurfaceProps) {
   const client = useQueryClient();
   const agentId = agent.id;
@@ -117,6 +119,10 @@ export const ProjectChatLaneSurface = memo(function ProjectChatLaneSurface({
   }, [issue, agentId, companyId, client, userId, projectId]);
 
   const takePage = useCallback(() => onTakePage(agentId), [onTakePage, agentId]);
+  const registerTaskPeek = useCallback(
+    (open: ((target: TaskPanelPeekTarget) => void) | null) => onRegisterTaskPeek(agentId, open),
+    [onRegisterTaskPeek, agentId],
+  );
   const conversation = useMemo(() => ({
     agent,
     issue,
@@ -129,7 +135,8 @@ export const ProjectChatLaneSurface = memo(function ProjectChatLaneSurface({
     ownsPage,
     onTakePage: takePage,
     onFocusComposer,
-  }), [agent, issue, userId, ensureIssue, projectId, pageContext, value, ownsPage, takePage, onFocusComposer]);
+    onRegisterTaskPeek: registerTaskPeek,
+  }), [agent, issue, userId, ensureIssue, projectId, pageContext, value, ownsPage, takePage, onFocusComposer, registerTaskPeek]);
 
   const recipient = useMemo<ProjectChatRecipient>(() => ({
     value,

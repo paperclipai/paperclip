@@ -3202,6 +3202,7 @@ export { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "./retired
 
 export * from "./slack-tools.js";
 export * from "./microsoft-teams-tools.js";
+export * from "./telegram-tools.js";
 
 export { MEMORY_CONNECTOR_IDS, isMemoryConnectorId, type MemoryConnectorId } from "./memory-connectors.js";
 export * from "./connection-routing.js";
@@ -3387,3 +3388,4 @@ export {
 export { connectionGrantMemberSubjectTypeSchema } from "./validators/tool-access.js";
 
 export * from "./chat-coordination.js";
+export * from "./discord-tools.js";

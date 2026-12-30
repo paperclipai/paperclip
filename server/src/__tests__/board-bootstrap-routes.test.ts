@@ -41,6 +41,7 @@ describeEmbeddedPostgres("authenticated board bootstrap", () => {
       userId,
       coordinatorWorkspaceEnabled: true,
       timeZone: null,
+      submitWithModEnter: null,
       updatedAt: null,
     });
     const parsedBootstrap = readBoardBootstrap(first.body.boardBootstrap, userId);
@@ -50,6 +51,7 @@ describeEmbeddedPostgres("authenticated board bootstrap", () => {
       userId,
       coordinatorWorkspaceEnabled: true,
       timeZone: null,
+      submitWithModEnter: null,
       updatedAt: null,
     });
     expect(first.headers["cache-control"]).toBe("private, no-store");

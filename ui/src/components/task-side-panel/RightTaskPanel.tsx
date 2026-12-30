@@ -1,7 +1,4 @@
 import {
-  Fragment,
-  lazy,
-  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -11,23 +8,11 @@ import {
   type ReactNode,
 } from "react";
 import type { Issue } from "@paperclipai/shared";
-import {
-  ArrowLeft,
-  ArrowUpRight,
-  Box,
-  ChevronRight,
-  FolderOpen,
-  Lightbulb,
-  ListTree,
-  SlidersHorizontal,
-} from "lucide-react";
 import { IssueProperties } from "@/components/IssueProperties";
 import { IssuePropertiesArtifactsTab } from "@/components/issue-properties/IssuePropertiesArtifactsTab";
 import { IssuePropertiesPlansTab } from "@/components/issue-properties/IssuePropertiesPlansTab";
 import { useScrollbarWhileScrolling } from "@/components/side-panel";
 import { TaskDetailSubtasksPanel } from "@/components/task-detail/TaskDetailRelationsPanel";
-import { Button } from "@/components/ui/button";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { WorkspaceFileBrowser } from "@/components/WorkspaceFileBrowser";
 import { useOptionalCompany } from "@/context/CompanyContext";
 import { FileViewerProvider, type EmbeddedFileViewerHandler } from "@/context/FileViewerContext";
@@ -41,10 +26,13 @@ import { applyCompanyPrefix, extractCompanyPrefixFromPath } from "@/lib/company-
 import { buildDocumentAnnotationHash, parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { documentDisplayTitle } from "@/lib/issue-artifacts";
 import { resolveIssueDocumentDeepLink, sameIssueDocumentHash } from "@/lib/issue-document-deep-link";
-import { createIssueDetailPath, withIssueDetailHeaderSeed } from "@/lib/issueDetailBreadcrumb";
-import { Link, useLocation } from "@/lib/router";
+import { createIssueDetailPath } from "@/lib/issueDetailBreadcrumb";
+import { useLocation } from "@/lib/router";
+import { allocateRightTaskHashKey } from "@/lib/task-side-panel-state";
 import { cn } from "@/lib/utils";
 import { PluginSlotMount } from "@/plugins/slots";
+import { EmbeddedTaskSlot } from "./EmbeddedTaskSlot";
+import { RightTaskPanelHeader, type QuickSubViewKind } from "./RightTaskPanelHeader";
 import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
 import { TaskBrowserPanel } from "./TaskBrowserPanel";
 import { TaskDocumentPanel } from "./TaskDocumentPanel";
@@ -57,20 +45,16 @@ import {
   popRightTaskStackOne,
   popRightTaskStackTo,
   pushRightTaskView,
-  rightTaskBreadcrumbLabel,
-  type EmbeddedTaskPanelHost,
   type EmbeddedTaskSubPanelContext,
   type RightTaskStackEntry,
   type RightTaskSubView,
 } from "./right-task-types";
 
-const LazyTaskDetailSurface = lazy(() =>
-  import("@/pages/IssueDetail").then((module) => ({ default: module.TaskDetailSurface })),
-);
-
 export interface RightTaskPanelProps {
   taskRef: string;
   initialTitle?: string | null;
+  initialHash?: string | null;
+  initialHashKey?: number;
   /** Optional externally managed stack so switching side-panel tabs preserves drill-down state. */
   initialStack?: RightTaskStackEntry[];
   onStackChange?: (stack: RightTaskStackEntry[]) => void;
@@ -124,72 +108,6 @@ function subViewContentMode(view: RightTaskSubView): "padded" | "prose" | "full-
   }
 }
 
-function EmbeddedTaskSlot({
-  taskRef,
-  active,
-  activePluginPanelId,
-  onOpenPanelView,
-  onClosePluginPanel,
-  onTaskHidden,
-  onSubPanelContextChange,
-  opensTasksOnClick,
-}: {
-  taskRef: string;
-  active: boolean;
-  activePluginPanelId: string | null;
-  onOpenPanelView: (ownerTaskRef: string, view: RightTaskSubView) => void;
-  onClosePluginPanel: (ownerTaskRef: string, panelId: string) => void;
-  onTaskHidden: (taskRef: string) => void;
-  onSubPanelContextChange: (taskRef: string, context: EmbeddedTaskSubPanelContext | null) => void;
-  opensTasksOnClick: boolean;
-}) {
-  const handleOpen = useCallback(
-    (view: RightTaskSubView) => onOpenPanelView(taskRef, view),
-    [onOpenPanelView, taskRef],
-  );
-  const handleClosePlugin = useCallback(
-    (panelId: string) => onClosePluginPanel(taskRef, panelId),
-    [onClosePluginPanel, taskRef],
-  );
-  const handleTaskHidden = useCallback(
-    () => onTaskHidden(taskRef),
-    [onTaskHidden, taskRef],
-  );
-  const handleContext = useCallback(
-    (ctx: EmbeddedTaskSubPanelContext | null) => onSubPanelContextChange(taskRef, ctx),
-    [onSubPanelContextChange, taskRef],
-  );
-  const embeddedPanel = useMemo<EmbeddedTaskPanelHost>(
-    () => ({
-      taskRef,
-      onOpenPanelView: handleOpen,
-      onSubPanelContextChange: handleContext,
-      activePluginPanelId,
-      onClosePluginPanel: handleClosePlugin,
-      onTaskHidden: handleTaskHidden,
-      opensTasksOnClick,
-    }),
-    [taskRef, handleOpen, handleContext, activePluginPanelId, handleClosePlugin, handleTaskHidden, opensTasksOnClick],
-  );
-
-  return (
-    <div
-      data-right-task-surface={taskRef}
-      hidden={!active}
-      aria-hidden={!active || undefined}
-      inert={!active}
-      className={cn(
-        "flex h-full min-h-0 flex-col px-4 pb-4 pt-0 md:px-6 md:pb-6",
-        !active && "hidden",
-      )}
-    >
-      <Suspense fallback={<p role="status" className="py-6 text-sm text-muted-foreground">Loading task…</p>}>
-        <LazyTaskDetailSurface embeddedPanel={embeddedPanel} />
-      </Suspense>
-    </div>
-  );
-}
-
 /**
  * Renders an interactive task in the right side panel using
  * the real TaskDetailSurface (matching the center pane's header, conversation,
@@ -199,6 +117,8 @@ function EmbeddedTaskSlot({
 export function RightTaskPanel({
   taskRef,
   initialTitle = null,
+  initialHash = null,
+  initialHashKey = 0,
   initialStack,
   onStackChange,
   centerTaskRefs = [],
@@ -208,8 +128,41 @@ export function RightTaskPanel({
 }: RightTaskPanelProps) {
   const handleScroll = useScrollbarWhileScrolling();
   const [stack, setStack] = useState<RightTaskStackEntry[]>(() =>
-    initialStack && initialStack.length > 0 ? initialStack : createRightTaskStack(taskRef, initialTitle),
+    initialStack && initialStack.length > 0
+      ? initialStack
+      : createRightTaskStack(taskRef, initialTitle, initialHash, initialHashKey || (initialHash ? 1 : 0)),
   );
+  const appliedInitialHashRef = useRef<{ hash: string | null; key: number }>({
+    hash: initialHash ?? null,
+    key: initialHashKey,
+  });
+  useEffect(() => {
+    const nextHash = initialHash ?? null;
+    if (
+      appliedInitialHashRef.current.hash === nextHash &&
+      appliedInitialHashRef.current.key === initialHashKey
+    ) {
+      return;
+    }
+    appliedInitialHashRef.current = { hash: nextHash, key: initialHashKey };
+    if (!nextHash) return;
+    setStack((previous) => {
+      const root = previous[0];
+      if (!root || root.view.kind !== "task") {
+        return createRightTaskStack(taskRef, initialTitle, nextHash, initialHashKey || 1);
+      }
+      return [{
+        ...root,
+        view: {
+          ...root.view,
+          hash: nextHash,
+          hashKey: initialHashKey > 0 ? initialHashKey : Math.max(1, (root.view.hashKey ?? 0) + 1),
+          handledDocumentHashKey: undefined,
+          handledAttachmentHashKey: undefined,
+        },
+      }];
+    });
+  }, [initialHash, initialHashKey, initialTitle, taskRef]);
   const [contextsByTaskRef, setContextsByTaskRef] = useState<Map<string, EmbeddedTaskSubPanelContext>>(() => new Map());
   const stackRef = useRef(stack);
   stackRef.current = stack;
@@ -264,6 +217,50 @@ export function RightTaskPanel({
     },
     [],
   );
+
+  const handleDocumentHashHandled = useCallback((ownerTaskRef: string, hashKey: number) => {
+    setStack((previous) => {
+      let changed = false;
+      const next = previous.map((entry) => {
+        if (
+          entry.view.kind === "task" &&
+          entry.view.taskRef === ownerTaskRef &&
+          (entry.view.hashKey ?? 0) === hashKey &&
+          entry.view.handledDocumentHashKey !== hashKey
+        ) {
+          changed = true;
+          return {
+            ...entry,
+            view: { ...entry.view, handledDocumentHashKey: hashKey },
+          };
+        }
+        return entry;
+      });
+      return changed ? next : previous;
+    });
+  }, []);
+
+  const handleAttachmentHashHandled = useCallback((ownerTaskRef: string, hashKey: number) => {
+    setStack((previous) => {
+      let changed = false;
+      const next = previous.map((entry) => {
+        if (
+          entry.view.kind === "task" &&
+          entry.view.taskRef === ownerTaskRef &&
+          (entry.view.hashKey ?? 0) === hashKey &&
+          entry.view.handledAttachmentHashKey !== hashKey
+        ) {
+          changed = true;
+          return {
+            ...entry,
+            view: { ...entry.view, handledAttachmentHashKey: hashKey },
+          };
+        }
+        return entry;
+      });
+      return changed ? next : previous;
+    });
+  }, []);
 
   const handleClosePluginPanel = useCallback((ownerTaskRef: string, panelId: string) => {
     setStack((previous) => {
@@ -436,21 +433,19 @@ export function RightTaskPanel({
     [stack],
   );
 
-  const isDrilled = stack.length > 1;
   const topIsTask = topEntry.view.kind === "task";
-  const previousEntry = isDrilled ? stack[stack.length - 2]! : null;
-  const ancestorCount = (parentCrumb ? 1 : 0) + (stack.length - 1);
-  const hasTrail = ancestorCount > 0;
-  const hasMultiStepTrail = ancestorCount > 1;
-  const previousLabel = previousEntry
-    ? rightTaskBreadcrumbLabel(previousEntry, resolvedIssuesByRef)
-    : parentCrumb?.label ?? "";
 
   const subViewTaskPeek = useMemo<TaskPanelPeek>(() => {
     const activeAliases = knownTaskAliases.get(activeOwner.taskRef) ?? [activeOwner.taskRef];
     return {
       open: (target: TaskPanelPeekTarget) => {
-        pushView(activeOwner.taskRef, { kind: "task", taskRef: target.taskRef, title: target.title });
+        const hashKey = target.hash ? allocateRightTaskHashKey() : undefined;
+        pushView(activeOwner.taskRef, {
+          kind: "task",
+          taskRef: target.taskRef,
+          title: target.title,
+          ...(target.hash ? { hash: target.hash, hashKey } : {}),
+        });
       },
       isOpen: (ref: string) =>
         stack.some((entry) => entry.view.kind === "task" && (
@@ -462,7 +457,7 @@ export function RightTaskPanel({
   }, [activeOwner.taskRef, centerTaskRefs, knownTaskAliases, opensTasksOnClick, pushView, stack]);
 
   const openQuickSubView = useCallback(
-    (kind: "properties" | "subtasks" | "artifacts" | "plan" | "files") => {
+    (kind: QuickSubViewKind) => {
       if (kind === "properties") {
         pushView(activeOwner.taskRef, { kind: "properties", label: "Properties" });
       } else if (kind === "subtasks") {
@@ -485,24 +480,6 @@ export function RightTaskPanel({
     },
     [activeOwner.taskRef, activeTaskCtx?.planDocument, activeTaskCtx?.tasksTab, pushView],
   );
-
-  const taskSubPanelActions = useMemo(() => {
-    const subtaskCount = activeTaskCtx?.tasksTab?.count ?? activeTaskCtx?.childIssues.length ?? 0;
-    const hasPlan = Boolean(activeTaskCtx?.planDocument);
-    const hasFiles = Boolean(activeTaskCtx?.fileTabsEnabled);
-    return [
-      { id: "properties" as const, label: "Properties", icon: <SlidersHorizontal className="size-3.5" aria-hidden /> },
-      {
-        id: "subtasks" as const,
-        label: activeTaskCtx?.tasksTab ? "Tasks" : "Subtasks",
-        count: subtaskCount > 0 ? subtaskCount : undefined,
-        icon: <ListTree className="size-3.5" aria-hidden />,
-      },
-      { id: "artifacts" as const, label: "Artifacts", icon: <Box className="size-3.5" aria-hidden /> },
-      ...(hasPlan ? [{ id: "plan" as const, label: "Plan", icon: <Lightbulb className="size-3.5" aria-hidden /> }] : []),
-      ...(hasFiles ? [{ id: "files" as const, label: "Files", icon: <FolderOpen className="size-3.5" aria-hidden /> }] : []),
-    ];
-  }, [activeTaskCtx]);
 
   let subViewNode: ReactNode = null;
   if (!topIsTask) {
@@ -750,180 +727,17 @@ export function RightTaskPanel({
       data-right-task-ref={activeOwner.taskRef}
       className="flex h-full min-h-0 flex-col bg-background"
     >
-      <header
-        data-testid="right-task-topbar"
-        className="@container flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-4 md:px-6"
-      >
-        {hasTrail ? (
-          <div className="flex min-w-0 flex-1 items-center gap-1">
-            {hasMultiStepTrail ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
-                aria-label={`Back to ${previousLabel}`}
-                title={`Back to ${previousLabel}`}
-                onClick={popOne}
-              >
-                <ArrowLeft className="size-3.5" aria-hidden />
-              </Button>
-            ) : null}
-            <nav
-              aria-label="Right panel breadcrumb"
-              data-testid="right-task-breadcrumb"
-              className="-mx-1 flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-1 py-1 text-xs [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-            >
-              {parentCrumb ? (
-                hasMultiStepTrail ? (
-                  <button
-                    type="button"
-                    onClick={parentCrumb.onSelect}
-                    className="shrink-0 rounded px-1 py-0.5 text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    {parentCrumb.label}
-                  </button>
-                ) : (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    className="h-7 shrink-0 gap-1.5 px-1.5 text-xs font-normal text-muted-foreground hover:text-foreground"
-                    aria-label={`Back to ${parentCrumb.label}`}
-                    title={`Back to ${parentCrumb.label}`}
-                    onClick={parentCrumb.onSelect}
-                  >
-                    <ArrowLeft className="size-3.5 shrink-0" aria-hidden />
-                    <span>{parentCrumb.label}</span>
-                  </Button>
-                )
-              ) : null}
-              {stack.map((entry, index) => {
-                const label = rightTaskBreadcrumbLabel(entry, resolvedIssuesByRef);
-                const isLast = index === stack.length - 1;
-                const isTaskCrumb = entry.view.kind === "task";
-                const isCombinedSingleBack = !hasMultiStepTrail && !parentCrumb && index === 0;
-                return (
-                  <Fragment key={entry.id}>
-                    {index > 0 || parentCrumb ? (
-                      <ChevronRight className="size-3 shrink-0 text-muted-foreground/70" aria-hidden />
-                    ) : null}
-                    {isLast ? (
-                      <span
-                        aria-current="page"
-                        title={label}
-                        className={cn(
-                          "truncate px-1 font-medium text-foreground",
-                          isTaskCrumb ? "shrink-0 font-mono" : "min-w-0",
-                        )}
-                      >
-                        {label}
-                      </span>
-                    ) : isCombinedSingleBack ? (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="xs"
-                        className={cn(
-                          "h-7 max-w-44 shrink-0 gap-1.5 px-1.5 text-xs font-normal text-muted-foreground hover:text-foreground",
-                          isTaskCrumb && "font-mono",
-                        )}
-                        aria-label={`Back to ${label}`}
-                        title={`Back to ${label}`}
-                        onClick={() => popTo(index)}
-                      >
-                        <ArrowLeft className="size-3.5 shrink-0" aria-hidden />
-                        <span className="truncate">{label}</span>
-                      </Button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => popTo(index)}
-                        title={label}
-                        className={cn(
-                          "max-w-36 shrink-0 truncate rounded px-1 py-0.5 text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                          isTaskCrumb && "font-mono",
-                        )}
-                      >
-                        {label}
-                      </button>
-                    )}
-                  </Fragment>
-                );
-              })}
-            </nav>
-          </div>
-        ) : (
-          <div
-            role="toolbar"
-            aria-label="Task panel views"
-            className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-          >
-            {taskSubPanelActions.map((action) => (
-              <Tooltip key={action.id}>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    className="shrink-0 gap-1 px-1.5 text-xs text-muted-foreground hover:text-foreground"
-                    onClick={() => openQuickSubView(action.id)}
-                  >
-                    {action.icon}
-                    <span className="sr-only @xl:not-sr-only">{action.label}</span>
-                    {action.count !== undefined ? (
-                      <span className="tabular-nums text-muted-foreground/80">{action.count}</span>
-                    ) : null}
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom" sideOffset={4}>
-                  {action.count !== undefined ? `${action.label} (${action.count})` : action.label}
-                </TooltipContent>
-              </Tooltip>
-            ))}
-          </div>
-        )}
-
-        <div className="flex shrink-0 items-center gap-1">
-          {hasTrail && topIsTask ? (
-            <div className="flex items-center gap-0.5" role="toolbar" aria-label="Task panel views">
-              {taskSubPanelActions.map((action) => (
-                <Tooltip key={action.id}>
-                  <TooltipTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      className="size-7 text-muted-foreground hover:text-foreground"
-                      aria-label={action.label}
-                      onClick={() => openQuickSubView(action.id)}
-                    >
-                      {action.icon}
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom" sideOffset={4}>{action.label}</TooltipContent>
-                </Tooltip>
-              ))}
-            </div>
-          ) : null}
-          <Button
-            asChild
-            variant="outline"
-            size="xs"
-            className="shrink-0 gap-1"
-            data-testid="right-task-open-full"
-          >
-            <Link
-              to={createIssueDetailPath(openTaskPathId)}
-              state={activeTaskIssue ? withIssueDetailHeaderSeed(null, activeTaskIssue) : undefined}
-              disableIssueQuicklook
-            >
-              <span className="sr-only @lg:not-sr-only">Open task</span>
-              <ArrowUpRight className="size-3.5" aria-hidden />
-            </Link>
-          </Button>
-        </div>
-      </header>
+      <RightTaskPanelHeader
+        stack={stack}
+        activeOwnerIndex={activeOwner.index}
+        resolvedIssuesByRef={resolvedIssuesByRef}
+        parentCrumb={parentCrumb}
+        activeTaskCtx={activeTaskCtx}
+        openTaskPathId={openTaskPathId}
+        onPopOne={popOne}
+        onPopTo={popTo}
+        onOpenQuickSubView={openQuickSubView}
+      />
 
       <div className="relative min-h-0 flex-1 overflow-hidden">
         {taskEntries.map((entry) => {
@@ -936,9 +750,21 @@ export function RightTaskPanel({
             <EmbeddedTaskSlot
               key={entry.id}
               taskRef={entry.view.taskRef}
+              targetHash={entry.view.hash ?? null}
+              targetHashKey={entry.view.hashKey ?? 0}
+              documentHashHandled={
+                entry.view.handledDocumentHashKey !== undefined &&
+                entry.view.handledDocumentHashKey === (entry.view.hashKey ?? 0)
+              }
+              attachmentHashHandled={
+                entry.view.handledAttachmentHashKey !== undefined &&
+                entry.view.handledAttachmentHashKey === (entry.view.hashKey ?? 0)
+              }
               active={isActiveSurface}
               activePluginPanelId={activePluginPanelId}
               onOpenPanelView={pushView}
+              onDocumentHashHandled={handleDocumentHashHandled}
+              onAttachmentHashHandled={handleAttachmentHashHandled}
               onClosePluginPanel={handleClosePluginPanel}
               onTaskHidden={handleTaskHidden}
               onSubPanelContextChange={handleSubPanelContextChange}
