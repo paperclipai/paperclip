@@ -705,6 +705,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         );
       const latestRequest = latestComment?.body;
       if (
+        executionContinuation?.objectiveSource?.kind !== "description" &&
         latestRequest &&
         !requests.some(
           (request) => request === latestRequest.trim(),

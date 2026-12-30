@@ -4215,6 +4215,13 @@
       "when": 1798651116886,
       "tag": "0603_gray_strong_guy",
       "breakpoints": true
+    },
+    {
+      "idx": 604,
+      "version": "7",
+      "when": 1798654501061,
+      "tag": "0604_yielding_grandmaster",
+      "breakpoints": true
     }
   ]
 }

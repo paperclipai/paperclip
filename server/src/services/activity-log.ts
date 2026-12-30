@@ -6,6 +6,7 @@ import { parentRows, writeOwnedWithParentLocks, type ParentRow } from "./parent-
 import type { ActivityPublication } from "../types/activity-publication.js";
 export type { ActivityPublication } from "../types/activity-publication.js";
 import { randomUUID } from "node:crypto";
+import { issueDescriptionRevision } from "./issue-description-revision.js";
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 
@@ -300,6 +301,20 @@ function buildActivityLogRow(
   receipt?: { id: string },
 ) {
   const { input, redactedDetails, responsibleUserId } = prepared;
+  let details = redactedDetails;
+  if (details && input.entityType === "issue" && input.action === "issue.updated" && input.actorType === "user") {
+    const previous = input.details?._previous;
+    const description = input.details?.description;
+    if (previous && typeof previous === "object" && "description" in previous) {
+      const changes = input.details?.changes;
+      const change = changes && typeof changes === "object" && "description" in changes ? changes.description : null;
+      const confirmed = change !== null && typeof change === "object" && "updated" in change && change.updated === true;
+      const revision = typeof description === "string" && (confirmed || description !== previous.description)
+        ? issueDescriptionRevision(input.companyId, input.entityId, description)
+        : null;
+      details = { ...details, _descriptionRevision: revision };
+    }
+  }
   return {
     ...(receipt ? { id: receipt.id } : {}),
     companyId: input.companyId,
@@ -311,7 +326,7 @@ function buildActivityLogRow(
     agentId: input.agentId ?? null,
     runId: input.runId ?? null,
     responsibleUserId,
-    details: redactedDetails,
+    details,
   };
 }
 
