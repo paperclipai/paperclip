@@ -259,6 +259,7 @@ export const nativeSessionCleanupBlock = runner.nativeSessionCleanupBlock;
 export const onNativeSessionCleanupSettled = runner.onNativeSessionCleanupSettled;
 export const onNativeSessionCleanupQuarantined = runner.onNativeSessionCleanupQuarantined;
 
+export const exitedRunnerLineageStopped = runner.exitedRunnerLineageStopped;
 export const probeAcpxClaudeInstallation = runner.probeAcpxClaudeInstallation;
 export const probeAcpxGrokInstallation = runner.probeAcpxGrokInstallation;
 export const probeAcpxPiInstallation = runner.probeAcpxPiInstallation;
@@ -280,6 +281,7 @@ export const BUNDLED_REMOTE_RUNNER_IDENTITY_MISMATCH = runner.BUNDLED_REMOTE_RUN
 
 export const externalOperationDigest = runner.externalOperationDigest;
 export const digestPaperclipSemanticContent = runner.digestPaperclipSemanticContent;
+export const redactPaperclipSemanticValue = runner.redactPaperclipSemanticValue;
 export const CONFIGURED_ENVIRONMENT_KEYS = runner.CONFIGURED_ENVIRONMENT_KEYS;
 export const GENERATED_RUNTIME_ENVIRONMENT_KEYS = runner.GENERATED_RUNTIME_ENVIRONMENT_KEYS;
 export const configuredEnvironmentProjection = runner.configuredEnvironmentProjection;

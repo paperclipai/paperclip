@@ -3,6 +3,7 @@ import { companies, type Db } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { updateWorkspacePreferenceSchema } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { validate } from "../middleware/validate.js";
 import { workspacePreferenceService } from "../services/workspace-preferences.js";
 import { assertBoard, hasCompanyAccess } from "./authz.js";
@@ -29,7 +30,10 @@ export function workspacePreferenceRoutes(db: Db) {
       && !req.actor.memberships?.some(member => member.companyId === companyId && member.status === "active")) {
       throw forbidden("User does not have active company access");
     }
-    if (!await db.query.companies.findFirst({ where: eq(companies.id, companyId) })) throw notFound("Company not found");
+    // Read-only existence check: replay it when a pooled socket drops (for example `write EPIPE`).
+    const company = await retryIdempotentDatabaseOperation(() =>
+      db.query.companies.findFirst({ where: eq(companies.id, companyId), columns: { id: true } }));
+    if (!company) throw notFound("Company not found");
     res.json(await svc.set(companyId, req.actor.userId!, {
       coordinatorWorkspaceEnabled: req.body.coordinatorWorkspaceEnabled,
       timeZone: req.body.timeZone,

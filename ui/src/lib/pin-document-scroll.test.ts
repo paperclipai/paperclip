@@ -47,6 +47,22 @@ describe("pinDocumentScrollToZero", () => {
     cleanup();
   });
 
+  it("does not read the page position when a scroll area inside the page scrolls", () => {
+    const cleanup = pinDocumentScrollToZero();
+    const scroller = document.createElement("div");
+    document.body.append(scroller);
+    const reads = vi.spyOn(document.documentElement, "scrollTop", "get");
+
+    scroller.dispatchEvent(new Event("scroll"));
+    expect(reads).not.toHaveBeenCalled();
+    document.dispatchEvent(new Event("scroll"));
+    expect(reads).toHaveBeenCalled();
+
+    reads.mockRestore();
+    scroller.remove();
+    cleanup();
+  });
+
   it("registers the listener in capture phase and NOT passive so the reset runs before paint", () => {
     const addSpy = vi.spyOn(window, "addEventListener");
 

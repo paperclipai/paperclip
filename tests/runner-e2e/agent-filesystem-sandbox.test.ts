@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -85,9 +85,31 @@ describe("agent filesystem sandbox selection", () => {
   });
 
   it("keeps a sandboxed attempt's root out of the shared temporary directory", () => {
-    const parent = agentTemporaryParent(true);
-    if (process.platform === "linux") expect(parent).toBe(realpathSync("/var/tmp"));
-    expect(agentTemporaryParent(false)).toBe(realpathSync(os.tmpdir()));
+    const shared = realpathSync(os.tmpdir());
+    const checkout = path.join(shared, "checkouts", "paperclip");
+    expect(agentTemporaryParent(true, checkout)).toBe(realpathSync("/var/tmp"));
+    expect(agentTemporaryParent(false, checkout)).toBe(shared);
+  });
+
+  it("keeps /var/tmp usable by placing the root in the highest writable directory above the hidden checkout", () => {
+    const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), "agent-temporary-parent-")));
+    const locked = path.join(base, "locked");
+    try {
+      const home = path.join(locked, "runner");
+      const shared = path.join(base, "tmp");
+      const checkout = path.join(home, "_work", "paperclip", "paperclip");
+      mkdirSync(checkout, { recursive: true });
+      mkdirSync(path.join(shared, "nested", "paperclip"), { recursive: true });
+      chmodSync(locked, 0o555);
+      chmodSync(base, 0o555);
+      if (process.getuid?.() !== 0) expect(agentTemporaryParent(true, checkout, shared)).toBe(home);
+      expect(agentTemporaryParent(false, checkout, shared)).toBe(shared);
+      expect(agentTemporaryParent(true, path.join(shared, "nested", "paperclip"), shared)).toBe(realpathSync("/var/tmp"));
+    } finally {
+      chmodSync(base, 0o755);
+      chmodSync(locked, 0o755);
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 
   it("never hides the agent's own state or the checkout root, and only warns outside CI", () => {

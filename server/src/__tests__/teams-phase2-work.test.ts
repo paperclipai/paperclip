@@ -552,7 +552,7 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
     ).rejects.toThrow(/standard-trust agents/i);
   });
 
-  it("returns 404 to non-members (including company admins without breakGlass), leaks zero records in SQL queries, and audits breakGlass", async () => {
+  it("returns 404 to non-members (including company admins and elevated Cloud owners), leaks zero records in SQL queries, and denies ?breakGlass=true", async () => {
     const company = await seedCompany();
     const teamLeadId = await seedHuman(company.id, "operator");
     const outsiderId = await seedHuman(company.id, "operator");
@@ -682,32 +682,49 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
       expect(visibleIssueIds, `${label} issueReadSqlCondition`).not.toContain(teamIssue!.id);
     }
 
-    // --- Audited ?breakGlass=true ---
-    // Non-admin gets 403
+    // --- ?breakGlass=true does NOT bypass privacy for outsiders or company admins ---
     const outsiderApp = createPhase2App(db, outsiderActor);
-    expect((await request(outsiderApp).get(`/api/projects/${teamProj.id}?breakGlass=true`)).status).toBe(403);
+    expect((await request(outsiderApp).get(`/api/projects/${teamProj.id}?breakGlass=true`)).status).toBe(404);
     expect(
       (await request(outsiderApp).get(`/api/companies/${company.id}/folders/${teamFolder.id}?breakGlass=true`)).status,
-    ).toBe(403);
+    ).toBe(404);
 
-    // Company admin gets 200 AND audited activity log entry
     const adminApp = createPhase2App(db, adminActor);
-    expect((await request(adminApp).get(`/api/projects/${teamProj.id}?breakGlass=true`)).status).toBe(200);
+    expect((await request(adminApp).get(`/api/projects/${teamProj.id}?breakGlass=true`)).status).toBe(404);
     expect(
       (await request(adminApp).get(`/api/companies/${company.id}/record-databases/${teamDb.id}?breakGlass=true`)).status,
-    ).toBe(200);
+    ).toBe(404);
     expect(
       (await request(adminApp).get(`/api/companies/${company.id}/folders/${teamFolder.id}?breakGlass=true`)).status,
-    ).toBe(200);
+    ).toBe(404);
     expect(
-      await docsSvc.getStandaloneDocumentById(company.id, teamDoc.id, adminActor, { breakGlass: true }),
-    ).not.toBeNull();
+      await docsSvc.getStandaloneDocumentById(company.id, teamDoc.id, adminActor),
+    ).toBeNull();
+
+    // Elevated Cloud owner (source: "cloud_tenant", isInstanceAdmin: true) is also denied private folders & docs
+    const cloudOwnerActor: AuthorizationActor = {
+      type: "board",
+      userId: adminActor.userId,
+      companyIds: [company.id],
+      source: "cloud_tenant",
+      isInstanceAdmin: true,
+    };
+    const cloudOwnerApp = createPhase2App(db, cloudOwnerActor);
+    expect(
+      (await request(cloudOwnerApp).get(`/api/companies/${company.id}/folders/${teamFolder.id}`)).status,
+    ).toBe(404);
+    expect(
+      (await request(cloudOwnerApp).get(`/api/companies/${company.id}/folders/${teamFolder.id}?breakGlass=true`)).status,
+    ).toBe(404);
+    expect(
+      await docsSvc.getStandaloneDocumentById(company.id, teamDoc.id, cloudOwnerActor),
+    ).toBeNull();
 
     const breakGlassLogs = await db
       .select()
       .from(activityLog)
       .where(and(eq(activityLog.companyId, company.id), eq(activityLog.action, "team.break_glass_read")));
-    expect(breakGlassLogs.length).toBeGreaterThanOrEqual(4);
+    expect(breakGlassLogs).toHaveLength(0);
 
     // --- Team Grants on Channels (policy hook enforced) ---
     const peerTeam = await teamsSvc.createTeam(

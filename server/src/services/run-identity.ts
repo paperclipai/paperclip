@@ -16,16 +16,42 @@ import { boundRunIssueId, boundRunIssueIdSql, runTaskContextColumn } from "./run
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
+import { tryInitializeRunIdentityFast } from "./run-identity-fastpath.js";
+
+export type PreloadedOperatorWakeupRequest = Pick<
+  typeof agentWakeupRequests.$inferSelect,
+  | "id"
+  | "companyId"
+  | "agentId"
+  | "runId"
+  | "idempotencyKey"
+  | "requestedByActorType"
+  | "requestedByActorId"
+  | "payload"
+>;
 
 /** Resolve an explicit click from persisted receipts, never caller context or message authors. */
 export async function explicitOperatorRunIdentity(
   executor: Pick<Db, "select">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot" | "wakeupRequestId">,
+  options?: {
+    preloadedWakeupRequest?: PreloadedOperatorWakeupRequest | null;
+  },
 ) {
-  const [request] = run.wakeupRequestId ? await executor.select().from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId),
-    eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.runId, run.id),
-  )) : [];
+  const [request] = !run.wakeupRequestId
+    ? []
+    : options && "preloadedWakeupRequest" in options
+      ? (options.preloadedWakeupRequest &&
+          options.preloadedWakeupRequest.id === run.wakeupRequestId &&
+          options.preloadedWakeupRequest.companyId === run.companyId &&
+          options.preloadedWakeupRequest.agentId === run.agentId &&
+          options.preloadedWakeupRequest.runId === run.id
+          ? [options.preloadedWakeupRequest]
+          : [])
+      : await executor.select().from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId),
+          eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.runId, run.id),
+        ));
   if (request?.payload?.manualUserWake === true) {
     if (request.requestedByActorType !== "user" || !request.requestedByActorId) {
       throw forbidden("Manual wake requires an authenticated user");
@@ -274,6 +300,9 @@ export async function initializeRunIdentity(
     cause: string;
   },
 ) {
+  const fastResult = await tryInitializeRunIdentityFast(db, input);
+  if (fastResult) return fastResult;
+
   return db.transaction(async (tx) => {
     await lockIdentityTask(tx, input.companyId, input.runId);
     const [run] = await tx
@@ -510,7 +539,9 @@ export async function prepareSteeredIdentity(
     eq(issueThreadInteractions.issueId, input.issueId),
     inArray(issueThreadInteractions.status, ["accepted", "answered", "rejected"]),
   )) : [];
-  const responsibleUserId = interaction?.resolvedByUserId ?? comment?.authorUserId;
+  const agentAuthorUserId = comment?.authorAgentId && comment.onBehalfOfUserId && comment.onBehalfOfUserId === run?.responsibleUserId
+    ? comment.onBehalfOfUserId : null;
+  const responsibleUserId = interaction?.resolvedByUserId ?? comment?.authorUserId ?? agentAuthorUserId;
   if (!run || !responsibleUserId)
     throw forbidden("Steering requires an authenticated message author");
   if (

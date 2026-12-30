@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import multer from "multer";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { activityLog } from "@paperclipai/db";
 import type { StorageService } from "../storage/types.js";
 import {
@@ -33,6 +33,7 @@ import {
   removeProjectContextFolder,
   removeProjectContextItem,
 } from "../services/project-context.js";
+import { requireDeletionApproval } from "../services/agent-deletion-approval.js";
 import { projectToolContext } from "../services/project-tool-context.js";
 import { museExternalAgents, withExternalExecutionAdmission } from "../modules/external-agents/index.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
@@ -42,7 +43,7 @@ import { normalizeProjectRepositoryUrl, resolveProjectRepositorySelection } from
 import { toolAccessService } from "../services/tool-access.js";
 import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
-import { agents, authUsers, companyMemberships, instanceUserRoles, issues, projectAccessMembers, teamMembers, teams } from "@paperclipai/db";
+import { agents, authUsers, companyMemberships, instanceUserRoles, issues, projectAccessMembers, projectContextItems, teamMembers, teams } from "@paperclipai/db";
 import {
   autoUnassignLowTrustAssignees,
   findPrivateSubtreeIssueIdsForProjects,
@@ -63,21 +64,29 @@ import {
   matchWorkspaceRuntimeServiceToCommand,
   normalizeProjectUrlKey,
   updateProjectSchema,
+  projectChatTimelineQuerySchema,
+  createProjectChatMessageSchema,
   updateProjectWorkspaceSchema,
   workspaceRuntimeControlTargetSchema,
 } from "@paperclipai/shared";
-import type { WorkspaceRuntimeDesiredState, WorkspaceRuntimeServiceStateMap } from "@paperclipai/shared";
+import type { ProjectChatTask, ProjectChatTaskPage, WorkspaceRuntimeDesiredState, WorkspaceRuntimeServiceStateMap } from "@paperclipai/shared";
+import { issueReadSqlCondition } from "../services/authorization.js";
+import { loadTaskGroups } from "../services/task-groups.js";
+import { getConversationByAgentRefWithReadState, withConversationReadState } from "../services/agent-chat-read-state.js";
+import { issueService } from "../services/issues.js";
+import { listProjectChatTimeline, postProjectChatMessage, type ProjectChatCursor } from "../services/project-chat.js";
 import { trackProjectCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { accessService, projectService, logActivity, teamService, workspaceOperationService } from "../services/index.js";
 import { assetService } from "../services/assets.js";
-import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../services/team-break-glass.js";
-import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
+import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { assertManagedSandboxAllowsHostWorkspaceCommand, assertManagedSandboxAllowsHostWorkspaceFolder } from "../services/managed-sandbox-host-floor.js";
-import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
+import { assertBoard, assertBoardOrAgent, assertCompanyAccess, boardAccessRequired, getAccessibleResource, getActorInfo } from "./authz.js";
 import { assertStandardTrustAgent, isStandardTrustRequest } from "./agent-person-authz.js";
+import { canActorReadPrivateAgent, isDirectSubordinateAgent } from "../services/agent-privacy.js";
+import { resolveActorResponsibleUserIds } from "../services/authorization-read-scope.js";
 import { ensureProjectAccessMember } from "../services/projects.js";
 import {
   buildWorkspaceRuntimeDesiredStatePatch,
@@ -98,6 +107,18 @@ import { secretService } from "../services/secrets.js";
 
 const WORKSPACE_CONTROL_OUTPUT_MAX_CHARS = 256 * 1024;
 const SHARED_WORKSPACE_STOP_AND_RESTART_ACTIONS = new Set(["stop", "restart"]);
+
+function parseProjectChatCursor(raw: string): ProjectChatCursor {
+  try {
+    const value = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+    if (typeof value?.at !== "string" || !Number.isFinite(Date.parse(value.at)) || !z.uuid().safeParse(value?.id).success) {
+      throw new Error();
+    }
+    return { at: value.at, id: value.id };
+  } catch {
+    throw badRequest("Invalid project chat cursor");
+  }
+}
 
 export function projectRoutes(db: Db, storage?: StorageService) {
   const router = Router();
@@ -218,19 +239,6 @@ export function projectRoutes(db: Db, storage?: StorageService) {
       resource: { type: "project", companyId: project.companyId, projectId: project.id },
     });
     if (decision.allowed) return true;
-    if (
-      (req.method === "GET" || req.method === "HEAD") &&
-      isBreakGlassRequested(req.query as Record<string, unknown>)
-    ) {
-      await authorizeAndAuditTeamBreakGlass(db, {
-        companyId: project.companyId,
-        teamId: project.ownerTeamId ?? null,
-        actor: req.actor,
-        resourceType: "project",
-        resourceId: project.id,
-      });
-      return true;
-    }
     res.status(404).json({ error: "Project not found" });
     return false;
   }
@@ -254,34 +262,92 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     return false;
   }
 
-  async function assertCanManageProjectPrivacy(req: Request, res: Response, project: {
-    companyId: string; privacyOwnerUserId?: string | null; personalOwnerUserId?: string | null; ownerTeamId?: string | null;
-  }) {
-    const actor = req.actor;
-    if (actor.type === "board" && actor.userId) {
-      if (actor.source === "local_implicit" || actor.isInstanceAdmin) return true;
-      if (actor.userId === project.privacyOwnerUserId || actor.userId === project.personalOwnerUserId) return true;
-      const instanceAdmin = actor.source !== "cloud_tenant"
-        && !actor.ignoreInstanceAdmin
-        && actor.isInstanceAdmin !== false
-        && await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
-        .where(and(eq(instanceUserRoles.userId, actor.userId), eq(instanceUserRoles.role, "instance_admin"))).limit(1).then(rows => rows.length > 0);
-      if (instanceAdmin) return true;
-      const membership = await db.select({ role: companyMemberships.membershipRole }).from(companyMemberships)
-        .where(and(eq(companyMemberships.companyId, project.companyId), eq(companyMemberships.principalType, "user"),
-          eq(companyMemberships.principalId, actor.userId), eq(companyMemberships.status, "active"))).limit(1);
-      if (["owner", "admin"].includes(membership[0]?.role ?? "")) return true;
-      if (project.ownerTeamId) {
-        const teamLead = await db.select({ id: teamMembers.id }).from(teamMembers)
-          .where(and(
+  async function canUserManageProjectPrivacy(
+    userId: string,
+    project: {
+      companyId: string;
+      privacyOwnerUserId?: string | null;
+      personalOwnerUserId?: string | null;
+      ownerTeamId?: string | null;
+    },
+    options?: { ignoreInstanceAdmin?: boolean; source?: string },
+  ): Promise<boolean> {
+    if (userId === project.privacyOwnerUserId || userId === project.personalOwnerUserId) return true;
+    const instanceAdmin =
+      options?.source !== "cloud_tenant" &&
+      !options?.ignoreInstanceAdmin &&
+      (await db
+        .select({ id: instanceUserRoles.id })
+        .from(instanceUserRoles)
+        .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
+        .limit(1)
+        .then((rows) => rows.length > 0));
+    if (instanceAdmin) return true;
+    const membership = await db
+      .select({ role: companyMemberships.membershipRole })
+      .from(companyMemberships)
+      .where(
+        and(
+          eq(companyMemberships.companyId, project.companyId),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, userId),
+          eq(companyMemberships.status, "active"),
+        ),
+      )
+      .limit(1);
+    if (["owner", "admin"].includes(membership[0]?.role ?? "")) return true;
+    if (project.ownerTeamId) {
+      const teamLead = await db
+        .select({ id: teamMembers.id })
+        .from(teamMembers)
+        .where(
+          and(
             eq(teamMembers.companyId, project.companyId),
             eq(teamMembers.teamId, project.ownerTeamId),
             eq(teamMembers.subjectType, "user"),
-            eq(teamMembers.subjectId, actor.userId),
+            eq(teamMembers.subjectId, userId),
             eq(teamMembers.role, "lead"),
-          ))
-          .limit(1);
-        if (teamLead.length > 0) return true;
+          ),
+        )
+        .limit(1);
+      if (teamLead.length > 0) return true;
+    }
+    return false;
+  }
+
+  async function assertCanManageProjectPrivacy(
+    req: Request,
+    res: Response,
+    project: {
+      companyId: string;
+      privacyOwnerUserId?: string | null;
+      personalOwnerUserId?: string | null;
+      ownerTeamId?: string | null;
+    },
+    options?: { allowSubordinateAgentDelegation?: boolean },
+  ) {
+    const actor = req.actor;
+    if (actor.type === "board" && actor.userId) {
+      if (actor.source === "local_implicit" || actor.isInstanceAdmin) return true;
+      if (
+        await canUserManageProjectPrivacy(actor.userId, project, {
+          ignoreInstanceAdmin: actor.ignoreInstanceAdmin || actor.isInstanceAdmin === false,
+          source: actor.source,
+        })
+      ) {
+        return true;
+      }
+    } else if (options?.allowSubordinateAgentDelegation && actor.type === "agent" && actor.agentId) {
+      const responsibleUserIds = resolveActorResponsibleUserIds(actor);
+      if (responsibleUserIds.length > 0) {
+        const checks = await Promise.all(
+          responsibleUserIds.map((userId) =>
+            canUserManageProjectPrivacy(userId, project, {
+              ignoreInstanceAdmin: actor.ignoreInstanceAdmin,
+            }),
+          ),
+        );
+        if (checks.every(Boolean)) return true;
       }
     }
     res.status(403).json({ error: "Only the project privacy owner, team lead, or an administrator can change project access" });
@@ -497,7 +563,6 @@ export function projectRoutes(db: Db, storage?: StorageService) {
         }),
       ]);
       const bypassesProjectPrivacy =
-        boardReadDecision.reason === "allow_instance_admin" ||
         boardReadDecision.reason === "allow_local_board";
       if (boardReadDecision.allowed) {
         const projectsNeedingPerProjectCheck = listedProjects.filter(
@@ -559,6 +624,161 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     if (!(await assertProjectReadAllowed(req, res, project))) return;
     const summary = await externalObjectsSvc.getProjectSummary(project.id);
     res.json(summary);
+  });
+
+  async function getProjectChatAccess(req: Request, res: Response) {
+    assertBoard(req);
+    const userId = req.actor.userId;
+    if (!userId) throw forbidden("User context required");
+    const project = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Project not found");
+    if (!project || !(await assertProjectReadAllowed(req, res, project))) return null;
+    return { project, userId };
+  }
+
+  async function resolveProjectChat(req: Request, res: Response) {
+    const chat = await getProjectChatAccess(req, res);
+    if (!chat) return null;
+    const resolved = await getConversationByAgentRefWithReadState(db, {
+      companyId: chat.project.companyId,
+      userId: chat.userId,
+      agentRef: req.params.agentRef as string,
+      readCondition: await issueReadSqlCondition(db, req.actor),
+      projectId: chat.project.id,
+    });
+    if (resolved.status === "ambiguous") throw conflict("Agent reference is ambiguous");
+    if (resolved.status === "not_found") throw notFound("Agent not found");
+    if (resolved.conversation && !resolved.readable) throw notFound("Agent not found");
+    return { ...chat, resolved };
+  }
+
+  router.get("/projects/:id/chats/:agentRef", async (req, res) => {
+    const chat = await resolveProjectChat(req, res);
+    if (chat) res.json(chat.resolved.conversation);
+  });
+
+  router.post("/projects/:id/chats/:agentRef", async (req, res) => {
+    const chat = await resolveProjectChat(req, res);
+    if (!chat) return;
+    const { project, userId, resolved } = chat;
+    const [agent] = await db.select({
+      id: agents.id, companyId: agents.companyId, visibility: agents.visibility,
+      privacyOwnerUserId: agents.privacyOwnerUserId, ownerTeamId: agents.ownerTeamId, createdByUserId: agents.createdByUserId,
+    }).from(agents).where(and(eq(agents.id, resolved.agent.id), eq(agents.companyId, project.companyId)));
+    if (!agent || !(await canActorReadPrivateAgent(db, req.actor, agent))) throw notFound("Agent not found");
+    if (resolved.conversation) {
+      res.json(resolved.conversation);
+      return;
+    }
+    if (project.archivedAt) throw conflict("This project is archived. Restore it to continue the chat.");
+    const issue = await issueService(db).create(project.companyId, {
+      title: `Chat with ${resolved.agent.name}`, generateConversationTitle: true, assigneeAgentId: agent.id,
+      conversationAgentId: agent.id, conversationUserId: userId, conversationProjectId: project.id, projectId: project.id,
+      conversationState: "waiting", status: "in_review", createdByUserId: userId,
+    });
+    await logActivity(db, { companyId: project.companyId, actorType: "user", actorId: userId,
+      action: "issue.conversation_opened", entityType: "issue", entityId: issue.id,
+      details: { agentId: agent.id, conversationProjectId: project.id } });
+    res.json((await withConversationReadState(db, project.companyId, userId, [issue]))[0]);
+  });
+
+  router.get("/projects/:id/chat-timeline", async (req, res) => {
+    const chat = await getProjectChatAccess(req, res);
+    if (!chat) return;
+    const query = projectChatTimelineQuerySchema.safeParse(req.query);
+    if (!query.success) throw badRequest("Invalid project chat timeline filters");
+    const cursor = query.data.cursor ? parseProjectChatCursor(query.data.cursor) : null;
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json(await listProjectChatTimeline(db, {
+      companyId: chat.project.companyId, projectId: chat.project.id, actor: req.actor, cursor, limit: query.data.limit,
+    }));
+  });
+
+  router.post("/projects/:id/chat-messages", validate(createProjectChatMessageSchema), async (req, res) => {
+    const chat = await getProjectChatAccess(req, res);
+    if (!chat) return;
+    res.status(201).json(await postProjectChatMessage(db, {
+      companyId: chat.project.companyId, projectId: chat.project.id, userId: chat.userId, ...req.body,
+    }));
+  });
+
+  router.get("/projects/:id/chat-tasks", async (req, res) => {
+    assertBoard(req);
+    if (!req.actor.userId) throw forbidden("User context required");
+    const id = req.params.id as string;
+    const project = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
+    if (!project) return;
+    if (!(await assertProjectReadAllowed(req, res, project))) return;
+    const query = z.object({
+      companyId: z.string().uuid().optional(),
+      cursor: z.string().max(1000).optional(),
+      limit: z.coerce.number().int().min(1).max(100).optional(),
+      q: z.string().max(200).optional(),
+    }).strict().safeParse(req.query);
+    if (!query.success) throw badRequest("Invalid project chat task filters");
+    if (query.data.companyId && query.data.companyId !== project.companyId) {
+      res.status(404).json({ error: "Project not found" });
+      return;
+    }
+    const cursor = query.data.cursor ? parseProjectChatCursor(query.data.cursor) : null;
+    const readable = await issueReadSqlCondition(db, req.actor);
+    const limit = query.data.limit ?? 50;
+    const trimmedSearch = query.data.q?.trim() ?? "";
+    const escapedSearch = trimmedSearch.replace(/[\\%_]/g, "\\$&");
+    const searchCondition = trimmedSearch
+      ? sql`(${issues.title} ILIKE ${`%${escapedSearch}%`} ESCAPE '\\' OR coalesce(${issues.identifier}, '') ILIKE ${`%${escapedSearch}%`} ESCAPE '\\')`
+      : undefined;
+    const rows = await db
+      .select({
+        issueId: issues.id,
+        identifier: issues.identifier,
+        title: issues.title,
+        status: issues.status,
+        assigneeAgentId: issues.assigneeAgentId,
+        createdAt: issues.createdAt,
+        updatedAt: issues.updatedAt,
+        updatedAtCursor: sql<string>`${issues.updatedAt}::text`,
+      })
+      .from(issues)
+      .where(and(
+        eq(issues.companyId, project.companyId),
+        eq(issues.projectId, project.id),
+        isNull(issues.conversationAgentId),
+        isNull(issues.hiddenAt),
+        readable,
+        searchCondition,
+        cursor
+          ? sql`(${issues.updatedAt}, ${issues.id}) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)`
+          : undefined,
+      ))
+      .orderBy(desc(issues.updatedAt), desc(issues.id))
+      .limit(limit + 1);
+    const page = rows.slice(0, limit);
+    const last = page.at(-1);
+    const taskIds = page.map((row) => row.issueId);
+    const groups = await loadTaskGroups(db, {
+      companyId: project.companyId,
+      taskIds,
+      viewerUserId: req.actor.userId,
+      readable,
+    });
+    const response: ProjectChatTaskPage = {
+      items: page.map(({ updatedAtCursor: _cursor, ...row }) => ({
+        id: row.issueId,
+        issueId: row.issueId,
+        identifier: row.identifier ?? null,
+        title: row.title,
+        status: row.status as ProjectChatTask["status"],
+        assigneeAgentId: row.assigneeAgentId ?? null,
+        group: groups.get(row.issueId)?.group,
+        groupReason: groups.get(row.issueId)?.reason,
+        createdAt: row.createdAt.toISOString(),
+        updatedAt: row.updatedAt.toISOString(),
+      })),
+      nextCursor: rows.length > limit && last
+        ? Buffer.from(JSON.stringify({ at: last.updatedAtCursor, id: last.issueId })).toString("base64url")
+        : null,
+    };
+    res.json(response);
   });
 
   router.get("/companies/:companyId/project-environments", async (req, res) => {
@@ -926,13 +1146,23 @@ export function projectRoutes(db: Db, storage?: StorageService) {
   });
 
   router.post("/projects/:id/access-members", validate(addProjectAccessMemberSchema), async (req, res) => {
-    assertBoard(req);
+    assertBoardOrAgent(req);
     const id = req.params.id as string;
     const project = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
     if (!project || !(await assertProjectReadAllowed(req, res, project))) return;
-    if (!(await assertCanManageProjectPrivacy(req, res, project))) return;
     const subjectType = req.body.subjectType as "user" | "agent" | "team";
     const subjectId = req.body.subjectId as string;
+    if (req.actor.type === "agent") {
+      await assertAgentCanMutateProjects(req, project.companyId);
+      if (subjectType !== "agent") {
+        throw boardAccessRequired(req);
+      }
+      if (!(await isDirectSubordinateAgent(db, project.companyId, req.actor.agentId, subjectId))) {
+        res.status(403).json({ error: "Agents can only add subordinate agents they manage to a private project" });
+        return;
+      }
+    }
+    if (!(await assertCanManageProjectPrivacy(req, res, project, { allowSubordinateAgentDelegation: req.actor.type === "agent" }))) return;
     const subjectExists = subjectType === "agent"
       ? await db.select({ id: agents.id }).from(agents)
           .where(and(eq(agents.id, subjectId), eq(agents.companyId, project.companyId)))
@@ -1443,6 +1673,10 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
     if (!(await assertProjectWorkspaceWriteAllowed(req, res, existing))) return;
+    await requireDeletionApproval(db, req.actor, async () => {
+      const workspace = (await svc.listWorkspaces(id)).find((candidate) => candidate.id === workspaceId);
+      return workspace ? { companyId: existing.companyId, kind: "project workspace", id: workspace.id, name: workspace.name } : null;
+    });
     const workspace = await svc.removeWorkspace(id, workspaceId);
     if (!workspace) {
       res.status(404).json({ error: "Project workspace not found" });
@@ -1740,6 +1974,10 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
     await assertAgentCanMutateProjects(req, existing.companyId);
 
+    await requireDeletionApproval(db, req.actor, async () => rawFolder.trim()
+      ? { companyId: existing.companyId, kind: "project folder", id: `${existing.id}/${rawFolder.trim()}`, name: rawFolder,
+        details: "The folder and all files in it are deleted. You cannot undo a delete." }
+      : null);
     const removed = await removeProjectContextFolder(db, existing.companyId, existing.id, rawFolder);
     if (!removed) {
       res.status(400).json({ error: "Valid folder name is required" });
@@ -1773,6 +2011,11 @@ export function projectRoutes(db: Db, storage?: StorageService) {
       return;
     }
 
+    await requireDeletionApproval(db, req.actor, async () => {
+      const [item] = await db.select({ id: projectContextItems.id, title: projectContextItems.title }).from(projectContextItems).where(and(
+        eq(projectContextItems.companyId, existing.companyId), eq(projectContextItems.projectId, existing.id), eq(projectContextItems.id, itemId)));
+      return item ? { companyId: existing.companyId, kind: "project item", id: item.id, name: item.title } : null;
+    });
     const deleted = await removeProjectContextItem(db, existing.companyId, existing.id, itemId);
     if (!deleted) {
       res.status(404).json({ error: "Project context item not found" });
@@ -1800,6 +2043,10 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
     await assertAgentCanMutateProjects(req, existing.companyId);
+    const confirmationInteractionId = await requireDeletionApproval(db, req.actor, {
+      companyId: existing.companyId, kind: "project", id: existing.id, name: existing.name,
+      details: "The project and its settings are deleted. You cannot undo a delete; archiving a project can be undone.",
+    });
     const project = await svc.remove(id);
     if (!project) {
       res.status(404).json({ error: "Project not found" });
@@ -1815,6 +2062,7 @@ export function projectRoutes(db: Db, storage?: StorageService) {
       action: "project.deleted",
       entityType: "project",
       entityId: project.id,
+      ...(confirmationInteractionId ? { runId: actor.runId, details: { confirmationInteractionId } } : {}),
     });
 
     res.json(project);

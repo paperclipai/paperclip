@@ -163,4 +163,27 @@ describe("context compaction wakes", () => {
     expect(wakeMustNotJoinActiveRun(comment, compaction, false)).toBe(true);
     expect(wakeMustNotJoinActiveRun(comment, { issueId: "issue-1", wakeCommentId: "comment-2" }, false)).toBe(false);
   });
+
+  it("never lets a wake for one issue join an active run scoped to a different issue", async () => {
+    const { wakeMustNotJoinActiveRun } = await import("./context.js");
+    const runOnIssueA = { issueId: "issue-a", taskId: "issue-a", wakeCommentId: "comment-a" };
+    const wakeForIssueB = { issueId: "issue-b", taskId: "issue-b", wakeReason: "issue_assigned" };
+    expect(wakeMustNotJoinActiveRun(runOnIssueA, wakeForIssueB, false)).toBe(true);
+    expect(
+      wakeMustNotJoinActiveRun(
+        { wakeCommentId: "comment-a" },
+        wakeForIssueB,
+        false,
+        { activeRunIssueId: "issue-a", wakeIssueId: "issue-b" },
+      ),
+    ).toBe(true);
+    expect(
+      wakeMustNotJoinActiveRun(
+        runOnIssueA,
+        { issueId: "issue-a", wakeReason: "issue_assigned" },
+        false,
+        { activeRunIssueId: "issue-a", wakeIssueId: "issue-a" },
+      ),
+    ).toBe(false);
+  });
 });

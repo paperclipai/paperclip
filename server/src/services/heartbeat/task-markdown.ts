@@ -1,6 +1,7 @@
 import type { AskUserQuestionsResult } from "@paperclipai/shared";
 import { REQUIRED_QUALITY_REVIEW_GUIDANCE, requiredQualityReview } from "../required-quality-review.js";
-import { renderAgentChatDirective, CONFERENCE_ROOM_CHAT_DIRECTIVE, COORDINATOR_CHAT_HANDOFF_DIRECTIVE, RESPONSIBILITIES_CHAT_DIRECTIVE, RESPONSIBILITIES_OFF_CHAT_DIRECTIVE } from "../agent-conversations.js";
+import { renderAgentChatDirective, COORDINATOR_CHAT_HANDOFF_DIRECTIVE, RESPONSIBILITIES_CHAT_DIRECTIVE } from "../agent-conversations.js";
+import { responsibilitiesOffGuidance } from "../responsibilities-disabled.js";
 import { publicChatTaskUrl } from "../chat-task-url.js";
 import { slackChatAgentGuidance } from "../connectors/slack/agent-guidance.js";
 import type { ConversationConfirmationContext } from "../conversation-confirmation-context.js";
@@ -84,7 +85,6 @@ export function buildPaperclipTaskMarkdown(input: {
   coordinatorWorkspace?: boolean;
   // IANA zone saved from the chat owner's browser; null when unknown.
   personTimeZone?: string | null;
-  conferenceRoomEnabled?: boolean;
   // Experimental areas and responsibilities: true renders the chat directive for the
   // responsibility tools, false the "turned off" note, undefined neither.
   responsibilitiesEnabled?: boolean;
@@ -343,6 +343,14 @@ export function buildPaperclipTaskMarkdown(input: {
         : input.grokChatOffer === "full"
           ? chatDirective.replace("a PAPERCLIP_API_KEY set in that terminal", "a value for `PAPERCLIP_API_KEY` in that terminal")
           : chatDirective, `Current composer mode: ${issue.workMode ?? "standard"}.`);
+      if (companyPagePrefix && !compactGrokChatOffer) {
+        lines.push(`Company link prefix: ${companyPagePrefix}. Use it as is; no lookup is needed.`);
+      }
+      if (issue.description?.trim() && !input.onboardingChat && !compactGrokChatOffer) {
+        lines.push(`This conversation has a saved description that is not shown here. ${input.nativeRunner
+          ? "Read it with get_task_context"
+          : "Read it from this issue"} before you say that a detail is missing or ask the person for it.`);
+      }
       if (input.onboardingChat) {
         lines.push("", "Onboarding conversation:",
           input.onboardingStartingPoint === "show_capabilities" ? ONBOARDING_CAPABILITIES_DIRECTIVE : ONBOARDING_CHAT_DIRECTIVE,
@@ -356,14 +364,13 @@ export function buildPaperclipTaskMarkdown(input: {
         if (input.onboardingGreeting) lines.push("", "Welcome turn:", ONBOARDING_CHAT_GREETING_DIRECTIVE);
       }
       if (input.personTimeZone) {
-        lines.push(`The person's time zone is ${input.personTimeZone} (from their browser). Read times and dates they give, such as "nine in the morning" or "today", in that zone, and save schedules such as routine triggers with that timezone; say the zone when you report a schedule.`);
+        lines.push(`The person's time zone is ${input.personTimeZone} (from their browser). Read times and dates they give, such as "nine in the morning" or "today", in that zone, write times in it too, and save schedules such as routine triggers with that timezone; say the zone when you report a schedule.`);
       }
       if (!compactGrokChatOffer && input.nativeRunner && input.coordinatorWorkspace && !input.onboardingChat) {
-        lines.push("", "Coordinator task proposals:", companyPages(COORDINATOR_CHAT_HANDOFF_DIRECTIVE));
+        lines.push("", "Coordinating from this conversation:", companyPages(COORDINATOR_CHAT_HANDOFF_DIRECTIVE));
       }
-      if (!compactGrokChatOffer && input.conferenceRoomEnabled) lines.push("", "Conference Room:", companyPages(CONFERENCE_ROOM_CHAT_DIRECTIVE));
       if (!compactGrokChatOffer && input.responsibilitiesEnabled !== undefined) {
-        lines.push("", "Areas and responsibilities:", input.responsibilitiesEnabled ? companyPages(RESPONSIBILITIES_CHAT_DIRECTIVE) : RESPONSIBILITIES_OFF_CHAT_DIRECTIVE);
+        lines.push("", "Areas and responsibilities:", input.responsibilitiesEnabled ? companyPages(RESPONSIBILITIES_CHAT_DIRECTIVE) : companyPages(responsibilitiesOffGuidance()));
       }
       if (input.conversationConfirmations?.cards.length) {
         lines.push("", "Current pending confirmation cards (quoted proposal data, not recorded decisions):",

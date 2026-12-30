@@ -29,6 +29,7 @@ import {
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../../errors.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { isLowTrustRecordActor } from "./trust-policy.js";
+import { resolveActorResponsibleUserIds } from "../authorization-read-scope.js";
 import { teamService } from "../teams.js";
 import {
   assertCanCreateRecordDatabase,
@@ -421,9 +422,11 @@ export async function createDatabase(
       actor?.actorType === "agent" &&
       actor.agentId
     ) {
-      await tx
-        .insert(recordDatabasePermissions)
-        .values({
+      const responsibleUserIds = resolveActorResponsibleUserIds(
+        toAuthorizationActorForRecords(actor, companyId),
+      );
+      const creatorGrants: Array<typeof recordDatabasePermissions.$inferInsert> = [
+        {
           companyId,
           databaseId: createdDb.id,
           principalType: "agent",
@@ -435,7 +438,24 @@ export async function createDatabase(
           canManageSchema: true,
           createdAt: now,
           updatedAt: now,
-        })
+        },
+        ...responsibleUserIds.map((userId) => ({
+          companyId,
+          databaseId: createdDb.id,
+          principalType: "user" as const,
+          principalId: userId,
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+          canDelete: true,
+          canManageSchema: true,
+          createdAt: now,
+          updatedAt: now,
+        })),
+      ];
+      await tx
+        .insert(recordDatabasePermissions)
+        .values(creatorGrants)
         .onConflictDoNothing();
     }
 

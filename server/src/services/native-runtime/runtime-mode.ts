@@ -42,6 +42,7 @@ export type NativeRuntimeResolution =
           | "acpx_runtime"
           | "openai_dot_mcp"
           | "grok_bot_mcp"
+          | "claude_duet_mcp"
           | "muse_external"
           | "cursor_cloud_api";
         protocolVersion: 1;
@@ -95,6 +96,7 @@ export function resolveNativeRuntimeMode(input: {
   museEnabled?: boolean;
   dotEnabled?: boolean;
   grokEnabled?: boolean;
+  duetEnabled?: boolean;
   runtimeConfig: unknown;
   adapterConfig?: unknown;
   agent: { id?: string; companyId?: string; status: string; adapterType: string | null };
@@ -130,6 +132,8 @@ export function resolveNativeRuntimeMode(input: {
     if (input.museEnabled !== true) throw ineligible("paperclip_runner_muse_disabled", "Enable Muse personal-agent connections in experimental settings before assigning new work.");
   } else if (runnerProfile.provider === "openai_dot") {
     if (input.dotEnabled !== true) throw ineligible("paperclip_runner_dot_disabled", "Enable OpenAI Dot in experimental settings before assigning new work.");
+  } else if (runnerProfile.provider === "claude_duet" && (input.duetEnabled !== true || !input.enabled)) {
+    throw ineligible("paperclip_runner_duet_disabled", "Enable Claude Duet and Paperclip Runner in experimental settings before starting new work.");
   } else if (runnerProfile.provider === "grok_bot" && (input.grokEnabled !== true || !input.enabled)) {
     throw ineligible("paperclip_runner_grok_disabled", "Enable Grok Bot before assigning new work.");
   } else if (runnerProfile.provider !== "codex" && runnerProfile.provider !== "opencode" && runnerProfile.provider !== "azure_foundry"
@@ -209,6 +213,7 @@ export function resolveHeartbeatNativeRuntimeMode(input: {
   museEnabled?: boolean;
   dotEnabled?: boolean;
   grokEnabled?: boolean;
+  duetEnabled?: boolean;
   runtimeConfig: unknown;
   adapterConfig?: unknown;
   agent: { id?: string; companyId?: string; status: string; adapterType: string | null };
@@ -244,6 +249,7 @@ export function resolveHeartbeatNativeRuntimeMode(input: {
             ? "azure_foundry_agent_api"
         : driverKind === "muse_external" ? "muse_external"
         : driverKind === "grok_bot_mcp" ? "grok_bot_mcp"
+        : driverKind === "claude_duet_mcp" ? "claude_duet_mcp"
         : driverKind === "openai_dot_mcp" ? "openai_dot_mcp"
         : driverKind === "cursor_cloud_api" ? "cursor_cloud_api"
         : driverKind === "acpx_runtime"

@@ -1,4 +1,5 @@
 import type {
+  AgentUnpricedUsage,
   BudgetIncident,
   BudgetIncidentResolutionInput,
   BudgetOverview,
@@ -25,6 +26,8 @@ function overviewParams(options?: BudgetOverviewOptions): string {
 export const budgetsApi = {
   overview: (companyId: string, options?: BudgetOverviewOptions) =>
     api.get<BudgetOverview>(`/companies/${companyId}/budgets/overview${overviewParams(options)}`, options),
+  agentUnpricedUsage: (companyId: string, agentId: string, options?: RequestOptions) =>
+    api.get<AgentUnpricedUsage>(`/companies/${companyId}/budgets/agents/${encodeURIComponent(agentId)}/unpriced-usage`, options),
   upsertPolicy: (companyId: string, data: BudgetPolicyUpsertInput) =>
     api.post<BudgetPolicySummary>(`/companies/${companyId}/budgets/policies`, data),
   resolveIncident: (companyId: string, incidentId: string, data: BudgetIncidentResolutionInput) =>

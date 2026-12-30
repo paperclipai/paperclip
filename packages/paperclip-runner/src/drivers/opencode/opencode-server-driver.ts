@@ -22,6 +22,7 @@ import { constants as osConstants } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { parseOpenCodeReasoningMode, type OpenCodeReasoningMode } from "./reasoning-mode.js";
+import type { OpenCodeResponsePolicy } from "./response-watch.js";
 import { type UpstreamServed } from "./upstream-served.js";
 import { isOpenCodeContextOverflowError, openCodeProviderFailure } from "./provider-failure.js";
 import {
@@ -128,6 +129,7 @@ import {
   mergeOpenCodeWorkspaceChange,
   openCodeWorkspaceFilesFromPart,
 } from "./workspace-changes.js";
+import { OpenCodeSteeredAnswers } from "./steered-answers.js";
 import { OpenCodeSteeredMessages } from "./steered-messages.js";
 import { isToolCallDeliberation, controlTokenStart, toolCallMarkupNames, toolCallMarkupStart, visibleBeforeModelScaffolding } from "./tool-call-markup.js";
 import {
@@ -267,6 +269,7 @@ export interface OpenCodeServerDriverOptions {
   memoryKillProbe?: OpenCodeMemoryKillProbePaths | false;
   onDiagnostic?: (message: string) => void;
   livenessPolicy?: Partial<OpenCodeTurnLivenessPolicy>;
+  responsePolicy?: Partial<OpenCodeResponsePolicy>;
   fetch?: typeof globalThis.fetch;
   now?: () => Date;
 }
@@ -648,6 +651,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   readonly #messageTurnIds = new Map<string, string>();
   readonly #messageRoles = new Map<string, string>();
   readonly #steeredMessages = new OpenCodeSteeredMessages();
+  readonly #steeredAnswers = new OpenCodeSteeredAnswers();
   #steeredTurnTimer: ReturnType<typeof setTimeout> | undefined;
   #steeredResponseRequested = false;
   readonly #pendingMessageParts = new Map<
@@ -990,6 +994,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#interruptedTurnId = null;
     this.#pendingCompactionId = null;
     this.#steeredMessages.reset();
+    this.#steeredAnswers.reset();
     this.#steeredResponseRequested = false;
     this.#clearSteeredTurnTimer();
     this.#runningNativeToolParts.clear();
@@ -1840,7 +1845,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         return {
           accepted: true,
           feedback,
-          nextAction: "This turn’s first accepted report is final. Follow the feedback and send your final response without further tool calls.",
+          nextAction: "This turn’s first accepted report is final. Follow the feedback. If it tells you to withdraw an outdated request, do that first. Then send your final response without further tool calls.",
         };
       } catch (error) {
         // A rejected semantic call still completes its tool activity item.
@@ -2594,7 +2599,9 @@ class OpenCodeHarnessSession implements HarnessSession {
       // branch again, so its recorded owner never changes.
       if (messageId && role && turnId) this.#messageTurnIds.set(messageId, turnId);
       if (role === "assistant" && !isCompactionSummary && messageId && turnId && !this.#priorTurnMessageIds.has(messageId)) {
-        for (const inputId of this.#steeredMessages.observeResponse(text(info.parentID, text(info.parentId))))
+        const readInputs = this.#steeredMessages.observeResponse(text(info.parentID, text(info.parentId)));
+        this.#steeredAnswers.observeResponse(messageId, readInputs.some((inputId) => inputId !== null), text(info.finish));
+        for (const inputId of readInputs)
           this.#emit("item.started", { kind: "userMessage" }, { turnId, itemId: inputId ?? `${turnId}:input` });
         if (!this.#steeredMessages.unread) this.#clearSteeredTurnTimer();
       }
@@ -3113,6 +3120,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       )
     ) {
       this.#lastNonTerminalToolSourceSeq = this.#sourceSequence;
+      this.#steeredAnswers.observeWork(text(part.messageID, text(part.messageId)));
       // A late part from an earlier turn keeps that turn's id, so it never
       // counts as this turn's work.
       if (turnId === this.#activeTurnId) this.#toolWorkTurnId = turnId;
@@ -3349,7 +3357,8 @@ class OpenCodeHarnessSession implements HarnessSession {
     // and let the accepted semantic summary resolve the durable reply.
     const afterLastWorkTool = (part: { observedSourceSeq: number }) =>
       part.observedSourceSeq > this.#responseBoundary();
-    const eligibleText = this.#completedTextParts.filter(part => afterLastWorkTool(part) && !this.#isOutputLimited(part) && !this.#isReasoningEcho(part));
+    const usableText = this.#completedTextParts.filter(part => !this.#isOutputLimited(part) && !this.#isReasoningEcho(part));
+    const eligibleText = this.#steeredAnswers.newest(usableText.filter(afterLastWorkTool));
     // OpenCode exposes no prose channel, so final selection must use provider
     // structure rather than text length or content. When OpenCode reports the
     // terminal tool part, prefer prose completed afterward in that exact
@@ -3427,9 +3436,11 @@ class OpenCodeHarnessSession implements HarnessSession {
     const pointsBack = selectedText.length <= 120 && !/\]\(|https?:\/\//.test(selectedText)
       && /\b(above|earlier|previous|preceding)\b/i.test(selectedText);
     const preface = !repeatsPreface && (pointsBack || selectedText.length * 2 < prefaceText.length) ? candidatePreface : [];
-    const text = preface.length
+    const text = this.#steeredAnswers.withEarlier(usableText, selected, preface.length
       ? [...preface, selected].map((part) => part.text.trim()).filter(Boolean).join("\n\n")
-      : selected.text;
+      : selected.text,
+    this.#resultTurnId === turnId && this.#result && !isToolCallDeliberation(this.#result.summary)
+      ? { messageId: this.#semanticResultProviderMessageId, text: this.#result.summary } : null);
     this.#emit(
       "item.completed",
       {
@@ -3437,7 +3448,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         channel: "final",
         providerPhase: "final_answer",
         text,
-        item: preface.length ? bounded({ ...selected.item, text }) : selected.item,
+        item: text !== selected.text ? bounded({ ...selected.item, text }) : selected.item,
       },
       { turnId, itemId: selected.partId },
     );
@@ -3627,6 +3638,10 @@ async function startRuntime(input: {
                 providerEnvironment,
                 input.onUpstreamServed,
                 custody?.values ?? [],
+                {
+                  policy: input.options.responsePolicy,
+                  onDiagnostic: (diagnostic) => input.options.onDiagnostic?.(JSON.stringify(diagnostic)),
+                },
               )
               : null;
             cleanup.providerProxy = proxy;

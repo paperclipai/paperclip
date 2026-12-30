@@ -1,52 +1,59 @@
 import { expect, it } from "vitest";
-import { GROK_BOT_AGENT_TOOL_GUIDANCE } from "@paperclipai/shared";
-import { buildGrokRoutinePrompt, GROK_BOT_REFRESH_TOOLS_PROMPT } from "./grok-bot-setup-prompt";
+import { buildGrokAccessPrompt, buildGrokRoutinePrompt, GROK_BOT_REFRESH_TOOLS_PROMPT } from "./grok-bot-setup-prompt";
 
-it("updates the saved routine to use the current offer and completion contract", () => {
+it("acknowledges a scoped wake before reading or working on any offer", () => {
   const prompt = buildGrokRoutinePrompt("binding-fixture", "Grok fixture");
 
-  expect(prompt).toContain('require bindingId "binding-fixture"');
-  expect(prompt).toContain("set includeAssignment to true");
-  expect(prompt).toContain("Stop if offerAvailable is false");
-  expect(prompt).toContain("On older servers");
-  expect(prompt).toContain("compact direct chat offer explicitly supports paperclip_grok_accept_and_reply");
-  expect(prompt).toContain("Otherwise use paperclip_grok_accept before working");
-  expect(prompt).toContain("Use the current assignment’s completionInstructions, even if older routine wording differs.");
-  expect(prompt).not.toContain("then pass that same report to paperclip_grok_finish");
+  expect(prompt).toContain('require schema "paperclip.external_bot_wake.v1" and bindingId "binding-fixture"');
+  expect(prompt).toMatch(/paperclip_grok_ack_wake.*correlationId, bindingId and bindingGeneration.*paperclip_grok_read/s);
+  expect(prompt).toMatch(/"verify", echo challenge and stop.*"authority_revoked", check the inbox.*submit no late results/);
+  expect(prompt).toMatch(/includeAssignment to true.*offerAvailable is false.*only assignmentId.*neither offer field/s);
+  expect(prompt).toMatch(/completionInstructions.*directChatReply.*paperclip_grok_accept_and_reply/s);
 });
 
-it("gives the existing Bot a bounded inbox check and a separate receipt path", () => {
+it("uses inline feedback before falling back to history and checks receipts only when needed", () => {
   const prompt = buildGrokRoutinePrompt("binding-fixture", "Grok fixture");
 
-  expect(prompt).toContain("For a short self-contained reply, check paperclip_grok_inbox once just before reporting.");
-  expect(prompt).toContain("Continue paging only when the page contains 50 items and nextCursor advances.");
-  expect(prompt).toContain("unread follow_up for this assignment");
-  expect(prompt).toContain("poll paperclip_grok_operation_status with the same assignmentId and requestId");
-  expect(prompt).toContain('For kind "authority_revoked", stop Paperclip work');
-  expect(prompt).toContain(`${GROK_BOT_AGENT_TOOL_GUIDANCE}\n\nWhen the accepted receipt for a verified direct chat supplies both feedback and completionInstructions, follow those for a self-contained reply in place of the separate inbox and finish steps.`);
-  expect(prompt).toContain("Use the usual steps above for other work and receipts without both fields.");
+  expect(prompt).toMatch(/inline correction.*missing feedback.*get_task_history once/);
+  expect(prompt).toMatch(/nextCursor.*arguments\.feedbackCursor.*feedbackReceipt.*Remove feedbackCursor/);
+  expect(prompt).toMatch(/paperclip_grok_operation_status only for pending operations or lost responses.*original request IDs/);
+  expect(prompt).toMatch(/leaves feedback checks to you.*paperclip_grok_inbox.*50 items and nextCursor advances/);
 });
 
-it("routes idle requests directly and reserves Runner intake for delegated execution", () => {
-  const prompt = buildGrokRoutinePrompt("binding-fixture", "Grok fixture");
+it("keeps idle task and managed intake guidance in connection setup", () => {
+  const routinePrompt = buildGrokRoutinePrompt("binding-fixture", "Grok fixture");
+  const accessPrompt = buildGrokAccessPrompt("https://example.test/mcp/runner", "Grok fixture");
 
-  expect(prompt).toContain("paperclip_grok_get_task");
-  expect(prompt).toContain("paperclip_grok_create_task");
-  expect(prompt).toContain("paperclip_grok_comment_task");
-  expect(prompt).toContain("paperclip_grok_update_task");
-  expect(prompt).not.toContain("When I ask you to track new work in Paperclip while idle");
-  expect(prompt).toContain("paperclip_grok_request_turn");
+  for (const tool of ["get_task", "create_task", "comment_task", "update_task"]) {
+    expect(accessPrompt).toContain(`paperclip_grok_${tool}`);
+    expect(routinePrompt).not.toContain(`paperclip_grok_${tool}`);
+  }
+  expect(accessPrompt).toMatch(/paperclip_grok_request_turn.*stable UUID.*already assigned.*paperclip_grok_request_work/);
+  expect(accessPrompt).toMatch(/retryAfterMs before each check.*pickupCall unchanged.*receiptOnly: true.*original task and request IDs/);
+  expect(accessPrompt).toContain("Do not send the intake prompt again.");
+  expect(accessPrompt).toMatch(/schema lacks receiptOnly.*paperclip_grok_inbox only for an assignment whose runId exactly matches the receipt's runId/);
+  expect(accessPrompt).toContain("If this fallback is needed and the receipt has no runId, share taskUrl and stop.");
+  expect(accessPrompt).toMatch(/Stop checking when an offer or terminal admission receipt arrives.*Count pickup and inbox checks together.*five checks.*forbid status checks.*share taskUrl.*stop/);
+  expect(accessPrompt).toMatch(/returned offer.*assignment\.id.*Accept only if it is still offered.*this conversation.*without waiting for a routine wake/);
+  expect(routinePrompt).not.toContain("paperclip_grok_request_turn");
+  expect(routinePrompt).not.toContain("paperclip_grok_request_work");
 });
 
 it("checks the saved tools before requesting a single refresh and keeps discovery read-only", () => {
-  const prompt = GROK_BOT_REFRESH_TOOLS_PROMPT;
+  const [discovery, refresh, safety] = GROK_BOT_REFRESH_TOOLS_PROMPT.split("\n\n");
 
-  expect(prompt).toMatch(/paperclip_grok_get_task.*paperclip_grok_create_task.*status.*backlog.*todo.*If any tool or status option is missing or cannot be confirmed.*all installed MCP servers.*RestartMcpServers once/s);
-  expect(prompt).toContain("existing Paperclip connection");
-  expect(prompt).toContain("paperclip_grok_search_tasks");
-  expect(prompt).toContain("paperclip_grok_create_task");
-  expect(prompt).toContain("paperclip_grok_comment_task");
-  expect(prompt).toContain("paperclip_grok_update_task");
-  expect(prompt).toMatch(/Do not call any task tool.*paperclip_grok_request_turn.*assignment.*tool from another app/s);
-  expect(prompt).toContain("use those direct tools by default");
+  for (const tool of ["get_task", "search_tasks", "create_task", "comment_task", "update_task", "request_work"]) {
+    expect(discovery).toContain(`paperclip_grok_${tool}`);
+  }
+  expect(discovery).toContain("existing Paperclip connection");
+  expect(discovery).toContain('paperclip_grok_create_task accepts both "backlog" and "todo" for status');
+  expect(discovery).toContain("paperclip_grok_get_task accepts includeAttachments: true");
+  expect(discovery).toContain("paperclip_grok_request_work accepts receiptOnly: true");
+  expect(refresh).toMatch(/all checks pass.*skip the restart.*missing or cannot be confirmed.*all installed MCP servers/);
+  expect(refresh).toContain("The restart may affect other Bots.");
+  expect(refresh).toMatch(/other work is active on any affected connection or Bot.*cannot confirm the restart scope or that every affected connection and Bot is idle.*stop.*RestartMcpServers once/);
+  expect(refresh.split("Then recheck")[1]).toMatch(/all listed tools.*status options.*includeAttachments: true.*receiptOnly: true.*existing Paperclip connection/);
+  expect(safety).toMatch(/Do not call any task tool.*paperclip_grok_request_turn.*assignment.*tool from another app/);
+  expect(safety).toContain("Do not revoke access, re-pair");
+  expect(safety).toContain("use those direct tools by default");
 });

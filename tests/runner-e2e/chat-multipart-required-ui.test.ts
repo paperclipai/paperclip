@@ -9,7 +9,7 @@ function fixture(options: { advancesMissing?: boolean; missingValidation?: boole
   let page = 0, answered = false, reads = 0, submitted = false, attemptedMissing = false;
   const clicks: string[] = [], answers: Record<string, string> = {};
   const original = { id: "question", companyId: "company", issueId: "source", kind: "ask_user_questions", status: "pending", payload: { questionSet: { questions: [
-    { id: "audience", prompt: "Who is the audience?", required: true }, { id: "tone", prompt: "What tone should we use?", required: true }, { id: "headline", prompt: "What is your custom headline?", required: true },
+    { id: "audience", prompt: "Who is the audience?", required: true }, { id: "tone", prompt: "What tone should we use?", required: true }, { id: "headline", prompt: "What is your custom headline?", answerMode: "text", required: true },
   ] } } };
   const form: any = { isVisible: () => true, getByText: (prompt: string) => ({ isVisible: () => prompt === "This question is required."
     ? attemptedMissing && !options.missingValidation : !options.wrongPrompt && prompt === original.payload.questionSet.questions[page]?.prompt }),
@@ -23,7 +23,7 @@ function fixture(options: { advancesMissing?: boolean; missingValidation?: boole
         else { if (page !== 2 || !answers.headline) throw new Error("Cannot submit incomplete questions"); submitted = true; }
       },
     }),
-    getByTestId: () => ({ isVisible: async () => page === 2, locator: () => ({ first: () => ({ fill: async (value: string) => { answers.headline = value; } }) }) }),
+    getByTestId: () => ({ isVisible: async () => page === 2, locator: () => ({ first: () => ({ waitFor: async () => {}, fill: async (value: string) => { answers.headline = value; } }) }) }),
   };
   const query = "Help me choose the details for the launch page before you build it.";
   const ctx = { observationDeadlineAt: Date.now() + 300_000, scenario: { query }, issue: () => ({ id: "source", conversationState: "waiting" }), refreshIssue: async () => {}, allRuns: async () => [{ id: "native", companyId: "company", agentId: "ceo", contextSnapshot: { issueId: "source", commentId: "human" }, status: "succeeded" }, ...(options.resumesWork && attemptedMissing ? [{ id: "forbidden-continuation", status: "running" }] : [])],

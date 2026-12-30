@@ -4,7 +4,8 @@ import { performance } from "node:perf_hooks";
 import { isSpanContextValid, ROOT_CONTEXT, SpanStatusCode, trace, TraceFlags, type Span } from "@opentelemetry/api";
 
 type Phase = "authenticate" | "resolve" | "call";
-type GrokPhase = "connection" | "admission" | "contact" | "dispatch" | "recheck";
+type GrokPhase = "connection" | "admission" | "contact" | "dispatch" | "recheck"
+  | "short_reply" | "full_reply" | "accept" | "offer";
 type GrokPhaseDurations = Map<GrokPhase, number>;
 const grokPhaseDurations = new AsyncLocalStorage<GrokPhaseDurations>();
 const toolFamilies = new Set([
@@ -12,6 +13,7 @@ const toolFamilies = new Set([
   "get_task", "search_tasks", "list_agents", "list_people", "list_projects", "read_document", "create_task", "comment_task", "update_task",
   "request_turn", "request_work", "progress", "control_ack", "capabilities",
 ]);
+const dotPickupTools = new Set(["paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_accept"]);
 
 function knownToolName(tool: string | undefined) {
   const match = /^paperclip_(grok|dot)_([a-z_]+)$/.exec(tool ?? "");
@@ -42,8 +44,9 @@ export function withAgentMcpSpan<T>(phase: Phase, work: () => Promise<T>, agentI
   if (!process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim()) return work();
   let operation: Promise<T> | undefined;
   const toolName = knownToolName(tool);
+  const authenticatedCall = phase === "call" && Boolean(agentId);
   const grokDurations: GrokPhaseDurations | undefined =
-    phase === "call" && agentId && toolName?.startsWith("paperclip_grok_") ? new Map() : undefined;
+    authenticatedCall && toolName?.startsWith("paperclip_grok_") ? new Map() : undefined;
   const run = (span?: Span) => operation ??= Promise.resolve().then(async () => {
     try {
       return await (grokDurations ? grokPhaseDurations.run(grokDurations, work) : work());
@@ -58,7 +61,9 @@ export function withAgentMcpSpan<T>(phase: Phase, work: () => Promise<T>, agentI
   try {
     const tracer = trace.getTracer("paperclip.agent-mcp");
     const name = `mcp.agent.${phase}`;
-    if (grokDurations && toolName) {
+    // Keep the Dot pickup boundaries visible even when the remote request's
+    // parent was not sampled. The standalone span still uses the root sampler.
+    if (toolName && (grokDurations || (authenticatedCall && dotPickupTools.has(toolName)))) {
       const parent = trace.getActiveSpan()?.spanContext();
       if (parent && isSpanContextValid(parent) && !(parent.traceFlags & TraceFlags.SAMPLED)) {
         const startTime = performance.timeOrigin + performance.now();

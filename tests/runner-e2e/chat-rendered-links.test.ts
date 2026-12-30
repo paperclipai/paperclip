@@ -237,6 +237,14 @@ describe("only links that open a served app page or API route count", () => {
     for (const href of ["/RUN/api/attachments/file/content?download=1", "/RUN/RUN/issues/RUN-1", "/RUN/attachments/file/content", "/attachments/file/content"])
       expect(unservedLinkReason(href, origin), href).toBe("not-a-served-route");
   });
+  it("accepts only the exact plugin page that the case declares, in this app", () => {
+    const pages = ["/RUN/preview-owned"];
+    expect(unservedLinkReason(`${origin}/RUN/preview-owned`, origin, [], pages)).toBeUndefined();
+    expect(unservedLinkReason("/RUN/preview-owned", origin)).toBe("not-a-served-route");
+    for (const href of ["/RUN/preview-other", "/OTHER/preview-owned", "/RUN/api/preview-owned"])
+      expect(unservedLinkReason(href, origin, [], pages), href).toBe("not-a-served-route");
+    expect(unservedLinkReason("//RUN/preview-owned", origin, [], pages)).toBe("protocol-relative");
+  });
   it("rejects a protocol-relative company link, rendered raw or repaired by the board, but not the same page saved correctly", () => {
     expect(unservedLinkReason("//RUN/agents/morgan", origin)).toBe("protocol-relative");
     expect(unservedLinkReason("/RUN/agents/morgan", origin, ["//RUN/agents/morgan"])).toBe("protocol-relative");

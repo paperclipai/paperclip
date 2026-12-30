@@ -1021,7 +1021,7 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
 
   it("classifies every bridge tool and routes declared first-party reads through the normal executor", async () => {
     expect([...RUNNER_BRIDGE_SCHEMAS.keys()].filter(name => !RUNNER_BRIDGE_READ_OPERATIONS.has(name)).sort())
-      .toEqual(["comment_on_task", "workspace_run", "workspace_write", "write_task_document"]);
+      .toEqual(["comment_on_task", "react_to_message", "set_chat_updates", "workspace_run", "workspace_write", "write_task_document"]);
     const fixture = await seedRun("READ-CLASSIFICATION");
     const authority = new PaperclipRunnerToolAuthority(fixture.db, { companyId, issueId: fixture.issueId, agentId, runId: fixture.runId });
     const execute = vi.spyOn(authority, "execute").mockResolvedValue("current authorized result");

@@ -131,6 +131,7 @@ import { connectionIntentDeliveryService } from "./services/connection-intent-de
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import type { Server, RequestListener } from "node:http";
 import { createPaperclipHttpServer } from "./http/server.js";
+import { httpListenerCount, listenWithParallelAccept } from "./http/parallel-listeners.js";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
@@ -228,7 +229,10 @@ import {
 import { createProductionSetupTokenReaper } from "./services/setup-token-reaper.js";
 import { localAiLoginService } from "./services/local-ai-login.js";
 import { registerGitHubBotCloudSetupPoller } from "./services/chat-github-cloud-ingress.js";
-import { resolveWorktreeRunExecutionActivationState } from "./services/instance-settings.js";
+import {
+  registerManagedConfigRefreshWork,
+  resolveWorktreeRunExecutionActivationState,
+} from "./services/instance-settings.js";
 import {
   parseAdapterRegistryEnv,
   reconcileAdapterAvailability,
@@ -1014,6 +1018,8 @@ async function startServerWithDatabaseTeardown(
   }
 
   const uiMode = config.uiDevMiddleware ? "vite-dev" : config.serveUi ? "static" : "none";
+  const { bindCompanyStorageRouterDb } = await import("./services/company-storage-runtime.js");
+  bindCompanyStorageRouterDb(db);
   const storageService = createStorageServiceFromConfig(config);
   const feedback = feedbackService(db as any, {
     shareClient: createFeedbackTraceShareClientFromConfig(config),
@@ -1201,20 +1207,15 @@ async function startServerWithDatabaseTeardown(
   // to this address; delaying listen until after orphan reconciliation makes
   // authenticated adoption impossible and turns a healthy process into a
   // duplicate-provider risk.
-  await startupTimeline.precondition("listen", () => new Promise<void>((resolveListen, rejectListen) => {
-    const onError = (err: Error) => {
-      server.off("error", onError);
-      rejectListen(err);
-    };
-    server.once("error", onError);
-    server.listen(listenPort, config.host, () => {
-      server.off("error", onError);
-      logger.info(
-        `Server listener bound on ${config.host}:${listenPort}; startup recovery in progress`,
-      );
-      resolveListen();
-    });
+  await startupTimeline.precondition("listen", () => listenWithParallelAccept(server, {
+    port: listenPort,
+    host: config.host,
+    listeners: httpListenerCount(),
+    onFallback: (err) => logger.warn({ err }, "HTTP server uses fewer listeners than configured"),
   }));
+  logger.info(
+    `Server listener bound on ${config.host}:${listenPort}; startup recovery in progress`,
+  );
   startupListenerBound = true;
   startupTimeline.mark("listening");
   // A blocked event loop lapses every controller lease and freezes every
@@ -1542,6 +1543,8 @@ async function startServerWithDatabaseTeardown(
     }));
   });
   server.on("close", () => { void taskDrainExpiryWork.stop(); });
+  const managedConfigRefreshWork = registerManagedConfigRefreshWork(deliveryWork, db);
+  server.on("close", () => { void managedConfigRefreshWork.stop(); });
   const runEvidenceMigrationWork = registerRunEvidenceMigrationWork(db, deliveryWork,
     () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(), { storageProvider: config.storageProvider });
   if (runEvidenceMigrationWork) trackHeartbeatSchedulerWork(runEvidenceMigrationWork.ready);
@@ -1641,6 +1644,7 @@ async function startServerWithDatabaseTeardown(
     retryMs: config.heartbeatSchedulerIntervalMs,
     run: () => service.sweepPending(),
     hasPending: () => service.hasPending(),
+    ...(queue === DELIVERY_QUEUES.chatCompletion ? { nextRunAt: chatCompletionDeliveries.nextRunAt } : {}),
     ...(queue === DELIVERY_QUEUES.connection ? { nextRunAt: connectionDeliveries.nextRunAt, pausePassiveMaintenance: true } : {}),
   }));
   deliveryWorkers.push(registerQuestionResponseDeliveryWork(deliveryWork, questionResponseDeliveries,
@@ -1648,9 +1652,19 @@ async function startServerWithDatabaseTeardown(
   // Preserve the existing task-scoped activity fast path. Claims in the
   // delivery service arbitrate with the coordinator's startup/recovery sweep.
   const unsubscribeChatCompletions = subscribeAllCompanyLiveEvents(event => {
-    if (isIdleTaskDrainActive() || isWarmStandby() || heartbeatSchedulerStopped || event.type !== "activity.logged" ||
-      event.payload.action !== "issue.updated" || typeof event.payload.entityId !== "string") return;
-    trackHeartbeatSchedulerWork(chatCompletionDeliveries.sweepPending({ companyId: event.companyId, taskId: event.payload.entityId })
+    if (isWarmStandby() || heartbeatSchedulerStopped) return;
+    const runStarted = event.type === "heartbeat.run.queued" || (event.type === "heartbeat.run.status" && event.payload.status === "running");
+    if (runStarted && typeof event.payload.runId === "string") {
+      trackHeartbeatSchedulerWork(chatCompletionDeliveries.noteRunStarted(event.payload.runId)
+        .catch(err => logger.error({ err }, "chat check-in scheduling failed")));
+      return;
+    }
+    if (event.type !== "activity.logged" || typeof event.payload.entityId !== "string") return;
+    trackHeartbeatSchedulerWork((event.payload.action === "issue.updated" && !isIdleTaskDrainActive()
+      ? chatCompletionDeliveries.sweepPending({ companyId: event.companyId, taskId: event.payload.entityId })
+      : event.payload.action === "issue.comment_added" && event.payload.actorType === "user"
+        ? chatCompletionDeliveries.notePersonWrote({ companyId: event.companyId, taskId: event.payload.entityId })
+        : chatCompletionDeliveries.noteProgress(event.payload.entityId))
       .catch(err => logger.error({ err }, "post-commit chat completion delivery failed")));
   });
   server.on("close", unsubscribeChatCompletions);
@@ -2433,6 +2447,7 @@ async function startServerWithDatabaseTeardown(
       systemdNotify(["--stopping", `--status=Stopping after ${signal}`]));
     heartbeatSchedulerStopped = true;
     await preDrain.run("task_drain_expiry_stop", () => taskDrainExpiryWork.stop());
+    await preDrain.run("managed_config_refresh_stop", () => managedConfigRefreshWork.stop());
     nativeRunnerEvidenceRetentionWorker?.unsubscribe();
     await preDrain.run("skill_source_sync_stop", () => skillSourceSync.stop());
     unsubscribeChatCompletions();
@@ -2595,6 +2610,7 @@ async function startServerWithDatabaseTeardown(
       // so the error handler recognizes a request that outlived the drain.
       closeDatabase: () => {
         (app.locals as { paperclipDatabaseClosing?: boolean }).paperclipDatabaseClosing = true;
+        bindCompanyStorageRouterDb(null);
         return closeDatabaseClients();
       },
       stopEmbeddedPostgres,

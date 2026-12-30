@@ -8,6 +8,7 @@ import { WorkspaceBaseRefRecoveryNotice } from "./WorkspaceBaseRefRecoveryNotice
 import { DispositionRecoveryNotice, useDispositionRecoverySnapshot } from "./DispositionRecoveryNotice";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { TaskChatRunnerTurn } from "./task-chat/TaskChatRunnerTurn";
+import { DuetRunPickup } from "./DuetRunPickup";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
 import type { ComposerRunSettings } from "./task-chat/composer-run-settings";
 import { ComposerRunSettingsPicker } from "./task-chat/ComposerRunSettingsPicker";
@@ -2639,7 +2640,6 @@ function IssueChatAssistantMessage({
               </Badge>
             ) : null}
           </div>
-          {/* Canonical conference-room agent bubble (BoardChat.tsx:712). */}
           <div
             className={cn(
               "min-w-0 break-words px-3 py-2 text-sm overflow-x-auto overflow-y-visible [border-radius:14px_14px_14px_4px]",
@@ -3039,6 +3039,7 @@ function ExpiredRequestConfirmationActivity({
     agentMap,
     currentUserId,
     userLabelMap,
+    userProfileMap,
     onAcceptInteraction,
     onRejectInteraction,
     onCancelInteraction,
@@ -3141,6 +3142,7 @@ function ExpiredRequestConfirmationActivity({
             agentMap={agentMap}
             currentUserId={currentUserId}
             userLabelMap={userLabelMap}
+            userProfileMap={userProfileMap}
             onAcceptInteraction={onAcceptInteraction}
             onRejectInteraction={onRejectInteraction}
             onCancelInteraction={onCancelInteraction}
@@ -3765,6 +3767,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
     agentMap,
     currentUserId,
     userLabelMap,
+    userProfileMap,
     onAcceptInteraction,
     onRejectInteraction,
     onSubmitInteractionAnswers,
@@ -3837,6 +3840,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
             agentMap={agentMap}
             currentUserId={currentUserId}
             userLabelMap={userLabelMap}
+            userProfileMap={userProfileMap}
             onAcceptInteraction={onAcceptInteraction}
             onRejectInteraction={onRejectInteraction}
             onSubmitInteractionAnswers={onSubmitInteractionAnswers}
@@ -5989,6 +5993,7 @@ export function IssueChatThread({
     if (activeRun && isLiveIssueRun(activeRun, issueStatus)) {
       deduped.set(activeRun.id, {
         id: activeRun.id,
+        execution: activeRun.execution,
         status: activeRun.status,
         invocationSource: activeRun.invocationSource,
         triggerDetail: activeRun.triggerDetail,
@@ -6781,6 +6786,7 @@ export function IssueChatThread({
                     />
                   ))
                 )}
+                {isRunning && <DuetRunPickup liveRuns={displayLiveRuns} agentMap={agentMap} />}
                 {!isRunning && !startupBlocked && issueAssigneeAgentId && (runnerPreparing || retryPreparing) ? (
                   <TaskChatRunnerTurn items={[]} status="queued" startedAtMs={null}
                     agent={agentMap?.get(issueAssigneeAgentId)}

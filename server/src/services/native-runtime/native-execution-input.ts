@@ -1,6 +1,7 @@
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
+import { moveChatGuidesToSession } from "./chat-session-guides.js";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
 import {
   AZURE_FOUNDRY_TURN_INPUT_MIN_SIDE_BYTES,
@@ -115,7 +116,7 @@ export interface BuildNativeExecutionInput {
     branchName: string | null;
   };
   normalizedSessionId: string | null;
-  provider?: "cursor_cloud" | "codex" | "opencode" | "claude_managed" | "aws_agentcore" | "azure_foundry" | "acpx" | "openai_dot" | "grok_bot" | "muse";
+  provider?: "cursor_cloud" | "codex" | "opencode" | "claude_managed" | "aws_agentcore" | "azure_foundry" | "acpx" | "openai_dot" | "grok_bot" | "claude_duet" | "muse";
   museBinding?: MuseBindingSnapshot;
   dotBinding?: DotBindingSnapshot;
   acpxAgent?: NativeAcpxAgent;
@@ -171,8 +172,8 @@ export interface BuildNativeExecutionInput {
   runtimeContext: NativeRuntimeContextSnapshot;
 }
 export function buildNativeExecutionInput(input: BuildNativeExecutionInput & { provider: "muse"; museBinding: MuseBindingSnapshot }): NativeExecutionInputV8;
-export function buildNativeExecutionInput(input: BuildNativeExecutionInput & { provider: "openai_dot" | "grok_bot"; dotBinding: DotBindingSnapshot }): NativeExecutionInputV6;
-export function buildNativeExecutionInput(input: BuildNativeExecutionInput & { provider?: Exclude<BuildNativeExecutionInput["provider"], "openai_dot" | "grok_bot" | "muse"> }): NativeExecutionInputV5 | NativeExecutionInputV7 | NativeExecutionInputV9 | NativeExecutionInputV10;
+export function buildNativeExecutionInput(input: BuildNativeExecutionInput & { provider: "openai_dot" | "grok_bot" | "claude_duet"; dotBinding: DotBindingSnapshot }): NativeExecutionInputV6;
+export function buildNativeExecutionInput(input: BuildNativeExecutionInput & { provider?: Exclude<BuildNativeExecutionInput["provider"], "openai_dot" | "grok_bot" | "claude_duet" | "muse"> }): NativeExecutionInputV5 | NativeExecutionInputV7 | NativeExecutionInputV9 | NativeExecutionInputV10;
 export function buildNativeExecutionInput(input: BuildNativeExecutionInput): NativeExecutionInputV5 | NativeExecutionInputV6 | NativeExecutionInputV7 | NativeExecutionInputV8 | NativeExecutionInputV9 | NativeExecutionInputV10;
 export function buildNativeExecutionInput(input: BuildNativeExecutionInput): NativeExecutionInputV5 | NativeExecutionInputV6 | NativeExecutionInputV7 | NativeExecutionInputV8 | NativeExecutionInputV9 | NativeExecutionInputV10 {
   if (input.issue.workMode !== "standard" && input.issue.workMode !== "planning" && input.issue.workMode !== "ask" && input.issue.workMode !== "skill_test") {
@@ -239,7 +240,9 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       : input.wakePayload;
   // Build the full bootstrap through the same owner as legacy adapters.
   // Verified native resume selection stays at the existing session boundary.
-  const assignmentPrompt = input.taskPrompt;
+  const { taskPrompt: assignmentPrompt, runtimeContext } = input.conversationMode && input.provider === "acpx" && input.acpxAgent === "grok"
+    ? moveChatGuidesToSession(input.taskPrompt, input.runtimeContext)
+    : input;
   // The envelope copies these beside the task prompt; they get their own share.
   const interactionResponses = boundInteractionResponsesForRunnerTurn(input.interactionResponses ?? []);
   // The bounded continuation the bootstrap prompt actually renders.
@@ -315,7 +318,8 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     : [];
   const directReply = input.conversationMode === true && !externalChatTurn && executionMode !== "plan"
     && wake?.reason === "issue_commented"
-    && (input.provider === undefined || input.provider === "codex" || (input.provider === "acpx" && acpxProfile!.agent === "claude"));
+    && (input.provider === undefined || input.provider === "codex" || input.provider === "opencode"
+      || (input.provider === "acpx" && swarmRequest === undefined && ["claude", "grok", "antigravity"].includes(acpxProfile!.agent)));
   const prepared = {
     schema: input.grokEffort !== undefined || input.grokDisableWebSearch !== undefined ? "paperclip.native-execution-input.v10"
       : input.claudeEffort !== undefined ? "paperclip.native-execution-input.v9"
@@ -487,7 +491,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     })() : {}),
     interactionResponses,
     credentialBindings: [],
-    runtimeContext: input.runtimeContext,
+    runtimeContext,
   };
   // Report the messages this turn delivers whole, from the structures it sends:
   // the compact resume delta when present, else the bounded bootstrap history.
@@ -514,10 +518,10 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     schema: "paperclip.native-execution-input.v8", provider: { kind: "muse", model: null, binding: input.museBinding, bridgeRevision: "muse-v1" },
     workspace: { access: "none", cwd: null, repoUrl: null, repoRef: null, branchName: null },
     session: { ...prepared.session, driverKind: "muse_external", lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } }
-  } : ["openai_dot", "grok_bot"].includes(input.provider ?? "") ? { ...prepared,
+  } : ["openai_dot", "grok_bot", "claude_duet"].includes(input.provider ?? "") ? { ...prepared,
     schema: "paperclip.native-execution-input.v6", provider: { kind: input.provider, model: null, binding: input.dotBinding },
     workspace: { access: "none", cwd: null, repoUrl: null, repoRef: null, branchName: null },
-    session: { ...prepared.session, driverKind: input.provider === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp", lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } }
+    session: { ...prepared.session, driverKind: `${input.provider}_mcp`, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } }
   } : prepared) as NativeExecutionInputV5 | NativeExecutionInputV6 | NativeExecutionInputV7 | NativeExecutionInputV8 | NativeExecutionInputV9 | NativeExecutionInputV10;
 }
 

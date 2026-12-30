@@ -50,7 +50,7 @@ import { hasUnsettledProjectCharges } from "../modules/execution-admission/index
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { isDatabaseTransaction } from "./membership-read-cache.js";
 import type { AuthorizationActor } from "./authorization.js";
-import { reconcileProjectsBudgetHolds } from "./budgets.js";
+import { reconcileAgentsBudgetHolds, reconcileProjectsBudgetHolds } from "./budgets.js";
 import { teamService } from "./teams.js";
 import {
   loadArchivedProjectListData,
@@ -1301,6 +1301,9 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         const [refreshed] = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
         if (refreshed) finalRow = refreshed;
       }
+      if (projectData.ownerTeamId !== undefined && projectData.ownerTeamId !== (existingProject.ownerTeamId ?? null)) {
+        await reconcileAgentsBudgetHolds(db, row.companyId, []);
+      }
 
       if (Object.entries(projectData).some(([key, value]) => value !== undefined && key !== "archivedAt" && key !== "updatedAt") || ids !== undefined || (existingProject.archivedAt && !finalRow.archivedAt)) {
         await recordProjectLifecycleEvent(db, finalRow.companyId, id);
@@ -1346,8 +1349,13 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
           code: "project_execution_admission_pending",
         });
       }
-      const [retainedTask] = await tx.select({ id: issues.id }).from(issues)
-        .where(eq(issues.projectId, id)).limit(1);
+      const [retainedTask] = await tx.select({ id: issues.id, conversationProjectId: issues.conversationProjectId }).from(issues)
+        .where(eq(issues.projectId, id)).orderBy(sql`${issues.conversationProjectId} is not null`).limit(1);
+      if (retainedTask?.conversationProjectId) {
+        throw conflict("This project has a chat with history. Archive the project to keep the conversations.", {
+          code: "project_chat_history_retained",
+        });
+      }
       if (retainedTask) throw conflict("This project still has tasks. Move or delete its tasks before deleting the project.", {
         code: "project_tasks_pending",
       });

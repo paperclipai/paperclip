@@ -3,6 +3,7 @@ import type { heartbeatRuns } from "@paperclipai/db";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "./antigravity-swarm-refusal.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "./chat-control-recovery-stop.js";
+import { PROVIDER_INPUT_LIMIT_ERROR_CODE } from "./provider-input-limit.js";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -91,6 +92,7 @@ export const PERSON_OWNED_FAILURE_CODES = [
   "acpx_auth_required", "codex_auth_required", "claude_auth_required", "provider_auth_failed", "hermes_gateway_auth_failed",
   // A configuration choice the person must change.
   "native_provider_model_rejected", "provider_tool_definition_invalid", "turn_limit_exhausted", CLAUDE_CODE_VERSION_FAILURE,
+  PROVIDER_INPUT_LIMIT_ERROR_CODE,
   "dot_remote_workspace_access_unavailable",
   // Budget stops.
   "budget_blocked", "budget_hard_stop", "budget_exceeded",
@@ -185,7 +187,7 @@ export function isLegacyLaunchUnpreparedFailure(cause: string | null | undefined
 const REUSABLE_SANDBOX_RESUME_FAILED = "reusable_sandbox_resume_failed";
 const TRANSIENT_SANDBOX_CAUSES = ["transport_timeout", "transport_closed", "sandbox_state_transition", "provider_rate_limited",
   "provider_unavailable"] as const;
-const EXTERNAL_STOP_UNCONFIRMED_PROVIDERS = ["openai_dot", "muse"] as const;
+const EXTERNAL_STOP_UNCONFIRMED_PROVIDERS = ["openai_dot", "claude_duet", "muse"] as const;
 const UNFINISHED_RUN_STATUSES = ["failed", "timed_out", "interrupted", "cancelled"];
 
 type ClassifiedRun = Pick<typeof heartbeatRuns.$inferSelect, "status" | "errorCode" | "retryOfRunId" | "scheduledRetryReason"

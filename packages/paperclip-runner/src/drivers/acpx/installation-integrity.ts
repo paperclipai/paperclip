@@ -51,6 +51,23 @@ const PROVIDER_GUARDIAN_HANDSHAKE_TIMEOUT_MS = 5_000;
 const NATIVE_SNAPSHOT_EXIT_TIMEOUT_MS = 10_000;
 const VERIFIED_PROVIDER_RUNTIME_TARGET_ENV =
   "PAPERCLIP_ACPX_VERIFIED_PROVIDER_RUNTIME_TARGET";
+// Pass inline bootstrap sources via self-deleting env vars instead of --eval
+// argv so routine `pkill -f` patterns (e.g. "verify", "server", "snapshot")
+// cannot match internal bootstrap identifiers in /proc/<pid>/cmdline.
+const ACPX_BOOTSTRAP_SOURCE_ENV = "_PC_ACPX_B";
+const ACPX_GUARDIAN_SOURCE_ENV = "_PC_ACPX_G";
+const ACPX_WATCHDOG_SOURCE_ENV = "_PC_ACPX_W";
+const evalBootstrapFromEnv = (envKey: string): string =>
+  `const __b=process.env.${envKey};delete process.env.${envKey};if(!__b)process.exit(1);eval(__b);`;
+const PROVIDER_BOOTSTRAP_ENV_LOADER = evalBootstrapFromEnv(
+  ACPX_BOOTSTRAP_SOURCE_ENV,
+);
+const GUARDIAN_BOOTSTRAP_ENV_LOADER = evalBootstrapFromEnv(
+  ACPX_GUARDIAN_SOURCE_ENV,
+);
+const WATCHDOG_BOOTSTRAP_ENV_LOADER = evalBootstrapFromEnv(
+  ACPX_WATCHDOG_SOURCE_ENV,
+);
 
 const QUALIFIED_CLAUDE_LINUX_X64_RUNTIME = Object.freeze({
   runtimePackageName: "@anthropic-ai/claude-agent-sdk",
@@ -156,8 +173,8 @@ const fs = require("node:fs");
 const { spawn } = require("node:child_process");
 const WATCHDOG_SOURCE = ${JSON.stringify(PROVIDER_LIFETIME_WATCHDOG_SOURCE)};
 const runtimeExecutable = process.env.${VERIFIED_RUNTIME_EXECUTABLE_ENV} || process.execPath;
-const dependencyAncestorCount = Number.parseInt(process.argv[4], 10);
-const providerRuntimeExecutableCount = Number.parseInt(process.argv[8], 10);
+const dependencyAncestorCount = Number.parseInt(process.argv[3], 10);
+const providerRuntimeExecutableCount = Number.parseInt(process.argv[7], 10);
 if (!Number.isSafeInteger(dependencyAncestorCount) || dependencyAncestorCount < 0 || dependencyAncestorCount > ${MAX_DEPENDENCY_ANCESTORS}) throw new Error("ACPX provider dependency ancestry is invalid");
 if (providerRuntimeExecutableCount !== 0 && providerRuntimeExecutableCount !== 1) throw new Error("ACPX provider runtime executable count is invalid");
 const PROVIDER_RUNTIME_EXECUTABLE_FD = ${DEPENDENCY_ANCESTOR_FD_START} + dependencyAncestorCount;
@@ -206,13 +223,15 @@ process.on("SIGHUP", shutdown);
 const startProvider = () => {
   if (provider || reaped || shutdownStarted) return;
   try {
+    const providerEnv = { ...process.env };
+    delete process.env.${ACPX_BOOTSTRAP_SOURCE_ENV};
     provider = spawn(
       runtimeExecutable,
-      ["--eval", process.argv[1], ...process.argv.slice(2)],
+      ["--eval", ${JSON.stringify(PROVIDER_BOOTSTRAP_ENV_LOADER)}, ...process.argv.slice(1)],
       {
         cwd: process.cwd(),
         detached: false,
-        env: process.env,
+        env: providerEnv,
         shell: false,
         // The provider observes this guardian-owned pipe directly. Kernel EOF
         // therefore revokes it even when SIGKILL/OOM prevents our JS reap path.
@@ -252,10 +271,10 @@ try {
     while (watchdogStdio.length < runtimeDescriptorFd) watchdogStdio.push("ignore");
     watchdogStdio.push(runtimeDescriptorFd);
   }
-  watchdog = spawn(runtimeExecutable, ["--eval", WATCHDOG_SOURCE], {
+  watchdog = spawn(runtimeExecutable, ["--eval", ${JSON.stringify(WATCHDOG_BOOTSTRAP_ENV_LOADER)}], {
     cwd: process.cwd(),
     detached: false,
-    env: {},
+    env: { ${ACPX_WATCHDOG_SOURCE_ENV}: WATCHDOG_SOURCE },
     shell: false,
     stdio: watchdogStdio,
     windowsHide: true,
@@ -1695,6 +1714,11 @@ function commandLease(
           environment[VERIFIED_PROVIDER_RUNTIME_TARGET_ENV] =
             providerRuntimeEnvironmentVariable;
         }
+        environment[ACPX_BOOTSTRAP_SOURCE_ENV] = providerBootstrap;
+        if (guarded) {
+          environment[ACPX_GUARDIAN_SOURCE_ENV] =
+            PROVIDER_LIFETIME_GUARDIAN_SOURCE;
+        }
         child = spawnedChild = spawnChildProcess(
           runtimeHandoff.executable,
           guarded
@@ -1703,8 +1727,7 @@ function commandLease(
                 // so the hook can distinguish them from host ancestry.
                 "--preserve-symlinks",
                 "--eval",
-                PROVIDER_LIFETIME_GUARDIAN_SOURCE,
-                providerBootstrap,
+                GUARDIAN_BOOTSTRAP_ENV_LOADER,
                 commandDirectoryPath,
                 commandName,
                 String(dependencyAncestors.length),
@@ -1717,7 +1740,7 @@ function commandLease(
             : [
                 "--preserve-symlinks",
                 "--eval",
-                providerBootstrap,
+                PROVIDER_BOOTSTRAP_ENV_LOADER,
                 commandDirectoryPath,
                 commandName,
                 String(dependencyAncestors.length),
@@ -1981,6 +2004,9 @@ export function sanitizedNodeEnvironment(
       normalizedKey === "OPENSSL_CONF" ||
       normalizedKey === "OPENSSL_ENGINES" ||
       normalizedKey === "OPENSSL_MODULES" ||
+      normalizedKey === ACPX_BOOTSTRAP_SOURCE_ENV ||
+      normalizedKey === ACPX_GUARDIAN_SOURCE_ENV ||
+      normalizedKey === ACPX_WATCHDOG_SOURCE_ENV ||
       normalizedKey.startsWith("LD_") ||
       normalizedKey.startsWith("DYLD_")
     ) {

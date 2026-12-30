@@ -14,9 +14,11 @@ import {
   type ResolvedAgentObservability,
 } from "../agent-observability.js";
 import { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
+import { buildExecutionWorkspaceAdapterConfig } from "../execution-workspace-policy.js";
 import { supportsPaperclipRunnerPreconfiguredHome } from "../native-runtime/provider-profile.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import type { selectHeartbeatEnvironment } from "./environment-selection.js";
+import { heartbeatExternalProvider } from "./external-provider.js";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 import type { HeartbeatWorkspacePreparationInput } from "./workspace-preparation.js";
 import {
@@ -33,6 +35,9 @@ import {
 
 type ManagedAiRuntime = Awaited<ReturnType<typeof prepareManagedAiRuntime>>;
 type EnvironmentSelection = Awaited<ReturnType<typeof selectHeartbeatEnvironment>>;
+type WarmPrepareEnvironment = Pick<EnvironmentSelection,
+  "selectedEnvironmentId" | "selectedEnvironmentForConfig" | "persistedNativeExecutionInput"
+> & Partial<Pick<EnvironmentSelection, "resolvedInstanceSettings">>;
 
 export interface WarmPrepareSpeculation {
   readonly inputDigest: string;
@@ -56,6 +61,8 @@ export function startWarmPrepareSpeculation(params: {
   inputDigest: string;
   wakeCommentIds: readonly string[];
   selectedEnvironmentId: string | null;
+  localEnvironmentId?: string | null;
+  selectedEnvironmentForConfig?: { driver?: string | null } | null;
   storedSkillVersions: Record<string, string | null> | null;
   savedShadowedSkills: ReadonlyArray<{ key: string; shadowedBy: string }>;
   runId: string;
@@ -65,6 +72,7 @@ export function startWarmPrepareSpeculation(params: {
   responsibleUserId: string | null;
   adapterType: string;
   aiBinding: AiConnectionBinding | undefined;
+  isRemoteTarget?: boolean;
   pluginWorkerManager: PluginWorkerManager | undefined;
   unsupportedObservability: "unsupported_harness" | "unsupported_home_mode" | undefined;
   time: <T>(phase: "configuration_ai_runtime", work: () => Promise<T>) => Promise<T>;
@@ -100,6 +108,15 @@ export function startWarmPrepareSpeculation(params: {
   const prepareAi = params.prepareAiRuntime ?? prepareManagedAiRuntime;
   let aiRuntimeSettledPromise: Promise<PromiseSettledResult<ManagedAiRuntime>> | null = null;
   let aiRuntimePromise: Promise<ManagedAiRuntime> | null = null;
+  const effectiveIsRemoteTarget =
+    params.isRemoteTarget ??
+    Boolean(
+      params.selectedEnvironmentForConfig
+        ? params.selectedEnvironmentForConfig.driver !== "local"
+        : params.selectedEnvironmentId &&
+            params.localEnvironmentId &&
+            params.selectedEnvironmentId !== params.localEnvironmentId,
+    );
   if (peeked && params.aiBinding) {
     const aiBinding = params.aiBinding;
     const rawAiPromise = params.time("configuration_ai_runtime", () =>
@@ -110,6 +127,8 @@ export function startWarmPrepareSpeculation(params: {
         adapterType: params.adapterType,
         binding: aiBinding,
         pluginWorkerManager: params.pluginWorkerManager,
+        runId: params.runId,
+        isRemoteTarget: effectiveIsRemoteTarget,
         config: { ...peeked.resolvedConfig },
       }),
     );
@@ -225,13 +244,16 @@ export function resolveWarmPrepareInputState(input: {
     HeartbeatWorkspacePreparationInput["policy"],
     "trustPreset" | "useIsolatedTaskDirectory" | "requestedExecutionWorkspaceMode"
   > & { explicitTaskDirectory: boolean };
-  environment: Pick<
-    EnvironmentSelection,
-    "selectedEnvironmentId" | "selectedEnvironmentForConfig" | "persistedNativeExecutionInput"
-  >;
+  environment: WarmPrepareEnvironment;
 }) {
   const { run, agent, issueId, context, responsibleUserId } = input;
-  const { selectedEnvironmentId, selectedEnvironmentForConfig, persistedNativeExecutionInput } = input.environment;
+  const { selectedEnvironmentId, selectedEnvironmentForConfig, persistedNativeExecutionInput, resolvedInstanceSettings } = input.environment;
+  const omitStandingConnectionInstructions = Boolean(issueId)
+    && input.sourceWorkspaceConfig.provider === "muse"
+    && agent.adapterType === "paperclip_runner"
+    && resolvedInstanceSettings?.experimental.enableMuse === true
+    && !persistedNativeExecutionInput && !run.runtimeModeResolvedAt && !input.adoptingLiveRunner
+    && heartbeatExternalProvider({ run, agent }) === "muse";
   const storedVersions = parseObject(run.contextSnapshot?.skillVersions);
   const hasStoredVersions = Object.prototype.hasOwnProperty.call(run.contextSnapshot ?? {}, "skillVersions");
   const storedVersionsInvalid =
@@ -317,7 +339,10 @@ export function resolveWarmPrepareInputState(input: {
     warmIneligibilityReason,
     warmEligible,
     wakeCommentIds,
-    warmInputDigest,
+    warmInputDigest: omitStandingConnectionInstructions && warmEligible
+      ? `${warmInputDigest}:without-standing-connection-instructions`
+      : warmInputDigest,
+    omitStandingConnectionInstructions,
     agentSnapshotKey,
   };
 }
@@ -340,10 +365,7 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
       HeartbeatWorkspacePreparationInput["policy"],
       "trustPreset" | "useIsolatedTaskDirectory" | "requestedExecutionWorkspaceMode"
     > & { explicitTaskDirectory: boolean };
-    environment: Pick<
-      EnvironmentSelection,
-      "selectedEnvironmentId" | "selectedEnvironmentForConfig" | "persistedNativeExecutionInput"
-    >;
+    environment: WarmPrepareEnvironment;
     pluginWorkerManager?: PluginWorkerManager;
     warmPrepareCache?: WarmTurnPrepareCache;
     earlyFingerprintPrefetch?: WarmTurnEarlyFingerprintPrefetch | null;
@@ -430,6 +452,7 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
     inputDigest: warmState.warmInputDigest,
     wakeCommentIds: warmState.wakeCommentIds,
     selectedEnvironmentId,
+    selectedEnvironmentForConfig,
     storedSkillVersions: warmState.normalizedStoredSkillVersions,
     savedShadowedSkills: warmState.savedShadowedSkills,
     runId: run.id,
@@ -439,10 +462,183 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
     responsibleUserId,
     adapterType: agent.adapterType,
     aiBinding,
+    isRemoteTarget: Boolean(selectedEnvironmentForConfig && selectedEnvironmentForConfig.driver !== "local"),
     pluginWorkerManager: input.pluginWorkerManager,
     unsupportedObservability,
     time: createHeartbeatPreparationTiming(run.id),
     requirePeekHit: true,
     earlyFingerprintPrefetch: input.earlyFingerprintPrefetch,
   });
+}
+
+const ROUTER_OVERRIDDEN_ADAPTER_KEYS = new Set([
+  "provider",
+  "acpxAgent",
+  "model",
+  "modelReasoningEffort",
+  "reasoningEffort",
+  "effort",
+  "variant",
+]);
+
+export interface HeartbeatWarmSpeculationCoordinator<TSelection extends WarmPrepareEnvironment & {
+  sourceWorkspaceConfig: Record<string, unknown>;
+  detachedCrossStorageReview?: boolean;
+  useIsolatedTaskDirectory: boolean;
+  explicitTaskDirectory: boolean;
+}> {
+  readonly readCurrent: () => WarmPrepareSpeculation | null;
+  readonly selectWorkspaceWithWarmPrefetch: (
+    selectWorkspace: () => Promise<TSelection>,
+  ) => Promise<TSelection>;
+}
+
+export function createHeartbeatWarmSpeculationCoordinator<
+  TSelection extends WarmPrepareEnvironment & {
+    sourceWorkspaceConfig: Record<string, unknown>;
+    detachedCrossStorageReview?: boolean;
+    useIsolatedTaskDirectory: boolean;
+    explicitTaskDirectory: boolean;
+  },
+>(
+  db: Db,
+  input: {
+    run: typeof heartbeatRuns.$inferSelect;
+    agent: typeof agents.$inferSelect;
+    issueId: string | null;
+    workMode: string | null | undefined;
+    context: Record<string, unknown>;
+    responsibleUserId: string | null;
+    acceptedPlanContinuationWake: boolean;
+    taskProjectContext: Pick<typeof projects.$inferSelect, "id" | "env"> | null;
+    routineEnvContext: { routineId: string | null; env: unknown };
+    adoptingLiveRunner: boolean;
+    routerHasPersistedInput: boolean;
+    requestedAiBinding: { mode?: string } | null | undefined;
+    aiBinding: AiConnectionBinding | undefined;
+    agentConfig: Record<string, unknown>;
+    projectExecutionWorkspacePolicy: Parameters<typeof buildExecutionWorkspaceAdapterConfig>[0]["projectPolicy"];
+    issueExecutionWorkspaceSettings: Parameters<typeof buildExecutionWorkspaceAdapterConfig>[0]["issueSettings"];
+    issueAssigneeOverrides: {
+      useProjectWorkspace?: boolean | null;
+      adapterConfig?: Record<string, unknown> | null;
+    } | null;
+    requestedExecutionWorkspaceMode: HeartbeatWorkspacePreparationInput["policy"]["requestedExecutionWorkspaceMode"];
+    trustPreset: HeartbeatWorkspacePreparationInput["policy"]["trustPreset"];
+    taskEnvironmentId: string | null;
+    candidateEnvironment: EnvironmentSelection["selectedEnvironmentForConfig"];
+    pluginWorkerManager?: PluginWorkerManager;
+    earlyFingerprintPrefetch?: WarmTurnEarlyFingerprintPrefetch | null;
+    bindHomeMode: (config: Record<string, unknown>, persistedExecution: unknown) => Record<string, unknown>;
+  },
+): HeartbeatWarmSpeculationCoordinator<TSelection> {
+  let prefetchedWarm: WarmPrepareSpeculation | null = null;
+  let speculatedEnvironmentId: string | null | undefined;
+
+  if (
+    input.issueId &&
+    input.workMode !== "skill_test" &&
+    !input.adoptingLiveRunner &&
+    !input.routerHasPersistedInput &&
+    input.earlyFingerprintPrefetch
+  ) {
+    const earlySelectedEnvId = input.taskEnvironmentId ?? input.agent.defaultEnvironmentId ?? null;
+    const earlyCandidateEnv =
+      input.candidateEnvironment && input.candidateEnvironment.id === earlySelectedEnvId
+        ? input.candidateEnvironment
+        : null;
+    const earlySourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
+      agentConfig: input.agentConfig,
+      projectPolicy: input.projectExecutionWorkspacePolicy,
+      issueSettings: input.issueExecutionWorkspaceSettings,
+      mode: input.requestedExecutionWorkspaceMode,
+      legacyUseProjectWorkspace: input.issueAssigneeOverrides?.useProjectWorkspace ?? null,
+      adapterConfigOverrides: {
+        ...Object.fromEntries(
+          Object.entries(input.issueAssigneeOverrides?.adapterConfig ?? {}).filter(
+            ([key]) =>
+              input.requestedAiBinding?.mode !== "router" ||
+              !ROUTER_OVERRIDDEN_ADAPTER_KEYS.has(key),
+          ),
+        ),
+        ...(input.requestedAiBinding?.mode === "router"
+          ? parseObject(parseObject(input.context.aiRouterSelection).runtimeConfig)
+          : {}),
+      },
+    });
+    speculatedEnvironmentId = earlySelectedEnvId;
+    prefetchedWarm = prefetchHeartbeatWarmExecutionConfiguration(db, {
+      run: input.run,
+      agent: input.agent,
+      issueId: input.issueId,
+      context: input.context,
+      responsibleUserId: input.responsibleUserId,
+      acceptedPlanContinuationWake: input.acceptedPlanContinuationWake,
+      taskProjectContext: input.taskProjectContext,
+      routineEnvContext: input.routineEnvContext,
+      adoptingLiveRunner: input.adoptingLiveRunner,
+      sourceWorkspaceConfig: earlySourceWorkspaceConfig,
+      aiBinding: input.aiBinding,
+      policy: {
+        trustPreset: input.trustPreset,
+        useIsolatedTaskDirectory: false,
+        explicitTaskDirectory: false,
+        requestedExecutionWorkspaceMode: input.requestedExecutionWorkspaceMode,
+      },
+      environment: {
+        persistedNativeExecutionInput: null,
+        selectedEnvironmentId: earlySelectedEnvId,
+        selectedEnvironmentForConfig: earlyCandidateEnv,
+      },
+      pluginWorkerManager: input.pluginWorkerManager,
+      earlyFingerprintPrefetch: input.earlyFingerprintPrefetch,
+      bindHomeMode: input.bindHomeMode,
+    });
+  }
+
+  return {
+    readCurrent: () => prefetchedWarm,
+    selectWorkspaceWithWarmPrefetch: async (selectWorkspace) => {
+      const selection = await selectWorkspace();
+      if (
+        prefetchedWarm &&
+        (selection.selectedEnvironmentId !== speculatedEnvironmentId ||
+          selection.detachedCrossStorageReview ||
+          selection.useIsolatedTaskDirectory ||
+          selection.explicitTaskDirectory)
+      ) {
+        await prefetchedWarm.dispose().catch(() => {});
+        prefetchedWarm = null;
+      }
+      if (!prefetchedWarm && input.workMode !== "skill_test") {
+        const effectiveRequestedMode = selection.detachedCrossStorageReview
+          ? "isolated_workspace"
+          : input.requestedExecutionWorkspaceMode;
+        prefetchedWarm = prefetchHeartbeatWarmExecutionConfiguration(db, {
+          run: input.run,
+          agent: input.agent,
+          issueId: input.issueId,
+          context: input.context,
+          responsibleUserId: input.responsibleUserId,
+          acceptedPlanContinuationWake: input.acceptedPlanContinuationWake,
+          taskProjectContext: input.taskProjectContext,
+          routineEnvContext: input.routineEnvContext,
+          adoptingLiveRunner: input.adoptingLiveRunner,
+          sourceWorkspaceConfig: selection.sourceWorkspaceConfig,
+          aiBinding: input.aiBinding,
+          policy: {
+            trustPreset: input.trustPreset,
+            useIsolatedTaskDirectory: selection.useIsolatedTaskDirectory,
+            explicitTaskDirectory: selection.explicitTaskDirectory,
+            requestedExecutionWorkspaceMode: effectiveRequestedMode,
+          },
+          environment: selection,
+          pluginWorkerManager: input.pluginWorkerManager,
+          earlyFingerprintPrefetch: input.earlyFingerprintPrefetch,
+          bindHomeMode: input.bindHomeMode,
+        });
+      }
+      return selection;
+    },
+  };
 }

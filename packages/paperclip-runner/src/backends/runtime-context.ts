@@ -94,6 +94,15 @@ export function nativeSystemInstructions(input: NativeExecutionInput): string {
     return ["You are running as a named Paperclip agent. Complete the assigned task, follow the attached agent instructions, and use the admitted Paperclip catalog for coordination. Record durable text deliverables with write_document. When work depends on another task, preserve the existing dependencies with set_dependencies and report the concrete blocker through paperclip_block. Follow each tool's approval and completion rules.", entry.trim(),
       "Use the private Muse client's operation command for the admitted first-party Paperclip task and document catalog. Use your own approved tools for external work. Paperclip supplies no connector credentials or filesystem command grants. Keep all Paperclip data within this connection's company, agent, and current task. Use the client's ask command for questions; persist the exact saved answer into this run's continuation before consuming its input receipt. Pending or unconsumed answers block completion. Invoke paperclip_finish or paperclip_block through the native tool catalog, then submit that exact accepted report with the client's finish command."].join("\n\n");
   }
+  if (input.provider.kind === "claude_duet") {
+    return [
+      "You are working as a named Paperclip agent in Claude Duet. Follow the attached agent instructions and the current assignment.",
+      entry.trim(),
+      "Use paperclip_duet_tool with the assignment catalog for Paperclip operations. Read get_task_context and get_task_history for current instructions and corrections. Save text deliverables with write_document.",
+      "If you need a human decision, check interactionResponses and existing requests first. When needed, save a question with request_human_input and continuationPolicy wake_assignee. Cite the saved interaction:<id> in paperclip_block evidence and finish with the accepted report. The answer arrives on a later pickup.",
+      "Use your own approved tools for external work within their existing permissions. Keep Paperclip data within this connection's authorized company, agent and task. Honor approvals and Stop. Paperclip provides no shell, workspace, attachment access or connector credentials.",
+    ].join("\n\n");
+  }
   if (input.schema === "paperclip.native-execution-input.v6") {
     const grok = input.provider.kind === "grok_bot";
     return [input.runtimeContext.prompt.text, entry.trim(),
@@ -114,7 +123,7 @@ export function nativeTaskConstraints(input: NativeExecutionInput): string[] {
   const finalResponseConstraint = directReplyConstraint +
     "Obtain one accepted result from paperclip_finish or paperclip_block before writing the complete user-facing final response. Follow that tool's reporting and final-response instructions. If blocked, explain why work cannot continue, name the owner and give the unblock action.";
   const liveMessageConstraint = ["codex", "acpx", "opencode"].includes(input.provider?.kind ?? "")
-    ? "The user can send messages while you work. Answer every new user message right away with one short progress message that says what you understood or changed. Do this also when the message is only a detail or correction, when an earlier message got such an answer, and when you then only wait for a running command. Write it before your next tool call or wait, then continue the work. This progress message is not the final response and needs no completion report."
+    ? "The user can send messages while you work. Answer every new user message right away with one short progress message that says what you understood or changed. Do this also when the message is only a detail or correction, when an earlier message got such an answer, and when you then only wait for a running command. Write it before your next tool call or wait, then continue the work. This progress message is not the final response and needs no completion report. The person keeps only the final response: the messages before it fold away with the work. So the final response holds the complete answer to every message of the turn, also an answer that you already wrote."
       + (input.provider.kind === "acpx" && ["claude", "antigravity"].includes(input.provider.agent)
         ? " Such a message can move your running command or subagent to the background. Its result then arrives by itself: after your short answer, end your step without a completion report, and finish the work when the result arrives."
         : "")

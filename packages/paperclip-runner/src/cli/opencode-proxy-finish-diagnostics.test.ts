@@ -157,3 +157,19 @@ it("forwards closed input-coercion records and drops any that could carry values
   ]) forward.diagnostic(JSON.stringify(bad));
   expect(frames.map(frame => JSON.parse(frame.params.message))).toEqual([record]);
 });
+
+it("forwards provider response measurements and drops any record that could carry model output", () => {
+  const frames: { params: { message: string } }[] = [];
+  const forward = createOpenCodeFinishDiagnosticForwarder(frame => frames.push(frame as never));
+  forward.bind("session");
+  const measured = { schema: "paperclip.opencode.provider-response-diagnostic/v1", outcome: "trailing_output_ended",
+    providerRequestId: "gen-1-abc", elapsedMs: 16_000, usableIdleMs: 15_000, frameIdleMs: 3, frames: 900, emptyFrames: 0, keepAlives: 2,
+    reasoningChars: 40, textChars: 0, toolArgumentChars: 300, ignoredArgumentChars: 5_000, whitespaceChars: 5_010,
+    toolCalls: 1, incompleteToolCalls: 0, tailRepeatPercent: 100, finishReason: null, completionTokens: null };
+  const { frames: _frames, ...missing } = measured;
+  for (const bad of [{ ...measured, content: "private" }, { ...measured, outcome: "private" }, { ...measured, textChars: "private" },
+    { ...measured, providerRequestId: "private words" }, { ...measured, finishReason: "private words" }, missing]) forward.diagnostic(JSON.stringify(bad));
+  expect(frames).toEqual([]);
+  forward.diagnostic(JSON.stringify(measured));
+  expect(frames.map(frame => JSON.parse(frame.params.message))).toEqual([measured]);
+});

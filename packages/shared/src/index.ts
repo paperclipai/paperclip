@@ -621,7 +621,11 @@ export {
   SECRET_PROJECTION_CLASSES,
   CLASS3_STATIC_LEASE_ALLOWLIST,
   SECRET_SCOPES,
+  INSTANCE_STORAGE_PROVIDERS,
+  COMPANY_STORAGE_PROVIDERS,
   STORAGE_PROVIDERS,
+  COMPANY_STORAGE_BACKEND_STATUSES,
+  COMPANY_STORAGE_AZURE_AUTH_MODES,
   BILLING_TYPES,
   FINANCE_EVENT_KINDS,
   FINANCE_DIRECTIONS,
@@ -836,7 +840,11 @@ export {
   type SecretProjectionClass,
   type Class3StaticLeaseAllowlistKey,
   type SecretScope,
+  type InstanceStorageProvider,
+  type CompanyStorageProvider,
   type StorageProvider,
+  type CompanyStorageBackendStatus,
+  type CompanyStorageAzureAuthMode,
   type BillingType,
   type CostStatus,
   type FinanceEventKind,
@@ -1068,6 +1076,9 @@ export type {
   ClearAgentErrorResponse,
   AgentPermissions,
   AgentProjectAccess,
+  AgentVisibility,
+  AgentAccessSubjectType,
+  AgentAccessMember,
   AgentPublicIdentity,
   AgentInstructionsBundleMode,
   AgentInstructionsFileSummary,
@@ -1328,6 +1339,7 @@ export type {
   IssueExecutionStagePrincipal,
   IssueExecutionDecision,
   IssueComment,
+  IssueCommentReferencedAttachment,
   UndoIssueMessageResult,
   IssueRecentComments,
   IssueChatBootstrap,
@@ -1367,6 +1379,11 @@ export type {
   RequestConfirmationIssueAttachmentTarget,
   ConversationTaskHandoff,
   ConversationTaskHandoffPage,
+  ProjectChatTask,
+  ProjectChatTaskPage,
+  ProjectChatLane,
+  ProjectChatTimelineEntry,
+  ProjectChatTimelinePage,
   RequestConfirmationCustomTarget,
   RequestConfirmationTarget,
   RequestConfirmationPayload,
@@ -1468,6 +1485,7 @@ export type {
   ApprovalComment,
   BudgetAttemptBreakdown,
   BudgetPolicy,
+  AgentUnpricedUsage,
   BudgetPolicySummary,
   BudgetIncident,
   BudgetOverview,
@@ -2170,6 +2188,12 @@ export {
   agentPermissionsSchema,
   updateAgentPermissionsSchema,
   addAgentProjectAccessSchema,
+  agentVisibilitySchema,
+  agentAccessMemberInputSchema,
+  addAgentAccessMemberSchema,
+  setAgentAccessMembersSchema,
+  type AddAgentAccessMember,
+  type SetAgentAccessMembers,
   type CreateAgent,
   type BuiltInAgentProvision,
   type BuiltInAgentReset,
@@ -2193,6 +2217,8 @@ export {
   projectContextInputSchema,
   createProjectSchema,
   updateProjectSchema,
+  projectChatTimelineQuerySchema,
+  createProjectChatMessageSchema,
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
   updateProjectWorkspaceSchema,
@@ -3276,6 +3302,7 @@ export {
 } from "./issue-creation-source.js";
 
 export * from "./grok-bot.js";
+export * from "./claude-duet.js";
 export * from "./agent-observability.js";
 export * from "./prompt-injection-prevention.js";
 
@@ -3314,6 +3341,18 @@ export { antigravitySwarmAvailable, antigravitySwarmWorkModeAllows, isAntigravit
 export * from "./cloud-inference.js";
 export * from "./onboarding-telemetry.js";
 export * from "./connection-error-telemetry.js";
+export {
+  TASK_MODEL_TIERS,
+  TASK_REASONING_EFFORTS,
+  taskModelOverrideFieldsSchema,
+  taskModelOverrideSchema,
+  resolveFrontierModel,
+  selectSupportedReasoningEffort,
+  type TaskModelTier,
+  type TaskReasoningEffort,
+  type TaskModelOverrideInput,
+  type FrontierModelResolution,
+} from "./task-model-override.js";
 export * from "./upstream-failure-codes.js";
 export * from "./headless/index.js";
 export * from "./unified-labels.js";
@@ -3327,6 +3366,7 @@ export * from "./types/coordination.js";
 export * from "./validators/coordination.js";
 export * from "./coordination-cel.js";
 export * from "./microsoft-foundry.js";
+export * from "./storage-backends.js";
 export * from "./types/teams.js";
 export * from "./validators/teams.js";
 export {
@@ -3334,6 +3374,7 @@ export {
   type EnvironmentAccessMember,
   type EnvironmentAccessSubjectType,
 } from "./types/environment.js";
+export { AGENT_VISIBILITIES, AGENT_ACCESS_SUBJECT_TYPES } from "./types/agent.js";
 export { PROJECT_ACCESS_SUBJECT_TYPES, PROJECT_CONTEXT_ITEM_KINDS } from "./types/project.js";
 export { ISSUE_ACCESS_SUBJECT_TYPES, ISSUE_ACCESS_GRANT_SOURCES } from "./types/issue.js";
 export {
@@ -3342,3 +3383,5 @@ export {
   CONNECTION_GRANT_MEMBER_SUBJECT_TYPES,
 } from "./types/tool-access.js";
 export { connectionGrantMemberSubjectTypeSchema } from "./validators/tool-access.js";
+
+export * from "./chat-coordination.js";

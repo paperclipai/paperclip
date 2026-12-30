@@ -1,8 +1,7 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { configurationWarningMessages } from "../lib/configuration-warnings";
-import { useCallback, useEffect, useMemo, useState, useRef } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, FolderGit2, Gauge, Layers, Settings, SlidersHorizontal, Wrench } from "lucide-react";
@@ -22,16 +21,18 @@ import { ProjectProperties, type ProjectConfigFieldKey, type ProjectFieldSaveSta
 import { InlineEditor } from "../components/InlineEditor";
 import { ProjectIconColorPicker } from "../components/ProjectIconColorPicker";
 import { BudgetPolicyCard } from "../components/BudgetPolicyCard";
-import { ProjectIssuesList, ProjectPluginOperationsList } from "../components/ProjectTaskCollections";
+import { CanonicalTasksView, prefetchCanonicalProjectTasks } from "../components/CanonicalTasksView";
+import { ProjectPluginOperationsList } from "../components/ProjectTaskCollections";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { ProjectWorkspacesContent } from "../components/ProjectWorkspacesContent";
 import { MembershipAction } from "../components/MembershipAction";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
+import { useAgentChatEnabled } from "../hooks/useAgentChatEnabled";
+import { useExperimentalProjectBasedChats } from "../lib/experimental-project-based-chats";
 import { StarToggle } from "../components/StarToggle";
 import { projectRouteRef } from "../lib/utils";
 import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
-import { projectIssuesQueryOptions, projectWorkspaceIssuesQueryOptions } from "./project-detail/project-issues-query";
 import {
   isProjectPluginTab,
   isProjectSettingsView,
@@ -43,6 +44,7 @@ import {
 } from "./project-detail/project-settings-navigation";
 import { useProjectWorkspacesVisibility } from "./project-detail/useProjectWorkspacesVisibility";
 import { Button } from "@/components/ui/button";
+import { hasProjectChatParam } from "@/lib/shell-navigation";
 import { cn } from "@/lib/utils";
 import { PluginLauncherOutlet } from "@/plugins/launchers";
 import { PluginSlotMount, PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
@@ -61,6 +63,10 @@ const SETTINGS_SECTION_ICONS: Record<ProjectSettingsSection, typeof SlidersHoriz
   "plugin-operations": Wrench,
 };
 
+const LazyProjectChatView = lazy(() =>
+  import("./project-detail/ProjectChatView").then((module) => ({ default: module.ProjectChatView })),
+);
+
 /* ── Main project page ── */
 
 export function ProjectDetail() {
@@ -72,6 +78,8 @@ export function ProjectDetail() {
   const { companies, selectedCompanyId, setSelectedCompanyId } = useCompany();
   const workspace = useCoordinatorWorkspaceEnabled();
   const classicWorkspace = workspace.loaded && !workspace.enabled;
+  const { enabled: agentChatEnabled } = useAgentChatEnabled();
+  const projectBasedChatsEnabled = useExperimentalProjectBasedChats();
   const { closePanel } = usePanel();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToastActions();
@@ -96,6 +104,8 @@ export function ProjectDetail() {
   const activeView = resolvedView ?? "tasks";
   const pluginTabFromSearch = isProjectPluginTab(activeView) ? activeView : null;
   const isSettingsView = isProjectSettingsView(activeView);
+  const showProjectChat =
+    (projectBasedChatsEnabled || hasProjectChatParam(location.search)) && agentChatEnabled && activeView === "tasks" && !filter;
 
   const projectQuery = useQuery(
     projectDetailQueryOptions(queryClient, routeProjectRef, lookupCompanyId),
@@ -105,7 +115,6 @@ export function ProjectDetail() {
   const canonicalProjectRef = project ? projectRouteRef(project) : routeProjectRef;
   const projectLookupRef = project?.id ?? routeProjectRef;
   const resolvedCompanyId = project?.companyId ?? routeCompanyId ?? selectedCompanyId;
-  const showAgentCreatedTasks = useShowAgentCreatedTasks(resolvedCompanyId ?? null, "paperclip:project-issues-view");
   const membershipsQuery = useResourceMemberships(resolvedCompanyId);
   const membershipMutation = useResourceMembershipMutation(resolvedCompanyId);
   const projectMembershipState = project?.id
@@ -134,16 +143,10 @@ export function ProjectDetail() {
   // distinguish "contribution unavailable" from "not asked yet" on cold loads.
   const pluginTabDecisionLoaded = Boolean(resolvedCompanyId) && !pluginDetailSlotsLoading;
   const resolvedProjectId = project?.id ?? (isUuidLike(routeProjectRef) ? routeProjectRef : null);
-  const projectIssuesQuery = useQuery({
-    ...projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, showAgentCreatedTasks),
-    queryFn: async ({ signal }) => {
-      const issues = await issuesApi.listAll(resolvedCompanyId!, { projectId: resolvedProjectId!, includeRoutineExecutions: true, includeAgentCreatedTasks: showAgentCreatedTasks }, { signal });
-      if (showAgentCreatedTasks) queryClient.setQueryData(projectWorkspaceIssuesQueryOptions(resolvedCompanyId, resolvedProjectId).queryKey, issues, { updatedAt: Date.now() });
-      return issues;
-    },
-    enabled: Boolean(activeView === "tasks" && resolvedCompanyId && resolvedProjectId),
-  });
-  const projectIssuesView = useQueryView(projectIssuesQuery);
+  useEffect(() => {
+    if (showProjectChat || project || activeView !== "tasks" || !resolvedCompanyId || !resolvedProjectId) return;
+    void prefetchCanonicalProjectTasks(queryClient, resolvedCompanyId, resolvedProjectId, workspace.userId);
+  }, [showProjectChat, project, activeView, resolvedCompanyId, resolvedProjectId, queryClient, workspace.userId]);
   const managedPluginOriginPrefix = project?.managedByPlugin ? `plugin:${project.managedByPlugin.pluginKey}` : "__none__";
   const pluginOperationsIssuesQuery = useQuery({
     queryKey: queryKeys.issues.listPluginOperationsByProject(
@@ -188,6 +191,13 @@ export function ProjectDetail() {
       ? syncProjectRouteAfterRename(queryClient, navigate, { ...route, updated })
       : false;
     if (!redirected && isLatestSave) {
+      if (
+        updated &&
+        route.lookupCompanyId === updated.companyId &&
+        (route.routeProjectRef === updated.id || route.routeProjectRef === projectRouteRef(updated))
+      ) {
+        queryClient.setQueryData([...queryKeys.projects.detail(route.routeProjectRef), updated.companyId], updated);
+      }
       queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(route.routeProjectRef) });
     }
     queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(projectLookupRef) });
@@ -207,6 +217,10 @@ export function ProjectDetail() {
         queryClient.invalidateQueries({ queryKey: ["issues"] });
         queryClient.invalidateQueries({ queryKey: queryKeys.projects.accessMembers(updated?.id ?? projectLookupRef) });
       }
+    },
+    onError: (error) => {
+      const { title, body } = describeError(error, { action: "save project" });
+      pushToast({ title, body, tone: "error" });
     },
   });
 
@@ -259,7 +273,7 @@ export function ProjectDetail() {
     if (projectView.kind === "error") return true;
     if (isLoading || projectView.kind === "reconnecting" || !project) return false;
     if (pluginTabFromSearch && !activePluginTab) return false;
-    if (activeView === "tasks") return projectIssuesView.kind !== "loading" && projectIssuesView.kind !== "reconnecting";
+    if (activeView === "tasks") return true;
     if (activeView === "plugin-operations") {
       return !project.managedByPlugin || (pluginOperationsView.kind !== "loading" && pluginOperationsView.kind !== "reconnecting");
     }
@@ -283,6 +297,7 @@ export function ProjectDetail() {
   }, [activeView, isSettingsView]);
 
   useEffect(() => {
+    if (showProjectChat && project) return;
     const projectLabel = project?.name ?? routeProjectRef ?? "Project";
     if (isSettingsView && activeSettingsTitle) {
       setBreadcrumbs([
@@ -296,7 +311,7 @@ export function ProjectDetail() {
       { label: "Projects", href: "/projects" },
       { label: projectLabel },
     ]);
-  }, [setBreadcrumbs, project, routeProjectRef, canonicalProjectRef, isSettingsView, activeSettingsTitle]);
+  }, [showProjectChat, setBreadcrumbs, project, routeProjectRef, canonicalProjectRef, isSettingsView, activeSettingsTitle]);
 
   useEffect(() => {
     if (!project) return;
@@ -305,17 +320,23 @@ export function ProjectDetail() {
       location.pathname.endsWith("/settings") ||
       location.pathname.endsWith("/context");
     if (routeProjectRef === canonicalProjectRef && !isAliasRoute) return;
+    const suffix = `${location.search}${location.hash}`;
     if (activeView === "tasks" && filter) {
-      navigate(`/projects/${canonicalProjectRef}/issues/${filter}`, { replace: true });
+      navigate(`/projects/${canonicalProjectRef}/issues/${filter}${suffix}`, { replace: true });
       return;
     }
-    navigate(projectDetailHref(canonicalProjectRef, activeView), { replace: true });
-  }, [project, routeProjectRef, canonicalProjectRef, activeView, filter, navigate, location.pathname]);
+    const target = projectDetailHref(canonicalProjectRef, activeView);
+    const nextUrl = target.includes("?") && location.search
+      ? `${target}${location.hash}`
+      : `${target}${suffix}`;
+    navigate(nextUrl, { replace: true });
+  }, [project, routeProjectRef, canonicalProjectRef, activeView, filter, navigate, location.pathname, location.search, location.hash]);
 
   useEffect(() => {
+    if (showProjectChat) return;
     closePanel();
     return () => closePanel();
-  }, [closePanel]);
+  }, [closePanel, showProjectChat]);
 
   useEffect(() => {
     if (!project?.id || projectMembershipState !== "joined") return;
@@ -355,6 +376,11 @@ export function ProjectDetail() {
   const updateProjectField = useCallback(async (field: ProjectConfigFieldKey, data: Record<string, unknown>) => {
     const requestId = (fieldSaveRequestIds.current[field] ?? 0) + 1;
     fieldSaveRequestIds.current[field] = requestId;
+    const existingTimer = fieldSaveTimers.current[field];
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      delete fieldSaveTimers.current[field];
+    }
     setFieldState(field, "saving");
     try {
       const updated = await projectsApi.update(projectLookupRef, data, resolvedCompanyId ?? lookupCompanyId);
@@ -442,6 +468,19 @@ export function ProjectDetail() {
     return <QueryErrorState size="page" error={error} action="load this project" onRetry={projectView.retry} retrying={projectView.isFetching} />;
   }
   if (!project) return null;
+
+  if (showProjectChat && resolvedCompanyId) {
+    return (
+      <Suspense fallback={<p className="py-4 text-sm text-muted-foreground">Loading project chat…</p>}>
+        <LazyProjectChatView
+          key={project.id}
+          project={project}
+          companyId={resolvedCompanyId}
+          canonicalProjectRef={canonicalProjectRef}
+        />
+      </Suspense>
+    );
+  }
   const showLeftProjectNotice =
     classicWorkspace && projectMembershipState === "left" && !dismissedLeftProjectIds.has(project.id);
   const projectMembershipPending =
@@ -551,7 +590,7 @@ export function ProjectDetail() {
           <div className="min-w-0 space-y-2">
             <InlineEditor
               value={project.name}
-              onSave={(name) => updateProject.mutate({ name })}
+              onSave={(name) => updateProject.mutateAsync({ name })}
               as="h2"
               className="text-xl font-bold"
             />
@@ -618,7 +657,11 @@ export function ProjectDetail() {
       )}
 
       {activeView === "tasks" && project?.id && resolvedCompanyId && (
-        <ProjectIssuesList projectId={project.id} projectName={project.name} companyId={resolvedCompanyId} issuesQuery={projectIssuesQuery} />
+        <CanonicalTasksView
+          projectId={project.id}
+          projectName={project.name}
+          companyId={resolvedCompanyId}
+        />
       )}
 
       {activeView === "plugin-operations" && project?.id && resolvedCompanyId && project.managedByPlugin && (
