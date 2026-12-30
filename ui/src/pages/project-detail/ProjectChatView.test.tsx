@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, useEffect, useRef, type ReactNode } from "react";
+import { act, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
@@ -10,6 +10,7 @@ import { agentsApi } from "@/api/agents";
 import { projectsApi } from "@/api/projects";
 import { BreadcrumbBar } from "@/components/BreadcrumbBar";
 import { BreadcrumbProvider } from "@/context/BreadcrumbContext";
+import { createProjectChatFeedNode, useProjectChatLaneSlot } from "@/components/project-chat/project-chat-feed";
 import { ProjectChatRecipientPicker } from "@/components/project-chat/ProjectChatRecipientPicker";
 import { PrimaryAgentPresentationProvider } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { projectChatDraftKey, useProjectChatRecipient, useProjectChatTimeline, type ProjectChatComposerHandle, type ProjectChatRecipientValue, type ProjectChatTimeline } from "@/components/project-chat/project-chat-room";
@@ -99,19 +100,23 @@ const composer = {
   text: "",
   blocked: null as string | null,
   sending: false,
+  accepts: true,
   refuse: vi.fn(),
   announceWait: vi.fn(),
   addText: vi.fn(),
   focus: vi.fn(() => true),
 };
+const laneMounts = vi.fn();
+const laneWindows = new Map<string, number>();
+const laneRows = new Map<string, { text: string; at: string; question?: boolean }[]>();
 let latestTimeline: ProjectChatTimeline | null = null;
-let flushRecipient: (sent: boolean) => void = () => {};
-let selectRecipient: (value: ProjectChatRecipientValue, quote?: string) => void = () => {};
+const flushes = new Map<string, (sent: boolean) => void>();
+let selectRecipient: (value: ProjectChatRecipientValue, quote?: string) => boolean = () => false;
 
 function ComposerStandIn() {
   const recipient = useProjectChatRecipient()!;
   latestTimeline = useProjectChatTimeline();
-  flushRecipient = recipient.flush;
+  flushes.set(recipient.value, recipient.flush);
   selectRecipient = recipient.select;
   const { registerComposer, draftKey } = recipient;
   const handle = useRef<ProjectChatComposerHandle>({
@@ -125,10 +130,24 @@ function ComposerStandIn() {
       return text;
     },
     addText: composer.addText,
+    acceptsText: () => composer.accepts,
     focus: composer.focus,
   });
   useEffect(() => registerComposer(handle), [registerComposer, draftKey]);
   return <ProjectChatRecipientPicker />;
+}
+
+function LaneStandIn({ issueId }: { issueId: string | null }) {
+  const slot = useProjectChatLaneSlot()!;
+  const { feed, lane } = slot;
+  const [rows] = useState(() => (laneRows.get(lane) ?? []).map(({ text, at, question }) => {
+    const node = createProjectChatFeedNode(lane, text);
+    node.textContent = text;
+    return { key: text, ms: Date.parse(at), item: question ? { kind: "pending_question" } as never : null, lane, node };
+  }));
+  useEffect(() => { laneMounts(lane); }, [lane]);
+  useLayoutEffect(() => feed.publish(lane, { ready: true, dock: true, rows, windowStart: laneWindows.get(lane) ?? -Infinity }), [feed, lane, rows, issueId]);
+  return <ComposerStandIn />;
 }
 
 vi.mock("@/api/agents", () => ({
@@ -258,6 +277,8 @@ vi.mock("@/pages/IssueDetail", () => ({
   TaskDetailSurface: (props: {
     conversation?: {
       agent: Agent;
+      issue?: Issue | null;
+      ownsPage?: boolean;
       projectId?: string | null;
       pageContext?: MinichatPageContextPayload | null;
       suppressBreadcrumbs?: boolean;
@@ -272,7 +293,7 @@ vi.mock("@/pages/IssueDetail", () => ({
         data-page-context-entity-id={props.conversation?.pageContext?.entityId ?? ""}
         data-page-context-url={props.conversation?.pageContext?.pageUrl ?? ""}
       >
-        <ComposerStandIn />
+        <LaneStandIn issueId={props.conversation?.issue?.id ?? null} />
       </div>
     );
   },
@@ -308,9 +329,13 @@ describe("ProjectChatView", () => {
     vi.mocked(projectsApi.getChat).mockReset().mockImplementation(async (projectId, agentId) => laneIssue(projectId, agentId));
     vi.mocked(projectsApi.ensureChat).mockReset().mockImplementation(async (projectId, agentId) => laneIssue(projectId, agentId));
     vi.mocked(projectsApi.listChatTimeline).mockReset().mockResolvedValue(EMPTY_PAGE);
-    Object.assign(composer, { text: "", blocked: null, sending: false });
+    Object.assign(composer, { text: "", blocked: null, sending: false, accepts: true });
     composer.refuse.mockReset();
     composer.addText.mockReset();
+    laneMounts.mockReset();
+    laneRows.clear();
+    laneWindows.clear();
+    flushes.clear();
     mockPanelState.panelVisible = false;
     mockPanelState.setPanelVisible.mockReset();
     mockPanelState.togglePanelVisible.mockReset();
@@ -366,8 +391,10 @@ describe("ProjectChatView", () => {
     });
   }
 
-  const picker = () => container.querySelector<HTMLButtonElement>('[data-testid="project-chat-recipient"]');
-  const surfaceAgent = () => container.querySelector('[data-testid="mock-task-detail-surface"]')?.getAttribute("data-agent-id");
+  const picker = () => Array.from(container.querySelectorAll<HTMLButtonElement>('[data-testid="project-chat-recipient"]'))
+    .find((button) => !button.closest(".hidden")) ?? null;
+  const surface = () => container.querySelector('[data-testid="project-chat-lane-surface"]:not(.hidden) [data-testid="mock-task-detail-surface"]');
+  const surfaceAgent = () => surface()?.getAttribute("data-agent-id");
   const draftKey = (recipient: ProjectChatRecipientValue) =>
     projectChatDraftKey({ companyId: COMPANY_ID, userId: USER_ID, projectId: PROJECT_A.id, recipient });
   async function pick(name: string) {
@@ -390,9 +417,8 @@ describe("ProjectChatView", () => {
     const heading = container.querySelector("h1");
     expect(heading?.textContent).toContain("Paperclip Core");
 
-    const surface = container.querySelector('[data-testid="mock-task-detail-surface"]');
-    expect(surface?.getAttribute("data-agent-id")).toBe("agent-mayer");
-    expect(surface?.getAttribute("data-project-id")).toBe("project-a");
+    expect(surfaceAgent()).toBe("agent-mayer");
+    expect(surface()?.getAttribute("data-project-id")).toBe("project-a");
     expect(mockPanelState.panelVisible).toBe(true);
     expect(surfaceSpy).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -411,7 +437,7 @@ describe("ProjectChatView", () => {
     });
     await pick("Alpha");
     await vi.waitFor(() => {
-      expect(container.querySelector('[data-testid="mock-task-detail-surface"]')?.getAttribute("data-agent-id")).toBe(
+      expect(surfaceAgent()).toBe(
         "agent-alpha",
       );
     });
@@ -431,7 +457,7 @@ describe("ProjectChatView", () => {
 
     renderProject(PROJECT_B, "agent-mayer");
     await vi.waitFor(() => {
-      expect(container.querySelector('[data-testid="mock-task-detail-surface"]')?.getAttribute("data-agent-id")).toBe(
+      expect(surfaceAgent()).toBe(
         "agent-mayer",
       );
     });
@@ -441,7 +467,7 @@ describe("ProjectChatView", () => {
 
     renderProject(PROJECT_A, "agent-mayer");
     await vi.waitFor(() => {
-      expect(container.querySelector('[data-testid="mock-task-detail-surface"]')?.getAttribute("data-agent-id")).toBe(
+      expect(surfaceAgent()).toBe(
         "agent-alpha",
       );
     });
@@ -483,16 +509,14 @@ describe("ProjectChatView", () => {
 
     renderProject(PROJECT_A, "agent-mayer");
     await vi.waitFor(() => {
-      const surface = container.querySelector('[data-testid="mock-task-detail-surface"]');
-      expect(surface?.getAttribute("data-page-context-entity-id")).toBe("project-a");
-      expect(surface?.getAttribute("data-page-context-url")).toBe("/projects/paperclip-core");
+      expect(surface()?.getAttribute("data-page-context-entity-id")).toBe("project-a");
+      expect(surface()?.getAttribute("data-page-context-url")).toBe("/projects/paperclip-core");
     });
 
     renderProject(PROJECT_B, "agent-mayer");
     await vi.waitFor(() => {
-      const surface = container.querySelector('[data-testid="mock-task-detail-surface"]');
-      expect(surface?.getAttribute("data-page-context-entity-id")).toBe("project-b");
-      expect(surface?.getAttribute("data-page-context-url")).toBe("/projects/cloud-console");
+      expect(surface()?.getAttribute("data-page-context-entity-id")).toBe("project-b");
+      expect(surface()?.getAttribute("data-page-context-url")).toBe("/projects/cloud-console");
     });
   });
 
@@ -529,7 +553,7 @@ describe("ProjectChatView", () => {
     expect(composer.text).toBe("On its way");
     composer.sending = false;
     composer.text = "";
-    act(() => flushRecipient(true));
+    act(() => flushes.get("agent:agent-mayer")!(true));
     await vi.waitFor(() => expect(surfaceAgent()).toBe("agent-alpha"));
     expect(loadDraft(draftKey("agent:agent-alpha"))).toBe("");
   });
@@ -541,8 +565,8 @@ describe("ProjectChatView", () => {
     await pick("Alpha");
     composer.sending = false;
     composer.text = "Refused text";
-    act(() => flushRecipient(false));
-    act(() => flushRecipient(true));
+    act(() => flushes.get("agent:agent-mayer")!(false));
+    act(() => flushes.get("agent:agent-mayer")!(true));
     await flush();
     expect(surfaceAgent()).toBe("agent-mayer");
     expect(composer.text).toBe("Refused text");
@@ -589,29 +613,105 @@ describe("ProjectChatView", () => {
     await vi.waitFor(() => expect(picker()?.textContent).toContain("To Alpha"));
   });
 
-  it("shows other conversations once, hides the open one, and fills in older pages", async () => {
-    const entry = (id: string, laneId: string | null, second: number): ProjectChatTimelineEntry => ({
-      id, laneId, kind: "message", body: id, replyTo: null, attachments: [],
-      author: { type: "user", id: "user-2", name: "Sam" },
-      recipient: { type: "agent", id: "agent-mayer", name: "Mayer" },
-      createdAt: new Date(Date.UTC(2026, 0, 5, 9, 0, second)).toISOString(),
-    });
-    const lane = (issueId: string, mine: boolean): ProjectChatLane => ({
-      issueId, mine, agentId: "agent-mayer", agentName: "Mayer", userId: mine ? USER_ID : "user-2",
-      userName: mine ? "Dana" : "Sam", working: false, needsRetry: false, pendingQuestions: 0,
-    });
-    const own = "lane-project-a-agent-mayer";
-    const lanes = [lane(own, true), lane("lane-sam", false)];
+  const entry = (id: string, laneId: string | null, second: number): ProjectChatTimelineEntry => ({
+    id, laneId, kind: "message", body: id, replyTo: null, attachments: [],
+    author: { type: "user", id: "user-2", name: "Sam" },
+    recipient: { type: "agent", id: "agent-mayer", name: "Mayer" },
+    createdAt: new Date(Date.UTC(2026, 0, 5, 9, 0, second)).toISOString(),
+  });
+  const lane = (agentId: string, mine = true): ProjectChatLane => ({
+    issueId: mine ? `lane-project-a-${agentId}` : "lane-sam", mine, agentId,
+    agentName: agentId === "agent-mayer" ? "Mayer" : "Alpha", userId: mine ? USER_ID : "user-2",
+    userName: mine ? "Dana" : "Sam", working: false, needsRetry: false, pendingQuestions: 0,
+  });
+  const feedRows = () => Array.from(container.querySelectorAll('[data-testid="project-chat-rows"] > *'));
+  const order = (...ids: string[]) => {
+    const positions = ids.map((id) => feedRows().findIndex((row) => row.textContent!.includes(id)));
+    expect(positions).toEqual([...positions].sort((left, right) => left - right));
+    expect(positions).not.toContain(-1);
+    for (const id of ids) expect(feedRows().filter((row) => row.textContent!.includes(id))).toHaveLength(1);
+  };
+
+  it("shows every conversation once in order and fills in older pages", async () => {
+    const lanes = [lane("agent-mayer"), lane("agent-mayer", false)];
+    const own = lanes[0]!.issueId;
+    laneRows.set("agent:agent-mayer", [{ text: "own-2", at: entry("", own, 2).createdAt }, { text: "own-5", at: entry("", own, 5).createdAt }]);
     vi.mocked(projectsApi.listChatTimeline).mockImplementation(async (_projectId, cursor) => cursor
       ? { lanes, nextCursor: null, entries: [entry("sam-1", "lane-sam", 1), entry("own-2", own, 2), entry("sam-3", "lane-sam", 3)] }
       : { lanes, nextCursor: "older", entries: [entry("sam-3", "lane-sam", 3), entry("people-4", null, 4), entry("own-5", own, 5)] });
     renderProject(PROJECT_A);
-    await vi.waitFor(() => expect(latestTimeline?.entries.map((item) => item.id)).toEqual(["sam-3", "people-4"]));
+    await vi.waitFor(() => expect(feedRows()).toHaveLength(3));
+    order("sam-3", "people-4", "own-5");
     expect(latestTimeline!.otherLanes.map((item) => item.issueId)).toEqual(["lane-sam"]);
-    expect(latestTimeline!.windowStart).toBe(Date.UTC(2026, 0, 5, 9, 0, 3));
     await act(async () => { await latestTimeline!.loadOlder(); });
-    await vi.waitFor(() => expect(latestTimeline!.entries.map((item) => item.id)).toEqual(["sam-1", "sam-3", "people-4"]));
-    expect(latestTimeline!.windowStart).toBe(-Infinity);
+    await vi.waitFor(() => expect(feedRows()).toHaveLength(5));
+    order("sam-1", "own-2", "sam-3", "people-4", "own-5");
+  });
+
+  it("keeps every message, its place in the page and the open side panel when the agent changes", async () => {
+    const lanes = [lane("agent-mayer"), lane("agent-alpha")];
+    laneRows.set("agent:agent-mayer", [{ text: "mayer-1", at: entry("", "", 1).createdAt }, { text: "mayer-3", at: entry("", "", 3).createdAt }]);
+    laneRows.set("agent:agent-alpha", [{ text: "alpha-2", at: entry("", "", 2).createdAt }]);
+    vi.mocked(projectsApi.listChatTimeline).mockResolvedValue({
+      lanes, nextCursor: null,
+      entries: [entry("mayer-1", lanes[0]!.issueId, 1), entry("alpha-2", lanes[1]!.issueId, 2), entry("mayer-3", lanes[0]!.issueId, 3)],
+    });
+    renderProject(PROJECT_A);
+    await vi.waitFor(() => expect(laneMounts).toHaveBeenCalledTimes(2));
+    order("mayer-1", "alpha-2", "mayer-3");
+    const nodes = feedRows();
+    const scroller = container.querySelector('[data-testid="task-chat-scroller"]');
+    const pageOwner = () => Array.from(new Map(surfaceSpy.mock.calls.map(([props]) => [props.conversation.agent.id, props.conversation.ownsPage])))
+      .filter(([, owns]) => owns).map(([id]) => id);
+    expect(pageOwner()).toEqual(["agent-mayer"]);
+    for (const name of ["Alpha", "Only people", "Mayer", "Alpha"]) {
+      await pick(name);
+      await vi.waitFor(() => expect(picker()?.textContent).toContain(name));
+      expect(feedRows()).toEqual(nodes);
+      expect(container.querySelector('[data-testid="task-chat-history-loading"]')).toBeNull();
+    }
+    expect(container.querySelector('[data-testid="task-chat-scroller"]')).toBe(scroller);
+    expect(laneMounts).toHaveBeenCalledTimes(2);
+    expect(pageOwner()).toEqual(["agent-mayer"]);
+  });
+
+  it("keeps older messages visible when an opened conversation has loaded only its newest part", async () => {
+    const own = lane("agent-mayer");
+    laneWindows.set("agent:agent-mayer", Date.parse(entry("", null, 5).createdAt));
+    laneRows.set("agent:agent-mayer", [{ text: "open-question", at: entry("", null, 0).createdAt, question: true }, { text: "own-3", at: entry("", null, 3).createdAt }, { text: "own-5", at: entry("", null, 5).createdAt }]);
+    vi.mocked(projectsApi.listChatTimeline).mockResolvedValue({
+      lanes: [own], nextCursor: null,
+      entries: [entry("people-1", null, 1), entry("own-2", own.issueId, 2), entry("own-3", own.issueId, 3), entry("own-5", own.issueId, 5)],
+    });
+    renderProject(PROJECT_A);
+    await vi.waitFor(() => expect(laneMounts).toHaveBeenCalled());
+    await vi.waitFor(() => expect(feedRows()).toHaveLength(5));
+    order("open-question", "people-1", "own-2", "own-3", "own-5");
+  });
+
+  it("closes the conversation that was used longest ago when more than six are open", async () => {
+    const roster = Array.from({ length: 9 }, (_, index) => ({ ...AGENTS[0]!, id: `agent-${index}`, urlKey: `mate-${index}`, name: `Mate ${index}` }) as Agent);
+    vi.mocked(agentsApi.list).mockResolvedValue(roster);
+    renderProject(PROJECT_A, null);
+    await vi.waitFor(() => expect(picker()).not.toBeNull());
+    for (const { name } of roster) await pick(name);
+    const open = () => Array.from(container.querySelectorAll("[data-project-chat-lane]")).map((node) => node.getAttribute("data-project-chat-lane"));
+    await vi.waitFor(() => expect(open().length).toBeLessThanOrEqual(6));
+    expect(open()).toContain("agent:agent-8");
+    expect(open()).toContain("agent:agent-7");
+    expect(open()).not.toContain("agent:agent-1");
+  });
+
+  it("keeps the recipient when the next composer still holds an unconfirmed message", async () => {
+    vi.mocked(projectsApi.listChatTimeline).mockResolvedValue({ lanes: [lane("agent-mayer"), lane("agent-alpha")], nextCursor: null, entries: [] });
+    renderProject(PROJECT_A);
+    await vi.waitFor(() => expect(laneMounts).toHaveBeenCalledTimes(2));
+    composer.text = "Please check";
+    composer.accepts = false;
+    await pick("Alpha");
+    expect(surfaceAgent()).toBe("agent-mayer");
+    expect(composer.addText).toHaveBeenCalledWith("Please check");
+    expect(composer.refuse).toHaveBeenCalledOnce();
   });
 
   it("keeps the picker's work linear over a 300-agent roster", async () => {
