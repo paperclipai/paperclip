@@ -551,7 +551,7 @@ type ContextAccessSource = {
   run: { responsibleUserId: string | null; contextSnapshot?: unknown };
 };
 
-const REQUEST_WORDING = "The person sees only the card, often in another conversation, and not your progress messages. When work cannot go on, the first sentence says what is missing and that the work waits for it. When you ask which one they mean, offer the ones you found as options. When an option or next step happens on another Paperclip page, link that page in the card: questions, descriptions and options all render Markdown links.";
+const REQUEST_WORDING = "The person sees only the card, often in another conversation, and not your progress messages. When work cannot go on, the first sentence says what is missing and that the work waits for it. When you ask which one they mean, offer the ones you found as options. When an option or next step happens on another Paperclip page, put a Markdown link to that page in the card's description.";
 const MUSE_HISTORY_BATCH_LIMIT = 50;
 
 export class PaperclipRunnerToolAuthority {
