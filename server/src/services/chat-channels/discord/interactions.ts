@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { ActionEvent } from "chat";
 import {
   chatActions,
@@ -96,9 +96,8 @@ export function createDiscordInteractions(
     companyId: string;
     endpointId: string;
     interactionId: string;
-    initialPublicationId: string;
   }): Promise<{ id: string; payload: SafeChatPublicationPayload } | null> {
-    const rows = await db
+    const [row] = await db
       .select({
         id: chatPublications.id,
         payload: chatPublications.payload,
@@ -109,37 +108,38 @@ export function createDiscordInteractions(
           eq(chatPublications.companyId, input.companyId),
           eq(chatPublications.endpointId, input.endpointId),
           eq(
-            sql<string>`${chatPublications.payload}->>'interactionId'`,
-            input.interactionId,
+            chatPublications.idempotencyKey,
+            `interaction-resolution:${input.interactionId}:${input.endpointId}`,
           ),
         ),
       )
-      .orderBy(desc(chatPublications.createdAt))
-      .limit(5);
-    return rows.find((row) => row.id !== input.initialPublicationId) ?? null;
+      .limit(1);
+    return row ?? null;
   }
 
-  async function requeueTerminalPublication(
-    companyId: string,
-    publicationId: string,
-  ): Promise<void> {
-    const now = new Date();
+  async function enqueueTerminalRepairPublication(input: {
+    companyId: string;
+    endpointId: string;
+    conversationId: string;
+    issueId: string;
+    interactionId: string;
+    repairVersion: number;
+    payload: SafeChatPublicationPayload;
+  }): Promise<void> {
     await db.transaction(async (tx) => {
       await notifyChatPublicationWork(tx);
       await tx
-        .update(chatPublications)
-        .set({
+        .insert(chatPublications)
+        .values({
+          companyId: input.companyId,
+          endpointId: input.endpointId,
+          conversationId: input.conversationId,
+          issueId: input.issueId,
+          idempotencyKey: `interaction-resolution:${input.interactionId}:${input.endpointId}:repair:${input.repairVersion}`,
+          payload: input.payload,
           state: "pending",
-          nextAttemptAt: now,
-          updatedAt: now,
         })
-        .where(
-          and(
-            eq(chatPublications.companyId, companyId),
-            eq(chatPublications.id, publicationId),
-            inArray(chatPublications.state, ["published", "retry", "failed"]),
-          ),
-        );
+        .onConflictDoNothing();
     });
   }
 
@@ -333,8 +333,9 @@ export function createDiscordInteractions(
         // Guard against a terminal settlement that completed while editMessage
         // was in flight: re-apply the terminal card so an unanswered card never
         // overwrites a settled interaction. If restoring the settled card fails
-        // transiently, durably requeue the terminal publication so the outbox
-        // worker retries until Discord reflects the settled state.
+        // transiently, insert a durable interaction-resolution repair row so
+        // the outbox worker replaces sourceMessageId even if the original
+        // terminal publication was concurrently streaming or already published.
         const stillPendingAfter = await isInteractionStillPending(
           record.endpoint.companyId,
           interaction.id,
@@ -344,7 +345,6 @@ export function createDiscordInteractions(
             companyId: record.endpoint.companyId,
             endpointId: record.endpoint.id,
             interactionId: interaction.id,
-            initialPublicationId: publication.id,
           });
           const terminalCard = terminal
             ? discordPublicationCard(terminal.payload)
@@ -360,10 +360,15 @@ export function createDiscordInteractions(
                 },
               );
             } catch {
-              await requeueTerminalPublication(
-                record.endpoint.companyId,
-                terminal.id,
-              );
+              await enqueueTerminalRepairPublication({
+                companyId: record.endpoint.companyId,
+                endpointId: record.endpoint.id,
+                conversationId: conversation.id,
+                issueId: interaction.issueId,
+                interactionId: interaction.id,
+                repairVersion: targetVersion,
+                payload: terminal.payload,
+              });
             }
           }
           return;
