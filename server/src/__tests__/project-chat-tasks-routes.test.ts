@@ -466,7 +466,7 @@ const support = await getEmbeddedPostgresTestSupport();
         };
         const both = (identifiers: string[]) => ({ questions: identifiers, receipts: identifiers });
         expect(await shown(lanes.danaMayer!)).toEqual(both(["PCT-70", "PCT-72", "PCT-74"]));
-        expect(await shown(lanes.danaCliptoon!)).toEqual(both([]));
+        expect(await shown(lanes.danaCliptoon!)).toEqual(both(["PCT-74"]));
         expect(await shown(own!.id)).toEqual(both(["PCT-70", "PCT-71", "PCT-72", "PCT-73"]));
       });
 

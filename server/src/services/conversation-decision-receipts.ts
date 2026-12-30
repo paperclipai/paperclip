@@ -186,24 +186,9 @@ export function conversationDecisionReceiptsService(db: Db) {
         ));
     };
     const withoutOwnLink = sql`not exists (select 1 from chat_task_handoffs own_handoff where own_handoff.task_id = ${issues.id})`;
-    // A project chat is one feed of the person's lanes, one per agent. Each task shows in one lane of that feed:
-    // the lane it reports to, else the first lane that sent it work, else the lane of its agent.
-    const projectId = conversation.conversationProjectId;
-    const linkedInProjectChat = (links: typeof chatTaskHandoffs | typeof chatTaskFollows, lanes?: SQL) => {
-      const table = sql.identifier(getTableName(links));
-      return sql`exists (select 1 from ${table} lane_link join ${issues} lane on lane.id = lane_link.conversation_id
-        where lane_link.task_id = ${issues.id} and lane.company_id = ${companyId}
-          and lane.conversation_project_id = ${projectId} and lane.conversation_user_id = ${options.userId} ${lanes ?? sql``})`;
-    };
-    const firstLaneWithTask = projectId
-      ? sql`not ${linkedInProjectChat(chatTaskHandoffs)} and not ${linkedInProjectChat(chatTaskFollows, sql`and lane.id < ${conversation.id}`)}`
-      : undefined;
-    const projectTaskWithoutLane = projectId
-      ? sql`${issues.projectId} = ${projectId} and not ${linkedInProjectChat(chatTaskHandoffs)} and not ${linkedInProjectChat(chatTaskFollows)}`
-      : undefined;
     const handoffQuery = linkArm(chatTaskHandoffs, issues.id)
       .unionAll(linkArm(chatTaskHandoffs, issues.parentId, withoutOwnLink))
-      .unionAll(linkArm(chatTaskFollows, issues.id, firstLaneWithTask))
+      .unionAll(linkArm(chatTaskFollows, issues.id))
       .unionAll(linkArm(chatTaskFollows, issues.parentId, withoutOwnLink));
 
     // Combine handoff, handed-off subtask and direct branches into one UNION ALL query so each arm
@@ -227,7 +212,7 @@ export function conversationDecisionReceiptsService(db: Db) {
               eq(issues.createdByUserId, options.userId),
               eq(issues.assigneeAgentId, conversation.conversationAgentId!),
               readable,
-              projectTaskWithoutLane,
+              conversation.conversationProjectId ? eq(issues.projectId, conversation.conversationProjectId) : undefined,
               // An older or different chat handoff must not re-enter through the
               // direct-task branch and bypass its original session/audience scope.
               sql`not exists (select 1 from ${chatTaskHandoffs} where ${chatTaskHandoffs.taskId} = ${issues.id}
