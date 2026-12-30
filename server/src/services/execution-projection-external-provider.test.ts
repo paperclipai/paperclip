@@ -222,6 +222,26 @@ const now = new Date("2026-10-13T18:36:00Z");
     }
   });
 
+  it("updates an offered Muse run when detector contact stops and returns without accepting it", async () => {
+    const f = await fixture("muse");
+    const contact = new Date(now.getTime() - 90_000);
+    const persist = (receiverContactAt: Date) => db.update(museAgentBindings)
+      .set({ receiverContactAt }).where(eq(museAgentBindings.id, f.bindingId));
+    const read = async (at: Date) => (await executionProjectionsForRuns(db, f.companyId, [f.runId], at)).get(f.runId);
+    await persist(contact);
+    const waiting = { phase: "waiting_for_provider", label: "Waiting for Muse", cause: null,
+      lastConfirmedActivityAt: now.toISOString(), canStop: true };
+    expect(await read(now)).toMatchObject(waiting);
+    const next = new Date(now.getTime() + 15_000);
+    expect(await read(next)).toMatchObject({ ...waiting, cause: "muse_receiver_wait", label: "No recent Muse detector check" });
+    await persist(next);
+    expect(await read(new Date(next.getTime() + 15_000))).toMatchObject(waiting);
+    const accepted = new Date(now.getTime() + 45_000);
+    await db.update(museRunnerAssignments).set({ status: "accepted", claimedAt: accepted, nativeAcceptedAt: accepted })
+      .where(eq(museRunnerAssignments.id, f.assignmentId));
+    expect(await read(accepted)).toMatchObject({ phase: "working", cause: null });
+  });
+
   it("batches direct Muse receiver waits only for exact queued agents and bindings", async () => {
     const companyId = randomUUID(), foreignCompanyId = randomUUID();
     await db.insert(companies).values([companyId, foreignCompanyId].map(id => ({
@@ -270,7 +290,7 @@ const now = new Date("2026-10-13T18:36:00Z");
       const projections = await executionProjectionsForRuns(reader, companyId, [staleRun, foreignRun, ...unchanged], now);
       expect(museReceiverReads()).toHaveLength(1);
       expect(projections.get(staleRun)).toMatchObject({
-        phase: "queued", cause: "muse_receiver_wait", label: "Waiting for Muse connection", canStop: true,
+        phase: "queued", cause: "muse_receiver_wait", label: "No recent Muse detector check", canStop: true,
       });
       expect(projections.has(foreignRun)).toBe(false);
       for (const id of unchanged) expect(projections.get(id)).toMatchObject({ phase: "queued", cause: null, canStop: true });
