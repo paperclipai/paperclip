@@ -7,8 +7,8 @@ type Person = Awaited<ReturnType<typeof createAuthenticatedPerson>>;
 const observers = new WeakMap<ChatCatalogContext, Person>();
 interface Pins { pins: string[] | null }
 /** The person's own sidebar: the one that carries the workspace navigation. */
-export const workspaceMenuLink = (page: Page, name: string) => page.getByRole("link", { name, exact: true }).and(page.locator("[data-more-destination]"));
 export const personalSidebar = (page: Page) => page.locator("aside").filter({ has: page.getByRole("navigation", { name: "Workspace navigation", exact: true }) }).first();
+export const workspaceMenuLink = (page: Page, name: string) => page.getByRole("link", { name, exact: true }).and(page.locator("[data-more-destination]"));
 /** Pinned entries in the order the sidebar shows them; each has one reorder handle that names its saved pin. */
 export const renderedPins = (sidebar: Locator) => sidebar.locator("button[data-sortable-handle-id]")
   .evaluateAll(handles => handles.map(handle => (handle as HTMLElement).dataset.sortableHandleId!));
