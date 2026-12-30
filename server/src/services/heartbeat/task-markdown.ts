@@ -333,6 +333,14 @@ export function buildPaperclipTaskMarkdown(input: {
         : input.grokChatOffer === "full"
           ? chatDirective.replace("a PAPERCLIP_API_KEY set in that terminal", "a value for `PAPERCLIP_API_KEY` in that terminal")
           : chatDirective, `Current composer mode: ${issue.workMode ?? "standard"}.`);
+      if (companyPagePrefix && !compactGrokChatOffer) {
+        lines.push(`Company link prefix: ${companyPagePrefix}. Use it as is; no lookup is needed.`);
+      }
+      if (issue.description?.trim() && !input.onboardingChat && !compactGrokChatOffer) {
+        lines.push(`This conversation has a saved description that is not shown here. ${input.nativeRunner
+          ? "Read it with get_task_context"
+          : "Read it from this issue"} before you say that a detail is missing or ask the person for it.`);
+      }
       if (input.onboardingChat) {
         lines.push("", "Onboarding conversation:",
           input.onboardingStartingPoint === "show_capabilities" ? ONBOARDING_CAPABILITIES_DIRECTIVE : ONBOARDING_CHAT_DIRECTIVE,

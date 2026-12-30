@@ -25,7 +25,7 @@ import { connectionManagementGuard, connectionRequestContext, connectionRequestU
 import { isStandardTrustRequest } from "./agent-person-authz.js";
 import { cancellationRequestId } from "../services/native-runtime/native-cancellation-request.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE } from "../services/native-runtime/completed-turn-cleanup.js";
-import { agentHarnessType, isEnvironmentDriverSupportedForAdapter, isProviderApiPlacementAgent, normalizeClaudeRunnerOptions, type AgentConfigurationWarning, type AgentRunnerChoice } from "@paperclipai/shared";
+import { agentHarnessType, isAwsAgentCoreRuntimeAgentConfig, isEnvironmentDriverSupportedForAdapter, isProviderApiPlacementAgent, normalizeClaudeRunnerOptions, type AgentConfigurationWarning, type AgentRunnerChoice } from "@paperclipai/shared";
 import { assertRunnerTaskEnvironmentSupportsHarness, resolveNewAgentRunnerForCompany } from "../services/agent-runner-selection.js";
 import { hasEnvBoundPluginRunnerCredential, PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver, pluginRunnerAiConnectionRequiredMessage, pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
@@ -374,6 +374,7 @@ import {
 import { managedAgentProfileService } from "../services/managed-agent-profiles.js";
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
 import { authorizeCompanyMicrosoftFoundryConnection } from "../services/microsoft-foundry/index.js";
+import { authorizeCompanyAwsAgentCoreConnection } from "../services/aws-agentcore/index.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
 
@@ -2204,6 +2205,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
           "Azure Foundry is experimental and disabled on this instance.",
           { code: "paperclip_runner_azure_foundry_disabled" },
         );
+      } else if (
+        asRecord(config)?.provider === "aws_agentcore" &&
+        isAwsAgentCoreRuntimeAgentConfig(asRecord(config))
+      ) {
+        if (experimental.enableAwsAgentcore !== true) throw unprocessable(
+          "AWS Bedrock & AgentCore is experimental and disabled on this instance.",
+          { code: "paperclip_runner_aws_agentcore_disabled" },
+        );
       } else if (asRecord(config)?.provider === "muse") {
         if (experimental.enableMuse !== true) throw unprocessable("Muse is experimental and disabled on this instance.", { code: "paperclip_runner_muse_disabled" });
       } else if (asRecord(config)?.provider === "grok_bot" && experimental.enableGrokBot !== true) {
@@ -2276,6 +2285,30 @@ function inlineAgentFileMimeType(filename: string): string | null {
         companyId,
         profile.managedProfileId,
       );
+    } else if (profile.provider === "aws_agentcore" && profile.backend === "aws_agentcore_runtime_api") {
+      if ((await instanceSettings.getExperimental()).enableAwsAgentcore !== true) {
+        throw unprocessable(
+          "AWS Bedrock & AgentCore is experimental and disabled on this instance.",
+          { code: "paperclip_runner_aws_agentcore_disabled" },
+        );
+      }
+      const req = foundryAccess?.req;
+      const userId = req ? responsibleUserForAiRequest(req) : null;
+      const mayInstall = Boolean(foundryAccess?.newAgent || foundryAccess?.allowInstall);
+      const allowUninstalledShared = Boolean(
+        mayInstall &&
+          req &&
+          (await canInstallSharedFoundryConnection(req, companyId, profile.connectionId)),
+      );
+      await authorizeCompanyAwsAgentCoreConnection(db, {
+        companyId,
+        connectionId: profile.connectionId,
+        userId,
+        agentId: foundryAccess?.agentId ?? null,
+        allowUninstalledPersonal: Boolean(mayInstall && userId),
+        allowUninstalledShared,
+        allowSystemSharedWithoutUser: !req,
+      });
     } else if (profile.provider === "aws_agentcore") {
       await remoteAgentProfileService(db).requireQualified(
         companyId,
@@ -2325,7 +2358,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
     adapterConfig: Record<string, unknown>,
     options: { agentId?: string | null; newAgent: boolean },
   ): Promise<{ connectionId: string; createdByUserId: string | null } | undefined> {
-    if (adapterType !== "paperclip_runner" || adapterConfig.provider !== "azure_foundry") {
+    if (
+      adapterType !== "paperclip_runner" ||
+      (adapterConfig.provider !== "azure_foundry" &&
+        !(adapterConfig.provider === "aws_agentcore" && isAwsAgentCoreRuntimeAgentConfig(adapterConfig)))
+    ) {
       return undefined;
     }
     let profile;
@@ -2337,7 +2374,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
       throw error;
     }
-    if (profile.provider !== "azure_foundry") return undefined;
+    if (
+      profile.provider !== "azure_foundry" &&
+      !(profile.provider === "aws_agentcore" && profile.backend === "aws_agentcore_runtime_api")
+    ) {
+      return undefined;
+    }
     if (req.actor.type === "agent") {
       await connectionManagementService(db).authorize(req.actor, "connections:profiles", {
         type: "connection_management",
@@ -2354,15 +2396,26 @@ function inlineAgentFileMimeType(filename: string): string | null {
       companyId,
       profile.connectionId,
     );
-    const authorized = await authorizeCompanyMicrosoftFoundryConnection(db, {
-      companyId,
-      connectionId: profile.connectionId,
-      userId,
-      agentId: options.agentId ?? null,
-      allowUninstalledPersonal: Boolean(userId),
-      allowUninstalledShared,
-      allowSystemSharedWithoutUser: false,
-    });
+    const authorized =
+      profile.provider === "azure_foundry"
+        ? await authorizeCompanyMicrosoftFoundryConnection(db, {
+            companyId,
+            connectionId: profile.connectionId,
+            userId,
+            agentId: options.agentId ?? null,
+            allowUninstalledPersonal: Boolean(userId),
+            allowUninstalledShared,
+            allowSystemSharedWithoutUser: false,
+          })
+        : await authorizeCompanyAwsAgentCoreConnection(db, {
+            companyId,
+            connectionId: profile.connectionId,
+            userId,
+            agentId: options.agentId ?? null,
+            allowUninstalledPersonal: Boolean(userId),
+            allowUninstalledShared,
+            allowSystemSharedWithoutUser: false,
+          });
     if (authorized.ownership !== "personal" && !allowUninstalledShared) {
       return undefined;
     }
@@ -2384,7 +2437,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
     ) {
       return input.nextAdapterConfig;
     }
-    if (["openai_dot", "claude_duet", "muse", "azure_foundry"].includes(String(input.nextAdapterConfig.provider))) return input.nextAdapterConfig;
+    if (
+      ["openai_dot", "claude_duet", "muse", "azure_foundry"].includes(String(input.nextAdapterConfig.provider)) ||
+      (input.nextAdapterConfig.provider === "aws_agentcore" && isAwsAgentCoreRuntimeAgentConfig(input.nextAdapterConfig))
+    ) {
+      return input.nextAdapterConfig;
+    }
     // A provisional setup harness supplies no Cursor model or permissions.
     // Legacy Cursor conversion still retains its provider-specific defaults.
     if (input.nextAdapterConfig.provider === "cursor_cloud" && input.previousAdapterType !== "cursor_cloud") return input.nextAdapterConfig;
@@ -6837,8 +6895,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
           : undefined;
       // Moving between standalone external/managed providers and general Runner is a new
       // selection. Preserve historical edits within the general Runner rollout.
+      const nextIsAwsRuntime =
+        rawEffectiveAdapterConfig.provider === "aws_agentcore" &&
+        isAwsAgentCoreRuntimeAgentConfig(rawEffectiveAdapterConfig);
+      const prevIsAwsRuntime =
+        existingRunnerProvider === "aws_agentcore" &&
+        isAwsAgentCoreRuntimeAgentConfig(existingAdapterConfig);
       if (!changingAdapterType && requestedAdapterType === "paperclip_runner" && (
         rawEffectiveAdapterConfig.provider === "claude_duet" ||
+        nextIsAwsRuntime ||
+        prevIsAwsRuntime ||
         (rawEffectiveAdapterConfig.provider !== existingRunnerProvider &&
           (["openai_dot", "muse", "azure_foundry"].includes(String(rawEffectiveAdapterConfig.provider)) || ["openai_dot", "muse", "azure_foundry"].includes(String(existingRunnerProvider)))))) {
         await assertSelectableAdapterType(requestedAdapterType, rawEffectiveAdapterConfig, existing.companyId);
@@ -6942,7 +7008,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       touchesAdapterConfiguration &&
       !isAgentSetupDraft(existing) &&
       requestedAdapterType === "paperclip_runner" &&
-      nextAiConfig.provider === "azure_foundry"
+      (nextAiConfig.provider === "azure_foundry" ||
+        (nextAiConfig.provider === "aws_agentcore" && isAwsAgentCoreRuntimeAgentConfig(nextAiConfig)))
         ? await resolveAzureFoundryConnectionInstallForAgent(
             req,
             existing.companyId,

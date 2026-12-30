@@ -3,9 +3,9 @@
  * `secret_ref` config bindings only with an explicit company context.
  */
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companySecretBindings } from "@paperclipai/db";
+import { companySecretBindings, environments, plugins } from "@paperclipai/db";
 import type { EnvSecretRefBinding, SecretProjectionClass, SecretVersionSelector } from "@paperclipai/shared";
 import { envBindingSecretRefSchema } from "@paperclipai/shared";
 import {
@@ -124,6 +124,104 @@ export function extractSecretRefBindingsFromConfig(
   return [...refsByPath.values()];
 }
 
+const PLUGIN_SECRET_URI_RE =
+  /^secret:\/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\?version=(\d+|latest))?$/i;
+
+/**
+ * Collect object-shaped `secret_ref` bindings, `secret://<uuid>` URIs, and
+ * schema-declared `format: "secret-ref"` bare UUID strings from a
+ * `driver: "plugin"` environment `driverConfig`.
+ */
+export function collectPluginDriverSecretRefs(
+  driverConfig: Record<string, unknown>,
+  configSchema?: Record<string, unknown> | null,
+): Array<{ secretId: string; configPath: string; versionSelector?: SecretVersionSelector }> {
+  const refsByPath = new Map<
+    string,
+    { secretId: string; configPath: string; versionSelector?: SecretVersionSelector }
+  >();
+  function walkDriver(value: unknown, path: string): void {
+    const normalizedPath = path || "$";
+    const binding = parseSecretRefBinding(value);
+    if (binding) {
+      refsByPath.set(normalizedPath, {
+        secretId: binding.secretId,
+        configPath: normalizedPath,
+        versionSelector: binding.version ?? "latest",
+      });
+      return;
+    }
+    if (typeof value === "string") {
+      const uriMatch = PLUGIN_SECRET_URI_RE.exec(value.trim());
+      if (uriMatch) {
+        const rawVer = uriMatch[2];
+        const versionSelector: SecretVersionSelector =
+          rawVer && rawVer !== "latest" ? Number(rawVer) : "latest";
+        refsByPath.set(normalizedPath, {
+          secretId: uriMatch[1]!,
+          configPath: normalizedPath,
+          versionSelector,
+        });
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => walkDriver(item, path ? `${path}.${index}` : String(index)));
+      return;
+    }
+    if (!isPlainRecord(value)) return;
+    for (const [key, child] of Object.entries(value)) {
+      walkDriver(child, path ? `${path}.${key}` : key);
+    }
+  }
+  walkDriver(driverConfig, "");
+
+  if (configSchema) {
+    for (const schemaPath of collectSecretRefPaths(configSchema)) {
+      if (refsByPath.has(schemaPath)) continue;
+      const current = readConfigValueAtPath(driverConfig, schemaPath);
+      if (typeof current === "string" && isUuidSecretRef(current.trim())) {
+        refsByPath.set(schemaPath, {
+          secretId: current.trim(),
+          configPath: schemaPath,
+          versionSelector: "latest",
+        });
+      }
+    }
+  }
+
+  return [...refsByPath.values()];
+}
+
+export async function collectPluginEnvironmentSecretRefs(
+  db: Db,
+  config: {
+    pluginKey: string;
+    driverKey: string;
+    driverConfig?: Record<string, unknown> | null;
+  },
+): Promise<Array<{ secretId: string; configPath: string; versionSelector?: SecretVersionSelector }>> {
+  let configSchema: Record<string, unknown> | null = null;
+  try {
+    const [pluginRow] = await db
+      .select({ manifestJson: plugins.manifestJson, status: plugins.status })
+      .from(plugins)
+      .where(eq(plugins.pluginKey, config.pluginKey))
+      .limit(1);
+    if (pluginRow && pluginRow.status !== "uninstalled") {
+      const driver = pluginRow.manifestJson?.environmentDrivers?.find(
+        (candidate) => candidate.driverKey === config.driverKey,
+      );
+      if (isPlainRecord(driver?.configSchema)) {
+        configSchema = driver.configSchema;
+      }
+    }
+  } catch {
+    // Fall back to explicit binding/URI extraction when an isolated test mock omits the plugins table.
+  }
+  return collectPluginDriverSecretRefs(config.driverConfig ?? {}, configSchema);
+}
+
 // ---------------------------------------------------------------------------
 // Handler factory
 // ---------------------------------------------------------------------------
@@ -194,7 +292,74 @@ export function createPluginSecretsHandler(
     const matchingVersion = rows.filter(
       (row) => row.versionSelector === String(input.versionSelector),
     );
-    return matchingVersion;
+    if (matchingVersion.length > 0) {
+      return matchingVersion;
+    }
+
+    // Plugin environment drivers (`driver: "plugin"`, e.g. `byoc-computer`) bind
+    // their `driverConfig` secret references to `{ targetType: "environment", targetId: environment.id }`.
+    // Allow the owning plugin worker (and never any other plugin) to resolve those bindings.
+    const envConditions = [
+      eq(companySecretBindings.companyId, input.companyId),
+      eq(companySecretBindings.targetType, "environment"),
+      eq(companySecretBindings.secretId, input.secretId),
+    ];
+    if (input.configPath) {
+      envConditions.push(eq(companySecretBindings.configPath, input.configPath));
+    }
+    const envBindingRows = (
+      await db
+        .select()
+        .from(companySecretBindings)
+        .where(and(...envConditions))
+    ).filter(
+      (row) =>
+        row.versionSelector === String(input.versionSelector) &&
+        isUuidSecretRef(row.targetId),
+    );
+    if (envBindingRows.length === 0) {
+      return [];
+    }
+
+    const [pluginRow] = await db
+      .select({ pluginKey: plugins.pluginKey })
+      .from(plugins)
+      .where(eq(plugins.id, pluginId))
+      .limit(1);
+    if (!pluginRow?.pluginKey) {
+      return [];
+    }
+
+    const envIds = [...new Set(envBindingRows.map((row) => row.targetId))];
+    const ownedEnvs = await db
+      .select({ id: environments.id, driver: environments.driver, config: environments.config })
+      .from(environments)
+      .where(inArray(environments.id, envIds));
+    const ownedEnvIds = new Set(
+      ownedEnvs
+        .filter(
+          (env) =>
+            env.driver === "plugin" &&
+            isPlainRecord(env.config) &&
+            env.config.pluginKey === pluginRow.pluginKey,
+        )
+        .map((env) => env.id),
+    );
+
+    const ownedBindings = envBindingRows.filter((row) => ownedEnvIds.has(row.targetId));
+    if (ownedBindings.length <= 1) {
+      return ownedBindings;
+    }
+    // Multiple environments owned by the same plugin in the same company may share one
+    // secret at the same `configPath`; collapse identical `(configPath, versionSelector)`
+    // bindings while still rejecting genuinely ambiguous multi-path lookups.
+    const byConfigPath = new Map<string, (typeof ownedBindings)[number]>();
+    for (const row of ownedBindings) {
+      if (!byConfigPath.has(row.configPath)) {
+        byConfigPath.set(row.configPath, row);
+      }
+    }
+    return [...byConfigPath.values()];
   }
 
   return {
@@ -238,8 +403,8 @@ export function createPluginSecretsHandler(
       const binding = bindings[0]!;
       return secretService(db).resolveSecretValue(companyId, bindingRef.secretId, versionSelector, {
         bindingContext: {
-          consumerType: "plugin",
-          consumerId: pluginId,
+          consumerType: binding.targetType === "environment" ? "environment" : "plugin",
+          consumerId: binding.targetType === "environment" ? binding.targetId : pluginId,
           configPath: binding.configPath,
           actorType: params.actorType ?? "plugin",
           actorId: params.actorId ?? pluginId,

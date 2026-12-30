@@ -37,7 +37,12 @@ import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection
 import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { findPluginRunnerTaskCleanupPendingError, isRetryablePluginTaskCleanupReason } from "./plugin-runner-task-cleanup-pending-error.js";
-import { isNonRetryablePluginTaskError, readPluginTaskError } from "./plugin-task-error.js";
+import {
+  classifyPluginTaskRpcError,
+  isNonRetryablePluginTaskError,
+  readPluginRpcErrorCodeName,
+  readPluginTaskError,
+} from "./plugin-task-error.js";
 import { ConfigurationIncompleteFailure } from "./configuration-incomplete.js";
 import { SSH_WORKSPACE_PATH_UNAVAILABLE, SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import { newTaskHostRunHarness } from "./native-runtime/native-warm-capability.js";
@@ -557,20 +562,40 @@ export function environmentRunOrchestrator(
       }
       const errors: unknown[] = [];
       const nonRetryableFailedLeaseIds = new Set<string>();
-      await environmentRuntime.releaseRunLeases(input.heartbeatRunId, "released", (leaseId, error) => {
+      const isRetryableRecoveryCleanupError = (error: unknown): boolean => {
         const diagnostic = (error as { cleanupDiagnostic?: Record<string, unknown> } | null)?.cleanupDiagnostic;
         const reason = typeof diagnostic?.reason === "string" ? diagnostic.reason : null;
         const pluginTaskError = readPluginTaskError(error);
-        const nonRetryable =
+        const rpcErrorCode = readPluginRpcErrorCodeName(error);
+        const rpcClassification = classifyPluginTaskRpcError(error, rpcErrorCode, null, null);
+        if (
           reason === "termination_unconfirmed" ||
           reason === "cleanup_failed" ||
           (reason !== null && !isRetryablePluginTaskCleanupReason(reason)) ||
-          (pluginTaskError !== null && isNonRetryablePluginTaskError(pluginTaskError));
-        if (nonRetryable) {
+          (pluginTaskError !== null && isNonRetryablePluginTaskError(pluginTaskError)) ||
+          rpcClassification.retryable === false
+        ) {
+          return false;
+        }
+        if (findPluginRunnerTaskCleanupPendingError(error) !== null) return true;
+        if (pluginTaskError !== null && pluginTaskError.retryable === true) return true;
+        if (rpcClassification.retryable === true) return true;
+        if (
+          error instanceof Error &&
+          (error.message === "Pending cleanup plugin worker is unavailable." ||
+            error.message === "Pending cleanup is still in flight.")
+        ) {
+          return true;
+        }
+        return false;
+      };
+      const recordCleanupError = (leaseId: string, error: unknown) => {
+        if (!isRetryableRecoveryCleanupError(error)) {
           nonRetryableFailedLeaseIds.add(leaseId);
         }
         errors.push(error);
-      });
+      };
+      await environmentRuntime.releaseRunLeases(input.heartbeatRunId, "released", recordCleanupError);
       const currentLeases = prior.length > 0
         ? await db.select({ id: environmentLeases.id, status: environmentLeases.status }).from(environmentLeases).where(and(
             eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
@@ -585,7 +610,7 @@ export function environmentRunOrchestrator(
           heartbeatRunId: input.heartbeatRunId,
           environment,
           leaseIds: pendingLeaseIds,
-          onLeaseReleaseError: (_id, error) => { errors.push(error); },
+          onLeaseReleaseError: recordCleanupError,
         });
       }
       // Same-run task resume requires every prior lease released with its receipt;
@@ -594,11 +619,49 @@ export function environmentRunOrchestrator(
         ? errors.length === 0
         : await remoteExecutionHasReleased(db, input.companyId, input.heartbeatRunId);
       if (!allReleased) {
+        const remainingLeases = prior.length > 0
+          ? await db.select({
+              id: environmentLeases.id,
+              status: environmentLeases.status,
+              metadata: environmentLeases.metadata,
+            }).from(environmentLeases).where(and(
+              eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
+            ))
+          : [];
+        const allUnsettledAreRetryablePendingCleanup =
+          remainingLeases.length > 0 &&
+          remainingLeases.some(lease => lease.status === "pending_cleanup") &&
+          remainingLeases.every(lease => {
+            if (lease.status === "pending_cleanup") {
+              const diag = lease.metadata?.runnerTaskCleanupDiagnostic as Record<string, unknown> | undefined;
+              const reason = typeof diag?.reason === "string" ? diag.reason : null;
+              return (
+                reason === null ||
+                (reason !== "termination_unconfirmed" &&
+                  reason !== "cleanup_failed" &&
+                  isRetryablePluginTaskCleanupReason(reason))
+              );
+            }
+            return (
+              (lease.status === "released" || lease.status === "expired") &&
+              Boolean(lease.metadata?.remoteExecutionTermination)
+            );
+          });
+        const retryableCleanupPending =
+          pendingLeaseIds.length > 0 &&
+          nonRetryableFailedLeaseIds.size === 0 &&
+          errors.length > 0 &&
+          errors.every(isRetryableRecoveryCleanupError) &&
+          allUnsettledAreRetryablePendingCleanup;
         throw Object.assign(
           new Error(NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED, { cause: errors[0] }),
           // A plain cleanup error as the cause must not hide this refusal in
           // run-failure reporting's uncoded catch-all group.
-          { code: NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED, groupsUncodedCause: true },
+          {
+            code: NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
+            groupsUncodedCause: true,
+            retryableCleanupPending,
+          },
         );
       }
     }
