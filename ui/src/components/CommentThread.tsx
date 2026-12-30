@@ -19,6 +19,8 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Identity } from "./Identity";
 import { InlineEntitySelector, type InlineEntityOption } from "./InlineEntitySelector";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody";
+import { ImageGalleryModal } from "./ImageGalleryModal";
+import { useMarkdownImageLightbox } from "@/hooks/useMarkdownImageLightbox";
 import { LazyMarkdownEditor as MarkdownEditor, type MarkdownEditorRef, type MentionOption } from "./LazyMarkdownEditor";
 import { OutputFeedbackButtons } from "./OutputFeedbackButtons";
 import { ApprovalCard } from "./ApprovalCard";
@@ -338,6 +340,8 @@ function CommentCard({
   queued?: boolean;
   externalReferences?: MarkdownExternalReferenceMap;
 }) {
+  const { containerRef, returnFocusRef, lightbox, openImage, closeLightbox } =
+    useMarkdownImageLightbox();
   const isHighlighted = highlightCommentId === comment.id;
   const isPending = comment.clientStatus === "pending";
   const isQueued = queued || comment.queueState === "queued" || comment.clientStatus === "queued";
@@ -423,8 +427,21 @@ function CommentCard({
         <div className="text-sm italic text-muted-foreground">Comment deleted</div>
       ) : (
         <>
-          <MarkdownBody className="text-sm" softBreaks inlineImageLayout="thread" externalReferences={externalReferences}
-            replayContent={chatReplayContent({ sourceChannel: comment.metadata?.sourceChannel })}>{comment.body}</MarkdownBody>
+          <div ref={containerRef}>
+            <MarkdownBody className="text-sm" softBreaks inlineImageLayout="thread" onImageClick={openImage} externalReferences={externalReferences}
+              replayContent={chatReplayContent({ sourceChannel: comment.metadata?.sourceChannel })}>{comment.body}</MarkdownBody>
+          </div>
+          {lightbox ? (
+            <ImageGalleryModal
+              items={lightbox.items}
+              initialIndex={lightbox.index}
+              open
+              onOpenChange={(open) => {
+                if (!open) closeLightbox();
+              }}
+              returnFocusRef={returnFocusRef}
+            />
+          ) : null}
           <StandaloneSchemaBlockList markdown={comment.body} schemaBlocks={comment.schemaBlocks} />
           <CommentKvLabelsBar kvLabels={comment.kvLabels} />
         </>

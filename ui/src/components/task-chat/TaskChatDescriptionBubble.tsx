@@ -3,8 +3,10 @@ import { useState } from "react";
 import { Pencil } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { FoldCurtain } from "@/components/FoldCurtain";
+import { ImageGalleryModal } from "@/components/ImageGalleryModal";
 import { InlineEditor } from "@/components/InlineEditor";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "@/components/MarkdownBody";
+import { useMarkdownImageLightbox } from "@/hooks/useMarkdownImageLightbox";
 import { StandaloneSchemaBlockList } from "@/components/SchemaBlockCard";
 import type { SchemaBlock } from "@paperclipai/shared";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
@@ -57,6 +59,8 @@ function initialsForName(name: string) {
 export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubbleProps) {
   const coordinator = useCoordinatorPresentation();
   const [editing, setEditing] = useState(false);
+  const { containerRef, returnFocusRef, lightbox, openImage, closeLightbox } =
+    useMarkdownImageLightbox();
   const isHuman = brief.author === "human";
   const hasCopyableText = brief.description.trim().length > 0;
   const hasDescription =
@@ -141,23 +145,37 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
             // toggle's muted colors need a lift on the solid blue bubble.
             toggleClassName={isHuman ? "text-white/80 hover:text-white hover:bg-white/10" : undefined}
           >
-            <MarkdownBody
-              // On the solid --liveness-blue human bubble, keep prose body text
-              // following the bubble's `text-white` in both themes.
-              className={isHuman ? "paperclip-markdown-on-accent" : undefined}
-              softBreaks
-              linkIssueReferences
-              inlineImageLayout="thread"
-              externalReferences={brief.externalReferences}
-              replayContent="work"
-            >
-              {brief.description}
-            </MarkdownBody>
+            <div ref={containerRef}>
+              <MarkdownBody
+                // On the solid --liveness-blue human bubble, keep prose body text
+                // following the bubble's `text-white` in both themes.
+                className={isHuman ? "paperclip-markdown-on-accent" : undefined}
+                softBreaks
+                linkIssueReferences
+                inlineImageLayout="thread"
+                onImageClick={openImage}
+                externalReferences={brief.externalReferences}
+                replayContent="work"
+              >
+                {brief.description}
+              </MarkdownBody>
+            </div>
             <StandaloneSchemaBlockList
               markdown={brief.description}
               schemaBlocks={brief.schemaBlocks}
             />
           </FoldCurtain>
+          {lightbox ? (
+            <ImageGalleryModal
+              items={lightbox.items}
+              initialIndex={lightbox.index}
+              open
+              onOpenChange={(open) => {
+                if (!open) closeLightbox();
+              }}
+              returnFocusRef={returnFocusRef}
+            />
+          ) : null}
         </div>
         {!isHuman ? (
           <button

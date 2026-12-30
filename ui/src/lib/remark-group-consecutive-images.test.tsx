@@ -75,6 +75,68 @@ describe("thread inline image layout and consecutive image grouping", () => {
     expect(html).toContain('data-image-count="2"');
   });
 
+  it("groups images across a mixed prose+image paragraph and a following image paragraph", () => {
+    const html = renderThreadMarkdown(
+      [
+        "Screenshots:",
+        "![one](/api/attachments/1/content)",
+        "",
+        "![two](/api/attachments/2/content)",
+      ].join("\n"),
+    );
+
+    expect(html).toContain("<p style=\"overflow-wrap:anywhere;word-break:break-word\">Screenshots:</p>");
+    expect(html).toContain('data-markdown-image-row="true"');
+    expect(html).toContain('data-image-count="2"');
+  });
+
+  it("groups images across a leading image paragraph and a following image+caption paragraph", () => {
+    const html = renderThreadMarkdown(
+      [
+        "![one](/api/attachments/1/content)",
+        "",
+        "![two](/api/attachments/2/content)",
+        "Caption below",
+      ].join("\n"),
+    );
+
+    expect(html).toContain('data-markdown-image-row="true"');
+    expect(html).toContain('data-image-count="2"');
+    expect(html).toContain("<p style=\"overflow-wrap:anywhere;word-break:break-word\">Caption below</p>");
+  });
+
+  it("groups resolved reference-style images and link-reference images", () => {
+    const html = renderThreadMarkdown(
+      [
+        "![one][img1]",
+        "",
+        "![two][img2]",
+        "",
+        "[![three][img3]][link3]",
+        "",
+        "[img1]: /api/attachments/1/content",
+        "[img2]: /api/attachments/2/content",
+        "[img3]: /api/attachments/3/content",
+        "[link3]: https://example.com/3",
+      ].join("\n"),
+    );
+
+    expect(html).toContain('data-markdown-image-row="true"');
+    expect(html).toContain('data-image-count="3"');
+  });
+
+  it("does not group unresolved reference-style images as image rows", () => {
+    const html = renderThreadMarkdown(
+      [
+        "![one][missing1]",
+        "",
+        "![two][missing2]",
+      ].join("\n"),
+    );
+
+    expect(html).not.toContain("data-markdown-image-row");
+  });
+
   it("groups linked images when they appear consecutively", () => {
     const html = renderThreadMarkdown(
       "[![one](/api/attachments/1/content)](https://example.com/1) [![two](/api/attachments/2/content)](https://example.com/2)",
