@@ -1,3 +1,5 @@
+import { assertNativeBlockedWait } from "../services/issues.js";
+import { requiresNativeBlockedWait } from "../services/routable-blocked.js";
 import { changeCommentReactionSchema, updateChatSettingsSchema } from "@paperclipai/shared";
 import { changeCommentReaction, withCommentReactions } from "../services/comment-reactions.js";
 import { filterActorReadableAssetIds } from "../services/asset-content-access.js";
@@ -17566,9 +17568,10 @@ export function issueRoutes(
             );
         }
       }
+      await assertNativeBlockedWait(db, existing.companyId, existing.id, nextStatus, req.body.blockedByIssueIds);
       const enteringBlocked =
         existing.status !== "blocked" && updateFields.status === "blocked";
-      if (enteringBlocked) {
+      if (enteringBlocked && !requiresNativeBlockedWait(existing.companyId)) {
         const requestedBlockerIds = Array.isArray(req.body.blockedByIssueIds)
           ? [...new Set(req.body.blockedByIssueIds as string[])]
           : null;

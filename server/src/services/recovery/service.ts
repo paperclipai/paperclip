@@ -1,3 +1,5 @@
+import { hasNativeBlockedWait } from "../issues.js";
+import { requiresNativeBlockedWait } from "../routable-blocked.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../continuation-cause.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
@@ -4408,6 +4410,24 @@ export function recoveryService(
       attemptCount: input.attemptCount,
       legacyEpisode: input.legacyEpisode,
     });
+    if (requiresNativeBlockedWait(input.issue.companyId) &&
+        !await hasNativeBlockedWait(db, input.issue.companyId, input.issue.id)) {
+      const updated = await issuesSvc.update(input.issue.id, { status: "todo" });
+      if (!updated) return null;
+      await recoveryActionsSvc.resolveActiveForIssue({
+        companyId: input.issue.companyId, sourceIssueId: input.issue.id, actionId: action.id,
+        status: "resolved", outcome: "restored", resolutionNote: "owner_work_returned_to_todo",
+      });
+      await logActivity(db, {
+        companyId: input.issue.companyId, actorType: "system", actorId: "recovery",
+        agentId: null, runId: input.latestRun?.id ?? null,
+        action: "issue.disposition_repair_returned_to_owner", entityType: "issue", entityId: input.issue.id,
+        details: { status: "todo", previousStatus: input.issue.status,
+          attemptCount: input.attemptCount, terminalReason: input.terminalReason, recoveryActionId: action.id,
+          sourceAssigneeAgentId: updated.assigneeAgentId, sourceAssigneeUserId: updated.assigneeUserId },
+      });
+      return updated;
+    }
     const now = new Date();
     await db
       .update(issueRecoveryActions)

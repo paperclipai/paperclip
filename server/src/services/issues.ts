@@ -1,3 +1,4 @@
+import { requiresNativeBlockedWait } from "./routable-blocked.js";
 import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
 import { assertAgentBatchEditInteraction, assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
@@ -3210,6 +3211,40 @@ async function listUnresolvedBlockerDetails(
         : ("not_done" as const),
     };
   });
+}
+
+export async function hasNativeBlockedWait(
+  dbOrTx: Pick<Db, "select">,
+  companyId: string,
+  id: string,
+  blockedByIssueIds?: string[],
+): Promise<boolean> {
+  const unresolved = blockedByIssueIds === undefined
+    ? (await listIssueDependencyReadinessMap(dbOrTx, companyId, [id])).get(id)?.unresolvedBlockerIssueIds ?? []
+    : await listUnresolvedBlockerIssueIds(dbOrTx, companyId, blockedByIssueIds);
+  if (unresolved.length > 0) return true;
+  const [approval] = await dbOrTx.select({ id: approvals.id })
+    .from(issueApprovals)
+    .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
+    .where(and(eq(issueApprovals.companyId, companyId), eq(approvals.companyId, companyId),
+      eq(issueApprovals.issueId, id), eq(approvals.status, "pending")))
+    .limit(1);
+  return Boolean(approval);
+}
+
+export async function assertNativeBlockedWait(
+  dbOrTx: Pick<Db, "select">,
+  companyId: string,
+  id: string,
+  status: string,
+  blockedByIssueIds?: string[],
+) {
+  if (status === "blocked" && requiresNativeBlockedWait(companyId) &&
+      !await hasNativeBlockedWait(dbOrTx, companyId, id, blockedByIssueIds)) {
+    throw unprocessable("blocked_requires_native_wait: use todo for owner work, link an unresolved blocker, or use in_review for review/approval", {
+      code: "blocked_requires_native_wait", alternatives: ["todo", "blockedByIssueIds", "in_review"],
+    });
+  }
 }
 
 async function listUnresolvedBlockerIssueIds(
@@ -13393,6 +13428,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         await notifyDeferredExecutionEligibility(tx, { companyId: values.companyId });
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
         values.id ??= randomUUID();
+        await assertNativeBlockedWait(tx, companyId, values.id, values.status ?? "backlog", blockedByIssueIds ?? []);
         await notifyIssueAttentionRetentionWork(tx, { companyId, newIssueId: values.id, parentId: values.parentId, originKind: values.originKind, originId: values.originId });
         if (values.originKind === "routine_execution") await notifyRoutineExecutionStatus(tx, values.id, companyId);
         const [issue] = await tx.insert(issues).values(values).returning();
@@ -14603,6 +14639,8 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
                 (blockedByIssueIds !== undefined || issueData.unblockDescriptor !== undefined)))) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
         }
+        await assertNativeBlockedWait(tx, receiptExisting.companyId, id,
+          patch.status ?? receiptExisting.status, blockedByIssueIds);
         if (patch.status !== undefined || patch.completedAt !== undefined || patch.cancelledAt !== undefined) {
           await notifyNativeHarnessBackupExpiration(tx, { companyId: receiptExisting.companyId, issueId: id });
         }
