@@ -395,18 +395,6 @@ export function InstanceExperimentalSettings() {
           ariaLabel="Toggle Code Mode experimental setting"
         />
 
-        <ExperimentalToggleCard
-          title="Command/Ctrl+Enter to Submit"
-          description="Restore the previous keyboard shortcut for task replies and new tasks: Command/Ctrl+Enter submits, and Enter adds a new line."
-          footnote="Off by default: Enter submits, and Shift+Enter adds a new line."
-          checked={experimentalQuery.data?.enableLegacyComposerSubmit === true}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableLegacyComposerSubmit: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableLegacyComposerSubmit"
-          managed={managedKeys.enableLegacyComposerSubmit}
-          ariaLabel="Toggle Command/Ctrl+Enter to submit"
-        />
-
         {experimentalQuery.data?.canUseThreeColumnDecisionInbox === true && (
           <ExperimentalToggleCard
             title={INSTANCE_FEATURE_CATALOG.enableThreeColumnDecisionInbox.title}
