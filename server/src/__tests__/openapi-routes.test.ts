@@ -737,6 +737,28 @@ describe("openapi routes", () => {
     expect(Object.keys(remove.responses)).toEqual(expect.arrayContaining(["200", "400", "401", "403", "404", "409"]));
   });
 
+  it("never requires a request body that has no fields, and keeps bodies with fields required", () => {
+    const { spec } = loadSpecRoutes();
+    const withoutFields: Array<{ operation: string; required: unknown }> = [];
+    for (const [routePath, item] of Object.entries<Record<string, any>>(spec.paths)) {
+      for (const [method, operation] of Object.entries(item)) {
+        const schema = operation?.requestBody?.content?.["application/json"]?.schema;
+        if (schema?.type !== "object" || !schema.properties || Object.keys(schema.properties).length > 0 || schema.additionalProperties) continue;
+        withoutFields.push({ operation: `${method.toUpperCase()} ${routePath}`, required: operation.requestBody.required });
+      }
+    }
+    expect(withoutFields.map(({ operation }) => operation)).toEqual(expect.arrayContaining([
+      "POST /api/issues/{id}/documents/{key}/revisions/{revisionId}/restore",
+      "POST /api/routine-triggers/{id}/rotate-secret",
+    ]));
+    expect(withoutFields.filter(({ required }) => required !== false)).toEqual([]);
+
+    for (const [method, routePath] of [
+      ["patch", "/api/issues/{id}"],
+      ["post", "/api/companies/{companyId}/folders/ensure-my"],
+    ] as const) expect(spec.paths[routePath][method].requestBody.required).toBe(true);
+  });
+
   it("documents masked board-only agent export settings and revision-checked writes", () => {
     const { spec } = loadSpecRoutes();
     const settings = spec.paths["/api/companies/{companyId}/observability"];
