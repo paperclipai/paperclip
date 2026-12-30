@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   heartbeatTimerPolicyIsWellFormed,
   parseHeartbeatPolicy,
-} from "../services/heartbeat/timer-policy.js";
+} from "./timer-policy.js";
 
 function agentWith(heartbeat: Record<string, unknown>) {
   return {
