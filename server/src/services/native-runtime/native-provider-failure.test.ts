@@ -817,4 +817,31 @@ describe("acpx stalled tool terminal classification", () => {
     });
     expect(JSON.stringify(fallback)).not.toContain("secret-detail");
   });
+
+  it("classifies message-only stalled tool errors when error code is generic provider_turn_failed", () => {
+    const observed = createNativeProviderFailureObservation({ kind: "acpx", agent: "grok", model: "grok-4.7" });
+    observed.observe({
+      ...event,
+      payload: {
+        status: "failed",
+        error: {
+          code: "provider_turn_failed",
+          message: "A pending tool call (kind execute) had no update and the turn remained silent for 2000s; Paperclip ended the hung turn.",
+          retryable: false,
+        },
+      },
+    });
+    const result = observed.forTerminal("turn", terminal);
+    expect(result).toEqual({
+      errorCode: "acpx_stalled_tool",
+      errorMessage: "A pending tool call (kind execute) had no update and the turn remained silent for 2000s; Paperclip ended the hung turn.",
+      diagnostic: {
+        provider: "acpx",
+        category: "stalled_tool",
+        agent: "grok",
+        toolKind: "execute",
+        silentSeconds: 2000,
+      },
+    });
+  });
 });

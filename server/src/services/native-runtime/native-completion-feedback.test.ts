@@ -429,6 +429,17 @@ describe("native final-response feedback", () => {
     } });
     await expect(nativeCompletionFeedback(db, value.runId, done)).resolves.toContain("Saved document");
   });
+  it("accepts a saved report when a repository fallback publishes file changes", async () => {
+    const value = await fixture();
+    const objective = "Save a document on this task. If the push fails, publish tested file changes through the Git API.";
+    const report = { ...done, evidence: [{ ref: value.saved.documentHref }] };
+    await db.update(issues).set({ description: objective }).where(eq(issues.id, value.issueId));
+    await expect(nativeCompletionFeedback(db, value.runId, report)).resolves.toContain(value.saved.documentHref);
+
+    await db.update(issues).set({ description: objective + " Attach a PDF." }).where(eq(issues.id, value.issueId));
+    await expect(nativeCompletionFeedback(db, value.runId, report)).rejects.toThrow("requested file");
+  });
+
   it("requires a requested JSON file even when the child task already has a saved result document", async () => {
     const value = await fixture();
     const objective = [

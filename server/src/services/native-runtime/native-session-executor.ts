@@ -183,7 +183,7 @@ import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { redactNativeFailureError } from "./native-failure-redaction.js";
 import { parseCodexCliVersion } from "./codex-runtime-compatibility.js";
 import { createNativeToolTrace, type NativeToolTrace } from "./native-tool-trace.js";
-import { ACPX_STALLED_TOOL_ERROR_CODE, createNativeProviderFailureObservation, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, type NativeTurnFailureDiagnostic } from "./native-provider-failure.js";
+import { ACPX_STALLED_TOOL_ERROR_CODE, isAcpxStalledToolMessage, createNativeProviderFailureObservation, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, type NativeTurnFailureDiagnostic } from "./native-provider-failure.js";
 import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
 import { nativeToolCatalogFallbackMode, openWithNativeToolCatalog, type NativeToolCatalogStartup } from "./native-tool-catalog-fallback.js";
@@ -12737,6 +12737,7 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX ||
     sourceFailureCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED ||
     sourceFailureCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED ||
+    sourceFailureCode === "configuration_incomplete" ||
     sourceFailureCode === "dot_remote_workspace_access_unavailable";
   const permissionDeclined = sourceFailureCode === "native_permission_declined";
   const exhausted = permanentFailure || permissionDeclined || attempt >= 3;
@@ -13289,7 +13290,9 @@ function classifyNativeSessionFailure(
   if (error instanceof NativeProviderSideEffectPendingError) return NATIVE_PROVIDER_SIDE_EFFECT_PENDING;
   if (error instanceof NativeProviderTerminalFailure) {
     if (error.providerCode === "approval_required") return "native_provider_approval_required";
-    if (error.providerCode === ACPX_STALLED_TOOL_ERROR_CODE) return ACPX_STALLED_TOOL_ERROR_CODE;
+    if (error.providerCode === ACPX_STALLED_TOOL_ERROR_CODE || isAcpxStalledToolMessage(error.message)) {
+      return ACPX_STALLED_TOOL_ERROR_CODE;
+    }
     // A /swarm turn the swarm route failed by its own closed code (no result,
     // helpers timed out, a blocked escape): each automatic attempt is a full,
     // billed swarm, so the person decides whether to retry it. Interruptions
@@ -13317,6 +13320,16 @@ function classifyNativeSessionFailure(
     return "native_provider_terminal_failed";
   }
   if (error instanceof NativeFinalizationMissingError) {
+    if (
+      isAcpxStalledToolMessage(error.message) ||
+      isAcpxStalledToolMessage(
+        (error as { cause?: unknown })?.cause instanceof Error
+          ? ((error as { cause: Error }).cause).message
+          : "",
+      )
+    ) {
+      return ACPX_STALLED_TOOL_ERROR_CODE;
+    }
     return error.dispositionRecoveryAttempted
       ? "native_provider_terminal_failed"
       : "native_session_interrupted";
@@ -13507,6 +13520,15 @@ function classifyNativeSessionFailure(
   }
   if (sandboxProviderFailureLabel(error).label === "sandbox_not_running") {
     return "provider_transport_failed";
+  }
+  if (isAcpxStalledToolMessage(message)) {
+    return ACPX_STALLED_TOOL_ERROR_CODE;
+  }
+  if (
+    /Plugin Runner does not support the selected provider routing/i.test(message) ||
+    (typeof (error as { code?: unknown })?.code === "string" && (error as { code: string }).code === "configuration_incomplete")
+  ) {
+    return "configuration_incomplete";
   }
   return "native_session_interrupted";
 }
