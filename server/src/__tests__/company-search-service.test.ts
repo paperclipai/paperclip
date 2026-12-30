@@ -4,6 +4,7 @@ import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
+  applyPendingMigrations,
   assets,
   companies,
   createDb,
@@ -922,6 +923,50 @@ describeEmbeddedPostgres("companySearchService", () => {
     expect(match.snippets[0]).toMatchObject({ field: "document" });
     expect(match.href).toContain("#document-");
   });
+
+  it("folds non-ASCII query tokens under a Unicode-folding collation", async () => {
+    // The suite database runs --locale=C, where lower() leaves non-ASCII bytes
+    // untouched and the case above passes with or without the fold. A sibling
+    // database created with an ICU collation makes SQL lower() fold Unicode,
+    // so this case genuinely distinguishes the folded needle: without
+    // lower(${token}) the "Éclat" token counts zero here too.
+    const foldedName = `paperclip_folded_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const baseUrl = externalDatabaseUrl ?? tempDb!.connectionString;
+    const foldedUrl = baseUrl.replace(/\/[^/]+$/, `/${foldedName}`);
+    await db.execute(sql.raw(`CREATE DATABASE "${foldedName}" TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'und'`));
+    let foldedDb: ReturnType<typeof createDb> | null = null;
+    try {
+      await applyPendingMigrations(foldedUrl);
+      foldedDb = createDb(foldedUrl, { maxConnections: 2 });
+      await foldedDb.execute(sql`CREATE EXTENSION IF NOT EXISTS pg_trgm`);
+      const foldedSvc = companySearchService(foldedDb);
+
+      const companyId = randomUUID();
+      await foldedDb.insert(companies).values({
+        id: companyId,
+        name: "Paperclip",
+        issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+        requireBoardApprovalForNewAgents: false,
+      });
+      const taskId = randomUUID();
+      await foldedDb.insert(issues).values({
+        id: taskId, companyId, title: "Coverage probe", description: null,
+        status: "todo", priority: "medium", identifier: null, hiddenAt: null,
+      });
+      await foldedDb.insert(issueComments).values({ companyId, issueId: taskId, body: "Only the beta half is here." });
+      const doc = randomUUID();
+      await foldedDb.insert(documents).values({ id: doc, companyId, title: "Findings", latestBody: "Éclat beta details.", format: "markdown" });
+      await foldedDb.insert(issueDocuments).values({ companyId, issueId: taskId, documentId: doc, key: "plan" });
+
+      const result = await foldedSvc.search(companyId, companySearchQuerySchema.parse({ q: "Éclat beta" }));
+      const match = result.results.find((row) => row.id === taskId)!;
+      expect(match.snippets[0]).toMatchObject({ field: "document" });
+      expect(match.href).toContain("#document-");
+    } finally {
+      await foldedDb?.$client.end({ timeout: 1 });
+      await db.execute(sql.raw(`DROP DATABASE IF EXISTS "${foldedName}"`));
+    }
+  }, 60_000);
 
   it("reflects edits, deleted comments and document updates immediately", async () => {
     const companyId = await createCompany();
