@@ -1,8 +1,8 @@
 # Google Sheets MCP Server
 
 First-party MCP server for Google Sheets API v4. It can run as a Paperclip
-`local_stdio` gallery connection or as a local Streamable HTTP server for
-Paperclip's `remote_http` connect-by-link flow.
+`local_stdio` gallery connection (retired — see below) or as a local
+Streamable HTTP server for Paperclip's `remote_http` connect-by-link flow.
 
 ## Configuration
 
@@ -29,28 +29,49 @@ paperclip-google-sheets-mcp-server \
 
 Share each allowed spreadsheet with the service account's `client_email`.
 
-## Paperclip `local_stdio` Test Path
+## Paperclip `local_stdio` Robot Path (retired)
 
-Use the Google Sheets gallery app when you want Paperclip to supervise the
-server as a stdio MCP process:
+> **Retired (remediation G-2 / PAP-58).** The Paperclip robot account
+> service-account connection method (`local`, stdio template
+> `paperclip.google-sheets`) was removed from the Google Sheets gallery app.
+> Direct Sheets API v4 robot access is now provided through the native Google
+> MCP OAuth connectors (the legacy Sheets MCP server and the official Google
+> connector).
+>
+> - The gallery and setup API no longer offer a `local` method. Gallery
+>   connects that select it — or legacy clients that imply it by sending a
+>   spreadsheet allowlist without a method key — and raw `local_stdio`
+>   connections that request the `paperclip.google-sheets` template are
+>   rejected with `google_sheets_robot_retired` (HTTP 422) before any
+>   connection row is written or any stdio process is spawned.
+> - Connections saved before the retirement remain visible but are projected
+>   as disabled with an error health status carrying an operator-readable
+>   reason. Catalog refresh, health checks, resume, and tool invocation are
+>   all rejected with the same reason before any spawn.
+> - Re-enabling this path requires a code change (restoring the `local` method
+>   in the app definition and removing the retirement gates) plus a documented
+>   legal exception. There is no runtime toggle. The `paperclip.google-sheets`
+>   stdio template stays in the approved template registry for that reason.
+
+The retired gallery flow worked as follows, for historical reference:
 
 1. Configure Paperclip's Google Sheets service account environment so the
-   gallery marks Google Sheets as available. The service account JSON must be
-   provided by `GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON` or
+   gallery marked Google Sheets as available. The service account JSON had to
+   be provided by `GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON` or
    `GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON_PATH`.
-2. Share every spreadsheet you want to test with the service account's
+2. Share every spreadsheet you wanted to test with the service account's
    `client_email`.
 3. In Paperclip, open the tool app gallery, choose **Google Sheets**, and paste
    one or more Google Sheets links.
-4. Save the app connection. Paperclip creates a `local_stdio` connection using
-   the `paperclip.google-sheets` template and passes the selected spreadsheet
-   IDs to this server as `GOOGLE_SHEETS_ALLOWED_SPREADSHEET_IDS`.
-5. Refresh the tool catalog and verify the Google Sheets tools appear for the
+4. Saving the app connection created a `local_stdio` connection using the
+   `paperclip.google-sheets` template and passed the selected spreadsheet IDs
+   to this server as `GOOGLE_SHEETS_ALLOWED_SPREADSHEET_IDS`.
+5. Refreshing the tool catalog surfaced the Google Sheets tools for the
    connection.
 
-In this path, the spreadsheet allowlist comes from the gallery wizard. Every
-tool call is still checked against the server-side allowlist before the server
-calls Google.
+In this path, the spreadsheet allowlist came from the gallery wizard. Every
+tool call was still checked against the server-side allowlist before the server
+called Google.
 
 ## Paperclip `remote_http` Test Path
 

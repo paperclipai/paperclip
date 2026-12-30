@@ -123,3 +123,66 @@ describe("connection-methods retired persisted Buffer OAuth compatibility", () =
     ).toThrow("This app does not have an available connection method");
   });
 });
+
+describe("connection-methods retired Google Sheets robot compatibility", () => {
+  it("still rejects starting new Google Sheets setup with the retired local method key", () => {
+    const sheets = getConnectableAppDefinition("google-sheets");
+    expect(sheets).toBeTruthy();
+    expect(() => connectionMethodFor(sheets!, "local")).toThrow(
+      "This app does not have an available connection method",
+    );
+  });
+
+  it("resolves an already-persisted robot connection without throwing", () => {
+    const sheets = getConnectableAppDefinition("google-sheets");
+    expect(sheets).toBeTruthy();
+
+    const persistedRobotConnection = {
+      transport: "local_stdio" as const,
+      config: {
+        sourceTemplateKey: "google-sheets",
+        connectionMethodKey: "local",
+        templateId: "paperclip.google-sheets",
+        allowedSpreadsheetIds: ["sheet-a"],
+      },
+      transportConfig: {
+        sourceTemplateKey: "google-sheets",
+        connectionMethodKey: "local",
+        templateId: "paperclip.google-sheets",
+      },
+    };
+
+    const resolved = connectionMethodForConnection(
+      sheets!,
+      persistedRobotConnection,
+    );
+    expect(resolved).toMatchObject({
+      key: "local",
+      transport: "local_stdio",
+      auth: "none",
+      defaults: { templateKey: "paperclip.google-sheets" },
+      capabilityProfile: { key: "robot" },
+    });
+    expect(projectedConnectionHeaders(persistedRobotConnection)).toEqual({});
+  });
+
+  it("resolves a persisted native Sheets MCP connection through the live definition", () => {
+    const sheets = getConnectableAppDefinition("google-sheets");
+    expect(sheets).toBeTruthy();
+
+    const resolved = connectionMethodForConnection(sheets!, {
+      transport: "mcp_remote" as const,
+      config: {
+        sourceTemplateKey: "google-sheets",
+        connectionMethodKey: "customer-read-oauth",
+        url: "https://sheetsmcp.googleapis.com/mcp/v1",
+      },
+      transportConfig: {},
+    });
+    expect(resolved).toMatchObject({
+      key: "customer-read-oauth",
+      transport: "mcp_remote",
+      auth: "oauth",
+    });
+  });
+});

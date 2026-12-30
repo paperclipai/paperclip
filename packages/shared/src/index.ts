@@ -3200,6 +3200,8 @@ export { isCatalogEntryBlocked, isCatalogEntryOffered, isCatalogEntryRemovedByPr
 
 export { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "./retired-composio.js";
 
+export { isRetiredGoogleSheetsRobotConnection, RETIRED_GOOGLE_SHEETS_ROBOT_MESSAGE } from "./retired-google-sheets.js";
+
 export * from "./slack-tools.js";
 export * from "./microsoft-teams-tools.js";
 

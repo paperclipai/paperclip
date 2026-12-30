@@ -2,11 +2,12 @@ import { redactedVercelGrant } from "../vercel-credentials.js";
 import { connectionPurposeTransportSchema } from "@paperclipai/shared";
 import { connectionGrants, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import type { ToolConnection, ToolConnectionInstall } from "@paperclipai/shared";
-import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
+import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE, isRetiredGoogleSheetsRobotConnection, RETIRED_GOOGLE_SHEETS_ROBOT_MESSAGE } from "@paperclipai/shared";
 
 export function toConnection(row: typeof toolConnections.$inferSelect): ToolConnection {
   connectionPurposeTransportSchema.parse(row);
   const retired = isRetiredComposioConnection(row);
+  const retiredSheetsRobot = isRetiredGoogleSheetsRobotConnection(row);
   return {
     id: row.id,
     companyId: row.companyId,
@@ -22,14 +23,18 @@ export function toConnection(row: typeof toolConnections.$inferSelect): ToolConn
     externalCredential: row.externalCredential ?? null,
     credentialPolicy: row.credentialPolicy,
     status: row.status,
-    enabled: row.enabled && !retired,
+    enabled: row.enabled && !retired && !retiredSheetsRobot,
     agentInstructions: row.agentInstructions ?? null,
     config: row.config ?? {},
     transportConfig: row.transportConfig ?? {},
     credentialRefs: row.credentialRefs ?? [],
     credentialSecretRefs: row.credentialSecretRefs ?? [],
-    healthStatus: retired ? "error" : row.healthStatus,
-    healthMessage: retired ? RETIRED_COMPOSIO_MESSAGE : row.healthMessage,
+    healthStatus: retired || retiredSheetsRobot ? "error" : row.healthStatus,
+    healthMessage: retired
+      ? RETIRED_COMPOSIO_MESSAGE
+      : retiredSheetsRobot
+        ? RETIRED_GOOGLE_SHEETS_ROBOT_MESSAGE
+        : row.healthMessage,
     healthCheckedAt: row.healthCheckedAt,
     lastHealthAt: row.lastHealthAt,
     lastCatalogRefreshAt: row.lastCatalogRefreshAt,

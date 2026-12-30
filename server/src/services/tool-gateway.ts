@@ -323,7 +323,7 @@ import {
 } from "./tool-runtime-supervisor.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
 import { unresolvedRecoveryToolInvocation } from "./recovery-effect-receipts.js";
-import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
+import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE, isRetiredGoogleSheetsRobotConnection, RETIRED_GOOGLE_SHEETS_ROBOT_MESSAGE } from "@paperclipai/shared";
 import {
   isPaperclipCloudConnectorStrategy,
   PaperclipCloudConnectorError,
@@ -7762,6 +7762,9 @@ export function createToolGatewayService(
     if (isRetiredComposioConnection(connection)) {
       throw new ToolGatewayHttpError(422, RETIRED_COMPOSIO_MESSAGE, "composio_broker_retired");
     }
+    if (isRetiredGoogleSheetsRobotConnection(connection)) {
+      throw new ToolGatewayHttpError(422, RETIRED_GOOGLE_SHEETS_ROBOT_MESSAGE, "google_sheets_robot_retired");
+    }
     if (!connection.enabled || connection.status !== "active") {
       throw new ToolGatewayHttpError(
         403,
@@ -8482,6 +8485,9 @@ export function createToolGatewayService(
         "Assigned MCP connection transport is unsupported",
         "mcp_transport_unsupported",
       );
+    }
+    if (isRetiredGoogleSheetsRobotConnection(input.connection)) {
+      throw new ToolGatewayHttpError(422, RETIRED_GOOGLE_SHEETS_ROBOT_MESSAGE, "google_sheets_robot_retired");
     }
     const template = await resolveLocalStdioRuntimeTemplate(input.connection);
     const grant = await resolveConnectionGrant(input.session, input.connection);

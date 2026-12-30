@@ -4,12 +4,15 @@ import type { Db } from "@paperclipai/db";
 import { toolConnections } from "@paperclipai/db";
 import { getConnectableAppDefinition } from "@paperclipai/shared";
 import { forbidden, unprocessable } from "../../../errors.js";
-import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
+import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE, isRetiredGoogleSheetsRobotConnection, RETIRED_GOOGLE_SHEETS_ROBOT_MESSAGE } from "@paperclipai/shared";
 import { readCachedToolApplicationById } from "../../tool-access-read-cache.js";
 
 export function assertSupportedConnection(connection: typeof toolConnections.$inferSelect) {
   if (isRetiredComposioConnection(connection)) {
     throw unprocessable(RETIRED_COMPOSIO_MESSAGE, { code: "composio_broker_retired" });
+  }
+  if (isRetiredGoogleSheetsRobotConnection(connection)) {
+    throw unprocessable(RETIRED_GOOGLE_SHEETS_ROBOT_MESSAGE, { code: "google_sheets_robot_retired" });
   }
 }
 

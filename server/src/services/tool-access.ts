@@ -135,6 +135,7 @@ import {
   checkMcpRemoteHeaderValue,
   mcpRemoteHeaderNameFromConfigPath,
   mcpRemoteHeaderRejectionMessage,
+  RETIRED_GOOGLE_SHEETS_ROBOT_MESSAGE,
 } from "@paperclipai/shared";
 import {
   badRequest,
@@ -2205,6 +2206,18 @@ export function toolAccessService(
       Array.isArray(input.configValues?.allowedSpreadsheetIds)
         ? "local"
         : input.connectionMethodKey;
+    // The Paperclip robot service-account method was retired from the gallery
+    // definition (remediation G-2). Reject explicit and legacy-inferred
+    // selections here, before any row is written or any stdio process spawns;
+    // native Google MCP OAuth connectors are unaffected.
+    if (
+      galleryEntry?.slug === GOOGLE_SHEETS_GALLERY_KEY &&
+      inferredMethodKey === "local"
+    ) {
+      throw unprocessable(RETIRED_GOOGLE_SHEETS_ROBOT_MESSAGE, {
+        code: "google_sheets_robot_retired",
+      });
+    }
     if (!galleryEntry && input.connectionMethodKey)
       throw badRequest("Connection method selection requires a gallery app");
     if (
@@ -2837,7 +2850,16 @@ export function toolAccessService(
     }
     if (transport === "mcp_remote")
       await assertRemoteConnectionEndpointsAllowed(config);
-    if (transport === "local_stdio") await stdioTemplateId(companyId, config);
+    if (transport === "local_stdio") {
+      // The robot service-account template was retired (remediation G-2): a
+      // raw create must not re-establish it. Saved rows created before the
+      // retirement are rejected at discovery, health, and spawn time instead.
+      if (config.templateId === GOOGLE_SHEETS_TEMPLATE_ID)
+        throw unprocessable(RETIRED_GOOGLE_SHEETS_ROBOT_MESSAGE, {
+          code: "google_sheets_robot_retired",
+        });
+      await stdioTemplateId(companyId, config);
+    }
     await assertLocalStdioCanBeEnabled(transport, false);
 
     const credentialValues = input.credentialValues ?? {};

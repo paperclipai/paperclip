@@ -52,6 +52,7 @@ export function healthFailureHttpStatus(failure: {
   if (failure.code === "agent_authorization_required" || failure.code === "agent_authorization_ambiguous") return 422;
   if (failure.code === "github_installation_required") return 422;
   if (failure.code === "composio_broker_retired") return 422;
+  if (failure.code === "google_sheets_robot_retired") return 422;
   if (failure.code === CREDENTIAL_DESTINATION_CHANGED) return 422;
   if (failure.code === "tool_connection_transport_unsupported") return 422;
   if (failure.code === "cognee_access_unverified" || failure.code === "memory_api_key_rejected") return 422;
@@ -122,7 +123,7 @@ export function sanitizeHttpFailure(error: unknown): {
     if (code === "tool_connection_transport_unsupported") {
       return { status: "error", message: error.message, code };
     }
-    if (code === "composio_broker_retired" || code === CREDENTIAL_DESTINATION_CHANGED) {
+    if (code === "composio_broker_retired" || code === "google_sheets_robot_retired" || code === CREDENTIAL_DESTINATION_CHANGED) {
       return { status: "error", message: error.message, code };
     }
     if (typeof code === "string" && code.startsWith("remote_http_")) {

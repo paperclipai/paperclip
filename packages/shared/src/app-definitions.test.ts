@@ -1019,6 +1019,23 @@ describe("AppDefinition catalog", () => {
       );
     }
   });
+  it("retires the Google Sheets robot local method from the connectable definition", () => {
+    const sheets = getConnectableAppDefinition("google-sheets");
+    expect(sheets).toBeTruthy();
+    expect(sheets!.methods.map((method) => method.key)).toEqual([
+      "paperclip-read",
+      "customer-read-oauth",
+      "paperclip-write",
+      "customer-write-oauth",
+    ]);
+    for (const method of sheets!.methods) {
+      expect(method.transport).toBe("mcp_remote");
+      expect(method.auth).toBe("oauth");
+    }
+    expect(
+      getAvailableConnectionMethods(sheets!).map((method) => method.key),
+    ).not.toContain("local");
+  });
   it("withholds unverified and reserved providers from the app store without deleting their definitions", () => {
     expect([...APP_STORE_HIDDEN_SLUGS].sort()).toEqual([
       "beehiiv",

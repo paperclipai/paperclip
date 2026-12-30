@@ -82,6 +82,7 @@ import {
   createToolConnectionSchema,
   type CreateToolConnection,
   type GoogleWorkspaceConnectorProfileId,
+  RETIRED_GOOGLE_SHEETS_ROBOT_MESSAGE,
 } from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
@@ -356,6 +357,69 @@ async function createComposioParentAndChild(
     })
     .returning();
   return { parent: parent!, child: child! };
+}
+
+/**
+ * A Google Sheets robot connection saved before the G-2 retirement: the
+ * service-account stdio template with the retired `local` method. Inserted
+ * directly so retirement-path tests exercise saved rows, not new setup.
+ */
+async function createSavedGoogleSheetsRobotConnection(
+  db: ReturnType<typeof createDb>,
+  companyId: string,
+  allowedSpreadsheetIds: string[],
+  name = "Robot sheets",
+) {
+  // tool_applications is unique on (company_id, name); several saved robot
+  // connections can share one company's application row.
+  const [existingApplication] = await db
+    .select()
+    .from(toolApplications)
+    .where(
+      and(
+        eq(toolApplications.companyId, companyId),
+        eq(toolApplications.name, "Google Sheets"),
+      ),
+    );
+  const application =
+    existingApplication ??
+    (
+      await db
+        .insert(toolApplications)
+        .values({
+          companyId,
+          name: "Google Sheets",
+          type: "mcp_stdio",
+          status: "active",
+        })
+        .returning()
+    )[0]!;
+  const [connection] = await db
+    .insert(toolConnections)
+    .values({
+      companyId,
+      applicationId: application!.id,
+      name,
+      uid: `google-sheets/robot/${randomUUID()}`,
+      transport: "local_stdio",
+      authKind: "none",
+      status: "active",
+      enabled: true,
+      config: {
+        sourceTemplateKey: "google-sheets",
+        connectionMethodKey: "local",
+        templateId: "paperclip.google-sheets",
+        allowedSpreadsheetIds,
+        robotEmail: "robot@example.iam.gserviceaccount.com",
+        env: {
+          GOOGLE_SHEETS_ALLOWED_SPREADSHEET_IDS:
+            allowedSpreadsheetIds.join(","),
+        },
+      },
+      transportConfig: {},
+    })
+    .returning();
+  return connection!;
 }
 
 // Build a Response-like object that mirrors what `fetch` returns for an MCP
@@ -5944,11 +6008,24 @@ describeEmbeddedPostgres("tool access service", () => {
         expect.objectContaining({
           slug: "google-sheets",
           methods: expect.arrayContaining([
-            expect.objectContaining({ key: "local", transport: "local_stdio" }),
+            expect.objectContaining({
+              key: "customer-read-oauth",
+              transport: "mcp_remote",
+            }),
+            expect.objectContaining({
+              key: "customer-write-oauth",
+              transport: "mcp_remote",
+            }),
           ]),
         }),
       ]),
     );
+    // The service-account robot `local` method is retired (G-2/PAP-58); only
+    // the native Google MCP OAuth connectors remain selectable.
+    const sheetsMethods = res.body.apps
+      .find((app: { slug: string }) => app.slug === "google-sheets")
+      .methods.map((method: { key: string }) => method.key);
+    expect(sheetsMethods).not.toContain("local");
   });
 
   it("quarantines newly discovered Enterpret tools on later refreshes", async () => {
@@ -7685,7 +7762,7 @@ describeEmbeddedPostgres("tool access service", () => {
     );
   });
 
-  it("rejects Google Sheets gallery connects that claim a spreadsheet bound to another company", async () => {
+  it("rejects Google Sheets robot gallery connects, including legacy clients and cross-company claims", async () => {
     const companyA = await createCompany(db);
     const companyB = await createCompany(db);
     const service = createTestToolAccessService(db);
@@ -7696,17 +7773,15 @@ describeEmbeddedPostgres("tool access service", () => {
       }),
     );
 
-    await service.connectGalleryApp(
+    // A saved robot connection from before the retirement, claiming the sheet.
+    await createSavedGoogleSheetsRobotConnection(
+      db,
       companyB.id,
-      {
-        galleryKey: "google-sheets",
-        connectionMethodKey: "local",
-        name: "Company B sheets",
-        configValues: { allowedSpreadsheetIds: ["shared-sheet"] },
-      },
-      { actorType: "user", actorId: "board-b" },
+      ["shared-sheet"],
     );
 
+    // The robot email is configured, so availability alone would allow the
+    // connect; the retirement gate must reject it before any row is written.
     await expect(
       service.connectGalleryApp(
         companyA.id,
@@ -7719,111 +7794,145 @@ describeEmbeddedPostgres("tool access service", () => {
         { actorType: "user", actorId: "board-a" },
       ),
     ).rejects.toMatchObject({
-      status: 409,
-      details: {
-        code: "google_sheets_spreadsheet_already_bound",
-        spreadsheetIds: ["shared-sheet"],
-      },
+      status: 422,
+      details: { code: "google_sheets_robot_retired" },
+    });
+
+    // Legacy clients predate method selection; the allowlist implies "local".
+    await expect(
+      service.connectGalleryApp(
+        companyA.id,
+        {
+          galleryKey: "google-sheets",
+          name: "Company A sheets",
+          configValues: { allowedSpreadsheetIds: ["shared-sheet"] },
+        },
+        { actorType: "user", actorId: "board-a" },
+      ),
+    ).rejects.toMatchObject({
+      status: 422,
+      details: { code: "google_sheets_robot_retired" },
     });
 
     await expect(db.select().from(toolConnections)).resolves.toHaveLength(1);
+    await expect(db.select().from(toolApplications)).resolves.toHaveLength(1);
   });
 
-  it("stores Google Sheets catalog input schemas from the approved stdio template", async () => {
+  it("still serves the retired robot stdio template with its approved tool schemas", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
-    vi.stubEnv(
-      "GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON",
-      JSON.stringify({
-        client_email: "robot@example.iam.gserviceaccount.com",
-      }),
-    );
 
-    const connect = await service.connectGalleryApp(
-      company.id,
-      {
-        galleryKey: "google-sheets",
-        connectionMethodKey: "local",
-        name: "Company sheets",
-        configValues: { allowedSpreadsheetIds: ["sheet-with-inputs"] },
-      },
-      { actorType: "user", actorId: "board" },
+    const templates = await service.approvedStdioTemplates(company.id);
+    const robot = templates.find(
+      (template) => template.templateId === "paperclip.google-sheets",
     );
-    const descriptions = Object.fromEntries(
-      connect.catalog.map((entry) => [entry.toolName, entry.description]),
-    );
-    expect(descriptions).toMatchObject({
-      list_spreadsheets:
-        "List the Google Sheets spreadsheets configured in this connection allowlist.",
-      get_spreadsheet_info:
-        "Get spreadsheet metadata and sheet tab information for an allowlisted spreadsheet.",
-      read_values: "Read cell values from an allowlisted spreadsheet range.",
-      search_rows: "Search rows in an allowlisted spreadsheet range.",
-      append_rows: "Append rows to an allowlisted spreadsheet range.",
-      update_values: "Update values in an allowlisted spreadsheet range.",
-      add_sheet_tab: "Add a sheet tab to an allowlisted spreadsheet.",
-      clear_values: "Clear values in an allowlisted spreadsheet range.",
-      delete_rows: "Delete rows from an allowlisted spreadsheet tab.",
+    expect(robot).toMatchObject({
+      name: "Google Sheets",
+      command: "paperclip-google-sheets-mcp-server",
+      source: "built_in",
     });
+    expect(robot?.tools.map((tool) => tool.name)).toEqual([
+      "list_spreadsheets",
+      "get_spreadsheet_info",
+      "read_values",
+      "search_rows",
+      "append_rows",
+      "update_values",
+      "add_sheet_tab",
+      "clear_values",
+      "delete_rows",
+    ]);
     expect(
-      connect.catalog.find((entry) => entry.toolName === "read_values")
-        ?.inputSchema,
-    ).toMatchObject({
-      type: "object",
-      properties: {
-        spreadsheetId: expect.objectContaining({ type: "string" }),
-        range: expect.objectContaining({ type: "string" }),
-      },
-      required: ["spreadsheetId", "range"],
-    });
-    expect(
-      connect.catalog.find((entry) => entry.toolName === "append_rows")
-        ?.inputSchema,
+      robot?.tools.find((tool) => tool.name === "append_rows")?.inputSchema,
     ).toMatchObject({
       properties: {
         spreadsheetId: expect.objectContaining({ type: "string" }),
         range: expect.objectContaining({ type: "string" }),
         values: expect.objectContaining({ type: "array" }),
-        valueInputOption: expect.objectContaining({
-          enum: ["RAW", "USER_ENTERED"],
-        }),
       },
       required: ["spreadsheetId", "range", "values"],
     });
-    expect(
-      connect.catalog.find((entry) => entry.toolName === "delete_rows")
-        ?.inputSchema,
-    ).toMatchObject({
-      properties: {
-        spreadsheetId: expect.objectContaining({ type: "string" }),
-        sheetId: expect.objectContaining({ type: "integer" }),
-        startIndex: expect.objectContaining({ type: "integer" }),
-        endIndex: expect.objectContaining({ type: "integer" }),
-      },
-      required: ["spreadsheetId", "sheetId", "startIndex", "endIndex"],
+  });
+
+  it("rejects health, catalog refresh, and resume of a saved Google Sheets robot connection with an operator-readable reason", async () => {
+    const company = await createCompany(db);
+    const service = createTestToolAccessService(db);
+    const connection = await createSavedGoogleSheetsRobotConnection(
+      db,
+      company.id,
+      ["sheet-a"],
+    );
+
+    await expect(service.checkHealth(connection.id)).rejects.toMatchObject({
+      status: 422,
+      details: { code: "google_sheets_robot_retired" },
+    });
+    await expect(service.refreshCatalog(connection.id)).rejects.toMatchObject({
+      status: 422,
+      details: { code: "google_sheets_robot_retired" },
+    });
+    await expect(
+      service.connectGalleryApp(
+        company.id,
+        {
+          galleryKey: "google-sheets",
+          connectionMethodKey: "local",
+          reconnectConnectionId: connection.id,
+        },
+        { actorType: "user", actorId: "board" },
+      ),
+    ).rejects.toMatchObject({
+      status: 422,
+      details: { code: "google_sheets_robot_retired" },
     });
 
-    await db
-      .update(toolCatalogEntries)
-      .set({ inputSchema: { type: "object", properties: {} } })
-      .where(
-        eq(
-          toolCatalogEntries.id,
-          connect.catalog.find((entry) => entry.toolName === "read_values")!.id,
-        ),
-      );
-
-    expect(
-      (await service.listCatalog(connect.connectionId)).find(
-        (entry) => entry.toolName === "read_values",
-      )?.inputSchema,
-    ).toMatchObject({
-      properties: {
-        spreadsheetId: expect.objectContaining({ type: "string" }),
-        range: expect.objectContaining({ type: "string" }),
-      },
-      required: ["spreadsheetId", "range"],
+    const listed = await service.listConnections(company.id);
+    const projected = listed.find((entry) => entry.id === connection.id);
+    expect(projected).toMatchObject({
+      enabled: false,
+      healthStatus: "error",
+      healthMessage: RETIRED_GOOGLE_SHEETS_ROBOT_MESSAGE,
     });
+  });
+
+  it("does not flag a saved native Google Sheets MCP connection as retired", async () => {
+    const company = await createCompany(db);
+    const service = createTestToolAccessService(db);
+    const [application] = await db
+      .insert(toolApplications)
+      .values({
+        companyId: company.id,
+        name: "Google Sheets",
+        type: "mcp_http",
+        status: "active",
+      })
+      .returning();
+    const [connection] = await db
+      .insert(toolConnections)
+      .values({
+        companyId: company.id,
+        applicationId: application!.id,
+        name: "Native sheets",
+        uid: `google-sheets/native/${randomUUID()}`,
+        transport: "mcp_remote",
+        authKind: "oauth",
+        status: "active",
+        enabled: true,
+        config: {
+          sourceTemplateKey: "google-sheets",
+          connectionMethodKey: "customer-read-oauth",
+          url: "https://sheetsmcp.googleapis.com/mcp/v1",
+        },
+        transportConfig: {},
+      })
+      .returning();
+
+    const listed = await service.listConnections(company.id);
+    const projected = listed.find((entry) => entry.id === connection!.id);
+    expect(projected?.enabled).toBe(true);
+    expect(projected?.healthMessage).not.toBe(
+      RETIRED_GOOGLE_SHEETS_ROBOT_MESSAGE,
+    );
   });
 
   it("rejects raw Google Sheets connection patches that claim another company's spreadsheet", async () => {
@@ -7838,29 +7947,22 @@ describeEmbeddedPostgres("tool access service", () => {
       }),
     );
 
-    await service.connectGalleryApp(
+    // Saved robot connections from before the G-2 retirement.
+    const companyBConnection = await createSavedGoogleSheetsRobotConnection(
+      db,
       companyB.id,
-      {
-        galleryKey: "google-sheets",
-        connectionMethodKey: "local",
-        name: "Company B sheets",
-        configValues: { allowedSpreadsheetIds: ["company-b-sheet"] },
-      },
-      { actorType: "user", actorId: "board-b" },
+      ["company-b-sheet"],
+      "Company B sheets",
     );
-    const companyAConnection = await service.connectGalleryApp(
+    const companyAConnection = await createSavedGoogleSheetsRobotConnection(
+      db,
       companyA.id,
-      {
-        galleryKey: "google-sheets",
-        connectionMethodKey: "local",
-        name: "Company A sheets",
-        configValues: { allowedSpreadsheetIds: ["company-a-sheet"] },
-      },
-      { actorType: "user", actorId: "board-a" },
+      ["company-a-sheet"],
+      "Company A sheets",
     );
 
     const res = await request(app)
-      .patch(`/api/tool-connections/${companyAConnection.connectionId}`)
+      .patch(`/api/tool-connections/${companyAConnection.id}`)
       .send({
         config: {
           templateId: "paperclip.google-sheets",
@@ -7882,7 +7984,7 @@ describeEmbeddedPostgres("tool access service", () => {
     const [stillCompanyA] = await db
       .select()
       .from(toolConnections)
-      .where(eq(toolConnections.id, companyAConnection.connectionId));
+      .where(eq(toolConnections.id, companyAConnection.id));
     expect(stillCompanyA.config.allowedSpreadsheetIds).toEqual([
       "company-a-sheet",
     ]);
@@ -8048,28 +8150,21 @@ describeEmbeddedPostgres("tool access service", () => {
       }),
     );
 
-    const first = await service.connectGalleryApp(
+    // Saved robot connections from before the G-2 retirement.
+    const first = await createSavedGoogleSheetsRobotConnection(
+      db,
       company.id,
-      {
-        galleryKey: "google-sheets",
-        connectionMethodKey: "local",
-        name: "First sheets",
-        configValues: { allowedSpreadsheetIds: ["same-company-sheet"] },
-      },
-      { actorType: "user", actorId: "board" },
+      ["same-company-sheet"],
+      "First sheets",
     );
-    const second = await service.connectGalleryApp(
+    const second = await createSavedGoogleSheetsRobotConnection(
+      db,
       company.id,
-      {
-        galleryKey: "google-sheets",
-        connectionMethodKey: "local",
-        name: "Second sheets",
-        configValues: { allowedSpreadsheetIds: ["same-company-sheet"] },
-      },
-      { actorType: "user", actorId: "board" },
+      ["same-company-sheet"],
+      "Second sheets",
     );
 
-    const updated = await service.updateConnection(second.connectionId, {
+    const updated = await service.updateConnection(second.id, {
       config: {
         templateId: "paperclip.google-sheets",
         sourceTemplateKey: "google-sheets",
@@ -8085,9 +8180,14 @@ describeEmbeddedPostgres("tool access service", () => {
       },
     });
 
-    expect(first.connection.config!.allowedSpreadsheetIds).toEqual([
-      "same-company-sheet",
-    ]);
+    expect(
+      (
+        await db
+          .select()
+          .from(toolConnections)
+          .where(eq(toolConnections.id, first.id))
+      )[0]!.config,
+    ).toMatchObject({ allowedSpreadsheetIds: ["same-company-sheet"] });
     expect(updated.config!.allowedSpreadsheetIds).toEqual([
       "same-company-sheet",
       "new-company-sheet",

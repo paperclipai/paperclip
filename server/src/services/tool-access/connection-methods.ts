@@ -124,6 +124,30 @@ const RETIRED_PERSISTED_CONNECTION_METHODS: Readonly<
       },
     },
   },
+  "google-sheets": {
+    local: {
+      key: "local",
+      label: "Use the Paperclip robot account",
+      transport: "local_stdio",
+      auth: "none",
+      capabilityProfile: {
+        key: "robot",
+        label: "Share selected sheets",
+        description:
+          "Share only named spreadsheets with the Paperclip robot account.",
+      },
+      ownershipModes: ["customer"],
+      whenToUse:
+        "Retired Paperclip robot service-account Sheets connection.",
+      defaults: {
+        templateKey: "paperclip.google-sheets",
+      },
+      guidanceMd:
+        "Retired Paperclip robot service-account Sheets connection.",
+      riskTier: "S3",
+      requiredResourceFilters: ["spreadsheet"],
+    },
+  },
 };
 
 export function connectionMethodForConnection(
