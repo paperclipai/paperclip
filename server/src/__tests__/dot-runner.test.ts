@@ -386,7 +386,9 @@ describe("durable Dot Runner integration", () => {
     }).where(eq(heartbeatRuns.id, run.id));
     const core = ["get_task_context", "get_task_history", "paperclip_block", "paperclip_finish", "report_progress"]
       .map(operationId => ({ operationId, inputSchema: { type: "object" } }));
-    const tools = [...core, { operationId: "call_api" }, { operationId: "save_api_response" }];
+    const taskReads = ["get_task", "search_tasks", "list_documents", "read_document", "list_task_documents", "read_task_document"]
+      .map(operationId => ({ operationId, inputSchema: { type: "object" } }));
+    const tools = [...core, ...taskReads, { operationId: "call_api" }, { operationId: "save_api_response" }];
     await db.update(dotRunnerAssignments).set({ projection: { tools } }).where(eq(dotRunnerAssignments.id, assignment.id));
     await db.insert(nativeRunFinalizations).values({
       runId: run.id, companyId: f.company.id, issueId: chat!.id, phase: "observed",
@@ -404,7 +406,7 @@ describe("durable Dot Runner integration", () => {
         expect(direct.assignmentInstructions).toContain("Do not post a separate reply");
       } else {
         expect(direct.assignmentInstructions).not.toMatch(/read_current_wake_comments|get_task_history/);
-        expect(direct).toMatchObject({ tools: core, deferredToolIds: ["call_api", "save_api_response"] });
+        expect(direct).toMatchObject({ tools: [...core, ...taskReads], deferredToolIds: ["call_api", "save_api_response"] });
         for (const extra of [{ fallbackFetchNeeded: true }, { recovery: { attemptCount: 1 } }, { commentIds: [randomUUID()] }]) {
           await db.update(heartbeatRuns).set({ contextSnapshot: { ...context, paperclipWake: { ...context.paperclipWake, ...extra } } })
             .where(eq(heartbeatRuns.id, run.id));
@@ -2370,10 +2372,10 @@ describe("durable Dot Runner integration", () => {
           expect(work.toolUsageInstructions).toContain("same assignmentId");
           expect(work.tools.map((tool: { operationId: string }) => tool.operationId).sort()).toEqual([
             "paperclip_finish", "paperclip_block", "report_progress", "get_task_context", "get_task_history",
+            "get_task", "search_tasks", "list_documents", "read_document", "list_task_documents", "read_task_document",
             "request_human_input", "list_assigned_skills", "read_assigned_skill", "read_current_wake_comments",
             "get_identity", "read_tool_result", "get_approval", "get_approval_context", "list_approvals",
             "read_agent_instructions", "load_skill", "search_skills",
-            "get_task", "list_task_documents", "read_task_document",
           ].sort());
           expect(JSON.stringify(f.received)).not.toMatch(/deferredToolIds|paperclip_finish|inputSchema/);
           expect((await call.send("paperclip_dot_finish", input("Eleven."))).body.result).toMatchObject({ isError: true });
@@ -2401,6 +2403,13 @@ describe("durable Dot Runner integration", () => {
           expect(work.instructions).toBe(String(instructions).replace(legacy, "Follow this assignment's completionInstructions."));
           expect(work.completionInstructions).toContain("after explicit acceptance use one paperclip_dot_finish call");
           expect(work.completionInstructions).toContain("clients without report support");
+          const searchRequestId = randomUUID();
+          const searchResult = await call("paperclip_dot_tool", {
+            assignmentId, requestId: searchRequestId, name: "search_tasks", arguments: { query: "Arithmetic" },
+          });
+          const expectedSearch = { status: "completed", isError: false, result: { tasks: expect.arrayContaining([expect.objectContaining({ id: taskId })]) } };
+          if (searchResult.status === "pending") await receipt(searchRequestId, expectedSearch);
+          else expect(searchResult).toMatchObject(expectedSearch);
           const readRequestId = randomUUID();
           const report = await call("paperclip_dot_tool", {
             assignmentId, requestId: readRequestId, name: "read_task_document", arguments: { taskId, key: "report" },

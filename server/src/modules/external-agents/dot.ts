@@ -137,13 +137,14 @@ const DOT_LEGACY_FINISH_INSTRUCTIONS =
 const DOT_COMPLETION_POINTER = "Follow this assignment's completionInstructions.";
 const DOT_CHAT_OFFER_TOOLS = new Set([
   ...DIRECT_CHAT_TOOLS, READ_CURRENT_WAKE_COMMENTS_TOOL_NAME, "get_identity", "read_tool_result",
-  "get_task", "list_task_documents", "read_task_document",
+  "get_task", "search_tasks", "list_documents", "read_document", "list_task_documents", "read_task_document",
   "request_human_input", "get_approval", "get_approval_context", "list_approvals",
   "list_assigned_skills", "read_assigned_skill", "load_skill", "search_skills", "read_agent_instructions",
 ]);
 const DOT_DEFERRED_TOOL_INSTRUCTIONS =
   "Accept explicitly with paperclip_dot_accept using this assignmentId and a stable requestId. Follow completionInstructions for the reply. " +
-  "After acceptance, use the listed read tools through paperclip_dot_tool. Only if you need an operation in deferredToolIds, call paperclip_dot_read once with the same assignmentId to load the full catalog. Do not accept again.";
+  "After acceptance, use the listed read tools through paperclip_dot_tool (use search_tasks to resolve a task identifier to its UUID when needed). " +
+  "Only if you need an operation in deferredToolIds, call paperclip_dot_read once with the same assignmentId to load the full catalog. Do not accept again.";
 
 function previewDotChatTools(tools: unknown, wake: Record<string, unknown> | undefined, messageId: string) {
   if (wake?.fallbackFetchNeeded !== false || wake.truncated !== false || wake.externalChatProvider || wake.recovery ||

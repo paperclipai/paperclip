@@ -146,11 +146,12 @@ out-of-order events must not create another assignment.
 For a low-risk direct text message from the pairing operator, the offered
 `paperclip_dot_read` response can start with `toolUsageInstructions` before
 the assignment text. In this case, `tools` includes reply, control, and skill
-schemas plus `get_task`, `list_task_documents`, and `read_task_document` when
-available. After explicit acceptance, Dot can read a saved report on a known
-task without a second catalog read. For an operation in `deferredToolIds`,
-call `paperclip_dot_read` once after acceptance with the same `assignmentId`
-to get the full catalog. The read preserves the original permissions.
+schemas plus `get_task`, `search_tasks`, `list_documents`, `read_document`,
+`list_task_documents`, and `read_task_document` when available. After explicit
+acceptance, Dot can look up a task by identifier and read its saved report
+without a second catalog read. For an operation in `deferredToolIds`, call
+`paperclip_dot_read` once after acceptance with the same `assignmentId` to get
+the full catalog. The read preserves the original permissions.
 
 Dot invokes catalogued tools through `paperclip_dot_tool`. Every operation uses
 a UUID request ID. A pending response is reconciled with
