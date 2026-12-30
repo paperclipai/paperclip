@@ -2175,8 +2175,21 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       createdByAgentId: agentId,
       resolvedByUserId: userId,
       resolvedAt: answeredAt,
-      payload: { prompt: "Which target?" },
-      result: { answers: { target: "staging" } },
+      payload: {
+        version: 1,
+        questions: [
+          {
+            id: "target",
+            prompt: "Which target?",
+            selectionMode: "single",
+            options: [{ id: "staging", label: "staging" }],
+          },
+        ],
+      },
+      result: {
+        version: 1,
+        answers: [{ questionId: "target", optionIds: ["staging"] }],
+      },
       createdAt: answeredAt,
       updatedAt: answeredAt,
     });
