@@ -349,6 +349,13 @@ function boundAgentCondition(b: typeof bindings.$inferSelect) {
     b.providerKind === "claude_duet" ? agentVisibleToUserSql(b.operatorId) : undefined);
 }
 
+function assertAssignmentReadDeadline(assignment: typeof assignments.$inferSelect) {
+  const now = new Date();
+  if (assignment.expiresAt <= now || (assignment.status === "offered" && assignment.acceptBy <= now)) {
+    throw fail("Assignment authority expired or was revoked.");
+  }
+}
+
 function pendingDotOfferId(db: Pick<Db, "select">, b: typeof bindings.$inferSelect) {
   if (b.providerKind !== "openai_dot" || b.status !== "ready") return sql<null>`null`;
   const pendingAccept = db.select({ id: operations.id }).from(operations).where(and(
@@ -809,6 +816,7 @@ function createBroker(db: Db) {
       compactReply?: boolean;
     } = {}) {
       const { binding, assignment, issue, run } = await authorizeAssignment(principal, assignmentId);
+      assertAssignmentReadDeadline(assignment);
       const grok = binding.providerKind === "grok_bot";
       const duet = binding.providerKind === "claude_duet";
       const toolPrefix = duet ? "paperclip_duet" : grok ? "paperclip_grok" : "paperclip_dot";
@@ -854,6 +862,7 @@ function createBroker(db: Db) {
           return firstItem?.id;
         })
         : undefined;
+      assertAssignmentReadDeadline(assignment);
       const assignmentInboxAfter = firstAssignmentMailboxId === undefined ? undefined : Math.max(0, firstAssignmentMailboxId - 1);
       const assignmentInboxInstructions = assignmentInboxAfter === undefined
         ? ""

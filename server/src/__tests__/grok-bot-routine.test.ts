@@ -265,6 +265,11 @@ describe("durable Grok routine qualification", () => {
     const repeatedPickup = await pickup();
     expect(firstPickup.assignment).toEqual(assignment);
     expect(repeatedPickup).toMatchObject({ status: "acknowledged", assignmentId: work.id });
+    await db.update(dotRunnerAssignments).set({ acceptBy: new Date(0) }).where(eq(dotRunnerAssignments.id, work.id));
+    const expired = await pickup();
+    expect(expired).toMatchObject({ status: "acknowledged", correlationId: wake.id, offerAvailable: false });
+    expect(expired).not.toHaveProperty("assignment");
+    expect(expired).not.toHaveProperty("assignmentId");
     await db.update(dotRunnerAssignments).set({ status: "accepted", acceptedAt: new Date() }).where(eq(dotRunnerAssignments.id, work.id));
     const late = await pickup();
     expect(late.offerAvailable).toBe(false);
