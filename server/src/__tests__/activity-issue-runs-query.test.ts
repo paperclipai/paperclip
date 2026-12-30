@@ -76,10 +76,11 @@ describe("buildMatchedRunsForIssuesSubquery selectedRunIds pushdown", () => {
       expect(query.sql).toMatch(/direct_runs\s+as\s*\(/i);
       expect(query.sql).toMatch(/direct_bounds\s+as\s*\(/i);
       expect(query.sql).toMatch(/recent_activity_rows\s+as\s*\(/i);
-      expect(query.sql).toMatch(/order\s+by\s+al\.created_at\s+desc\s+limit\s+100/i);
+      expect(query.sql).toMatch(/order\s+by\s+al\.created_at\s+desc,\s*al\.id\s+desc\s+limit\s+100/i);
       expect(query.sql).toMatch(/al\.created_at\s*>=\s*\(select\s+min_created_at\s+from\s+direct_bounds\)/i);
       expect(query.sql).toMatch(/with\s+recursive\s+_activity_run_walk\s+as\s*\(/i);
-      expect(query.sql).toMatch(/not\s*\(\s*al\.run_id\s*=\s*any\(w\.seen_run_ids\)\s*\)/i);
+      expect(query.sql).toMatch(/al\.created_at\s*<\s*w\.cursor_at\s+or\s+al\.id\s*<\s*w\.cursor_id/i);
+      expect(query.sql).toMatch(/w\.raw_rows_read\s*<\s*868/i);
     }
   });
 });

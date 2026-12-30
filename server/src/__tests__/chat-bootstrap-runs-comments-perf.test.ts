@@ -1015,7 +1015,7 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
       runtimeConfig: {},
       permissions: {},
     });
-    const [nativeTask, noisySingleRunBurstTask, noiseTask] = await db.insert(issues).values([
+    const [nativeTask, noisySingleRunBurstTask, singleRunOnlyBurstTask, noiseTask] = await db.insert(issues).values([
       {
         companyId,
         title: "Native task with company-scoped runs",
@@ -1027,7 +1027,13 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
       },
       {
         companyId,
-        title: "Native task where newest run logged >100 activity rows",
+        title: "Native task where newest run logged >2000 activity rows",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+      },
+      {
+        companyId,
+        title: "Task touched by only one company-scoped run with 2500 activity rows",
         status: "in_progress",
         assigneeAgentId: agentId,
       },
@@ -1189,9 +1195,23 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
         'issue',
         ${noisySingleRunBurstTask!.id}::text,
         ${burstLatestThree[0]!.id}::uuid,
-        '{"ok":true}'::jsonb,
-        ${new Date(burstLatestThree[0]!.created_at).toISOString()}::timestamptz + k * interval '200 milliseconds'
-      from generate_series(1, 20) k
+        jsonb_build_object('ok', true, 'pad', repeat('z', 320)),
+        ${new Date(burstLatestThree[0]!.created_at).toISOString()}::timestamptz + k * interval '20 milliseconds'
+      from generate_series(1, 2500) k
+    `);
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id, details, created_at)
+      select
+        ${companyId}::uuid,
+        'agent',
+        ${agentId}::text,
+        'issue.updated',
+        'issue',
+        ${singleRunOnlyBurstTask!.id}::text,
+        ${burstLatestThree[0]!.id}::uuid,
+        jsonb_build_object('ok', true, 'pad', repeat('w', 320)),
+        ${new Date(burstLatestThree[0]!.created_at).toISOString()}::timestamptz + k * interval '20 milliseconds'
+      from generate_series(1, 2500) k
     `);
 
     await db.execute(sql`analyze`);
@@ -1205,8 +1225,13 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
       skipLivenessBackfill: true,
       conversationIssueIds: new Set(),
     })).slice(0, 2);
+    const fullOracleSingleOnly = (await svc.runsForIssue(companyId, singleRunOnlyBurstTask!.id, userId, undefined, undefined, {
+      skipLivenessBackfill: true,
+      conversationIssueIds: new Set(),
+    })).slice(0, 2);
     expect(fullOracleTask1).toHaveLength(2);
     expect(fullOracleTask2.map((r) => r.runId)).toEqual(burstLatestThree.slice(0, 2).map((r) => r.id));
+    expect(fullOracleSingleOnly.map((r) => r.runId)).toEqual([burstLatestThree[0]!.id]);
 
     queries.length = 0;
     capture = true;
@@ -1222,9 +1247,15 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
     });
     const burstRunQuery = queries.find(({ query }) => /from "heartbeat_runs"/i.test(query))!;
     queries.length = 0;
+    const boundedSingleOnly = await svc.runsForIssue(companyId, singleRunOnlyBurstTask!.id, userId, 2, undefined, {
+      skipLivenessBackfill: true,
+      conversationIssueIds: new Set(),
+    });
+    const singleOnlyBurstQuery = queries.find(({ query }) => /from "heartbeat_runs"/i.test(query))!;
+    queries.length = 0;
     const batchedMap = await svc.runsForIssues(
       companyId,
-      [nativeTask!.id, noisySingleRunBurstTask!.id],
+      [nativeTask!.id, noisySingleRunBurstTask!.id, singleRunOnlyBurstTask!.id],
       userId,
       2,
       {
@@ -1237,13 +1268,16 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
 
     expect(boundedTask1).toEqual(fullOracleTask1);
     expect(boundedTask2).toEqual(fullOracleTask2);
+    expect(boundedSingleOnly).toEqual(fullOracleSingleOnly);
     expect(batchedMap.get(nativeTask!.id)).toEqual(fullOracleTask1);
     expect(batchedMap.get(noisySingleRunBurstTask!.id)).toEqual(fullOracleTask2);
+    expect(batchedMap.get(singleRunOnlyBurstTask!.id)).toEqual(fullOracleSingleOnly);
 
     for (const [label, captured, maxBuffers] of [
       ["single nativeTask", singleRunQuery, 140],
-      ["single noisyBurstTask", burstRunQuery, 200],
-      ["batched runsForIssues", batchedRunQuery, 300],
+      ["single noisyBurstTask (2500-row burst + 95 late rows)", burstRunQuery, 260],
+      ["single singleRunOnlyBurstTask (2500-row single-run burst)", singleOnlyBurstQuery, 220],
+      ["batched runsForIssues (3 tasks)", batchedRunQuery, 520],
     ] as const) {
       for (const mode of ["auto", "force_generic_plan"] as const) {
         const plan = await explainJson(captured.query, captured.parameters, mode);
