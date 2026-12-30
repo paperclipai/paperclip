@@ -565,7 +565,11 @@ it("returns the latest active record update time in filtered and unfiltered list
         .set({ updatedAt: new Date("2026-01-05T00:00:00.000Z") })
         .where(and(eq(records.databaseId, databaseId), eq(records.title, "Archived Co")));
 
-      for (const query of [{}, { prefix: "crm" }, { search: "accounts" }]) {
+      for (const query of [
+        { includeArchived: false },
+        { includeArchived: false, prefix: "crm" },
+        { includeArchived: false, search: "accounts" },
+      ]) {
         const result = await service.listDatabases(companyId, query);
         expect(result.databases.find((d) => d.id === databaseId)).toMatchObject({
           updatedAt: accounts!.updatedAt.toISOString(),
@@ -573,7 +577,10 @@ it("returns the latest active record update time in filtered and unfiltered list
         });
       }
 
-      for (const query of [{}, { prefix: "finance" }]) {
+      for (const query of [
+        { includeArchived: false },
+        { includeArchived: false, prefix: "finance" },
+      ]) {
         const result = await service.listDatabases(companyId, query);
         expect(result.databases.find((d) => d.id === emptyDbId)).toMatchObject({
           lastRecordAt: null,
@@ -583,7 +590,7 @@ it("returns the latest active record update time in filtered and unfiltered list
       await db.update(records)
         .set({ updatedAt: new Date("2026-01-04T00:00:00.000Z") })
         .where(and(eq(records.databaseId, databaseId), eq(records.title, "Acme")));
-      const changed = await service.listDatabases(companyId, {});
+      const changed = await service.listDatabases(companyId, { includeArchived: false });
       expect(changed.databases.find((d) => d.id === databaseId)).toMatchObject({
         lastRecordAt: "2026-01-04T00:00:00.000Z",
       });
