@@ -43,6 +43,18 @@ const project = (
 ) => projectExecution(r, c, pending, undefined, now);
 
 describe("execution truth projection", () => {
+  it.each([
+    ["worker", "Confirm earlier Muse worker stopped"],
+    ["effects", "Review unresolved Muse effects"],
+  ] as const)("explains a Muse Stop hold for %s without overriding another wait", (wait, label) => {
+    const queued = (errorCode: string | null) => projectExecution(
+      run({ status: "queued", startedAt: null, errorCode }), undefined, [], undefined, now, undefined,
+      false, undefined, false, undefined, undefined, false, null, null, wait,
+    );
+    expect(queued(null)).toMatchObject({ phase: "queued", cause: "muse_stop_wait", label, canStop: true });
+    expect(queued("existing_wait").cause).toBe("existing_wait");
+  });
+
   it.each(["requested", "acknowledged"])("shows a %s operator Stop without calling it a failed attempt", state => {
     const stopped = run({ status: "cancelled", runtimeMode: "legacy", finishedAt: now, errorCode: "cancelled",
       resultJson: { cancellation: { source: "operator", expected: true, initiator: { type: "user", id: "board" },

@@ -242,7 +242,9 @@ with no remaining work, evidence or verification. Use this only when true.
 The supplied request ID is for finish. Paperclip derives stable acceptance
 and report IDs and checks the claim against the current offer. Clients can
 still send the full report and three IDs. After a lost response, check the
-finish ID first. If no finish exists, repeat the identical call. After a
+finish ID first. If no finish exists, repeat the identical call. A repeat of the
+short form without a feedback receipt or cursor can also recover the recorded
+finish after settlement when all three operations match. After a
 definitive report rejection, use the separately accepted report flow with
 a new report ID. Never switch IDs for an uncertain outcome.
 
