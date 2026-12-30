@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { gradeIndependentReview, independentReviewRoles, replyLinksTask, reviewerApprovalBound } from "./runtime-independent-review.js";
+import { gradeIndependentReview, independentReviewRoles, replyLinksTask, reviewerApprovalBound, websitePausedForReview } from "./runtime-independent-review.js";
 function valid() {
   const policy = { stages: [{ id: "review-stage", type: "review", participants: [{ type: "agent", agentId: "riley" }] }] };
   return { scenarioId: "task-coordination.independent-review", origin: "http://127.0.0.1:3100", companyId: "company", leadId: "ceo", agents: [], links: [], humanQueries: [], reply: "", tasks: [{ id: "website" }], activity: [],
@@ -148,3 +148,17 @@ it("grades a finished report outside the declared work, and rejects one that fai
   expect(graded(done, { ...done, id: "second", contextSnapshot: { ...done.contextSnapshot, chatCompletionDeliveryIds: ["delivery-2"] } })).toBe(false);
   expect(graded({ ...done, contextSnapshot: { issueId: "chat", wakeReason: "issue_commented" } })).toBe(false);
 });
+
+function pausedWebsite(status = "in_review") {
+  return { task: { id: "website", status, assigneeAgentId: "morgan", executionState: null }, runs: [{ id: "build", agentId: "morgan", status: "succeeded" }],
+    requests: [{ id: "card", issueId: "website", status: "pending", sourceRunId: "build", createdByAgentId: "morgan" }] } as any;
+}
+it("accepts Morgan's saved pause as blocked, or in review on Morgan's own waiting card", () => {
+  expect(websitePausedForReview(pausedWebsite("blocked"), "morgan")).toBe("blocked");
+  expect(websitePausedForReview(pausedWebsite(), "morgan")).toBe("in_review");
+});
+it.each<[string, (v: any) => void]>([
+  ["no waiting card", v => { v.requests = []; }], ["an answered card", v => { v.requests[0].status = "accepted"; }], ["another run's card", v => { v.requests[0].sourceRunId = "other"; }],
+  ["a review stage already started", v => { v.task.executionState = { status: "pending" }; }], ["a task already with the reviewer", v => { v.task.assigneeAgentId = "riley"; }],
+  ["a second run", v => { v.runs.push({ id: "review", agentId: "riley", status: "running" }); }], ["a failed build", v => { v.runs[0].status = "failed"; }], ["finished work", v => { v.task.status = "done"; }],
+])("rejects %s as the pause before review", (_, change) => { const v = pausedWebsite(); change(v); expect(websitePausedForReview(v, "morgan")).toBeUndefined(); });

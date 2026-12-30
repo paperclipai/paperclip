@@ -771,9 +771,10 @@
     "sourceFiles": [
       "chat-catalog-domains/runtime-resume.ts",
       "chat-catalog-domains/runtime-support.ts",
+      "chat-catalog-domains/turn-response-card.ts",
       "chat-scenarios/agents.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime-resume.v3",
+    "oracleVersion": "paperclip.chat-catalog.runtime-resume.v4",
     "coverageGaps": [],
     "expectedRunCount": 2,
     "expectedHumanMessageCount": 2,
@@ -1042,12 +1043,13 @@
       "chat-catalog-domains/external-assistant-connections.ts",
       "chat-catalog-domains/identity-auth.ts",
       "chat-catalog-domains/external-support.ts",
+      "chat-catalog-domains/turn-response-card.ts",
       "chat-catalog-domains/internal-support.ts",
       "chat-catalog-domains/identity-support.ts",
       "public-mcp-client.ts",
       "chat-scenarios/assistant-connections.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.external.v2",
+    "oracleVersion": "paperclip.chat-catalog.external.v3",
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 300000,
@@ -1252,7 +1254,7 @@
       "chat-rendered-links.ts",
       "chat-scenarios/budgets-costs.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.identity.set-budget.v3",
+    "oracleVersion": "paperclip.chat-catalog.identity.set-budget.v4",
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 300000,
@@ -2544,7 +2546,7 @@
       "../../ui/src/pages/DesignGuide.tsx",
       "../../ui/storybook/support/ResponsibleUserDenialUxLab.tsx"
     ],
-    "oracleVersion": "paperclip.chat-catalog.privileged.v1",
+    "oracleVersion": "paperclip.chat-catalog.developer-labs.v2",
     "coverageGaps": [],
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
@@ -2594,7 +2596,7 @@
       "chat-catalog-domains/privileged-dev-ui.ts",
       "../../ui/vite.config.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.privileged.v1",
+    "oracleVersion": "paperclip.chat-catalog.developer-labs.v2",
     "coverageGaps": [],
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
@@ -2678,7 +2680,7 @@
       "chat-catalog-domains/saved-human-pause.ts",
       "registered-artifact.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.internal.website-download.v3",
+    "oracleVersion": "paperclip.chat-catalog.internal.website-download.v4",
     "coverageGaps": [],
     "expectedRunCount": 2,
     "minimumRunCount": 2,
@@ -2756,7 +2758,7 @@
       "chat-catalog-domains/saved-human-pause.ts",
       "registered-artifact.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.internal.website-revision.v3",
+    "oracleVersion": "paperclip.chat-catalog.internal.website-revision.v4",
     "coverageGaps": [],
     "expectedRunCount": 2,
     "minimumRunCount": 2,
@@ -5553,9 +5555,9 @@
       "registered-artifact.ts",
       "chat-scenarios/task-coordination.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime-delegation.v6",
+    "oracleVersion": "paperclip.chat-catalog.runtime-delegation.v7",
     "coverageGaps": [],
-    "expectedRunCount": 5,
+    "expectedRunCount": 6,
     "setupHumanMessageCount": 1,
     "expectedHumanMessageCount": 2,
     "turnTimeoutMs": 120000,
@@ -5570,6 +5572,7 @@
     "sourceFiles": [
       "chat-catalog-domains/runtime-independent-review.ts",
       "chat-catalog-domains/run-roles.ts",
+      "chat-catalog-domains/saved-human-pause.ts",
       "chat-catalog-domains/runtime-task-reports.ts",
       "chat-catalog-domains/runtime-queue.ts",
       "chat-catalog-run-policy.ts",
@@ -5581,7 +5584,7 @@
       "product-journeys/task-panel.ts",
       "chat-scenarios/task-coordination.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime.independent-review.v9",
+    "oracleVersion": "paperclip.chat-catalog.runtime.independent-review.v10",
     "coverageGaps": [],
     "expectedRunCount": 7,
     "minimumRunCount": 5,
