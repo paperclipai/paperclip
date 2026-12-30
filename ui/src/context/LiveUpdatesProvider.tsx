@@ -1384,6 +1384,8 @@ const PROJECT_ISSUE_LIST_MEMBERSHIP_ACTIONS = new Set([
   "issue.deleted",
   "issue.updated",
   "issue.restored",
+  "issue.inbox_archived",
+  "issue.inbox_unarchived",
 ]);
 const taskIndexRefreshes = new WeakMap<
   object,
@@ -1461,7 +1463,10 @@ function refreshProjectIssueListsForActivity(
     const projectId = readString(query.queryKey[3]);
     if (!projectId) continue;
 
-    const refreshKey = `${companyId}:${projectId}`;
+    // Key per cached query (queryHash) so invalidating one query for a project
+    // (e.g. an inactive unfiltered cache hit) never cancels a pending calm
+    // refresh scheduled for another active query (e.g. a search view).
+    const refreshKey = query.queryHash;
     const directMatch =
       targetProjectIds.has(projectId) ||
       (entityId !== null && cachedProjectIssuesContainEntity(query.state.data, entityId));
@@ -1504,12 +1509,11 @@ function refreshProjectIssueListsForActivity(
     if (state.timer !== null) continue;
     const lastRefresh = Math.max(query.state.dataUpdatedAt, state.lastRequestedAt);
     const wait = Math.max(0, lastRefresh + PROJECT_ISSUE_LIST_AMBIGUOUS_WINDOW_MS - Date.now());
+    const targetQueryKey = query.queryKey;
     state.timer = setTimeout(() => {
       state.timer = null;
       state.lastRequestedAt = Date.now();
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.issues.listByProject(companyId, projectId),
-      });
+      queryClient.invalidateQueries({ queryKey: targetQueryKey, exact: true });
     }, wait);
   }
 }

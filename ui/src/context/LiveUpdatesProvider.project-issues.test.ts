@@ -153,4 +153,59 @@ describe("LiveUpdatesProvider project-scoped issue list invalidation", () => {
     expect(fetchA).toHaveBeenCalledTimes(beforeOwn + 1);
     unmountA();
   });
+
+  it("keeps a pending calm refresh on an active project search query when an inactive unfiltered cache entry gets a direct match", async () => {
+    const unfilteredKey = [...queryKeys.issues.listByProject(COMPANY, PROJECT_A), "coordinator-table", "index", ""] as const;
+    const searchKey = [...queryKeys.issues.listByProject(COMPANY, PROJECT_A), "coordinator-table", "index", "needle"] as const;
+    const fetchUnfiltered = vi.fn(async () => ({ pages: [{ items: [task("t1", PROJECT_A)], hasNextPage: false }], pageParams: [0] }));
+    const fetchSearch = vi.fn(async () => ({ pages: [{ items: [], hasNextPage: false }], pageParams: [0] }));
+
+    // Seed unfiltered cache then unmount it (simulating user typing a search query).
+    const unmountUnfiltered = mountInfinite(client, unfilteredKey, fetchUnfiltered);
+    await vi.advanceTimersByTimeAsync(0);
+    unmountUnfiltered();
+
+    const unmountSearch = mountInfinite(client, searchKey, fetchSearch);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchSearch).toHaveBeenCalledTimes(1);
+
+    // Stripped issue.created schedules a calm refresh for the active search query.
+    emit(client, { entityId: "t-new", action: "issue.created" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(fetchSearch).toHaveBeenCalledTimes(1);
+
+    // A comment on t1 directly matches the inactive unfiltered list, which must NOT cancel the search query's timer.
+    emit(client, { entityId: "t1", action: "issue.comment_added" });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fetchSearch).toHaveBeenCalledTimes(2);
+    unmountSearch();
+  });
+
+  it("refreshes project archived views on own-actor issue.inbox_archived and issue.inbox_unarchived events", async () => {
+    const archivedKey = [...queryKeys.issues.listByProject(COMPANY, PROJECT_A), "coordinator-table", "index", "archived"] as const;
+    const fetchArchived = vi.fn(async () => ({ pages: [{ items: [], hasNextPage: false }], pageParams: [0] }));
+
+    const unmount = mountInfinite(client, archivedKey, fetchArchived);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchArchived).toHaveBeenCalledTimes(1);
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      COMPANY,
+      { entityType: "issue", entityId: "t-archived", action: "issue.inbox_archived", actorType: "user", actorId: "user-1" },
+      ACTOR,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchArchived).toHaveBeenCalledTimes(2);
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      COMPANY,
+      { entityType: "issue", entityId: "t-archived", action: "issue.inbox_unarchived", actorType: "user", actorId: "user-1" },
+      ACTOR,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchArchived).toHaveBeenCalledTimes(3);
+    unmount();
+  });
 });
