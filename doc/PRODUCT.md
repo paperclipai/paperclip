@@ -508,7 +508,8 @@ When an attempt ends, Paperclip can briefly keep the task in Working while it
 checks for automatic recovery. The interruption response can include
 `recheckAfterMs`, the remaining time before chat should refresh that state.
 The refresh checks for a successor or a final outcome without starting another
-run. Runner turns distinguish a failure or timeout from a cancellation.
+run. Chat keeps a saved failure or timeout visible during that wait. The check
+alone does not add a new turn or a Stop button. Cancelled turns show Stopped.
 
 Document links labeled to open in the sidebar keep the conversation on screen
 and show the requested document revision. **Open source task** in the sidebar

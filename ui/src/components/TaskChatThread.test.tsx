@@ -8047,23 +8047,33 @@ describe("TaskChatThread live transcript", () => {
     },
   );
 
-  it("rechecks temporary recovery once and removes the stale Stop control when recovery ends", async () => {
+  it("rechecks temporary recovery once without inventing a new run for the saved failure", async () => {
     vi.useFakeTimers();
     try {
       const runId = "expired";
       const waiting = { state: "working" as const, responsibility: "system" as const, userAction: null, canRetry: false,
         intentId: null, nextRetryAt: null, observedRunId: runId, observedRunStatus: "failed", sourceRunIds: [runId], recheckAfterMs: 2_000 };
       const props = {
-        issueId: "issue", issueStatus: "blocked", issueAssigneeAgentId: "agent", comments: [], onAdd: async () => {}, onCancelRun: vi.fn(),
+        issueId: "issue", issueStatus: "blocked", issueAssigneeAgentId: "agent", conversationMode: true,
+        comments: [], onAdd: async () => {}, onCancelRun: vi.fn(),
         agentMap: new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]]),
         linkedRuns: [{ runId, runtimeMode: "native" as const, status: "failed", agentId: "agent", agentName: "Worker",
           adapterType: "paperclip_runner", createdAt: "2026-12-01T10:00:00Z", startedAt: "2026-12-01T10:00:00Z",
           finishedAt: "2026-12-01T10:10:08Z", errorCode: "native_provider_terminal_failed" }],
       };
       const refresh = vi.fn();
-      renderThread({ ...props, interruption: waiting, onRefreshLatestComments: refresh });
-      expect(container.textContent).toContain("Getting ready");
+      nativeTranscriptState.transcriptByRun.set(runId, [
+        { kind: "run_terminal", ts: "2026-12-01T10:10:08Z", turnState: "failed", runState: "failed", disposition: "blocked" },
+      ]);
+      renderThread({ ...props, interruption: { ...waiting, intentId: "real-retry" }, onRefreshLatestComments: refresh });
       expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).not.toBeNull();
+      renderThread({ ...props, interruption: { ...waiting, observedRunId: "another-run" }, onRefreshLatestComments: refresh });
+      expect(container.textContent).toContain("Getting ready");
+      renderThread({ ...props, interruption: waiting, onRefreshLatestComments: refresh });
+      expect(container.textContent).toContain("Failed after 10m 8s");
+      expect(container.textContent).not.toContain("Getting ready");
+      expect(container.textContent).not.toContain("Working");
+      expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
       await act(async () => { await vi.advanceTimersByTimeAsync(1_999); });
       expect(refresh).not.toHaveBeenCalled();
       renderThread({ ...props, interruption: { ...waiting }, onRefreshLatestComments: refresh });
@@ -8078,6 +8088,13 @@ describe("TaskChatThread live transcript", () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
       expect(container.textContent).toContain("Getting ready");
       expect(refresh).toHaveBeenCalledTimes(1);
+      const onAdd = vi.fn(async () => {});
+      renderThread({ ...props, interruption: waiting, onAdd });
+      await act(async () => { editorCallbacks.change("Try another question."); });
+      await act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click(); });
+      expect(onAdd).toHaveBeenCalledOnce();
+      expect(container.textContent).toContain("Getting ready");
+      expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).not.toBeNull();
     } finally { vi.useRealTimers(); }
   });
 
