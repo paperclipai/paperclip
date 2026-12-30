@@ -3,7 +3,8 @@ import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-
 import { buildNativeModelEnvelope } from "../vendor/paperclip-runner/index.js";
 import { describe, expect, it, vi } from "vitest";
 import { McpOAuthError } from "../services/public-mcp/oauth.js";
-import { compactGrokChatOffer, maybeIncludeGrokIntakeOffer, maybeIncludeGrokWakeOffer, previewGrokDirectChatTools } from "../modules/external-agents/grok-wake-offer.js";
+import { compactGrokChatOffer, maybeIncludeGrokIntakeOffer, maybeIncludeGrokWakeOffer } from "../modules/external-agents/grok-wake-offer.js";
+import { previewDirectChatTools } from "../modules/external-agents/direct-chat-reply.js";
 
 describe("Grok direct chat tool preview", () => {
   const coreTools = ["get_task_context", "get_task_history", "paperclip_block", "paperclip_finish", "report_progress"]
@@ -11,18 +12,18 @@ describe("Grok direct chat tool preview", () => {
   const extraTool = { operationId: "create_coordinated_tasks", inputSchema: { type: "object" } };
 
   it("keeps full core definitions and defers only the other operation IDs", () => {
-    expect(previewGrokDirectChatTools([extraTool, ...coreTools])).toEqual({
+    expect(previewDirectChatTools([extraTool, ...coreTools])).toEqual({
       tools: coreTools, deferredToolIds: [extraTool.operationId],
     });
   });
 
   it("leaves the complete catalog in place when a core operation is absent", () => {
-    expect(previewGrokDirectChatTools([...coreTools.slice(1), extraTool])).toBeUndefined();
-    expect(previewGrokDirectChatTools([])).toBeUndefined();
+    expect(previewDirectChatTools([...coreTools.slice(1), extraTool])).toBeUndefined();
+    expect(previewDirectChatTools([])).toBeUndefined();
   });
 
   it("leaves the complete catalog in place when there is nothing to defer", () => {
-    expect(previewGrokDirectChatTools(coreTools)).toBeUndefined();
+    expect(previewDirectChatTools(coreTools)).toBeUndefined();
   });
 
   const notes = {

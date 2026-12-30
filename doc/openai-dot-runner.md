@@ -143,6 +143,14 @@ reads the assignment, and explicitly accepts it before executing tools. A
 webhook `2xx` does not mean Dot accepted or started the task. Duplicate or
 out-of-order events must not create another assignment.
 
+For a low-risk direct text message from the pairing operator, the offered
+`paperclip_dot_read` response can include only the reply, control, and skill
+schemas in `tools`. It lists the remaining operations in `deferredToolIds`.
+Explicitly accept the assignment before using tools. If you need a deferred
+operation, call `paperclip_dot_read` once with the same `assignmentId` after
+acceptance to get the full catalog. The read preserves the original permissions.
+A self-contained reply needs no second read.
+
 Dot invokes catalogued tools through `paperclip_dot_tool`. Every operation uses
 a UUID request ID. A pending response is reconciled with
 `paperclip_dot_operation_status` or retried with **the same ID and arguments**.
