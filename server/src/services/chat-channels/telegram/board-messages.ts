@@ -144,26 +144,28 @@ export function createTelegramBoardMessages(
           }
 
           try {
-            const [publication] = await db
-              .select()
-              .from(chatPublications)
-              .where(
-                and(
-                  eq(chatPublications.companyId, action.companyId),
-                  eq(chatPublications.endpointId, action.endpointId),
-                  eq(chatPublications.commentId, commentId),
+            const [[publication], [conversation]] = await Promise.all([
+              db
+                .select()
+                .from(chatPublications)
+                .where(
+                  and(
+                    eq(chatPublications.companyId, action.companyId),
+                    eq(chatPublications.endpointId, action.endpointId),
+                    eq(chatPublications.commentId, commentId),
+                  ),
+                )
+                .limit(1),
+              db
+                .select(chatConversationColumnsWithoutGuidance)
+                .from(chatConversations)
+                .where(
+                  and(
+                    eq(chatConversations.companyId, action.companyId),
+                    eq(chatConversations.id, action.conversationId!),
+                  ),
                 ),
-              )
-              .limit(1);
-            const [conversation] = await db
-              .select(chatConversationColumnsWithoutGuidance)
-              .from(chatConversations)
-              .where(
-                and(
-                  eq(chatConversations.companyId, action.companyId),
-                  eq(chatConversations.id, action.conversationId!),
-                ),
-              );
+            ]);
             if (!publication || !conversation || !currentEndpoint) {
               throw forbidden(
                 "The Telegram message author no longer has access to this conversation",
@@ -375,33 +377,36 @@ export function createTelegramBoardMessages(
     const agentId = String(saved.payload.agentId);
     const commentId = String(saved.payload.commentId);
 
-    const currentEndpoint = await endpointRecord(saved.endpointId);
-    const [publication] = await db
-      .select()
-      .from(chatPublications)
-      .where(
-        and(
-          eq(chatPublications.companyId, saved.companyId),
-          eq(chatPublications.endpointId, saved.endpointId),
-          eq(chatPublications.commentId, commentId),
-        ),
-      )
-      .limit(1);
-    const [conversation] = saved.conversationId
-      ? await db
-          .select(chatConversationColumnsWithoutGuidance)
-          .from(chatConversations)
+    const [currentEndpoint, [publication], [conversation], [issue]] =
+      await Promise.all([
+        endpointRecord(saved.endpointId),
+        db
+          .select()
+          .from(chatPublications)
           .where(
             and(
-              eq(chatConversations.companyId, saved.companyId),
-              eq(chatConversations.id, saved.conversationId),
+              eq(chatPublications.companyId, saved.companyId),
+              eq(chatPublications.endpointId, saved.endpointId),
+              eq(chatPublications.commentId, commentId),
             ),
           )
-      : [];
-    const [issue] = await db
-      .select({ id: issues.id, identifier: issues.identifier })
-      .from(issues)
-      .where(and(eq(issues.id, issueId), eq(issues.companyId, saved.companyId)));
+          .limit(1),
+        saved.conversationId
+          ? db
+              .select(chatConversationColumnsWithoutGuidance)
+              .from(chatConversations)
+              .where(
+                and(
+                  eq(chatConversations.companyId, saved.companyId),
+                  eq(chatConversations.id, saved.conversationId),
+                ),
+              )
+          : Promise.resolve([]),
+        db
+          .select({ id: issues.id, identifier: issues.identifier })
+          .from(issues)
+          .where(and(eq(issues.id, issueId), eq(issues.companyId, saved.companyId))),
+      ]);
     if (!currentEndpoint || !publication || !conversation || !issue) {
       return sweep ? { settle: "source_missing" } : undefined;
     }
