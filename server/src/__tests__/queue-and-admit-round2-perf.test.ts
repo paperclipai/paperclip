@@ -34,7 +34,9 @@ import {
 } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
+  DATABASE_WORK_CHANNEL,
   databaseWorkPending,
+  enableDatabaseWorkNotifications,
   reconcileDatabaseWork,
   signalDatabaseWork,
   subscribeDatabaseWork,
@@ -1920,5 +1922,318 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
     // The final statement observed synchronously at `input.dispatch` entry is the
     // handedOffAt UPDATE, NOT COMMIT — proving the row lock is still held at callback entry.
     expect(loggedBeforeDispatchEntry.at(-1) ?? "").toMatch(/^update\s+"heartbeat_runs"/i);
+  });
+
+  it("returns 1 CTE row when DB work notifications are enabled and safely handles non-UUID wakeup idempotency keys without casting uc.id", async () => {
+    const notifyDb = createDb(databaseUrl);
+    const notifyAccDb = accountingDb(notifyDb);
+    const listener = createDb(databaseUrl, { maxConnections: 1 });
+    enableDatabaseWorkNotifications(notifyDb);
+
+    const receivedPayloads: Array<{ topic: string; hints?: string[] }> = [];
+    const listenSub = await listener.$client.listen(DATABASE_WORK_CHANNEL, (payload) => {
+      receivedPayloads.push(JSON.parse(payload) as { topic: string; hints?: string[] });
+    });
+
+    try {
+      const companyId = randomUUID();
+      createdCompanyIds.push(companyId);
+      const agentId = randomUUID();
+      const chatIssueId = randomUUID();
+      const userId = `notify-user-${randomUUID()}`;
+      createdUserIds.push(userId);
+
+      await notifyDb.insert(authUsers).values({
+        id: userId,
+        name: "Notify Test User",
+        email: `${userId}@example.com`,
+        emailVerified: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      await notifyDb.insert(companies).values({
+        id: companyId,
+        name: "Notify Single Row Co",
+        issuePrefix: `NSR${companyId.slice(0, 4).toUpperCase()}`,
+      });
+      await notifyDb.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: userId,
+        status: "active",
+        membershipRole: "owner",
+      });
+      await notifyDb.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "Notify Single Row Agent",
+        role: "engineer",
+        status: "idle",
+        lifecycleState: "ready",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "antigravity" },
+        runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+      });
+      await notifyDb.insert(issues).values({
+        id: chatIssueId,
+        companyId,
+        identifier: "NSR-1",
+        title: "Single-row notified CTE chat",
+        status: "in_review",
+        assigneeAgentId: agentId,
+        conversationAgentId: agentId,
+        conversationUserId: userId,
+        conversationState: "waiting",
+        visibility: "private",
+        createdByUserId: userId,
+        responsibleUserId: userId,
+      });
+      const seedCommentId = randomUUID();
+      await notifyDb.insert(issueComments).values({
+        id: seedCommentId,
+        companyId,
+        issueId: chatIssueId,
+        authorUserId: userId,
+        authorType: "user",
+        origin: "comment",
+        clientRequestId: `seed-${seedCommentId}`,
+        body: "seed delivered comment",
+      });
+      // Seed malformed non-UUID wakeup keys alongside the valid seed receipt to verify
+      // the undelivered-comment check never casts non-UUID text unsafely or throws 22P02.
+      await notifyDb.insert(agentWakeupRequests).values([
+        {
+          id: randomUUID(),
+          companyId,
+          agentId,
+          source: "on_demand",
+          triggerDetail: "manual",
+          reason: "issue_commented",
+          status: "completed",
+          idempotencyKey: "task-retry:not-a-uuid",
+          requestedByActorType: "user",
+          requestedByActorId: userId,
+        },
+        {
+          id: randomUUID(),
+          companyId,
+          agentId,
+          source: "on_demand",
+          triggerDetail: "manual",
+          reason: "issue_commented",
+          status: "completed",
+          idempotencyKey: "conversation-comment:not-a-valid-uuid",
+          requestedByActorType: "user",
+          requestedByActorId: userId,
+        },
+        {
+          id: randomUUID(),
+          companyId,
+          agentId,
+          source: "on_demand",
+          triggerDetail: "manual",
+          reason: "issue_commented",
+          status: "completed",
+          idempotencyKey: `conversation-comment:${seedCommentId}:extra`,
+          requestedByActorType: "user",
+          requestedByActorId: userId,
+        },
+        {
+          id: randomUUID(),
+          companyId,
+          agentId,
+          source: "on_demand",
+          triggerDetail: "manual",
+          reason: "issue_commented",
+          status: "completed",
+          idempotencyKey: `conversation-comment:${seedCommentId}`,
+          requestedByActorType: "user",
+          requestedByActorId: userId,
+          payload: { issueId: chatIssueId, commentId: seedCommentId },
+        },
+      ]);
+
+      const observedChatCteRowCounts: number[] = [];
+      const origPrimaryExecute = notifyDb.execute.bind(notifyDb);
+      const primarySpy = vi
+        .spyOn(notifyDb, "execute")
+        .mockImplementation((async (...args: Parameters<typeof origPrimaryExecute>) => {
+          const res = await origPrimaryExecute(...args);
+          const rows = Array.isArray(res)
+            ? res
+            : ((res as { rows?: unknown[] } | null | undefined)?.rows ?? []);
+          if (
+            rows.length > 0 &&
+            typeof rows[0] === "object" &&
+            rows[0] !== null &&
+            "activity__id" in (rows[0] as Record<string, unknown>)
+          ) {
+            observedChatCteRowCounts.push(rows.length);
+          }
+          return res;
+        }) as typeof notifyDb.execute);
+
+      let claimedRunId: string | null = null;
+      const hbOpts: NonNullable<Parameters<typeof heartbeatService>[1]> = {
+        runtimeEnv: { PAPERCLIP_IN_WORKTREE: "false" },
+        onExecuteRunAttemptStart: async ({ runId }) => {
+          claimedRunId = runId;
+          return "stop_before_prepare" as const;
+        },
+      };
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = {
+          type: "board",
+          source: "session",
+          userId,
+          companyIds: [companyId],
+          isInstanceAdmin: false,
+        };
+        next();
+      });
+      app.use("/api", issueRoutes(notifyDb, {} as never, { heartbeatOptions: hbOpts }));
+      app.use(errorHandler);
+
+      try {
+        await request(app)
+          .post(`/api/issues/${chatIssueId}/comments`)
+          .send({ body: "Warm turn with DB notifications enabled", clientRequestId: randomUUID() })
+          .expect(201);
+        await heartbeatService(notifyDb, hbOpts).drainActiveRunExecutions();
+        await vi.waitFor(
+          () =>
+            expect(
+              receivedPayloads
+                .filter((p) => JSON.stringify(p.hints ?? []).includes(chatIssueId))
+                .map((p) => p.topic),
+            ).toEqual(
+              expect.arrayContaining([
+                DELIVERY_QUEUES.mcpEvents,
+                DELIVERY_QUEUES.chatRunMilestones,
+              ]),
+            ),
+          { timeout: 5_000 },
+        );
+      } finally {
+        primarySpy.mockRestore();
+      }
+
+      expect(claimedRunId).toBeTruthy();
+      // Warm chat registers >10 commit notifications, yet the CTE must return exactly 1 row
+      expect(observedChatCteRowCounts).toEqual([1]);
+      expect(
+        receivedPayloads.filter((p) => {
+          const serializedHints = JSON.stringify(p.hints ?? []);
+          return serializedHints.includes(companyId) || serializedHints.includes(chatIssueId);
+        }).length,
+      ).toBeGreaterThan(5);
+
+      // Verify reserveRunBudget CTE also returns exactly 1 row when DB notifications are enabled
+      const observedReserveCteRowCounts: number[] = [];
+      const origAccExecute = notifyAccDb.execute.bind(notifyAccDb);
+      const accSpy = vi
+        .spyOn(notifyAccDb, "execute")
+        .mockImplementation((async (...args: Parameters<typeof origAccExecute>) => {
+          const res = await origAccExecute(...args);
+          const rows = Array.isArray(res)
+            ? res
+            : ((res as { rows?: unknown[] } | null | undefined)?.rows ?? []);
+          if (
+            rows.length > 0 &&
+            typeof rows[0] === "object" &&
+            rows[0] !== null &&
+            "amount_cents" in (rows[0] as Record<string, unknown>) &&
+            "provider_started_at" in (rows[0] as Record<string, unknown>)
+          ) {
+            observedReserveCteRowCounts.push(rows.length);
+          }
+          return res;
+        }) as typeof notifyAccDb.execute);
+
+      try {
+        const reservation = await reserveRunBudget(
+          notifyDb,
+          companyId,
+          claimedRunId!,
+          null,
+          { issueId: chatIssueId },
+          undefined,
+          agentId,
+        );
+        expect(reservation.reused).toBe(false);
+        await vi.waitFor(
+          () =>
+            expect(
+              receivedPayloads.some(
+                (p) =>
+                  p.topic === DELIVERY_QUEUES.budgetEnforcement &&
+                  (p.hints ?? []).includes(companyId),
+              ),
+            ).toBe(true),
+          { timeout: 5_000 },
+        );
+      } finally {
+        accSpy.mockRestore();
+      }
+      expect(observedReserveCteRowCounts).toEqual([1]);
+
+      // Finally, release the claimed run and seed an undelivered user comment whose only
+      // wake key has a `:extra` suffix so we prove non-exact keys do NOT falsely match `uc.id`.
+      await notifyDb
+        .update(issues)
+        .set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null })
+        .where(eq(issues.id, chatIssueId));
+      await notifyDb
+        .update(heartbeatRuns)
+        .set({ status: "succeeded", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, claimedRunId!));
+
+      const undeliveredCommentId = randomUUID();
+      await notifyDb.insert(issueComments).values({
+        id: undeliveredCommentId,
+        companyId,
+        issueId: chatIssueId,
+        authorUserId: userId,
+        authorType: "user",
+        origin: "comment",
+        clientRequestId: `undeliv-${undeliveredCommentId}`,
+        body: "undelivered user comment with suffixed wake key",
+      });
+      await notifyDb.insert(agentWakeupRequests).values({
+        id: randomUUID(),
+        companyId,
+        agentId,
+        source: "on_demand",
+        triggerDetail: "manual",
+        reason: "issue_commented",
+        status: "completed",
+        idempotencyKey: `conversation-comment:${undeliveredCommentId}:extra`,
+        requestedByActorType: "user",
+        requestedByActorId: userId,
+      });
+
+      let fallbackTransactions = 0;
+      const prevTx = notifyDb.transaction;
+      notifyDb.transaction = (async function (this: unknown, ...args: Parameters<typeof prevTx>) {
+        fallbackTransactions += 1;
+        return prevTx.apply(this, args);
+      }) as typeof prevTx;
+      try {
+        await request(app)
+          .post(`/api/issues/${chatIssueId}/comments`)
+          .send({ body: "Follow-up blocked by undelivered comment", clientRequestId: randomUUID() })
+          .expect(201);
+        await heartbeatService(notifyDb, hbOpts).drainActiveRunExecutions();
+      } finally {
+        notifyDb.transaction = prevTx;
+      }
+      expect(fallbackTransactions).toBeGreaterThanOrEqual(1);
+    } finally {
+      await listenSub.unlisten();
+      await notifyDb.$client.end({ timeout: 1 });
+      await listener.$client.end({ timeout: 1 });
+    }
   });
 });

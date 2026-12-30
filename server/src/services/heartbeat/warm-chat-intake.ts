@@ -885,8 +885,12 @@ export async function tryDirectClaimWarmBoardChatComment(
                   AND uc.client_request_id IS NOT NULL
                   AND NOT EXISTS (
                     SELECT 1 FROM ${agentWakeupRequests} AS awr
-                    WHERE awr.company_id = al.company_id
-                      AND awr.idempotency_key = 'conversation-comment:' || uc.id::text
+                    WHERE awr.company_id = uc.company_id
+                      AND awr.idempotency_key IS NOT NULL
+                      AND starts_with(awr.idempotency_key, 'conversation-comment:')
+                      AND ${textAsUuid(
+                        sql`CASE WHEN starts_with(awr.idempotency_key, 'conversation-comment:') THEN substring(awr.idempotency_key from 22) END`,
+                      )} = uc.id
                   )
               )
               AND NOT EXISTS (
@@ -1068,7 +1072,7 @@ export async function tryDirectClaimWarmBoardChatComment(
             RETURNING ag.id
           ),
           notified AS (
-            SELECT pg_notify(${DATABASE_WORK_CHANNEL}, payload)
+            SELECT count((pg_notify(${DATABASE_WORK_CHANNEL}, payload))::text) AS notified_count
             FROM admitted
             CROSS JOIN jsonb_array_elements_text(${JSON.stringify(commitNotifications)}::jsonb) AS notification(payload)
           )
@@ -1082,7 +1086,7 @@ export async function tryDirectClaimWarmBoardChatComment(
           CROSS JOIN inserted_run AS ir
           CROSS JOIN updated_issue AS ui
           CROSS JOIN updated_agent AS ua
-          LEFT JOIN notified AS nf ON true
+          CROSS JOIN notified AS nf
         `);
 
         const cteRows = Array.isArray(cteRawRows)

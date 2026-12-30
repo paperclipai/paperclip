@@ -289,7 +289,7 @@ async function trySingleCteReserveRunBudget(
             RETURNING id
           ),
           notified AS (
-            SELECT pg_notify(${DATABASE_WORK_CHANNEL}, payload)
+            SELECT count((pg_notify(${DATABASE_WORK_CHANNEL}, payload))::text) AS notified_count
             FROM admitted
             CROSS JOIN jsonb_array_elements_text(${JSON.stringify(commitNotifications)}::jsonb) AS notification(payload)
           )
@@ -308,7 +308,7 @@ async function trySingleCteReserveRunBudget(
           CROSS JOIN admitted AS lr
           LEFT JOIN updated_run AS ur ON ur.id = lr.id
           LEFT JOIN queued_eval AS qe ON true
-          LEFT JOIN notified AS nf ON true
+          CROSS JOIN notified AS nf
         `);
         const rows = Array.isArray(rawRows)
           ? rawRows
