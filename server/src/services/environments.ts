@@ -11,9 +11,10 @@ import { DELIVERY_QUEUES, type DeliveryQueue } from "./delivery-work-notificatio
 import { ISSUE_RECOVERY_TASK_QUEUES } from "./issue-recovery-notifications.js";
 import {
   DATABASE_WORK_CHANNEL,
-  databaseWorkCommitNotification,
   publishDatabaseWorkSettled,
+  withSingleStatementDatabaseWork,
 } from "@paperclipai/db/work-signals";
+import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { withoutCleanupVerification } from "./cleanup-verification-proof.js";
 import { withEnvironmentLeaseController } from "./environment-lease-controller.js";
 import { retryTransientLockContention } from "./transient-lock-contention.js";
@@ -460,6 +461,21 @@ export function toEnvironmentLease(row: EnvironmentLeaseRow): EnvironmentLease {
 
 function countFromRows(rows: Array<{ count: number | string | null | undefined }>): number {
   return Number(rows[0]?.count ?? 0);
+}
+
+const fastRotatedControllerFencedLeases = new WeakSet<EnvironmentLease>();
+
+/**
+ * True only for the exact `EnvironmentLease` object returned by
+ * `tryFastRotateAttachedPluginTaskLease`, proving that the single-statement CTE
+ * atomically verified `heartbeat_runs.status = 'running'` and active controller
+ * lease ownership. Never inferred from lease metadata (which slow-path
+ * `environmentResumeLease` + `acquireLease` reuse also populates).
+ */
+export function isFastRotatedControllerFencedLease(
+  lease: EnvironmentLease | null | undefined,
+): boolean {
+  return Boolean(lease && fastRotatedControllerFencedLeases.has(lease));
 }
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -2494,266 +2510,380 @@ export function environmentService(db: Db) {
         input.companyId,
         input.heartbeatRunId,
       );
-      const commitNotifications = [
-        ...new Set(
-          notificationPairs
-            .map(([topic, hint]) => databaseWorkCommitNotification(db, topic, hint))
-            .filter((payload): payload is string => Boolean(payload)),
-        ),
-      ];
-      let fastRows: Array<Parameters<typeof mapRawCteEnvironmentLeaseRow>[0]> | {
-        rows?: Array<Parameters<typeof mapRawCteEnvironmentLeaseRow>[0]>;
-      };
       const pluginCurrentSql = input.expectedPluginUpdatedAtIso
         ? sql`EXISTS (
             SELECT 1 FROM ${plugins} p
             WHERE p.id = ${input.pluginId}::uuid
               AND p.status = 'ready'
-              AND p.updated_at = ${input.expectedPluginUpdatedAtIso}::timestamptz
+              AND date_trunc('milliseconds', p.updated_at) = date_trunc('milliseconds', ${input.expectedPluginUpdatedAtIso}::timestamptz)
           )`
         : sql`true`;
-      try {
-        fastRows = await db.execute<
-          Parameters<typeof mapRawCteEnvironmentLeaseRow>[0]
-        >(sql`
-        WITH env_guard AS (
-          ${
-            input.assertCompanyBinding
-              ? sql`SELECT e.id
-                FROM ${environments} e
-                WHERE e.id = ${input.environmentId}::uuid
-                  AND ${pluginCurrentSql}
-                  AND (
-                    NOT EXISTS (
-                      SELECT 1 FROM ${builtInManagedResources} bmr
-                      WHERE bmr.resource_kind = 'environment'
-                        AND bmr.resource_id = ${input.environmentId}
-                    )
-                    OR EXISTS (
-                      SELECT 1 FROM ${builtInManagedResources} bmr
-                      WHERE bmr.resource_kind = 'environment'
-                        AND bmr.resource_id = ${input.environmentId}
-                        AND bmr.company_id = ${input.companyId}::uuid
-                    )
-                  )
-                FOR KEY SHARE`
-              : sql`SELECT 1 AS id WHERE ${pluginCurrentSql}`
+      return withSingleStatementDatabaseWork(
+        db,
+        async (workConnection, { statementFenceToken, getCommitNotifications }) => {
+          for (const [topic, hint] of notificationPairs) {
+            publishDatabaseWorkSettled(workConnection, topic, hint);
           }
-        ),
-        candidates AS (
-          SELECT
-            el.id,
-            el.heartbeat_run_id,
-            el.status,
-            el.lease_policy,
-            el.provider,
-            el.provider_lease_id,
-            el.expires_at,
-            el.metadata
-          FROM ${environmentLeases} el
-          WHERE EXISTS (SELECT 1 FROM env_guard)
-            AND el.company_id = ${input.companyId}::uuid
-            AND el.environment_id = ${input.environmentId}::uuid
-            AND (
-              (el.heartbeat_run_id = ${input.heartbeatRunId}::uuid AND el.status = 'active')
-              OR (
-                el.status IN ('retained', 'pending_cleanup')
-                AND el.issue_id = ${input.issueId}::uuid
-                AND el.execution_workspace_id IS NOT DISTINCT FROM ${input.executionWorkspaceId}::uuid
-                AND el.metadata->>'agentId' = ${input.agentId}
-                AND el.metadata->>'driverKey' = ${input.driverKey}
-                AND el.metadata->'portableTaskSuccessor' IS NULL
-              )
-            )
-          FOR UPDATE
-        ),
-        eligible AS (
-          SELECT
-            c.id,
-            c.heartbeat_run_id,
-            c.expires_at,
-            c.metadata,
-            jsonb_build_object(
-              'schema', 'paperclip.reusable-lease-handoff.v1',
-              'previousLeaseId', c.id::text,
-              'successorLeaseId', ${replacementLeaseId}::text,
-              'previousRunId', c.heartbeat_run_id::text,
-              'successorRunId', ${input.heartbeatRunId}::text,
-              'companyId', ${input.companyId}::text,
-              'environmentId', ${input.environmentId}::text,
-              'workspaceId', ${input.executionWorkspaceId}::text,
-              'issueId', ${input.issueId}::text,
-              'agentId', ${input.agentId}::text,
-              'provider', ${input.provider}::text,
-              'providerLeaseId', ${input.expectedProviderLeaseId}::text,
-              'recordedAt', ${nowIso}::text,
-              'handoffId', ${handoffId}::text
-            ) AS handoff
-          FROM candidates c
-          WHERE (SELECT count(*) FROM candidates) = 1
-            AND c.status = 'retained'
-            AND c.lease_policy = 'reuse_by_environment'
-            AND c.provider = ${input.provider}
-            AND c.provider_lease_id = ${input.expectedProviderLeaseId}
-            AND c.heartbeat_run_id IS NOT NULL
-            AND c.heartbeat_run_id <> ${input.heartbeatRunId}::uuid
-            AND (c.expires_at IS NULL OR c.expires_at > ${nowIso}::timestamptz)
-            AND c.metadata->>'pluginId' = ${input.pluginId}
-            AND c.metadata->>'runnerTaskFingerprint' = ${input.expectedFingerprint}
-            AND NOT (coalesce(c.metadata, '{}'::jsonb) ? ${SUPERSEDED_REUSABLE_SANDBOX_KEY})
-            AND NOT (coalesce(c.metadata, '{}'::jsonb) ? 'portableTaskSuccessor')
-            AND ${
-              input.checkSessionHandoff
-                ? sql`(
-                    ${
-                      input.runnerTaskResumeSessionId === undefined
-                        ? sql`true`
-                        : input.runnerTaskResumeSessionId === null
-                          ? sql`false`
-                          : sql`(c.metadata #>> '{runnerTaskIdentity,sessionId}') = ${input.runnerTaskResumeSessionId}`
-                    }
-                    AND NOT (
-                      coalesce(btrim(c.metadata->>'runnerTaskAccountIdentity'), '') <> ''
-                      AND coalesce(btrim(c.metadata #>> '{providerMetadata,ownershipGeneration}'), '') <> ''
-                    )
-                  )`
-                : sql`true`
-            }
-        ),
-        retired AS (
-          UPDATE ${environmentLeases} el
-          SET
-            status = 'expired',
-            released_at = ${nowIso}::timestamptz,
-            last_used_at = ${nowIso}::timestamptz,
-            updated_at = ${nowIso}::timestamptz,
-            cleanup_status = 'success',
-            metadata = coalesce(el.metadata, '{}'::jsonb) || jsonb_build_object('reusableLeaseSuccessor', e.handoff)
-          FROM eligible e
-          WHERE el.id = e.id
-          RETURNING e.id AS previous_id, e.expires_at, e.metadata AS previous_metadata, e.handoff
-        ),
-        inserted AS (
-          INSERT INTO ${environmentLeases} (
-            id,
-            company_id,
-            environment_id,
-            execution_workspace_id,
-            issue_id,
-            heartbeat_run_id,
-            status,
-            lease_policy,
-            provider,
-            provider_lease_id,
-            acquired_at,
-            last_used_at,
-            expires_at,
-            released_at,
-            failure_reason,
-            cleanup_status,
-            metadata,
-            created_at,
-            updated_at
-          )
-          SELECT
-            ${replacementLeaseId}::uuid,
-            ${input.companyId}::uuid,
-            ${input.environmentId}::uuid,
-            ${input.executionWorkspaceId}::uuid,
-            ${input.issueId}::uuid,
-            ${input.heartbeatRunId}::uuid,
-            'active',
-            'reuse_by_environment',
-            ${input.provider},
-            ${input.expectedProviderLeaseId},
-            ${nowIso}::timestamptz,
-            ${nowIso}::timestamptz,
-            ${
-              input.expiresAt !== undefined
-                ? input.expiresAt === null
-                  ? sql`NULL::timestamptz`
-                  : sql`${input.expiresAt.toISOString()}::timestamptz`
-                : sql`r.expires_at`
-            },
-            NULL,
-            NULL,
-            NULL,
-            (
-              (
-                coalesce(r.previous_metadata, '{}'::jsonb)
-                - 'portableTaskPreviousLeaseId'
-                - 'portableTaskPredecessor'
-                - 'portableTaskSuccessor'
-                - 'portableTaskOwnershipReady'
-                - 'portableTaskCheckpointUnavailable'
-                - 'reusableLeaseSuccessor'
-                - 'reusableLeasePredecessor'
-                - 'cleanupVerification'
-              )
-              || jsonb_build_object(
-                'runnerTaskReused', true,
-                'runnerTaskPreviousLeaseId', r.previous_id::text,
-                'providerMetadata', ${
-                  input.providerMetadata !== undefined
-                    ? sql`${JSON.stringify(input.providerMetadata)}::jsonb`
-                    : sql`coalesce(r.previous_metadata->'providerMetadata', '{}'::jsonb)`
-                }
-              )
-              || ${JSON.stringify(stampedOverlay)}::jsonb
-              || jsonb_build_object('reusableLeasePredecessor', r.handoff)
+          const commitNotifications = getCommitNotifications();
+          const fastRows = await db.execute<
+            Parameters<typeof mapRawCteEnvironmentLeaseRow>[0]
+          >(sql`
+            WITH statement_fence AS MATERIALIZED (
+              SELECT pg_advisory_xact_lock(hashtextextended(${statementFenceToken}, 0)) AS fenced
             ),
-            ${nowIso}::timestamptz,
-            ${nowIso}::timestamptz
-          FROM retired r
-          RETURNING
-            id::text AS "id",
-            company_id::text AS "companyId",
-            environment_id::text AS "environmentId",
-            execution_workspace_id::text AS "executionWorkspaceId",
-            issue_id::text AS "issueId",
-            heartbeat_run_id::text AS "heartbeatRunId",
-            status AS "status",
-            lease_policy AS "leasePolicy",
-            provider AS "provider",
-            provider_lease_id AS "providerLeaseId",
-            acquired_at AS "acquiredAt",
-            last_used_at AS "lastUsedAt",
-            expires_at AS "expiresAt",
-            released_at AS "releasedAt",
-            failure_reason AS "failureReason",
-            cleanup_status AS "cleanupStatus",
-            metadata AS "metadata",
-            created_at AS "createdAt",
-            updated_at AS "updatedAt"
-        ),
-        notify_remote AS MATERIALIZED (
-          SELECT pg_notify(${DATABASE_WORK_CHANNEL}, payload)
-          FROM jsonb_array_elements_text(${JSON.stringify(commitNotifications)}::jsonb) AS n(payload)
-          WHERE EXISTS (SELECT 1 FROM inserted)
+            run_lock AS MATERIALIZED (
+              SELECT hr.id
+              FROM ${heartbeatRuns} hr
+              WHERE EXISTS (SELECT 1 FROM statement_fence)
+                AND hr.id = ${input.heartbeatRunId}::uuid
+                AND hr.company_id = ${input.companyId}::uuid
+                AND hr.status = 'running'
+                AND (hr.result_json -> 'startupCancellation') IS NULL
+                AND (
+                  hr.runtime_mode = 'native'
+                  OR hr.controller_boot_id IS NULL
+                  OR (
+                    hr.controller_boot_id = ${legacyControllerBootId}::uuid
+                    AND hr.controller_lease_expires_at > clock_timestamp()
+                  )
+                )
+              FOR NO KEY UPDATE
+            ),
+            env_guard AS (
+              ${
+                input.assertCompanyBinding
+                  ? sql`SELECT e.id
+                    FROM ${environments} e
+                    WHERE EXISTS (SELECT 1 FROM run_lock)
+                      AND e.id = ${input.environmentId}::uuid
+                      AND ${pluginCurrentSql}
+                      AND (
+                        NOT EXISTS (
+                          SELECT 1 FROM ${builtInManagedResources} bmr
+                          WHERE bmr.resource_kind = 'environment'
+                            AND bmr.resource_id = ${input.environmentId}
+                        )
+                        OR EXISTS (
+                          SELECT 1 FROM ${builtInManagedResources} bmr
+                          WHERE bmr.resource_kind = 'environment'
+                            AND bmr.resource_id = ${input.environmentId}
+                            AND bmr.company_id = ${input.companyId}::uuid
+                        )
+                      )
+                    FOR KEY SHARE`
+                  : sql`SELECT 1 AS id
+                    WHERE EXISTS (SELECT 1 FROM run_lock)
+                      AND ${pluginCurrentSql}`
+              }
+            ),
+            candidates AS (
+              SELECT
+                el.id,
+                el.heartbeat_run_id,
+                el.status,
+                el.lease_policy,
+                el.provider,
+                el.provider_lease_id,
+                el.expires_at,
+                el.metadata
+              FROM ${environmentLeases} el
+              WHERE EXISTS (SELECT 1 FROM env_guard)
+                AND el.company_id = ${input.companyId}::uuid
+                AND el.environment_id = ${input.environmentId}::uuid
+                AND (
+                  (el.heartbeat_run_id = ${input.heartbeatRunId}::uuid AND el.status = 'active')
+                  OR (
+                    el.status IN ('retained', 'pending_cleanup')
+                    AND el.issue_id = ${input.issueId}::uuid
+                    AND el.execution_workspace_id IS NOT DISTINCT FROM ${input.executionWorkspaceId}::uuid
+                    AND el.metadata->>'agentId' = ${input.agentId}
+                    AND el.metadata->>'driverKey' = ${input.driverKey}
+                    AND el.metadata->'portableTaskSuccessor' IS NULL
+                  )
+                )
+              FOR UPDATE
+            ),
+            eligible AS (
+              SELECT
+                c.id,
+                c.heartbeat_run_id,
+                c.expires_at,
+                c.metadata,
+                jsonb_build_object(
+                  'schema', 'paperclip.reusable-lease-handoff.v1',
+                  'previousLeaseId', c.id::text,
+                  'successorLeaseId', ${replacementLeaseId}::text,
+                  'previousRunId', c.heartbeat_run_id::text,
+                  'successorRunId', ${input.heartbeatRunId}::text,
+                  'companyId', ${input.companyId}::text,
+                  'environmentId', ${input.environmentId}::text,
+                  'workspaceId', ${input.executionWorkspaceId}::text,
+                  'issueId', ${input.issueId}::text,
+                  'agentId', ${input.agentId}::text,
+                  'provider', ${input.provider}::text,
+                  'providerLeaseId', ${input.expectedProviderLeaseId}::text,
+                  'recordedAt', ${nowIso}::text,
+                  'handoffId', ${handoffId}::text
+                ) AS handoff
+              FROM candidates c
+              WHERE (SELECT count(*) FROM candidates) = 1
+                AND c.status = 'retained'
+                AND c.lease_policy = 'reuse_by_environment'
+                AND c.provider = ${input.provider}
+                AND c.provider_lease_id = ${input.expectedProviderLeaseId}
+                AND c.heartbeat_run_id IS NOT NULL
+                AND c.heartbeat_run_id <> ${input.heartbeatRunId}::uuid
+                AND (c.expires_at IS NULL OR c.expires_at > ${nowIso}::timestamptz)
+                AND c.metadata->>'pluginId' = ${input.pluginId}
+                AND c.metadata->>'runnerTaskFingerprint' = ${input.expectedFingerprint}
+                AND NOT (coalesce(c.metadata, '{}'::jsonb) ? ${SUPERSEDED_REUSABLE_SANDBOX_KEY})
+                AND NOT (coalesce(c.metadata, '{}'::jsonb) ? 'portableTaskSuccessor')
+                AND ${
+                  input.checkSessionHandoff
+                    ? sql`(
+                        ${
+                          input.runnerTaskResumeSessionId === undefined
+                            ? sql`true`
+                            : input.runnerTaskResumeSessionId === null
+                              ? sql`false`
+                              : sql`(c.metadata #>> '{runnerTaskIdentity,sessionId}') = ${input.runnerTaskResumeSessionId}`
+                        }
+                        AND NOT (
+                          coalesce(btrim(c.metadata->>'runnerTaskAccountIdentity'), '') <> ''
+                          AND coalesce(btrim(c.metadata #>> '{providerMetadata,ownershipGeneration}'), '') <> ''
+                        )
+                      )`
+                    : sql`true`
+                }
+            ),
+            retired AS (
+              UPDATE ${environmentLeases} el
+              SET
+                status = 'expired',
+                released_at = ${nowIso}::timestamptz,
+                last_used_at = ${nowIso}::timestamptz,
+                updated_at = ${nowIso}::timestamptz,
+                cleanup_status = 'success',
+                metadata = coalesce(el.metadata, '{}'::jsonb) || jsonb_build_object('reusableLeaseSuccessor', e.handoff)
+              FROM eligible e
+              WHERE el.id = e.id
+              RETURNING e.id AS previous_id, e.expires_at, e.metadata AS previous_metadata, e.handoff
+            ),
+            inserted AS (
+              INSERT INTO ${environmentLeases} (
+                id,
+                company_id,
+                environment_id,
+                execution_workspace_id,
+                issue_id,
+                heartbeat_run_id,
+                status,
+                lease_policy,
+                provider,
+                provider_lease_id,
+                acquired_at,
+                last_used_at,
+                expires_at,
+                released_at,
+                failure_reason,
+                cleanup_status,
+                metadata,
+                created_at,
+                updated_at
+              )
+              SELECT
+                ${replacementLeaseId}::uuid,
+                ${input.companyId}::uuid,
+                ${input.environmentId}::uuid,
+                ${input.executionWorkspaceId}::uuid,
+                ${input.issueId}::uuid,
+                ${input.heartbeatRunId}::uuid,
+                'active',
+                'reuse_by_environment',
+                ${input.provider},
+                ${input.expectedProviderLeaseId},
+                ${nowIso}::timestamptz,
+                ${nowIso}::timestamptz,
+                ${
+                  input.expiresAt !== undefined
+                    ? input.expiresAt === null
+                      ? sql`NULL::timestamptz`
+                      : sql`${input.expiresAt.toISOString()}::timestamptz`
+                    : sql`r.expires_at`
+                },
+                NULL,
+                NULL,
+                NULL,
+                (
+                  (
+                    coalesce(r.previous_metadata, '{}'::jsonb)
+                    - 'portableTaskPreviousLeaseId'
+                    - 'portableTaskPredecessor'
+                    - 'portableTaskSuccessor'
+                    - 'portableTaskOwnershipReady'
+                    - 'portableTaskCheckpointUnavailable'
+                    - 'reusableLeaseSuccessor'
+                    - 'reusableLeasePredecessor'
+                    - 'cleanupVerification'
+                  )
+                  || jsonb_build_object(
+                    'runnerTaskReused', true,
+                    'runnerTaskPreviousLeaseId', r.previous_id::text,
+                    'providerMetadata', ${
+                      input.providerMetadata !== undefined
+                        ? sql`${JSON.stringify(input.providerMetadata)}::jsonb`
+                        : sql`coalesce(r.previous_metadata->'providerMetadata', '{}'::jsonb)`
+                    }
+                  )
+                  || ${JSON.stringify(stampedOverlay)}::jsonb
+                  || jsonb_build_object('reusableLeasePredecessor', r.handoff)
+                ),
+                ${nowIso}::timestamptz,
+                ${nowIso}::timestamptz
+              FROM retired r
+              RETURNING
+                id::text AS "id",
+                company_id::text AS "companyId",
+                environment_id::text AS "environmentId",
+                execution_workspace_id::text AS "executionWorkspaceId",
+                issue_id::text AS "issueId",
+                heartbeat_run_id::text AS "heartbeatRunId",
+                status AS "status",
+                lease_policy AS "leasePolicy",
+                provider AS "provider",
+                provider_lease_id AS "providerLeaseId",
+                acquired_at AS "acquiredAt",
+                last_used_at AS "lastUsedAt",
+                expires_at AS "expiresAt",
+                released_at AS "releasedAt",
+                failure_reason AS "failureReason",
+                cleanup_status AS "cleanupStatus",
+                metadata AS "metadata",
+                created_at AS "createdAt",
+                updated_at AS "updatedAt"
+            ),
+            notify_remote AS MATERIALIZED (
+              SELECT pg_notify(${DATABASE_WORK_CHANNEL}, payload)
+              FROM jsonb_array_elements_text(${JSON.stringify(commitNotifications)}::jsonb) AS n(payload)
+              WHERE EXISTS (SELECT 1 FROM inserted)
+            )
+            SELECT ins.*
+            FROM inserted ins
+            LEFT JOIN LATERAL (SELECT count(*)::int FROM notify_remote) _nr ON true
+          `);
+          const fastList = Array.isArray(fastRows)
+            ? fastRows
+            : ((fastRows as { rows?: typeof fastRows }).rows ?? []);
+          const inserted = fastList[0];
+          if (!inserted) {
+            return null;
+          }
+          const leaseSnapshot = toEnvironmentLease(mapRawCteEnvironmentLeaseRow(inserted));
+          fastRotatedControllerFencedLeases.add(leaseSnapshot);
+          return leaseSnapshot;
+        },
+      );
+    },
+
+    syncFastRotatedAttachedPluginTaskLeaseResume: async (input: {
+      companyId: string;
+      heartbeatRunId: string;
+      leaseId: string;
+      expiresAt: Date | null | undefined;
+      providerMetadata: Record<string, unknown>;
+    }): Promise<EnvironmentLease | null> => {
+      const now = new Date();
+      const [updated] = await db
+        .update(environmentLeases)
+        .set({
+          ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || jsonb_build_object('providerMetadata', ${JSON.stringify(input.providerMetadata)}::jsonb)`,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(environmentLeases.id, input.leaseId),
+            eq(environmentLeases.companyId, input.companyId),
+            eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
+            eq(environmentLeases.status, "active"),
+          ),
         )
-        SELECT ins.*
-        FROM inserted ins
-        LEFT JOIN LATERAL (SELECT count(*)::int FROM notify_remote) _nr ON true
-      `);
-      } catch (error) {
-        // A socket drop after PostgreSQL commits the single-statement CTE still
-        // wakes local queue listeners so sleep-aware workers reconcile durable state.
-        for (const [topic, hint] of notificationPairs) {
-          publishDatabaseWorkSettled(db, topic, hint);
-        }
-        throw error;
+        .returning();
+      if (!updated) return null;
+      const mapped = toEnvironmentLease(updated);
+      fastRotatedControllerFencedLeases.add(mapped);
+      return mapped;
+    },
+
+    revertFastRotatedAttachedPluginTaskLease: async (input: {
+      companyId: string;
+      heartbeatRunId: string;
+      fastLeaseId: string;
+      previousLeaseId: string;
+    }): Promise<boolean> => {
+      if (typeof (db as { execute?: unknown }).execute !== "function") {
+        return false;
       }
-      const fastList = Array.isArray(fastRows)
-        ? fastRows
-        : ((fastRows as { rows?: typeof fastRows }).rows ?? []);
-      const inserted = fastList[0];
-      if (!inserted) {
-        return null;
-      }
-      for (const [topic, hint] of notificationPairs) {
-        publishDatabaseWorkSettled(db, topic, hint);
-      }
-      return toEnvironmentLease(mapRawCteEnvironmentLeaseRow(inserted));
+      const nowIso = new Date().toISOString();
+      const notificationPairs = buildReusableLeaseAcquireNotificationPairs(
+        input.companyId,
+        input.heartbeatRunId,
+      );
+      return withSingleStatementDatabaseWork(
+        db,
+        async (workConnection, { statementFenceToken, getCommitNotifications }) => {
+          for (const [topic, hint] of notificationPairs) {
+            publishDatabaseWorkSettled(workConnection, topic, hint);
+          }
+          const commitNotifications = getCommitNotifications();
+          const rows = await db.execute<{ restored_id: string }>(sql`
+            WITH statement_fence AS MATERIALIZED (
+              SELECT pg_advisory_xact_lock(hashtextextended(${statementFenceToken}, 0)) AS fenced
+            ),
+            deleted AS (
+              DELETE FROM ${environmentLeases} el
+              WHERE EXISTS (SELECT 1 FROM statement_fence)
+                AND el.id = ${input.fastLeaseId}::uuid
+                AND el.company_id = ${input.companyId}::uuid
+                AND el.heartbeat_run_id = ${input.heartbeatRunId}::uuid
+                AND el.status = 'active'
+                AND el.released_at IS NULL
+                AND (el.metadata -> 'pluginLeaseCleanupMethod') IS NULL
+                AND (el.metadata -> 'runnerTaskStartup') IS NULL
+                AND (el.metadata -> 'runnerTaskStartupCleanup') IS NULL
+                AND coalesce(el.metadata #>> '{runnerTaskIdentity,runId}', '') <> ${input.heartbeatRunId}
+              RETURNING el.id
+            ),
+            restored AS (
+              UPDATE ${environmentLeases} prev
+              SET
+                status = 'retained',
+                released_at = NULL,
+                cleanup_status = NULL,
+                updated_at = ${nowIso}::timestamptz,
+                metadata = coalesce(prev.metadata, '{}'::jsonb) - 'reusableLeaseSuccessor'
+              WHERE EXISTS (SELECT 1 FROM deleted)
+                AND prev.id = ${input.previousLeaseId}::uuid
+                AND prev.company_id = ${input.companyId}::uuid
+                AND prev.status = 'expired'
+                AND (prev.metadata #>> '{reusableLeaseSuccessor,successorLeaseId}') = ${input.fastLeaseId}
+              RETURNING prev.id::text AS restored_id
+            ),
+            notify_remote AS MATERIALIZED (
+              SELECT pg_notify(${DATABASE_WORK_CHANNEL}, payload)
+              FROM jsonb_array_elements_text(${JSON.stringify(commitNotifications)}::jsonb) AS n(payload)
+              WHERE EXISTS (SELECT 1 FROM restored)
+            )
+            SELECT r.restored_id
+            FROM restored r
+            LEFT JOIN LATERAL (SELECT count(*)::int FROM notify_remote) _nr ON true
+          `);
+          const list = Array.isArray(rows)
+            ? rows
+            : ((rows as { rows?: Array<{ restored_id: string }> }).rows ?? []);
+          return list.length > 0;
+        },
+      );
     },
 
     releaseLease: async (
