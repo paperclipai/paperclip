@@ -1,4 +1,41 @@
 import { finishedIdleWake } from "../../idle-work-proof.js";
+function jsonTextAsUuid(expr: string): string {
+  return `(CASE WHEN octet_length(${expr}) = 36 AND ((${expr}) COLLATE "C") LIKE '________-____-____-____-____________' AND translate(lower(${expr}), '0123456789abcdef', '') = '----' THEN lower(${expr})::uuid ELSE NULL END)`;
+}
+
+function completedTelegramConnectorAction(a: string): string {
+  const principal = `EXISTS (SELECT 1 FROM chat_external_principals principal WHERE principal.id = ${a}.principal_id
+    AND principal.company_id = ${a}.company_id AND principal.provider = 'telegram')`;
+  const issue = `EXISTS (SELECT 1 FROM issues issue WHERE issue.id = ${jsonTextAsUuid(`${a}.payload->>'issueId'`)}
+    AND issue.company_id = ${a}.company_id AND (${a}.conversation_id IS NULL OR EXISTS (
+      SELECT 1 FROM chat_conversations conversation WHERE conversation.id = ${a}.conversation_id
+        AND conversation.company_id = issue.company_id AND conversation.issue_id = issue.id
+        AND conversation.endpoint_id = ${a}.endpoint_id)))`;
+  return `(${a}.kind = 'telegram_private_source' AND ${a}.status = 'processed' AND ${a}.result IS NULL
+      AND ${issue} AND ${principal} AND length(${a}.payload->>'chatId') > 0
+      AND length(${a}.payload->>'requesterId') > 0
+      AND ${a}.provider_action_id = 'telegram-private:' || (${a}.payload->>'issueId') || ':'
+        || (${a}.payload->>'chatId') || ':' || (${a}.payload->>'requesterId'))
+    OR (${a}.kind = 'telegram_tool_write'
+      AND ${a}.status IN ('processed', 'failed')
+      AND coalesce(${a}.result->>'retryable', 'false') <> 'true'
+      AND jsonb_typeof(${a}.result) = 'object'
+      AND ${a}.payload->>'name' IN (
+        'telegram_open_dm', 'telegram_post_message', 'telegram_edit_message',
+        'telegram_upload_file', 'telegram_set_reaction', 'telegram_create_forum_topic',
+        'telegram_delete_message', 'telegram_pin_message', 'telegram_unpin_message'
+      )
+      AND ${a}.payload->>'hash' ~ '^[a-f0-9]{64}$' AND jsonb_typeof(${a}.payload->'args') = 'object'
+      AND length(${a}.payload->>'userId') > 0 AND length(${a}.payload->>'revision') > 0
+      AND ${a}.provider_action_id = 'telegram-tool:' || (${a}.payload->'binding'->>'issueId') || ':' || (${a}.payload->'args'->>'idempotencyKey')
+      AND EXISTS (SELECT 1 FROM tool_invocations invocation JOIN heartbeat_runs run ON run.id = invocation.run_id
+        AND run.company_id = invocation.company_id AND run.agent_id = invocation.agent_id
+        WHERE invocation.id = ${jsonTextAsUuid(`${a}.payload->>'invocationId'`)} AND invocation.company_id = ${a}.company_id
+          AND invocation.run_id = ${jsonTextAsUuid(`${a}.payload->'binding'->>'runId'`)}
+          AND invocation.agent_id = ${jsonTextAsUuid(`${a}.payload->'binding'->>'agentId'`)}
+          AND invocation.issue_id = ${jsonTextAsUuid(`${a}.payload->'binding'->>'issueId'`)}
+          AND ${jsonTextAsUuid(`${a}.payload->'binding'->>'companyId'`)} = ${a}.company_id))`;
+}
 
 export function completedTelegramAction(a: string): string {
   const uuidField = (field: string) =>
@@ -44,5 +81,6 @@ export function completedTelegramAction(a: string): string {
         OR (${a}.status = 'processed' AND (${a}.result IS NULL OR (${a}.result->>'resumeApplied' = 'true'
           AND EXISTS (SELECT 1 FROM agent_wakeup_requests wake WHERE wake.company_id = ${a}.company_id
             AND (wake.id = ${a}.id OR wake.idempotency_key = 'telegram-board-comment:' || ${a}.id::text)
-            AND ${finishedIdleWake("wake")}))))))`;
+            AND ${finishedIdleWake("wake")}))))))
+    OR (${completedTelegramConnectorAction(a)})`;
 }

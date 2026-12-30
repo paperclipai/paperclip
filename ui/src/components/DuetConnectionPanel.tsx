@@ -5,7 +5,7 @@ import { useAccountIdentity } from "@/api/companies-query";
 import { duetInvitationsApi } from "@/api/duetInvitations";
 import { describeError } from "@/api/errors";
 import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
-import { CLAUDE_CONNECTORS_URL, DUET_URL, duetPickupPrompt, duetVerificationPrompt } from "@/lib/duet-setup-prompt";
+import { CLAUDE_CONNECTORS_URL, DUET_PICKUP_DESCRIPTION, DUET_PROMPT_AGENT, DUET_URL, duetPickupPrompt, duetVerificationPrompt } from "@/lib/duet-setup-prompt";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { formatDateTime } from "@/lib/utils";
@@ -19,7 +19,6 @@ import { Input } from "./ui/input";
 
 type Invite = { agentName: string; companyName: string; approvalId: string | null; onClose: () => void };
 
-const duet = { name: "Claude Duet", src: "/brands/claude-color.svg" };
 const openDuet = <a href={DUET_URL} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2">Claude Duet</a>;
 const connectors = <a href={CLAUDE_CONNECTORS_URL} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2">Claude Connectors</a>;
 
@@ -138,18 +137,18 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
       : ready ? <>
         <p role="status" className="font-medium">Connector verified</p>
         <p>Ask questions and update tasks in {openDuet}. Messages and assignments wait until you ask Duet to check Paperclip. Automatic pickup is unavailable.</p>
-        <AgentSetupPrompt agent={duet} prompt={duetPickupPrompt(agentId)} label="Copy pickup prompt"
-          title="Collect Paperclip work" description="Send this in Duet to pick up queued work." />
+        <AgentSetupPrompt agent={DUET_PROMPT_AGENT} prompt={duetPickupPrompt(agentId)} label="Copy pickup prompt"
+          title="Collect Paperclip work" description={DUET_PICKUP_DESCRIPTION} />
       </> : !data.canManageBinding ? <p role="status">Ask someone with permission to configure this agent to finish connecting Claude Duet.</p>
       : binding?.connected && binding.status === "ready" ? <>
         <p role="status">Connector verified. Paperclip is finishing agent setup…</p>
-        <AgentSetupPrompt agent={duet} prompt={duetVerificationPrompt(companyId, agentId)} label="Copy recheck prompt"
+        <AgentSetupPrompt agent={DUET_PROMPT_AGENT} prompt={duetVerificationPrompt(companyId, agentId)} label="Copy recheck prompt"
           title="Recheck the connection" description="If setup stalls after access is restored, send this prompt in Duet." />
       </>
       : binding?.connected ? <>
         <p role="status" className="font-medium">Access approved. Verify the connector in {openDuet}.</p>
         <p>Send this prompt in Duet. It checks the connection without starting a task.</p>
-        <AgentSetupPrompt agent={duet} prompt={duetVerificationPrompt(companyId, agentId)} label="Copy verification prompt"
+        <AgentSetupPrompt agent={DUET_PROMPT_AGENT} prompt={duetVerificationPrompt(companyId, agentId)} label="Copy verification prompt"
           title="Verify Claude Duet" description="Paste this into Claude Duet to check the connected agent." />
         <p className="text-xs text-muted-foreground">Missing tools? Check that this connector is enabled in {connectors}, then send the prompt again.</p>
         <p className="text-xs text-muted-foreground">If authorization failed or the account or agent is wrong, stop here. {recovery}</p>

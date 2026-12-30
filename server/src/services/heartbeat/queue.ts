@@ -166,6 +166,7 @@ import {
 import { mapWithConcurrency } from "../../lib/map-with-concurrency.js";
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
+import { attentionNeutralWakeupUpdate } from "../attention-live-invalidation.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import {
   CHAT_CONTROL_RECOVERY_ADMISSION_KEY,
@@ -3252,7 +3253,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const now = new Date();
         await db.update(agentWakeupRequests).set(remaining.length === 0
           ? { status: "cancelled", finishedAt: now, updatedAt: now, error: QUEUED_MESSAGES_DELIVERED_REASON }
-          : { payload: withQueuedCommentIdsInWakePayload(parseObject(receipt.payload), remaining), updatedAt: now })
+          : attentionNeutralWakeupUpdate({ payload: withQueuedCommentIdsInWakePayload(parseObject(receipt.payload), remaining), updatedAt: now }))
           .where(and(eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.status, "deferred_issue_execution")));
       }
       const [current] = usePrepared
@@ -5122,7 +5123,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 agent.companyId, issueId, agentId, queuedCommentIdsFromWakePayload(pending.payload));
               if (!wakeCommentId || !ids.includes(wakeCommentId)) return { kind: "deferred" as const };
               pending.payload = withQueuedCommentIdsInWakePayload(parseObject(pending.payload), ids);
-              await tx.update(agentWakeupRequests).set({ payload: pending.payload }).where(and(
+              await tx.update(agentWakeupRequests).set(attentionNeutralWakeupUpdate({ payload: pending.payload })).where(and(
                 eq(agentWakeupRequests.id, pending.id), eq(agentWakeupRequests.companyId, agent.companyId),
               ));
             }

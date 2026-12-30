@@ -5,7 +5,7 @@ import { dotPrincipalControlBodyParser, dotPrincipalControlRoutes, isDotPrincipa
 export { museExternalAgents, withMuseQuestionGuidance } from "./muse.js";
 export { museOfferHeldSql } from "./muse-offer-delivery.js";
 export {
-  excludeWaitingMuseRuns, isReturningMuseReceiver, museDispatchMustWait, museQueueWaitsByAgent, type MuseQueueWait,
+  excludeWaitingMuseRuns, isReturningMuseReceiver, museDetectorCheckOverdue, museDispatchMustWait, museQueueWaitsByAgent, type MuseQueueWait,
   MUSE_CONTACT_PERSISTENCE_LAG_MS, notifyWaitingMuseRuns,
 } from "./muse-dispatch.js";
 export {

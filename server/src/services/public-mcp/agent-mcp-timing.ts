@@ -9,11 +9,10 @@ type GrokPhase = "connection" | "admission" | "contact" | "dispatch" | "recheck"
 type GrokPhaseDurations = Map<GrokPhase, number>;
 const grokPhaseDurations = new AsyncLocalStorage<GrokPhaseDurations>();
 const toolFamilies = new Set([
-  "ack_wake", "inbox", "read", "accept", "tool", "finish", "operation_status",
+  "ack_wake", "inbox", "read", "accept", "tool", "finish", "operation_status", "renew", "read_feedback", "tasks",
   "get_task", "search_tasks", "list_agents", "list_people", "list_projects", "read_document", "create_task", "comment_task", "update_task",
   "request_turn", "request_work", "progress", "control_ack", "capabilities",
 ]);
-const dotPickupTools = new Set(["paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_accept"]);
 
 function knownToolName(tool: string | undefined) {
   const match = /^paperclip_(grok|dot)_([a-z_]+)$/.exec(tool ?? "");
@@ -61,9 +60,9 @@ export function withAgentMcpSpan<T>(phase: Phase, work: () => Promise<T>, agentI
   try {
     const tracer = trace.getTracer("paperclip.agent-mcp");
     const name = `mcp.agent.${phase}`;
-    // Keep the Dot pickup boundaries visible even when the remote request's
-    // parent was not sampled. The standalone span still uses the root sampler.
-    if (toolName && (grokDurations || (authenticatedCall && dotPickupTools.has(toolName)))) {
+    // Keep known authenticated Grok and Dot tool calls visible even when the remote
+    // request's parent was not sampled. The standalone span still uses the root sampler.
+    if (toolName && authenticatedCall) {
       const parent = trace.getActiveSpan()?.spanContext();
       if (parent && isSpanContextValid(parent) && !(parent.traceFlags & TraceFlags.SAMPLED)) {
         const startTime = performance.timeOrigin + performance.now();

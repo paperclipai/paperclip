@@ -23,6 +23,7 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { slackBoardAuthor } from "./slack-board-authority.js";
 import { teamsBoardAuthor } from "./chat-channels/microsoft-teams/board-authority.js";
 import { telegramBoardAuthor } from "./chat-channels/telegram/board-authority.js";
+import { discordBoardAuthor } from "./chat-channels/discord/board-authority.js";
 import { nonDirectDestinationAllowed } from "./chat-channels/inbound/surfaces.js";
 import { preparedStatement } from "./prepared-statements.js";
 import { forbidden } from "../errors.js";
@@ -136,7 +137,12 @@ export async function mirrorSlackBoardComment(
     comment.deletedAt
   )
     return;
-  const allowedProviders: Array<"slack" | "microsoft-teams" | "telegram"> = ["slack", "microsoft-teams", "telegram"];
+  const allowedProviders: Array<"slack" | "microsoft-teams" | "telegram" | "discord"> = [
+    "slack",
+    "microsoft-teams",
+    "telegram",
+    "discord",
+  ];
   if (!options.wakeAgent) {
     const experimental = await instanceSettingsService(db as Db).getExperimental();
     allowedProviders.length = 0;
@@ -148,6 +154,9 @@ export async function mirrorSlackBoardComment(
     }
     if (isChatProviderEnabled("telegram", experimental)) {
       allowedProviders.push("telegram");
+    }
+    if (isChatProviderEnabled("discord", experimental)) {
+      allowedProviders.push("discord");
     }
     if (!allowedProviders.length) return;
   }
@@ -199,6 +208,7 @@ export async function mirrorSlackBoardComment(
   for (const { conversation, endpoint } of bindings) {
     const isTeams = endpoint.provider === "microsoft-teams";
     const isTelegram = endpoint.provider === "telegram";
+    const isDiscord = endpoint.provider === "discord";
     // mirrorSlackBoardComment runs inside issueService.addComment after issues
     // is already locked FOR UPDATE. Use non-locking MVCC snapshot reads here
     // and perform locked FOR SHARE revalidation at wakeup/transport boundaries.
@@ -206,6 +216,8 @@ export async function mirrorSlackBoardComment(
       ? await teamsBoardAuthor(db, endpoint, comment.authorUserId)
       : isTelegram
         ? await telegramBoardAuthor(db, endpoint, comment.authorUserId)
+        : isDiscord
+          ? await discordBoardAuthor(db, endpoint, comment.authorUserId)
         : await slackBoardAuthor(db, endpoint, comment.authorUserId);
     if (!principal) {
       throw forbidden(
@@ -213,6 +225,8 @@ export async function mirrorSlackBoardComment(
           ? "Link your Microsoft Teams account to this connection before sending a message to its Microsoft Teams conversation"
           : isTelegram
             ? "Link your Telegram account to this connection before sending a message to its Telegram conversation"
+            : isDiscord
+              ? "Link your Discord account to this connection before sending a message to its Discord thread"
             : "Link your Slack account to this connection before sending a message to its Slack thread",
       );
     }
@@ -220,6 +234,8 @@ export async function mirrorSlackBoardComment(
       ? "teams_board_message"
       : isTelegram
         ? "telegram_board_message"
+        : isDiscord
+          ? "discord_board_message"
         : "slack_board_message";
     if (options.wakeAgent) await notifyChatActionWork(db, actionKind);
     const [receipt] = await db
@@ -272,6 +288,8 @@ export async function mirrorSlackBoardComment(
           ? "Microsoft Teams User publication identity already exists"
           : isTelegram
             ? "Telegram User publication identity already exists"
+            : isDiscord
+              ? "Discord User publication identity already exists"
             : "Slack User publication identity already exists",
       );
     }
@@ -451,7 +469,7 @@ export async function slackBoardReplyBindings(
     if (principal && principal.id === principalId) authorized.push(binding);
   }
 
-  // Probe Teams and Telegram Board receipts in a single set-based non-locking
+  // Probe Teams, Telegram, and Discord Board receipts in a single set-based non-locking
   // query through chat_actions_provider_action_uq (endpoint_id, provider_action_id),
   // keeping issue_comments.id index-sargable and avoiding FOR SHARE under addComment.
   const validCommentIds = input.commentIds.filter((id) => isUuidLike(id));
@@ -538,7 +556,7 @@ export async function slackBoardReplyBindings(
     .where(
       and(
         eq(chatEndpoints.companyId, input.companyId),
-        inArray(chatEndpoints.provider, ["microsoft-teams", "telegram"]),
+        inArray(chatEndpoints.provider, ["microsoft-teams", "telegram", "discord"]),
         eq(chatEndpoints.assignedAgentId, input.agentId),
         inArray(chatEndpoints.status, ["active", "verifying"]),
         eq(chatActions.companyId, input.companyId),
@@ -550,6 +568,10 @@ export async function slackBoardReplyBindings(
           and(
             eq(chatEndpoints.provider, "telegram"),
             eq(chatActions.kind, "telegram_board_message"),
+          ),
+          and(
+            eq(chatEndpoints.provider, "discord"),
+            eq(chatActions.kind, "discord_board_message"),
           ),
         ),
         ne(chatActions.status, "cancelled"),

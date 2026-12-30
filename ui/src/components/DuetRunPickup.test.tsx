@@ -1,0 +1,90 @@
+// @vitest-environment jsdom
+import { act, type ComponentProps } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { duetPickupPrompt } from "@/lib/duet-setup-prompt";
+import { DuetRunPickup } from "./DuetRunPickup";
+
+vi.mock("@/lib/router", () => ({
+  Link: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={to}>{children}</a>,
+}));
+
+const run = {
+  id: "queued-one", agentId: "leo", status: "queued", startedAt: null,
+  execution: {
+    phase: "queued", label: "Waiting for Claude Duet pickup", manualPickup: "claude_duet", cause: "manual_pickup",
+    lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null,
+    nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+  },
+} satisfies ComponentProps<typeof DuetRunPickup>["activeRun"];
+
+describe("Duet pickup", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  const writeText = vi.fn<(text: string) => Promise<void>>();
+  const button = (label: string) => [...document.querySelectorAll("button")].find(b => (b.getAttribute("aria-label") ?? b.textContent) === label)!;
+
+  beforeEach(() => {
+    container = document.body.appendChild(document.createElement("div"));
+    root = createRoot(container);
+    vi.stubGlobal("navigator", { clipboard: { writeText: writeText.mockReset().mockResolvedValue(undefined) } });
+    act(() => root.render(<DuetRunPickup activeRun={run} />));
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps the exact prompt selectable after clipboard failure and allows a retry", async () => {
+    writeText.mockRejectedValueOnce(new Error("Denied"));
+    await act(async () => button("Copy pickup prompt").click());
+    const prompt = duetPickupPrompt(run.agentId, run.id);
+    expect(writeText).toHaveBeenCalledWith(prompt);
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Select and copy");
+    const manual = document.querySelector("textarea[readonly]") as HTMLTextAreaElement;
+    expect(manual.value).toBe(prompt);
+    act(() => manual.focus());
+    expect([manual.selectionStart, manual.selectionEnd]).toEqual([0, prompt.length]);
+    await act(async () => button("Try copying again").click());
+    expect(writeText.mock.calls).toEqual([[prompt], [prompt]]);
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    expect(document.body.textContent).toContain("Copied to clipboard");
+  });
+
+  it("shows a manual destination, return path and recovery for a stale offer without putting work in the URL", async () => {
+    const link = container.querySelector<HTMLAnchorElement>('a[target="_blank"]')!;
+    expect(link.href).toBe("https://claude.ai/duet");
+    expect(link.rel).toContain("noreferrer");
+    await act(async () => button("Copy pickup prompt").click());
+    expect(document.body.textContent).toContain("If the tab is blocked, open claude.ai/duet");
+    expect(document.body.textContent).toMatch(/return (here|to Paperclip)/i);
+    expect(document.body.textContent).toMatch(/refresh Paperclip/i);
+    const prompt = writeText.mock.calls[0]![0];
+    expect(prompt).toContain("expired");
+    expect(prompt).toContain("Never switch");
+    expect(prompt).toContain("short time");
+    expect(prompt).not.toContain("pendingPickup");
+    await act(async () => button("Close agent setup").click());
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(link.textContent).toContain("claude.ai/duet");
+  });
+
+  it("dismisses a stale preview when work changes and ignores a late clipboard result", async () => {
+    let finish!: () => void;
+    writeText.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    await act(async () => button("Copy pickup prompt").click());
+    expect(document.body.textContent).toContain("Only work on run queued-one");
+    const next = { ...run, id: "queued-two" };
+    act(() => root.render(<DuetRunPickup activeRun={next} />));
+    await act(async () => finish());
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.body.textContent).not.toContain("Copied!");
+    await act(async () => button("Copy pickup prompt").click());
+    expect(writeText.mock.calls.at(-1)?.[0]).toBe(duetPickupPrompt(next.agentId, next.id));
+    act(() => root.render(<DuetRunPickup activeRun={{ ...next, status: "cancelled" }} />));
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(container.textContent).toBe("");
+  });
+});

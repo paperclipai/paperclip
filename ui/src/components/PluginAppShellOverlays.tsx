@@ -1,7 +1,15 @@
+import { useContext, useLayoutEffect, useRef } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import { UNSAFE_LocationContext } from "react-router-dom";
 import { useAccountIdentity } from "@/api/companies-query";
 import { useCompany } from "@/context/CompanyContext";
 import { useDialogState } from "@/context/DialogContext";
 import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
+import {
+  installPageReadinessBridge,
+  type PaperclipPageReadinessBridgeHandle,
+  type PaperclipRouterNavigationType,
+} from "@/lib/browser-tracing/page-readiness-bridge";
 import { useLocation } from "@/lib/router";
 import { isOnboardingPath } from "@/lib/onboarding-route";
 import type { PluginHostContext } from "@/plugins/bridge";
@@ -69,10 +77,55 @@ export function PluginAppShellOverlays({
   localTrusted?: boolean;
   scope?: "shell" | "session";
 }) {
+  const queryClient = useContext(QueryClientContext);
+  const locationContext = useContext(UNSAFE_LocationContext);
   const { userId, settled } = useAccountIdentity();
   const { selectedCompanyId, selectedCompany, loading } = useCompany();
   const { onboardingOpen, onboardingRouteDismissed } = useDialogState();
-  const { pathname } = useLocation();
+  const location = useLocation();
+  const pathname = location.pathname;
+  const search = location.search ?? locationContext?.location?.search ?? "";
+  const locationKey = location.key ?? locationContext?.location?.key ?? "";
+  const rawNavigationType = locationContext?.navigationType;
+  const navigationType: PaperclipRouterNavigationType =
+    rawNavigationType === "PUSH" || rawNavigationType === "REPLACE"
+      ? rawNavigationType
+      : "POP";
+  const bridgeHandleRef = useRef<PaperclipPageReadinessBridgeHandle | null>(null);
+  const previousRouteRef = useRef<{
+    pathname: string;
+    search: string;
+    navigationType: PaperclipRouterNavigationType;
+    locationKey: string;
+  } | null>(null);
+  useLayoutEffect(() => {
+    if (!queryClient) return;
+    const handle = installPageReadinessBridge(queryClient);
+    bridgeHandleRef.current = handle;
+    return () => {
+      bridgeHandleRef.current = null;
+      handle.uninstall();
+    };
+  }, [queryClient]);
+  useLayoutEffect(() => {
+    const previous = previousRouteRef.current;
+    const next = { pathname, search, navigationType, locationKey };
+    previousRouteRef.current = next;
+    if (!previous) return;
+    if (
+      previous.pathname === next.pathname &&
+      previous.search === next.search &&
+      previous.navigationType === next.navigationType &&
+      previous.locationKey === next.locationKey
+    ) {
+      return;
+    }
+    const dedupeToken = `${locationKey}:${pathname}:${search}:${navigationType}`;
+    bridgeHandleRef.current?.notifyNavigation(
+      { pathname, search, navigationType },
+      dedupeToken,
+    );
+  }, [pathname, search, navigationType, locationKey]);
   const chatChromeReady = useChatInitialLoadSettled();
   if (!chatChromeReady) return null;
   // Local-trusted instances intentionally have no login requirement. Still
