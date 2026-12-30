@@ -201,15 +201,14 @@ export async function resolveRemoteWorkspaceSource(db: Db, input: {
   const withUnusedFolder = (resolved: RemoteWorkspaceSourceResolution): RemoteWorkspaceSourceResolution =>
     resolved.authority === "remote" && missingFolder
       ? { ...resolved, unusedSavedFolder: { savedOn: "project", folder: missingFolder } } : resolved;
-  if (!source.repoUrl && missingFolder) return withUnusedFolder(await withReferences({ kind: "empty" }, source.projectId, source.id));
-  if (!source.repoUrl) throw new WorkspaceValidationFailure(
+  if (!source.repoUrl && !missingFolder) throw new WorkspaceValidationFailure(
     "The selected workspace has no repository URL.", { reason: "remote_workspace_source_unavailable" });
-  if (!remoteRepositorySource(source.repoUrl)) return hostSource();
+  if (source.repoUrl && !remoteRepositorySource(source.repoUrl)) return hostSource();
   const sameProject = await db.select().from(projectWorkspaces).where(and(
     eq(projectWorkspaces.companyId, input.companyId), eq(projectWorkspaces.projectId, source.projectId),
   )).orderBy(asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id));
   const repositories: NonNullable<RemoteWorkspaceSource["repositories"]> = [];
-  const identities = new Set([projectRepositoryIdentity(source.repoUrl)]);
+  const identities = new Set(source.repoUrl ? [projectRepositoryIdentity(source.repoUrl)] : []);
   for (const repository of sameProject) {
     if (!repository.repoUrl || identities.has(projectRepositoryIdentity(repository.repoUrl))) continue;
     if (repository.sourceType === "remote_managed") return hostSource();
@@ -222,6 +221,8 @@ export async function resolveRemoteWorkspaceSource(db: Db, input: {
     })}`, repoUrl: repository.repoUrl, ref, projectId: source.projectId,
       projectWorkspaceId: repository.id });
   }
+  if (!source.repoUrl) return withUnusedFolder(await withReferences({ kind: "empty",
+    ...(repositories.length ? { repositories } : {}) }, source.projectId, source.id));
   return withUnusedFolder(await withReferences({ kind: "git", repoUrl: source.repoUrl,
     ref: input.ref ?? source.repoRef ?? source.defaultRef ?? null,
     ...(input.branchName ? { branchName: input.branchName } : {}),

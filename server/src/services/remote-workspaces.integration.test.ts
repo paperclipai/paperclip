@@ -362,6 +362,10 @@ suite("remote workspace lifecycle with real Postgres and independent filesystem 
       expect(await resolveRemoteWorkspaceSource(db, input)).toMatchObject({ authority: "remote", projectId: project.id,
         source: repoUrl ? { kind: "git", repoUrl } : { kind: "empty" },
         unusedSavedFolder: { savedOn: "project", folder: "acorn-field-notes" } });
+      const [other] = await db.insert(projectWorkspaces).values({ companyId: ids.company, projectId: project.id,
+        name: "Shared code", repoUrl: "https://github.com/example/shared" }).returning();
+      expect(await resolveRemoteWorkspaceSource(db, input)).toMatchObject({ authority: "remote",
+        source: { kind: repoUrl ? "git" : "empty", repositories: [{ id: other.id, repoUrl: "https://github.com/example/shared" }] } });
       await db.update(projectWorkspaces).set({ cwd: root }).where(eq(projectWorkspaces.id, source.id));
       expect(await resolveRemoteWorkspaceSource(db, input)).toEqual({ authority: "host" });
     });
