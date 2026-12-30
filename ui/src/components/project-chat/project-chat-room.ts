@@ -7,6 +7,7 @@ export type ProjectChatRecipientValue = typeof PROJECT_CHAT_PEOPLE | `agent:${st
 export interface ProjectChatTimeline {
   entries: readonly ProjectChatTimelineEntry[];
   otherLanes: readonly ProjectChatLane[];
+  shownLanes: ReadonlySet<string>;
   windowStart: number;
   hasOlder: boolean;
   loadingOlder: boolean;
@@ -25,6 +26,7 @@ export interface ProjectChatIdentity {
 
 export interface ProjectChatComposerHandle {
   blockedReason: () => string | null;
+  acceptsText: () => boolean;
   sending: () => boolean;
   announceWait: () => void;
   refuse: (reason: string) => void;
@@ -38,7 +40,7 @@ export interface ProjectChatRecipient {
   label: string;
   agents: readonly Agent[];
   draftKey: string;
-  select: (value: ProjectChatRecipientValue, quote?: string) => void;
+  select: (value: ProjectChatRecipientValue, quote?: string) => boolean;
   registerComposer: (handle: RefObject<ProjectChatComposerHandle>) => () => void;
   flush: (sent: boolean) => void;
 }
@@ -62,8 +64,4 @@ export function projectChatQuote(authorName: string | null, body: string) {
   const text = body.replace(/\s+/g, " ").trim();
   const excerpt = text.length > 200 ? `${text.slice(0, 199)}…` : text;
   return `> ${authorName ?? "Board"}: ${excerpt}\n\n`;
-}
-
-export function projectChatWindowStart(ownWindowStart: number, timeline: Pick<ProjectChatTimeline, "windowStart"> | null) {
-  return timeline ? Math.max(ownWindowStart, timeline.windowStart) : ownWindowStart;
 }

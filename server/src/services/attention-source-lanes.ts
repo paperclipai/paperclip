@@ -744,11 +744,23 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       if (pre.suspectReviewRows.length === 0) return new Map<string, { state: string }>();
       return timing.time("lane_review_liveness", async (setAttrs) => {
         setAttrs({ "attention.read.review_liveness.input_count": pre.suspectReviewRows.length });
-        const externalWaitSuspectIds = pre.suspectReviewRows
-          .filter((row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null)
-          .map((row) => row.id);
-        const externalWaitsPromise = externalWaitSuspectIds.length > 0
-          ? getActiveChatEndpointsPromise().then((activeEndpoints) => activeEndpoints.length === 0 ? [] : listExternalReviewWaits(readDb, companyId, externalWaitSuspectIds, { traceSubPhase: timing.traceReviewLiveness, activeEndpoints }))
+        const externalWaitSuspectRows = pre.suspectReviewRows.filter(
+          (row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null,
+        );
+        const externalWaitsPromise = externalWaitSuspectRows.length > 0
+          ? getActiveChatEndpointsPromise().then((activeEndpoints) => {
+              if (activeEndpoints.length === 0) return [];
+              const activeEndpointAgentIds = new Set(activeEndpoints.map((endpoint) => endpoint.assignedAgentId));
+              const matchingSuspectIds = externalWaitSuspectRows
+                .filter((row) => activeEndpointAgentIds.has(row.assigneeAgentId!))
+                .map((row) => row.id);
+              return matchingSuspectIds.length === 0
+                ? []
+                : listExternalReviewWaits(readDb, companyId, matchingSuspectIds, {
+                    traceSubPhase: timing.traceReviewLiveness,
+                    activeEndpoints,
+                  });
+            })
           : null;
         void externalWaitsPromise?.catch(() => undefined);
         const [shared, externalWaits, activeChatEndpoints] = await Promise.all([

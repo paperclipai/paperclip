@@ -2989,6 +2989,11 @@ function invalidateActivityQueries(
     return;
   }
 
+  if (entityType === "company_membership" || action === "join.approved") {
+    queryClient.invalidateQueries({ queryKey: queryKeys.access.companyUserDirectory(companyId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.access.companyMembers(companyId) });
+  }
+
   if (entityType === "join_request") {
     queryClient.invalidateQueries({
       queryKey: queryKeys.access.joinRequests(companyId),

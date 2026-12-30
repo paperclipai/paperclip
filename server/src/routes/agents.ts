@@ -1685,7 +1685,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // An agent denied hiring otherwise searches other routes for an override.
       // Say the denial is final and where a person can act instead.
       const explanation = options?.hiring && req.actor.type === "agent" && decision.reason === "deny_missing_grant"
-        ? `${decision.explanation} This agent cannot hire or create agents, and no other route overrides this denial. A user can hire the agent directly, or turn on hiring for this agent on its permissions page.`
+        ? `${decision.explanation} This agent cannot hire or create agents, and no other route overrides this denial. A user can hire the agent directly at /<prefix>/agents/new, or turn on hiring for this agent on its permissions page at /<prefix>/agents/${req.actor.agentId}/permissions.`
         : decision.explanation;
       throw forbidden(explanation, authorizationDeniedDetails(decision));
     }
