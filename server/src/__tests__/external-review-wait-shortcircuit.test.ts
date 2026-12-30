@@ -26,6 +26,9 @@ import { defaultGitHubReviewPolicy } from "@paperclipai/shared";
 import { seedBoundChatAuthorization } from "./helpers/bound-chat-authorization.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { seedGitHubReviewWait } from "./helpers/github-review-wait.js";
+import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import { readInheritedGitHubReviewWait } from "../services/chat-channels/github/review-wait.js";
+import { chatRunSourceMessageIds } from "../services/chat-channels/run-origin.js";
 import { loadSharedAttentionLivenessFacts } from "../services/issue-review-attention-queries.js";
 import { listExternalReviewWaits } from "../services/native-runtime/external-review-wait.js";
 
@@ -458,5 +461,124 @@ describePostgres("external review wait GitHub inheritance short-circuit", () => 
 
     const buffersWithActiveRecovery = await measureRootBuffers(sharedQuery.sql, sharedQuery.params);
     expect(buffersWithActiveRecovery - buffersWithoutActiveRecovery).toBeGreaterThanOrEqual(150);
+  });
+
+  it("uses chat_message_links_company_comment_idx under force_generic_plan in single inherited review and recursive walk queries and overlaps non-deferred authorization", async () => {
+    const slack = await seedBoundChatAuthorization(db, {
+      issuePrefix: "OVL",
+      providerAccountId: "ovl-slack-team",
+      userId: "ovl-user",
+    });
+    const slackCtxId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: slack.runId,
+      companyId: slack.companyId,
+      agentId: slack.agentId,
+      status: "succeeded",
+      runtimeMode: "native",
+      nativeIssueId: slack.issueId,
+      responsibleUserId: slack.userId,
+      activeIdentityContextId: slackCtxId,
+      contextSnapshot: slack.context,
+    });
+    await db.insert(runIdentityContexts).values({
+      id: slackCtxId,
+      companyId: slack.companyId,
+      runId: slack.runId,
+      revision: 1,
+      responsibleUserId: slack.userId,
+      messageId: slack.commentId,
+      cause: "chat",
+      correlationId: `ovl-slack-${slackCtxId}`,
+      status: "accepted",
+    });
+    await seedExternalWaitDecision(slack.companyId, slack.issueId, slack.runId);
+
+    const ghRevoked = await seedGitHubReviewWait(db, {
+      companyId: slack.companyId,
+      agentId: slack.agentId,
+    });
+    const principalId = randomUUID();
+    const deliveryId = randomUUID();
+    await db.insert(chatExternalPrincipals).values({
+      id: principalId,
+      companyId: slack.companyId,
+      provider: "github",
+      providerAccountId: "",
+      externalId: `gh-ovl-${principalId}`,
+    });
+    await db.insert(chatDeliveries).values({
+      id: deliveryId,
+      companyId: slack.companyId,
+      endpointId: ghRevoked.endpointId,
+      conversationId: ghRevoked.conversationId,
+      principalId,
+      providerEventId: deliveryId,
+      deduplicationKey: deliveryId,
+      eventKind: "message",
+      normalizedEvent: {},
+      state: "processed",
+      processedAt: new Date(),
+    });
+    await db.update(chatMessageLinks).set({ deliveryId }).where(eq(chatMessageLinks.commentId, ghRevoked.commentId));
+    await db.update(chatEndpoints).set({ status: "active", allowUnlinkedPeople: true }).where(eq(chatEndpoints.id, ghRevoked.endpointId));
+    await db.update(chatEndpointResources).set({ enabled: true, availability: "available" }).where(eq(chatEndpointResources.id, ghRevoked.resourceId));
+    await db.update(heartbeatRuns).set({ status: "succeeded", runtimeMode: "native" }).where(eq(heartbeatRuns.id, ghRevoked.run.id));
+    await seedExternalWaitDecision(slack.companyId, ghRevoked.issueId, ghRevoked.run.id);
+
+    await db.$client.unsafe(
+      `insert into chat_message_links (company_id, endpoint_id, conversation_id, comment_id, provider_message_id, direction)
+       select $1::uuid, $2::uuid, $3::uuid, null, 'ovl-out-' || g, 'outbound'
+       from generate_series(1, 800) g`,
+      [slack.companyId, ghRevoked.endpointId, ghRevoked.conversationId],
+    );
+    await db.$client.unsafe("vacuum analyze chat_message_links, chat_conversations, chat_endpoints, chat_github_reviews, run_identity_contexts");
+
+    const planDb = createDb(temporary.connectionString, { maxConnections: 1 });
+    try {
+      const singleCapture = await captureClientQueries(planDb, () =>
+        readInheritedGitHubReviewWait(planDb, ghRevoked.run),
+      );
+      expect(singleCapture.result?.kind).toBe("published");
+      const singleReviewQ = singleCapture.queries.find((q) => q.query.includes('from "chat_message_links"') && q.query.includes('join "chat_github_reviews"'));
+      expect(singleReviewQ).toBeDefined();
+      const singleNodes = await explainGenericPlan(planDb, singleReviewQ!);
+      const singleLinkNodes = singleNodes.filter((n) => n.relation === "chat_message_links" || Boolean(n.index?.startsWith("chat_message_links_")));
+      expect(singleLinkNodes.some((n) => n.index === "chat_message_links_company_comment_idx"), `singleNodes: ${JSON.stringify(singleNodes)}`).toBe(true);
+      expect(singleLinkNodes.some((n) => n.type === "Seq Scan"), `singleNodes: ${JSON.stringify(singleNodes)}`).toBe(false);
+
+      const walkCapture = await captureClientQueries(planDb, () =>
+        chatRunSourceMessageIds(planDb, [ghRevoked.run], { provider: "github" }),
+      );
+      const walkQ = walkCapture.queries.find((q) => /with recursive walk/i.test(q.query));
+      expect(walkQ).toBeDefined();
+      const walkNodes = await explainGenericPlan(planDb, walkQ!);
+      const walkLinkNodes = walkNodes.filter((n) => n.relation === "chat_message_links" || Boolean(n.index?.startsWith("chat_message_links_")));
+      expect(walkLinkNodes.some((n) => n.index === "chat_message_links_company_comment_idx"), `walkNodes: ${JSON.stringify(walkNodes)}`).toBe(true);
+      expect(walkLinkNodes.some((n) => n.type === "Seq Scan"), `walkNodes: ${JSON.stringify(walkNodes)}`).toBe(false);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+
+    await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, ghRevoked.connectionId));
+    const subPhaseOrder: string[] = [];
+    const waits = await listExternalReviewWaits(db, slack.companyId, [slack.issueId, ghRevoked.issueId], {
+      traceSubPhase: async (subPhase, work) => {
+        subPhaseOrder.push(`start:${subPhase}`);
+        if (subPhase === "external_waits.github_inherited") {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        const res = await work(() => undefined);
+        subPhaseOrder.push(`end:${subPhase}`);
+        return res;
+      },
+    });
+    expect(waits.map((w) => w.issueId)).toEqual([slack.issueId]);
+    const githubStartIdx = subPhaseOrder.indexOf("start:external_waits.github_inherited");
+    const githubEndIdx = subPhaseOrder.indexOf("end:external_waits.github_inherited");
+    const authStartIdx = subPhaseOrder.indexOf("start:external_waits.chat_authorization");
+    expect(githubStartIdx).toBeGreaterThanOrEqual(0);
+    expect(authStartIdx).toBeGreaterThanOrEqual(0);
+    expect(authStartIdx).toBeLessThan(githubEndIdx);
   });
 });
