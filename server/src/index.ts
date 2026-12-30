@@ -268,6 +268,7 @@ import {
   finalizeServerShutdown,
   loadWithoutCoordinatedShutdownSignalHooks,
   runBoundedShutdownStep,
+  settleStartedShutdownStop,
 } from "./shutdown.js";
 import {
   releaseOwnedSettledNativeRunProcessesAtShutdown,
@@ -2535,7 +2536,12 @@ async function startServerWithDatabaseTeardown(
       });
     }
 
-    await workspaceRecoveryStop;
+    await settleStartedShutdownStop({
+      step: "workspace_recovery_stop",
+      signal,
+      stop: workspaceRecoveryStop,
+      log: logger,
+    });
 
     const releaseSettledNativeProcesses = releaseSettledNativeProcessesForShutdown;
     if (releaseSettledNativeProcesses) {

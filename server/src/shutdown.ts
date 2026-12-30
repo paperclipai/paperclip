@@ -29,6 +29,22 @@ export async function afterStalledShutdownStep<T>(result: ShutdownStepResult<T>,
   return result;
 }
 
+export async function settleStartedShutdownStop(input: {
+  step: string;
+  signal: "SIGINT" | "SIGTERM";
+  stop: Promise<unknown>;
+  log: ShutdownLogger;
+}): Promise<void> {
+  try {
+    await input.stop;
+  } catch (err) {
+    input.log.error(
+      { signal: input.signal, step: input.step, err },
+      "shutdown stop failed; continuing shutdown",
+    );
+  }
+}
+
 export async function runBoundedShutdownStep<T>(input: {
   step: string;
   signal: "SIGINT" | "SIGTERM";
