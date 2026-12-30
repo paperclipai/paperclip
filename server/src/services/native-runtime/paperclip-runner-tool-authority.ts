@@ -331,7 +331,7 @@ function nativeToolAllowedInMode(operationId: string, workMode: string): boolean
 const RECOVERABLE_READ_ERRORS = new Set([
   "paperclip_runner_document_not_found", "paperclip_runner_agent_not_found",
   "paperclip_runner_approval_not_found", "paperclip_runner_tool_input_invalid",
-  "paperclip_runner_read_result_too_large",
+  "paperclip_runner_read_result_too_large", "paperclip_runner_script_timeout",
 ]);
 // A tool result travels as one durable PRP command. A document read larger than
 // that bound cannot be journaled: it would disconnect the run, and restart
