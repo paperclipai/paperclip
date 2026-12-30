@@ -515,7 +515,10 @@ export function CompanySettings() {
         error={aiBillingPolicyMutation.error ? describeError(aiBillingPolicyMutation.error).body : null}
       />
 
-      <CompanyByocStorageCard companyId={selectedCompanyId!} />
+      <CompanyByocStorageCard
+        key={selectedCompanyId!}
+        companyId={selectedCompanyId!}
+      />
 
       {stopStatusQuery.data ? (
         <CompanyEmergencyStopCard

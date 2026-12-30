@@ -157,9 +157,10 @@ export function HireFromAwsAgentCoreDialog({
       .filter((s) => s.trim().length > 0)
       .join("\n\n");
     setCapabilities(combinedCapabilities);
-    const defaultProto = item.protocols.includes("invocations")
-      ? "invocations"
-      : "a2a";
+    const defaultProto: AwsAgentCoreProtocol =
+      item.protocols.length === 0 || item.protocols.includes("invocations")
+        ? "invocations"
+        : "a2a";
     setProtocol(defaultProto);
     setSubmitError(null);
   };
@@ -172,6 +173,14 @@ export function HireFromAwsAgentCoreDialog({
     mutationFn: async () => {
       if (!activeConnection || !selectedRuntime) {
         throw new Error("Select an AWS Bedrock AgentCore runtime to hire.");
+      }
+      if (
+        selectedRuntime.protocols.length > 0 &&
+        !selectedRuntime.protocols.includes(protocol)
+      ) {
+        throw new Error(
+          `Selected runtime does not support the "${protocol}" wire protocol.`,
+        );
       }
       const trimmedName =
         agentName.trim() || selectedRuntime.displayName || selectedRuntime.name;
@@ -508,10 +517,22 @@ export function HireFromAwsAgentCoreDialog({
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="invocations">
-                            AgentCore Invocations (SSE streaming)
-                          </SelectItem>
-                          <SelectItem value="a2a">A2A v1.0 (Agent-to-Agent)</SelectItem>
+                          {(selectedRuntime.protocols.length === 0 ||
+                            (!selectedRuntime.protocols.includes("invocations") &&
+                              !selectedRuntime.protocols.includes("a2a")) ||
+                            selectedRuntime.protocols.includes("invocations")) && (
+                            <SelectItem value="invocations">
+                              AgentCore Invocations (SSE streaming)
+                            </SelectItem>
+                          )}
+                          {(selectedRuntime.protocols.length === 0 ||
+                            (!selectedRuntime.protocols.includes("invocations") &&
+                              !selectedRuntime.protocols.includes("a2a")) ||
+                            selectedRuntime.protocols.includes("a2a")) && (
+                            <SelectItem value="a2a">
+                              A2A v1.0 (Agent-to-Agent)
+                            </SelectItem>
+                          )}
                         </SelectContent>
                       </Select>
                     </div>

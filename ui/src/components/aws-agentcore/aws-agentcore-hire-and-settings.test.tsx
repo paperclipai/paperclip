@@ -384,4 +384,265 @@ describe("AWS Bedrock & AgentCore UI — Hire flow, Step 1 cleanliness, roster p
       ).not.toBeNull();
     });
   });
+
+  it("CompanyByocStorageCard probes edited draft settings, resets drafts on company switch, hides on 403, and renders alert + Retry on 500", async () => {
+    const OTHER_COMPANY_ID = "44444444-4444-4444-8444-444444444444";
+    const FORBIDDEN_COMPANY_ID = "55555555-5555-4555-8555-555555555555";
+    const ERROR_COMPANY_ID = "66666666-6666-4666-8666-666666666666";
+
+    const getStatusSpy = vi
+      .spyOn(storageBackendsApi, "getStatus")
+      .mockImplementation(async (cid) => {
+        if (cid === COMPANY_ID) {
+          return {
+            enabled: true,
+            effectiveProvider: "s3",
+            backend: {
+              id: "backend-company-a",
+              companyId: COMPANY_ID,
+              provider: "s3",
+              status: "active",
+              fallbackReadDefault: true,
+              config: {
+                bucket: "saved-company-a-bucket",
+                region: "us-east-1",
+                endpoint: null,
+                forcePathStyle: false,
+                keyPrefix: "prefix-a",
+              },
+              configuredCredentials: {
+                hasAccessKeyId: true,
+                hasSecretAccessKey: true,
+                hasSessionToken: false,
+              },
+              lastProbedAt: null,
+              createdAt: "2026-01-01T00:00:00.000Z",
+              updatedAt: "2026-01-01T00:00:00.000Z",
+            },
+          };
+        }
+        if (cid === OTHER_COMPANY_ID) {
+          return {
+            enabled: true,
+            effectiveProvider: "local_disk",
+            backend: null,
+          };
+        }
+        if (cid === FORBIDDEN_COMPANY_ID) {
+          throw Object.assign(new Error("Forbidden"), { status: 403 });
+        }
+        throw Object.assign(new Error("Storage status failed"), { status: 500 });
+      });
+
+    const probeSpy = vi.spyOn(storageBackendsApi, "probe").mockResolvedValue({
+      ok: true,
+      provider: "s3",
+      objectKey: "prefix-a/_probe.txt",
+      probedAt: "2026-01-01T00:00:00.000Z",
+      latencyMs: 42,
+      verifiedSha256: "abcdef0123456789abcdef0123456789",
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(queryKeys.instance.experimentalSettings, {
+      enableByocStorage: true,
+    } as Partial<InstanceExperimentalSettingsWithManaged>);
+
+    const renderForCompany = async (cid: string) => {
+      await act(async () => {
+        activeRoot!.render(
+          <QueryClientProvider client={queryClient}>
+            <TooltipProvider>
+              <CompanyByocStorageCard companyId={cid} />
+            </TooltipProvider>
+          </QueryClientProvider>,
+        );
+      });
+    };
+
+    activeRoot = createRoot(container);
+    await renderForCompany(COMPANY_ID);
+
+    await vi.waitFor(() => {
+      const bucketInput = container.querySelector(
+        'input[aria-label="S3 bucket"]',
+      ) as HTMLInputElement | null;
+      expect(bucketInput?.value).toBe("saved-company-a-bucket");
+    });
+
+    // Edit bucket draft and click "Test storage" -> must probe edited draft, NOT empty {}
+    const bucketInput = container.querySelector(
+      'input[aria-label="S3 bucket"]',
+    ) as HTMLInputElement;
+    const nativeSetter = Object.getOwnPropertyDescriptor(
+      window.HTMLInputElement.prototype,
+      "value",
+    )?.set;
+    await act(async () => {
+      nativeSetter?.call(bucketInput, "edited-draft-bucket");
+      bucketInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(bucketInput.value).toBe("edited-draft-bucket");
+
+    const testBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Test storage"),
+    )!;
+    await act(async () => {
+      testBtn.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(probeSpy).toHaveBeenCalledWith(
+        COMPANY_ID,
+        expect.objectContaining({
+          provider: "s3",
+          config: expect.objectContaining({
+            bucket: "edited-draft-bucket",
+            region: "us-east-1",
+            keyPrefix: "prefix-a",
+          }),
+        }),
+      );
+      expect(container.textContent).toContain("Verified read/write round-trip");
+    });
+
+    // Switch companyId to OTHER_COMPANY_ID (no saved backend) -> drafts and probe status reset!
+    await renderForCompany(OTHER_COMPANY_ID);
+    await vi.waitFor(() => {
+      const switchedBucket = container.querySelector(
+        'input[aria-label="S3 bucket"]',
+      ) as HTMLInputElement | null;
+      expect(switchedBucket?.value).toBe("");
+    });
+    expect(container.textContent).not.toContain("Verified read/write round-trip");
+
+    // Switch to FORBIDDEN_COMPANY_ID (403) -> card hides completely
+    await renderForCompany(FORBIDDEN_COMPANY_ID);
+    await vi.waitFor(() => {
+      expect(getStatusSpy).toHaveBeenCalledWith(
+        FORBIDDEN_COMPANY_ID,
+        expect.anything(),
+      );
+      expect(
+        container.querySelector('[data-testid="company-byoc-storage-card"]'),
+      ).toBeNull();
+    });
+
+    // Switch to ERROR_COMPANY_ID (500) -> card renders error alert + Retry button
+    await renderForCompany(ERROR_COMPANY_ID);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[role="alert"]')).not.toBeNull();
+    });
+    const retryBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Retry",
+    );
+    expect(retryBtn).toBeDefined();
+  });
+
+  it("HireFromAwsAgentCoreDialog defaults protocol to a2a and omits invocations when runtime only advertises a2a", async () => {
+    vi.spyOn(awsAgentCoreApi, "listConnections").mockResolvedValue({
+      connections: [
+        {
+          id: CONN_ID,
+          grantId: GRANT_ID,
+          companyId: COMPANY_ID,
+          name: "Company AWS Prod",
+          ownership: "shared",
+          status: "connected",
+          enabled: true,
+          region: "us-east-1",
+          accountId: "123456789012",
+          openAiBaseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
+          consoleUrl:
+            "https://us-east-1.console.aws.amazon.com/bedrock-agentcore/home?region=us-east-1#/runtimes",
+          authMode: "iam_role_oidc",
+          roleArn: "arn:aws:iam::123456789012:role/paperclip-aws-agentcore",
+          hasS3Storage: false,
+          hasByoEks: false,
+          hasEfs: false,
+          models: [],
+        },
+      ],
+    });
+    vi.spyOn(awsAgentCoreApi, "listRuntimes").mockResolvedValue({
+      connectionId: CONN_ID,
+      region: "us-east-1",
+      consoleUrl:
+        "https://us-east-1.console.aws.amazon.com/bedrock-agentcore/home?region=us-east-1#/runtimes",
+      runtimes: [
+        {
+          runtimeArn: RUNTIME_ARN,
+          runtimeId: "a2a_only-abc123",
+          name: "a2a_only",
+          displayName: "A2A Only Runtime",
+          description: "A2A v1.0 only agent.",
+          status: "READY",
+          activeVersion: "1",
+          protocols: ["a2a"],
+          consoleUrl:
+            "https://us-east-1.console.aws.amazon.com/bedrock-agentcore/home?region=us-east-1#/runtimes/a2a_only-abc123",
+          skills: [],
+        },
+      ],
+    });
+    vi.spyOn(agentsApi, "list").mockResolvedValue([]);
+    const hireSpy = vi.spyOn(agentsApi, "hire").mockResolvedValue({
+      agent: makeAwsRuntimeAgent(),
+      approval: null,
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    activeRoot = createRoot(container);
+    await act(async () => {
+      activeRoot!.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <HireFromAwsAgentCoreDialog
+              open
+              companyId={COMPANY_ID}
+              onClose={() => {}}
+              onHired={() => {}}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("A2A Only Runtime");
+    });
+
+    const runtimeRadio = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('button[role="radio"]'),
+    ).find((btn) => btn.textContent?.includes("A2A Only Runtime"))!;
+    await act(async () => {
+      runtimeRadio.click();
+    });
+
+    expect(document.body.textContent).toContain("A2A v1.0 (Agent-to-Agent)");
+
+    const hireButton = Array.from(document.body.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Hire agent",
+    )!;
+    await act(async () => {
+      hireButton.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(hireSpy).toHaveBeenCalledWith(
+        COMPANY_ID,
+        expect.objectContaining({
+          adapterConfig: expect.objectContaining({
+            agentCoreProtocol: "a2a",
+            enablePaperclipMcp: false,
+          }),
+        }),
+      );
+    });
+  });
 });

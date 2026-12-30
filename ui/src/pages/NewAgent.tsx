@@ -58,7 +58,6 @@ export function NewAgent() {
 
   const setupAgentId = params.get("setupAgentId") ?? undefined;
   const createdAgentId = params.get("createdAgentId") ?? undefined;
-  const targetAgentId = createdAgentId ?? setupAgentId;
   const paramAdapterType = params.get("adapterType");
   const paramRunnerProvider = params.get("runnerProvider");
   const paramName = params.get("name") ?? "";
@@ -78,6 +77,7 @@ export function NewAgent() {
     setupAgentId,
     initialName: paramName,
   }));
+  const targetAgentId = createdAgentId ?? setupAgentId ?? hireAwsAgentcore.setupAgentId;
 
   const existingQuery = useQuery({
     queryKey: queryKeys.agents.detail(targetAgentId ?? "new"),
@@ -142,15 +142,18 @@ export function NewAgent() {
     return null;
   }
 
+  const effectiveSetupAgentId =
+    existingAgent?.id ?? hireAwsAgentcore.setupAgentId ?? setupAgentId;
   const initialAdapter =
     existingHarness || resolveRequestedHarness(paramAdapterType, paramRunnerProvider);
-  const initialName = existingAgent?.name ?? paramName;
+  const initialName =
+    existingAgent?.name ?? (hireAwsAgentcore.initialName || paramName);
   const initialStep: AgentBasicsStep =
     existingAgent && existingAgent.metadata?.setupAdapterPending === true && !existingPendingChoice
       ? "adapter"
       : existingAgent && isCoreProviderAdapter(initialAdapter)
         ? "connect"
-        : initialName && isCoreProviderAdapter(initialAdapter) && setupAgentId
+        : initialName && isCoreProviderAdapter(initialAdapter) && effectiveSetupAgentId
           ? "connect"
           : initialName
             ? "adapter"
@@ -176,7 +179,12 @@ export function NewAgent() {
         setupAgentId={hireAwsAgentcore.setupAgentId}
         initialName={hireAwsAgentcore.initialName}
         onClose={() => navigate("/agents/all")}
-        onBack={() => setHireAwsAgentcore({ open: false })}
+        onBack={() =>
+          setHireAwsAgentcore((prev) => ({
+            ...prev,
+            open: false,
+          }))
+        }
         onHired={(agent) => navigate(`${agentUrl(agent)}/runtime`, { replace: true })}
       />
     );
@@ -184,9 +192,9 @@ export function NewAgent() {
 
   return (
     <AgentBasicsDialog
-      key={`${selectedCompanyId}:${setupAgentId ?? "new"}`}
+      key={`${selectedCompanyId}:${effectiveSetupAgentId ?? "new"}`}
       open
-      setupAgentId={existingAgent?.id ?? setupAgentId}
+      setupAgentId={effectiveSetupAgentId}
       initialName={initialName}
       initialAdapter={initialAdapter}
       initialStep={initialStep}

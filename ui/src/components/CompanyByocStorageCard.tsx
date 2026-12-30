@@ -8,7 +8,7 @@ import type {
   UpsertCompanyStorageBackendInput,
 } from "@paperclipai/shared";
 import { experimentalSettingsQueryOptions } from "@/api/companies-query";
-import { describeError } from "@/api/errors";
+import { describeError, errorStatus } from "@/api/errors";
 import { storageBackendsApi } from "@/api/storage-backends";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -62,7 +62,6 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
     queryKey: ["company-storage-backend", companyId],
     queryFn: ({ signal }) => storageBackendsApi.getStatus(companyId, { signal }),
     enabled: Boolean(companyId) && byocStorageEnabled,
-    retry: false,
     refetchOnWindowFocus: false,
   });
 
@@ -89,24 +88,25 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
 
   const savedBackend = statusQuery.data?.backend ?? null;
 
-  useEffect(() => {
-    if (!savedBackend) return;
-    setProvider(savedBackend.provider);
-    setFallbackReadDefault(savedBackend.fallbackReadDefault);
-    if (isS3Config(savedBackend)) {
-      setS3Bucket(savedBackend.config.bucket);
-      setS3Region(savedBackend.config.region || "us-east-1");
-      setS3Endpoint(savedBackend.config.endpoint ?? "");
-      setS3KeyPrefix(savedBackend.config.keyPrefix ?? "");
-      setS3ForcePathStyle(savedBackend.config.forcePathStyle);
-    } else if (isAzureConfig(savedBackend)) {
-      setAzureAuthMode(savedBackend.config.authMode);
-      setAzureContainerUrl(savedBackend.config.containerUrl);
-      setAzureTenantId(savedBackend.config.tenantId ?? "");
-      setAzureClientId(savedBackend.config.clientId ?? "");
-      setAzureKeyPrefix(savedBackend.config.keyPrefix ?? "");
-    }
-  }, [savedBackend]);
+  function resetDraftFields() {
+    setProvider("s3");
+    setFallbackReadDefault(true);
+    setS3Bucket("");
+    setS3Region("us-east-1");
+    setS3Endpoint("");
+    setS3KeyPrefix("");
+    setS3ForcePathStyle(false);
+    setS3AccessKeyId("");
+    setS3SecretAccessKey("");
+    setS3SessionToken("");
+    setAzureAuthMode("shared_key");
+    setAzureContainerUrl("");
+    setAzureTenantId("");
+    setAzureClientId("");
+    setAzureKeyPrefix("");
+    setAzureAccountKey("");
+    setAzureClientSecret("");
+  }
 
   function buildPayload(): UpsertCompanyStorageBackendInput {
     if (provider === "s3") {
@@ -176,28 +176,20 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
             (Boolean(savedBackend && savedBackend.provider === "s3") ||
               (Boolean(s3AccessKeyId.trim()) &&
                 Boolean(s3SecretAccessKey.trim())))
-          : Boolean(azureContainerUrl.trim());
-      if (
-        savedBackend &&
-        savedBackend.provider === provider &&
-        !s3AccessKeyId.trim() &&
-        !s3SecretAccessKey.trim() &&
-        !azureAccountKey.trim() &&
-        !azureClientSecret.trim()
-      ) {
-        return storageBackendsApi.probe(companyId, {});
-      }
+          : Boolean(azureContainerUrl.trim()) &&
+            (azureAuthMode === "shared_key"
+              ? Boolean(savedBackend?.provider === "azure_blob") ||
+                Boolean(azureAccountKey.trim())
+              : Boolean(azureTenantId.trim()) &&
+                Boolean(azureClientId.trim()) &&
+                (Boolean(savedBackend?.provider === "azure_blob") ||
+                  Boolean(azureClientSecret.trim())));
       if (!hasDraft) {
         throw new Error(
           "Enter bucket/container settings and credentials before probing.",
         );
       }
       return storageBackendsApi.probe(companyId, buildPayload());
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ["company-storage-backend", companyId],
-      });
     },
   });
 
@@ -225,9 +217,80 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
     },
   });
 
-  // Hide entirely when flag is off or when non-instance-admin gets 403.
-  if (!byocStorageEnabled || statusQuery.isError) {
+  useEffect(() => {
+    resetDraftFields();
+    probeMutation.reset();
+    saveMutation.reset();
+    removeMutation.reset();
+  }, [companyId]);
+
+  useEffect(() => {
+    if (statusQuery.data === undefined) return;
+    if (!savedBackend) {
+      resetDraftFields();
+      return;
+    }
+    setProvider(savedBackend.provider);
+    setFallbackReadDefault(savedBackend.fallbackReadDefault);
+    setS3AccessKeyId("");
+    setS3SecretAccessKey("");
+    setS3SessionToken("");
+    setAzureAccountKey("");
+    setAzureClientSecret("");
+    if (isS3Config(savedBackend)) {
+      setS3Bucket(savedBackend.config.bucket);
+      setS3Region(savedBackend.config.region || "us-east-1");
+      setS3Endpoint(savedBackend.config.endpoint ?? "");
+      setS3KeyPrefix(savedBackend.config.keyPrefix ?? "");
+      setS3ForcePathStyle(savedBackend.config.forcePathStyle);
+    } else if (isAzureConfig(savedBackend)) {
+      setAzureAuthMode(savedBackend.config.authMode);
+      setAzureContainerUrl(savedBackend.config.containerUrl);
+      setAzureTenantId(savedBackend.config.tenantId ?? "");
+      setAzureClientId(savedBackend.config.clientId ?? "");
+      setAzureKeyPrefix(savedBackend.config.keyPrefix ?? "");
+    }
+  }, [companyId, savedBackend, statusQuery.data]);
+
+  // Hide entirely when flag is off or when non-instance-admin gets 401/403/422.
+  const loadErrStatus = statusQuery.error ? errorStatus(statusQuery.error) : null;
+  if (
+    !byocStorageEnabled ||
+    (statusQuery.data === undefined &&
+      (loadErrStatus === 401 || loadErrStatus === 403 || loadErrStatus === 422))
+  ) {
     return null;
+  }
+
+  if (statusQuery.data === undefined && statusQuery.error) {
+    return (
+      <Card
+        className="max-w-2xl border-border"
+        data-testid="company-byoc-storage-card"
+      >
+        <CardHeader className="px-5 pt-5 pb-3">
+          <h2 className="text-sm font-semibold text-foreground">
+            Company BYO Object Storage
+          </h2>
+        </CardHeader>
+        <CardContent className="space-y-3 px-5 pb-5">
+          <div
+            role="alert"
+            className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          >
+            {describeError(statusQuery.error).body}
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void statusQuery.refetch()}
+          >
+            Retry
+          </Button>
+        </CardContent>
+      </Card>
+    );
   }
 
   const canSave =
