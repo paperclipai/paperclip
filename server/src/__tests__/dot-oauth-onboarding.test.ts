@@ -557,6 +557,35 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     await expect(auth()).rejects.toMatchObject(denied);
   });
 
+  it("reports the remaining lifetime of the last active Dot subscription", async () => {
+    const f = await fixture();
+    const principal = await f.oauth.authenticate((await connect(f)).access_token);
+    const broker = dotRunnerBroker(db);
+    const now = Date.now();
+    const bindingId = f.pairing.bindingId;
+    await db.update(dotAgentBindings).set({ status: "ready", readyAt: new Date(now) }).where(eq(dotAgentBindings.id, bindingId));
+    const subscription = { companyId: f.company.id, grantId: principal.grant.id, name: "paperclip.dot.mailbox_updated",
+      bindingId, arguments: {}, deliveryMaterial: {}, verifiedAt: new Date(now) };
+    await db.insert(mcpEventSubscriptions).values([
+      { ...subscription, id: randomUUID(), expiresAt: new Date(now + 30_000) },
+      { ...subscription, id: randomUUID(), expiresAt: new Date(now + 60_000) },
+      { ...subscription, id: randomUUID(), expiresAt: new Date(now + 90_000), stoppedAt: new Date(now) },
+    ]);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(now);
+      expect(await broker.bindingForAgent(f.company.id, f.agent.id)).toMatchObject({
+        subscriptionVerified: true, subscriptionExpiresInMs: 60_000, subscriptionExpired: false, wakeVerified: true,
+      });
+      vi.setSystemTime(now + 60_000);
+      expect(await broker.bindingForAgent(f.company.id, f.agent.id)).toMatchObject({
+        subscriptionVerified: false, subscriptionExpiresInMs: null, subscriptionExpired: true, wakeVerified: false,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("continues to issue explicitly time-limited credentials for Dot", async () => {
     const f = await fixture();
     const id = await f.begin({ scope: "paperclip:agent" });

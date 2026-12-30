@@ -1,3 +1,5 @@
+export const dotSubscriptionRenewal = "Ask the Dot to subscribe again to paperclip.dot.mailbox_updated with the same company and binding ID. You do not need to pair it again.";
+
 /** The live Dot connection prompt; callers supply an in-memory, expiring pairing code. */
 export function buildDotSetupPrompt({ companyId, agentId, resourceUrl, pairingCode, expiresAt }: {
   companyId: string;
