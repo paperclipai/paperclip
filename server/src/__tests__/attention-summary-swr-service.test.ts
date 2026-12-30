@@ -337,7 +337,7 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
     publishLiveEvent({
       companyId,
       type: "agent.session.goal.changed",
-      payload: { issueId, agentId: agent!.id },
+      payload: { issueId, agentId: agent!.id, goalStatusChanged: false },
     });
     await db
       .update(heartbeatRuns)
@@ -392,7 +392,19 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
     expect(afterBudgetTiming.header()).toContain("attention_sources;");
     expect(afterBudgetTiming.header()).toContain("event.activity.logged(budget.soft_threshold_crossed)=1");
 
-    // Negative control 2: unmarked wakeup payload writes still fail closed and invalidate.
+    // Negative control 2: goal-status transitions still invalidate immediately.
+    publishLiveEvent({
+      companyId,
+      type: "agent.session.goal.changed",
+      payload: { issueId, agentId: agent!.id, goalStatusChanged: true },
+    });
+    currentNow += 100;
+    const afterGoalStatusTiming = createAttentionReadTiming();
+    await svc.summary(companyId, { userId, timing: afterGoalStatusTiming });
+    expect(afterGoalStatusTiming.header()).toContain("attention_sources;");
+    expect(afterGoalStatusTiming.header()).toContain("event.agent.session.goal.changed=1");
+
+    // Negative control 3: unmarked wakeup payload writes still fail closed and invalidate.
     await db
       .update(agentWakeupRequests)
       .set({ payload: { issueId: randomUUID() }, updatedAt: new Date(currentNow) })

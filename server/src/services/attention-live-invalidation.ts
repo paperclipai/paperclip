@@ -17,7 +17,6 @@ export const ATTENTION_NEUTRAL_LIVE_EVENT_TYPES: ReadonlySet<LiveEventType> = ne
   "heartbeat.run.startup_stage",
   "heartbeat.run.activity",
   "heartbeat.run.tool_progress",
-  "agent.session.goal.changed",
 ]);
 
 const ATTENTION_NEUTRAL_ACTIVITY_ACTIONS: ReadonlySet<unknown> = new Set([
@@ -41,6 +40,9 @@ export function shouldInvalidateAttentionSummaryForLiveEvent(
   }
   if (eventType === "activity.logged" && isPlainRow(event?.payload)) {
     return !ATTENTION_NEUTRAL_ACTIVITY_ACTIONS.has(event.payload.action);
+  }
+  if (eventType === "agent.session.goal.changed") {
+    return !isPlainRow(event?.payload) || event.payload.goalStatusChanged !== false;
   }
   return !ATTENTION_NEUTRAL_LIVE_EVENT_TYPES.has(eventType as LiveEventType);
 }

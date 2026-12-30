@@ -23,12 +23,29 @@ describe("shouldInvalidateAttentionSummaryForLiveEvent", () => {
       "heartbeat.run.startup_stage",
       "heartbeat.run.activity",
       "heartbeat.run.tool_progress",
-      "agent.session.goal.changed",
     ];
     for (const type of neutralEvents) {
       expect(shouldInvalidateAttentionSummaryForLiveEvent({ type })).toBe(false);
     }
     expect(ATTENTION_NEUTRAL_LIVE_EVENT_TYPES.size).toBe(neutralEvents.length);
+    expect(
+      shouldInvalidateAttentionSummaryForLiveEvent({
+        type: "agent.session.goal.changed",
+        payload: { issueId: "i1", goalStatusChanged: false },
+      }),
+    ).toBe(false);
+    expect(
+      shouldInvalidateAttentionSummaryForLiveEvent({
+        type: "agent.session.goal.changed",
+        payload: { issueId: "i1", goalStatusChanged: true },
+      }),
+    ).toBe(true);
+    expect(
+      shouldInvalidateAttentionSummaryForLiveEvent({
+        type: "agent.session.goal.changed",
+        payload: { issueId: "i1" },
+      }),
+    ).toBe(true);
   });
 
   it("invalidates immediately for state-changing live events", () => {
@@ -37,6 +54,7 @@ describe("shouldInvalidateAttentionSummaryForLiveEvent", () => {
       "heartbeat.run.status",
       "agent.status",
       "agent.runtime_state.updated",
+      "agent.session.goal.changed",
       "activity.logged",
       "external_object.updated",
       "plugin.ui.updated",
