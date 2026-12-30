@@ -72,7 +72,9 @@ import type {
   HeartbeatRun,
   Issue,
   IssueComment,
+  IssueRecentComments,
   LiveEvent,
+  ProjectChatTaskPage,
   ProjectChatTimelinePage,
 } from "@paperclipai/shared";
 import type { RunForIssue } from "../api/activity";
@@ -1778,13 +1780,12 @@ function clearPendingChatDecisionPanelInvalidations(
   pendingScopedPanelSettles.delete(queryClient);
 }
 
-function isProjectChatTasksQueryKey(queryKey: readonly unknown[], companyId: string, projectId?: string | null): boolean {
+function isProjectChatTasksQueryKey(queryKey: readonly unknown[], companyId: string): boolean {
   return (
     queryKey[0] === "issues" &&
     queryKey[1] === companyId &&
     queryKey[2] === "project" &&
-    queryKey[4] === "chat-tasks" &&
-    (!projectId || queryKey[3] === projectId)
+    queryKey[4] === "chat-tasks"
   );
 }
 
@@ -1794,10 +1795,15 @@ function invalidateProjectChatTasks(
   payload?: Record<string, unknown>,
 ) {
   const projectId = readString(payload?.projectId);
+  const issueId = readString(payload?.issueId);
   const filters = {
     queryKey: ["issues", companyId, "project"] as const,
-    predicate: (query: { queryKey: readonly unknown[] }) =>
-      isProjectChatTasksQueryKey(query.queryKey, companyId, projectId),
+    predicate: ({ queryKey, state }: { queryKey: readonly unknown[]; state: { data?: unknown } }) => {
+      if (!isProjectChatTasksQueryKey(queryKey, companyId)) return false;
+      if (!projectId || queryKey[3] === projectId) return true;
+      const pages = (state.data as InfiniteData<ProjectChatTaskPage> | undefined)?.pages ?? [];
+      return Boolean(issueId) && pages.some((page) => page.items.some((task) => task.issueId === issueId));
+    },
   };
   const cache = typeof queryClient.getQueryCache === "function" ? queryClient.getQueryCache() : null;
   const fetchingPromises: Array<Promise<unknown>> = [];
@@ -2812,6 +2818,14 @@ function invalidateActivityQueries(
           const commentId = readString(details?.commentId) ?? readString(payload.commentInputId)
             ?? readString(readRecord(payload.notificationDetails)?.commentId);
           void invalidateCommentInputFacts(queryClient, ref, commentId);
+          if (selfCommentActivity && commentId && !visibleIssueCommentActivity) {
+            const recentKey = [...queryKeys.issues.comments(ref), "recent"];
+            const recent = queryClient.getQueryData<IssueRecentComments>(recentKey);
+            const acknowledged = queryClient.getQueryData<IssueComment[]>(queryKeys.issues.acknowledgedComments(ref));
+            if (recent && !acknowledged?.some(row => row.id === commentId) && !recent.comments.some(row => row.id === commentId)) {
+              void queryClient.invalidateQueries({ queryKey: recentKey, exact: true, type: "active" });
+            }
+          }
         }
         if (action === "issue.comment_added" || action?.startsWith("issue.queued_comment")) {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
@@ -3020,6 +3034,11 @@ function invalidateActivityQueries(
     queryClient.invalidateQueries({ queryKey: ["approvals", companyId] });
     queryClient.invalidateQueries({ queryKey: ["approvals", "detail"] });
     return;
+  }
+
+  if (entityType === "company_membership" || action === "join.approved") {
+    queryClient.invalidateQueries({ queryKey: queryKeys.access.companyUserDirectory(companyId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.access.companyMembers(companyId) });
   }
 
   if (entityType === "join_request") {

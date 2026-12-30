@@ -119,7 +119,7 @@ export async function followTaskFromChat(tx: Connection, task: Pick<Issue, "id" 
   const turn = await turnConversation(tx, task.companyId, actor.agentId, actor.runId);
   if (!turn) return false;
   const { run, source } = turn;
-  const [handoff] = await tx.select().from(handoffs).where(eq(handoffs.taskId, task.id));
+  const [handoff] = await tx.select().from(handoffs).where(eq(handoffs.taskId, task.id)).for("update");
   const answered = handoff?.conversationId === source.id ? handoff.latestSourceCommentId ?? handoff.sourceCommentId : null;
   const sourceCommentId = await handoffSourceMessage(tx, { companyId: source.companyId, issueId: source.id }, run, task, answered);
   const link = { taskId: task.id, companyId: task.companyId, conversationId: source.id, agentId: actor.agentId, sourceCommentId };
@@ -127,10 +127,21 @@ export async function followTaskFromChat(tx: Connection, task: Pick<Issue, "id" 
   const added = await tx.insert(handoffs).values({ ...link, sessionGeneration: source.conversationSessionGeneration, origin: "followed" })
     .onConflictDoNothing().returning({ taskId: handoffs.taskId });
   if (added.length) return true;
-  const [owner] = handoff ? [handoff] : await tx.select().from(handoffs).where(eq(handoffs.taskId, task.id));
-  if (owner && owner.conversationId !== source.id) await tx.insert(chatTaskFollows).values(link).onConflictDoNothing();
+  const [owner] = handoff ? [handoff] : await tx.select().from(handoffs).where(eq(handoffs.taskId, task.id)).for("update");
+  if (owner && owner.conversationId !== source.id) await moveHandoff(tx, owner, source, link);
   else if (owner && sourceCommentId) await tx.update(handoffs).set({ latestSourceCommentId: sourceCommentId }).where(eq(handoffs.taskId, task.id));
   return false;
+}
+
+async function moveHandoff(tx: Connection, owner: typeof handoffs.$inferSelect, source: Issue,
+  link: { taskId: string; companyId: string; conversationId: string; agentId: string; sourceCommentId: string | null }) {
+  const [earlier] = await tx.delete(chatTaskFollows)
+    .where(and(eq(chatTaskFollows.taskId, link.taskId), eq(chatTaskFollows.conversationId, source.id))).returning();
+  await tx.insert(chatTaskFollows).values({ taskId: owner.taskId, companyId: owner.companyId, conversationId: owner.conversationId,
+    agentId: owner.agentId, origin: owner.origin, sourceCommentId: owner.sourceCommentId, createdAt: owner.createdAt }).onConflictDoNothing();
+  await tx.update(handoffs).set({ conversationId: source.id, agentId: link.agentId, sessionGeneration: source.conversationSessionGeneration,
+    origin: earlier?.origin ?? "followed", sourceCommentId: earlier?.sourceCommentId ?? link.sourceCommentId, latestSourceCommentId: link.sourceCommentId,
+    createdAt: earlier?.createdAt ?? new Date() }).where(eq(handoffs.taskId, link.taskId));
 }
 
 export async function recordChatHandoff(tx: Connection, task: Issue, actorRunId: string | null | undefined) {

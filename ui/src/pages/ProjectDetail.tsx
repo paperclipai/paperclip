@@ -31,6 +31,7 @@ import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspace
 import { useAgentChatEnabled } from "../hooks/useAgentChatEnabled";
 import { useExperimentalProjectBasedChats } from "../lib/experimental-project-based-chats";
 import { StarToggle } from "../components/StarToggle";
+import { persistCoordinatorProjectVisit } from "@/lib/coordinator-recents";
 import { projectRouteRef } from "../lib/utils";
 import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
 import {
@@ -175,6 +176,11 @@ export function ProjectDetail() {
     if (!project?.companyId || project.companyId === selectedCompanyId) return;
     setSelectedCompanyId(project.companyId, { source: "route_sync" });
   }, [project?.companyId, selectedCompanyId, setSelectedCompanyId]);
+
+  useEffect(() => {
+    if (!project || project.archivedAt || !workspace.loaded) return;
+    persistCoordinatorProjectVisit(project.companyId, workspace.userId, project);
+  }, [project, workspace.loaded, workspace.userId]);
 
   const [projectResponseOrder] = useState(createProjectResponseOrder);
   // Save callbacks can outlive the render that started them; read the live route.

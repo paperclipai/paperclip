@@ -8,7 +8,7 @@ import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useAgentChatNavigation, useOpenAgentChat } from "@/hooks/useAgentChatNavigation";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { recordedAgentChatIssueId, useRecentAgentChats } from "@/lib/recent-agent-chats";
-import { Link, useNavigate } from "@/lib/router";
+import { Link, useLocation, useNavigate } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
 
 type AgentChatsPhase =
@@ -32,6 +32,7 @@ function AgentChatsContent({ companyId, userId, enabled, loaded, agents, chats, 
   const primary = usePrimaryAgentPresentation(companyId);
   const openChat = useOpenAgentChat(companyId, userId);
   const navigate = useNavigate();
+  const visit = useLocation().key;
   const recentIds = useRecentAgentChats(companyId ?? "", userId);
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
@@ -67,7 +68,7 @@ function AgentChatsContent({ companyId, userId, enabled, loaded, agents, chats, 
     ? `/chats/${encodeURIComponent(agentRouteRef(defaultAgent))}` : undefined);
   useEffect(() => {
     if (entryPath) navigate(entryPath, { replace: true });
-  }, [navigate, entryPath]);
+  }, [navigate, entryPath, visit]);
   const error = blockingError ?? (recentIds.length > 0 && chatsView.kind === "error" ? chats.error : null);
   const phase: AgentChatsPhase = !loaded
     ? "config-loading"

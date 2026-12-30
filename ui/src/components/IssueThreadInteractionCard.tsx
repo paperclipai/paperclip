@@ -72,8 +72,8 @@ import { TaskChatRichInput } from "./task-chat/TaskChatRichInput";
 import { ComposerImageAttachments } from "./task-chat/ComposerImageAttachments";
 import { questionImages } from "./task-chat/question-images";
 import { QuestionAnswerValue } from "./task-chat/QuestionAnswerValue";
-import { hasTextConstraints } from "@/lib/question-card";
-import { interactionQuestionDraftKey, retireQuestionDraft, useQuestionDraft, type QuestionView } from "@/lib/question-draft";
+import { hasTextConstraints, isLegacyTextQuestion, questionCardTitle } from "@/lib/question-card";
+import { interactionQuestionDraftKey, retireQuestionDraft, useQuestionDraft, type QuestionDraft, type QuestionView } from "@/lib/question-draft";
 import { InteractionQuestionForm } from "./task-chat/InteractionQuestionForm";
 import { isOnboardingWelcomeChoice } from "@/lib/onboarding-chat";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
@@ -145,7 +145,7 @@ interface IssueThreadInteractionCardProps {
   interaction: IssueThreadInteraction;
   /** Reuse the resolver without the task timeline's audit/header chrome. */
   footerSlot?: ReactNode;
-  presentationVariant?: "default" | "coordinator-decision";
+  presentationVariant?: "default" | "coordinator-decision" | "task-question";
   /**
    * The Needs You card's audience line already says who may answer, so the
    * compact decision keeps its own clause for screen readers only (PAP-767).
@@ -1370,6 +1370,7 @@ function AskUserQuestionsCard({
   draftKey,
   questionView,
   compact = false,
+  taskQuestion = false,
   onSubmitInteractionAnswers,
   onUploadImage,
   onCancelInteraction,
@@ -1380,6 +1381,7 @@ function AskUserQuestionsCard({
   draftKey?: string;
   questionView?: QuestionView;
   compact?: boolean;
+  taskQuestion?: boolean;
   onUploadImage?: (file: File) => Promise<string>;
   onSubmitInteractionAnswers?: (
     interaction: AskUserQuestionsInteraction,
@@ -1390,8 +1392,30 @@ function AskUserQuestionsCard({
   ) => Promise<void> | void;
   externalReferences?: MarkdownExternalReferenceMap;
 }) {
-  const legacyKey = !interaction.payload.questionSet && !isOnboardingWelcomeChoice(interaction) && interaction.status === "pending" ? draftKey : undefined;
-  const { draft, latestDraft, update } = useQuestionDraft(legacyKey, questionView, interaction.payload.questions.length, () => ({
+  const legacyKey = !taskQuestion && !interaction.payload.questionSet && !isOnboardingWelcomeChoice(interaction) && interaction.status === "pending" ? draftKey : undefined;
+  const legacyQuestions = interaction.payload.questions;
+  const normalizeLegacyDraft = (raw: QuestionDraft): QuestionDraft => {
+    let next = raw;
+    for (const question of legacyQuestions) {
+      if (!isLegacyTextQuestion(question)) continue;
+      const answer = next.answers[question.id];
+      if (answer && answer.customText === undefined && answer.text !== undefined) {
+        next = {
+          ...next,
+          answers: {
+            ...next.answers,
+            [question.id]: { ...answer, customText: answer.text },
+          },
+          customActive: {
+            ...next.customActive,
+            [question.id]: answer.text.length > 0 || Boolean(next.customActive[question.id]),
+          },
+        };
+      }
+    }
+    return next;
+  };
+  const sharedLegacyDraft = useQuestionDraft(legacyKey, questionView, legacyQuestions.length, () => ({
     page: 0,
     answers: Object.fromEntries((interaction.result?.answers ?? []).map(answer => [answer.questionId, {
       selectedOptionIds: answer.optionIds,
@@ -1400,6 +1424,13 @@ function AskUserQuestionsCard({
     customActive: Object.fromEntries((interaction.result?.answers ?? [])
       .filter(answer => answer.otherText).map(answer => [answer.questionId, true])),
   }));
+  const draft = normalizeLegacyDraft(sharedLegacyDraft.draft);
+  function latestDraft() {
+    return normalizeLegacyDraft(sharedLegacyDraft.latestDraft());
+  }
+  function update(change: (latest: QuestionDraft) => QuestionDraft, isAnswerEdit = true) {
+    return sharedLegacyDraft.update(current => change(normalizeLegacyDraft(current)), isAnswerEdit);
+  }
   const legacyPanel = useRef<HTMLDivElement>(null);
   const restoredPage = useRef(draft.page);
   useEffect(() => {
@@ -1409,8 +1440,21 @@ function AskUserQuestionsCard({
   }, [legacyKey]);
   const otherActiveQuestions = draft.customActive;
   function editOther(questionId: string, customText: string) {
-    const page = interaction.payload.questions.findIndex(q => q.id === questionId);
-    update(current => ({ ...current, page, answers: { ...current.answers, [questionId]: { ...current.answers[questionId], customText } } }));
+    const page = legacyQuestions.findIndex(q => q.id === questionId);
+    const question = legacyQuestions[page];
+    const syncText = Boolean(question && isLegacyTextQuestion(question));
+    update(current => ({
+      ...current,
+      page,
+      answers: {
+        ...current.answers,
+        [questionId]: {
+          ...current.answers[questionId],
+          customText,
+          ...(syncText ? { text: customText } : {}),
+        },
+      },
+    }));
   }
   const [working, setWorking] = useState(false);
   const [cancelling, setCancelling] = useState(false);
@@ -1547,6 +1591,23 @@ function AskUserQuestionsCard({
   const compactAsk = questionSet?.title ?? interaction.payload.title ?? interaction.title ?? onlyPrompt ?? "Answer these questions";
   const promptStated = compactAsk === onlyPrompt;
 
+  if (taskQuestion && interaction.status === "pending") {
+    return (
+      <InteractionQuestionForm
+        interaction={interaction}
+        headerTitle={questionCardTitle(interaction)}
+        footerSlot={footerSlot}
+        presentation="default"
+        draftKey={draftKey}
+        draftView={questionView}
+        errorMessage={resolutionErrorMessage}
+        onSubmitInteractionAnswers={onSubmitInteractionAnswers}
+        onCancelInteraction={onCancelInteraction}
+        onUploadImage={uploadImage}
+      />
+    );
+  }
+
   return (
     <div className="space-y-4">
       {!compact ? <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -1570,6 +1631,7 @@ function AskUserQuestionsCard({
           footerSlot={footerSlot}
           presentation={compact ? "decision" : "default"}
           promptStated={compact && promptStated}
+          summaryStated={!compact}
           draftKey={draftKey}
           draftView={questionView}
           errorMessage={resolutionErrorMessage}
@@ -4511,7 +4573,8 @@ export function IssueThreadInteractionCard({
   externalReferences,
 }: IssueThreadInteractionCardProps) {
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
-  const compactDecision = presentationVariant === "coordinator-decision";
+  const taskQuestion = presentationVariant === "task-question";
+  const compactDecision = presentationVariant === "coordinator-decision" || taskQuestion;
   // Single enforcement point (PAP-424, plan from PAP-420; extended by PAP-437):
   // a card that should never be drawn — a degenerate `ask_user_questions`
   // (placeholder junk like the onboarding `Test / A` card, no genuine question)
@@ -4850,6 +4913,7 @@ export function IssueThreadInteractionCard({
               footerSlot={footerSlot}
               interaction={interaction}
               compact={compactDecision}
+              taskQuestion={taskQuestion}
               onSubmitInteractionAnswers={onSubmitInteractionAnswers}
               onCancelInteraction={onCancelInteraction}
               externalReferences={externalReferences}

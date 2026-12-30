@@ -10,6 +10,7 @@ const contextRequests = [
   { method: "GET", path: "/api/companies/company-1/skills/skill-1/files", query: "?path=references%2Fworkflow.md" },
   { method: "POST", path: "/api/companies/company-1/slack/tasks/task-1/tools" },
   { method: "POST", path: "/api/companies/company-1/microsoft-teams/tasks/task-1/tools" },
+  { method: "POST", path: "/api/companies/company-1/discord/tasks/task-1/tools" },
   { method: "GET", path: "/api/issues/task-1/diagnostics/wakes" },
   { method: "POST", path: "/api/issues/task-1/monitor/check-now" },
 ];
@@ -28,6 +29,9 @@ const deniedRequests = [
   { method: "GET", path: "/api/companies/company-1/microsoft-teams/tasks/task-1/tools" },
   { method: "POST", path: "/api/companies/company-1/microsoft-teams/tasks/task-1/tools/extra" },
   { method: "GET", path: "/api/companies/company-1/microsoft-teams/endpoints/ep-1/capabilities" },
+  { method: "GET", path: "/api/companies/company-1/discord/tasks/task-1/tools" },
+  { method: "POST", path: "/api/companies/company-1/discord/tasks/task-1/tools/extra" },
+  { method: "GET", path: "/api/companies/company-1/discord/endpoints/ep-1/capabilities" },
   { method: "POST", path: "/api/issues/task-1/diagnostics/wakes" },
   { method: "GET", path: "/api/issues/task-1/diagnostics/wakes/extra" },
   { method: "GET", path: "/api/issues/task-1/monitor/check-now" },

@@ -170,14 +170,19 @@ describe("mutationChangedNoRows", () => {
 });
 
 describe("writes that cannot change the attention summary", () => {
-  it("skips tool gateway audit activity and keeps every other activity", () => {
+  it("skips tool gateway audit and asset.created activity and keeps every other activity", () => {
     const logged = (action: unknown) => shouldInvalidateAttentionSummaryForLiveEvent({ type: "activity.logged", payload: { action } });
     for (const action of ["call_allowed", "call_completed", "discovery", "session_created"]) {
       expect(logged(`tool_gateway.${action}`)).toBe(false);
     }
+    expect(logged("asset.created")).toBe(false);
+    expect(logged("asset.evicted")).toBe(true);
+    expect(logged("issue.attachment_added")).toBe(true);
+    expect(logged("attention.transferred")).toBe(true);
     expect(logged("tool_gateway.call_deferred")).toBe(true);
     expect(logged("cost.reported")).toBe(true);
     expect(logged("issue.updated")).toBe(true);
+    expect(logged("unknown.future_action")).toBe(true);
     expect(logged(undefined)).toBe(true);
   });
 

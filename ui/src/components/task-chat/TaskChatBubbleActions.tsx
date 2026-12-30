@@ -8,7 +8,7 @@ import { IssueChatFeedbackButtons } from "@/components/AgentBubbleActionRow";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import type { TaskChatMessageItem } from "./task-chat-model";
 import { messageExcerpt } from "@/lib/message-thread";
-import { MessageReactButton, MessageReplyButton } from "./MessageThreadControls";
+import { MessageCopyLinkButton, MessageReactButton, MessageReplyButton } from "./MessageThreadControls";
 import { Check, Copy, X, Info } from "lucide-react";
 import { ChatShareMessageButton } from "../chat-sharing/ChatShareMessageButton";
 
@@ -72,6 +72,9 @@ export function TaskChatBubbleActions({
           <Copy className="h-3.5 w-3.5" />
         )}
       </button>
+      {message && isUuidLike(message.id) ? (
+        <MessageCopyLinkButton messageId={message.id} />
+      ) : null}
       {fastResponse && <Popover><PopoverTrigger asChild><button type="button" aria-label="Message details" title="Message details" className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"><Info className="h-3.5 w-3.5" /></button></PopoverTrigger><PopoverContent className="text-xs">Paperclip generated the opening acknowledgement while the agent prepared a reply.</PopoverContent></Popover>}
       {feedback ? (
         <IssueChatFeedbackButtons

@@ -3312,6 +3312,13 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
         });
         await qualifySetupRoundTrip(service, endpoint.id);
         await service.test(endpoint.id);
+        if (provider === "discord") {
+          await linkLifecycleFixtureActor({
+            companyId: fixture.companyId,
+            endpointId: endpoint.id,
+            externalId: "U-EXTERNAL",
+          });
+        }
         const [conversation] = await service.listConversations(endpoint.id);
         if (!conversation)
           throw new Error("Expected partial-file conversation");
@@ -3385,7 +3392,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
         ).toEqual([[], ...attachmentIds.map((id) => [id])]);
         expect(initialBatch[2]!.id).toBe(blocked.id);
         expect(initialRuntime.posts).toEqual([
-          { threadId: channel.thread.id, text: provider === "slack" ? `**Owner User (via Paperclip)**\n\n${text}` : text },
+          { threadId: channel.thread.id, text: `**Owner User (via Paperclip)**\n\n${text}` },
           {
             threadId: channel.thread.id,
             text: provider === "slack" ? "" : "Shared selected-1.txt.",
