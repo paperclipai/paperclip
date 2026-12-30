@@ -316,9 +316,9 @@ export interface ChatEndpointSetupState {
   messagingEndpoint?: string | null;
   /** Safe presence signal only; the secret value is returned once by its generation endpoint. */
   webhookSecretConfigured?: boolean;
-  /** Safe presence signal only; indicates a Telegram BotFather token is persisted. */
+  /** Safe presence signal only; indicates a Telegram or Discord bot token is persisted. */
   botTokenConfigured?: boolean;
-  /** Set when Paperclip automatically synced the agent's avatar to Telegram via setMyProfilePhoto. */
+  /** Set when Paperclip last synced the assigned agent's avatar to Telegram or Discord. */
   avatarSyncedAt?: string | null;
   /** Reported by Telegram getMe (can_read_all_group_messages); true when Group Privacy is disabled. */
   canReadAllGroupMessages?: boolean | null;

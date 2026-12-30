@@ -175,6 +175,9 @@ function providerSetupState(
     case "discord":
       return {
         step,
+        testStartedAt: endpoint.setup.testStartedAt ?? null,
+        testSkipped: endpoint.setup.testSkipped,
+        avatarSyncedAt: endpoint.setup.avatarSyncedAt ?? null,
         authorizationUrl: "https://discord.com/developers/applications",
         providerUrl: endpoint.providerAccountId
           ? `https://discord.com/channels/${encodeURIComponent(endpoint.providerAccountId)}`
@@ -271,7 +274,7 @@ function providerSetupState(
               webhookSecretConfigured: row.credentialSecretRefs.some(
                 (ref) => ref.configPath === "credentials.signingSecret",
               ),
-            } : endpoint.provider === "telegram" ? {
+            } : endpoint.provider === "telegram" || endpoint.provider === "discord" ? {
               botTokenConfigured: row.credentialSecretRefs.some(
                 (ref) => ref.configPath === "credentials.botToken",
               ),
@@ -424,9 +427,9 @@ function providerSetupState(
         // destination toggle. Keep it closed until the operator explicitly
         // enables that surface, even when this process is running against a
         // database created before the column default was hardened.
-        requireAtMention: input.provider === "slack",
+        requireAtMention: ["slack", "discord"].includes(input.provider),
         allowGroupChats: !["microsoft-teams", "speko"].includes(input.provider),
-        allowUnlinkedPeople: !["slack", "telegram", "imessage-photon", "speko"].includes(input.provider),
+        allowUnlinkedPeople: !["slack", "telegram", "discord", "imessage-photon", "speko"].includes(input.provider),
         capabilities: CAPABILITIES[input.provider],
         setup: {
           step: "provider_setup",
@@ -480,8 +483,8 @@ function providerSetupState(
           updatedAt: new Date(),
         };
         if (input.communicationInstructions !== undefined) {
-          if (!["slack", "telegram", "microsoft-teams"].includes(existing.endpoint.provider)) {
-            throw unprocessable("Communication instructions are currently supported for Slack, Telegram, and Microsoft Teams connections");
+          if (!["slack", "telegram", "microsoft-teams", "discord"].includes(existing.endpoint.provider)) {
+            throw unprocessable("Communication instructions are currently supported for Slack, Telegram, Discord, and Microsoft Teams connections");
           }
           values.communicationInstructions = input.communicationInstructions;
         }

@@ -24,6 +24,12 @@ import {
   MicrosoftTeamsPackageSettings,
   MicrosoftTeamsSettingsSection,
 } from "./microsoft-teams/MicrosoftTeamsEndpointSections";
+import {
+  DiscordAvatarSettings,
+  DiscordInviteDialog,
+  DiscordSettingsSection,
+} from "./discord/DiscordEndpointSections";
+import { discordServerLink } from "./discord/setup-state";
 import { ChatCommunicationInstructions } from "./ChatCommunicationInstructions";
 import { ChatExecutionDefaults } from "./ChatExecutionDefaults";
 import { agentsApi } from "@/api/agents";
@@ -402,6 +408,17 @@ export function ChatEndpointDetail() {
               </a>
             </Button>
           )}
+          {endpoint.provider === "discord" && !setupIncomplete && (
+            <Button asChild variant="outline">
+              <a
+                href={endpoint.setup?.providerUrl ?? discordServerLink(endpoint.providerAccountId)}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Open Discord <ExternalLink className="size-4" />
+              </a>
+            </Button>
+          )}
           {slackUrl && <Button asChild variant="outline"><a href={slackUrl} target="_blank" rel="noopener noreferrer">Open Slack configuration <ExternalLink className="size-4" /></a></Button>}
           {setupIncomplete ? (
             <Button
@@ -432,7 +449,9 @@ export function ChatEndpointDetail() {
           endpointId={endpoint.id}
           endpoint={endpoint}
           avatarUrl={
-            (endpoint.provider === "telegram" || endpoint.provider === "microsoft-teams") && agentQuery.data
+            (endpoint.provider === "telegram" ||
+              endpoint.provider === "microsoft-teams" ||
+              endpoint.provider === "discord") && agentQuery.data
               ? agentAvatarUrl(
                   resolveAgentAppearance(agentQuery.data.appearance, endpoint.assignedAgentId),
                   512,
@@ -548,7 +567,8 @@ function Settings({
     enabled: endpoint.provider !== "speko",
     ...(endpoint.provider === "slack" ||
     endpoint.provider === "telegram" ||
-    endpoint.provider === "microsoft-teams"
+    endpoint.provider === "microsoft-teams" ||
+    endpoint.provider === "discord"
       ? liveChatQueryOptions
       : {}),
   });
@@ -604,19 +624,27 @@ function Settings({
       {endpoint.provider === "microsoft-teams" && (
         <MicrosoftTeamsSettingsSection agentName={endpoint.assignedAgentName} />
       )}
+      {endpoint.provider === "discord" && (
+        <DiscordSettingsSection
+          endpoint={endpoint}
+          agentName={endpoint.assignedAgentName}
+        />
+      )}
       <div className="space-y-2">
         <h3 className="text-sm font-semibold">
-          {endpoint.provider === "slack" || endpoint.provider === "microsoft-teams"
+          {endpoint.provider === "slack" ||
+          endpoint.provider === "microsoft-teams" ||
+          endpoint.provider === "discord"
             ? "Allowed Channels"
             : endpoint.provider === "telegram"
               ? "Allowed Chats & Groups"
               : "Destinations"}
         </h3>
-        {resourcesView.kind === "error" ? <QueryErrorState size="inline" error={resourcesQuery.error} action={endpoint.provider === "slack" || endpoint.provider === "microsoft-teams" ? "load the channels" : endpoint.provider === "telegram" ? "load the chats and groups" : "load the destinations"} onRetry={resourcesView.retry} retrying={resourcesView.isFetching} /> : resourcesQuery.isLoading || resourcesView.kind === "reconnecting" ? (
+        {resourcesView.kind === "error" ? <QueryErrorState size="inline" error={resourcesQuery.error} action={endpoint.provider === "slack" || endpoint.provider === "microsoft-teams" || endpoint.provider === "discord" ? "load the channels" : endpoint.provider === "telegram" ? "load the chats and groups" : "load the destinations"} onRetry={resourcesView.retry} retrying={resourcesView.isFetching} /> : resourcesQuery.isLoading || resourcesView.kind === "reconnecting" ? (
           <p className="text-sm text-muted-foreground">
             {endpoint.provider === "telegram"
               ? "Loading chats and groups…"
-              : endpoint.provider === "microsoft-teams"
+              : endpoint.provider === "microsoft-teams" || endpoint.provider === "discord"
                 ? "Loading channels…"
                 : "Loading destinations…"}
           </p>
@@ -626,11 +654,13 @@ function Settings({
               ? `Add @${endpoint.botUsername?.replace(/^@/, "") ?? "your_bot"} to a Telegram group or forum to enable it here.`
               : endpoint.provider === "microsoft-teams"
                 ? `Install ${endpoint.assignedAgentName} in a Microsoft Teams team to discover and enable its standard channels here.`
-                : endpoint.provider === "imessage-photon"
-                  ? endpoint.photonAllocation === "shared"
-                    ? "Direct messages are enabled automatically. Groups require a dedicated Photon line."
-                    : `Add ${endpoint.botExternalId ?? "this number"} to an Apple Messages group and send a message to discover it here.`
-                  : "No destinations yet."}
+                : endpoint.provider === "discord"
+                  ? `Grant ${endpoint.assignedAgentName} access to text channels in your Discord server to discover and enable them here.`
+                  : endpoint.provider === "imessage-photon"
+                    ? endpoint.photonAllocation === "shared"
+                      ? "Direct messages are enabled automatically. Groups require a dedicated Photon line."
+                      : `Add ${endpoint.botExternalId ?? "this number"} to an Apple Messages group and send a message to discover it here.`
+                    : "No destinations yet."}
           </p>
         ) : (
           <div className={endpoint.provider === "slack" ? "space-y-1" : "divide-y divide-border border-y border-border"}>
@@ -724,7 +754,8 @@ function Settings({
       )}
       {(endpoint.provider === "slack" ||
         endpoint.provider === "telegram" ||
-        endpoint.provider === "microsoft-teams") && <ChatCommunicationInstructions
+        endpoint.provider === "microsoft-teams" ||
+        endpoint.provider === "discord") && <ChatCommunicationInstructions
         key={endpoint.id}
         value={endpoint.communicationInstructions ?? ""}
         onSave={async (communicationInstructions) => {
@@ -732,6 +763,18 @@ function Settings({
           queryClient.setQueryData(queryKeys.chatEndpoints.detail(endpointId), next);
         }}
       />}
+      {endpoint.provider === "discord" && (
+        <DiscordAvatarSettings
+          endpoint={endpoint}
+          avatarUrl={avatarUrl}
+          onEndpointSaved={(next) =>
+            queryClient.setQueryData(
+              queryKeys.chatEndpoints.detail(endpointId),
+              next,
+            )
+          }
+        />
+      )}
       {endpoint.provider === "microsoft-teams" && (
         <MicrosoftTeamsPackageSettings
           endpoint={endpoint}
@@ -857,6 +900,13 @@ function Access({
         {endpoint.provider === "microsoft-teams" && (
           <MicrosoftTeamsInviteDialog
             assignedAgentName={endpoint.assignedAgentName}
+          />
+        )}
+        {endpoint.provider === "discord" && (
+          <DiscordInviteDialog
+            assignedAgentName={endpoint.assignedAgentName}
+            providerAccountId={endpoint.providerAccountId}
+            providerAccountLabel={endpoint.providerAccountLabel}
           />
         )}
         {endpoint.provider === "imessage-photon" && (

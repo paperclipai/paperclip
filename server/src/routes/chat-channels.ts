@@ -628,6 +628,68 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     },
   );
 
+  router.post(
+    "/chat-endpoints/:endpointId/discord/channels/refresh",
+    managementGuard(
+      "connections:configure",
+      "POST /chat-endpoints/:endpointId/discord/channels/refresh",
+    ),
+    validate(noFieldsBodySchema),
+    async (req, res) => {
+      if (!(await assertEndpointManagementAccess(req, res))) return;
+      res.set("Cache-Control", "no-store");
+      res.json(
+        await service.refreshDiscordChannels(
+          endpointId(req),
+          connectionRequestContext(req),
+        ),
+      );
+    },
+  );
+
+  router.post(
+    "/chat-endpoints/:endpointId/discord/avatar",
+    managementGuard(
+      "connections:configure",
+      "POST /chat-endpoints/:endpointId/discord/avatar",
+    ),
+    validate(noFieldsBodySchema),
+    async (req, res) => {
+      if (!(await assertEndpointManagementAccess(req, res))) return;
+      res.set("Cache-Control", "no-store");
+      res.json(
+        await service.syncDiscordBotAvatar(
+          endpointId(req),
+          actorUserId(req),
+          connectionRequestContext(req),
+        ),
+      );
+    },
+  );
+
+  router.get(
+    "/chat-endpoints/:endpointId/discord/avatar.png",
+    managementGuard(
+      "connections:read",
+      "GET /chat-endpoints/:endpointId/discord/avatar.png",
+    ),
+    async (req, res) => {
+      if (!(await assertEndpointManagementAccess(req, res))) return;
+      const rendered = await service.renderDiscordAvatarForEndpoint(
+        endpointId(req),
+        connectionRequestContext(req),
+      );
+      res.set("Cache-Control", "no-store");
+      res.set("Content-Type", "image/png");
+      res.set(
+        "Content-Disposition",
+        `attachment; filename="${rendered.filename.replace(/"/g, "")}"`,
+      );
+      res.set("X-Content-Type-Options", "nosniff");
+      res.status(200).send(rendered.png);
+    },
+  );
+
   router.post("/chat-endpoints/:endpointId/finish", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/finish"), async (req, res) => {
     if (!(await assertEndpointManagementAccess(req, res))) return;
     const userId = actorUserId(req);

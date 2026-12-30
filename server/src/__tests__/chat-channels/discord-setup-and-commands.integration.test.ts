@@ -117,9 +117,19 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
       providerAccountLabel: "Clawd",
       botExternalId: applicationId,
       botUsername: "maya",
+      allowUnlinkedPeople: false,
+      requireAtMention: true,
       status: "verifying",
-      setup: { step: "test" },
+      setup: {
+        step: "test",
+        botTokenConfigured: true,
+      },
     });
+    await service.update(
+      endpoint.id,
+      { allowUnlinkedPeople: true },
+      "owner-user",
+    );
     await expect(service.listResources(endpoint.id)).resolves.toEqual([
       expect.objectContaining({
         providerResourceId: "333333333333333333",
@@ -182,6 +192,12 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
         userId: "444444444444444444",
       });
     };
+    const configuredResources = await service.listResources(endpoint.id);
+    await service.replaceResources(
+      endpoint.id,
+      configuredResources.map((r) => ({ id: r.id, enabled: true })),
+      "owner-user",
+    );
     await expect(admission("555555555555555551")).resolves.toBe(false);
     const [admittedRoot] = await db
       .select()
@@ -803,6 +819,19 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
         },
         "owner-user",
       );
+      await context.service.update(
+        endpoint.id,
+        { allowUnlinkedPeople: true },
+        "owner-user",
+      );
+      const discoveredResources = await context.service.listResources(endpoint.id);
+      if (discoveredResources.length > 0) {
+        await context.service.replaceResources(
+          endpoint.id,
+          discoveredResources.map((r) => ({ id: r.id, enabled: true })),
+          "owner-user",
+        );
+      }
       const initialCallbacks = context.runtime.configurations.get(
         endpoint.id,
       )!.callbacks;
@@ -1003,8 +1032,14 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
           let priorRegistration = registration.payload.registration;
           if (legacyCopy) {
             const prior = structuredClone(remoteCommands[0]!);
-            (prior.options as Array<{ description: string }>)[2]!.description =
-              "Close the current Paperclip task";
+            prior.options = (
+              prior.options as Array<{ name: string; description: string }>
+            ).filter((option) => option.name !== "connect");
+            const closeOption = (
+              prior.options as Array<{ name: string; description: string }>
+            ).find((option) => option.name === "close");
+            if (!closeOption) throw new Error("Expected close subcommand");
+            closeOption.description = "Close the current Paperclip task";
             remoteCommands[0] = prior;
             const {
               id: _id,
@@ -2827,6 +2862,254 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
           await f.close();
         }
       }
+    });
+
+    it("enforces Discord safe defaults, syncs bot avatar non-blockingly, links via /paperclip connect, and finishes setup without a test message", async () => {
+      const fixture = await seedCompany();
+      const applicationId = uniqueDiscordApplicationId();
+      const guildId = "1457808928258658549";
+      const avatarPatchBodies: Array<Record<string, unknown>> = [];
+      let failAvatarPatch = true;
+      const commandId = "888888888888888888";
+      let registeredCommands: Array<Record<string, unknown>> = [];
+
+      let includeSecondChannel = false;
+      const providerFetch = vi.fn(
+        async (input: string | URL | Request, init?: RequestInit) => {
+          const url = new URL(String(input));
+          const method = init?.method ?? "GET";
+          if (
+            includeSecondChannel &&
+            method === "GET" &&
+            url.pathname === `/api/v10/guilds/${guildId}/channels`
+          ) {
+            return new Response(
+              JSON.stringify([
+                { id: "333333333333333333", name: "engineering", type: 0, permission_overwrites: [] },
+                { id: "333333333333333334", name: "design", type: 0, permission_overwrites: [] },
+              ]),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (url.pathname === `/api/v10/applications/${applicationId}/commands`) {
+            if (method === "GET") {
+              return new Response(JSON.stringify(registeredCommands), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            if (method === "POST") {
+              const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+              const createdCmd = {
+                ...body,
+                id: commandId,
+                application_id: applicationId,
+                version: "999999999999999999",
+              };
+              registeredCommands = [createdCmd];
+              return new Response(JSON.stringify(createdCmd), {
+                status: 201,
+                headers: { "content-type": "application/json" },
+              });
+            }
+          }
+          if (url.pathname === "/api/v10/users/@me" && method === "PATCH") {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+            avatarPatchBodies.push(parsed);
+            if (failAvatarPatch) {
+              return new Response(JSON.stringify({ message: "rate limited" }), {
+                status: 429,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return new Response(
+              JSON.stringify({
+                id: applicationId,
+                username: "maya",
+                global_name: "Maya",
+                bot: true,
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return fakeDiscordFetch(applicationId, guildId)(input);
+        },
+      ) as unknown as typeof globalThis.fetch;
+
+      const { runtime, service } = createService(new FakeChatSdkRuntime(), providerFetch, {
+        publicBaseUrl: "https://paperclip.example.test",
+      });
+
+      const created = await service.create(
+        fixture.companyId,
+        { provider: "discord", assignedAgentId: fixture.assignedAgentId },
+        "owner-user",
+      );
+      expect(created.allowUnlinkedPeople).toBe(false);
+      expect(created.requireAtMention).toBe(true);
+
+      const configured = await service.configure(
+        created.id,
+        {
+          action: "configure",
+          credentials: {
+            applicationId,
+            botToken: "discord-secret",
+            guildId,
+          },
+        },
+        "owner-user",
+      );
+      expect(configured.status).toBe("verifying");
+      expect(configured.setup?.botTokenConfigured).toBe(true);
+      expect(avatarPatchBodies).toHaveLength(1);
+      expect(String(avatarPatchBodies[0]?.avatar)).toMatch(/^data:image\/png;base64,/);
+      expect(configured.setup?.avatarSyncedAt ?? null).toBeNull();
+
+      // Re-sync succeeds once Discord stops rate-limiting and persists avatarSyncedAt.
+      failAvatarPatch = false;
+      const synced = await service.syncDiscordBotAvatar(created.id, "owner-user");
+      expect(synced.setup?.avatarSyncedAt).toEqual(expect.any(String));
+      expect(avatarPatchBodies).toHaveLength(2);
+
+      // Refreshing Discord channels re-queries Discord and discovers newly accessible channels (disabled by default).
+      includeSecondChannel = true;
+      const refreshedResources = await service.refreshDiscordChannels(created.id);
+      const newlyDiscovered = refreshedResources.find(
+        (r) => r.providerResourceId === "333333333333333334",
+      );
+      expect(newlyDiscovered).toMatchObject({
+        label: "#design",
+        enabled: false,
+        availability: "available",
+      });
+
+      // Render 512x512 PNG avatar for download.
+      const rendered = await service.renderDiscordAvatarForEndpoint(created.id);
+      expect(rendered.filename).toMatch(/\.png$/);
+      expect(rendered.png.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+
+      // Communication instructions are editable for Discord.
+      const updated = await service.update(
+        created.id,
+        { communicationInstructions: "Use short Discord bullet lists." },
+        "owner-user",
+      );
+      expect(updated.communicationInstructions).toBe("Use short Discord bullet lists.");
+
+      // Finish setup requires a linked identity while allowUnlinkedPeople is false.
+      await expect(
+        service.finishSlackSetup(created.id, "owner-user"),
+      ).rejects.toThrow(/Connect your Discord account/i);
+
+      // /paperclip connect works while verifying, without enabled channels or pre-linked user.
+      await service.reconcileProviderRuntimes();
+      await recoverDiscordCommands(service);
+
+      const connectEvent = {
+        endpointId: created.id,
+        provider: "discord",
+        transport: "discord_gateway",
+        event: {
+          command: "/paperclip connect",
+          text: "",
+          channelId: `discord:${guildId}:333333333333333333`,
+          channel: {
+            id: `discord:${guildId}:333333333333333333`,
+          },
+          user: {
+            userId: "444444444444444444",
+            userName: "dotta",
+            fullName: "Dotta",
+            isBot: false,
+            isMe: false,
+          },
+          raw: {
+            id: "777777777777777777",
+            application_id: applicationId,
+            type: 2,
+            version: 1,
+            channel_id: "333333333333333333",
+            channel: { id: "333333333333333333", type: 0 },
+            guild_id: guildId,
+            context: 0,
+            authorizing_integration_owners: { "0": guildId },
+            data: {
+              id: commandId,
+              type: 1,
+              name: "paperclip",
+              options: [{ type: 1, name: "connect" }],
+            },
+            user: {
+              id: "444444444444444444",
+              username: "dotta",
+              global_name: "Dotta",
+              bot: false,
+            },
+          },
+        },
+      };
+      const callbacks = runtime.configurations.get(created.id)?.callbacks;
+      expect(callbacks?.onSlashCommand).toBeDefined();
+      const reply = (await callbacks!.onSlashCommand!(
+        connectEvent as never,
+      )) as unknown as { kind: string; content?: string };
+
+      expect(reply).toMatchObject({
+        kind: "accepted",
+        content: expect.stringContaining("chat-identity/confirm?token="),
+      });
+
+      // No conversation or wakeup created by /paperclip connect.
+      await expect(service.listConversations(created.id)).resolves.toHaveLength(0);
+
+      // Principal appears in listPrincipals and can be linked via confirmation token.
+      const principals = await service.listPrincipals(created.id);
+      const discovered = principals.find((p) => p.externalDetail === "@dotta" || p.externalLabel === "Dotta");
+      expect(discovered).toBeDefined();
+      const replyText = reply.kind === "accepted" ? (reply.content ?? "") : "";
+      const tokenMatch = replyText.match(/token=([A-Za-z0-9._-]+)/);
+      expect(tokenMatch?.[1]).toBeTruthy();
+      await service.confirmIdentityLink(tokenMatch![1]!, "owner-user", null);
+
+      // Even after linking, a root @mention in a disabled channel while verifying
+      // must be rejected and must never auto-enable the channel.
+      const resourcesBeforeMention = await service.listResources(created.id);
+      const disabledChannel = resourcesBeforeMention.find(
+        (r) => r.type === "channel" && !r.enabled,
+      );
+      expect(disabledChannel).toBeDefined();
+      const rootThreadId = `discord:${guildId}:${disabledChannel!.providerResourceId}:888888888888888888`;
+      const admittedDisabled = await callbacks!.onDiscordRootMentionAdmission!({
+        endpointId: created.id,
+        guildId,
+        channelId: disabledChannel!.providerResourceId,
+        messageId: "888888888888888888",
+        message: {
+          ...makeMessage({
+            id: "888888888888888888",
+            text: "@maya should not activate disabled channel",
+            mentioned: true,
+            userId: "444444444444444444",
+          }),
+          threadId: rootThreadId,
+        } as Message,
+        threadId: rootThreadId,
+        userId: "444444444444444444",
+      });
+      expect(admittedDisabled).toBe(false);
+      const resourcesAfterMention = await service.listResources(created.id);
+      expect(
+        resourcesAfterMention.find(
+          (r) => r.providerResourceId === disabledChannel!.providerResourceId,
+        )?.enabled,
+      ).toBe(false);
+
+      // Now finish setup succeeds without sending a test message!
+      const finished = await service.finishSlackSetup(created.id, "owner-user");
+      expect(finished.status).toBe("active");
+      expect(finished.setup?.step).toBe("complete");
+      await service.shutdown();
     });
   });
 });
