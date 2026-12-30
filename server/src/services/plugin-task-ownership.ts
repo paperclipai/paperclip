@@ -601,34 +601,84 @@ export function buildRunnerTaskIdentityMetadata(
   return fields as RunnerTaskIdentityRecord;
 }
 
+type WarmSyncedLeaseIdentityProof = {
+  dispose: () => void;
+  signal: AbortSignal;
+  isActive?: () => boolean;
+};
+
 const MAX_WARM_SYNCED_LEASE_IDENTITIES = 256;
-const WARM_SYNCED_LEASE_IDENTITY_TTL_MS = 30_000;
-const warmSyncedLeaseIdentitiesByDb = new WeakMap<Db, Map<string, number>>();
+const warmSyncedLeaseIdentitiesByDb = new WeakMap<Db, Map<string, WarmSyncedLeaseIdentityProof>>();
 
 function warmSyncedLeaseIdentityKey(
   binding: { companyId: string; leaseId: string; runId: string; taskId: string },
   runnerTaskIdentity: Record<string, unknown>,
 ): string {
-  return `${binding.companyId}:${binding.leaseId}:${binding.runId}:${binding.taskId}:${JSON.stringify(runnerTaskIdentity)}`;
+  const canonical = JSON.stringify({
+    runnerId: runnerTaskIdentity.runnerId,
+    leaseId: runnerTaskIdentity.leaseId,
+    runId: runnerTaskIdentity.runId,
+    sessionId: runnerTaskIdentity.sessionId,
+    turnId: runnerTaskIdentity.turnId,
+    itemId: runnerTaskIdentity.itemId,
+  });
+  return `${binding.companyId}:${binding.leaseId}:${binding.runId}:${binding.taskId}:${canonical}`;
 }
 
+/**
+ * Records a single-use, operation-scoped proof immediately after a post-RPC
+ * `environment_leases` update has verified active non-retiring lease ownership
+ * and persisted `runnerTaskIdentity`. Bound strictly to the active startup
+ * operation (`signal` + `onFinish` lifecycle) with no time-based TTL, and
+ * revoked immediately when the startup context finishes/aborts or any lease
+ * retirement/cleanup writer clears the lease.
+ */
 export function noteWarmPreparedLeaseIdentitySynced(
   db: Db,
   binding: { companyId: string; leaseId: string; runId: string; taskId: string },
   runnerTaskIdentity: Record<string, unknown>,
+  scope: {
+    signal: AbortSignal;
+    isActive?: () => boolean;
+    onFinish?: (listener: () => void) => () => void;
+  },
 ): void {
+  if (scope.signal.aborted || (scope.isActive && !scope.isActive())) return;
   let entries = warmSyncedLeaseIdentitiesByDb.get(db);
   if (!entries) {
     entries = new Map();
     warmSyncedLeaseIdentitiesByDb.set(db, entries);
   }
   const key = warmSyncedLeaseIdentityKey(binding, runnerTaskIdentity);
-  if (entries.has(key)) entries.delete(key);
-  else if (entries.size >= MAX_WARM_SYNCED_LEASE_IDENTITIES) {
-    const oldest = entries.keys().next().value;
-    if (oldest !== undefined) entries.delete(oldest);
+  const existing = entries.get(key);
+  if (existing) {
+    existing.dispose();
+    entries.delete(key);
+  } else if (entries.size >= MAX_WARM_SYNCED_LEASE_IDENTITIES) {
+    const oldestKey = entries.keys().next().value;
+    if (oldestKey !== undefined) {
+      entries.get(oldestKey)?.dispose();
+      entries.delete(oldestKey);
+    }
   }
-  entries.set(key, Date.now());
+  let proof!: WarmSyncedLeaseIdentityProof;
+  const revoke = () => {
+    if (entries?.get(key) === proof) {
+      proof.dispose();
+      entries.delete(key);
+    }
+  };
+  scope.signal.addEventListener("abort", revoke, { once: true });
+  const removeFinish = scope.onFinish ? scope.onFinish(revoke) : () => {};
+  proof = {
+    signal: scope.signal,
+    isActive: scope.isActive,
+    dispose: () => {
+      scope.signal.removeEventListener("abort", revoke);
+      removeFinish();
+    },
+  };
+  entries.set(key, proof);
 }
 
 export function clearWarmPreparedLeaseIdentitySynced(
@@ -638,8 +688,11 @@ export function clearWarmPreparedLeaseIdentitySynced(
   const entries = warmSyncedLeaseIdentitiesByDb.get(db);
   if (!entries) return;
   const prefix = `${binding.companyId}:${binding.leaseId}:`;
-  for (const key of entries.keys()) {
-    if (key.startsWith(prefix)) entries.delete(key);
+  for (const [key, proof] of entries.entries()) {
+    if (key.startsWith(prefix)) {
+      proof.dispose();
+      entries.delete(key);
+    }
   }
 }
 
@@ -651,10 +704,11 @@ function takeWarmPreparedLeaseIdentitySynced(
   const entries = warmSyncedLeaseIdentitiesByDb.get(db);
   if (!entries) return false;
   const key = warmSyncedLeaseIdentityKey(binding, runnerTaskIdentity);
-  const recordedAt = entries.get(key);
-  if (recordedAt === undefined) return false;
+  const proof = entries.get(key);
+  if (!proof) return false;
+  proof.dispose();
   entries.delete(key);
-  return Date.now() - recordedAt < WARM_SYNCED_LEASE_IDENTITY_TTL_MS;
+  return !proof.signal.aborted && (!proof.isActive || proof.isActive());
 }
 
 /**

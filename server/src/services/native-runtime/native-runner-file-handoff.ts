@@ -994,12 +994,80 @@ export async function steeredCommentAttachments(
   return byComment;
 }
 
+type NativeRunnerWakeAttachmentSelection = {
+  readonly id: string;
+  readonly commentId: string | null;
+};
+
+const prefetchedWakeAttachmentSelectionsByDb = new WeakMap<
+  Db,
+  Map<string, Promise<Array<NativeRunnerWakeAttachmentSelection>>>
+>();
+
+function prefetchedWakeAttachmentKey(binding: {
+  companyId: string;
+  issueId: string;
+  runId: string;
+  agentId: string;
+}): string {
+  return `${binding.companyId}:${binding.issueId}:${binding.runId}:${binding.agentId}`;
+}
+
+export function prefetchNativeRunnerWakeAttachmentSelections(input: {
+  db: Db;
+  binding: Pick<NativeRunnerFileHandoffBinding, "companyId" | "issueId" | "runId" | "agentId">;
+}): Promise<void> {
+  let byRun = prefetchedWakeAttachmentSelectionsByDb.get(input.db);
+  if (!byRun) {
+    byRun = new Map();
+    prefetchedWakeAttachmentSelectionsByDb.set(input.db, byRun);
+  }
+  const key = prefetchedWakeAttachmentKey(input.binding);
+  const inflight = queryNativeRunnerWakeAttachmentSelections({
+    db: input.db,
+    binding: input.binding,
+    requireRunning: false,
+  });
+  byRun.set(key, inflight);
+  return inflight.then(
+    () => undefined,
+    () => {
+      if (byRun?.get(key) === inflight) byRun.delete(key);
+    },
+  );
+}
+
+export function clearPrefetchedNativeRunnerWakeAttachmentSelections(
+  db: Db,
+  binding: Pick<NativeRunnerFileHandoffBinding, "companyId" | "issueId" | "runId" | "agentId">,
+): void {
+  prefetchedWakeAttachmentSelectionsByDb.get(db)?.delete(prefetchedWakeAttachmentKey(binding));
+}
+
 export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   db: Db;
   binding: Pick<NativeRunnerFileHandoffBinding, "companyId" | "issueId" | "runId" | "agentId">;
   requireRunning?: boolean;
   steeredCommentId?: string;
 }) {
+  if (!input.steeredCommentId && !input.requireRunning) {
+    const byRun = prefetchedWakeAttachmentSelectionsByDb.get(input.db);
+    const key = prefetchedWakeAttachmentKey(input.binding);
+    const prefetched = byRun?.get(key);
+    if (prefetched) {
+      byRun!.delete(key);
+      return prefetched;
+    }
+  }
+  return queryNativeRunnerWakeAttachmentSelections(input);
+}
+
+async function queryNativeRunnerWakeAttachmentSelections(input: {
+  db: Db;
+  binding: Pick<NativeRunnerFileHandoffBinding, "companyId" | "issueId" | "runId" | "agentId">;
+  requireRunning?: boolean;
+  steeredCommentId?: string;
+}): Promise<Array<NativeRunnerWakeAttachmentSelection>> {
   const { steeredCommentId } = input;
   const [run] = await input.db
     .select({

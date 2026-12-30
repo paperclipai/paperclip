@@ -50,6 +50,12 @@ export interface CheckpointControlPlaneSessionOptions {
    * must settle without committing a new snapshot.
    */
   signal: AbortSignal;
+  /**
+   * When overlapping the pre-turn checkpoint with `onSession` cancellation
+   * authority verification on a live warm session, require the persisted run
+   * row to be `running` with no pending/acknowledged cancellation markers.
+   */
+  requireRunningWithoutPendingCancellation?: boolean;
 }
 
 export interface ReplayControlPlaneEventsInput {
@@ -104,6 +110,12 @@ export interface ControlPlanePort {
    * run in parallel with warm provider attachment before `openRun` is called.
    */
   prefetchRunAdmission?(): Promise<void>;
+  /**
+   * Optional single-operation pre-resolution of wake attachment selections
+   * during warm provider attachment, before `prepareWakeAttachmentPrompt` runs.
+   */
+  prefetchWakeAttachments?(): Promise<void>;
+  clearPrefetchedWakeAttachments?(): void;
   normalizeReplayPayload?(payload: PrpEvent["payload"]): PrpEvent["payload"];
   openRun(input: OpenControlPlaneRunInput): Promise<void>;
   loadSessionCheckpoint?(): Promise<PersistedNativeSession | null>;

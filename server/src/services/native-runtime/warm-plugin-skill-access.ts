@@ -5,7 +5,7 @@ import { skillAccessService } from "../skill-access.js";
 import { skillPackageRuntime } from "../skill-package-runtime.js";
 import { skillPackageStore, type StoredSkillVersion } from "../skill-package-store.js";
 import { runtimeAssetManifest } from "../skill-runtime-receipt.js";
-import { prepareRuntimeContextSource } from "./runtime-context.js";
+import { installSkillVersion } from "./runtime-context.js";
 import { authorizedSkillPackage, type AuthorizedSkillPackage } from "./remote-skill-delivery.js";
 
 export interface PrefetchedPluginAssetRun {
@@ -83,13 +83,7 @@ export async function verifyCachedOfferSkillAccessFast(
       files: async () =>
         runtimeAssetManifest(await skillPackageRuntime(db).prepare(version), skill.bundle).manifestFiles,
       recover: async () => {
-        packages.clear();
-        const fallback = await prepareRuntimeContextSource(db, binding, context, {
-          deferUntilStaged: false,
-          remoteLaunch: true,
-        });
-        const recovered = await fallback.forStaging(packages);
-        selected.bundle = recovered.skills[index]!.bundle;
+        selected.bundle = await installSkillVersion(db, version, skill.bundle);
       },
     });
     skills.push(selected);

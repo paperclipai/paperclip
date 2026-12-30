@@ -282,15 +282,13 @@ const support = await getEmbeddedPostgresTestSupport();
     // First settled write discovers the cleared lease and falls back cleanly.
     await f.write(f.checkpoint(new Map([["cmd:snap1", "{\"type\":\"session.snapshot\"}"]]), false));
     // Subsequent settled writes (including header changes!) skip routine pre-flights and run
-    // only BEGIN + lockNativeRunnerCheckpointOwner + 1 post-lock check+INSERT + COMMIT.
+    // in 1 atomic NOWAIT CTE statement when uncontended (falling back to the multi-statement
+    // transaction on lock contention so post-lock snapshots observe concurrent transfers).
     const statements = await sentStatements(() =>
       f.write(f.checkpoint(new Map([["header", "{\"v\":2}"], ["cmd:snap1b", "{\"type\":\"session.snapshot\"}"]]), false)),
     );
-    expect(statements).toHaveLength(4);
-    expect(statements[0]).toMatch(/^begin/i);
-    expect(statements[1]).toMatch(/pg_current_xact_id\(\)/);
-    expect(statements[2]).toMatch(/^with admitted as .* insert into "native_runner_checkpoints"/);
-    expect(statements[3]).toMatch(/^commit/i);
+    expect(statements).toHaveLength(1);
+    expect(statements[0]).toMatch(/pg_advisory_xact_lock[\s\S]*insert into "native_runner_checkpoints"/i);
     expect(await parts(f.runId)).toEqual(["cmd:snap1", "cmd:snap1b", "cursor", "header"]);
 
     // Fail-closed: new work command on a settled run must be refused.

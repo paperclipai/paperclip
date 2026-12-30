@@ -52,6 +52,10 @@ import {
   replayPersistedPrpEvents,
 } from "./paperclip-control-plane-completion.js";
 import { tryFastCheckpointNativeSession } from "./paperclip-control-plane-checkpoint-fast.js";
+import {
+  clearPrefetchedNativeRunnerWakeAttachmentSelections,
+  prefetchNativeRunnerWakeAttachmentSelections,
+} from "./native-runner-file-handoff.js";
 
 export interface PaperclipControlPlaneBinding {
   companyId: string;
@@ -330,6 +334,17 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     await this.#verifyPersistedBinding();
   }
 
+  async prefetchWakeAttachments(): Promise<void> {
+    await prefetchNativeRunnerWakeAttachmentSelections({
+      db: this.#db,
+      binding: this.#binding,
+    });
+  }
+
+  clearPrefetchedWakeAttachments(): void {
+    clearPrefetchedNativeRunnerWakeAttachmentSelections(this.#db, this.#binding);
+  }
+
   async loadSessionCheckpoint(): Promise<PersistedNativeSession | null> {
     const run = await this.#db.select().from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, this.#binding.runId))
@@ -358,7 +373,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     return redactRunnerApiPayloads(this.#identityRedactor.redact(payload));
   }
 
-  async checkpointSession(snapshot: PersistedNativeSession, options?: { signal: AbortSignal }): Promise<void> {
+  async checkpointSession(
+    snapshot: PersistedNativeSession,
+    options?: { signal: AbortSignal; requireRunningWithoutPendingCancellation?: boolean },
+  ): Promise<void> {
     this.#assertActive(options);
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
@@ -405,10 +423,11 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         conversationAgentId: issues.conversationAgentId, conversationSessionGeneration: issues.conversationSessionGeneration,
       }).from(issues).where(and(eq(issues.id, this.#binding.issueId), eq(issues.companyId, this.#binding.companyId),
         ownerLock ? sql`exists (select 1 from ${ownerLock})` : undefined)).for("no key update")) : null;
+      const checkCancellation = Boolean(publication || options?.requireRunningWithoutPendingCancellation);
       const lockedRun = tx.$with("snapshot_run").as(tx.select({
         id: heartbeatRuns.id, status: heartbeatRuns.status,
         contextSnapshot: (publication ? sql<Record<string, unknown>>`jsonb_build_object('conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration')` : sql<null>`null`).as("publication_context"),
-        resultJson: (publication ? sql<Record<string, unknown>>`jsonb_build_object('nativeCancellation', ${heartbeatRuns.resultJson}->'nativeCancellation',
+        resultJson: (checkCancellation ? sql<Record<string, unknown>>`jsonb_build_object('nativeCancellation', ${heartbeatRuns.resultJson}->'nativeCancellation',
           'cancellation', ${heartbeatRuns.resultJson}->'cancellation', 'startupCancellation', ${heartbeatRuns.resultJson}->'startupCancellation')` : sql<null>`null`).as("publication_cancellation"),
         contentDeletedAt: sql<string | null>`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER}`.as("content_deleted_at"),
         startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt,
@@ -456,6 +475,17 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       if (owner && !selected) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
       if (!run || !this.#matchesPersistedBinding(run)) {
         throw new Error("native_session_checkpoint_binding_mismatch");
+      }
+      if (options?.requireRunningWithoutPendingCancellation) {
+        const cancellation = record(record(run.resultJson).nativeCancellation);
+        if (
+          run.status !== "running" ||
+          record(run.resultJson).startupCancellation != null ||
+          record(run.resultJson).cancellation != null ||
+          (cancellation.scope === "run" && ["pending", "acknowledged"].includes(String(cancellation.dispatchState)))
+        ) {
+          throw new Error("native_open_run_not_authorized");
+        }
       }
       // The run row lock may have waited beyond our lease. Generation cannot
       // change while we hold the coordinator, but wall-clock expiry still can.
@@ -843,6 +873,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   }
 
   async completeRun(value: NativeRunResult | CompleteControlPlaneRunInput, options?: { signal: AbortSignal }): Promise<void> {
+    clearPrefetchedNativeRunnerWakeAttachmentSelections(this.#db, this.#binding);
     this.#assertActive(options);
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);

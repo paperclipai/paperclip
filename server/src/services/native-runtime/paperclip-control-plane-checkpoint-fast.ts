@@ -8,11 +8,25 @@ import {
   createNativeControllerRecovery,
   type NativeControllerCompatibility,
 } from "./native-controller-recovery.js";
-import type { NativeRunnerCheckpointOwner } from "./native-runner-checkpoint.js";
+import {
+  getInFlightNativeRunnerCheckpointWrite,
+  type NativeRunnerCheckpointOwner,
+} from "./native-runner-checkpoint.js";
 import { readLocalWrittenUpgradeHeader } from "./native-runner-checkpoint-upgrade-header.js";
 import type { PaperclipControlPlaneBinding } from "./paperclip-control-plane-port.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isPostgresLockNotAvailable(error: unknown): boolean {
+  const seen = new Set<object>();
+  let current: unknown = error;
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    if ((current as { code?: unknown }).code === "55P03") return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
 
 const FAST_OWNED_PRE_RESULT_SESSION_CHECKPOINT_SQL = `
   with locked_owner as (
@@ -25,7 +39,7 @@ const FAST_OWNED_PRE_RESULT_SESSION_CHECKPOINT_SQL = `
       and controller_generation = $5::integer
       and lease_owner = $6::text
       and lease_owner is not null
-    for update
+    for update nowait
   ), locked_run as (
     select id
     from heartbeat_runs
@@ -37,14 +51,18 @@ const FAST_OWNED_PRE_RESULT_SESSION_CHECKPOINT_SQL = `
       and id = $3::uuid
       and company_id = $1::uuid
       and agent_id = $7::uuid
+      and status = 'running'
       and runtime_mode = 'native'
       and native_issue_id = $2::uuid
       and native_session_id = $8::uuid
       and runner_instance_id = $9::uuid
       and completion_contract_id = $10::uuid
       and completion_contract_sha256 = $11::text
-      and (runner_profile_json ->> $12::text) is null
-    for update
+      and (result_json ->> $12::text) is null
+      and (result_json -> 'nativeCancellation') is null
+      and (result_json -> 'cancellation') is null
+      and (result_json -> 'startupCancellation') is null
+    for update nowait
   ), checkpoint_header as (
     select material
     from native_runner_checkpoints
@@ -53,6 +71,7 @@ const FAST_OWNED_PRE_RESULT_SESSION_CHECKPOINT_SQL = `
       and company_id = $1::uuid
       and issue_id = $2::uuid
       and part = 'header'
+    for share nowait
   ), admitted as (
     select ((select count(*) from checkpoint_header) = 1) as has_header
     from locked_run
@@ -140,6 +159,12 @@ export async function tryFastCheckpointNativeSession(input: {
   ) {
     return false;
   }
+  const inFlightCheckpoint = getInFlightNativeRunnerCheckpointWrite(binding.runId);
+  if (inFlightCheckpoint) {
+    assertActive();
+    await inFlightCheckpoint;
+  }
+  assertActive();
   const localHeader = readLocalWrittenUpgradeHeader(binding);
   if (
     localHeader !== null &&
@@ -148,8 +173,6 @@ export async function tryFastCheckpointNativeSession(input: {
   ) {
     return false;
   }
-
-  assertActive();
   const nowIso = new Date().toISOString();
   const sessionIdAfter = snapshot.providerSessionId ?? snapshot.sessionId;
   const clonedSnapshot = structuredClone(snapshot) as unknown as Record<string, unknown>;
@@ -165,29 +188,35 @@ export async function tryFastCheckpointNativeSession(input: {
     sessionCheckpoint: clonedSnapshot,
     nativeControllerRecovery: createNativeControllerRecovery(snapshot, compatibility, null),
   });
-  const rows = await executeUnsafeSql<{ id: string }>(
-    unsafeClient,
-    FAST_OWNED_PRE_RESULT_SESSION_CHECKPOINT_SQL,
-    [
-      binding.companyId,
-      binding.issueId,
-      binding.runId,
-      owner.bootId,
-      owner.generation,
-      owner.leaseOwner,
-      binding.agentId,
-      binding.sessionId,
-      binding.sourceInstanceId,
-      binding.completionContractId,
-      binding.completionContractSha256,
-      RUN_CONTENT_DELETED_MARKER,
-      localHeader?.headerCiphertext ?? null,
-      patchWithHeaderJson,
-      patchWithoutHeaderJson,
-      sessionIdAfter,
-      nowIso,
-    ],
-  );
+  let rows: Array<{ id: string }>;
+  try {
+    rows = await executeUnsafeSql<{ id: string }>(
+      unsafeClient,
+      FAST_OWNED_PRE_RESULT_SESSION_CHECKPOINT_SQL,
+      [
+        binding.companyId,
+        binding.issueId,
+        binding.runId,
+        owner.bootId,
+        owner.generation,
+        owner.leaseOwner,
+        binding.agentId,
+        binding.sessionId,
+        binding.sourceInstanceId,
+        binding.completionContractId,
+        binding.completionContractSha256,
+        RUN_CONTENT_DELETED_MARKER,
+        localHeader?.headerCiphertext ?? null,
+        patchWithHeaderJson,
+        patchWithoutHeaderJson,
+        sessionIdAfter,
+        nowIso,
+      ],
+    );
+  } catch (error) {
+    if (isPostgresLockNotAvailable(error)) return false;
+    throw error;
+  }
   if (rows.length !== 1) return false;
   assertActive();
   return true;

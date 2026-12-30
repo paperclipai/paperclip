@@ -472,6 +472,12 @@ export {
   type NativeRunnerUpgradeHeaderRead,
 };
 
+const inFlightCheckpointWritesByRunId = new Map<string, Promise<void>>();
+
+export function getInFlightNativeRunnerCheckpointWrite(runId: string): Promise<void> | undefined {
+  return inFlightCheckpointWritesByRunId.get(runId);
+}
+
 export function nativeRunnerCheckpointWriter(
   db: Db,
   owner: NativeRunnerCheckpointOwner,
@@ -479,7 +485,7 @@ export function nativeRunnerCheckpointWriter(
   const persistenceDb = checkpointDb(db);
   let previousWork = new Set<string>();
   let leaseExpiredOrSettled = false;
-  return async (checkpoint: DurablePrpCheckpoint): Promise<void> => {
+  const runWrite = async (checkpoint: DurablePrpCheckpoint): Promise<void> => {
     if (checkpoint.runId !== owner.runId) throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
     const changed = await encryptParts(owner, checkpoint.changedRecords);
     const hasNewWork = checkpoint.workCommandIds.some(id => !previousWork.has(id));
@@ -613,6 +619,17 @@ export function nativeRunnerCheckpointWriter(
     });
     previousWork = new Set(checkpoint.workCommandIds);
     recordLocalUpgradeHeader(owner, checkpoint, changed);
+  };
+  return (checkpoint: DurablePrpCheckpoint): Promise<void> => {
+    const p = runWrite(checkpoint);
+    const tracked = p.then(() => undefined, () => undefined);
+    inFlightCheckpointWritesByRunId.set(owner.runId, tracked);
+    void tracked.finally(() => {
+      if (inFlightCheckpointWritesByRunId.get(owner.runId) === tracked) {
+        inFlightCheckpointWritesByRunId.delete(owner.runId);
+      }
+    });
+    return p;
   };
 }
 

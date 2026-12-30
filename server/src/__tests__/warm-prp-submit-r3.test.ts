@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
@@ -38,6 +38,7 @@ import {
 import { companySkillService } from "../services/company-skills.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import {
+  clearWarmPreparedLeaseIdentitySynced,
   noteWarmPreparedLeaseIdentitySynced,
   syncAttachedPluginTaskLeaseIdentity,
 } from "../services/plugin-task-ownership.js";
@@ -845,6 +846,7 @@ describeEmbedded("Round-3 warm PRP prepare & pre-submit fast paths (zero synthet
       turnId: "turn-1",
       itemId: "item-1",
     };
+    const activeScope = new AbortController();
     noteWarmPreparedLeaseIdentitySynced(
       db as Db,
       { companyId: f.companyId, leaseId, runId: f.runId, taskId: "task-r3-1" },
@@ -856,6 +858,7 @@ describeEmbedded("Round-3 warm PRP prepare & pre-submit fast paths (zero synthet
         turnId: "turn-1",
         itemId: "item-1",
       },
+      { signal: activeScope.signal },
     );
     const beforeSync = primaryMeter.read();
     await syncAttachedPluginTaskLeaseIdentity(
@@ -866,5 +869,94 @@ describeEmbedded("Round-3 warm PRP prepare & pre-submit fast paths (zero synthet
     const afterSync = primaryMeter.read();
     expect(afterSync.statements - beforeSync.statements).toBe(0);
     expect(afterSync.waits - beforeSync.waits).toBe(0);
+
+    // Proof is operation-scoped: aborting the signal or clearing on retirement prevents skipping lease checks.
+    const abortController = new AbortController();
+    noteWarmPreparedLeaseIdentitySynced(
+      db as Db,
+      { companyId: f.companyId, leaseId, runId: f.runId, taskId: "task-r3-1" },
+      { runnerId: f.runnerId, leaseId, runId: f.runId, sessionId: f.sessionId, turnId: "turn-1", itemId: "item-1" },
+      { signal: abortController.signal },
+    );
+    abortController.abort(new Error("lease_retiring"));
+    await expect(
+      syncAttachedPluginTaskLeaseIdentity(
+        db as Db,
+        { companyId: f.companyId, leaseId, runId: f.runId, taskId: "task-r3-1" },
+        identity,
+      ),
+    ).rejects.toThrow();
+
+    const retireScope = new AbortController();
+    noteWarmPreparedLeaseIdentitySynced(
+      db as Db,
+      { companyId: f.companyId, leaseId, runId: f.runId, taskId: "task-r3-1" },
+      { runnerId: f.runnerId, leaseId, runId: f.runId, sessionId: f.sessionId, turnId: "turn-1", itemId: "item-1" },
+      { signal: retireScope.signal },
+    );
+    clearWarmPreparedLeaseIdentitySynced(db as Db, { companyId: f.companyId, leaseId });
+    await expect(
+      syncAttachedPluginTaskLeaseIdentity(
+        db as Db,
+        { companyId: f.companyId, leaseId, runId: f.runId, taskId: "task-r3-1" },
+        identity,
+      ),
+    ).rejects.toThrow();
   });
+
+  it.each(["detach", "abort"] as const)(
+    "revokes an in-flight non-mock nativeRecovery pre-result checkpoint during a heartbeat_runs lock wait on %s",
+    async (reason) => {
+      const f = await seedFixture();
+      let detached = false;
+      const controller = new AbortController();
+      const identity = {
+        companyId: f.companyId, issueId: f.issueId, runId: f.runId, agentId: f.agentId, sessionId: f.sessionId,
+      };
+      const port = new PaperclipControlPlanePort(
+        db as Db,
+        {
+          ...identity,
+          completionContractId: f.contractId,
+          completionContractSha256: f.contractSha,
+          sourceInstanceId: f.runnerId,
+          controlPlaneSourceInstanceId: `cp-${f.runId}`,
+        },
+        {
+          assertControllerActive: () => { if (detached) throw new Error("controller_detached"); },
+          nativeRecovery: {
+            compatibility: { adapterType: "paperclip_runner", providerKind: "codex", configDigest: "cfg-digest-1" } as never,
+            owner: {
+              companyId: f.companyId, issueId: f.issueId, runId: f.runId, authorityRunId: f.runId,
+              bootId: "boot-r3-1", leaseOwner: "controller-owner-1", generation: 1,
+            },
+          },
+        },
+      );
+      await port.openRun({ identity, backendKind: "runner", sourceInstanceId: f.runnerId });
+      const snapshot: PersistedNativeSession = {
+        backendKind: "runner",
+        driverKind: "codex_app_server",
+        sessionId: f.sessionId,
+        identity,
+      };
+      let pending: Promise<unknown> | undefined;
+      await db.transaction(async (tx) => {
+        await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)).for("update");
+        const [backend] = (await tx.execute(sql`select pg_backend_pid() as pid`)) as unknown as Array<{ pid: number }>;
+        pending = port.checkpointSession(snapshot, { signal: controller.signal }).then(() => null, (error) => error);
+        await vi.waitFor(async () => {
+          const [state] = (await db.execute(sql`select exists (
+            select 1 from pg_stat_activity where ${backend!.pid} = any(pg_blocking_pids(pid))
+          ) as waiting`)) as unknown as Array<{ waiting: boolean }>;
+          expect(state?.waiting).toBe(true);
+        }, { timeout: 10_000, interval: 10 });
+        if (reason === "detach") detached = true;
+        else controller.abort(new Error("controller_detached"));
+      });
+      expect(await pending).toMatchObject({ message: "controller_detached" });
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      expect(run?.runnerProfileJson?.sessionCheckpoint).toBeUndefined();
+    },
+  );
 });
