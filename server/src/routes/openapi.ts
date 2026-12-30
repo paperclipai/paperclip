@@ -34,6 +34,7 @@ import { registerRecordOpenApiRoutes } from "./openapi-records.js";
 import { Router } from "express";
 import type { DeploymentMode } from "@paperclipai/shared";
 import { unauthorized } from "../errors.js";
+import { noFieldsBodySchema } from "../middleware/validate.js";
 import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema, onboardingTelemetryEventSchema } from "@paperclipai/shared";
 import { z } from "zod";
 import { getHiddenSettings } from "../services/settings-visibility.js";
@@ -821,10 +822,18 @@ const responses = {
   },
 };
 
+// A body is optional only when it has no fields and the route's schema accepts
+// its absence. Bodies with optional fields stay required, even where the schema
+// has a default, so that a client that forgot its fields is told so.
 const jsonBody = (schema: z.ZodTypeAny) => ({
   content: { "application/json": { schema } },
-  required: true as const,
+  required: !(hasNoFields(schema) && schema.safeParse(undefined).success),
 });
+
+function hasNoFields(schema: z.ZodTypeAny): boolean {
+  const object = schema instanceof z.ZodDefault ? schema.unwrap() : schema;
+  return object instanceof z.ZodObject && Object.keys(object.shape).length === 0;
+}
 
 // The company import + preview routes accept the inline JSON body or the raw
 // company package as a compressed zip upload. Document both content types: the
@@ -2976,7 +2985,7 @@ registry.registerPath({
   tags: ["chat-channels"],
   summary: "Retry retained provider receipt work",
   description: "Requires current company connection-management access. Rearms only the same authorized retained Slack receipt or cleanup responsibility. Does not create a new form or spend a trigger. Revoked, foreign, or changed ownership is refused.",
-  request: { params: z.object({ endpointId: z.string().uuid(), actionId: z.string().uuid() }), body: jsonBody(z.object({}).strict()) },
+  request: { params: z.object({ endpointId: z.string().uuid(), actionId: z.string().uuid() }), body: jsonBody(noFieldsBodySchema) },
   responses: { 200: r.ok(z.object({ actionId: z.string().uuid(), state: z.enum(["scheduled", "already_scheduled", "complete"]) })),
     400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
@@ -13602,7 +13611,7 @@ for (const [method, suffix, summary] of [
   method, path: `/api/companies/{companyId}/prompt-injection-prevention${suffix}`,
   tags: ["prompt-injection-prevention"], summary, description: companyModelServiceSettingsPage("Prompt Injection Prevention"),
   ...(method === "put" ? { body: updatePromptInjectionPreventionSchema } : {}),
-  ...(method === "post" ? { body: z.object({}).strict() } : {}),
+  ...(method === "post" ? { body: noFieldsBodySchema } : {}),
   ...(suffix === "/models" ? { query: z.object({ connectionId: z.string().uuid() }) } : {}),
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable },
 });
@@ -15090,7 +15099,7 @@ registerCurrentRoute({
 registerCurrentRoute({
   method: "post", path: "/api/companies/{companyId}/dot-invitations", tags: ["agents"],
   summary: "Create or resume a Dot invitation with company hire approval gates",
-  body: z.object({}).strict(),
+  body: noFieldsBodySchema,
   responses: { 200: r.ok(dotInvitationResponseSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict },
 });
 
@@ -15471,14 +15480,7 @@ for (const [method, path, body] of experimentalApiPaths) {
         ),
       ),
       ...(query ? { query } : {}),
-      ...(body
-        ? {
-            body: {
-              required: true,
-              content: { "application/json": { schema: body } },
-            },
-          }
-        : {}),
+      ...(body ? { body: jsonBody(body) } : {}),
     },
     responses: {
       ...Object.fromEntries(
