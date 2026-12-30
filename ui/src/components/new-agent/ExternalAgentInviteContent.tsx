@@ -16,7 +16,7 @@ import { cn } from "@/lib/utils";
 export type ExternalAgentPreset = "dot" | "grok_bot" | "muse" | "claude_duet" | "hermes" | "other";
 export type DotConnectionState = {
   phase: "waiting" | "connected" | "subscribed" | "testing" | "finishing" | "ready";
-  problem?: "event_timeout" | "subscription_expired" | "prompt_unavailable" | "offline" | "agent_unavailable";
+  problem?: "event_timeout" | "subscription_expired" | "prompt_unavailable" | "prompt_expiry_invalid" | "offline" | "agent_unavailable";
 };
 
 const presets = [
@@ -57,7 +57,8 @@ export function DotConnectionChecks({ state }: { state: DotConnectionState }) {
   const completed = state.problem === "offline" ? 0 : { waiting: 0, connected: 1, subscribed: 2, testing: 2, finishing: 3, ready: 3 }[state.phase];
   const message = state.problem === "agent_unavailable" ? "Connection checks passed, but this agent cannot receive tasks. Resolve the agent’s setup blocker in Paperclip."
     : state.problem === "offline" ? "Connection updates paused. Reconnect to check the latest status."
-    : state.problem === "prompt_unavailable" ? "This setup prompt was replaced in another window. Create a fresh prompt to continue."
+    : state.problem === "prompt_unavailable" ? "Use your existing setup prompt if it’s still valid. Creating a new prompt replaces any previous code."
+    : state.problem === "prompt_expiry_invalid" ? "The new setup code is expired or has an invalid expiry. Check your device’s date and time, then create a new prompt."
     : state.problem === "subscription_expired" ? dotSubscriptionRenewal
     : state.problem === "event_timeout" ? "Your Dot connected, but hasn’t confirmed the test event. Ask it to check Paperclip, then retry."
     : state.phase === "finishing" ? "Your Dot confirmed the test event. Paperclip is finishing agent setup."
@@ -195,6 +196,7 @@ export function ExternalAgentInviteContent({
   const ready = museReady || (dot && connection.phase === "ready" && !connection.problem);
   const expired = dot && connection.problem === "subscription_expired";
   const connecting = dot && connection.phase !== "waiting";
+  const dotNeedsPrompt = dot && (connection.problem === "prompt_unavailable" || connection.problem === "prompt_expiry_invalid");
   const progressLabel = connection.problem === "agent_unavailable" ? "Agent unavailable"
     : connection.problem === "offline" ? "Updates paused"
     : connection.problem === "event_timeout" || expired ? "Needs attention"
@@ -225,6 +227,7 @@ export function ExternalAgentInviteContent({
               : connection.problem === "agent_unavailable" ? "Your Dot is connected. This agent must be available in Paperclip before it can receive assignments."
               : connection.phase === "finishing" ? "Your Dot has connected and confirmed task updates. Paperclip is preparing it for assignments."
               : connecting ? "Your Dot has connected. We’re checking that task updates can travel both ways."
+              : dotNeedsPrompt ? "Finish connecting your Dot in ChatGPT."
               : dot ? "Copy the setup prompt and send it to your Dot in ChatGPT. If Dot needs help adding the plugin, follow the manual steps below."
               : `Copy the invitation prompt and send it to your ${preset === "hermes" ? "Hermes " : ""}agent. Approve its join request in Paperclip when it’s ready.`}
           </DialogDescription>
@@ -290,7 +293,7 @@ export function ExternalAgentInviteContent({
           {!connection.problem && <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
           {progressLabel}
         </Button>
-        : dot && connection.problem === "prompt_unavailable" ? <Button disabled={busy} onClick={onNewPrompt}>Create a new prompt</Button>
+        : dotNeedsPrompt ? <Button disabled={busy} onClick={onNewPrompt}>Create a new prompt</Button>
         : !prompt || busy ? <Button disabled>{busy ? "Preparing…" : "Waiting for Dot…"}</Button>
         : <AgentSetupPrompt
           key={preset}
