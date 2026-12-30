@@ -3,6 +3,7 @@ import type { ProjectRepository } from "@paperclipai/shared";
 import { GitBranch, LockKeyhole, Plus, X } from "lucide-react";
 import { GithubIcon } from "./icons/github-icon";
 import { SearchableSelect } from "./SearchableSelect";
+import { scoreProjectRepositoryMatch } from "@/lib/searchable-select";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
@@ -73,6 +74,8 @@ export function RepositoryEditor({ selected, onChange, state = "ready", availabl
           <SearchableSelect<string, (typeof options)[number]>
             value="" groups={[{ id: "available", label: "Available GitHub repos", options }]}
             placeholder={addLabel} searchPlaceholder="Search GitHub repos…"
+            filterOption={(option, searchQuery) => scoreProjectRepositoryMatch(option.repo, searchQuery) !== null}
+            scoreOption={(option, searchQuery) => scoreProjectRepositoryMatch(option.repo, searchQuery)}
             contentClassName="max-h-(--radix-popover-content-available-height) overflow-hidden [&_[data-slot=command]]:max-h-(--radix-popover-content-available-height) [&_[data-slot=command-list]]:min-h-0 [&_[data-slot=command-list]]:flex-1 [&_[data-slot=command-input-wrapper]]:shrink-0"
             loading={state === "loading"} loadingMessage="Loading GitHub repos…"
             emptyMessage={state === "error" ? "Couldn’t load GitHub repos. Try again." : state === "empty" ? "No repos available. Connect an account with repo access." : "No matching repos. Try another search or connection."}

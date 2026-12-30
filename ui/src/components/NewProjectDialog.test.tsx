@@ -749,15 +749,15 @@ it("bounds render and search work linearly for company-sized repository and proj
 
   const MAX_MATCH_WORK = repoCount * 4;
   let matchWorkCount = 0;
-  const originalFuzzy = searchableSelect.fuzzyTextMatchesQuery;
+  const originalScoreRepo = searchableSelect.scorePreparedProjectRepository;
   const matchSpy = vi
-    .spyOn(searchableSelect, "fuzzyTextMatchesQuery")
-    .mockImplementation((text, query) => {
+    .spyOn(searchableSelect, "scorePreparedProjectRepository")
+    .mockImplementation((prepared, query) => {
       matchWorkCount += 1;
       if (matchWorkCount > MAX_MATCH_WORK) {
-        throw new Error(`Runaway fuzzy match work: ${matchWorkCount} > ${MAX_MATCH_WORK}`);
+        throw new Error(`Runaway repository match work: ${matchWorkCount} > ${MAX_MATCH_WORK}`);
       }
-      return originalFuzzy(text, query);
+      return originalScoreRepo(prepared, query);
     });
 
   const harness = renderForm();
@@ -1205,6 +1205,161 @@ it("refreshes repositories through to GitHub when clicking the refresh button in
     await vi.waitFor(() => {
       expect(document.body.textContent).toContain("cryppadotta/paperclip-ceo");
     });
+  } finally {
+    await harness.unmount();
+  }
+});
+
+it("filters and ranks repository search results accurately for partial and owner/repo queries", async () => {
+  vi.mocked(projectsApi.environmentOptions).mockResolvedValue({
+    groups: [
+      {
+        storageProviderPluginId: "storage",
+        requiresGitAuthorization: false,
+        environments: [{ id: "env-1", name: "Paperclip Compute" }],
+      },
+    ],
+    defaultEnvironmentId: "env-1",
+    error: null,
+  } as never);
+  vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({
+    repositories: [
+      {
+        id: "1",
+        fullName: "acme/my-paperclip-app",
+        url: "https://github.com/acme/my-paperclip-app",
+        private: false,
+        connections: ["Acme GitHub"],
+      },
+      {
+        id: "2",
+        fullName: "cryppadotta/paperclip-ceo",
+        url: "https://github.com/cryppadotta/paperclip-ceo",
+        private: true,
+        connections: ["Cryppadotta GitHub"],
+      },
+      {
+        id: "3",
+        fullName: "other/unrelated",
+        url: "https://github.com/other/unrelated",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+      {
+        id: "4",
+        fullName: "paperclipai/.github",
+        url: "https://github.com/paperclipai/.github",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+      {
+        id: "5",
+        fullName: "paperclipai/agent-plugins",
+        url: "https://github.com/paperclipai/agent-plugins",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+      {
+        id: "6",
+        fullName: "paperclipai/agentcompanies.io",
+        url: "https://github.com/paperclipai/agentcompanies.io",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+      {
+        id: "7",
+        fullName: "paperclipai/aixiv",
+        url: "https://github.com/paperclipai/aixiv",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+      {
+        id: "8",
+        fullName: "paperclipai/my-paperclip",
+        url: "https://github.com/paperclipai/my-paperclip",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+      {
+        id: "9",
+        fullName: "paperclipai/paperclip",
+        url: "https://github.com/paperclipai/paperclip",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+      {
+        id: "10",
+        fullName: "paperclipai/paperclip-content",
+        url: "https://github.com/paperclipai/paperclip-content",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+      {
+        id: "11",
+        fullName: "paperclipai/paperclip-docs",
+        url: "https://github.com/paperclipai/paperclip-docs",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+    ],
+    connectionCount: 2,
+    failedConnectionCount: 0,
+  });
+
+  const harness = renderForm();
+  try {
+    await harness.mount();
+
+    const addContextBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Add context"]')!;
+    await act(async () => {
+      addContextBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      addContextBtn.click();
+    });
+    const addRepoItem = [...document.querySelectorAll('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Add repository"),
+    ) as HTMLElement;
+    await act(async () => {
+      addRepoItem.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const searchInput = document.querySelector<HTMLInputElement>('input[aria-label="Search all repositories"]')!;
+    const readOptionNames = () =>
+      [...document.querySelectorAll<HTMLElement>('[role="option"]')].map(
+        (el) => el.querySelector(".font-medium")?.textContent ?? "",
+      );
+
+    // 1. Partial query "paperclip": exact repo match first, then repo prefixes, then repo substrings, then owner/connection matches.
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "paperclip");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const partialNames = readOptionNames();
+    expect(partialNames[0]).toBe("paperclipai/paperclip");
+    expect(partialNames.slice(1, 4)).toEqual([
+      "cryppadotta/paperclip-ceo",
+      "paperclipai/paperclip-docs",
+      "paperclipai/paperclip-content",
+    ]);
+    expect(partialNames.indexOf("acme/my-paperclip-app")).toBeGreaterThan(3);
+    expect(partialNames.indexOf("acme/my-paperclip-app")).toBeLessThan(partialNames.indexOf("paperclipai/.github"));
+    expect(partialNames.indexOf("paperclipai/my-paperclip")).toBeLessThan(partialNames.indexOf("paperclipai/.github"));
+    expect(partialNames.indexOf("paperclipai/.github")).toBeLessThan(partialNames.indexOf("other/unrelated"));
+
+    // 2. Full owner/repo query "paperclipai/paperclip": excludes non-matching repos in the same org and surfaces exact match first.
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        searchInput,
+        "paperclipai/paperclip",
+      );
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(readOptionNames()).toEqual([
+      "paperclipai/paperclip",
+      "paperclipai/paperclip-docs",
+      "paperclipai/paperclip-content",
+      "paperclipai/my-paperclip",
+    ]);
   } finally {
     await harness.unmount();
   }

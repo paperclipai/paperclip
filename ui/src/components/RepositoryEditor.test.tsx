@@ -5,6 +5,16 @@ import type { ProjectRepository } from "@paperclipai/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RepositoryEditor } from "./RepositoryEditor";
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+if (typeof globalThis.ResizeObserver === "undefined") {
+  globalThis.ResizeObserver = class ResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}
+if (typeof Element !== "undefined" && !Element.prototype.scrollIntoView) {
+  Element.prototype.scrollIntoView = () => {};
+}
 
 const repo = (id: string): ProjectRepository => ({ id, fullName: `org/repo-${id}`, url: `https://github.com/org/repo-${id}`, private: false, connections: [] });
 const cleanups: Array<() => void> = [];
@@ -39,5 +49,56 @@ describe("RepositoryEditor default repo", () => {
     expect(makeDefaultButtons(single)).toHaveLength(0);
     const uncontrolled = await render({ selected: [repo("1"), repo("2")] });
     expect(makeDefaultButtons(uncontrolled)).toHaveLength(0);
+  });
+
+  it("filters and ranks repositories accurately for partial and owner/repo queries", async () => {
+    const available: ProjectRepository[] = [
+      { id: "1", fullName: "cryppadotta/paperclip-ceo", url: "https://github.com/cryppadotta/paperclip-ceo", private: false, connections: ["Cryppadotta GitHub"] },
+      { id: "2", fullName: "paperclipai/.github", url: "https://github.com/paperclipai/.github", private: false, connections: ["Paperclip GitHub"] },
+      { id: "3", fullName: "paperclipai/agent-plugins", url: "https://github.com/paperclipai/agent-plugins", private: false, connections: ["Paperclip GitHub"] },
+      { id: "4", fullName: "paperclipai/paperclip", url: "https://github.com/paperclipai/paperclip", private: false, connections: ["Paperclip GitHub"] },
+      { id: "5", fullName: "paperclipai/paperclip-docs", url: "https://github.com/paperclipai/paperclip-docs", private: false, connections: ["Paperclip GitHub"] },
+    ];
+    const container = await render({ selected: [], available });
+
+    const addBtn = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Add GitHub repo"),
+    )!;
+    await act(async () => {
+      addBtn.click();
+    });
+
+    const combobox = container.querySelector<HTMLButtonElement>('[role="combobox"]')!;
+    if (combobox.getAttribute("aria-expanded") !== "true") {
+      await act(async () => {
+        combobox.click();
+      });
+    }
+
+    const searchInput = document.querySelector<HTMLInputElement>('input[placeholder="Search GitHub repos…"]')!;
+    expect(searchInput).not.toBeNull();
+    const readRepoOptions = () =>
+      [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+        .map((el) => el.textContent ?? "")
+        .filter((text) => text.includes("/"))
+        .map((text) => text.split("Paperclip GitHub")[0]!.split("Cryppadotta GitHub")[0]!.trim());
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "paperclip");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(readRepoOptions()[0]).toBe("paperclipai/paperclip");
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        searchInput,
+        "paperclipai/paperclip",
+      );
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(readRepoOptions()).toEqual([
+      "paperclipai/paperclip",
+      "paperclipai/paperclip-docs",
+    ]);
   });
 });
