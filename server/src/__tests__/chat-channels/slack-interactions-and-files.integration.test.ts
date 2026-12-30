@@ -2154,6 +2154,20 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       },
     });
 
+    await vi.waitFor(async () => {
+      const deliveries = await db
+        .select()
+        .from(issueQuestionResponseDeliveries)
+        .where(
+          and(
+            eq(issueQuestionResponseDeliveries.interactionId, interaction.id),
+            inArray(issueQuestionResponseDeliveries.status, ["delivered", "fallback_queued"]),
+            eq(issueQuestionResponseDeliveries.targetRunId, continuationRunId),
+          ),
+        );
+      expect(deliveries).toHaveLength(1);
+    });
+
     const continuationPresentationAuthorization =
       await resolveChatRunPresentationAuthorizationReason(db, {
         companyId: fixture.companyId,
