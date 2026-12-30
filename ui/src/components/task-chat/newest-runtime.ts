@@ -1,8 +1,5 @@
 type LiveRun = { id: string; runtimeMode?: string | null };
 
-// Query data is immutable, so one corrected copy per reported run stays valid.
-// Returning the same copy keeps the live run's identity stable when a parent
-// recomputes the lists with new but equal arrays.
 const nativeCopies = new WeakMap<object, LiveRun>();
 
 function asNative<Run extends LiveRun>(run: Run): Run {

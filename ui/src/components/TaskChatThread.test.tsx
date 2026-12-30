@@ -89,8 +89,6 @@ vi.mock("@/components/transcript/useLiveRunTranscripts", () => ({
     };
   },
 }));
-// Stands in for a query cache: a notification re-renders the thread through
-// useSyncExternalStore, as TanStack Query does for the thread's own queries.
 const threadStore = vi.hoisted(() => {
   let version = 0;
   const listeners = new Set<() => void>();
@@ -1925,9 +1923,6 @@ describe("TaskChatThread draft pass-through", () => {
 });
 
 describe("TaskChatThread nested updates", () => {
-  // PAPERCLIP-FRONTEND-3H / -1R: an update that the thread schedules for itself
-  // after every commit leaves work pending, so a busy live stream drove React
-  // past its nested update limit. New but equal props must not cause one.
   it("commits once per parent render while a reported native run is still marked legacy", () => {
     const saved = [{ runId: "native-run", runtimeMode: "native" as const, status: "running", agentId: "agent-1",
       adapterType: "paperclip_runner", createdAt: "2026-08-25T18:00:00.000Z", startedAt: "2026-08-25T18:00:00.000Z" }];
@@ -1959,8 +1954,6 @@ describe("TaskChatThread nested updates", () => {
     act(() => threadStore.notify());
     const before = transcriptHookRuns.native.length;
     for (let index = 0; index < 5; index += 1) act(() => threadStore.notify());
-    // An extra render here is a nested update. During a live stream they chain
-    // across commits until React throws "Maximum update depth exceeded".
     expect(transcriptHookRuns.native.length - before).toBe(5);
   });
 });
