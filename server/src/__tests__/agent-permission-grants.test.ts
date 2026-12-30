@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, authUsers, companies, companyMemberships, createDb,
   principalPermissionGrants, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
@@ -115,6 +115,49 @@ describe("Board agent permission grants", () => {
     expect(responses.map(response => response.status)).toEqual([200, 200]);
     expect(await grants(f)).toHaveLength(1);
   });
+
+  it("does not deadlock with a concurrent company runtime invalidation", async () => {
+    const f = await seed();
+    const lowest = `00000000-${randomUUID().slice(9)}`, peer = randomUUID();
+    await db.insert(agents).values([
+      { id: lowest, companyId: f.companyId, name: "Lowest", adapterType: "process", status: "idle" },
+      { id: peer, companyId: f.companyId, name: "Peer", adapterType: "process", status: "idle" },
+    ]);
+    let holderReady!: (pid: number) => void, releaseHolder!: () => void;
+    const ready = new Promise<number>(resolve => { holderReady = resolve; });
+    const released = new Promise<void>(resolve => { releaseHolder = resolve; });
+    const holder = db.$client.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(hashtextextended(${`paperclip_agent_runtime:${lowest}`}, 0))`;
+      const [{ pid }] = await tx<{ pid: number }[]>`select pg_backend_pid()::int as pid`;
+      holderReady(pid);
+      await released;
+      await tx`insert into company_memberships (company_id, principal_type, principal_id, status, membership_role)
+        values (${f.companyId}, 'agent', ${peer}, 'active', 'member')`;
+    });
+    const holderPid = await Promise.race([ready, holder.then(() => -1)]);
+    expect(holderPid).toBeGreaterThan(0);
+    const waitingOnHolder = async () => (await db.execute<{ n: number }>(sql`select count(*)::int as n from pg_locks
+      where locktype = 'advisory' and not granted and database = (select oid from pg_database where datname = current_database())
+        and ${holderPid}::int = any(pg_blocking_pids(pid))`))[0]!.n > 0;
+    const response = request(owner(f)).patch(path(f))
+      .send({ permissionKey: "tasks:manage_active_checkouts", enabled: true }).then(result => result);
+    let settled: [PromiseSettledResult<unknown>, PromiseSettledResult<request.Response>];
+    try {
+      const deadline = Date.now() + 10_000;
+      while (!await waitingOnHolder()) {
+        if (Date.now() > deadline) throw new Error("grant request never waited on the runtime advisory lock");
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    } finally {
+      releaseHolder();
+      settled = await Promise.allSettled([holder, response]);
+    }
+    const [holderResult, responseResult] = settled;
+    expect(holderResult.status === "rejected" ? String(holderResult.reason) : "ok").toBe("ok");
+    const result = responseResult.status === "fulfilled" ? responseResult.value : undefined;
+    expect(result?.status, result?.text).toBe(200);
+    expect(await grants(f)).toEqual([expect.objectContaining({ permissionKey: "tasks:manage_active_checkouts" })]);
+  }, 30_000);
 
   it("rolls back the grant if its audit record cannot be saved", async () => {
     const f = await seed();
