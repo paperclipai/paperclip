@@ -194,6 +194,11 @@ describe("board-only denial", () => {
     expect(AGENT_CHAT_DIRECTIVE).toContain("Take the work over only when the person explicitly asks you to take it over or reassign it.");
   });
 
+  it("chat guidance leaves a task alone while its run works or Paperclip has restarted it", () => {
+    expect(AGENT_CHAT_DIRECTIVE).toContain("When its run is still working or Paperclip already restarted it, say so, link the task, and leave that run alone");
+    expect(AGENT_CHAT_DIRECTIVE).toContain("do not tell its agent to stop, and do not ask the person for what that run is already getting");
+  });
+
   it("says in the API catalog who sets up a Claude Managed Agent profile", () => {
     const post = buildOpenApiDocument().paths["/api/companies/{companyId}/managed-agent-profiles"].post;
     expect(post["x-paperclip-authorization"]).toEqual({ actor: "board" });

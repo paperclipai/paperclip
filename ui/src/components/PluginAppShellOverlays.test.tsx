@@ -2,9 +2,12 @@
 
 import { act, useEffect } from "react";
 import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NavigationType, UNSAFE_LocationContext } from "react-router-dom";
 import { markAgentChatPainted, resetAgentChatPaintedForTest } from "@/hooks/useChatInitialLoadSettled";
+import { useBlockingPageGate, usePageContentReady } from "@/hooks/usePageContentReady";
+import { resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
 import { PluginAppShellOverlays } from "./PluginAppShellOverlays";
 
 const accountState = vi.hoisted(() => ({
@@ -25,6 +28,7 @@ const dialogState = vi.hoisted(() => ({
 
 const locationState = vi.hoisted(() => ({
   pathname: "/PAP/dashboard",
+  search: "",
 }));
 
 const slotsState = vi.hoisted(() => ({
@@ -96,6 +100,7 @@ describe("PluginAppShellOverlays", () => {
     dialogState.onboardingOpen = false;
     dialogState.onboardingRouteDismissed = false;
     locationState.pathname = "/PAP/dashboard";
+    resetPageContentGatesForTest();
     slotsState.errorMessage = null;
     slotsState.slots = [
       {
@@ -127,6 +132,8 @@ describe("PluginAppShellOverlays", () => {
   afterEach(() => {
     container.remove();
     document.body.innerHTML = "";
+    resetPageContentGatesForTest();
+    vi.restoreAllMocks();
     vi.clearAllMocks();
   });
 
@@ -168,6 +175,7 @@ describe("PluginAppShellOverlays", () => {
 
     // Company creation / navigation into dashboard must not remount the session slot.
     locationState.pathname = "/PAP/dashboard";
+    resetPageContentGatesForTest();
     companyState.selectedCompanyId = "company-1";
     companyState.selectedCompany = { issuePrefix: "PAP" };
     companyState.loading = false;
@@ -278,5 +286,133 @@ describe("PluginAppShellOverlays", () => {
       window.cancelAnimationFrame = origCancelRaf;
       resetAgentChatPaintedForTest();
     }
+  });
+
+  it("installs __PAPERCLIP_PAGE_READINESS__, skips initial mount navigation, and emits deduplicated client route transitions", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const events: Array<{ pathname: string; search: string; navigationType: string }> = [];
+
+    function GateProbe({ ready, blocking }: { ready: boolean; blocking: boolean }) {
+      usePageContentReady(ready, ready ? 128 : null);
+      if (blocking) return <BlockingProbe />;
+      return null;
+    }
+
+    function BlockingProbe() {
+      useBlockingPageGate();
+      return null;
+    }
+
+    const renderShell = async (options: {
+      pathname: string;
+      search?: string;
+      key: string;
+      navigationType: NavigationType;
+      ready: boolean;
+      blocking: boolean;
+    }) => {
+      locationState.pathname = options.pathname;
+      locationState.search = options.search ?? "";
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <UNSAFE_LocationContext.Provider
+              value={{
+                location: {
+                  pathname: options.pathname,
+                  search: options.search ?? "",
+                  hash: "",
+                  state: null,
+                  key: options.key,
+                },
+                navigationType: options.navigationType,
+              }}
+            >
+              <GateProbe ready={options.ready} blocking={options.blocking} />
+              <PluginAppShellOverlays scope="shell" />
+              <PluginAppShellOverlays scope="session" />
+            </UNSAFE_LocationContext.Provider>
+          </QueryClientProvider>,
+        );
+      });
+    };
+
+    const root = createRoot(container);
+    await renderShell({
+      pathname: "/ACME/dashboard",
+      key: "initial",
+      navigationType: NavigationType.Pop,
+      ready: false,
+      blocking: true,
+    });
+
+    const bridge = (
+      window as unknown as Record<
+        string,
+        | {
+            version: number;
+            readGates(): {
+              blockingCount: number;
+              contentCount: number;
+              pendingContentCount: number;
+              lastContentReadyAt: number | null;
+            };
+            hasPendingPrimaryData(): boolean;
+            subscribeNavigation(
+              listener: (event: {
+                pathname: string;
+                search: string;
+                navigationType: string;
+              }) => void,
+            ): () => void;
+          }
+        | undefined
+      >
+    ).__PAPERCLIP_PAGE_READINESS__;
+
+    expect(bridge?.version).toBe(1);
+    const unsubscribe = bridge!.subscribeNavigation((event) => {
+      events.push(event);
+    });
+    expect(events).toEqual([]);
+    expect(bridge!.readGates()).toEqual({
+      blockingCount: 1,
+      contentCount: 1,
+      pendingContentCount: 1,
+      lastContentReadyAt: null,
+    });
+
+    await renderShell({
+      pathname: "/ACME/issues",
+      search: "?status=todo",
+      key: "nav-1",
+      navigationType: NavigationType.Push,
+      ready: true,
+      blocking: false,
+    });
+
+    expect(events).toEqual([
+      {
+        pathname: "/ACME/issues",
+        search: "?status=todo",
+        navigationType: "PUSH",
+      },
+    ]);
+    expect(bridge!.readGates()).toEqual({
+      blockingCount: 0,
+      contentCount: 1,
+      pendingContentCount: 0,
+      lastContentReadyAt: 128,
+    });
+
+    unsubscribe();
+    await act(async () => {
+      root.unmount();
+    });
+    expect(
+      (window as unknown as Record<string, unknown>).__PAPERCLIP_PAGE_READINESS__,
+    ).toBeUndefined();
   });
 });

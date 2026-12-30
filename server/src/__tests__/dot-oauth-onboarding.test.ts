@@ -11,6 +11,7 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { createPublicMcpOAuth, publicMcpConfig, hashMcpSecret, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import {
   applyCloudRuntimeIdentityAssertion, CLOUD_CONTROL_AUDIENCE, CLOUD_CONTROL_HEADER, CLOUD_CONTROL_JWS_TYPE,
   CLOUD_RUNTIME_IDENTITY_AUDIENCE, CLOUD_RUNTIME_IDENTITY_ISSUER, CLOUD_RUNTIME_IDENTITY_JWS_TYPE,
@@ -556,6 +557,35 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     await expect(auth()).rejects.toMatchObject(denied);
   });
 
+  it("reports the remaining lifetime of the last active Dot subscription", async () => {
+    const f = await fixture();
+    const principal = await f.oauth.authenticate((await connect(f)).access_token);
+    const broker = dotRunnerBroker(db);
+    const now = Date.now();
+    const bindingId = f.pairing.bindingId;
+    await db.update(dotAgentBindings).set({ status: "ready", readyAt: new Date(now) }).where(eq(dotAgentBindings.id, bindingId));
+    const subscription = { companyId: f.company.id, grantId: principal.grant.id, name: "paperclip.dot.mailbox_updated",
+      bindingId, arguments: {}, deliveryMaterial: {}, verifiedAt: new Date(now) };
+    await db.insert(mcpEventSubscriptions).values([
+      { ...subscription, id: randomUUID(), expiresAt: new Date(now + 30_000) },
+      { ...subscription, id: randomUUID(), expiresAt: new Date(now + 60_000) },
+      { ...subscription, id: randomUUID(), expiresAt: new Date(now + 90_000), stoppedAt: new Date(now) },
+    ]);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(now);
+      expect(await broker.bindingForAgent(f.company.id, f.agent.id)).toMatchObject({
+        subscriptionVerified: true, subscriptionExpiresInMs: 60_000, subscriptionExpired: false, wakeVerified: true,
+      });
+      vi.setSystemTime(now + 60_000);
+      expect(await broker.bindingForAgent(f.company.id, f.agent.id)).toMatchObject({
+        subscriptionVerified: false, subscriptionExpiresInMs: null, subscriptionExpired: true, wakeVerified: false,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("continues to issue explicitly time-limited credentials for Dot", async () => {
     const f = await fixture();
     const id = await f.begin({ scope: "paperclip:agent" });
@@ -642,14 +672,46 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     const inbox = await broker.mailbox(principal);
     expect(inbox.items.map(item => item.kind)).toEqual(["readiness_challenge"]);
     expect(inbox.nextCursor).toBe(0);
-    await expect(broker.confirmChallenge(principal, String(inbox.items[0]!.references.challenge))).resolves.toEqual({
-      status: "ready",
-      avatarSetupInstructions: expect.stringContaining("paperclip_dot_set_avatar"),
+    const nonce = String(inbox.items[0]!.references.challenge);
+    const retryAt = new Date(Date.now() + 10 * 60_000).toISOString();
+    const lifecycle = { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 1, retryAt };
+    const readAgent = async () => (await db.select().from(agents).where(eq(agents.id, f.agent.id)))[0];
+    await db.update(agents).set({ lifecycleOperation: lifecycle }).where(eq(agents.id, f.agent.id));
+    await expect(broker.confirmChallenge(principal, "invalid-test-challenge")).rejects.toThrow("does not match");
+    expect((await readAgent())?.lifecycleOperation).toMatchObject({ retryAt });
+    let committed = false;
+    const publicationCommitStates: boolean[] = [];
+    const unsubscribe = subscribeCompanyLiveEvents(f.company.id, event => {
+      if (event.type === "activity.logged" && event.payload.action === "dot.event_test_completed") {
+        publicationCommitStates.push(committed);
+      }
     });
+    const transaction = db.transaction.bind(db);
+    const transactionSpy = vi.spyOn(db, "transaction").mockImplementationOnce(async (work, config) => {
+      const result = await transaction(work, config);
+      committed = true;
+      return result;
+    });
+    try {
+      await expect(broker.confirmChallenge(principal, nonce)).resolves.toEqual({
+        status: "ready",
+        avatarSetupInstructions: expect.stringContaining("paperclip_dot_set_avatar"),
+      });
+      expect(publicationCommitStates).toEqual([true]);
+    } finally {
+      transactionSpy.mockRestore();
+      unsubscribe();
+    }
+    expect(await readAgent()).toMatchObject({ lifecycleState: state, status: "paused" });
+    expect((await readAgent())?.lifecycleOperation?.retryAt).toBeUndefined();
+    await db.update(agents).set({ lifecycleOperation: lifecycle }).where(eq(agents.id, f.agent.id));
+    await expect(broker.confirmChallenge(principal, nonce)).rejects.toThrow("does not match");
+    expect((await readAgent())?.lifecycleOperation).toMatchObject({ retryAt });
     await broker.challenge(f.company.id, f.agent.id);
     const repeat = (await broker.mailbox(principal)).items.findLast(item => item.kind === "readiness_challenge");
     expect(repeat).toBeDefined();
     await expect(broker.confirmChallenge(principal, String(repeat!.references.challenge))).resolves.toEqual({ status: "ready" });
+    expect((await readAgent())?.lifecycleOperation).toMatchObject({ retryAt });
     expect(await broker.capabilities(principal)).toMatchObject({
       ready: false,
       toolUsageInstructions: expect.stringMatching(/follow_up.*get_task_history/),

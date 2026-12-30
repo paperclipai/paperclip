@@ -1,10 +1,10 @@
 import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutRecoveryTextForSupportSession } from "./cloud-support-session.js";
 import { comparePriorityItems, decisionPrioritizationService } from "./decision-prioritization.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
-import { shouldInvalidateAttentionSummaryForAgentUpdate, shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInvalidateAttentionSummaryForHeartbeatRunUpdate, shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
+import { attentionSummaryClearCauseForLiveEvent, attentionSummaryClearCauseForMutation, mutationChangedNoRows, shouldInvalidateAttentionSummaryForAgentUpdate, shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInvalidateAttentionSummaryForHeartbeatRunUpdate, shouldInvalidateAttentionSummaryForLiveEvent, shouldInvalidateAttentionSummaryForWakeupUpdate } from "./attention-live-invalidation.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
-import { Param, SQL, StringChunk, and, asc, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
+import { Param, SQL, StringChunk, Table, getTableName, is, and, asc, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -20,6 +20,7 @@ import {
   chatEndpoints,
   chatGitHubReviews,
   companies,
+  chatTaskFollows,
   chatTaskHandoffs,
   companyMemberships,
   decisionBundles,
@@ -275,6 +276,8 @@ type SummaryMutationHooksTarget = {
   transaction?: (callback: (tx: unknown) => unknown, ...rest: unknown[]) => unknown;
 };
 
+type SummaryMutationNotify = (companyIds: string[] | null, cause: string) => void;
+
 const hookedSummaryMutationObjects = new WeakSet<object>();
 
 function unwrapDrizzleScalarString(value: unknown): string | null {
@@ -427,11 +430,12 @@ function hookExecutableSummaryMutation(
   table: unknown,
   method: "insert" | "update" | "delete",
   queryObj: unknown,
-  notify: (companyIds: string[] | null) => void,
+  notify: SummaryMutationNotify,
 ): unknown {
   if (!queryObj || typeof queryObj !== "object" || hookedSummaryMutationObjects.has(queryObj)) {
     return queryObj;
   }
+  const tableName = is(table, Table) ? getTableName(table) : undefined;
   const target = queryObj as {
     execute?: (...args: unknown[]) => unknown;
     prepare?: (...args: unknown[]) => unknown;
@@ -443,39 +447,22 @@ function hookExecutableSummaryMutation(
       configurable: true,
       writable: true,
       value(this: unknown, ...execArgs: unknown[]) {
+        const config = (this as { config?: { set?: unknown; returningFields?: unknown } })?.config;
+        const cause = attentionSummaryClearCauseForMutation(tableName, method, config?.set);
         const syncCompanyIds = resolveMutationBuilderCompanyIds(table, method, this);
-        if (syncCompanyIds !== null) {
-          notify(syncCompanyIds);
-          return Promise.resolve(origExecute.apply(this, execArgs)).then(
-            (res) => {
-              notify(syncCompanyIds);
-              return res;
-            },
-            (err) => {
-              notify(syncCompanyIds);
-              throw err;
-            },
-          );
-        }
-        const returningKey = builderReturningCompanyKey(table, this);
-        if (returningKey !== null) {
-          return Promise.resolve(origExecute.apply(this, execArgs)).then((rows) => {
-            const returnedIds = Array.isArray(rows)
-              ? extractPayloadCompanyIds(table, rows, returningKey)
-              : null;
-            notify(returnedIds);
-            return rows;
-          });
-        }
-        notify(null);
+        const returningKey = syncCompanyIds === null ? builderReturningCompanyKey(table, this) : null;
         return Promise.resolve(origExecute.apply(this, execArgs)).then(
-          (res) => {
-            notify(null);
-            return res;
+          (result) => {
+            if (mutationChangedNoRows(result, Boolean(config?.returningFields))) return result;
+            const returnedIds = returningKey !== null && Array.isArray(result)
+              ? extractPayloadCompanyIds(table, result, returningKey)
+              : null;
+            notify(syncCompanyIds ?? returnedIds, cause);
+            return result;
           },
-          (err) => {
-            notify(null);
-            throw err;
+          (error) => {
+            notify(syncCompanyIds, cause);
+            throw error;
           },
         );
       },
@@ -488,6 +475,8 @@ function hookExecutableSummaryMutation(
       writable: true,
       value(this: unknown, ...prepArgs: unknown[]) {
         const prepared = origPrepare.apply(this, prepArgs);
+        const config = (this as { config?: { set?: unknown; returningFields?: unknown } })?.config;
+        const cause = attentionSummaryClearCauseForMutation(tableName, method, config?.set);
         if (
           prepared &&
           typeof prepared === "object" &&
@@ -507,15 +496,14 @@ function hookExecutableSummaryMutation(
                   ? unwrapDrizzleScalarString((params as Record<string, unknown>).companyId)
                   : null;
               const ids = cid ? [cid] : null;
-              notify(ids);
               return Promise.resolve(origPrepExecute.apply(this, execArgs)).then(
-                (res) => {
-                  notify(ids);
-                  return res;
+                (result) => {
+                  if (!mutationChangedNoRows(result, Boolean(config?.returningFields))) notify(ids, cause);
+                  return result;
                 },
-                (err) => {
-                  notify(ids);
-                  throw err;
+                (error) => {
+                  notify(ids, cause);
+                  throw error;
                 },
               );
             },
@@ -532,7 +520,7 @@ function hookSummaryMutationBuilder(
   table: unknown,
   method: "insert" | "update" | "delete",
   builder: unknown,
-  notify: (companyIds: string[] | null) => void,
+  notify: SummaryMutationNotify,
 ): unknown {
   if (!builder || typeof builder !== "object") return builder;
   if (method === "delete") {
@@ -552,6 +540,7 @@ function hookSummaryMutationBuilder(
         const next = origChain.apply(this, args);
         if (table === heartbeatRunEvents && method === "insert" && chainMethod === "values" && !shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert(args[0])) return next;
         if (table === heartbeatRuns && method === "update" && !shouldInvalidateAttentionSummaryForHeartbeatRunUpdate(args[0])) return next;
+        if (table === agentWakeupRequests && method === "update" && !shouldInvalidateAttentionSummaryForWakeupUpdate(args[0])) return next;
         if (table === agents && method === "update" && !shouldInvalidateAttentionSummaryForAgentUpdate(args[0])) return next;
         return hookExecutableSummaryMutation(table, method, next, notify);
       },
@@ -563,7 +552,7 @@ function hookSummaryMutationBuilder(
 
 function installMutationMethodsOnTarget(
   targetObj: object,
-  notify: (companyIds: string[] | null) => void,
+  notify: SummaryMutationNotify,
 ): void {
   const target = targetObj as SummaryMutationHooksTarget;
   for (const method of ["insert", "update", "delete"] as const) {
@@ -591,11 +580,11 @@ function installAttentionSummaryMutationHooks(db: object, store: AttentionSummar
   store.hooked = true;
   const target = db as SummaryMutationHooksTarget;
 
-  const notifyRootDb = (companyIds: string[] | null) => {
+  const notifyRootDb: SummaryMutationNotify = (companyIds, cause) => {
     if (companyIds === null) {
-      invalidateAttentionSummaryCache(db);
+      invalidateAttentionSummaryCache(db, undefined, cause);
     } else {
-      for (const cid of companyIds) invalidateAttentionSummaryCache(db, cid);
+      for (const cid of companyIds) invalidateAttentionSummaryCache(db, cid, cause);
     }
   };
   installMutationMethodsOnTarget(db, notifyRootDb);
@@ -611,24 +600,24 @@ function installAttentionSummaryMutationHooks(db: object, store: AttentionSummar
           let touchedSummaryTable = false;
           let hasUnscopedMutation = false;
           const txCompanyIds = new Set<string>();
-          const notifyTx = (companyIds: string[] | null) => {
+          const notifyTx: SummaryMutationNotify = (companyIds, cause) => {
             touchedSummaryTable = true;
             if (companyIds === null) {
               hasUnscopedMutation = true;
-              invalidateAttentionSummaryCache(db);
+              invalidateAttentionSummaryCache(db, undefined, cause);
             } else {
               for (const cid of companyIds) {
                 txCompanyIds.add(cid);
-                invalidateAttentionSummaryCache(db, cid);
+                invalidateAttentionSummaryCache(db, cid, cause);
               }
             }
           };
           const flushTx = () => {
             if (!touchedSummaryTable) return;
             if (hasUnscopedMutation) {
-              invalidateAttentionSummaryCache(db);
+              invalidateAttentionSummaryCache(db, undefined, "commit");
             } else {
-              for (const cid of txCompanyIds) invalidateAttentionSummaryCache(db, cid);
+              for (const cid of txCompanyIds) invalidateAttentionSummaryCache(db, cid, "commit");
             }
           };
           const wrapTx = (tx: unknown): unknown => {
@@ -682,17 +671,17 @@ function installAttentionSummaryMutationHooks(db: object, store: AttentionSummar
 
 subscribeAllCompanyLiveEvents((event) => {
   if (!shouldInvalidateAttentionSummaryForLiveEvent(event)) return;
-  invalidateAttentionSummaryCache(undefined, event.companyId);
+  invalidateAttentionSummaryCache(undefined, event.companyId, attentionSummaryClearCauseForLiveEvent(event));
 });
 subscribeGlobalLiveEvents((event) => {
   if (!shouldInvalidateAttentionSummaryForLiveEvent(event)) return;
-  invalidateAttentionSummaryCache();
+  invalidateAttentionSummaryCache(undefined, undefined, attentionSummaryClearCauseForLiveEvent(event));
 });
 subscribeCompanyResyncSignals("*", (signal) => {
   if (signal.companyId === "*") {
-    invalidateAttentionSummaryCache();
+    invalidateAttentionSummaryCache(undefined, undefined, "resync");
   } else {
-    invalidateAttentionSummaryCache(undefined, signal.companyId);
+    invalidateAttentionSummaryCache(undefined, signal.companyId, "resync");
   }
 });
 for (const scope of [
@@ -705,9 +694,9 @@ for (const scope of [
     scope,
     (event) => {
       if (event.companyId) {
-        invalidateAttentionSummaryCache(undefined, event.companyId);
+        invalidateAttentionSummaryCache(undefined, event.companyId, `access.${scope}`);
       } else {
-        invalidateAttentionSummaryCache();
+        invalidateAttentionSummaryCache(undefined, undefined, `access.${scope}`);
       }
     },
     { includeLocal: true },
@@ -1490,13 +1479,14 @@ export async function resolveIssueAudienceContextMap(
   const chatUserByTaskId = new Map<string, string>();
   if (handoffTaskIds.length > 0) {
     const chat = alias(issues, "audience_handoff_chat");
-    const handoffBatches = await Promise.all(
-      chunkValues(handoffTaskIds, 1_000).map((chunk) =>
+    const chunks = chunkValues(handoffTaskIds, 1_000);
+    const handoffBatches = await Promise.all([chatTaskHandoffs, chatTaskFollows].flatMap((links) =>
+      chunks.map((chunk) =>
         db
-          .select({ taskId: chatTaskHandoffs.taskId, userId: chat.conversationUserId })
-          .from(chatTaskHandoffs)
+          .select({ taskId: links.taskId, userId: chat.conversationUserId })
+          .from(links)
           .innerJoin(chat, and(
-            eq(chat.id, chatTaskHandoffs.conversationId),
+            eq(chat.id, links.conversationId),
             eq(chat.companyId, companyId),
             isNotNull(chat.conversationAgentId),
           ))
@@ -1507,11 +1497,12 @@ export async function resolveIssueAudienceContextMap(
             eq(companyMemberships.status, "active"),
           ))
           .where(and(
-            eq(chatTaskHandoffs.companyId, companyId),
-            sql`${chatTaskHandoffs.taskId} = any(${sql.param(chunk)}::uuid[])`,
+            eq(links.companyId, companyId),
+            sql`${links.taskId} = any(${sql.param(chunk)}::uuid[])`,
+            links === chatTaskFollows ? eq(links.origin, "created") : undefined,
           )),
       ),
-    );
+    ));
     for (const rows of handoffBatches) {
       for (const row of rows) if (row.userId) chatUserByTaskId.set(row.taskId, row.userId);
     }
@@ -2793,6 +2784,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           options,
           now: serviceOptions.now,
           onStoreCreate: installAttentionSummaryMutationHooks,
+          onForegroundLoad: (clearCauses) => options.timing?.noteCleared(clearCauses),
           loadColdSummary,
         });
       const timing = options.timing;

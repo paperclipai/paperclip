@@ -9,7 +9,7 @@ export function useMobileVisualViewport(enabled: boolean) {
     const viewport = window.visualViewport;
     if (!enabled || !shell || !viewport) return;
     const restoreDocumentPosition = () => {
-      if (viewport.scale !== 1 || shell.dataset.keyboardOpen !== "true" || !shell.querySelector("[data-task-chat-shell], [data-classic-task-shell]")) return;
+      if (viewport.scale !== 1 || shell.dataset.keyboardOpen !== "true" || !shell.querySelector("[data-task-chat-shell]")) return;
       const page = document.scrollingElement ?? document.documentElement;
       if (page.scrollTop !== 0) page.scrollTop = 0;
     };

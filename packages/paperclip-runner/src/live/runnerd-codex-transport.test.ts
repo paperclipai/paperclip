@@ -6648,13 +6648,95 @@ describe("cold process admission budget", () => {
   it("bounds a cold OpenCode restore at 60 seconds", () => {
     expect(coldAdmissionTimeoutMs("opencode", undefined, true)).toBe(60_000);
   });
-  it("preserves live adoption and every other provider at 30 seconds", () => {
+  it("bounds Codex startup and resume admission at 60 seconds", () => {
+    expect(coldAdmissionTimeoutMs("codex", undefined, true)).toBe(60_000);
+    expect(coldAdmissionTimeoutMs("codex", undefined, false)).toBe(60_000);
+  });
+  it("applies the 60s Codex admission budget when createCapabilityRunnerdCodexTransport omits provider", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "runnerd-default-codex-budget-"));
+    const realSetTimeout = globalThis.setTimeout;
+    let core: DurablePrpControlPlane | undefined;
+    let resolveStop!: () => void;
+    const stopPromise = new Promise<void>((resolveDone) => { resolveStop = resolveDone; });
+    const completion = stopPromise.then((): durableControlPlane.RunnerProcessResult => ({
+      code: 0,
+      signal: null,
+      stderr: "",
+      stdout: "",
+    }));
+    const { transport } = createCapabilityRunnerdCodexTransport({
+      runnerBinary: resolve(import.meta.dirname, "../../package.json"),
+      codexCommand: resolve(import.meta.dirname, "../../package.json"),
+      sourceCodexHome: "",
+      environment: { PATH: "", OPENAI_API_KEY: "inert-test-key" },
+      stateDirectory: directory,
+      controlPlaneRegistration: async (authority) => {
+        core = authority;
+        await authority.start();
+        return { release: () => undefined };
+      },
+      runnerProcessLauncher: () => ({
+        child: {
+          pid: 99999,
+          exitCode: null,
+          signalCode: null,
+          kill: () => {
+            resolveStop();
+            return true;
+          },
+        },
+        processGroupId: null,
+        completion,
+      }),
+    });
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-30T00:00:00.000Z"));
+    let settled = false;
+    let failure: unknown;
+    const started = transport.request("thread/start", { cwd: directory }).then(
+      () => { settled = true; },
+      (error: unknown) => { settled = true; failure = error; },
+    );
+    try {
+      for (let i = 0; i < 500 && !settled && !core?.store.state.commands.some((c) => c.type === "run.prepare"); i += 1) {
+        await new Promise<void>((resolveTick) => { realSetTimeout(resolveTick, 10); });
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(failure).toBeUndefined();
+      expect(core).toBeDefined();
+      const prepare = core!.store.state.commands.find((c) => c.type === "run.prepare");
+      expect(prepare).toBeDefined();
+      prepare!.status = "completed";
+      for (let i = 0; i < 200 && !settled && !core!.store.state.commands.some((c) => c.type === "session.open"); i += 1) {
+        await new Promise<void>((resolveTick) => { realSetTimeout(resolveTick, 10); });
+        await vi.advanceTimersByTimeAsync(25);
+      }
+      expect(core!.store.state.commands.some((c) => c.type === "session.open")).toBe(true);
+      for (let sec = 0; sec < 35; sec += 1) {
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      expect(settled).toBe(false);
+      for (let sec = 0; sec < 26; sec += 1) {
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      await started;
+      expect(settled).toBe(true);
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).message).toContain("session.open timed out");
+    } finally {
+      vi.useRealTimers();
+      resolveStop();
+      await transport.close().catch(() => undefined);
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+  it("preserves every other provider at 30 seconds", () => {
     expect(coldAdmissionTimeoutMs("acpx", "pi", false)).toBe(60_000);
     expect(coldAdmissionTimeoutMs("opencode", undefined, false)).toBe(60_000);
     for (const agent of ["codex", "cursor", "copilot", "grok", undefined]) {
       expect(coldAdmissionTimeoutMs("acpx", agent, true)).toBe(30_000);
     }
-    for (const provider of ["codex", "cursor_cloud", undefined]) {
+    for (const provider of ["cursor_cloud", undefined]) {
       expect(coldAdmissionTimeoutMs(provider, "pi", true)).toBe(30_000);
     }
   });
@@ -6979,12 +7061,14 @@ describe("a Runner command that gets no answer", () => {
 });
 
 describe("releasedResumeAdmissionTimeoutMs", () => {
-  it("combines bootstrap ticket TTL with cold provider admission while keeping live warm attach at 30s", () => {
-    expect(releasedResumeAdmissionTimeoutMs("codex", undefined)).toBe(90_000);
+  it("combines bootstrap ticket TTL with provider admission while keeping other providers at 30s", () => {
+    expect(releasedResumeAdmissionTimeoutMs("codex", undefined)).toBe(120_000);
     expect(releasedResumeAdmissionTimeoutMs("acpx", "claude")).toBe(120_000);
     expect(releasedResumeAdmissionTimeoutMs("acpx", "antigravity")).toBe(120_000);
     expect(releasedResumeAdmissionTimeoutMs("acpx", "pi")).toBe(120_000);
     expect(releasedResumeAdmissionTimeoutMs("opencode", undefined)).toBe(120_000);
-    expect(coldAdmissionTimeoutMs("codex", undefined, false)).toBe(30_000);
+    expect(releasedResumeAdmissionTimeoutMs("cursor_cloud", undefined)).toBe(90_000);
+    expect(coldAdmissionTimeoutMs("codex", undefined, false)).toBe(60_000);
+    expect(coldAdmissionTimeoutMs("cursor_cloud", undefined, false)).toBe(30_000);
   });
 });

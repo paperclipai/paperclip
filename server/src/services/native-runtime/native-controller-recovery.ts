@@ -14,12 +14,19 @@ import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { sameRunResumeClaimEvidence } from "./same-run-resume-disposition.js";
 import {
   NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
+  NATIVE_PLUGIN_TASK_CLEANUP_WAIT,
   NATIVE_PREPARATION_WAIT_CODES,
   NATIVE_RETAINED_OWNER_WAIT,
   NATIVE_REVIEWED_CHAT_BINDING_WAIT,
 } from "./native-recovery-wait-codes.js";
 
-export { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_PREPARATION_WAIT_CODES, NATIVE_RETAINED_OWNER_WAIT, NATIVE_REVIEWED_CHAT_BINDING_WAIT };
+export {
+  NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
+  NATIVE_PLUGIN_TASK_CLEANUP_WAIT,
+  NATIVE_PREPARATION_WAIT_CODES,
+  NATIVE_RETAINED_OWNER_WAIT,
+  NATIVE_REVIEWED_CHAT_BINDING_WAIT,
+};
 
 export const NATIVE_CONTROLLER_RECOVERY_MAX_BYTES = 4 * 1024;
 
@@ -159,6 +166,14 @@ export function deferNativeRunForBusyAgentDirectory(db: Db, input: NativePrepara
 export function deferNativeRunForReviewedChatBinding(db: Db, input: NativePreparationDeferralInput) {
   return deferNativeRunForPreparationWait(db, input, { failureCode: NATIVE_REVIEWED_CHAT_BINDING_WAIT,
     counter: "reviewedChatBindingDeferrals", message: "Waiting to confirm the chat conversation for this run." });
+}
+
+/** Same-run plugin task recovery refuses to allocate a new task until prior
+ * leases have confirmed termination receipts. When cleanup failed transiently,
+ * keep the same run on its retry schedule so the prior lease can finish settling. */
+export function deferNativeRunForPluginTaskCleanup(db: Db, input: NativePreparationDeferralInput) {
+  return deferNativeRunForPreparationWait(db, input, { failureCode: NATIVE_PLUGIN_TASK_CLEANUP_WAIT,
+    counter: "pluginTaskCleanupDeferrals", message: "Waiting for the previous plugin task cleanup to finish before resuming." });
 }
 
 async function deferNativeRunForPreparationWait(db: Db, input: NativePreparationDeferralInput, wait: {

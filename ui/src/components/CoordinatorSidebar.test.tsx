@@ -8,11 +8,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { queryKeys } from "@/lib/queryKeys";
+import { resetCoordinatorProjectVisitsForTests } from "@/lib/coordinator-recents";
 import type { RecentTaskEntry } from "@/lib/recent-tasks";
 import { CoordinatorSidebar } from "./CoordinatorSidebar";
 import * as AgentChatPinModule from "./AgentChatPin";
 import { PIN_PICKER_PAGE_SIZE } from "./SidebarPinnedAgentGrid";
-import { saveExperimentalDecChatLayout } from "@/lib/experimental-dec-chat-layout";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -237,8 +237,16 @@ vi.mock("@/context/DialogContext", () => ({
   useDialogActions: () => ({ openNewIssue: mockOpenNewIssue, openNewProject: mockOpenNewProject }),
 }));
 
+let mockIsMobile = false;
+let mockSidebarOpen = true;
+const mockSetSidebarOpen = vi.fn();
+
 vi.mock("@/context/SidebarContext", () => ({
-  useSidebar: () => ({ isMobile: false, setSidebarOpen: vi.fn() }),
+  useSidebar: () => ({
+    isMobile: mockIsMobile,
+    sidebarOpen: mockSidebarOpen,
+    setSidebarOpen: mockSetSidebarOpen,
+  }),
 }));
 
 let mockSessionIsSuccess = true;
@@ -317,8 +325,10 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     container = document.createElement("div");
     document.body.appendChild(container);
     localStorage.clear();
+    resetCoordinatorProjectVisitsForTests();
     seededPins = null;
     mockHasMoreRecents = false;
+    mockIsMobile = false;
   });
 
   afterEach(() => {
@@ -329,6 +339,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     container.remove();
     document.body.innerHTML = "";
     localStorage.clear();
+    resetCoordinatorProjectVisitsForTests();
     vi.clearAllMocks();
     notifyManager.setScheduler(defaultScheduler);
   });
@@ -343,62 +354,32 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     queryClient.setQueryData(queryKeys.auth.session, { user: { id: USER_ID } });
     queryClient.setQueryData(queryKeys.sidebarPreferences.pinnedNavigation(COMPANY_ID, USER_ID), { pins: seededPins, updatedAt: null });
     root = createRoot(container);
+    const renderTree = () => (
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <MemoryRouter initialEntries={[initialPath]}>
+            <Routes>
+              <Route path="/:companyPrefix/*" element={<CoordinatorSidebar />} />
+            </Routes>
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>
+    );
     act(() => {
-      root!.render(
-        <QueryClientProvider client={queryClient}>
-          <TooltipProvider>
-            <MemoryRouter initialEntries={[initialPath]}>
-              <Routes>
-                <Route path="/:companyPrefix/*" element={<CoordinatorSidebar />} />
-              </Routes>
-            </MemoryRouter>
-          </TooltipProvider>
-        </QueryClientProvider>,
-      );
+      root!.render(renderTree());
     });
+    return {
+      rerender: () => {
+        act(() => {
+          root!.render(renderTree());
+        });
+      },
+    };
   }
 
   function recentsText() {
     return container.querySelector('[role="region"][aria-label="Recents"]')?.textContent ?? "";
   }
-
-  it("scrolls pinned shortcuts and Recents together, keeps primary destinations outside the viewport, and paginates at its end", () => {
-    mockHasMoreRecents = true;
-    seedPins([`agent-chat:${COMPANY_ID}:agent-codie`]);
-    renderSidebar("/PAP/decisions");
-
-    const scroll = container.querySelector<HTMLDivElement>('[role="region"][aria-label="Sidebar shortcuts and recents"]')!;
-    expect(scroll).toBeTruthy();
-    const boundary = scroll.parentElement!;
-    const primaryLinks = ["/PAP/chats", "/PAP/issues", "/PAP/decisions"];
-    for (const href of primaryLinks) {
-      const link = container.querySelector(`a[href="${href}"]`)!;
-      expect(link).toBeTruthy();
-      expect(scroll.contains(link)).toBe(false);
-    }
-    expect(scroll.contains(container.querySelector('button[aria-label="Unpin Codie"]'))).toBe(true);
-    expect(scroll.contains(container.querySelector('button[aria-label="More workspace pages"]'))).toBe(true);
-    expect(scroll.contains(container.querySelector('[role="region"][aria-label="Recents"]'))).toBe(true);
-    expect(boundary.dataset.overflowTop).toBe("false");
-
-    Object.defineProperties(scroll, {
-      clientHeight: { configurable: true, value: 200 },
-      scrollHeight: { configurable: true, value: 900 },
-    });
-    act(() => { scroll.scrollTop = 200; scroll.dispatchEvent(new Event("scroll", { bubbles: true })); });
-    expect(boundary.dataset.overflowTop).toBe("true");
-    expect(mockLoadMoreRecents).not.toHaveBeenCalled();
-
-    act(() => { scroll.scrollTop = 670; scroll.dispatchEvent(new Event("scroll", { bubbles: true })); });
-    expect(mockLoadMoreRecents).toHaveBeenCalledTimes(1);
-    act(() => { scroll.scrollTop = 0; scroll.dispatchEvent(new Event("scroll", { bubbles: true })); });
-    expect(boundary.dataset.overflowTop).toBe("false");
-
-    act(() => { container.querySelector<HTMLButtonElement>('button[aria-label="Collapse Recents"]')!.click(); });
-    mockLoadMoreRecents.mockClear();
-    act(() => { scroll.scrollTop = 680; scroll.dispatchEvent(new Event("scroll", { bubbles: true })); });
-    expect(mockLoadMoreRecents).not.toHaveBeenCalled();
-  });
 
   it("omits pinned agents, tasks, and projects from Recents and updates when pinning or unpinning", () => {
     seedPins([
@@ -411,8 +392,9 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
 
     renderSidebar("/PAP/projects/alpha");
 
-    expect(container.querySelector('button[aria-label="Unpin Codie"]')).toBeTruthy();
-    expect(container.querySelector('button[aria-label="Unpin Mayer"]')).toBeTruthy();
+    const grid = container.querySelector('[data-slot="pinned-agent-grid"]');
+    expect(grid?.querySelector('a[href="/PAP/chats/codie"]')).toBeTruthy();
+    expect(grid?.querySelector('a[href="/PAP/chats/mayer"]')).toBeTruthy();
     expect(
       container.querySelector('button[aria-label="Unpin Set up hourly pull request follow-ups"]'),
     ).toBeTruthy();
@@ -426,17 +408,17 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     expect(recentsBefore).toContain("Speko");
     expect(recentsBefore).toContain("Investigate and fix failed tests");
 
-    const unpinCodie = container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Codie"]')!;
+    const unpinAlpha = container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Alpha Project"]')!;
     act(() => {
-      unpinCodie.click();
+      unpinAlpha.click();
     });
-    expect(recentsText()).toContain("Codie");
+    expect(recentsText()).toContain("Alpha Project");
 
     const pinSpeko = container.querySelector<HTMLButtonElement>('button[aria-label="Pin Speko"]')!;
     act(() => {
       pinSpeko.click();
     });
-    expect(container.querySelector('button[aria-label="Unpin Speko"]')).toBeTruthy();
+    expect(container.querySelector('[data-slot="pinned-agent-grid"] a[href="/PAP/chats/speko"]')).toBeTruthy();
     expect(recentsText()).not.toContain("Speko");
   });
 
@@ -618,6 +600,40 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     expect(recentSvg?.style.backgroundColor).toBe("");
   });
 
+  it("shows a visited project in Recents, lets the user pin it directly from Recents, and persists the visit across reloads", () => {
+    seedPins([]);
+    renderSidebar("/PAP/projects/alpha/issues");
+
+    const recentsRegion = () => container.querySelector('[role="region"][aria-label="Recents"]')!;
+    expect(recentsRegion().querySelector('a[href="/PAP/projects/alpha/issues"]')).toBeTruthy();
+    const firstRecentLink = recentsRegion().querySelector<HTMLAnchorElement>("a");
+    expect(firstRecentLink?.getAttribute("href")).toBe("/PAP/projects/alpha/issues");
+
+    const pinAlpha = recentsRegion().querySelector<HTMLButtonElement>('button[aria-label="Pin Alpha Project"]')!;
+    expect(pinAlpha).toBeTruthy();
+    act(() => {
+      pinAlpha.click();
+    });
+
+    expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/projects/alpha/issues"]')).toBeTruthy();
+    expect(recentsRegion().querySelector('a[href="/PAP/projects/alpha/issues"]')).toBeNull();
+
+    const unpinAlpha = container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Alpha Project"]')!;
+    act(() => {
+      unpinAlpha.click();
+    });
+    expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/projects/alpha/issues"]')).toBeNull();
+    expect(recentsRegion().querySelector('a[href="/PAP/projects/alpha/issues"]')).toBeTruthy();
+
+    act(() => {
+      root?.unmount();
+    });
+    root = null;
+    resetCoordinatorProjectVisitsForTests();
+    renderSidebar("/PAP/issues");
+    expect(recentsRegion().querySelector('a[href="/PAP/projects/alpha/issues"]')).toBeTruthy();
+  });
+
   it("shows a New project plus button on a pinned Projects destination that opens the new project dialog", () => {
     seedPins(["/projects", "/routines", `project:${COMPANY_ID}:proj-alpha`]);
 
@@ -691,41 +707,35 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     }
   });
 
-  it("renders pinned agents in a top grid above New task and omits them from the lower pinned list when experimentalDecChatLayout is enabled", () => {
-    saveExperimentalDecChatLayout(true);
-    try {
-      seedPins([
-        `agent-chat:${COMPANY_ID}:agent-codie`,
-        "/routines",
-        `agent-chat:${COMPANY_ID}:agent-mayer`,
-      ]);
+  it("renders pinned agents in a top grid above New task and omits them from the lower pinned list by default", () => {
+    seedPins([
+      `agent-chat:${COMPANY_ID}:agent-codie`,
+      "/routines",
+      `agent-chat:${COMPANY_ID}:agent-mayer`,
+    ]);
 
-      renderSidebar("/PAP/chats/codie");
+    renderSidebar("/PAP/chats/codie");
 
-      const grid = container.querySelector<HTMLElement>('[data-slot="pinned-agent-grid"]');
-      const newTaskButton = container.querySelector<HTMLButtonElement>('button[aria-label="New task"]');
-      expect(grid).not.toBeNull();
-      expect(newTaskButton).not.toBeNull();
-      expect(Boolean(grid!.compareDocumentPosition(newTaskButton!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    const grid = container.querySelector<HTMLElement>('[data-slot="pinned-agent-grid"]');
+    const newTaskButton = container.querySelector<HTMLButtonElement>('button[aria-label="New task"]');
+    expect(grid).not.toBeNull();
+    expect(newTaskButton).not.toBeNull();
+    expect(Boolean(grid!.compareDocumentPosition(newTaskButton!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
-      const gridLinks = Array.from(grid!.querySelectorAll<HTMLAnchorElement>('[data-slot="pinned-agent-tile"]'));
-      expect(gridLinks.map((link) => link.getAttribute("href"))).toEqual([
-        "/PAP/chats/codie",
-        "/PAP/chats/mayer",
-      ]);
+    const gridLinks = Array.from(grid!.querySelectorAll<HTMLAnchorElement>('[data-slot="pinned-agent-tile"]'));
+    expect(gridLinks.map((link) => link.getAttribute("href"))).toEqual([
+      "/PAP/chats/codie",
+      "/PAP/chats/mayer",
+    ]);
 
-      // Non-agent pins remain in the lower pinned list, while agent pins are not duplicated there.
-      expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/routines"]')).not.toBeNull();
-      expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/chats/codie"]')).toBeNull();
-      expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/chats/mayer"]')).toBeNull();
-      expect(grid!.querySelector('[data-slot="sidebar-group-label"]')).toBeNull();
-    } finally {
-      saveExperimentalDecChatLayout(false);
-    }
+    // Non-agent pins remain in the lower pinned list, while agent pins are not duplicated there.
+    expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/routines"]')).not.toBeNull();
+    expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/chats/codie"]')).toBeNull();
+    expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/chats/mayer"]')).toBeNull();
+    expect(grid!.querySelector('[data-slot="sidebar-group-label"]')).toBeNull();
   });
 
   it("auto-surfaces unread agents without forcing a default agent when no agents are pinned", () => {
-    saveExperimentalDecChatLayout(true);
     mockChatsOverride = [
       { id: "chat-codie", conversationAgentId: "agent-codie", updatedAt: new Date(5_000), isUnreadForMe: false },
       { id: "chat-mayer", conversationAgentId: "agent-mayer", updatedAt: new Date(4_000), isUnreadForMe: false },
@@ -744,12 +754,10 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       expect(grid!.querySelector('[data-slot="pin-agent-tile"]')).not.toBeNull();
     } finally {
       mockChatsOverride = undefined;
-      saveExperimentalDecChatLayout(false);
     }
   });
 
   it("shows the empty-state pin trigger instead of forcing a default agent when no agents are pinned or unread", () => {
-    saveExperimentalDecChatLayout(true);
     mockChatsOverride = [
       { id: "chat-codie", conversationAgentId: "agent-codie", updatedAt: new Date(5_000), isUnreadForMe: false },
       { id: "chat-mayer", conversationAgentId: "agent-mayer", updatedAt: new Date(4_000), isUnreadForMe: false },
@@ -762,12 +770,10 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       expect(container.querySelector('[data-slot="pinned-agent-grid-empty"]')?.textContent).toContain("Pin agents to top");
     } finally {
       mockChatsOverride = undefined;
-      saveExperimentalDecChatLayout(false);
     }
   });
 
   it("keeps an unpinned agent visible with a Pin button while viewing its chat route after unread clears", () => {
-    saveExperimentalDecChatLayout(true);
     mockChatsOverride = [
       { id: "chat-codie", conversationAgentId: "agent-codie", updatedAt: new Date(5_000), isUnreadForMe: false },
       { id: "chat-speko", conversationAgentId: "agent-speko", updatedAt: new Date(9_000), isUnreadForMe: false, unreadMessageCount: 0 },
@@ -788,11 +794,10 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       expect(grid!.querySelector('button[aria-label="Unpin Speko"]')).toBeNull();
     } finally {
       mockChatsOverride = undefined;
-      saveExperimentalDecChatLayout(false);
     }
   });
 
-  it("renders the enabled pinned agent grid and paginated picker within a deterministic linear work budget for a large roster", () => {
+  it("renders the pinned agent grid and paginated picker within a deterministic linear work budget for a large roster", () => {
     const totalAgents = 250;
     const pinnedCount = 11;
     const largeRoster: Agent[] = Array.from({ length: totalAgents }, (_, index) => ({
@@ -820,7 +825,6 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       return realPinKey(companyId, agentId);
     });
 
-    saveExperimentalDecChatLayout(true);
     mockActiveAgentsOverride = largeRoster;
     mockChatsOverride = largeChats;
     try {
@@ -845,7 +849,108 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       pinKeySpy.mockRestore();
       mockActiveAgentsOverride = undefined;
       mockChatsOverride = undefined;
-      saveExperimentalDecChatLayout(false);
     }
+  });
+
+  it("hides unpin and drag controls by default on mobile/touch, reveals them via Edit/Done or long-press, and resets Edit mode when the drawer closes", () => {
+    vi.useFakeTimers();
+    mockIsMobile = true;
+    mockSidebarOpen = true;
+    try {
+      seedPins(["/projects", "/routines"]);
+      const { rerender } = renderSidebar("/PAP/issues");
+
+      const aside = container.querySelector<HTMLElement>("aside.coordinator-sidebar")!;
+      expect(aside.getAttribute("data-touch-sidebar")).toBe("true");
+      expect(aside.getAttribute("data-sidebar-edit")).toBeNull();
+
+      const editToggle = container.querySelector<HTMLButtonElement>('[data-slot="sidebar-edit-toggle"]')!;
+      expect(editToggle).not.toBeNull();
+      expect(editToggle.textContent).toBe("Edit");
+      expect(editToggle.getAttribute("aria-pressed")).toBe("false");
+
+      // By default on mobile/touch, drag handles are disabled/absent and unpin buttons are hidden,
+      // while the + quick-add on Projects stays visible at the trailing edge.
+      expect(container.querySelector('[data-sortable-handle-id="/projects"]')).toBeNull();
+      expect(container.querySelector('[data-sortable-handle-id="/routines"]')).toBeNull();
+      const unpinProjects = container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Projects"]')!;
+      expect(unpinProjects.className).toContain("opacity-0");
+      expect(unpinProjects.className).toContain("pointer-events-none");
+      const newProjectButton = container.querySelector<HTMLButtonElement>('button[aria-label="New project"]')!;
+      expect(newProjectButton.className).toContain("opacity-100");
+      expect(newProjectButton.className).toContain("right-3");
+
+      // Tapping Edit enters Edit mode, revealing drag handles and unpin buttons.
+      act(() => {
+        editToggle.click();
+      });
+      expect(aside.getAttribute("data-sidebar-edit")).toBe("true");
+      expect(editToggle.textContent).toBe("Done");
+      expect(editToggle.getAttribute("aria-pressed")).toBe("true");
+      expect(container.querySelector('[data-sortable-handle-id="/projects"]')).not.toBeNull();
+      expect(container.querySelector('[data-sortable-handle-id="/routines"]')).not.toBeNull();
+      expect(container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Projects"]')?.className).toContain("opacity-100");
+      expect(container.querySelector<HTMLButtonElement>('button[aria-label="New project"]')?.className).toContain("right-17");
+
+      // Tapping Done exits Edit mode.
+      act(() => {
+        editToggle.click();
+      });
+      expect(aside.getAttribute("data-sidebar-edit")).toBeNull();
+      expect(editToggle.textContent).toBe("Edit");
+      expect(container.querySelector('[data-sortable-handle-id="/projects"]')).toBeNull();
+
+      // Normal tap navigates and closes the mobile drawer (also proves mockSetSidebarOpen is wired).
+      const projectsLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects"]')!;
+      mockSetSidebarOpen.mockClear();
+      act(() => {
+        projectsLink.click();
+      });
+      expect(mockSetSidebarOpen).toHaveBeenCalledWith(false);
+
+      // Long-pressing a pinned nav row past 850ms enters Edit mode and suppresses release click navigation/drawer close.
+      const createTouchPointerEvent = (type: string, pointerId: number, clientX: number, clientY: number) => {
+        const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY });
+        Object.defineProperties(event, {
+          pointerType: { value: "touch", configurable: true },
+          pointerId: { value: pointerId, configurable: true },
+          isPrimary: { value: true, configurable: true },
+        });
+        return event;
+      };
+      mockSetSidebarOpen.mockClear();
+      const routinesLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/routines"]')!;
+      const routinesRow = routinesLink.closest(".design-sidebar-pinned-row")!;
+      act(() => {
+        routinesRow.dispatchEvent(createTouchPointerEvent("pointerdown", 1, 16, 16));
+        vi.advanceTimersByTime(1000);
+        routinesRow.dispatchEvent(createTouchPointerEvent("pointerup", 1, 16, 16));
+        routinesLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      });
+      expect(aside.getAttribute("data-sidebar-edit")).toBe("true");
+      expect(editToggle.textContent).toBe("Done");
+      expect(mockSetSidebarOpen).not.toHaveBeenCalled();
+      expect(routinesLink.getAttribute("aria-current")).toBeNull();
+
+      // Closing the mobile drawer resets Edit mode cleanly.
+      mockSidebarOpen = false;
+      rerender();
+      expect(container.querySelector<HTMLElement>("aside.coordinator-sidebar")?.getAttribute("data-sidebar-edit")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      mockIsMobile = false;
+      mockSidebarOpen = true;
+    }
+  });
+
+  it("omits the Edit toggle on desktop and preserves hover-based pinned nav controls", () => {
+    mockIsMobile = false;
+    mockSidebarOpen = true;
+    seedPins(["/projects", "/routines"]);
+    renderSidebar("/PAP/issues");
+
+    expect(container.querySelector('[data-slot="sidebar-edit-toggle"]')).toBeNull();
+    expect(container.querySelector('[data-sortable-handle-id="/projects"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="Unpin Projects"]')).not.toBeNull();
   });
 });

@@ -50,7 +50,15 @@ To ask a question and use the answer in the same assignment, send `request_user_
 
 For a verified direct text message, the client can display a short `directReply` guide with the authenticated pickup. A routine answer needs three worker commands. First read the offer. Then choose `accept-offer` with its exact `--ack` cursor. Finally use `complete` with the answer and evidence. The client journals native acceptance before it acknowledges delivery. The mailbox check inside `complete` carries that cursor and blocks on any new input. Other senders, attachments, mixed pages, tasks requiring tools or approvals and interrupted work use the full paired skill.
 
-The detector uses the newest eligible reference to wake the worker. The authenticated mailbox still delivers in ascending order. A fresh correction can wake the worker immediately even if an old offer or tool result is waiting. An unread, unclaimed offer can wake the worker again after 30 seconds. Acknowledged or expired offers stay quiet. The worker resumes acknowledged work from its saved continuation. After a transient failure the detector tries on the next five-second tick, then backs off to 10, 20 and 30 seconds for consecutive failures. Rate limits and access errors keep the 30-second delay. HTTP 410 requests detector removal.
+The detector uses the newest eligible reference to wake the worker. The authenticated mailbox still delivers in ascending order. An unread, unclaimed offer can wake the worker again after 30 seconds. Acknowledged or expired offers stay quiet. The worker resumes acknowledged work from its saved continuation. After a transient failure the detector tries on the next five-second tick, then backs off to 10, 20 and 30 seconds for consecutive failures. Rate limits and access errors keep the 30-second delay. HTTP 410 requests detector removal.
+
+For registered client 11, Paperclip records the first full authenticated offer response before sending it. A reference alone leaves delivery pending. An inline offer or a full explicit assignment read pauses automatic work wakes while the decision is pending. Stop remains available. Corrections stay in the mailbox and can wake the worker after acceptance. The server cannot tell whether the response reached the worker or whether a private review notice appeared. If Muse stops before the first authenticated read, the detector can still retry.
+
+Client 11 reads at most 2,000,000 bytes per response. If the full mailbox page would exceed this limit, pickup returns references. Read the referenced assignment once. If the assignment itself exceeds the limit, `assignment.read` returns `offer_too_large` without task content. Paperclip leaves the offer unread and eligible for another wake until it expires or is stopped. Leave it unclaimed. Ask the operator to use Stop, confirm the run has ended and reduce the task context before trying again.
+
+A later pickup can replace the locally saved page. If a response was lost, check the original continuation and any notice in Muse. A repeated read can return `already_presented`. Never treat it as a new offer. At the operator's request, use the paired client's `query` with `{"query":"assignment.read","assignmentId":"<original UUID>","recoverRevision":1}`, substituting the exact original revision. This returns the saved projection under `original` only for a current, unclaimed, unexpired offer without a recorded hold. It omits the direct reply shortcut and the instructions Paperclip adds for fresh delivery. It uses the same worker credential. It cannot establish operator consent, restore a mailbox cursor or accept work. Keep recovery out of automatic wakes. Use Stop if the decision is uncertain.
+
+When review is required before acceptance and the provider permits reporting it, use the installed client's `command` with a stable key and the exact offered assignment. Send only `{"command":"offer.hold","assignmentId":"<assignment UUID>"}`. This records a hold without private details. The first committed decision wins. A held offer cannot be accepted. Paperclip shows **Muse paused for review** only after receiving the hold. Open **Muse’s main chat** to review the notice and use **Stop** in Paperclip. Do not submit new work to bypass review.
 
 For a successful result, `complete` takes the exact arguments for `paperclip_finish`. It checks the mailbox again and stops if any new items require processing. It submits the accepted canonical report to native finish, preserving independent stable request IDs for both steps. If a command times out, the helper looks up its original receipt. Only an authorized response confirming the command is missing (HTTP 409 with code `muse_operation_not_found`) allows the helper to resend a previously attempted step with the same request ID and exact body. If a correction arrives before that retry, process and acknowledge the correction first. A revised proposal gets a separate stable identity only after a second check that the original is still absent. The original request stays recorded. An unknown outcome requires reconciliation. The manual path remains available for an admitted blocker or an explicitly rejected precondition.
 
@@ -60,15 +68,27 @@ A successful background check confirms setup. If Muse’s background detector mi
 
 ### When background checks stop
 
-For an agent assigned directly to Muse, Paperclip keeps new tasks and chats queued once the last saved check is more than 90 seconds old. This allows one minute of silence and 30 seconds for reporting. The queue keeps the original run and wake request without starting a Runner or spending its acceptance window. Leave the message in place. Sending it again creates another request.
+For an agent assigned directly to Muse, Paperclip keeps new tasks and chats queued once the last saved check is more than 90 seconds old. This allows one minute of silence and 30 seconds for reporting. The queue keeps the original run and wake request without starting a Runner or spending its acceptance window.
+
+If checks stop while a task or chat is queued or waiting for Muse to accept it, the next run status refresh shows **No recent Muse detector check**. A fresh check clears that warning on refresh. It cannot confirm that Muse picked up the assignment. A review hold still takes priority.
+
+For that warning or **Waiting for Muse connection**, choose **View Muse connection** to check the last contact on the agent’s Runtime page. If the grant is active but checks have stopped, open Muse and check the registered hook’s last execution and any errors. Leave the original message in place. Sending it again creates another request. Use **Stop** if you no longer want the work to start.
 
 The first eligible check after a gap saves contact immediately and asks the queue to recheck the waiting work. During pairing or repair the queue waits for the authenticated background reply. All normal permission, capacity and budget checks still apply. A temporary loss of operator or agent access with otherwise active credentials returns HTTP 403, so the detector can retry after access is restored. A revoked binding, expired credential or elapsed qualification deadline still returns HTTP 410. Reconnect an expired connection from the agent’s settings.
+
+### When a previous Stop blocks pickup
+
+If setup shows **Review previous Muse work**, choose **Review in Runtime settings**. If Muse is disconnected or its connection expired, the checkmarks show the last recorded setup results. The invitation waits while a previous worker or its changes remain unconfirmed. Reconnecting the same agent cannot clear either condition. Setup can resume after the review is complete.
+
+If you see **Confirm earlier Muse worker stopped**, choose **View Muse connection**. The previous worker can report that it stopped. Paperclip still needs an operator to verify the exact assignment and run in Muse. Check for any review notice before proceeding. Cancel any queued request you no longer want. After independent verification, choose **Attest this worker stopped**, compare the assignment and run, then confirm. Leave the hold in place if you cannot verify the stop.
+
+If you see **Review unresolved Muse effects**, open **Original run** in Runtime settings and compare it with the saved changes. The assignment ID and run link remain available after worker confirmation while effects are unresolved. A cancelled Paperclip run cannot confirm that the private worker stopped. Once the stop hold clears, Paperclip rechecks the original queued message under the usual admission rules. Do not send it again.
 
 Paperclip cannot restart a suspended detector. A public check alone cannot accept work. If Muse goes offline after a run starts, its existing offer can still expire. Check the original run and any pending effects before retrying. Paperclip does not replay an expired offer on the next check.
 
 Approve Paperclip's hostname through Muse's permission UI. Read the permission scope shown by Muse. Its standing approval may cover a parent domain and all its subdomains. Paperclip cannot grant this permission on Muse's behalf.
 
-The authenticated `status` command reports two separate checks. `backgroundReplyVerified` confirms the worker answered the challenge. `setupComplete` also requires a ready connection and an agent that has finished setup with no lifecycle holds. Wait for both before creating a task. Each command still checks permissions. If the server lacks these fields, check the connection and agent status in Paperclip.
+The authenticated `status` command reports two separate checks. `backgroundReplyVerified` confirms the worker answered the challenge. `setupComplete` also requires a ready connection and an agent that has finished setup with no lifecycle holds. An unresolved worker stop or uncertain changes from a stopped assignment keep `setupComplete` false, even after reconnecting the same agent. Check the original run in Runtime settings. An ordinary active assignment does not undo setup. Wait for both checks before creating a task. Each command still checks permissions. If the server lacks these fields, check the connection and agent status in Paperclip.
 
 After receiver contact has committed to Paperclip, a temporary failure to create the readiness challenge is retried automatically, including after a server restart. Paperclip saves the first eligible public check immediately when the connection has active credentials. Later checks can take up to thirty seconds to appear. Only committed contact counts toward recovery. You do not need to repeat contact or select Verify to repair an ordinary transient server failure.
 
@@ -83,6 +103,11 @@ to ask about or change permitted company work. It uses authenticated HTTP calls
 under the paired company and agent, with the operator's access as an additional
 limit. Use `identify` to check the current company, named agent, generation
 and available operations. Public detector checks cannot read a task.
+
+For a shorter page, pass an integer `limit` from 1 to 50 to `task.list`
+or `task.search`. Both default to 50. Use the returned `nextCursor` as
+`after` to continue. The cursor identifies the last task returned to you.
+If the server reaches its scan limit, narrow the search text.
 
 | Request in Muse | Client operation |
 | --- | --- |

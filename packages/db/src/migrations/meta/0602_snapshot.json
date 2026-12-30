@@ -1,5 +1,5 @@
 {
-  "id": "8b2ef97d-b137-42b3-9150-42b2491dbf2b",
+  "id": "d512b8ef-f290-4f13-8674-46ebfff590d1",
   "prevId": "663fdaa6-5577-4083-8bef-1819586d3e74",
   "version": "7",
   "dialect": "postgresql",
@@ -1270,12 +1270,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "api_key_id": {
-          "name": "api_key_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -15892,6 +15886,13 @@
           "type": "uuid",
           "primaryKey": false,
           "notNull": true
+        },
+        "origin": {
+          "name": "origin",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'followed'"
         },
         "source_comment_id": {
           "name": "source_comment_id",

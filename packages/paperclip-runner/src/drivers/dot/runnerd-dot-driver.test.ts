@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { RunnerdDotDriver, externalRunnerExitMessage, type RunnerdDotDriverOptions } from "./runnerd-dot-driver.js";
+import { DOT_EXTERNAL_CODEC, DUET_EXTERNAL_CODEC, GROK_EXTERNAL_CODEC, RunnerdExternalDriver } from "../external/runnerd-external-driver.js";
 import { describeRunnerdNativeSessionBackend } from "../../backends/codex-native-backend.js";
 import { createNativeSessionBackend } from "../../backends/native-backend-factory.js";
 import * as controlPlane from "../../control-plane/durable-prp-control-plane.js";
@@ -132,17 +133,31 @@ it.each([
   }
 }, 45000);
 
-it.each(["local", "local pending finish", "custom local directory", "external launcher", "grok external launcher", "duet external launcher", "external launcher empty controller"])("reattaches the %s Rust bridge without duplicate operations and refuses lost checkpoints", async launch => {
+it.each([
+  { launch: "local", provider: "openai_dot" },
+  { launch: "local pending finish", provider: "openai_dot" },
+  { launch: "custom local directory", provider: "openai_dot" },
+  { launch: "external launcher", provider: "openai_dot" },
+  { launch: "dot legacy external launcher", provider: "openai_dot" },
+  { launch: "external launcher empty controller", provider: "openai_dot" },
+  { launch: "grok external launcher", provider: "grok_bot" },
+  { launch: "grok legacy external launcher", provider: "grok_bot" },
+  { launch: "duet external launcher", provider: "claude_duet" },
+  { launch: "duet legacy external launcher", provider: "claude_duet" },
+  { launch: "duet external launcher empty controller", provider: "claude_duet" },
+] as const)("reattaches the $launch Rust bridge without duplicate operations and refuses lost checkpoints", async ({ launch, provider }) => {
   const root = await mkdtemp(join(tmpdir(), "dot-driver-recovery-"));
   await writeFile(join(root, "AGENTS.md"), "Use only the synthetic counter.");
-  const input = execution(root, launch === "duet external launcher" ? "claude_duet" : launch === "grok external launcher" ? "grok_bot" : "openai_dot");
+  const input = execution(root, provider);
+  const codec = { openai_dot: DOT_EXTERNAL_CODEC, grok_bot: GROK_EXTERNAL_CODEC, claude_duet: DUET_EXTERNAL_CODEC }[provider];
   let send: ((op: ExternalProviderOperation) => Promise<void>) | undefined;
   let spawned: { pid: number; processGroupId: number | null; startedAt: string } | undefined;
   let calls = 0;
   const settlements = new Map<string, unknown>();
-  const dispatches: unknown[] = [];
+  const dispatches: Array<Parameters<RunnerdDotDriverOptions["port"]["dispatch"]>[0]> = [];
   let controllerPort = 0;
-  const emptyController = launch === "external launcher empty controller";
+  const emptyController = launch.endsWith("empty controller");
+  const legacy = launch.includes("legacy");
   const pendingFinish = launch === "local pending finish";
   const firstCompletion = vi.fn(() => new Promise<string>(() => {}));
   const recoveredCompletion = vi.fn(async () => "Completion accepted");
@@ -191,24 +206,39 @@ it.each(["local", "local pending finish", "custom local directory", "external la
       }) };
     };
   }
-  const driver = new RunnerdDotDriver(options);
-  let session = await driver.openSession({ runId: input.binding.runId, normalizedSessionId: input.session.normalizedSessionId!, workingDirectory: root });
+  const driver = legacy
+    ? new RunnerdExternalDriver(options, { ...codec, combinedStartup: false })
+    : new RunnerdDotDriver(options);
+  let session: Awaited<ReturnType<typeof driver.openSession>> | undefined;
   const operation = (action: ExternalProviderOperation["action"], args: Record<string, unknown>): ExternalProviderOperation => ({
     requestId: randomUUID(), bindingId: input.provider.binding.bindingId, bindingGeneration: 1, runId: input.binding.runId,
     normalizedSessionId: input.session.normalizedSessionId!, turnId: options.identity.turnId, assignmentRevision: 1,
     action, input: args, digest: externalOperationDigest(action, args),
   });
+  const commandSpy = vi.spyOn(controlPlane.DurablePrpControlPlane.prototype, "queueCommand");
+  const startupCommands = () => commandSpy.mock.calls.filter(([type]) => ["run.prepare", "session.open", "run.attach"].includes(type));
   try {
+    session = await driver.openSession({ runId: input.binding.runId, normalizedSessionId: input.session.normalizedSessionId!, workingDirectory: root });
+    const initialStartup = startupCommands();
+    expect(initialStartup.map(([type, , commandId]) => [type, commandId])).toEqual(legacy
+      ? [["run.prepare", "dot_prepare"], ["session.open", "dot_open"]]
+      : [["run.attach", "dot_attach"]]);
     const prompt = `${"Earlier conversation context. ".repeat(300)}
 Authorization: Bearer synthetic-provider-secret
 Current request: Read the synthetic counter.`;
     await session.startTurn({ message: { role: "user", text: prompt } });
     await vi.waitFor(() => expect(dispatches).toHaveLength(1));
-    const offeredText = (dispatches[0] as { payload: { text: string } }).payload.text;
+    const offer = dispatches[0]!;
+    expect(offer.payload.binding).toEqual({
+      companyId: input.binding.companyId, agentId: input.binding.agentId, bindingId: input.provider.binding.bindingId,
+      bindingGeneration: 1, runId: options.identity.runId, normalizedSessionId: options.identity.normalizedSessionId,
+      turnId: options.identity.turnId, assignmentRevision: 1,
+    });
+    const offeredText = String(offer.payload.text);
     expect(offeredText.endsWith("Authorization: Bearer [REDACTED]\nCurrent request: Read the synthetic counter.")).toBe(true);
     expect(offeredText).not.toContain("synthetic-provider-secret");
     if (input.provider.kind === "claude_duet") {
-      const instructions = (dispatches[0] as { payload: { instructions: string } }).payload.instructions;
+      const instructions = String(offer.payload.instructions);
       expect(instructions).toContain("Use only the synthetic counter.");
       expect(instructions).toContain("paperclip_duet_tool");
       expect(instructions).toContain("paperclip_duet_finish");
@@ -235,7 +265,7 @@ Current request: Read the synthetic counter.`;
     }
     const readsBeforeProbe = providerReads;
     if (input.provider.kind === "grok_bot") {
-      await vi.waitFor(() => expect(session.checkProtocolIntegrityIfIdle?.()).toBe(true));
+      await vi.waitFor(() => expect(session?.checkProtocolIntegrityIfIdle?.()).toBe(true));
       expect(providerReads).toBe(readsBeforeProbe);
     }
     const snapshot = await session.snapshot();
@@ -257,6 +287,7 @@ Current request: Read the synthetic counter.`;
     const recovered = await recoveredDriver.recoverSession(snapshot, { signal: new AbortController().signal });
     expect(recovered.recovered).toBe(true);
     session = recovered.session!;
+    expect(startupCommands()).toEqual([...initialStartup, ...initialStartup]);
     if (pendingFinish) {
       expect(options.recoverSemanticToolInput).toBeUndefined();
       await vi.waitFor(() => expect(settlements.get(finish.requestId)).toMatchObject({ status: "completed", isError: false }), { timeout: 10000 });
@@ -265,13 +296,25 @@ Current request: Read the synthetic counter.`;
     }
     await send!(call);
     expect(calls).toBe(1);
-    expect(dispatches).toHaveLength(1);
+    expect(dispatches).toEqual([offer]);
     await session.interrupt!({ reason: "Synthetic test complete" });
+    await vi.waitFor(() => expect(dispatches).toHaveLength(2));
+    const revocation = dispatches[1]!;
+    expect(revocation.payload).toEqual({
+      binding: offer.payload.binding, kind: "authority_revoked", externalStopConfirmed: false,
+    });
+    expect(revocation.sourceEventId).not.toBe(offer.sourceEventId);
     await session.close({ reason: "Synthetic test complete" });
     await rm(join(runnerState, "dot-provider-state.json"));
-    expect(await recoveredDriver.recoverSession(snapshot, { signal: new AbortController().signal })).toMatchObject({ recovered: false });
+    expect(await recoveredDriver.recoverSession(snapshot, { signal: new AbortController().signal })).toMatchObject({
+      recovered: false, reason: `${codec.displayName} bridge checkpoint missing; external work requires reconciliation`,
+    });
+    expect(startupCommands()).toEqual([...initialStartup, ...initialStartup]);
+    expect(dispatches).toEqual([offer, revocation]);
+    expect(calls).toBe(1);
   } finally {
-    await session.close({ reason: "Test cleanup", force: true }).catch(() => {});
+    commandSpy.mockRestore();
+    await session?.close({ reason: "Test cleanup", force: true }).catch(() => {});
     if (spawned) { try { process.kill(spawned.pid, "SIGTERM"); } catch {} }
     await rm(root, { recursive: true, force: true });
   }

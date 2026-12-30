@@ -248,6 +248,7 @@ it.each([
   ["ai_connection_pool_wait", "Pool exhausted"],
   ["provider_limit_wait", "Provider usage limit"],
   ["runtime_update_wait", "Waiting for computer update"],
+  ["runtime_capacity_wait", "Waiting for free capacity"],
   ["runner_revision_wait", "Waiting for Runner update"],
   ["storage_unavailable_wait", "Waiting for file storage"],
   ["ai_connection_busy", "Waiting for AI connection"],

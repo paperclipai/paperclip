@@ -948,3 +948,41 @@ it("revalidates persisted acpx stalled-tool diagnostics and strips untrusted fie
   expect(invalid.provider).not.toHaveProperty("toolKind");
   expect(invalid.provider).not.toHaveProperty("silentSeconds");
 });
+
+it("revalidates persisted acpx retired-tool-call diagnostics and strips untrusted fields", () => {
+  const result = collectRunFailureDiagnostics(run({
+    resultJson: {
+      nativeProviderFailure: {
+        provider: "acpx",
+        category: "provider_tool_call_retired",
+        agent: "antigravity",
+        command: "tool.resolve",
+        rawText: "private-untrusted-text",
+      },
+    },
+  }), {});
+  expect(result.provider).toMatchObject({
+    provider: "acpx",
+    category: "provider_tool_call_retired",
+    agent: "antigravity",
+    command: "tool.resolve",
+  });
+  expect(JSON.stringify(result)).not.toContain("private-untrusted-text");
+
+  const invalid = collectRunFailureDiagnostics(run({
+    resultJson: {
+      nativeProviderFailure: {
+        provider: "acpx",
+        category: "provider_tool_call_retired",
+        agent: "bad agent/path",
+        command: "invalid/command!",
+      },
+    },
+  }), {});
+  expect(invalid.provider).toMatchObject({
+    provider: "acpx",
+    category: "provider_tool_call_retired",
+  });
+  expect(invalid.provider).not.toHaveProperty("agent");
+  expect(invalid.provider).not.toHaveProperty("command");
+});

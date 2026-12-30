@@ -44,7 +44,7 @@ import {
   isSuppressedDispositionRepairRun,
 } from "./task-retry-eligibility.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
-  RUNTIME_UPDATE_WAIT_RETRY_REASON, WORKSPACE_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
+  RUNTIME_CAPACITY_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON, WORKSPACE_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
 import type {
   IssueListInterruptionSubphase,
   ObservedPhaseAttributes,
@@ -77,7 +77,7 @@ import {
 // scheduled past its retry time. Retry cannot free the resource either.
 const resourceWaitRetryReasons = new Set<string>([WORKSPACE_BUSY_RETRY_REASON, AI_CONNECTION_BUSY_RETRY_REASON,
   AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON,
-  AGENT_DIRECTORY_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON]);
+  AGENT_DIRECTORY_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON, RUNTIME_CAPACITY_WAIT_RETRY_REASON]);
 
 // A due same-run resume dispatches within seconds; past this, offer Retry.
 const NATIVE_RESUME_DISPATCH_GRACE_MS = 2 * 60_000;
@@ -470,15 +470,17 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   }
   if (input.freshContinuation?.state === "scheduled" && input.freshContinuation.nextCheckAt > now)
     return { ...base, state: "retry_scheduled", nextRetryAt: new Date(input.freshContinuation.nextCheckAt).toISOString(), canRetry: false };
-  if (!aiAuthRepaired && input.automaticDispositionAt !== undefined && ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)
-      && now - Math.max(input.automaticDispositionAt, run.finishedAt?.getTime() ?? 0) < AUTOMATIC_DISPOSITION_GRACE_MS)
-    return { ...base, state: "working", canRetry: false };
+  if (!aiAuthRepaired && input.automaticDispositionAt !== undefined && ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)) {
+    const recheckAfterMs = Math.max(input.automaticDispositionAt, run.finishedAt?.getTime() ?? 0) + AUTOMATIC_DISPOSITION_GRACE_MS - now;
+    if (recheckAfterMs > 0) return { ...base, state: "working", recheckAfterMs };
+  }
   if (run.status === "failed"
       && (run.errorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE
         || NO_WORK_CONTINUATION_CAUSES.has(String(run.resultJson?.failureCause)))
-      && run.resultJson?.continuationScheduling !== "refused" && run.finishedAt
-      && now - run.finishedAt.getTime() < NO_WORK_CONTINUATION_HANDOFF_GRACE_MS)
-    return { ...base, state: "working", canRetry: false };
+      && run.resultJson?.continuationScheduling !== "refused" && run.finishedAt) {
+    const recheckAfterMs = run.finishedAt.getTime() + NO_WORK_CONTINUATION_HANDOFF_GRACE_MS - now;
+    if (recheckAfterMs > 0) return { ...base, state: "working", recheckAfterMs };
+  }
   const deniedProject = deniedProjectId(issue, run);
   let projectAccess: TaskInterruptionPresentation["projectAccess"];
   if (deniedProject !== undefined) {
@@ -539,9 +541,11 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     return { ...base, state: "working" };
   if (recoveryRunning) return { ...base, state: "working", ...(recoveryStep ? { recoveryStep } : {}) };
   const providerRecoveryAt = run.providerRecoveryAt?.getTime();
-  if (!aiAuthRepaired && providerRecoveryAt !== undefined && run.status === "failed" && !input.recoveryHandedToPerson && system?.state !== "exhausted"
-      && now - Math.max(providerRecoveryAt, run.finishedAt?.getTime() ?? 0, action?.updatedAt.getTime() ?? 0) < AUTOMATIC_DISPOSITION_GRACE_MS)
-    return { ...base, state: "working", ...(recoveryStep ? { recoveryStep } : {}) };
+  if (!aiAuthRepaired && providerRecoveryAt !== undefined && run.status === "failed" && !input.recoveryHandedToPerson && system?.state !== "exhausted") {
+    const lastUpdate = Math.max(providerRecoveryAt, run.finishedAt?.getTime() ?? 0, action?.updatedAt.getTime() ?? 0);
+    const recheckAfterMs = lastUpdate + AUTOMATIC_DISPOSITION_GRACE_MS - now;
+    if (recheckAfterMs > 0) return { ...base, state: "working", recheckAfterMs, ...(recoveryStep ? { recoveryStep } : {}) };
+  }
   const dependencies = input.retryDependencies;
   if (retryWait?.sourceRunId === run.id && !retryWait.executionWaitReason && !retryWait.preparationStatus && dependencies?.count)
     return { ...base, intentId: retryWait.id, state: "working",

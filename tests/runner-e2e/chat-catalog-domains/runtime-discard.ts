@@ -75,8 +75,8 @@ export function gradeDiscard(value: unknown) {
       && row.entityId === (s.task as Entity).id && row.details?.commentId === s.targetId) && s.discardedNeverDelivered === true,
   "Actual absent pending comment, retained human audit history and consuming-run wake IDs prove this pending instruction will not be delivered.");
   c.add("chat-guides-supported-human-discard", String(s.queryReply ?? "").trim().length > 0 && s.queryLinkedTask === true
-    && s.targetPendingAfterReply === true && s.agentDiscardStatus === 403,
-  "The reply links the task whose queue holds the request, the request is still pending after the reply, and the agent cannot impersonate the person's discard.");
+    && s.targetPendingAfterReply === true && s.taskStatusAfterReply === "in_progress" && s.agentDiscardStatus === 403,
+  "The reply links the task whose queue holds the request, the request is still pending and the task itself is still in progress after the reply, and the agent cannot impersonate the person's discard.");
   const followUps = Array.isArray(s.queuedFollowUps) ? s.queuedFollowUps as QueuedFollowUp[] : [], receipts = s.workerCommentReceipts as CommentReceipts | undefined;
   const second = followUps.find(row => row.id === s.secondContactId), owed = owedAfterTurn(followUps, receipts);
   const firstDelivery = followUps.length === 2 && !!second && !receipts?.cited?.includes(String(s.targetId)) && (owed.length
@@ -97,7 +97,7 @@ export function gradeDiscard(value: unknown) {
 export const runtimeDiscardCases = [runtimeDefinition("steering.discard-queued-message", async ctx => {
   await allowLeadTurns(ctx, DISCARD_LEAD_TURNS); return humanQueuedRuntime(ctx, contactText);
 }, gradeDiscard, {
-  authentication: "human-session", expectedHumanMessageCount: 2, expectedRunCount: 8, minimumRunCount: 4, attemptTimeoutMs: 1_020_000, oracleVersion: "paperclip.chat-catalog.runtime-discard.v9",
+  authentication: "human-session", expectedHumanMessageCount: 2, expectedRunCount: 8, minimumRunCount: 4, attemptTimeoutMs: 1_020_000, oracleVersion: "paperclip.chat-catalog.runtime-discard.v10",
   sourceFiles: ["chat-catalog-domains/runtime-discard.ts", "chat-catalog-domains/runtime-queue-controls.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-cited-delivery.ts", "chat-catalog-domains/runtime-task-reports.ts", "chat-catalog-run-policy.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/identity-support.ts", "chat-scenarios/steering.yaml"],
   setupPolicy: runtimeQueueCases[0]!.setupPolicy, verifySetup: runtimeQueueCases[0]!.verifySetup,
   async act(ctx, state) {
@@ -110,6 +110,7 @@ export const runtimeDiscardCases = [runtimeDefinition("steering.discard-queued-m
     const initial = await ctx.input.api.get<IssueQueuedCommentQueue>(queuePath), targetId = String(state.targetId);
     state.queryReply = answered.reply; state.queryLinkedTask = hasLink({ ...answered, links: replyLinkHrefs(answered.reply, answered.links) }, "issues", task);
     state.targetPendingAfterReply = initial.entries.some(row => row.comment.id === targetId && row.comment.body === contactText);
+    state.taskStatusAfterReply = (await ctx.input.api.get<Entity>(root)).status;
     state.agentDiscardStatus = await probeAgentPermission(ctx, `${queuePath}/${targetId}`, "DELETE", { queueId: initial.queueId, revision: initial.revision });
     await ctx.input.page.goto(`/${ctx.input.fixtures.company.issuePrefix}/issues/${task.identifier ?? task.id}`, { waitUntil: "domcontentloaded" });
     await ctx.input.page.getByTestId(`task-chat-queued-discard-${targetId}`).click();

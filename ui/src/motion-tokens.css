@@ -7,10 +7,14 @@
   --motion-duration-fast: 160ms;
   --motion-duration-base: 240ms;
   --motion-duration-slow: 360ms;
+  --motion-deep-link-highlight: 2200ms;
   --decision-card-motion-travel: -6;
   --decision-card-motion-enter-scale: 0.99;
   --decision-card-motion-exit-scale: 0.98;
   --sidebar-agent-tile-motion-scale: 0.92;
+  /* How long a picked agent stays happy; the hop is its first part. */
+  --motion-sidebar-agent-picked: 1400ms;
+  --motion-sidebar-agent-hop: 560ms;
   --onboarding-motion-step: 280ms;
   --onboarding-motion-capsule: 1000ms;
   --onboarding-motion-preview: 450ms;

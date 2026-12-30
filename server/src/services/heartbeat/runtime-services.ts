@@ -5,7 +5,8 @@ import { parseObject } from "../../adapters/utils.js";
 import { assertLowTrustRuntimeServicesAllowed } from "../low-trust-runtime-containment.js";
 import {
   buildWorkspaceReadyComment, buildWorkspaceReadyMetadata, buildWorkspaceReadyPresentation,
-  ensureRuntimeServicesForRun, listServicesNotStartedForRun, persistAdapterManagedRuntimeServices,
+  ensureRuntimeServicesForRun, listConfiguredRuntimeServiceEntries, listServicesNotStartedForRun,
+  persistAdapterManagedRuntimeServices,
   type RealizedExecutionWorkspace, type RuntimeServiceRef,
 } from "../workspace-runtime.js";
 import { clearPendingFolderNotice, postUnusedSettingNotice, readPendingFolderNotice, servicesNotStartedNotice, unusedFolderNotice, type UnusedSettingNotice } from "./unused-saved-settings.js";
@@ -92,7 +93,7 @@ export function prepareHeartbeatRuntimeServiceIntents(input: {
 }
 
 export async function startHeartbeatRuntimeServices(db: Db, input: RuntimeServiceContext & {
-  persistedExecutionWorkspace: { id: string; metadata?: Record<string, unknown> | null } | null;
+  persistedExecutionWorkspace: { id: string; providerType?: string | null; metadata?: Record<string, unknown> | null } | null;
   hostExecutionWorkspaceConfig: Record<string, unknown>;
   skipHostProvision?: boolean;
   adapterEnv: RuntimeInput["adapterEnv"];
@@ -100,6 +101,17 @@ export async function startHeartbeatRuntimeServices(db: Db, input: RuntimeServic
 }) {
   const { run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog,
     persistedExecutionWorkspace, hostExecutionWorkspaceConfig, adapterEnv, workspaceOperationRecorder } = input;
+  const hasConfiguredServices =
+    listConfiguredRuntimeServiceEntries(hostExecutionWorkspaceConfig).length > 0;
+  if (
+    input.skipHostProvision === true &&
+    !hasConfiguredServices &&
+    !executionWorkspace.created &&
+    persistedExecutionWorkspace?.providerType === "plugin" &&
+    (!issueId || readPendingFolderNotice(persistedExecutionWorkspace?.metadata, issueId) === null)
+  ) {
+    return [];
+  }
   const runtimeServices = await ensureRuntimeServicesForRun({
     db,
     runId: run.id,

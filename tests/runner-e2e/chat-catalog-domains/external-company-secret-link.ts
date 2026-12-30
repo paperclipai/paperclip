@@ -14,7 +14,7 @@ export async function followCompanySecretReplyLink(page: Page, input: {
   commentId: string; origin: string; prefix: string; timeout: number;
 }): Promise<CompanySecretReplyLinkProof | undefined> {
   const proof = await followSecretSetupLink(page, {
-    ...input,
+    source: { commentId: input.commentId }, origin: input.origin, prefix: input.prefix, timeout: input.timeout,
     entry: async (_route, remaining) => {
       const tab = page.getByRole("tab", { name: "Secrets", exact: true });
       await tab.waitFor({ state: "visible", timeout: remaining() }).catch(() => undefined);
@@ -22,5 +22,5 @@ export async function followCompanySecretReplyLink(page: Page, input: {
       return page.getByRole("button", { name: "New secret", exact: true }).first();
     },
   });
-  return proof && { ...proof, reachedSecretEntry: true };
+  return proof && { ...proof, commentId: input.commentId, reachedSecretEntry: true };
 }

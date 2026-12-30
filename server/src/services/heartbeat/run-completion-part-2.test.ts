@@ -31,6 +31,7 @@ import { requestedRunCancellation } from "../run-cancellation.js";
 import { ProjectAccessDeniedError } from "../project-access-denial.js";
 import { REMOTE_WORKSPACE_SANDBOX_DISK_FULL, RemoteWorkspaceOperationError, RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, RemoteWorkspaceRestoreError } from "../remote-workspace-transport.js";
 import { EnvironmentRunError, environmentRunOrchestrator } from "../environment-run-orchestrator.js";
+import { EnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
 import { ReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
 import { PluginWorkerUnavailableError } from "../plugin-worker-unavailable-error.js";
 import { PluginRunnerTaskCleanupPendingError } from "../plugin-runner-task-cleanup-pending-error.js";
@@ -624,6 +625,44 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         },
       },
     });
+  });
+
+  it("retries a run whose managed sandbox Paperclip archived while its provider was down, and defers Sentry", async () => {
+    const f = await fixture();
+    vi.mocked(reportRunFailure).mockClear();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled" } as never);
+    const inactive = new EnvironmentRunError("environment_inactive", 'Environment "Paperclip Sandbox (Legacy)" is not active (status: archived).', {
+      environmentId: "env-managed", driver: "sandbox",
+    });
+    const error = new EnvironmentProviderUnavailableError({
+      environmentId: "env-managed", environmentName: "Paperclip Sandbox (Legacy)", driver: "sandbox",
+      evidence: { reason: "provider_unavailable_archived" }, cause: inactive,
+    });
+
+    await f.completion.failRunSetup(f.setup(error));
+
+    expect(await read(f.run.id)).toMatchObject({
+      status: "failed",
+      errorCode: "environment_provider_unavailable",
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        environmentProvider: { environmentId: "env-managed", environmentName: "Paperclip Sandbox (Legacy)" },
+        providerFailure: { phase: "startup", retryability: "transient", providerCode: "provider_unavailable_archived" },
+      },
+    });
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+    expect(f.deps.setRunStatusIfRunning.mock.calls.find(call => call[1] === "failed")?.[3])
+      .toMatchObject({ phase: "setup", environmentProviderRetry: "pending" });
+    expect(reportRunFailure).toHaveBeenCalledWith(db, expect.objectContaining({ id: f.run.id, errorCode: "environment_provider_unavailable" }),
+      expect.objectContaining({ phase: "setup", environmentProviderRetry: "scheduled" }));
+  });
+
+  it("keeps an operator-archived environment a permanent setup failure", async () => {
+    const f = await fixture();
+    await f.completion.failRunSetup(f.setup(new EnvironmentRunError("environment_inactive",
+      'Environment "Team sandbox" is not active (status: archived).', { environmentId: "env-user", driver: "sandbox" })));
+    expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "setup_failed" });
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 
   it("does not classify non-transient HTTP 400 JsonRpcCallError in failRunSetup as environment_provider_unavailable", async () => {

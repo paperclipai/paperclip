@@ -9,7 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import multer from "multer";
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { inUuidArray } from "../database-id-filter.js";
 import { activityLog } from "@paperclipai/db";
 import type { StorageService } from "../storage/types.js";
 import {
@@ -43,7 +44,7 @@ import { normalizeProjectRepositoryUrl, resolveProjectRepositorySelection } from
 import { toolAccessService } from "../services/tool-access.js";
 import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
-import { agents, authUsers, companyMemberships, instanceUserRoles, issues, projectAccessMembers, projectContextItems, teamMembers, teams } from "@paperclipai/db";
+import { agents, authUsers, companyMemberships, instanceUserRoles, issues, projectAccessMembers, projectContextItems, projects, teamMembers, teams } from "@paperclipai/db";
 import {
   autoUnassignLowTrustAssignees,
   findPrivateSubtreeIssueIdsForProjects,
@@ -70,11 +71,12 @@ import {
   workspaceRuntimeControlTargetSchema,
 } from "@paperclipai/shared";
 import type { ProjectChatTask, ProjectChatTaskPage, WorkspaceRuntimeDesiredState, WorkspaceRuntimeServiceStateMap } from "@paperclipai/shared";
-import { issueReadSqlCondition } from "../services/authorization.js";
+import { issueReadSqlCondition, projectReadSqlCondition } from "../services/authorization.js";
 import { loadTaskGroups } from "../services/task-groups.js";
 import { getConversationByAgentRefWithReadState, withConversationReadState } from "../services/agent-chat-read-state.js";
 import { issueService } from "../services/issues.js";
-import { listProjectChatTimeline, postProjectChatMessage, type ProjectChatCursor } from "../services/project-chat.js";
+import { taskAsksPersonCondition } from "../services/task-groups.js";
+import { listProjectChatLinkedTaskIds, listProjectChatTimeline, postProjectChatMessage, type ProjectChatCursor } from "../services/project-chat.js";
 import { trackProjectCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { accessService, projectService, logActivity, teamService, workspaceOperationService } from "../services/index.js";
@@ -83,11 +85,16 @@ import { badRequest, conflict, forbidden, notFound, unprocessable } from "../err
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { assertManagedSandboxAllowsHostWorkspaceCommand, assertManagedSandboxAllowsHostWorkspaceFolder } from "../services/managed-sandbox-host-floor.js";
-import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
+import { assertBoard, assertBoardOrAgent, assertCompanyAccess, boardAccessRequired, getAccessibleResource, getActorInfo } from "./authz.js";
 import { assertStandardTrustAgent, isStandardTrustRequest } from "./agent-person-authz.js";
 import { canActorReadPrivateAgent, isDirectSubordinateAgent } from "../services/agent-privacy.js";
 import { resolveActorResponsibleUserIds } from "../services/authorization-read-scope.js";
-import { ensureProjectAccessMember } from "../services/projects.js";
+import { ensureProjectAccessMember, type ProjectRow } from "../services/projects.js";
+import {
+  createProjectListTiming,
+  createProjectReadTiming,
+  type ProjectReadTiming,
+} from "../services/project-read-timing.js";
 import {
   buildWorkspaceRuntimeDesiredStatePatch,
   listConfiguredRuntimeServiceEntries,
@@ -105,6 +112,7 @@ import { getTelemetryClient } from "../telemetry.js";
 import { appendWithCap } from "../adapters/utils.js";
 import { secretService } from "../services/secrets.js";
 
+const ASKING_TASKS_LIMIT = 500;
 const WORKSPACE_CONTROL_OUTPUT_MAX_CHARS = 256 * 1024;
 const SHARED_WORKSPACE_STOP_AND_RESTART_ACTIONS = new Set(["stop", "restart"]);
 
@@ -201,25 +209,52 @@ export function projectRoutes(db: Db, storage?: StorageService) {
   }
 
   const verifiedReadableProjectByRequest = new WeakMap<Request, { id: string; companyId: string }>();
+  const resolvedProjectRowByRequest = new WeakMap<Request, ProjectRow>();
+  const projectReadTimingByRequest = new WeakMap<Request, ProjectReadTiming>();
 
-  async function normalizeProjectReference(req: Request, rawId: string) {
+  function isFullProjectRow(candidate: unknown): candidate is ProjectRow {
+    if (!candidate || typeof candidate !== "object") return false;
+    const row = candidate as Record<string, unknown>;
+    return (
+      typeof row.id === "string" &&
+      typeof row.companyId === "string" &&
+      typeof row.name === "string" &&
+      typeof row.status === "string" &&
+      typeof row.visibility === "string" &&
+      row.createdAt instanceof Date
+    );
+  }
+
+  function isProjectDetailGetRequest(req: Request): boolean {
+    return req.method === "GET" && /^\/projects\/[^/]+\/?$/.test(req.path);
+  }
+
+  async function normalizeProjectReference(req: Request, rawId: string, timing?: ProjectReadTiming) {
     if (isUuidLike(rawId)) return rawId;
     const companyId = await resolveCompanyIdForProjectReference(req);
     if (!companyId) return rawId;
     const urlKey = normalizeProjectUrlKey(rawId);
     if (!urlKey) return rawId;
-    const candidateProjects = typeof svc.listUrlKeyCandidates === "function"
-      ? await svc.listUrlKeyCandidates(companyId, urlKey)
-      : (await svc.list(companyId, { includeArchived: true })).filter(
-          (project) => deriveProjectUrlKey(project.name, project.id) === urlKey,
-        );
-    const matches = await filterProjectsForActor(req, candidateProjects);
+    const loadCandidates = async (): Promise<Array<{ id: string; companyId: string; name: string }>> =>
+      typeof svc.listUrlKeyCandidates === "function"
+        ? svc.listUrlKeyCandidates(companyId, urlKey)
+        : svc
+            .list(companyId, { includeArchived: true })
+            .then((rows) => rows.filter((project) => deriveProjectUrlKey(project.name, project.id) === urlKey));
+    const candidateProjects = timing ? await timing.time("resolve", loadCandidates) : await loadCandidates();
+    const matches = timing
+      ? await timing.time("access", () => filterProjectsForActor(req, candidateProjects))
+      : await filterProjectsForActor(req, candidateProjects);
     if (matches.length > 1) {
       throw conflict("Project shortname is ambiguous in this company. Use the project ID.");
     }
     if (matches.length === 1) {
-      verifiedReadableProjectByRequest.set(req, { id: matches[0]!.id, companyId });
-      return matches[0]!.id;
+      const match = matches[0]!;
+      verifiedReadableProjectByRequest.set(req, { id: match.id, companyId });
+      if (isFullProjectRow(match)) {
+        resolvedProjectRowByRequest.set(req, match);
+      }
+      return match.id;
     }
     return rawId;
   }
@@ -452,7 +487,11 @@ export function projectRoutes(db: Db, storage?: StorageService) {
 
   router.param("id", async (req, _res, next, rawId) => {
     try {
-      req.params.id = await normalizeProjectReference(req, rawId);
+      const timing = isProjectDetailGetRequest(req)
+        ? createProjectReadTiming({ lookupKind: isUuidLike(rawId) ? "uuid" : "slug" })
+        : undefined;
+      if (timing) projectReadTimingByRequest.set(req, timing);
+      req.params.id = await normalizeProjectReference(req, rawId, timing);
       next();
     } catch (err) {
       next(err);
@@ -533,83 +572,186 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const includeArchived = req.query.includeArchived === "true";
-    if (req.query.view === "summary") {
-      const page = projectDiscoverySchema.extend({ limit: z.coerce.number().int().min(1).max(50).default(50) }).parse({
-        limit: req.query.limit, cursor: req.query.cursor,
-      });
-      const candidateIds = await access.projectDiscoveryCandidateIds(req.actor, companyId);
-      const visible: ProjectDiscoveryPage["projects"] = [];
-      let cursor = page.cursor;
-      // Scan bounded projections; authorization runs before selecting the public
-      // page/cursor so denied projects neither fill pages nor leak their IDs.
-      while (visible.length <= page.limit) {
-        const batch = await svc.listSummaries(companyId, { limit: 51, cursor, includeArchived, candidateIds });
-        const allowed = await filterProjectsForActor(req, batch.map(project => ({ ...project, companyId })));
-        visible.push(...allowed.map(({ companyId: _companyId, ...project }) => project));
-        if (batch.length < 51) break;
-        cursor = batch.at(-1)!.id;
-      }
-      const selected = visible.slice(0, page.limit);
-      res.json({ projects: selected, nextCursor: visible.length > page.limit ? selected.at(-1)!.id : null } satisfies ProjectDiscoveryPage);
-      return;
-    }
-    if (req.actor.type === "board") {
-      const [listedProjects, boardReadDecision] = await Promise.all([
-        svc.list(companyId, { includeArchived }),
-        access.decide({
-          actor: req.actor,
-          action: "project:read",
-          resource: { type: "company", companyId },
-        }),
-      ]);
-      const bypassesProjectPrivacy =
-        boardReadDecision.reason === "allow_local_board";
-      if (boardReadDecision.allowed) {
-        const projectsNeedingPerProjectCheck = listedProjects.filter(
-          (project) =>
-            typeof project.id !== "string" ||
-            typeof project.companyId !== "string" ||
-            project.companyId !== companyId ||
-            (!bypassesProjectPrivacy && project.visibility !== "open"),
+    const view = req.query.view === "summary" ? "summary" : "full";
+    const timing = createProjectListTiming({ view });
+    await timing.run(async () => {
+      if (view === "summary") {
+        const page = projectDiscoverySchema.extend({ limit: z.coerce.number().int().min(1).max(50).default(50) }).parse({
+          limit: req.query.limit, cursor: req.query.cursor,
+        });
+        const candidateIds = await timing.time("candidates", () =>
+          access.projectDiscoveryCandidateIds(req.actor, companyId),
         );
-        if (projectsNeedingPerProjectCheck.length === 0) {
-          res.json(listedProjects);
-          return;
+        const visible: ProjectDiscoveryPage["projects"] = [];
+        let cursor = page.cursor;
+        while (visible.length <= page.limit) {
+          const batch = await timing.time("list", () =>
+            svc.listSummaries(companyId, { limit: 51, cursor, includeArchived, candidateIds }),
+          );
+          const allowed = await timing.time("filter", () =>
+            filterProjectsForActor(req, batch.map(project => ({ ...project, companyId }))),
+          );
+          visible.push(...allowed.map(({ companyId: _companyId, ...project }) => project));
+          if (batch.length < 51) break;
+          cursor = batch.at(-1)!.id;
         }
-        const allowedCheckedProjects = await filterProjectsForActor(req, projectsNeedingPerProjectCheck);
-        const allowedCheckedSet = new Set(allowedCheckedProjects);
-        const needsCheckSet = new Set(projectsNeedingPerProjectCheck);
-        res.json(
-          listedProjects.filter(
-            (project) => !needsCheckSet.has(project) || allowedCheckedSet.has(project),
-          ),
-        );
+        const selected = visible.slice(0, page.limit);
+        timing.setAttributes({ "paperclip.project_list.count": selected.length });
+        res.setHeader("Server-Timing", timing.header());
+        res.json({ projects: selected, nextCursor: visible.length > page.limit ? selected.at(-1)!.id : null } satisfies ProjectDiscoveryPage);
         return;
       }
-      res.json(await filterProjectsForActor(req, listedProjects));
-      return;
-    }
-    const [result, standardTrust] = await Promise.all([
-      svc.list(companyId, { includeArchived }),
-      isStandardTrustRequest(db, req, companyId),
-    ]);
-    const visible = await filterProjectsForActor(req, result);
-    res.json(
-      standardTrust
+      if (req.actor.type === "board") {
+        const [listedProjects, boardReadDecision] = await Promise.all([
+          timing.time("list", () => svc.list(companyId, { includeArchived })),
+          timing.time("decide", () =>
+            access.decide({
+              actor: req.actor,
+              action: "project:read",
+              resource: { type: "company", companyId },
+            }),
+          ),
+        ]);
+        const bypassesProjectPrivacy =
+          boardReadDecision.reason === "allow_local_board";
+        if (boardReadDecision.allowed) {
+          const projectsNeedingPerProjectCheck = listedProjects.filter(
+            (project) =>
+              typeof project.id !== "string" ||
+              typeof project.companyId !== "string" ||
+              project.companyId !== companyId ||
+              (!bypassesProjectPrivacy && project.visibility !== "open"),
+          );
+          if (projectsNeedingPerProjectCheck.length === 0) {
+            timing.setAttributes({ "paperclip.project_list.count": listedProjects.length });
+            res.setHeader("Server-Timing", timing.header());
+            res.json(listedProjects);
+            return;
+          }
+          const allowedCheckedProjects = await timing.time("filter", () =>
+            filterProjectsForActor(req, projectsNeedingPerProjectCheck),
+          );
+          const allowedCheckedSet = new Set(allowedCheckedProjects);
+          const needsCheckSet = new Set(projectsNeedingPerProjectCheck);
+          const filteredProjects = listedProjects.filter(
+            (project) => !needsCheckSet.has(project) || allowedCheckedSet.has(project),
+          );
+          timing.setAttributes({ "paperclip.project_list.count": filteredProjects.length });
+          res.setHeader("Server-Timing", timing.header());
+          res.json(filteredProjects);
+          return;
+        }
+        const filteredProjects = await timing.time("filter", () =>
+          filterProjectsForActor(req, listedProjects),
+        );
+        timing.setAttributes({ "paperclip.project_list.count": filteredProjects.length });
+        res.setHeader("Server-Timing", timing.header());
+        res.json(filteredProjects);
+        return;
+      }
+      const [result, standardTrust] = await Promise.all([
+        timing.time("list", () => svc.list(companyId, { includeArchived })),
+        timing.time("trust", () => isStandardTrustRequest(db, req, companyId)),
+      ]);
+      const visible = await timing.time("filter", () => filterProjectsForActor(req, result));
+      const payload = standardTrust
         ? visible
-        : visible.map((project) => ({ ...project, goalId: null, goalIds: [], goals: [] })),
-    );
+        : visible.map((project) => ({ ...project, goalId: null, goalIds: [], goals: [] }));
+      timing.setAttributes({ "paperclip.project_list.count": payload.length });
+      res.setHeader("Server-Timing", timing.header());
+      res.json(payload);
+    });
   });
 
   router.get("/projects/:id", async (req, res) => {
     const id = req.params.id as string;
-    const project = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
+    const timing =
+      projectReadTimingByRequest.get(req) ??
+      createProjectReadTiming({ lookupKind: isUuidLike(id) ? "uuid" : "slug" });
+    const sendServerTiming = () => {
+      if (!res.headersSent) {
+        res.setHeader("Server-Timing", timing.header());
+      }
+    };
+    const checkStandardTrust = (companyId: string) =>
+      req.actor.type === "agent"
+        ? timing.time("trust", () => isStandardTrustRequest(db, req, companyId))
+        : Promise.resolve(true);
+
+    const preloadedRow = resolvedProjectRowByRequest.get(req);
+    const canHydrateRow = typeof svc.hydrateRow === "function";
+    const canLoadRow = typeof svc.getRowById === "function";
+
+    if (preloadedRow && preloadedRow.id === id && canHydrateRow) {
+      const accessibleRow = await getAccessibleResource(req, res, preloadedRow, "Project not found");
+      if (!accessibleRow) return;
+      const [project, readAllowed, standardTrust] = await Promise.all([
+        timing.time(
+          "hydrate",
+          () => svc.hydrateRow(accessibleRow, { observeSubphase: timing.subphase }),
+          { "paperclip.project_read.preloaded_row": true, "paperclip.project_read.found": true },
+        ),
+        assertProjectReadAllowed(req, res, accessibleRow),
+        checkStandardTrust(accessibleRow.companyId),
+      ]);
+      if (!readAllowed) return;
+      sendServerTiming();
+      res.json(
+        standardTrust
+          ? project
+          : { ...project, goalId: null, goalIds: [], goals: [] },
+      );
+      return;
+    }
+
+    if (canLoadRow && canHydrateRow) {
+      const row = isUuidLike(id)
+        ? await timing.time("resolve", () => svc.getRowById(id), {
+            "paperclip.project_read.preloaded_row": false,
+          })
+        : null;
+      const accessibleRow = await getAccessibleResource(req, res, row, "Project not found");
+      if (!accessibleRow) return;
+      const alreadyVerified = verifiedReadableProjectByRequest.get(req);
+      const checkReadAllowed = () =>
+        alreadyVerified && alreadyVerified.id === accessibleRow.id && alreadyVerified.companyId === accessibleRow.companyId
+          ? Promise.resolve(true)
+          : timing.time("access", () => assertProjectReadAllowed(req, res, accessibleRow));
+      const [project, readAllowed, standardTrust] = await Promise.all([
+        timing.time(
+          "hydrate",
+          () => svc.hydrateRow(accessibleRow, { observeSubphase: timing.subphase }),
+          { "paperclip.project_read.preloaded_row": false, "paperclip.project_read.found": true },
+        ),
+        checkReadAllowed(),
+        checkStandardTrust(accessibleRow.companyId),
+      ]);
+      if (!readAllowed) return;
+      sendServerTiming();
+      res.json(
+        standardTrust
+          ? project
+          : { ...project, goalId: null, goalIds: [], goals: [] },
+      );
+      return;
+    }
+
+    const project = await getAccessibleResource(
+      req,
+      res,
+      timing.time("resolve", () => svc.getById(id)),
+      "Project not found",
+    );
     if (!project) return;
+    const alreadyVerified = verifiedReadableProjectByRequest.get(req);
     const [readAllowed, standardTrust] = await Promise.all([
-      assertProjectReadAllowed(req, res, project),
-      isStandardTrustRequest(db, req, project.companyId),
+      alreadyVerified && alreadyVerified.id === project.id && alreadyVerified.companyId === project.companyId
+        ? Promise.resolve(true)
+        : timing.time("access", () => assertProjectReadAllowed(req, res, project)),
+      checkStandardTrust(project.companyId),
     ]);
     if (!readAllowed) return;
+    sendServerTiming();
     res.json(
       standardTrust
         ? project
@@ -720,40 +862,56 @@ export function projectRoutes(db: Db, storage?: StorageService) {
       return;
     }
     const cursor = query.data.cursor ? parseProjectChatCursor(query.data.cursor) : null;
-    const readable = await issueReadSqlCondition(db, req.actor);
+    const [readable, readableProject, linkedTaskIds] = await Promise.all([
+      issueReadSqlCondition(db, req.actor),
+      projectReadSqlCondition(db, req.actor),
+      listProjectChatLinkedTaskIds(db, { companyId: project.companyId, projectId: project.id, actor: req.actor }),
+    ]);
     const limit = query.data.limit ?? 50;
     const trimmedSearch = query.data.q?.trim() ?? "";
     const escapedSearch = trimmedSearch.replace(/[\\%_]/g, "\\$&");
     const searchCondition = trimmedSearch
       ? sql`(${issues.title} ILIKE ${`%${escapedSearch}%`} ESCAPE '\\' OR coalesce(${issues.identifier}, '') ILIKE ${`%${escapedSearch}%`} ESCAPE '\\')`
       : undefined;
-    const rows = await db
+    const readRows = (condition: SQL | undefined, count: number) => db
       .select({
         issueId: issues.id,
         identifier: issues.identifier,
         title: issues.title,
         status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
+        projectId: issues.projectId,
+        projectName: projects.name,
         createdAt: issues.createdAt,
         updatedAt: issues.updatedAt,
         updatedAtCursor: sql<string>`${issues.updatedAt}::text`,
       })
       .from(issues)
+      .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, issues.companyId), readableProject))
       .where(and(
         eq(issues.companyId, project.companyId),
-        eq(issues.projectId, project.id),
+        linkedTaskIds.length
+          ? or(eq(issues.projectId, project.id), inUuidArray(issues.id, linkedTaskIds))
+          : eq(issues.projectId, project.id),
         isNull(issues.conversationAgentId),
         isNull(issues.hiddenAt),
         readable,
         searchCondition,
-        cursor
-          ? sql`(${issues.updatedAt}, ${issues.id}) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)`
-          : undefined,
+        condition,
       ))
       .orderBy(desc(issues.updatedAt), desc(issues.id))
-      .limit(limit + 1);
+      .limit(count);
+    const rows = await readRows(cursor
+      ? sql`(${issues.updatedAt}, ${issues.id}) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)`
+      : undefined, limit + 1);
     const page = rows.slice(0, limit);
     const last = page.at(-1);
+    // A task that waits for an answer is on the first page, however long ago it last changed.
+    if (!cursor && rows.length > limit) {
+      const listed = new Set(page.map((row) => row.issueId));
+      const asking = await readRows(taskAsksPersonCondition(project.companyId, req.actor.userId), ASKING_TASKS_LIMIT);
+      page.push(...asking.filter((row) => !listed.has(row.issueId)));
+    }
     const taskIds = page.map((row) => row.issueId);
     const groups = await loadTaskGroups(db, {
       companyId: project.companyId,
@@ -769,6 +927,7 @@ export function projectRoutes(db: Db, storage?: StorageService) {
         title: row.title,
         status: row.status as ProjectChatTask["status"],
         assigneeAgentId: row.assigneeAgentId ?? null,
+        otherProjectName: row.projectId === project.id ? null : row.projectName ?? null,
         group: groups.get(row.issueId)?.group,
         groupReason: groups.get(row.issueId)?.reason,
         createdAt: row.createdAt.toISOString(),
@@ -1155,8 +1314,7 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     if (req.actor.type === "agent") {
       await assertAgentCanMutateProjects(req, project.companyId);
       if (subjectType !== "agent") {
-        res.status(403).json({ error: "Agents can only add subordinate agents to a private project" });
-        return;
+        throw boardAccessRequired(req);
       }
       if (!(await isDirectSubordinateAgent(db, project.companyId, req.actor.agentId, subjectId))) {
         res.status(403).json({ error: "Agents can only add subordinate agents they manage to a private project" });
