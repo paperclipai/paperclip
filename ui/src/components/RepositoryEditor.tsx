@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ProjectRepository } from "@paperclipai/shared";
 import { GitBranch, LockKeyhole, Plus, X } from "lucide-react";
 import { GithubIcon } from "./icons/github-icon";
 import { SearchableSelect } from "./SearchableSelect";
-import { scoreProjectRepositoryMatch } from "@/lib/searchable-select";
+import { prepareProjectRepository, scorePreparedProjectRepository } from "@/lib/searchable-select";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
@@ -44,10 +44,19 @@ export function RepositoryEditor({ selected, onChange, state = "ready", availabl
   useEffect(() => {
     if (showPicker) picker.current?.querySelector<HTMLButtonElement>('[role="combobox"]')?.focus();
   }, [showPicker]);
-  const options = available.filter((repo) => !selected.some((item) => item.id === repo.id)).map((repo) => ({
-    key: repo.id, value: repo.id, label: repo.fullName,
-    searchText: repo.connections.join(" "), repo,
-  }));
+  const options = useMemo(() => {
+    const selectedIds = new Set(selected.map((item) => item.id));
+    return available
+      .filter((repo) => !selectedIds.has(repo.id))
+      .map((repo) => ({
+        key: repo.id,
+        value: repo.id,
+        label: repo.fullName,
+        searchText: repo.connections.join(" "),
+        repo,
+        prepared: prepareProjectRepository(repo),
+      }));
+  }, [available, selected]);
   const addClassName = selected.length ? "self-start" : "h-24 w-full flex-col gap-2";
   const addLabel = selected.length ? "Add another repo" : "Add GitHub repo";
   return (
@@ -74,8 +83,8 @@ export function RepositoryEditor({ selected, onChange, state = "ready", availabl
           <SearchableSelect<string, (typeof options)[number]>
             value="" groups={[{ id: "available", label: "Available GitHub repos", options }]}
             placeholder={addLabel} searchPlaceholder="Search GitHub repos…"
-            filterOption={(option, searchQuery) => scoreProjectRepositoryMatch(option.repo, searchQuery) !== null}
-            scoreOption={(option, searchQuery) => scoreProjectRepositoryMatch(option.repo, searchQuery)}
+            filterOption={() => true}
+            scoreOption={(option, searchQuery) => scorePreparedProjectRepository(option.prepared, searchQuery)}
             contentClassName="max-h-(--radix-popover-content-available-height) overflow-hidden [&_[data-slot=command]]:max-h-(--radix-popover-content-available-height) [&_[data-slot=command-list]]:min-h-0 [&_[data-slot=command-list]]:flex-1 [&_[data-slot=command-input-wrapper]]:shrink-0"
             loading={state === "loading"} loadingMessage="Loading GitHub repos…"
             emptyMessage={state === "error" ? "Couldn’t load GitHub repos. Try again." : state === "empty" ? "No repos available. Connect an account with repo access." : "No matching repos. Try another search or connection."}

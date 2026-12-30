@@ -131,7 +131,6 @@ function scoreTokenAgainstWords(
     }
   });
 
-  // Only consider compact/initials across words that have not already been consumed by another token.
   const unusedWordIndices: number[] = [];
   for (let i = 0; i < words.length; i += 1) {
     const used = usedPerWord?.[i];
@@ -195,9 +194,6 @@ export function scoreFuzzyTextFields(fields: readonly FuzzySearchField[], query:
     return Number.isFinite(bestScore) ? bestScore : null;
   }
 
-  // Multi-token queries: match longer/more specific tokens first and prevent overlapping
-  // character reuse so e.g. "paperclipai/paperclip" cannot match "paperclipai/.github"
-  // by matching both tokens against the single word "paperclipai".
   const normalizedQuery = normalizeSearchText(query);
   for (let fieldIndex = 0; fieldIndex < fields.length; fieldIndex += 1) {
     const field = fields[fieldIndex]!;
@@ -303,17 +299,17 @@ function scoreRepoNameSegment(repoNameLower: string, repoQuery: string): number 
   return null;
 }
 
-/**
- * Scores a prepared GitHub repository against a search query (lower is better, `null` = no match).
- *
- * Ranking tiers:
- * 1. Exact match on full `owner/repo` or repo name (`0`)
- * 2. Prefix match on repo name (`100+`)
- * 3. Substring / fuzzy match on repo name (`200+`)
- * 4. Owner/org-only, combined `owner repo`, or secondary connection metadata matches (`300+` / `400+`)
- *
- * Queries containing `/` strictly match the owner before `/` and repo name after `/`.
- */
+function hasOverlappingTokens(tokens: readonly string[]): boolean {
+  for (let i = 0; i < tokens.length; i += 1) {
+    for (let j = i + 1; j < tokens.length; j += 1) {
+      if (tokens[i]!.includes(tokens[j]!) || tokens[j]!.includes(tokens[i]!)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function scorePreparedProjectRepository(
   prepared: PreparedProjectRepository,
   query: string,
@@ -351,18 +347,15 @@ export function scorePreparedProjectRepository(
     return repoScore + ownerScore;
   }
 
-  // Tier 1: exact match on full owner/repo or repo name
   if (prepared.fullNameLower === normalizedQuery || prepared.repoNameLower === normalizedQuery) {
     return 0;
   }
 
-  // Tier 2 & 3: prefix, substring, or fuzzy match on repo name
   const repoNameScore = scoreRepoNameSegment(prepared.repoNameLower, normalizedQuery);
   if (repoNameScore !== null) {
     return repoNameScore;
   }
 
-  // Tier 4a: owner/org-only match
   if (prepared.ownerLower) {
     if (prepared.ownerLower === normalizedQuery) return 300;
     if (prepared.ownerLower.startsWith(normalizedQuery)) {
@@ -374,7 +367,6 @@ export function scorePreparedProjectRepository(
     }
   }
 
-  // Tier 4b: multi-token match spanning owner + repo name (e.g. "paperclipai paperclip")
   const queryTokens = searchWords(normalizedQuery);
   if (queryTokens.length > 1) {
     const ownerAndRepoFuzzy = scoreFuzzyTextFields(
@@ -389,7 +381,6 @@ export function scorePreparedProjectRepository(
     }
   }
 
-  // Tier 4c: secondary connection metadata match
   if (prepared.connectionsLower) {
     if (prepared.connectionsLower.includes(normalizedQuery)) {
       return 400;
@@ -398,6 +389,31 @@ export function scorePreparedProjectRepository(
       const connectionFuzzy = scoreFuzzyTextMatch(prepared.connectionsLower, normalizedQuery);
       if (connectionFuzzy !== null) {
         return 420 + Math.min(connectionFuzzy, 999) * 0.001;
+      }
+    }
+    if (queryTokens.length > 1) {
+      const repoAndConnectionFuzzy = scoreFuzzyTextFields(
+        [
+          { text: prepared.repoNameLower, weight: 0 },
+          { text: prepared.connectionsLower, weight: 20 },
+        ],
+        normalizedQuery,
+      );
+      if (repoAndConnectionFuzzy !== null) {
+        return 430 + Math.min(repoAndConnectionFuzzy, 999) * 0.001;
+      }
+      if (!hasOverlappingTokens(queryTokens)) {
+        const crossFieldFuzzy = scoreFuzzyTextFields(
+          [
+            { text: prepared.repoNameLower, weight: 0 },
+            { text: prepared.ownerLower, weight: 10 },
+            { text: prepared.connectionsLower, weight: 20 },
+          ],
+          normalizedQuery,
+        );
+        if (crossFieldFuzzy !== null) {
+          return 450 + Math.min(crossFieldFuzzy, 999) * 0.001;
+        }
       }
     }
   }
@@ -412,11 +428,6 @@ export function scoreProjectRepositoryMatch(
   return scorePreparedProjectRepository(prepareProjectRepository(repo), query);
 }
 
-/**
- * Scores and ranks items by `scoreItem(item)` (lower is better). When `keepUnmatched` is true
- * (e.g. server-filtered results where the server may have matched fields not present client-side),
- * unmatched items are preserved at the end in their original order.
- */
 export function rankBySearchScore<T>(
   items: readonly T[],
   scoreItem: (item: T) => number | null,

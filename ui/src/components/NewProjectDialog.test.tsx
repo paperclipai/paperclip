@@ -1329,7 +1329,6 @@ it("filters and ranks repository search results accurately for partial and owner
         (el) => el.querySelector(".font-medium")?.textContent ?? "",
       );
 
-    // 1. Partial query "paperclip": exact repo match first, then repo prefixes, then repo substrings, then owner/connection matches.
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "paperclip");
       searchInput.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1346,7 +1345,6 @@ it("filters and ranks repository search results accurately for partial and owner
     expect(partialNames.indexOf("paperclipai/my-paperclip")).toBeLessThan(partialNames.indexOf("paperclipai/.github"));
     expect(partialNames.indexOf("paperclipai/.github")).toBeLessThan(partialNames.indexOf("other/unrelated"));
 
-    // 2. Full owner/repo query "paperclipai/paperclip": excludes non-matching repos in the same org and surfaces exact match first.
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
         searchInput,

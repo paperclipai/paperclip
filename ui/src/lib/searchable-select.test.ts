@@ -161,4 +161,22 @@ describe("scoreProjectRepositoryMatch", () => {
     expect(scoreProjectRepositoryMatch(repo("paperclipai/.github"), "paperclipai/.github")).toBe(0);
     expect(scoreProjectRepositoryMatch(repo("paperclipai/agent-plugins"), "paperclipai/.github")).toBeNull();
   });
+
+  it("preserves lower-ranked cross-field searches spanning repository name or owner and connection", () => {
+    const workService = repo("org/service", ["Work GitHub"]);
+    const personalService = repo("org/service-personal", ["Personal GitHub"]);
+    const directWorkService = repo("org/service-work", ["Personal GitHub"]);
+
+    const directScore = scoreProjectRepositoryMatch(directWorkService, "service Work");
+    const mixedRepoConnScore = scoreProjectRepositoryMatch(workService, "service Work");
+    const mixedOwnerConnScore = scoreProjectRepositoryMatch(workService, "org Work");
+    const nonMatchingScore = scoreProjectRepositoryMatch(personalService, "service Work");
+
+    expect(directScore).not.toBeNull();
+    expect(mixedRepoConnScore).not.toBeNull();
+    expect(mixedOwnerConnScore).not.toBeNull();
+    expect(nonMatchingScore).toBeNull();
+    expect(directScore!).toBeLessThan(mixedRepoConnScore!);
+    expect(mixedRepoConnScore!).toBeLessThan(mixedOwnerConnScore!);
+  });
 });

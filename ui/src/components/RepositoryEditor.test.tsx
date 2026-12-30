@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import type { ProjectRepository } from "@paperclipai/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as searchableSelect from "@/lib/searchable-select";
 import { RepositoryEditor } from "./RepositoryEditor";
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 if (typeof globalThis.ResizeObserver === "undefined") {
@@ -100,5 +101,60 @@ describe("RepositoryEditor default repo", () => {
       "paperclipai/paperclip",
       "paperclipai/paperclip-docs",
     ]);
+  });
+
+  it("bounds repository search work linearly for a company-sized catalog", async () => {
+    const repoCount = 200;
+    const available: ProjectRepository[] = Array.from({ length: repoCount }, (_, index) => ({
+      id: `repo-${index + 1}`,
+      fullName: `org/service-${String(index + 1).padStart(3, "0")}`,
+      url: `https://github.com/org/service-${String(index + 1).padStart(3, "0")}`,
+      private: index % 3 === 0,
+      connections: ["Work GitHub"],
+    }));
+
+    const MAX_MATCH_WORK = repoCount * 3;
+    let matchWorkCount = 0;
+    const originalScore = searchableSelect.scorePreparedProjectRepository;
+    const scoreSpy = vi
+      .spyOn(searchableSelect, "scorePreparedProjectRepository")
+      .mockImplementation((prepared, query) => {
+        matchWorkCount += 1;
+        if (matchWorkCount > MAX_MATCH_WORK) {
+          throw new Error(`Runaway RepositoryEditor search work: ${matchWorkCount} > ${MAX_MATCH_WORK}`);
+        }
+        return originalScore(prepared, query);
+      });
+
+    try {
+      const container = await render({ selected: [], available });
+      const addBtn = [...container.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Add GitHub repo"),
+      )!;
+      await act(async () => {
+        addBtn.click();
+      });
+
+      const combobox = container.querySelector<HTMLButtonElement>('[role="combobox"]')!;
+      if (combobox.getAttribute("aria-expanded") !== "true") {
+        await act(async () => {
+          combobox.click();
+        });
+      }
+      expect(matchWorkCount).toBe(0);
+
+      const searchInput = document.querySelector<HTMLInputElement>('input[placeholder="Search GitHub repos…"]')!;
+      for (const query of ["service-19", "service-199"]) {
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, query);
+          searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+      }
+
+      expect(matchWorkCount).toBe(repoCount * 2);
+      expect(document.body.textContent).toContain("org/service-199");
+    } finally {
+      scoreSpy.mockRestore();
+    }
   });
 });
