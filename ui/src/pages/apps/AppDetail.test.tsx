@@ -404,6 +404,22 @@ describe("AppDetail custom MCP draft setup and error recovery", () => {
     expect(changeAuthLinks.length).toBeGreaterThan(0);
   });
 
+  it("shows Archived instead of Paused and hides the stale health message for an archived connection", async () => {
+    const connection = makeCustomMcpConnection({
+      status: "archived",
+      enabled: false,
+      firstSignInPending: false,
+      healthStatus: "ok",
+      healthMessage: "Tool catalog refreshed.",
+      requiresReauthorization: true,
+    });
+    setupDefaultMocks(connection);
+    const el = await renderAppDetail("/apps/" + connection.id + "/permissions");
+    expect(el.textContent).toContain("Archived");
+    expect(el.textContent).not.toContain("Paused");
+    expect(el.textContent).not.toContain("Tool catalog refreshed.");
+  });
+
   it("renders connection details and danger zone controls for an active custom remote MCP connection", async () => {
     const connection = makeCustomMcpConnection({
       status: "active",
