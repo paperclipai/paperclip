@@ -4837,6 +4837,38 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     expect(child.blocks).toEqual([]);
   });
 
+  it("createChild reads experimental settings on its own transaction with a single pooled connection", async () => {
+    const companyId = randomUUID();
+    await seedIssueCompany(db, companyId);
+    const parentId = randomUUID();
+    await db.insert(issues).values({
+      id: parentId,
+      companyId,
+      title: "Parent",
+      status: "todo",
+      priority: "medium",
+    });
+
+    const single = createDb(dependencyTestDatabaseUrl ?? tempDb!.connectionString, { maxConnections: 1 });
+    const singleSvc = issueService(single);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const work = singleSvc.createChild(parentId, { title: "Child" });
+    const settled = Promise.allSettled([work]);
+    try {
+      const { issue: child } = await Promise.race([
+        work,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("createChild waited for another pooled connection")), 3000);
+        }),
+      ]);
+      expect(child.parentId).toBe(parentId);
+    } finally {
+      clearTimeout(timer);
+      await single.$client.end({ timeout: 1 });
+      await settled;
+    }
+  });
+
   it("returns blocks summaries when child creation blocks the parent", async () => {
     const companyId = randomUUID();
     await seedIssueCompany(db, companyId);
