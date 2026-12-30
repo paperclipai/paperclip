@@ -7389,9 +7389,9 @@ registry.registerPath({
   method: "get",
   path: "/api/companies/{companyId}/attention",
   tags: ["inbox"],
-  summary: "List decision-only attention feed items",
+  summary: "List pending decisions waiting on a person: approvals, questions, confirmations and reviews",
   description:
-    "Reads the decision inbox (/decisions) feed for a user, including personalized priority scores when sort=priority or view=mine. Board users read their own feed; company agents may read their responsible user's feed (or another user via userId when authorized by that user's inbox agent policy or an inbox:manage grant), with every task, approval, decision, and join-request item strictly filtered by the agent's own read permissions. Grants no resolution authority.",
+    "Use this to answer what is waiting on someone across all tasks; list_approvals covers approvals only. Reads the decision inbox (/decisions) feed for a user, including personalized priority scores when sort=priority or view=mine. Board users read their own feed; company agents may read their responsible user's feed (or another user via userId when authorized by that user's inbox agent policy or an inbox:manage grant), with every task, approval, decision, and join-request item strictly filtered by the agent's own read permissions. Grants no resolution authority.",
   request: {
     params: z.object({ companyId: z.string() }),
     query: z.object({
@@ -14381,6 +14381,7 @@ registerCurrentRoute({
   path: "/api/tool-connections/{connectionId}/test-agents/{agentId}/access",
   tags: ["tool-access"],
   summary: "Summarize one agent's effective access to a tool connection",
+  description: "Reports what the agent is permitted to do; it does not call the connected service. To check that the agent can actually run an action, use POST /api/tool-connections/{connectionId}/test-calls with that agentId.",
 });
 
 registerCurrentRoute({
@@ -14389,7 +14390,8 @@ registerCurrentRoute({
   method: "post",
   path: "/api/tool-connections/{connectionId}/test-calls",
   tags: ["tool-access"],
-  summary: "Run a tool connection test call",
+  summary: "Run a tool connection test call as a chosen agent",
+  description: "Runs one real action through the connection as the agent in agentId, with that agent's permissions and without starting it. A call you make with your own tools shows only your own access, never another agent's.",
   body: toolConnectionTestCallSchema,
   responses: {
     200: r.ok(),
