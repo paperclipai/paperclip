@@ -96,6 +96,13 @@ test("changing the agent keeps one feed in place, and a reply picks the agent it
     await say(page, "make it blue");
     await expect(main.getByText("Cliptoon answers make it blue")).toHaveCount(1);
     await expect(main.getByTestId("task-chat-reply-line")).toHaveCount(1);
+
+    await sendTo(page, "Mayer");
+    await say(page, "ask me about the banner");
+    await sendTo(page, "Cliptoon");
+    await main.getByRole("button", { name: "Answer question: Which colour should it be?" }).click();
+    await expect(recipient(page)).toContainText("To Mayer");
+    await expect(main.getByRole("radio", { name: "Blue" })).toBeVisible();
   } finally {
     await fixture.restore();
   }
