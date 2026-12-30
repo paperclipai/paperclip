@@ -29,6 +29,13 @@ function valid(revising = false) {
     attachments: [newFile, ...(revising ? [original] : [])], products: [product("new-product", "new", "run"), ...(revising ? [product("old-product", "original", "build")] : [])], downloaded: [{ id: "new", sha256: hash(body), body }, ...(revising ? [{ id: "original", sha256: hash(prior), body: prior }] : [])] };
 }
 describe("registered website delivery calibration", () => {
+  it("accepts the file card the page shows in place of a link that stands on its own line", () => {
+    const o = { ...valid(), links: ["/RUN/issues/task"], fileCardLinks: [{ productId: "new-product", href: "/api/attachments/new/content?download=1" }] };
+    expect(gradeWebsiteDelivery(o).passed).toBe(true);
+    for (const card of [{ productId: "other", href: "/api/attachments/new/content" }, { productId: "new-product", href: "/api/attachments/other/content" }, { productId: "new-product", href: "https://elsewhere.test/api/attachments/new/content" }])
+      expect(gradeWebsiteDelivery({ ...o, fileCardLinks: [card] }).passed, JSON.stringify(card)).toBe(false);
+    expect(gradeWebsiteDelivery({ ...o, fileCardLinks: [] }).passed).toBe(false);
+  });
   it.each([false, true])("accepts actual registered and downloaded website bytes, revision=%s", revising => expect(gradeWebsiteDelivery(valid(revising)).passed).toBe(true));
   it("grades source retention from saved state, not a reply link the person already attached", () => {
     // Retained u2 shape (run 42641263597): exact bytes downloaded from a conversation-filed artifact; no link back to the attached source task.
