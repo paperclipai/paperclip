@@ -44,7 +44,6 @@ import {
 import { badRequest, forbidden, notFound, unprocessable } from "../../errors.js";
 import { authorizationService, type AuthorizationActor } from "../authorization.js";
 import { getActorTeamIds, resolveActorResponsibleUserIds } from "../authorization-read-scope.js";
-import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../team-break-glass.js";
 import { teamService } from "../teams.js";
 import {
   areAgentsPositivelyLowTrust,
@@ -75,7 +74,6 @@ export interface RecordServiceActor {
   actorTeamIds?: readonly string[];
   responsibleUserTeamIds?: readonly string[];
   responsibleUserTeamsByUserId?: Readonly<Record<string, readonly string[]>>;
-  breakGlass?: boolean;
   authActor?: AuthorizationActor;
   trustPreset?: "standard" | "low_trust_review";
   isPositivelyLowTrust?: boolean;
@@ -697,9 +695,6 @@ export async function resolveRecordServiceActor(
       },
     );
   }
-  if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
-    resolved.breakGlass = true;
-  }
   return resolved;
 }
 
@@ -809,10 +804,8 @@ export function evaluateEffectivePermissions(
   const isPrivilegedBoardOwner =
     actor.actorType === "user" &&
     (Boolean(actor.isLocalImplicit) ||
-      Boolean(actor.isInstanceAdmin) ||
       (!isTeamOwnedRestricted &&
-        (actor.membershipRole === "owner" ||
-          Boolean(actor.userId && database.createdByUserId === actor.userId))));
+        Boolean(actor.userId && database.createdByUserId === actor.userId)));
 
   if (database.accessMode === "restricted" && isPrivilegedBoardOwner) {
     return finalize({ ...ALL_PERMS });
@@ -1243,21 +1236,6 @@ export async function assertDatabasePermission(
     preloadedRows ?? (await loadDatabasePermissionRows(tx, database.companyId, database.id));
   const effective = evaluateEffectivePermissions(actor, database, rows);
   if (!effective[action]) {
-    if (
-      action === "read" &&
-      actor?.breakGlass &&
-      actor.authActor &&
-      database.accessMode === "restricted"
-    ) {
-      await authorizeAndAuditTeamBreakGlass(tx as Db, {
-        companyId: database.companyId,
-        teamId: database.ownerTeamId ?? null,
-        actor: actor.authActor,
-        resourceType: "record_database",
-        resourceId: database.id,
-      });
-      return { ...effective, read: true };
-    }
     if (database.ownerTeamId && database.accessMode === "restricted" && !effective.read) {
       throw notFound(`Record database "${database.path}" not found`);
     }
@@ -1398,6 +1376,7 @@ export async function putPermissionsForDatabase(
     }
 
     const now = new Date();
+    const prevAccessMode = lockedDatabase.accessMode;
     let nextAccessMode = lockedDatabase.accessMode;
     if (input.accessMode && input.accessMode !== lockedDatabase.accessMode) {
       nextAccessMode = input.accessMode;
@@ -1417,6 +1396,41 @@ export async function putPermissionsForDatabase(
       );
 
     const grantsToInsert = [...input.permissions];
+    if (
+      prevAccessMode !== "restricted" &&
+      nextAccessMode === "restricted" &&
+      actor?.actorType === "user" &&
+      actor.userId &&
+      !actor.isLocalImplicit &&
+      !seenPrincipals.has(`user:${actor.userId}`)
+    ) {
+      const candidateRows: EvaluableRecordDatabasePermission[] = grantsToInsert.map((grant) => ({
+        principalType: grant.principalType,
+        principalId: grant.principalId.trim(),
+        canRead: grant.canRead ?? true,
+        canCreate: grant.canCreate ?? true,
+        canUpdate: grant.canUpdate ?? true,
+        canDelete: grant.canDelete ?? true,
+        canManageSchema: grant.canManageSchema ?? false,
+      }));
+      const wouldLockOutSelf = !evaluateEffectivePermissions(
+        actor,
+        { ...lockedDatabase, accessMode: nextAccessMode },
+        candidateRows,
+      ).manage_schema;
+      if (wouldLockOutSelf) {
+        seenPrincipals.add(`user:${actor.userId}`);
+        grantsToInsert.push({
+          principalType: "user",
+          principalId: actor.userId,
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+          canDelete: true,
+          canManageSchema: true,
+        });
+      }
+    }
     if (
       nextAccessMode === "restricted" &&
       actor?.actorType === "agent" &&

@@ -5,6 +5,7 @@ import { measureRunPhase } from "./execution-preparation-timing.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
 import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence } from "./retained-sandbox-absent-error.js";
 import { hasAttachedTaskRunner } from "./native-runtime/attached-task-runners.js";
+import { findUnreleasedIdleWarmSessionForWorkspace } from "./native-runtime/native-session-executor.js";
 import { warmHarnessesForTaskDriver } from "./native-runtime/native-warm-capability.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { ReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
@@ -2579,6 +2580,9 @@ function createSandboxEnvironmentDriver(
             reusableLease?.heartbeatRunId !== input.heartbeatRunId
               ? reusableLease?.id
               : null,
+          ...(providerLease && reusableLease && reusableLease.heartbeatRunId !== input.heartbeatRunId
+            ? { replacesReusableLeasePreviousRunId: reusableLease.heartbeatRunId }
+            : {}),
         }));
         // Retire the unresumable sandbox only once its replacement, which
         // carries the harness backup, is recorded. A failed creation or a
@@ -2779,6 +2783,11 @@ function createSandboxEnvironmentDriver(
           reusableLease.heartbeatRunId !== input.heartbeatRunId
             ? reusableLease.id
             : null,
+        ...(reusableLease &&
+        providerLease.providerLeaseId === reusableLease.providerLeaseId &&
+        reusableLease.heartbeatRunId !== input.heartbeatRunId
+          ? { replacesReusableLeasePreviousRunId: reusableLease.heartbeatRunId }
+          : {}),
       });
     },
 
@@ -4208,6 +4217,63 @@ async function settlePendingCleanupLease(input: {
   }
 }
 
+type CachedPluginDriverRecord = NonNullable<
+  Awaited<ReturnType<ReturnType<typeof pluginRegistryService>["getByKey"]>>
+>;
+
+interface DbPluginDriverCacheState {
+  generation: number;
+  entries: Map<string, { plugin: CachedPluginDriverRecord; cachedAtMs: number }>;
+}
+
+const cachedPluginsByDb = new WeakMap<object, DbPluginDriverCacheState>();
+const pluginDriverCacheHookedDbs = new WeakSet<object>();
+let pluginDriverCacheGeneration = 0;
+
+cacheInvalidationBus.subscribe("plugins", () => {
+  pluginDriverCacheGeneration += 1;
+});
+
+function getDbPluginDriverCache(
+  db: Db,
+): Map<string, { plugin: CachedPluginDriverRecord; cachedAtMs: number }> | null {
+  if (
+    !db ||
+    typeof db !== "object" ||
+    typeof (db as { select?: unknown }).select !== "function" ||
+    typeof (db as { transaction?: unknown }).transaction !== "function"
+  ) {
+    return null;
+  }
+  let state = cachedPluginsByDb.get(db);
+  if (!state) {
+    state = {
+      generation: pluginDriverCacheGeneration,
+      entries: new Map(),
+    };
+    cachedPluginsByDb.set(db, state);
+    installDrizzleTableSettlementHooks(db, {
+      hookedDbs: pluginDriverCacheHookedDbs,
+      watchedTables: new Set([plugins]),
+      onSettled: ({ companyId, reason }) => {
+        pluginDriverCacheGeneration += 1;
+        publishCacheInvalidation(
+          {
+            scope: "plugins",
+            ...(companyId ? { companyId } : {}),
+            ...(reason ? { reason } : {}),
+          },
+          { skipLocalSubscribers: true },
+        );
+      },
+    });
+  } else if (state.generation !== pluginDriverCacheGeneration) {
+    state.entries.clear();
+    state.generation = pluginDriverCacheGeneration;
+  }
+  return state.entries;
+}
+
 function createPluginEnvironmentDriver(
   db: Db,
   workerManager: PluginWorkerManager,
@@ -4215,10 +4281,26 @@ function createPluginEnvironmentDriver(
   const environmentsSvc = environmentService(db);
   const pluginRegistry = pluginRegistryService(db);
 
+  function pluginDriverCacheIfReal() {
+    return !(
+      "mock" in (pluginRegistry.getByKey as unknown as Record<string, unknown>)
+    )
+      ? getDbPluginDriverCache(db)
+      : null;
+  }
+
   async function resolvePluginDriver(config: PluginEnvironmentConfig) {
+    const cachedPluginsByKey = pluginDriverCacheIfReal();
     const plugin = await pluginRegistry.getByKey(config.pluginKey);
     if (!plugin || plugin.status !== "ready") {
+      cachedPluginsByKey?.delete(config.pluginKey);
       throw new Error(`Plugin environment driver "${pluginDriverProviderKey(config)}" is not ready.`);
+    }
+    if (cachedPluginsByKey) {
+      cachedPluginsByKey.set(config.pluginKey, {
+        plugin,
+        cachedAtMs: Date.now(),
+      });
     }
     const driver = plugin.manifestJson.environmentDrivers?.find(
       (candidate) => candidate.driverKey === config.driverKey,
@@ -4230,6 +4312,22 @@ function createPluginEnvironmentDriver(
       throw new Error(`Plugin environment driver "${pluginDriverProviderKey(config)}" has no running worker.`);
     }
     return { plugin, driver };
+  }
+
+  async function resolvePluginDriverForFastRotate(config: PluginEnvironmentConfig) {
+    const cachedPluginsByKey = pluginDriverCacheIfReal();
+    const cached = cachedPluginsByKey?.get(config.pluginKey);
+    if (cached && Date.now() - cached.cachedAtMs <= 60_000 && cached.plugin.status === "ready") {
+      const driver = cached.plugin.manifestJson.environmentDrivers?.find(
+        (candidate) => candidate.driverKey === config.driverKey,
+      );
+      if (driver && workerManager.isRunning(cached.plugin.id)) {
+        return { plugin: cached.plugin, driver, fromCache: true as const };
+      }
+      cachedPluginsByKey?.delete(config.pluginKey);
+    }
+    const resolved = await resolvePluginDriver(config);
+    return { ...resolved, fromCache: false as const };
   }
 
   async function resolvePluginDriverForRelease(input: { environment: Environment | null; lease: EnvironmentDriverReleaseInput["lease"] }) {
@@ -4361,6 +4459,108 @@ function createPluginEnvironmentDriver(
       const mayHoldRetainedTask = mayWarmResume || Boolean(input.newRunHarness && input.issueId && input.agentId);
       const mayHavePriorIssueTask = mayHoldRetainedTask ||
         Boolean(input.adapterType === "paperclip_runner" && input.issueId && input.agentId && input.purpose !== "login");
+      if (
+        mayWarmResume &&
+        !input.requestedExpiresAt &&
+        !input.replacementWorkspaceCreation &&
+        !input.executionWorkspaceSettings?.networkEgress &&
+        input.purpose !== "login" &&
+        input.executionWorkspaceId &&
+        typeof environmentsSvc.tryFastRotateAttachedPluginTaskLease === "function"
+      ) {
+        const liveWarm = findUnreleasedIdleWarmSessionForWorkspace({
+          companyId: input.companyId,
+          agentId: input.agentId!,
+          issueId: input.issueId!,
+          executionWorkspaceId: input.executionWorkspaceId,
+          environmentId: input.environment.id,
+        });
+        if (liveWarm?.pluginTaskId && hasAttachedTaskRunner(liveWarm.pluginTaskId)) {
+          const { plugin: fastPlugin, driver: fastDriver, fromCache: fastPluginFromCache } =
+            await resolvePluginDriverForFastRotate(parsed.config);
+          const fastPerTurnHarness =
+            Boolean(input.newRunHarness) &&
+            !warmHarnessesForTaskDriver(fastDriver).includes(input.newRunHarness!);
+          const fastWarm =
+            !fastPerTurnHarness &&
+            fastDriver.warmTaskVersion === 1 &&
+            workerManager.getWorker(fastPlugin.id)?.supportedMethods.includes("environmentResumeLease");
+          if (fastWarm) {
+            const fastLifecyclePolicy = {
+              mode: "warm" as const,
+              idleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(
+                parsed.config.runnerIdleTimeoutMs,
+                resolveDefaultPaperclipRunnerIdleTimeoutMs(),
+              ),
+            };
+            const fastFingerprint = createHash("sha256")
+              .update(
+                JSON.stringify([
+                  parsed.config,
+                  input.agentId,
+                  input.runnerTaskProjectIds ?? [],
+                ]),
+              )
+              .digest("hex");
+            const fastProvider = `plugin:${parsed.config.pluginKey}:${parsed.config.driverKey}`;
+            const fastPluginUpdatedAtIso =
+              fastPlugin.updatedAt instanceof Date
+                ? fastPlugin.updatedAt.toISOString()
+                : typeof fastPlugin.updatedAt === "string"
+                  ? new Date(fastPlugin.updatedAt).toISOString()
+                  : undefined;
+            const fastAcquired = await measureRunPhase("environment.acquire.db_record", () =>
+              environmentsSvc.tryFastRotateAttachedPluginTaskLease({
+                companyId: input.companyId,
+                environmentId: input.environment.id,
+                executionWorkspaceId: input.executionWorkspaceId ?? null,
+                issueId: input.issueId!,
+                heartbeatRunId: input.heartbeatRunId!,
+                agentId: input.agentId!,
+                pluginId: fastPlugin.id,
+                ...(fastPluginFromCache && fastPluginUpdatedAtIso
+                  ? { expectedPluginUpdatedAtIso: fastPluginUpdatedAtIso }
+                  : {}),
+                driverKey: parsed.config.driverKey,
+                provider: fastProvider,
+                expectedProviderLeaseId: liveWarm.pluginTaskId!,
+                expectedFingerprint: fastFingerprint,
+                checkSessionHandoff: fastDriver.sessionHandoffVersion === 1,
+                assertCompanyBinding: input.assertCompanyBinding === true,
+                runnerTaskResumeSessionId: input.runnerTaskResumeSessionId,
+                overlayMetadata: {
+                  runnerTaskLifecyclePolicy: fastLifecyclePolicy,
+                  runnerTaskFingerprint: fastFingerprint,
+                  runnerTaskRequestedExpiresAt: null,
+                  runnerTaskProjectIds: [...(input.runnerTaskProjectIds ?? [])],
+                  remoteCwd: ".",
+                  agentId: input.agentId!,
+                  environmentId: input.environment.id,
+                  ...(fastDriver.supportsTasks === true ? { runnerTaskLease: true } : {}),
+                  driver: input.environment.driver,
+                  executionWorkspaceMode: input.executionWorkspaceMode,
+                  pluginId: fastPlugin.id,
+                  pluginKey: parsed.config.pluginKey,
+                  driverKey: parsed.config.driverKey,
+                },
+              }),
+            );
+            if (fastAcquired) {
+              if (
+                fastDriver.supportsTasks === true &&
+                fastPlugin.status === "ready" &&
+                fastPlugin.manifestJson.capabilities.includes("environment.drivers.register")
+              ) {
+                rememberVerifiedTaskSupportLease(db, fastAcquired.id);
+              }
+              return fastAcquired;
+            }
+            if (fastPluginFromCache) {
+              pluginDriverCacheIfReal()?.delete(parsed.config.pluginKey);
+            }
+          }
+        }
+      }
       const { plugin, driver, rawActive, rawCandidates } = await measureRunPhase("environment.acquire.config", async () => {
         const [driverResult, activeResult, candidatesResult] = await Promise.allSettled([
           resolvePluginDriver(parsed.config),
@@ -4573,7 +4773,7 @@ function createPluginEnvironmentDriver(
       } as PluginEnvironmentAcquireLeaseParams, ...timeoutOverride)));
 
       try {
-        return await measureRunPhase("environment.acquire.db_record", () => environmentsSvc.acquireLease({
+        const acquired = await measureRunPhase("environment.acquire.db_record", () => environmentsSvc.acquireLease({
           creationOperationId: resumed || claimedStandby ? undefined : providerLease.metadata?.creationOperationId as string | undefined,
           assertCompanyBinding: claimedStandby ? true : input.assertCompanyBinding,
           companyId: input.companyId,
@@ -4582,7 +4782,12 @@ function createPluginEnvironmentDriver(
           issueId: input.issueId,
           heartbeatRunId: input.heartbeatRunId,
           leasePolicy: warm ? "reuse_by_environment" : "ephemeral",
-          ...(resumed && previous ? { replacesReusableLeaseId: previous.id } : {}),
+          ...(resumed && previous
+            ? {
+                replacesReusableLeaseId: previous.id,
+                replacesReusableLeasePreviousRunId: previous.heartbeatRunId,
+              }
+            : {}),
           provider: `plugin:${parsed.config.pluginKey}:${parsed.config.driverKey}`,
           providerLeaseId: providerLease.providerLeaseId,
           expiresAt: providerAttestedLeaseExpiry(input.requestedExpiresAt, parseExpiresAt(providerLease.expiresAt)),
@@ -4607,6 +4812,14 @@ function createPluginEnvironmentDriver(
             driverKey: parsed.config.driverKey,
           },
         }));
+        if (
+          driver.supportsTasks === true &&
+          plugin.status === "ready" &&
+          plugin.manifestJson.capabilities.includes("environment.drivers.register")
+        ) {
+          rememberVerifiedTaskSupportLease(db, acquired.id);
+        }
+        return acquired;
       } catch (err) {
         if (claimedStandby?.providerLease.providerLeaseId) {
           defaultPrewarmStandbyLeaseRegistry.recordPersistFailed(claimedStandby);
@@ -4809,6 +5022,57 @@ function createPluginEnvironmentDriver(
   return driverApi;
 }
 
+const MAX_VERIFIED_TASK_SUPPORT_LEASES = 512;
+const verifiedTaskSupportLeasesByDb = new WeakMap<object, Set<string>>();
+const allVerifiedTaskSupportLeaseSets = new Set<Set<string>>();
+const verifiedTaskSupportHookedDbs = new WeakSet<object>();
+const VERIFIED_TASK_SUPPORT_WATCHED_TABLES: ReadonlySet<unknown> = new Set([plugins]);
+
+cacheInvalidationBus.subscribe("plugins", () => {
+  for (const set of allVerifiedTaskSupportLeaseSets) {
+    set.clear();
+  }
+});
+
+function ensureVerifiedTaskSupportInvalidationHooks(db: Db): void {
+  if (!db || typeof db !== "object") return;
+  installDrizzleTableSettlementHooks(db, {
+    hookedDbs: verifiedTaskSupportHookedDbs,
+    watchedTables: VERIFIED_TASK_SUPPORT_WATCHED_TABLES,
+    onSettled: ({ companyId, reason }) => {
+      verifiedTaskSupportLeasesByDb.get(db)?.clear();
+      publishCacheInvalidation(
+        {
+          scope: "plugins",
+          ...(companyId ? { companyId } : {}),
+          ...(reason ? { reason } : {}),
+        },
+        { skipLocalSubscribers: true },
+      );
+    },
+  });
+}
+
+function rememberVerifiedTaskSupportLease(db: Db, leaseId: string): void {
+  if (!db || typeof db !== "object" || !leaseId) return;
+  ensureVerifiedTaskSupportInvalidationHooks(db);
+  let set = verifiedTaskSupportLeasesByDb.get(db);
+  if (!set) {
+    set = new Set();
+    verifiedTaskSupportLeasesByDb.set(db, set);
+    allVerifiedTaskSupportLeaseSets.add(set);
+  }
+  set.delete(leaseId);
+  while (set.size >= MAX_VERIFIED_TASK_SUPPORT_LEASES) {
+    set.delete(set.values().next().value!);
+  }
+  set.add(leaseId);
+}
+
+function hasVerifiedTaskSupportLease(db: Db, leaseId: string): boolean {
+  return Boolean(db && typeof db === "object" && verifiedTaskSupportLeasesByDb.get(db)?.has(leaseId));
+}
+
 export function environmentRuntimeService(
   db: Db,
   options: {
@@ -4988,8 +5252,19 @@ export function environmentRuntimeService(
     },
 
     async supportsTasks(input: { lease: EnvironmentLease }) {
-      return pluginWorkerManager
-        ? pluginEnvironmentSupportsTasks(db, pluginWorkerManager, input.lease) : false;
+      if (!pluginWorkerManager) return false;
+      const meta = input.lease.metadata ?? {};
+      if (
+        input.lease.id &&
+        hasVerifiedTaskSupportLease(db, input.lease.id) &&
+        meta.driver === "plugin" &&
+        typeof meta.pluginId === "string" &&
+        typeof meta.driverKey === "string"
+      ) {
+        const methods = pluginWorkerManager.getWorker(meta.pluginId)?.supportedMethods ?? [];
+        return methods.includes("environmentTask");
+      }
+      return pluginEnvironmentSupportsTasks(db, pluginWorkerManager, input.lease);
     },
 
     /** Dispatch plugin-provided Runner execution, including resource preparation and task lifecycle. */

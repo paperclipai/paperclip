@@ -1,10 +1,16 @@
 export const TRANSIENT_LOCK_CONTENTION_CODES: ReadonlySet<string> = new Set(["55P03", "40P01", "40001"]);
 
+const DATABASE_QUERY_FAILED_CODE_PATTERN = /\bDatabase query failed \(([0-9A-Z]{5})\)/;
+
 export function postgresErrorCode(error: unknown): string | null {
   for (let value = error, depth = 0; value && typeof value === "object" && depth < 4; depth += 1) {
     const code = (value as { code?: unknown }).code;
     if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return code;
     value = (value as { cause?: unknown }).cause;
+  }
+  if (error instanceof Error) {
+    const match = DATABASE_QUERY_FAILED_CODE_PATTERN.exec(error.message);
+    if (match?.[1]) return match[1];
   }
   return null;
 }

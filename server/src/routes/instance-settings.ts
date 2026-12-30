@@ -18,11 +18,7 @@ import {
   isCloudManagedInstance,
 } from "../services/cloud-instance.js";
 import { getHiddenSettings, hasExperimentalFeatureGrant } from "../services/settings-visibility.js";
-import {
-  commitLiveManagedInstanceConfig,
-  prepareLiveManagedInstanceConfig,
-} from "../services/managed-config.js";
-import { announceInstanceSettingsChange } from "../services/instance-settings-cache.js";
+import { prepareLiveManagedInstanceConfig } from "../services/managed-config.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
 import { readIdleLocalWork } from "../services/idle-local-work.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -634,33 +630,35 @@ export function instanceSettingsRoutes(
       const actor = getActorInfo(req);
       const companyIds = await svc.listCompanyIds();
       const postCommitActivityPublications: ActivityPublication[] = [];
-      await db.transaction(async (tx) => {
-        await announceInstanceSettingsChange(tx);
-        await Promise.all(
-          companyIds.map((companyId) =>
-            logActivity(
-              tx as unknown as Db,
-              {
-                companyId,
-                actorType: actor.actorType,
-                actorId: actor.actorId,
-                agentId: actor.agentId,
-                runId: actor.runId,
-                agentApiKeyId: actor.agentApiKeyId,
-                action: "instance.managed_config.live_reloaded",
-                entityType: "instance_settings",
-                entityId: "default",
-                details: {
-                  contentHash: prepared.contentHash,
+      const committed = await svc.applyLiveManagedConfig(prepared, {
+        beforeCommit: async (tx) => {
+          await Promise.all(
+            companyIds.map((companyId) =>
+              logActivity(
+                tx as unknown as Db,
+                {
+                  companyId,
+                  actorType: actor.actorType,
+                  actorId: actor.actorId,
+                  agentId: actor.agentId,
+                  runId: actor.runId,
+                  agentApiKeyId: actor.agentApiKeyId,
+                  action: "instance.managed_config.live_reloaded",
+                  entityType: "instance_settings",
+                  entityId: "default",
+                  details: {
+                    contentHash: prepared.contentHash,
+                  },
                 },
-              },
-              postCommitActivityPublications,
+                postCommitActivityPublications,
+              ),
             ),
-          ),
-        );
+          );
+        },
+        afterCommit: () => {
+          publishActivitiesBestEffort(postCommitActivityPublications, "instance.managed_config.live_reloaded");
+        },
       });
-      const committed = commitLiveManagedInstanceConfig(prepared);
-      publishActivitiesBestEffort(postCommitActivityPublications, "instance.managed_config.live_reloaded");
       return {
         status: 200 as const,
         body: {

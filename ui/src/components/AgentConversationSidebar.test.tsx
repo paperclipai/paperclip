@@ -329,9 +329,18 @@ describe("AgentConversationSidebar row kebab menu", () => {
     const trigger = container.querySelector<HTMLButtonElement>('[data-desktop-contextual-nav="agent-chat"]');
     expect(trigger).not.toBeNull();
     expect(trigger?.getAttribute("aria-label")).toBe("Switch agent. Currently Antigravity");
+    expect(trigger?.className).toContain("-ml-1.5");
+    expect(trigger?.className).toContain("sm:-ml-2");
+    expect(trigger?.className).toContain("pl-1.5");
+    expect(trigger?.className).toContain("pr-2");
     expect(trigger?.textContent).toContain("Antigravity");
     expect(trigger?.textContent).not.toContain("Staff Engineer");
     expect(trigger?.textContent).toContain("4");
+    const unreadBadge = trigger?.querySelector<HTMLElement>('[aria-label="4 unread messages in other chats"]');
+    expect(unreadBadge).not.toBeNull();
+    const carets = unreadBadge?.parentElement?.querySelector("svg");
+    expect(carets).not.toBeNull();
+    expect(carets!.compareDocumentPosition(unreadBadge!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(container.querySelector('button[aria-label="Pin Antigravity"]')).toBeNull();
     expect(container.querySelector('button[aria-label="More actions for Antigravity"]')).toBeNull();
     expect(container.querySelector('[data-testid="top-nav-3d-character"]')?.textContent).toBe("Antigravity");

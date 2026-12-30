@@ -86,6 +86,25 @@ describe("historical task questions", () => {
       .toEqual([expect.objectContaining({ status: "pending", result: null, resolvedAt: null, payload: f.question.payload })]);
   });
 
+  it.each([false, true])("shows an unanswered question to an agent that reads only the history (chat=%s)", async conversationMode => {
+    const f = await fixture(conversationMode);
+    const read = async () => {
+      const authority = new PaperclipRunnerToolAuthority(db, f);
+      const live = await authority.execute({ tool: "get_task_history", callId: randomUUID(), arguments: {} }) as Record<string, unknown>;
+      authority.close();
+      const semantic = await new PaperclipRunnerSemanticAuthority(db, f).dispatch({ callId: randomUUID(), operationId: "get_task_history",
+        input: {}, correlation: { runId: f.runId, normalizedSessionId: randomUUID(), turnId: "turn", itemId: "item" } });
+      return [live, (semantic as { value: Record<string, unknown> }).value];
+    };
+    for (const history of await read()) {
+      expect(history).toMatchObject({ comments: [], taskQuestionContext: {
+        questions: [{ id: f.question.id, title: "Enable configuration", kind: "ask_user_questions" }], truncated: false } });
+    }
+    await db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: new Date() })
+      .where(eq(issueThreadInteractions.id, f.question.id));
+    for (const history of await read()) expect(history).not.toHaveProperty("taskQuestionContext");
+  });
+
   it.each(["ask_user_questions", "request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "suggest_tasks"])("defers a human-dismissed %s without resolving it or waking the agent", async kind => {
     const f = await fixture();
     const payload = kind === "ask_user_questions" ? f.question.payload
@@ -402,14 +421,59 @@ describe("historical task questions", () => {
     expect(await gate(f)).toBeNull();
   });
 
-  it.each(["request_confirmation", "request_checkbox_confirmation", "connection_intent", "request_item_verdicts"])
-    ("preserves a %s gate after a newer human message", async kind => {
-      const f = await fixture();
-      await db.update(issueThreadInteractions).set({ kind }).where(eq(issueThreadInteractions.id, f.question.id));
-      await message(f);
-      expect(await gate(f)).toEqual({ kind: "interaction", id: f.question.id });
-      expect(await nativeCompletionFeedback(db, f.runId, done)).toContain("Tell the user");
-    });
+  it.each([
+    ["request_confirmation", { version: 1, prompt: "Create Sentry integration?", supersedeOnUserComment: false }],
+    ["request_checkbox_confirmation", { version: 1, prompt: "Choose regions", options: [{ id: "us", label: "US" }], supersedeOnUserComment: false }],
+    ["request_item_verdicts", { version: 1, prompt: "Review items", items: [{ id: "one", label: "One" }], supersedeOnUserComment: false }],
+    ["suggest_tasks", { version: 1, tasks: [{ clientKey: "one", title: "One" }] }],
+    ["request_decision_view", { version: 1, prompt: "Pick a plan", view: { kind: "html", html: "<p>Hi</p>" }, supersedeOnUserComment: false }],
+  ] as const)("treats a deferrable %s as historical after a newer human message", async (kind, payload) => {
+    const f = await fixture();
+    await db.update(issueThreadInteractions)
+      .set({ kind, payload: payload as typeof f.question.payload })
+      .where(eq(issueThreadInteractions.id, f.question.id));
+    await message(f);
+    expect(await gate(f)).toBeNull();
+    const feedback = await nativeCompletionFeedback(db, f.runId, done);
+    expect(feedback).not.toContain("waiting for a response");
+    expect(feedback).not.toContain("Tell the user");
+  });
+
+  it("softens completion feedback for an active non-governed confirmation so the agent can withdraw obsolete cards", async () => {
+    const f = await fixture();
+    await db.update(issueThreadInteractions)
+      .set({
+        kind: "request_confirmation",
+        payload: { version: 1, prompt: "Create Sentry integration?", supersedeOnUserComment: false } as typeof f.question.payload,
+      })
+      .where(eq(issueThreadInteractions.id, f.question.id));
+    const feedback = await nativeCompletionFeedback(db, f.runId, done);
+    expect(feedback).toContain("withdraw");
+    expect(feedback).not.toContain("Tell the user to accept or decline");
+  });
+
+  it.each([
+    ["connection_intent", { version: 1, service: "github" }, {}],
+    ["request_confirmation (toolAction)", { version: 1, prompt: "Run tool?", toolAction: { version: 1, actionRequestId: randomUUID() } }, { kind: "request_confirmation" }],
+    ["request_confirmation (secretProposal)", { version: 1, prompt: "Store secret?", secretProposal: { version: 1 } }, { kind: "request_confirmation" }],
+    ["request_confirmation (connectionAuthorization)", { version: 1, prompt: "Authorize?", connectionAuthorization: { version: 1 } }, { kind: "request_confirmation" }],
+    ["request_confirmation (projectGitAuthorization)", { version: 1, prompt: "Authorize repo?", projectGitAuthorization: { projectId: randomUUID() } }, { kind: "request_confirmation" }],
+    ["request_confirmation (qualityReview)", { version: 1, prompt: "Review deliverable?", qualityReview: { key: "report" } }, { kind: "request_confirmation" }],
+    ["request_confirmation (issue_document)", { version: 1, prompt: "Approve plan?", target: { type: "issue_document", key: "plan" } }, { kind: "request_confirmation" }],
+    ["request_confirmation (policy-clamped)", { version: 1, prompt: "Approve deploy?" }, { kind: "request_confirmation", effectiveResolverPolicySource: "company_cap" as const }],
+    ["request_item_verdicts (item qualityReview)", { version: 1, prompt: "Review deliverables", items: [{ id: "a", label: "Report", qualityReview: { key: "report" } }] }, { kind: "request_item_verdicts" }],
+  ] as const)("preserves a governed %s gate after a newer human message", async (label, payload, extra) => {
+    const f = await fixture();
+    const kind = "kind" in extra ? extra.kind : label === "connection_intent" ? "connection_intent" : "request_confirmation";
+    await db.update(issueThreadInteractions).set({
+      kind,
+      payload: payload as typeof f.question.payload,
+      ...("effectiveResolverPolicySource" in extra ? { effectiveResolverPolicySource: extra.effectiveResolverPolicySource } : {}),
+    }).where(eq(issueThreadInteractions.id, f.question.id));
+    await message(f);
+    expect(await gate(f)).toEqual({ kind: "interaction", id: f.question.id });
+    expect(await nativeCompletionFeedback(db, f.runId, done)).toContain("Tell the user");
+  });
 
   it("preserves linked approvals and configured review stages", async () => {
     const f = await fixture(); await message(f);

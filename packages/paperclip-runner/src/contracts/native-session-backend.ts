@@ -184,6 +184,7 @@ export class NativeSessionCloseUnrecoverableError extends Error {
     readonly settlement?: Record<string, unknown>,
     /** Exact durable results exist for every admitted Core tool callback. */
     readonly semanticToolsSettled = false,
+    readonly recheckLocalRunnerStopped?: () => Promise<boolean>,
   ) {
     super(
       "provider_transport_failed: runner did not durably suspend before checkpoint",
@@ -322,6 +323,8 @@ export interface NativeSession {
     turnId: string | null;
   } | null>;
   usage?(): Promise<Record<string, unknown> | null>;
+  /** Synchronously check latched integrity at completion admission. False requires the normal snapshot probe. */
+  checkProtocolIntegrityIfIdle?(): boolean;
   snapshot(
     options?: NativeSessionSnapshotOptions,
   ): Promise<PersistedNativeSession>;

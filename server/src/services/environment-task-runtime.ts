@@ -597,7 +597,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     : operation.kind === "resume" ? [metadata.runnerTaskHarness, savedIdentity?.harness].find(value => typeof value === "string") as string | undefined
     : undefined;
   if (gatedHarness && driver.supportedAdapters) {
-    const adapter = agentHarnessName("paperclip_runner", ["codex", "opencode", "openai_dot", "grok_bot", "muse"].includes(gatedHarness)
+    const adapter = agentHarnessName("paperclip_runner", ["codex", "opencode", "openai_dot", "grok_bot", "claude_duet", "muse"].includes(gatedHarness)
       ? { provider: gatedHarness } : { provider: "acpx", acpxAgent: gatedHarness });
     if (!pluginDriverSupportedAdapters(driver, worker.supportedMethods)?.includes(adapter)) {
       throw new Error("Plugin Runner harness is unavailable on this environment");
@@ -697,7 +697,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
         : parseEnvironmentTaskResult({kind:"status"}, taskId, await callWorker("environmentTask", {
             driverKey: metadata.driverKey, companyId: input.companyId, environmentId: environment?.id ?? null,
             issueId: lease.issueId, config: driverConfig, taskId, runId: run?.id ?? null, agentId: run?.agentId ?? null,
-            projectIds, lease: {providerLeaseId: taskId, metadata}, operation:{kind:"status"},
+            projectIds, lease: {providerLeaseId: taskId, metadata}, operation:{kind:"status"}, statusErrorCodeSupported: 1 as const,
           }));
       if (alreadyStoppedAndCompleted || (state?.kind === "status" && state.executionStopped === true &&
           (metadata.runnerTaskReused === true || stoppedPredecessorSession || state.sessionStateAvailable !== true))) {
@@ -873,13 +873,13 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       lease: { providerLeaseId: lease.providerLeaseId, metadata: lease.metadata ?? undefined },
       ...(workspaceBinding ? { workspace: workspaceBinding } : {}),
       ...(freshWorkspace && (scopesProjects || retainedTask) ? { fresh: freshWorkspace } : {}), operation,
-      executionContextSupported: 1 as const,
+      executionContextSupported: 1 as const, statusErrorCodeSupported: 1 as const,
       ...(executionContext ? { executionContext } : {}),
     };
     const timeout = operation.kind === "copilot_metadata" ? Math.max(1, Math.min(40_000, Number(probe?.expiresAtMs) - Date.now()))
       : executionContext ? Math.max(1, context!.deadlineAtMs - Date.now())
       : driver.sessionHandoffVersion === 1 && (ownership || operation.kind === "describe") ? 90_000
-      : operation.kind === "prepare" || operation.kind === "check_project_auth" ? 60_000
+      : operation.kind === "prepare" || operation.kind === "check_project_auth" || operation.kind === "submit" ? 60_000
       : operation.kind === "stop" ? 30_000 : 15_000;
     const dispatch = async () => {
       if (operation.kind === "prepare" && operation.requirements.runtimeContext && run

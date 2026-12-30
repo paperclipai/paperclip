@@ -345,6 +345,11 @@ export async function loadCombinedRecoveryIssues(
 
 const TOOL_ACTION_RESPONSE_UUID_REGEX =
   "^tool-action-response:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+const CANONICAL_LOWER_UUID_SQL_REGEX =
+  "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+const SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD = 16;
+const SHARED_CANDIDATE_WAKE_PROBE_LIMIT = 64;
+const SHARED_ACTIVE_WAKE_KEY_LIMIT = 128;
 const CANONICAL_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -604,28 +609,177 @@ export async function loadSharedAttentionLivenessFacts(
         where ${heartbeatRuns.companyId} = ${companyId}
           and ${heartbeatRuns.status} IN ('queued', 'running')
       ),
-      _shared_candidate_wake_issue_ids as materialized (
-        select distinct candidate."issueId"
+      _shared_active_issue_wake_bounds as materialized (
+        select count(*)::int as sample_count
+        from (
+          select 1
+          from ${agentWakeupRequests}
+          where ${agentWakeupRequests.companyId} = ${companyId}
+            and ${activeWakeupRequestStatusCondition()}
+            and (${agentWakeupRequests.payload} ->> 'issueId') is not null
+          limit ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD + 1))}
+        ) _active_wake_probe
+      ),
+      _shared_candidate_wake_probe as materialized (
+        select candidate."issueId"
         from (
           select ${issues.id}::text as "issueId"
           from ${issues}
-          where ${issues.companyId} = ${companyId}
+          where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
+            and ${issues.companyId} = ${companyId}
             and ${issues.status} IN ('in_review', 'blocked')
           union all
           select ${issues.id}::text as "issueId"
           from ${issues}
-          where ${issues.companyId} = ${companyId}
+          where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
+            and ${issues.companyId} = ${companyId}
             and ${issues.status} IN ('backlog', 'todo', 'in_progress')
             and ${issues.parentId} is not null
           union all
-          select ir.issue_id::text as "issueId"
-          from issue_relations ir
-          inner join issues bi
-            on bi.id = ir.issue_id
-            and bi.company_id = ${companyId}
-          where ir.company_id = ${companyId}
-            and ir.type = 'blocks'
-            and (bi.status <> 'done' or bi.execution_workspace_id is not null)
+          select ir_distinct.issue_id::text as "issueId"
+          from (
+            select distinct ir.issue_id
+            from issue_relations ir
+            where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
+              and ir.company_id = ${companyId}
+              and ir.type = 'blocks'
+          ) ir_distinct
+          cross join lateral (
+            select 1
+            from ${issues} bi
+            where bi.company_id = ${companyId}
+              and bi.id = ir_distinct.issue_id
+              and (bi.status <> 'done' or bi.execution_workspace_id is not null)
+            limit 1
+            offset 0
+          ) _bi
+        ) candidate
+        limit ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT + 1))}
+      ),
+      _shared_active_wake_issue_keys as materialized (
+        with recursive _wake_keys("step", "rawIssueId") as (
+          (
+            select
+              1 as "step",
+              (${agentWakeupRequests.payload} ->> 'issueId') as "rawIssueId"
+            from ${agentWakeupRequests}
+            where (select count(*) from _shared_candidate_wake_probe) > ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
+              and ${agentWakeupRequests.companyId} = ${companyId}
+              and ${activeWakeupRequestStatusCondition()}
+              and (${agentWakeupRequests.payload} ->> 'issueId') is not null
+            order by (${agentWakeupRequests.payload} ->> 'issueId') asc
+            limit 1
+          )
+          union all
+          select
+            k."step" + 1 as "step",
+            nxt."rawIssueId"
+          from _wake_keys k
+          cross join lateral (
+            select (${agentWakeupRequests.payload} ->> 'issueId') as "rawIssueId"
+            from ${agentWakeupRequests}
+            where ${agentWakeupRequests.companyId} = ${companyId}
+              and ${activeWakeupRequestStatusCondition()}
+              and (${agentWakeupRequests.payload} ->> 'issueId') > k."rawIssueId"
+            order by (${agentWakeupRequests.payload} ->> 'issueId') asc
+            limit 1
+            offset 0
+          ) nxt
+          where k."step" < ${sql.raw(String(SHARED_ACTIVE_WAKE_KEY_LIMIT + 1))}
+        )
+        select "step", "rawIssueId"
+        from _wake_keys
+      ),
+      _shared_candidate_wake_issue_ids as materialized (
+        select distinct candidate."issueId"
+        from (
+          select p."issueId"
+          from _shared_candidate_wake_probe p
+          where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
+            and (select count(*) from _shared_candidate_wake_probe) <= ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
+          union all
+          select iss.id::text as "issueId"
+          from _shared_active_wake_issue_keys wake_key
+          cross join lateral (
+            select candidate_iss.id
+            from ${issues} candidate_iss
+            where wake_key."rawIssueId" ~ ${sql.raw(`'${CANONICAL_LOWER_UUID_SQL_REGEX}'`)}
+              and candidate_iss.company_id = ${companyId}
+              and candidate_iss.id = (
+                case
+                  when wake_key."rawIssueId" ~ ${sql.raw(`'${CANONICAL_LOWER_UUID_SQL_REGEX}'`)}
+                  then wake_key."rawIssueId"::uuid
+                end
+              )
+              and (
+                candidate_iss.status IN ('in_review', 'blocked')
+                or (
+                  candidate_iss.status IN ('backlog', 'todo', 'in_progress')
+                  and candidate_iss.parent_id is not null
+                )
+                or (
+                  (candidate_iss.status <> 'done' or candidate_iss.execution_workspace_id is not null)
+                  and exists (
+                    select 1
+                    from issue_relations ir
+                    where ir.company_id = ${companyId}
+                      and ir.issue_id = candidate_iss.id
+                      and ir.type = 'blocks'
+                  )
+                )
+              )
+            limit 1
+            offset 0
+          ) iss
+          where (select count(*) from _shared_candidate_wake_probe) > ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
+            and not exists (
+              select 1
+              from _shared_active_wake_issue_keys
+              where "step" > ${sql.raw(String(SHARED_ACTIVE_WAKE_KEY_LIMIT))}
+            )
+          union all
+          select ${issues.id}::text as "issueId"
+          from ${issues}
+          where exists (
+              select 1
+              from _shared_active_wake_issue_keys
+              where "step" > ${sql.raw(String(SHARED_ACTIVE_WAKE_KEY_LIMIT))}
+            )
+            and ${issues.companyId} = ${companyId}
+            and ${issues.status} IN ('in_review', 'blocked')
+          union all
+          select ${issues.id}::text as "issueId"
+          from ${issues}
+          where exists (
+              select 1
+              from _shared_active_wake_issue_keys
+              where "step" > ${sql.raw(String(SHARED_ACTIVE_WAKE_KEY_LIMIT))}
+            )
+            and ${issues.companyId} = ${companyId}
+            and ${issues.status} IN ('backlog', 'todo', 'in_progress')
+            and ${issues.parentId} is not null
+          union all
+          select ir_distinct.issue_id::text as "issueId"
+          from (
+            select distinct ir.issue_id
+            from issue_relations ir
+            where exists (
+                select 1
+                from _shared_active_wake_issue_keys
+                where "step" > ${sql.raw(String(SHARED_ACTIVE_WAKE_KEY_LIMIT))}
+              )
+              and ir.company_id = ${companyId}
+              and ir.type = 'blocks'
+          ) ir_distinct
+          cross join lateral (
+            select 1
+            from ${issues} bi
+            where bi.company_id = ${companyId}
+              and bi.id = ir_distinct.issue_id
+              and (bi.status <> 'done' or bi.execution_workspace_id is not null)
+            limit 1
+            offset 0
+          ) _bi
         ) candidate
       ),
       _shared_active_recovery_wakes as materialized (
@@ -666,6 +820,61 @@ export async function loadSharedAttentionLivenessFacts(
           w."createdAt"
         from (
           select
+            aw.id as "id",
+            aw.company_id as "companyId",
+            iss.id::text as "issueId",
+            iss.id::text as "payloadIssueId",
+            rec."recoveryActionId" as "recoveryActionId",
+            aw.agent_id as "agentId",
+            aw.status as "status",
+            aw.reason as "reason",
+            aw.idempotency_key as "idempotencyKey",
+            aw.run_id as "runId",
+            aw.requested_at as "createdAt"
+          from ${agentWakeupRequests} aw
+          cross join lateral (
+            select aw.payload ->> 'issueId' as raw_issue_id
+            offset 0
+          ) extracted
+          cross join lateral (
+            select candidate_iss.id
+            from ${issues} candidate_iss
+            where extracted.raw_issue_id ~ ${sql.raw(`'${CANONICAL_LOWER_UUID_SQL_REGEX}'`)}
+              and candidate_iss.company_id = ${companyId}
+              and candidate_iss.id = (
+                case
+                  when extracted.raw_issue_id ~ ${sql.raw(`'${CANONICAL_LOWER_UUID_SQL_REGEX}'`)}
+                  then extracted.raw_issue_id::uuid
+                end
+              )
+              and (
+                candidate_iss.status IN ('in_review', 'blocked')
+                or (
+                  candidate_iss.status IN ('backlog', 'todo', 'in_progress')
+                  and candidate_iss.parent_id is not null
+                )
+                or (
+                  (candidate_iss.status <> 'done' or candidate_iss.execution_workspace_id is not null)
+                  and exists (
+                    select 1
+                    from issue_relations ir
+                    where ir.company_id = ${companyId}
+                      and ir.issue_id = candidate_iss.id
+                      and ir.type = 'blocks'
+                  )
+                )
+              )
+            limit 1
+            offset 0
+          ) iss
+          left join _shared_active_recovery_wakes rec
+            on rec."id" = aw.id
+          where (select sample_count from _shared_active_issue_wake_bounds) between 1 and ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
+            and aw.company_id = ${companyId}
+            and aw.status IN ('queued', 'deferred_issue_execution', 'claimed')
+            and (aw.payload ->> 'issueId') is not null
+          union all
+          select
             matched."id",
             matched."companyId",
             target."issueId" as "issueId",
@@ -696,6 +905,7 @@ export async function loadSharedAttentionLivenessFacts(
           ) matched
           left join _shared_active_recovery_wakes rec
             on rec."id" = matched."id"
+          where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
           union all
           select
             rec."id",

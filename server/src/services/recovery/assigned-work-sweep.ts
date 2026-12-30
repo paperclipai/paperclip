@@ -26,6 +26,7 @@ import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { unadmittedChatWakeupCondition } from "../durable-chat-wakeup.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { issueService } from "../issues.js";
+import { keepReportedBlock } from "../chat-completion-delivery.js";
 import { legacyControllerOwnerStamp } from "../legacy-controller-lease.js";
 import { currentProcessProbe, proveOwnerGone, type OwnerProof, type LocalOwnerStamp } from "../owner-proof.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
@@ -1272,6 +1273,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`)).limit(1);
       if (pendingWake || activeRun) return;
       await issueService(tx as unknown as Db).update(issue.id, { status: "blocked" }, tx);
+      const [reblocked] = await tx.select({ statusVersion: issues.statusVersion }).from(issues).where(eq(issues.id, issue.id));
+      if (reblocked) await keepReportedBlock(tx, { companyId: issue.companyId, taskId: issue.id,
+        reportedVersion: issue.statusVersion, restoredVersion: reblocked.statusVersion });
       // Keep the original block record: its time (pinning originalUpdatedAt when
       // blockedTransitionAt was null so the 7-day stale window never resets), its
       // updatedAt, its declared unblock action, that its owner was told, and any

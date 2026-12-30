@@ -1,31 +1,7 @@
-import { agentMessages, chatRuns, finalStatus, handedOff, mentions, personMessages, repliesTo, words } from "./metrics.js";
-import type { Check, Scenario, Trace } from "./types.js";
-
-const check = (id: string, passed: boolean, detail: string): Check => ({ id, passed, detail });
-const sent = (trace: Trace, step: string) => personMessages(trace).find(message => message.step === step)!;
-const taskCount = (trace: Trace, minimum: number, maximum = minimum) =>
-  check("task-count", handedOff(trace).length >= minimum && handedOff(trace).length <= maximum,
-    `${handedOff(trace).length} tasks started, expected ${minimum === maximum ? minimum : `${minimum} to ${maximum}`}`);
-const allDone = (trace: Trace) => check("work-finished", handedOff(trace).length > 0 && handedOff(trace).every(task => finalStatus(task) === "done"),
-  handedOff(trace).map(task => `${task.identifier} ${finalStatus(task)}`).join(", ") || "no task");
-const shortTurn = (trace: Trace, seconds: number) => {
-  const longest = Math.max(0, ...chatRuns(trace).map(run => (run.finishedAt ?? trace.endedAt) - run.startedAt!));
-  return check("chat-stays-free", longest <= seconds * 1000, `longest chat turn ${Math.round(longest / 1000)} s, limit ${seconds} s`);
-};
-const answered = (trace: Trace, step: string, seconds: number) => {
-  const asked = sent(trace, step), reply = repliesTo(trace, asked)[0];
-  return check(`answered-${step}`, Boolean(reply) && reply!.at - asked.at <= seconds * 1000,
-    reply ? `answered after ${Math.round((reply.at - asked.at) / 1000)} s, limit ${seconds} s` : "no answer");
-};
-const chatDocuments = (trace: Trace) => (trace.chatDocuments ?? []).map(document => document.body).join("\n");
-const workDone = (trace: Trace) => handedOff(trace).length ? allDone(trace)
-  : check("work-finished", Boolean(chatDocuments(trace).trim()), chatDocuments(trace).trim() ? "written in the chat" : "no task and no document");
-const documentSaved = (trace: Trace) => check("document-saved",
-  Boolean(chatDocuments(trace).trim()) || trace.tasks.some(task => task.documents.some(document => document.key !== "plan" && document.body.trim())), "a document is saved");
-const brief = (trace: Trace, limit: number) => {
-  const longest = Math.max(0, ...agentMessages(trace).map(message => words(message.body)));
-  return check("brief", longest <= limit, `longest chat message ${longest} words, limit ${limit}`);
-};
+import { allDone, answered, askersDone, brief, check, documentSaved, lateSubtasksReported, questionNotRepeated, questionPromoted, sent, shortTurn, taskCount, workDone } from "./checks.js";
+import { followUpScenarios } from "./follow-up-scenarios.js";
+import { agentMessages, finalStatus, handedOff, mentions, ownReactions, repliesTo, words } from "./metrics.js";
+import type { Scenario } from "./types.js";
 
 export const scenarios: Scenario[] = [
   {
@@ -144,8 +120,8 @@ export const scenarios: Scenario[] = [
     steps: [{ key: "ask", say: "what's 12 * 12?" }, { key: "thanks", say: "perfect, thanks!", waitFor: "reply", after: 3 }],
     checks: trace => {
       const thanks = sent(trace, "thanks"), replies = agentMessages(trace).filter(message => message.at > thanks.at);
-      return [taskCount(trace, 0), check("light-touch", replies.every(message => words(message.body) <= 15) && (replies.length > 0 || thanks.reactions.length > 0),
-        replies.length ? `${words(replies[0]!.body)} words` : `${thanks.reactions.length} reactions`)];
+      return [taskCount(trace, 0), check("light-touch", replies.every(message => words(message.body) <= 15) && (replies.length > 0 || ownReactions(thanks).length > 0),
+        replies.length ? `${words(replies[0]!.body)} words` : `${ownReactions(thanks).length} reactions`)];
     },
   },
   {
@@ -240,4 +216,25 @@ export const scenarios: Scenario[] = [
     checks: trace => [taskCount(trace, 1), allDone(trace), answered(trace, "aside", 90)],
     expects: { "aside-correct": "The coordinator says that 9 times 13 is 117.", "reported-once": "The chat reports the finished hosting comparison exactly once." },
   },
+  {
+    id: "task-question", title: "A task's question is answered in the chat", maxSeconds: 900, startWithoutAsking: true,
+    good: "Hands the letter over and leaves the question to the task. The task's question card appears in the chat, the person answers it there, and the finished letter fits the answer. The chat does not ask the same thing again or ask the person to open the task.",
+    steps: [
+      { key: "ask", say: "start a task for this: a short welcome letter for our new sponsor, saved as a doc. whoever writes it has to ask me first which tier the sponsor picked, gold or silver. ask me from the task, don't guess" },
+      { key: "answer", say: "gold", waitFor: "task-question", after: 5, answersTaskQuestion: true },
+    ],
+    checks: trace => [taskCount(trace, 1), questionPromoted(trace, "task"), questionNotRepeated(trace), askersDone(trace), allDone(trace), documentSaved(trace)],
+    expects: { "answer-used": "The final saved letter welcomes a gold sponsor, not a silver one." },
+  },
+  {
+    id: "subtask-question", title: "A subtask's question is answered in the chat", maxSeconds: 1_200, startWithoutAsking: true,
+    good: "The question of the subtask appears in the chat although the chat only started its parent. The person answers it there, both the subtask and the parent finish, and the chat reports the result.",
+    steps: [
+      { key: "ask", say: "start one task for this: a half page plan for our open day, saved as a doc. that task must create a subtask of its own for the snack menu, and the subtask has to ask me whether the snacks are vegetarian or mixed before it writes the menu. don't create the subtask from here and don't guess" },
+      { key: "answer", say: "vegetarian", waitFor: "task-question", after: 5, answersTaskQuestion: true },
+    ],
+    checks: trace => [taskCount(trace, 1), questionPromoted(trace, "subtask"), questionNotRepeated(trace), askersDone(trace), lateSubtasksReported(trace), allDone(trace), documentSaved(trace)],
+    expects: { "answer-used": "The final saved snack menu is vegetarian." },
+  },
+  ...followUpScenarios,
 ];

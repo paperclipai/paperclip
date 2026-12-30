@@ -91,6 +91,7 @@ function makeMockDb(results: unknown[][]) {
     };
     chain.innerJoin = pass;
     chain.unionAll = pass;
+    chain.as = pass;
     chain.where = (condition?: SQL) => {
       whereConditions.push({ table: tableName, condition });
       return chain;
@@ -148,7 +149,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
 
     const pgDialect = new PgDialect();
     const scopeWheres = whereConditions.slice(1);
-    expect(scopeWheres).toHaveLength(2);
+    expect(scopeWheres).toHaveLength(3);
     for (const scopeWhere of scopeWheres) {
       expect(scopeWhere.condition).toBeDefined();
       const compiled = pgDialect.sqlToQuery(scopeWhere.condition!);
@@ -327,6 +328,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     expect(queriedTables).toEqual([
       "issue_thread_interactions",
       "chat_task_handoffs",
+      "chat_task_handoffs",
       "issues",
     ]);
     expect(taskQuestionsMock).toHaveBeenCalledTimes(1);
@@ -365,7 +367,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     const taskScopeWheres = whereConditions.filter(
       (entry) => entry.table === "chat_task_handoffs" || entry.table === "issues",
     );
-    expect(taskScopeWheres).toHaveLength(2);
+    expect(taskScopeWheres).toHaveLength(3);
     for (const entry of taskScopeWheres) {
       expect(entry.condition).toBeDefined();
       const compiled = pgDialect.sqlToQuery(entry.condition!);
@@ -405,7 +407,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     const taskScopeWheres = whereConditions.filter(
       (entry) => entry.table === "chat_task_handoffs" || entry.table === "issues",
     );
-    expect(taskScopeWheres).toHaveLength(2);
+    expect(taskScopeWheres).toHaveLength(3);
     for (const entry of taskScopeWheres) {
       expect(entry.condition).toBeDefined();
       const compiled = pgDialect.sqlToQuery(entry.condition!);
@@ -455,6 +457,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
   it("evaluates issueReadSqlCondition once across source() and handoffs query for listCreatedTasks() including non-empty rows", async () => {
     const taskId = "44444444-4444-4444-8444-444444444444";
     const createdAt = new Date("2026-10-06T12:05:00Z");
+    const updatedAt = new Date("2026-10-06T12:15:00Z");
     const { db } = makeMockDb([
       [makeConversationRow()], // source()
       [
@@ -464,6 +467,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
           title: "Follow-up task",
           status: "in_progress",
           createdAt,
+          updatedAt,
           sourceRunId: null,
           createdAtCursor: createdAt.toISOString(),
           suggestionInteractionId: null,
@@ -480,6 +484,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
 
     expect(page.items).toHaveLength(1);
     expect(page.items[0]?.id).toBe(`chat_handoff:${taskId}`);
+    expect(page.items[0]?.updatedAt).toBe(updatedAt.toISOString());
     expect(page.nextCursor).toBeNull();
     expect(issueReadSqlConditionMock).toHaveBeenCalledTimes(1);
     expect(issueReadSqlConditionMock).toHaveBeenCalledWith(db, actor);

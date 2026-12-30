@@ -22,6 +22,7 @@ import { constants as osConstants } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { parseOpenCodeReasoningMode, type OpenCodeReasoningMode } from "./reasoning-mode.js";
+import type { OpenCodeResponsePolicy } from "./response-watch.js";
 import { type UpstreamServed } from "./upstream-served.js";
 import { isOpenCodeContextOverflowError, openCodeProviderFailure } from "./provider-failure.js";
 import {
@@ -268,6 +269,7 @@ export interface OpenCodeServerDriverOptions {
   memoryKillProbe?: OpenCodeMemoryKillProbePaths | false;
   onDiagnostic?: (message: string) => void;
   livenessPolicy?: Partial<OpenCodeTurnLivenessPolicy>;
+  responsePolicy?: Partial<OpenCodeResponsePolicy>;
   fetch?: typeof globalThis.fetch;
   now?: () => Date;
 }
@@ -3636,6 +3638,10 @@ async function startRuntime(input: {
                 providerEnvironment,
                 input.onUpstreamServed,
                 custody?.values ?? [],
+                {
+                  policy: input.options.responsePolicy,
+                  onDiagnostic: (diagnostic) => input.options.onDiagnostic?.(JSON.stringify(diagnostic)),
+                },
               )
               : null;
             cleanup.providerProxy = proxy;

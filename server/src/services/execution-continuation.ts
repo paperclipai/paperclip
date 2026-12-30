@@ -291,10 +291,17 @@ function requeueSourceRunId(context: Record<string, unknown>, retryOfRunId: stri
 
 async function requeuedWakeReason(db: Db, input: {
   companyId: string; issueId: string; runId?: string; context: Record<string, unknown>;
+  currentRunRetryTarget?: string | null;
 }): Promise<string | null> {
-  const [current] = input.runId ? await db.select({ retryOfRunId: heartbeatRuns.retryOfRunId }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))) : [];
-  let next = requeueSourceRunId(input.context, current?.retryOfRunId ?? null);
+  let currentRetryTarget: string | null;
+  if (input.currentRunRetryTarget !== undefined) {
+    currentRetryTarget = input.currentRunRetryTarget;
+  } else {
+    const [current] = input.runId ? await db.select({ retryOfRunId: heartbeatRuns.retryOfRunId }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))) : [];
+    currentRetryTarget = current?.retryOfRunId ?? null;
+  }
+  let next = requeueSourceRunId(input.context, currentRetryTarget);
   const visited = new Set<string>();
   while (next && !visited.has(next) && visited.size < maxRequeueChain) {
     visited.add(next);
@@ -319,15 +326,119 @@ export async function buildExecutionContinuation(input: {
   previousContextRunId?: string | null;
   /** Server-owned current run identity when validating dispatch authority. */
   runId?: string;
+  currentRunRetryTarget?: string | null;
+  hasChildIssues?: boolean;
   summary: string | null;
   exposeLowTrustRaw: boolean;
   prospectiveTaskStatus?: "todo";
 }): Promise<ExecutionContinuationEnvelope> {
   const { db, companyId, issueId } = input;
-  const [issue] = await db
-    .select()
-    .from(issues)
-    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+  const explicitContinuation = object(input.context.explicitUserContinuation);
+  const explicitUserSource = string(explicitContinuation.previousRunId);
+  const interruptedSource = string(input.context.interruptedRunId);
+  const resumeSourceRunId =
+    explicitUserSource ??
+    string(input.context.retryOfRunId) ??
+    string(input.context.previousRunId) ??
+    interruptedSource;
+  const loadRun = async (id: string) => (await db
+    .select({ context: heartbeatRuns.contextSnapshot, result: heartbeatRuns.resultJson })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id)))
+  )[0];
+  const [
+    [issue],
+    rows,
+    interactions,
+    previousRunRows,
+    priorRuns,
+    ghReceipts,
+    reconciliations,
+    retriedCandidate,
+    earlyResumeCandidate,
+  ] = await Promise.all([
+    db
+      .select()
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))),
+    db
+      .select()
+      .from(issueComments)
+      .where(
+        and(
+          eq(issueComments.companyId, companyId),
+          eq(issueComments.issueId, issueId),
+        ),
+      )
+      .orderBy(asc(issueComments.createdAt), asc(issueComments.id)),
+    db
+      .select()
+      .from(issueThreadInteractions)
+      .where(
+        and(
+          eq(issueThreadInteractions.companyId, companyId),
+          eq(issueThreadInteractions.issueId, issueId),
+        ),
+      )
+      .orderBy(
+        asc(issueThreadInteractions.createdAt),
+        asc(issueThreadInteractions.id),
+      ),
+    input.previousContextRunId
+      ? db
+          .select({ context: heartbeatRuns.contextSnapshot, status: heartbeatRuns.status,
+            steered: acknowledgedSteeringInputsSql(),
+            errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error })
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.companyId, companyId),
+              eq(heartbeatRuns.agentId, input.agentId),
+              eq(heartbeatRuns.id, input.previousContextRunId),
+              sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+            ),
+          )
+      : Promise.resolve([]),
+    db
+      .select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, result: historyResult, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, runtimeMode: heartbeatRuns.runtimeMode, retryOfRunId: heartbeatRuns.retryOfRunId })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          or(eq(heartbeatRuns.agentId, input.agentId),
+            resumeSourceRunId ? eq(heartbeatRuns.id, resumeSourceRunId) : undefined),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+        ),
+      )
+      .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id)),
+    githubRecoveryReceipts(db, companyId, issueId),
+    db
+      .select({
+        id: issueRecoveryActions.id,
+        evidence: issueRecoveryActions.evidence,
+      })
+      .from(issueRecoveryActions)
+      .where(
+        and(
+          eq(issueRecoveryActions.companyId, companyId),
+          eq(issueRecoveryActions.sourceIssueId, issueId),
+          eq(issueRecoveryActions.status, "resolved"),
+        ),
+      )
+      .orderBy(
+        asc(sql`coalesce(${issueRecoveryActions.resolvedAt}, ${issueRecoveryActions.createdAt})`),
+        asc(issueRecoveryActions.createdAt),
+        asc(issueRecoveryActions.id),
+      ),
+    requeuedWakeReason(db, {
+      companyId,
+      issueId,
+      runId: input.runId,
+      context: input.context,
+      currentRunRetryTarget: input.currentRunRetryTarget,
+    }),
+    resumeSourceRunId ? loadRun(resumeSourceRunId) : Promise.resolve(undefined),
+  ]);
   if (
     !issue ||
     issue.assigneeAgentId !== input.agentId ||
@@ -343,48 +454,16 @@ export async function buildExecutionContinuation(input: {
       }))
   )
     throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
-  const rows = await db
-    .select()
-    .from(issueComments)
-    .where(
-      and(
-        eq(issueComments.companyId, companyId),
-        eq(issueComments.issueId, issueId),
-      ),
-    )
-    .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
-  const interactions = await db
-    .select()
-    .from(issueThreadInteractions)
-    .where(
-      and(
-        eq(issueThreadInteractions.companyId, companyId),
-        eq(issueThreadInteractions.issueId, issueId),
-      ),
-    )
-    .orderBy(
-      asc(issueThreadInteractions.createdAt),
-      asc(issueThreadInteractions.id),
-    );
   const triggerInteraction = interactions.find(
     (row) => row.id === input.context.interactionId,
   );
-  const explicitContinuation = object(input.context.explicitUserContinuation);
-  const explicitUserSource = string(explicitContinuation.previousRunId);
-  const interruptedSource = string(input.context.interruptedRunId);
-  const resumeSourceRunId =
-    explicitUserSource ??
-    string(input.context.retryOfRunId) ??
-    string(input.context.previousRunId) ??
-    interruptedSource;
   const producerRunId = triggerInteraction?.sourceRunId ?? null;
   const requestedSourceRunId = resumeSourceRunId ?? producerRunId;
-  const loadRun = async (id: string) => (await db
-    .select({ context: heartbeatRuns.contextSnapshot, result: heartbeatRuns.resultJson })
-    .from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id)))
-  )[0];
-  const candidate = requestedSourceRunId ? await loadRun(requestedSourceRunId) : null;
+  const candidate = requestedSourceRunId
+    ? requestedSourceRunId === resumeSourceRunId
+      ? earlyResumeCandidate
+      : await loadRun(requestedSourceRunId)
+    : null;
   // An interaction producer is provenance. Explicit resume history must still
   // belong to this task, and only task-scoped content can enter the envelope.
   const sourceRun = object(candidate?.context).issueId === issueId ? candidate : null;
@@ -472,23 +551,7 @@ export async function buildExecutionContinuation(input: {
         : {}),
     };
   });
-  const previousRun = input.previousContextRunId
-    ? (
-        await db
-          .select({ context: heartbeatRuns.contextSnapshot, status: heartbeatRuns.status,
-            steered: acknowledgedSteeringInputsSql(),
-            errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error })
-          .from(heartbeatRuns)
-          .where(
-            and(
-              eq(heartbeatRuns.companyId, companyId),
-              eq(heartbeatRuns.agentId, input.agentId),
-              eq(heartbeatRuns.id, input.previousContextRunId),
-              sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
-            ),
-          )
-      )[0]
-    : null;
+  const previousRun = previousRunRows[0] ?? null;
   const priorEnvelope = object(previousRun?.context?.executionContinuation);
   const priorInputRejected = previousRun?.status === "failed" &&
     isProviderInputLimitError(previousRun.errorCode, previousRun.error);
@@ -564,18 +627,22 @@ export async function buildExecutionContinuation(input: {
     : issue.description !== null && issue.description !== undefined
       ? { kind: "description" as const, id: issue.id, revision: hashObjectiveSource(issue.description) }
       : { kind: "title" as const, id: issue.id, revision: hashObjectiveSource(issue.title) };
-  const priorRuns = await db
-    .select({ id: heartbeatRuns.id, result: historyResult, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, runtimeMode: heartbeatRuns.runtimeMode, retryOfRunId: heartbeatRuns.retryOfRunId })
-    .from(heartbeatRuns)
-    .where(
-      and(
-        eq(heartbeatRuns.companyId, companyId),
-        or(eq(heartbeatRuns.agentId, input.agentId),
-          sourceRunId ? eq(heartbeatRuns.id, sourceRunId) : undefined),
-        sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
-      ),
-    )
-    .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id));
+  if (sourceRunId && sourceRunId !== resumeSourceRunId && !priorRuns.some((r) => r.id === sourceRunId)) {
+    const extraPriorRuns = await db
+      .select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, result: historyResult, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, runtimeMode: heartbeatRuns.runtimeMode, retryOfRunId: heartbeatRuns.retryOfRunId })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          eq(heartbeatRuns.id, sourceRunId),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+        ),
+      );
+    priorRuns.push(...extraPriorRuns);
+    priorRuns.sort(
+      (a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id),
+    );
+  }
   const completedActions = priorRuns.flatMap((run) =>
     Object.entries(object(object(run.result).apiToolReceipts)).flatMap(
       ([receiptId, receipt]) => {
@@ -594,25 +661,7 @@ export async function buildExecutionContinuation(input: {
       },
     ),
   );
-  completedActions.push(...await githubRecoveryReceipts(db, companyId, issueId));
-  const reconciliations = await db
-    .select({
-      id: issueRecoveryActions.id,
-      evidence: issueRecoveryActions.evidence,
-    })
-    .from(issueRecoveryActions)
-    .where(
-      and(
-        eq(issueRecoveryActions.companyId, companyId),
-        eq(issueRecoveryActions.sourceIssueId, issueId),
-        eq(issueRecoveryActions.status, "resolved"),
-      ),
-    )
-    .orderBy(
-      asc(sql`coalesce(${issueRecoveryActions.resolvedAt}, ${issueRecoveryActions.createdAt})`),
-      asc(issueRecoveryActions.createdAt),
-      asc(issueRecoveryActions.id),
-    );
+  completedActions.push(...ghReceipts);
   const lastTerminal = priorRuns.findLast((run) =>
     ["succeeded", "failed", "timed_out", "interrupted", "cancelled"].includes(run.status) &&
     !(run.status === "cancelled" && run.errorCode === "execution_reconciliation_required"),
@@ -719,7 +768,6 @@ export async function buildExecutionContinuation(input: {
       lastTerminal.status === "interrupted" || lastTerminal.errorCode === "process_lost")
     ? lastTerminal.id : undefined);
   const triggerReason = string(input.context.wakeReason) ?? "task_execution";
-  const retriedCandidate = await requeuedWakeReason(db, { companyId, issueId, runId: input.runId, context: input.context });
   const retriedReason = retriedCandidate && retriedCandidate !== triggerReason && !retryWakeReasons.has(retriedCandidate)
     ? retriedCandidate : null;
   const priorityRecoveryRunIds = new Set(
@@ -753,7 +801,7 @@ export async function buildExecutionContinuation(input: {
         kind: row.kind,
         status: row.status,
         result: row.result,
-      })), ...await childReviewOutcomes(db, companyId, issueId, { type: "agent", agentId: input.agentId, companyId, onBehalfOfUserId: issue.responsibleUserId })],
+      })), ...(input.hasChildIssues === false ? [] : await childReviewOutcomes(db, companyId, issueId, { type: "agent", agentId: input.agentId, companyId, onBehalfOfUserId: issue.responsibleUserId }))],
     // Low-trust evidence only: renderPaperclipWakePrompt removes completedWork
     // from requestContext and encodes it in the fenced, non-authoritative
     // continuation-evidence section. It cannot supply objective or authority.

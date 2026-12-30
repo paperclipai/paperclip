@@ -246,16 +246,20 @@ recognizes its late reply. Events received during that read still belong to A
 and are delivered before B attaches. The existing policy still replaces the
 sidecar at park and run attachment; the saved provider identity continues.
 
-Between turns of the same run, Runner keeps a Claude sidecar only when the turn
+Between turns of the same run and across compatible `run.attach` follow-ups,
+Runner keeps a qualified non-swarm ACPX sidecar in process when the turn
 completed normally, its terminal reported `backgroundTasks: {"live": 0}`, and
-every condition of the turn-end restart holds. Before the next turn it reads
-`session.snapshot` again and requires the same report. A missing, live or
-malformed report, a failed, cancelled or interrupted turn, any other agent, a
-full settled-turn ledger or a full tool replay ledger replaces the sidecar as
-before. A kept sidecar keeps its tool call-ID tombstones and settled turn
-identities. The report's shape is `$defs.backgroundTasks` in
-`protocol/provider-schemas/acpx-sidecar.schema.json`; both readers are
-generated from it and tested against
+every condition of the turn-end restart holds. Before idle/park preparation,
+`run.attach`, and the next turn, it reads `session.snapshot` again and requires
+the same quiet report and matching generation digest. A missing, live or
+malformed report, a failed, cancelled or interrupted turn, Antigravity `swarm`
+mode, a changed generation digest, a full settled-turn ledger or a full tool
+replay ledger replaces the sidecar with a fresh dormant generation (pre-prepared
+while idle whenever supported). A kept sidecar retains its tool call-ID
+tombstones and settled turn identities across runs and rotates its non-Claude
+MCP call-ID namespace on `run.attach`. The report's shape is
+`$defs.backgroundTasks` in `protocol/provider-schemas/acpx-sidecar.schema.json`;
+both readers are generated from it and tested against
 `protocol/fixtures/provider-boundary/acpx-background-tasks.json`.
 
 The Claude sidecar reports `{"live": N}` with N above zero only while N shell

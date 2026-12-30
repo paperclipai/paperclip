@@ -2,6 +2,7 @@ import { and, asc, desc, eq, getTableColumns, gte, inArray, sql, type SQL } from
 import {
   activityLog,
   agents,
+  authUsers,
   environmentLeases,
   environments,
   heartbeatRunEvents,
@@ -9,7 +10,7 @@ import {
   issues,
   type Db,
 } from "@paperclipai/db";
-import { inUuidArray, sqlPositiveIntLiteral } from "../database-id-filter.js";
+import { inUuidArray, sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { preparedStatement } from "./prepared-statements.js";
 
 export async function queryActivityInputFactsForIssues(
@@ -121,12 +122,343 @@ export async function queryActivityInputFactsForIssues(
   return result;
 }
 
+function sourceIssueActivityTypeAndActionSql() {
+  return sql`entity_type in ('project', 'company_skill', 'record', 'routine')
+    and (
+      (entity_type = 'project' and action = 'project.created')
+      or (entity_type = 'company_skill' and action = 'company.skill_created')
+      or (
+        entity_type = 'record'
+        and action in (
+          'record.created',
+          'record.upserted',
+          'record.updated',
+          'record.document_updated',
+          'record.attachment_uploaded',
+          'record.relations_linked',
+          'record.relations_unlinked'
+        )
+      )
+      or (
+        entity_type = 'routine'
+        and action in (
+          'routine.revision_created',
+          'routine.revision_restored'
+        )
+      )
+    )`;
+}
+
+export const lateralActivityLogColumns = {
+  id: sql`al_lat."id"`.mapWith(activityLog.id),
+  companyId: sql`al_lat."company_id"`.mapWith(activityLog.companyId),
+  actorType: sql`al_lat."actor_type"`.mapWith(activityLog.actorType),
+  actorId: sql`al_lat."actor_id"`.mapWith(activityLog.actorId),
+  action: sql`al_lat."action"`.mapWith(activityLog.action),
+  entityType: sql`al_lat."entity_type"`.mapWith(activityLog.entityType),
+  entityId: sql`al_lat."entity_id"`.mapWith(activityLog.entityId),
+  agentId: sql`al_lat."agent_id"`.mapWith(activityLog.agentId),
+  runId: sql`al_lat."run_id"`.mapWith(activityLog.runId),
+  responsibleUserId: sql`al_lat."responsible_user_id"`.mapWith(activityLog.responsibleUserId),
+  details: sql`al_lat."details"`.mapWith(activityLog.details),
+  createdAt: sql`al_lat."created_at"`.mapWith(activityLog.createdAt),
+} satisfies Record<keyof typeof activityLog.$inferSelect, unknown>;
+
+export function buildLateralActivityPkJoinSource(
+  idSubquery: SQL,
+  idColumnSql: SQL,
+  companyId: string,
+) {
+  return sql`${idSubquery}
+    cross join lateral (
+      select *
+      from ${activityLog} al_pk
+      where al_pk.id = ${idColumnSql}
+        and al_pk.company_id = ${companyId}::uuid
+      offset 0
+    ) as al_lat`;
+}
+
+export function buildOptionalLateralActivityPkJoinSource(
+  idSubquery: SQL,
+  idColumnSql: SQL,
+  companyId: string,
+) {
+  return sql`${idSubquery}
+    left join lateral (
+      select *
+      from ${activityLog} al_pk
+      where ${idColumnSql} is not null
+        and al_pk.id = ${idColumnSql}
+        and al_pk.company_id = ${companyId}::uuid
+      offset 0
+    ) as al_lat on true`;
+}
+
+export type PreparedActivityFeedConditions = {
+  joinsIssues: boolean;
+  streamConditions: SQL[];
+  filterConditions: SQL[];
+};
+
+function buildOptionalLateralIssuesJoinSql(joinsIssues: boolean, issueEntityUuid: SQL) {
+  return joinsIssues
+    ? sql`left join lateral (
+        select *
+        from ${issues}
+        where ${activityLog.entityType} = 'issue'
+          and ${issues.companyId} = ${activityLog.companyId}
+          and ${issues.id} = ${issueEntityUuid}
+        offset 0
+      ) as "issues" on true`
+    : sql``;
+}
+
+export function buildBoundedActivityFeedSubquery(input: PreparedActivityFeedConditions & {
+  issueEntityUuid: SQL;
+  limit: number;
+  windowLimit: number;
+}) {
+  const limitLiteral = sqlPositiveIntLiteral(input.limit);
+  const windowLimitLiteral = sqlPositiveIntLiteral(input.windowLimit);
+  const optionalIssuesJoinSql = buildOptionalLateralIssuesJoinSql(input.joinsIssues, input.issueEntityUuid);
+  return sql`(
+    with raw_window as materialized (
+      select
+        row_number() over () as raw_ord,
+        ordered_raw.*
+      from (
+        select
+          ${activityLog.id} as id,
+          ${activityLog.companyId} as company_id,
+          ${activityLog.actorType} as actor_type,
+          ${activityLog.actorId} as actor_id,
+          ${activityLog.action} as action,
+          ${activityLog.entityType} as entity_type,
+          ${activityLog.entityId} as entity_id,
+          ${activityLog.agentId} as agent_id,
+          ${activityLog.runId} as run_id,
+          ${activityLog.responsibleUserId} as responsible_user_id,
+          ${activityLog.createdAt} as created_at
+        from ${activityLog}
+        where ${and(...input.streamConditions)}
+        order by ${activityLog.createdAt} desc, ${activityLog.id} desc
+        limit ${windowLimitLiteral}
+      ) ordered_raw
+    ),
+    window_meta as (
+      select
+        count(*)::int as scanned_count,
+        to_json((array_agg(rw.created_at))[count(*)])#>>'{}' as cursor_created_at_iso,
+        (array_agg(rw.id::text))[count(*)] as cursor_id
+      from raw_window rw
+    )
+    select
+      inner_matched.matched_id,
+      inner_matched.matched_ord as ord,
+      wm.scanned_count,
+      wm.cursor_created_at_iso,
+      wm.cursor_id
+    from window_meta wm
+    left join lateral (
+      select ${activityLog.id} as matched_id, "activity_log".raw_ord as matched_ord
+      from raw_window as "activity_log"
+      ${optionalIssuesJoinSql}
+      where ${and(...input.filterConditions)}
+      order by "activity_log".raw_ord asc
+      limit ${limitLiteral}
+    ) inner_matched on true
+  ) as matched`;
+}
+
+function buildRemainderActivityFeedSubquery(
+  prepared: PreparedActivityFeedConditions,
+  issueEntityUuid: SQL,
+  remainingLimit: number,
+  cursorCreatedAtIso: string,
+  cursorId: string,
+) {
+  const limitLiteral = sqlPositiveIntLiteral(remainingLimit);
+  const optionalIssuesJoinSql = buildOptionalLateralIssuesJoinSql(prepared.joinsIssues, issueEntityUuid);
+  const cursorCondition = sql<boolean>`(
+    ${activityLog.createdAt} < ${cursorCreatedAtIso}::timestamptz
+    or (${activityLog.createdAt} = ${cursorCreatedAtIso}::timestamptz and ${activityLog.id} < ${cursorId}::uuid)
+  )`;
+  return sql`(
+    select inner_matched.matched_id,
+      row_number() over () as ord
+    from (
+      select ${activityLog.id} as matched_id
+      from ${activityLog}
+      ${optionalIssuesJoinSql}
+      where ${and(...prepared.streamConditions, cursorCondition, ...prepared.filterConditions)}
+      order by ${activityLog.createdAt} desc, ${activityLog.id} desc
+      limit ${limitLiteral}
+    ) inner_matched
+  ) as matched`;
+}
+
+export async function queryBoundedActivityFeed(input: {
+  db: Db;
+  companyId: string;
+  limit: number;
+  issueEntityUuid: SQL;
+  prepared: PreparedActivityFeedConditions;
+}) {
+  const { db, companyId, limit, issueEntityUuid, prepared } = input;
+  const windowLimit = Math.min(Math.max(limit + 125, limit * 2), 625);
+  const matchedSubquery = buildBoundedActivityFeedSubquery({
+    ...prepared,
+    issueEntityUuid,
+    limit,
+    windowLimit,
+  });
+  const firstRows = await db
+    .select({
+      hasMatch: sql<boolean>`matched.matched_id is not null`,
+      scannedCount: sql<number>`matched.scanned_count`,
+      cursorCreatedAtIso: sql<string | null>`matched.cursor_created_at_iso`,
+      cursorId: sql<string | null>`matched.cursor_id`,
+      activityLog: lateralActivityLogColumns,
+    })
+    .from(buildOptionalLateralActivityPkJoinSource(matchedSubquery, sql`matched.matched_id`, companyId))
+    .orderBy(sql`matched.ord asc`);
+  const matchedFirst = firstRows.filter((r) => r.hasMatch).map((r) => r.activityLog);
+  const meta = firstRows[0];
+  if (
+    matchedFirst.length >= limit
+    || !meta
+    || meta.scannedCount < windowLimit
+    || !meta.cursorCreatedAtIso
+    || !meta.cursorId
+  ) {
+    return matchedFirst;
+  }
+  const remainderSubquery = buildRemainderActivityFeedSubquery(
+    prepared,
+    issueEntityUuid,
+    limit - matchedFirst.length,
+    meta.cursorCreatedAtIso,
+    meta.cursorId,
+  );
+  const remainderRows = await db
+    .select({ activityLog: lateralActivityLogColumns })
+    .from(buildLateralActivityPkJoinSource(remainderSubquery, sql`matched.matched_id`, companyId))
+    .orderBy(sql`matched.ord asc`)
+    .then((rows) => rows.map((r) => r.activityLog));
+  return [...matchedFirst, ...remainderRows];
+}
+
+export async function queryBoundedActivityFeedWithActorNames(input: {
+  db: Db;
+  companyId: string;
+  limit: number;
+  issueEntityUuid: SQL;
+  prepared: PreparedActivityFeedConditions;
+  resolveActorName: (
+    row: { actorType: string; actorId: string },
+    agentName: string | null | undefined,
+    userName: string | null | undefined,
+  ) => string;
+}) {
+  const { db, companyId, limit, issueEntityUuid, prepared, resolveActorName } = input;
+  const windowLimit = Math.min(Math.max(limit + 125, limit * 2), 625);
+  const matchedSubquery = buildBoundedActivityFeedSubquery({
+    ...prepared,
+    issueEntityUuid,
+    limit,
+    windowLimit,
+  });
+  const actorAgentUuid = sql<string | null>`case when ${lateralActivityLogColumns.actorType} = 'agent' then ${textAsUuid(sql`lower(${lateralActivityLogColumns.actorId})`)} else null end`;
+  const firstRows = await db
+    .select({
+      hasMatch: sql<boolean>`matched.matched_id is not null`,
+      scannedCount: sql<number>`matched.scanned_count`,
+      cursorCreatedAtIso: sql<string | null>`matched.cursor_created_at_iso`,
+      cursorId: sql<string | null>`matched.cursor_id`,
+      activityLog: lateralActivityLogColumns,
+      agentName: agents.name,
+      userName: authUsers.name,
+    })
+    .from(buildOptionalLateralActivityPkJoinSource(matchedSubquery, sql`matched.matched_id`, companyId))
+    .leftJoin(agents, and(sql`${lateralActivityLogColumns.actorType} = 'agent'`, sql`${agents.companyId} = ${lateralActivityLogColumns.companyId}`, sql`${agents.id} = ${actorAgentUuid}`))
+    .leftJoin(authUsers, and(sql`${lateralActivityLogColumns.actorType} = 'user'`, sql`${lateralActivityLogColumns.actorId} <> 'local-board'`, sql`${authUsers.id} = ${lateralActivityLogColumns.actorId}`))
+    .orderBy(sql`matched.ord asc`);
+  const matchedFirst = firstRows
+    .filter((row) => row.hasMatch)
+    .map((row) => ({
+      ...row.activityLog,
+      actorName: resolveActorName(row.activityLog, row.agentName, row.userName),
+    }));
+  const meta = firstRows[0];
+  if (
+    matchedFirst.length >= limit
+    || !meta
+    || meta.scannedCount < windowLimit
+    || !meta.cursorCreatedAtIso
+    || !meta.cursorId
+  ) {
+    return matchedFirst;
+  }
+  const remainderSubquery = buildRemainderActivityFeedSubquery(
+    prepared,
+    issueEntityUuid,
+    limit - matchedFirst.length,
+    meta.cursorCreatedAtIso,
+    meta.cursorId,
+  );
+  const remainderRows = await db
+    .select({ activityLog: lateralActivityLogColumns, agentName: agents.name, userName: authUsers.name })
+    .from(buildLateralActivityPkJoinSource(remainderSubquery, sql`matched.matched_id`, companyId))
+    .leftJoin(agents, and(sql`${lateralActivityLogColumns.actorType} = 'agent'`, sql`${agents.companyId} = ${lateralActivityLogColumns.companyId}`, sql`${agents.id} = ${actorAgentUuid}`))
+    .leftJoin(authUsers, and(sql`${lateralActivityLogColumns.actorType} = 'user'`, sql`${lateralActivityLogColumns.actorId} <> 'local-board'`, sql`${authUsers.id} = ${lateralActivityLogColumns.actorId}`))
+    .orderBy(sql`matched.ord asc`)
+    .then((rows) =>
+      rows.map((row) => ({
+        ...row.activityLog,
+        actorName: resolveActorName(row.activityLog, row.agentName, row.userName),
+      })),
+    );
+  return [...matchedFirst, ...remainderRows];
+}
+
 export function buildRankedActivityForIssuesSubquery(
   companyId: string,
   uniqueIssueIds: readonly string[],
   limitPerIssue: number,
 ) {
   const limitLiteral = sqlPositiveIntLiteral(limitPerIssue);
+  const sourceTypeAndAction = sourceIssueActivityTypeAndActionSql();
+  if (uniqueIssueIds.length === 1) {
+    const singleIssueId = uniqueIssueIds[0]!;
+    return sql`(
+      select ${singleIssueId}::text as target_issue_id, single_combined.activity_id
+      from (
+        (
+          select id as activity_id, created_at
+          from ${activityLog}
+          where company_id = ${companyId}::uuid
+            and entity_type = 'issue'
+            and entity_id = ${singleIssueId}
+          order by created_at desc, id desc
+          limit ${limitLiteral}
+        )
+        union all
+        (
+          select id as activity_id, created_at
+          from ${activityLog}
+          where company_id = ${companyId}::uuid
+            and (details ->> 'sourceIssueId') = ${singleIssueId}
+            and (details ->> 'sourceIssueId') is not null
+            and ${sourceTypeAndAction}
+          order by created_at desc, id desc
+          limit ${limitLiteral}
+        )
+      ) single_combined
+      order by single_combined.created_at desc, single_combined.activity_id desc
+      limit ${limitLiteral}
+    ) as ranked`;
+  }
   return sql`(
     select combined_ranked.target_issue_id, combined_ranked.activity_id
     from (
@@ -156,30 +488,7 @@ export function buildRankedActivityForIssuesSubquery(
           where company_id = ${companyId}::uuid
             and (details ->> 'sourceIssueId') = ti.issue_id
             and (details ->> 'sourceIssueId') is not null
-            and entity_type in ('project', 'company_skill', 'record', 'routine')
-            and (
-              (entity_type = 'project' and action = 'project.created')
-              or (entity_type = 'company_skill' and action = 'company.skill_created')
-              or (
-                entity_type = 'record'
-                and action in (
-                  'record.created',
-                  'record.upserted',
-                  'record.updated',
-                  'record.document_updated',
-                  'record.attachment_uploaded',
-                  'record.relations_linked',
-                  'record.relations_unlinked'
-                )
-              )
-              or (
-                entity_type = 'routine'
-                and action in (
-                  'routine.revision_created',
-                  'routine.revision_restored'
-                )
-              )
-            )
+            and ${sourceTypeAndAction}
           order by created_at desc, id desc
           limit ${limitLiteral}
         ) al

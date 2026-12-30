@@ -566,7 +566,7 @@ async function explainGeneric(rawSql: any, query: CapturedQuery): Promise<string
     expect(typeof slugRes.body.myLastTouchAt).toBe("string");
 
     const slugPlan = (await explainGeneric(rawSql, slugQueries[0]!)).join("\n");
-    expect(slugPlan).toContain("issues_conversation_identity_idx");
+    expect(slugPlan).toContain("issues_direct_conversation_identity_idx");
     expect(slugPlan).toContain("Index Scan Backward using issue_comments_company_issue_created_at_idx");
     expect(slugPlan).not.toContain("Seq Scan on issues");
     expect(slugPlan).not.toContain("Seq Scan on issue_comments");
@@ -580,7 +580,7 @@ async function explainGeneric(rawSql: any, query: CapturedQuery): Promise<string
     expect(uuidRes.body).toEqual(slugRes.body);
 
     const uuidPlan = (await explainGeneric(rawSql, uuidQueries[0]!)).join("\n");
-    expect(uuidPlan).toContain("issues_conversation_identity_idx");
+    expect(uuidPlan).toContain("issues_direct_conversation_identity_idx");
     expect(uuidPlan).toContain("Index Scan Backward using issue_comments_company_issue_created_at_idx");
     expect(uuidPlan).not.toContain("cost_events");
     expect(uuidPlan).not.toContain("Seq Scan on issues");
@@ -608,16 +608,23 @@ async function explainGeneric(rawSql: any, query: CapturedQuery): Promise<string
     expect(listQueries).toHaveLength(1);
     expect(countWaves(listQueries)).toBe(1);
     expect(listRes.body).toHaveLength(20);
-    expect(listRes.body[0]).toEqual(slugRes.body);
-    expect(listRes.body[1]).toEqual(unreadRes.body);
+    expect(listRes.body[0]).toEqual({ ...slugRes.body, conversationAgentStatus: "idle" });
+    expect(listRes.body[1]).toEqual({ ...unreadRes.body, conversationAgentStatus: "idle" });
     expect(listRes.body.some((row: any) => row.id === privateChatId)).toBe(false);
 
     const listPlan = (await explainGeneric(rawSql, listQueries[0]!)).join("\n");
-    expect(listPlan).toContain("issues_conversation_identity_idx");
+    expect(listPlan).toContain("issues_direct_conversation_identity_idx");
     expect(listPlan).toContain("Index Scan Backward using issue_comments_company_issue_created_at_idx");
     expect(listPlan).not.toContain("Seq Scan on issues");
     expect(listPlan).not.toContain("Seq Scan on issue_comments");
     expect(listPlan).not.toContain("Bitmap Heap Scan on issue_comments");
+
+    const chatAgentId = listRes.body[0].conversationAgentId;
+    await db.update(agents).set({ visibility: "private" }).where(eq(agents.id, chatAgentId));
+    const privateList = await request(app).get(`/api/companies/${companyId}/chats`).expect(200);
+    await db.update(agents).set({ visibility: "open" }).where(eq(agents.id, chatAgentId));
+    expect(privateList.body[0]).toEqual({ ...slugRes.body, conversationAgentStatus: null });
+    expect(privateList.body[1].conversationAgentStatus).toBe("idle");
   }, 60_000);
 
   it("preserves exact parity with withConversationReadState, slug edge cases, creation idempotency, and access control", async () => {

@@ -5,7 +5,7 @@ import { submitTaskReply } from "../user-actions.js";
 import { readRegisteredArtifacts } from "../registered-artifact.js";
 import { checks, type Entity } from "./internal-support.js";
 import { probeAgentPermission } from "./identity-support.js";
-import { runtimeDefinition, runtimeObservation, observeRuntime, openRuntimeAgentProfile, unchangedAgent, type RuntimeAgent } from "./runtime-support.js";
+import { runtimeDefinition, runtimeObservation, observeRuntime, openRuntimeAgentProfile, clickAgentMenuItem, unchangedAgent, type RuntimeAgent } from "./runtime-support.js";
 import { savedTaskWorkspace } from "./runtime-workspaces.js";
 
 export function gradeSessionReset(value: unknown) {
@@ -55,10 +55,8 @@ export const runtimeSessionCases = [runtimeDefinition("runs-adapters.reset-sessi
     const source = ctx.input.page.url(); await openRuntimeAgentProfile(ctx, worker, query);
     // The profile header's h1 is Morgan's title; openRuntimeAgentProfile already confirmed whose
     // profile this is by its named avatar. The reset control lives in the header's actions menu.
-    const profile = ctx.input.page.getByRole("main");
-    await profile.getByRole("button", { name: `Open actions for ${worker.name}`, exact: true }).click();
     chatCatalogNativePhaseRemainingBudget(ctx)?.();
-    await ctx.input.page.getByRole("button", { name: /^Reset sessions$/i }).click();
+    await clickAgentMenuItem(ctx.input.page, worker, /^Reset sessions$/i);
     await pollUntil({ label: "Human reset clears the real task session", deadlineAt: Date.now() + 30_000,
       load: () => ctx.input.api.get<unknown[]>(`/api/agents/${worker.id}/task-sessions`), accept: rows => rows.length === 0 });
     state.humanReset = true; state.sessionsEmptyAfterHuman = true;
