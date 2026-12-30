@@ -6,6 +6,7 @@ import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agentsApi } from "@/api/agents";
+import { ApiError } from "@/api/client";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { routinesApi } from "@/api/routines";
@@ -161,10 +162,10 @@ describe("AuditRuns retired agent filter", () => {
   const id = makeIssueId(100);
   const retired = { id, companyId: "company-1", status: "terminated", name: "Former builder", visibility: "open" } as AgentDetail;
 
-  it("uses one authorized name for the filter and seven matching runs, then drops it on loss of access", async () => {
+  it.each([403, 404])("uses one authorized name for seven matching runs, then drops it on a %i response", async status => {
     mockSearchParams.set("agentId", id);
     vi.mocked(heartbeatsApi.list).mockResolvedValue(Array.from({ length: 7 }, (_, i) => makeRun(i, { agentId: id })));
-    vi.mocked(agentsApi.get).mockResolvedValueOnce(retired).mockRejectedValue(new Error("Agent not found"));
+    vi.mocked(agentsApi.get).mockResolvedValueOnce(retired).mockRejectedValue(new ApiError("Agent unavailable", status, null));
     const { container } = await renderAuditRuns();
     const rows = () => [...container.querySelectorAll('ul[aria-label="Recent runs"] li')];
     const filter = () => container.querySelector('[role="combobox"]')?.textContent;

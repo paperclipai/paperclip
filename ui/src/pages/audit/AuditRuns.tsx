@@ -250,7 +250,6 @@ export function AuditRuns({
         ? agent.name.trim() || null
         : null;
     },
-    retry: false,
     gcTime: 0,
     staleTime: 0,
   });
