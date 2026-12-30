@@ -392,4 +392,176 @@ describe("startWarmPrepareSpeculation", () => {
       await early!.dispose();
     }
   });
+
+  it("invalidates loadCachedProjectWorkspaceProviders when pluginCompanySettings changes via transaction or direct write", async () => {
+    const { pluginCompanySettings } = await import("@paperclipai/db");
+    const { loadCachedProjectWorkspaceProviders } = await import("./warm-attempt-preload.js");
+    let companyEnabled = false;
+    let selectCalls = 0;
+    const providerPlugin = {
+      id: "plug-ws-1",
+      pluginKey: "paperclip.agent-computer",
+      status: "ready",
+      manifestJson: {
+        id: "paperclip.agent-computer",
+        displayName: "Agent Computer",
+        capabilities: ["workspaces.manage"],
+        resourceLifecycle: ["project"],
+        workspaceProvider: {
+          modes: ["isolated_workspace"],
+          strategies: ["git_worktree"],
+        },
+      },
+    };
+    const makeChainableWriteBuilder = (applyMutation: () => void) => {
+      const builder = {
+        where: () => builder,
+        then: (
+          onFulfilled?: (value: unknown[]) => unknown,
+          onRejected?: (reason: unknown) => unknown,
+        ) => {
+          applyMutation();
+          return Promise.resolve([]).then(onFulfilled, onRejected);
+        },
+      };
+      return builder;
+    };
+    const fakeDb: Record<string, unknown> = {
+      select: () => ({
+        from: () => ({
+          leftJoin: () => ({
+            where: async () => {
+              selectCalls += 1;
+              return [{ plugin: providerPlugin, enabled: companyEnabled }];
+            },
+          }),
+        }),
+      }),
+      update: (_table: unknown) => ({
+        set: (payload: { enabled?: boolean }) =>
+          makeChainableWriteBuilder(() => {
+            if (typeof payload?.enabled === "boolean") {
+              companyEnabled = payload.enabled;
+            }
+          }),
+      }),
+      insert: (_table: unknown) => ({
+        values: (payload: { enabled?: boolean }) =>
+          makeChainableWriteBuilder(() => {
+            if (typeof payload?.enabled === "boolean") {
+              companyEnabled = payload.enabled;
+            }
+          }),
+      }),
+      delete: () => makeChainableWriteBuilder(() => {}),
+      transaction: async <T>(cb: (tx: Record<string, unknown>) => Promise<T>) => {
+        const txTarget: Record<string, unknown> = {
+          update: (table: unknown) => (fakeDb.update as (t: unknown) => unknown)(table),
+          insert: (table: unknown) => (fakeDb.insert as (t: unknown) => unknown)(table),
+          delete: (table: unknown) => (fakeDb.delete as (t: unknown) => unknown)(table),
+        };
+        return cb(txTarget);
+      },
+    };
+
+    const initial = await loadCachedProjectWorkspaceProviders(fakeDb as never, "co-1");
+    expect(initial).toEqual([]);
+    expect(selectCalls).toBe(1);
+
+    // Cached hit before any mutation
+    const cachedDisabled = await loadCachedProjectWorkspaceProviders(fakeDb as never, "co-1");
+    expect(cachedDisabled).toEqual([]);
+    expect(selectCalls).toBe(1);
+
+    // Enable via transactional pluginCompanySettings update (matching upsertCompanySettings)
+    await (fakeDb.transaction as <T>(cb: (tx: Record<string, unknown>) => Promise<T>) => Promise<T>)(
+      async (tx) => {
+        await (
+          tx.update as (table: unknown) => {
+            set: (p: { enabled: boolean }) => { where: () => Promise<unknown> };
+          }
+        )(pluginCompanySettings)
+          .set({ enabled: true })
+          .where();
+      },
+    );
+
+    const afterEnable = await loadCachedProjectWorkspaceProviders(fakeDb as never, "co-1");
+    expect(afterEnable).toHaveLength(1);
+    expect(afterEnable[0]?.id).toBe("plug-ws-1");
+    expect(selectCalls).toBe(2);
+
+    // Disable via direct pluginCompanySettings update and verify immediate invalidation
+    await (
+      fakeDb.update as (table: unknown) => {
+        set: (p: { enabled: boolean }) => { where: () => Promise<unknown> };
+      }
+    )(pluginCompanySettings)
+      .set({ enabled: false })
+      .where();
+    const afterPluginWrite = await loadCachedProjectWorkspaceProviders(fakeDb as never, "co-1");
+    expect(afterPluginWrite).toEqual([]);
+    expect(selectCalls).toBe(3);
+  });
+
+  it("prestarts warm budget reservation once, reuses it on consume, and releases unconsumed reservations on early abort", async () => {
+    const { createWarmPrestartedBudgetReservation } = await import("./warm-budget-reservation.js");
+    const fakeReservation = { id: "res-1", reused: false } as never;
+    const reserveSpy = vi.fn(async () => fakeReservation);
+    const accountSpy = vi.fn(async () => true);
+    let runUpdated = 0;
+    const fakeDb = {
+      update: () => ({
+        set: () => ({
+          where: () => ({
+            returning: async () => {
+              runUpdated += 1;
+              return [{ id: "run-1" }];
+            },
+          }),
+        }),
+      }),
+    } as never;
+
+    const consumedFlow = createWarmPrestartedBudgetReservation({
+      db: fakeDb,
+      companyId: "co-1",
+      runId: "run-1",
+      agentId: "ag-1",
+      projectId: null,
+      ledgerScope: {},
+      eligible: true,
+      measureBudgetReservation: (work) => work(),
+      reserveImpl: reserveSpy,
+      accountCostImpl: accountSpy,
+    });
+
+    await consumedFlow.prestart();
+    await consumedFlow.prestart();
+    expect(reserveSpy).toHaveBeenCalledTimes(1);
+    expect(await consumedFlow.consumeOrReserve()).toBe(fakeReservation);
+    expect(reserveSpy).toHaveBeenCalledTimes(1);
+    await consumedFlow.releaseIfUnconsumed();
+    expect(runUpdated).toBe(0);
+    expect(accountSpy).not.toHaveBeenCalled();
+
+    // Unconsumed early-abort flow releases the reservation cleanly
+    const abortedFlow = createWarmPrestartedBudgetReservation({
+      db: fakeDb,
+      companyId: "co-1",
+      runId: "run-1",
+      agentId: "ag-1",
+      projectId: null,
+      ledgerScope: {},
+      eligible: true,
+      measureBudgetReservation: (work) => work(),
+      reserveImpl: reserveSpy,
+      accountCostImpl: accountSpy,
+    });
+    await abortedFlow.prestart();
+    expect(reserveSpy).toHaveBeenCalledTimes(2);
+    await abortedFlow.releaseIfUnconsumed();
+    expect(runUpdated).toBe(1);
+    expect(accountSpy).toHaveBeenCalledTimes(1);
+  });
 });

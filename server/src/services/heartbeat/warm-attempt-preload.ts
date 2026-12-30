@@ -3,6 +3,7 @@ import { and, eq, exists, sql } from "drizzle-orm";
 import {
   agents,
   heartbeatRuns,
+  pluginCompanySettings,
   plugins,
   projects,
   projectWorkspaces,
@@ -92,47 +93,68 @@ interface DbWorkspaceProvidersCacheState {
 
 const cachedWorkspaceProvidersByDb = new WeakMap<object, DbWorkspaceProvidersCacheState>();
 const workspaceProvidersHookedDbs = new WeakSet<object>();
+const WORKSPACE_PROVIDERS_WATCHED_TABLES: ReadonlySet<unknown> = new Set([
+  plugins,
+  pluginCompanySettings,
+]);
 let workspaceProvidersCacheGeneration = 0;
 
-cacheInvalidationBus.subscribe("plugins", () => {
-  workspaceProvidersCacheGeneration += 1;
-});
+cacheInvalidationBus.subscribe(
+  "plugins",
+  () => {
+    workspaceProvidersCacheGeneration += 1;
+  },
+  { includeLocal: true },
+);
 
-async function loadCachedProjectWorkspaceProviders(
+function getOrInstallWorkspaceProvidersCacheState(
   db: Db,
-  companyId: string,
-): Promise<ProjectWorkspaceProvidersList> {
+): DbWorkspaceProvidersCacheState | null {
   const canCache =
     Boolean(db) &&
     typeof db === "object" &&
     !utilTypes.isProxy(db) &&
     typeof (db as { select?: unknown }).select === "function" &&
     typeof (db as { transaction?: unknown }).transaction === "function";
-  if (!canCache) {
-    return listProjectWorkspaceProviders(db, companyId);
-  }
+  if (!canCache) return null;
   let state = cachedWorkspaceProvidersByDb.get(db);
   if (!state) {
     state = { generation: workspaceProvidersCacheGeneration, byCompanyId: new Map() };
     cachedWorkspaceProvidersByDb.set(db, state);
+    const stateRef = state;
     installDrizzleTableSettlementHooks(db, {
       hookedDbs: workspaceProvidersHookedDbs,
-      watchedTables: new Set([plugins]),
+      watchedTables: WORKSPACE_PROVIDERS_WATCHED_TABLES,
+      shouldIgnoreMutation: () => false,
       onSettled: ({ companyId: settledCompanyId, reason }) => {
         workspaceProvidersCacheGeneration += 1;
-        publishCacheInvalidation(
-          {
-            scope: "plugins",
-            ...(settledCompanyId ? { companyId: settledCompanyId } : {}),
-            ...(reason ? { reason } : {}),
-          },
-          { skipLocalSubscribers: true },
-        );
+        stateRef.byCompanyId.clear();
+        stateRef.generation = workspaceProvidersCacheGeneration;
+        publishCacheInvalidation({
+          scope: "plugins",
+          ...(settledCompanyId ? { companyId: settledCompanyId } : {}),
+          ...(reason ? { reason } : {}),
+        });
       },
     });
   } else if (state.generation !== workspaceProvidersCacheGeneration) {
     state.byCompanyId.clear();
     state.generation = workspaceProvidersCacheGeneration;
+  }
+  return state;
+}
+
+export function ensureWorkspaceProvidersCacheHooks(db: Db): void {
+  getOrInstallWorkspaceProvidersCacheState(db);
+}
+
+export async function loadCachedProjectWorkspaceProviders(
+  db: Db,
+  companyId: string,
+): Promise<ProjectWorkspaceProvidersList> {
+  const state = getOrInstallWorkspaceProvidersCacheState(db);
+  if (!state) {
+    return listProjectWorkspaceProviders(db, companyId);
   }
   const hit = state.byCompanyId.get(companyId);
   if (hit) return hit;

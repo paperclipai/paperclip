@@ -599,6 +599,11 @@ export interface EnvironmentDriverAcquireInput {
    * `tryFastRotateAttachedPluginTaskLease`.
    */
   onBeforeSlowAcquire?: () => Promise<void>;
+  /**
+   * Optional sidecar work overlapped with `environmentResumeLease` RPC after
+   * inline controller ownership and attached warm lease candidacy are verified.
+   */
+  onWarmAttachedResumeRpc?: () => Promise<void>;
 }
 
 export interface EnvironmentDriverReleaseInput {
@@ -4671,14 +4676,21 @@ function createPluginEnvironmentDriver(
         if (!willAttemptFastAttachedRotate) {
           await ensureSlowAcquireAuthorized();
         }
-        resumed = await measureRunPhase("environment.acquire.resume_rpc", () =>
-          workerManager.call(plugin.id, "environmentResumeLease", {
-            driverKey: parsed.config.driverKey, companyId: input.companyId, environmentId: input.environment.id,
-            issueId: input.issueId, config: parsed.config.driverConfig, runId: input.heartbeatRunId!,
-            providerLeaseId: previousProviderLeaseId, leaseMetadata: hasAttachedTaskRunner(previousProviderLeaseId)
-              ? { ...previous.metadata, runnerTaskAttached: true } : previous.metadata ?? undefined,
-          }),
-        );
+        const [resumeRpcResult] = await Promise.allSettled([
+          measureRunPhase("environment.acquire.resume_rpc", () =>
+            workerManager.call(plugin.id, "environmentResumeLease", {
+              driverKey: parsed.config.driverKey, companyId: input.companyId, environmentId: input.environment.id,
+              issueId: input.issueId, config: parsed.config.driverConfig, runId: input.heartbeatRunId!,
+              providerLeaseId: previousProviderLeaseId, leaseMetadata: hasAttachedTaskRunner(previousProviderLeaseId)
+                ? { ...previous.metadata, runnerTaskAttached: true } : previous.metadata ?? undefined,
+            }),
+          ),
+          willAttemptFastAttachedRotate && input.onWarmAttachedResumeRpc
+            ? input.onWarmAttachedResumeRpc()
+            : Promise.resolve(),
+        ]);
+        if (resumeRpcResult.status === "rejected") throw resumeRpcResult.reason;
+        resumed = resumeRpcResult.value as PluginEnvironmentLease | undefined;
         if (!resumed?.providerLeaseId) {
           await ensureSlowAcquireAuthorized();
           await releasePluginRunLease({ environment: input.environment, lease: toEnvironmentLeaseSnapshot(previous), status: "released" }, true);

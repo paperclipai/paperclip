@@ -9,7 +9,7 @@ import type { Db, heartbeatRuns } from "@paperclipai/db";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDurableRunLogStore } from "../run-log-store.js";
 import type { StorageProvider } from "../../storage/types.js";
-import { createHeartbeatRunOutput, isNewRunLog } from "./run-output.js";
+import { createHeartbeatRunOutput, isNewRunLog, startInvokableHeartbeatExecution } from "./run-output.js";
 import { createAgentIdentityRedactor, secretEnvironmentValues } from "../agent-identity-redaction.js";
 import { formatNativeRunLogEvent } from "../native-runtime/native-run-log-export.js";
 import { generateKeyPairSync } from "node:crypto";
@@ -568,5 +568,124 @@ describe("secret-bound environment values in local run output", () => {
       { eventType: "run.performance.span", message: "two" },
     ]);
     expect(appendRunEvent).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves prior logStore/logRef on aborted resumed runs while restoring null on aborted brand-new runs", async () => {
+    const existingLogRow: Partial<Run> = {
+      ...newRunRow,
+      id: "run-resumed",
+      logStore: "local_file",
+      logRef: "company-1/agent-1/run-resumed.ndjson",
+      logBytes: 512,
+      logSha256: "abc123",
+      lastOutputSeq: 4,
+    };
+    const updatePayloads: Array<Record<string, unknown>> = [];
+    const resumedDb = {
+      update: () => ({
+        set: (values: Record<string, unknown>) => ({
+          where: () => ({
+            returning: async () => {
+              // Simulate heartbeatRuns update succeeding while agents update returns [] (paused)
+              if ("startedAt" in values) {
+                updatePayloads.push(values);
+                return [{ ...existingLogRow, startedAt: values.startedAt as Date }];
+              }
+              return [];
+            },
+          }),
+        }),
+      }),
+    } as unknown as Db;
+
+    const prepareLogHandleSpy = vi.fn(async () => ({
+      logStore: "local_file" as const,
+      logRef: "company-1/agent-1/overwritten.ndjson",
+      storeIsS3: false,
+    }));
+    const finalizeAbortSpy = vi.fn(async () => {});
+
+    const resumedOutcome = await startInvokableHeartbeatExecution(resumedDb, {
+      run: existingLogRow as Run,
+      agent: {
+        id: "agent-1",
+        adapterType: "paperclip_runner",
+        status: "idle",
+        lifecycleState: "ready",
+      } as never,
+      startedAt: new Date("2099-01-01T00:00:00.000Z"),
+      sessionIdBefore: null,
+      context: {},
+      nonInvokableStatuses: new Set(["paused", "terminated", "pending_approval"]),
+      runOutput: { prepareLogHandle: prepareLogHandleSpy, handle: null },
+      finalizeLogHandleOnAbort: finalizeAbortSpy,
+      timeExecutionStart: (work) => work(),
+    });
+
+    expect(resumedOutcome.runningAgent).toBeNull();
+    expect(resumedOutcome.handlePersistedOnRun).toBe(false);
+    expect(prepareLogHandleSpy).not.toHaveBeenCalled();
+    expect(finalizeAbortSpy).not.toHaveBeenCalled();
+    expect(resumedOutcome.run.logStore).toBe("local_file");
+    expect(resumedOutcome.run.logRef).toBe("company-1/agent-1/run-resumed.ndjson");
+    expect(resumedOutcome.run.logBytes).toBe(512);
+    expect(resumedOutcome.run.logSha256).toBe("abc123");
+
+    // Brand-new run where heartbeatRuns SQL raced before agents became paused: restores null
+    const freshRow: Partial<Run> = { ...newRunRow, id: "run-fresh-race" };
+    let runWrites = 0;
+    const freshRaceDb = {
+      update: () => ({
+        set: (values: Record<string, unknown>) => ({
+          where: () => ({
+            returning: async () => {
+              if ("startedAt" in values) {
+                runWrites += 1;
+                return [{ ...freshRow, logStore: "local_file", logRef: "company-1/agent-1/raced.ndjson" }];
+              }
+              if ("logStore" in values) {
+                runWrites += 1;
+                return [{ ...freshRow, logStore: values.logStore as null, logRef: values.logRef as null }];
+              }
+              return [];
+            },
+          }),
+        }),
+      }),
+    } as unknown as Db;
+
+    const fakeHandle = { store: "local_file" as const, logRef: "company-1/agent-1/raced.ndjson" };
+    const runOutputObj: {
+      prepareLogHandle: () => Promise<{ logStore: "local_file"; logRef: string; storeIsS3: boolean }>;
+      handle: typeof fakeHandle | null;
+    } = {
+      handle: null,
+      prepareLogHandle: async () => {
+        runOutputObj.handle = fakeHandle;
+        return { logStore: "local_file", logRef: fakeHandle.logRef, storeIsS3: false };
+      },
+    };
+    const freshOutcome = await startInvokableHeartbeatExecution(freshRaceDb, {
+      run: freshRow as Run,
+      agent: {
+        id: "agent-1",
+        adapterType: "paperclip_runner",
+        status: "idle",
+        lifecycleState: "ready",
+      } as never,
+      startedAt: new Date("2099-01-01T00:00:00.000Z"),
+      sessionIdBefore: null,
+      context: {},
+      nonInvokableStatuses: new Set(["paused", "terminated", "pending_approval"]),
+      runOutput: runOutputObj,
+      finalizeLogHandleOnAbort: finalizeAbortSpy,
+      timeExecutionStart: (work) => work(),
+    });
+
+    expect(freshOutcome.runningAgent).toBeNull();
+    expect(finalizeAbortSpy).toHaveBeenCalledOnce();
+    expect(runWrites).toBe(2);
+    expect(freshOutcome.run.logStore).toBeNull();
+    expect(freshOutcome.run.logRef).toBeNull();
   });
 });

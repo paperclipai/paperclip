@@ -126,8 +126,13 @@ export async function startInvokableHeartbeatExecution(
   handlePersistedOnRun: boolean;
 }> {
   const { run, agent, startedAt, sessionIdBefore, context, nonInvokableStatuses, runOutput } = input;
+  const previousLogStore = run.logStore ?? null;
+  const previousLogRef = run.logRef ?? null;
+  const previousLogBytes = run.logBytes ?? null;
+  const previousLogSha256 = run.logSha256 ?? null;
   const canPrepersistRunnerLog =
     agent.adapterType === "paperclip_runner" &&
+    isNewRunLog(run) &&
     !nonInvokableStatuses.has(agent.status) &&
     agent.lifecycleState === "ready" &&
     typeof runOutput.prepareLogHandle === "function";
@@ -186,16 +191,27 @@ export async function startInvokableHeartbeatExecution(
   let nextRun = runStartResult.value ?? run;
   const runningAgent = agentStartResult.value;
   if (!runningAgent) {
-    if (runOutput.handle) {
+    if (preparedLogPatch && runOutput.handle) {
       await input.finalizeLogHandleOnAbort(runOutput.handle).catch(() => {});
     }
-    if (preparedLogPatch && (nextRun.logRef !== null || nextRun.logStore !== null)) {
-      const [cleared] = await db
+    const logFieldsDiverged =
+      (nextRun.logStore ?? null) !== previousLogStore ||
+      (nextRun.logRef ?? null) !== previousLogRef ||
+      (nextRun.logBytes ?? null) !== previousLogBytes ||
+      (nextRun.logSha256 ?? null) !== previousLogSha256;
+    if (preparedLogPatch && logFieldsDiverged) {
+      const [restored] = await db
         .update(heartbeatRuns)
-        .set({ logStore: null, logRef: null, updatedAt: new Date() })
+        .set({
+          logStore: previousLogStore,
+          logRef: previousLogRef,
+          logBytes: previousLogBytes,
+          logSha256: previousLogSha256,
+          updatedAt: new Date(),
+        })
         .where(eq(heartbeatRuns.id, run.id))
         .returning();
-      if (cleared) nextRun = cleared;
+      if (restored) nextRun = restored;
     }
     return { run: nextRun, runningAgent: null, handlePersistedOnRun: false };
   }

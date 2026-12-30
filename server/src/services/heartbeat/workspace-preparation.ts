@@ -210,6 +210,8 @@ export interface HeartbeatWorkspacePreparationInput {
   controllerLease: Pick<ReturnType<typeof watchLegacyControllerLease>, "assertOwned">;
   nativeRunnerPreparationSpans: NativeRunHistoricalSpan[];
   onBeforeEnvironmentAcquire?: (input: { runId: string; environmentAcquireStartedAtMs: number }) => void;
+  /** Optional sidecar work overlapped with attached warm plugin `environmentResumeLease` RPC. */
+  onWarmAttachedResumeRpc?: () => Promise<void>;
   /** Optional ledgerScope folded into the Wave 3 heartbeat_runs write to avoid a separate persistLedgerScope RTT. */
   pendingLedgerScope?: Record<string, unknown> | null;
   /** Optional missing responsibleUserId to persist onto issues in parallel with Wave 3 writes. */
@@ -2408,7 +2410,12 @@ async function prepareHeartbeatWorkspaceLocked(
         ),
         deferActivityLog: true,
         ...(canRelyOnFastRotateControllerFence
-          ? { onBeforeSlowAcquire: () => controllerLease.assertOwned() }
+          ? {
+              onBeforeSlowAcquire: () => controllerLease.assertOwned(),
+              ...(input.onWarmAttachedResumeRpc
+                ? { onWarmAttachedResumeRpc: input.onWarmAttachedResumeRpc }
+                : {}),
+            }
           : {}),
         ...(pluginRecovery ? { reattachRemoteLease: pluginRecovery } : sandboxRecovery && (recoveryWorkspace || remoteRecoveryLocation) ? { reattachRemoteLease: {
           leaseId: (remoteRecoveryLocation ?? recoveryWorkspace)!.leaseId,

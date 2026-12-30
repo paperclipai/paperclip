@@ -72,10 +72,15 @@ import {
   buildWarmTaskContextPreload,
   computeRunIdentityMessageIds,
   createDeferredPreWorkspaceWriteBuffer,
+  ensureWorkspaceProvidersCacheHooks,
   maybeExecuteWarmAttemptWave2,
   resolveEarlySshAuthWithWave1,
   resolvePreloadedEffectiveProjectWorkspacePolicy,
 } from "./heartbeat/warm-attempt-preload.js";
+import {
+  createWarmPrestartedBudgetReservation,
+  type WarmPrestartedBudgetReservation,
+} from "./heartbeat/warm-budget-reservation.js";
 import {
   createAgentPrewarmCoordinator,
   type AgentPrewarmCoordinator,
@@ -1548,6 +1553,7 @@ export function heartbeatService(
     return promise;
   }
 
+  ensureWorkspaceProvidersCacheHooks(db);
   const runLifecycle = createHeartbeatLifecycle(db, {
     issuesSvc,
     recovery,
@@ -2134,6 +2140,7 @@ export function heartbeatService(
     let earlyWarmAiAndAccessPrefetch = null as EarlyWarmAiAndAccessPrefetch<
       import("./environment-run-orchestrator.js").VerifiedEnvironmentAccessProof
     > | null;
+    let warmPrestartedBudgetReservation = null as WarmPrestartedBudgetReservation | null;
     let wave1InstanceSettingsPromise: ReturnType<typeof instanceSettings.get> | null = null;
     const initialAttempt = await loadInitialRunAttempt({
       db,
@@ -3710,6 +3717,22 @@ export function heartbeatService(
         continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
       } = preparedTaskAndEnvironment.taskContext;
       const runLedgerScope = preparedTaskAndEnvironment.ledgerScope;
+      warmPrestartedBudgetReservation = createWarmPrestartedBudgetReservation({
+        db,
+        companyId: run.companyId,
+        runId: run.id,
+        agentId: run.agentId,
+        projectId: readNonEmptyString(runLedgerScope.projectId),
+        ledgerScope: runLedgerScope,
+        nativeLeaseOwner: runOptions.nativeLeaseOwner,
+        eligible:
+          agent.adapterType === "paperclip_runner" &&
+          !runOptions.nativeRestartRecovery &&
+          !runOptions.nativeLeaseOwner,
+        budgetHooks,
+        measureBudgetReservation: (work) =>
+          measureRunPhase("execution.budget_reservation", work),
+      });
       if (!executionConfiguration.prepared) {
         await releaseActiveWave2Lock();
         await deferredPreWorkspaceWrites.flush(issueId, Boolean(issueContext));
@@ -3763,6 +3786,10 @@ export function heartbeatService(
         return timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
           run, agent, controllerLease, nativeRunnerPreparationSpans, signal: executionControl.controller.signal,
           onBeforeEnvironmentAcquire: options.onBeforeEnvironmentAcquire,
+          onWarmAttachedResumeRpc: () =>
+            warmPrestartedBudgetReservation
+              ? warmPrestartedBudgetReservation.prestart()
+              : Promise.resolve(),
           pendingLedgerScope,
           pendingIssueResponsibleUserId,
           prewarmedWorkspaceSourceLock: prewarmedLockForAttempt,
@@ -4114,9 +4141,11 @@ export function heartbeatService(
         // overlapped interaction-delivery recheck) before the final ownership
         // gate, whose callback must enter the adapter directly.
         const [reservationResult, deniedResult] = await Promise.allSettled([
-          measureRunPhase("execution.budget_reservation", () =>
-            reserveRunBudget(db, run.companyId, run.id,
-              readNonEmptyString(runLedgerScope.projectId), runLedgerScope, runOptions.nativeLeaseOwner, run.agentId))
+          (warmPrestartedBudgetReservation
+            ? warmPrestartedBudgetReservation.consumeOrReserve()
+            : measureRunPhase("execution.budget_reservation", () =>
+                reserveRunBudget(db, run.companyId, run.id,
+                  readNonEmptyString(runLedgerScope.projectId), runLedgerScope, runOptions.nativeLeaseOwner, run.agentId)))
             .catch(async (error: unknown) => { throw await relinquished() ? new NativeControllerDetachedForRestartError() : error; }),
           gateOptions?.checkInteractionDeliveryDenied
             ? gateOptions.checkInteractionDeliveryDenied()
@@ -5296,6 +5325,14 @@ export function heartbeatService(
       if (cloudTrialRuntimeCleanup) await cloudTrialRuntimeCleanup().catch(() => logger.warn({ runId: run.id }, "Cloud trial inference proxy cleanup failed"));
       await earlyWarmAiAndAccessPrefetch?.dispose();
       await earlyWarmFingerprintPrefetch?.drain();
+      await warmPrestartedBudgetReservation
+        ?.releaseIfUnconsumed({
+          handedOff:
+            nativeSessionResumeScheduled ||
+            nativeOwnershipHeld ||
+            shutdownHandedOff(),
+        })
+        .catch(() => undefined);
       try {
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
           await writeExecutionControl(db, DELIVERY_QUEUES.executionFinalization, tx => tx

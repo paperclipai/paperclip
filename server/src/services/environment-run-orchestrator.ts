@@ -461,6 +461,8 @@ export function environmentRunOrchestrator(
     censorUsernameInLogs?: boolean;
     /** Runs once before any slow/fallback lease acquisition when pre-acquire controller ownership was deferred to fast rotation. */
     onBeforeSlowAcquire?: () => Promise<void>;
+    /** Optional sidecar work overlapped with attached warm plugin `environmentResumeLease` RPC. */
+    onWarmAttachedResumeRpc?: () => Promise<void>;
   }): Promise<EnvironmentAcquisitionResult> {
     let slowAcquireHookSettled = false;
     const ensureSlowAcquireAuthorized = async () => {
@@ -639,6 +641,9 @@ export function environmentRunOrchestrator(
       runnerReconnectGraceMs,
       ...(environment.driver === "plugin" && input.onBeforeSlowAcquire
         ? { onBeforeSlowAcquire: ensureSlowAcquireAuthorized }
+        : {}),
+      ...(environment.driver === "plugin" && input.onWarmAttachedResumeRpc
+        ? { onWarmAttachedResumeRpc: input.onWarmAttachedResumeRpc }
         : {}),
     };
     let leaseRecord: EnvironmentRuntimeLeaseRecord;
