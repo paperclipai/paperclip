@@ -6559,7 +6559,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   // Release shares the warm admission budget: a turn-end restart can delay the drain receipt.
   async #drainSettledProviderEventsBeforeSuspend(
-    timeoutMs = coldAdmissionTimeoutMs(this.options.provider, this.options.acpxAgent, false),
+    timeoutMs = coldAdmissionTimeoutMs(this.options.provider ?? "codex", this.options.acpxAgent, false),
     providerStopConfirmed = false,
   ): Promise<boolean> {
     const core = this.#core;
@@ -9855,7 +9855,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   }
 
   #coldAdmissionDeadline(coldProcess = true): number | undefined {
-    const timeout = coldAdmissionTimeoutMs(this.options.provider, this.options.acpxAgent, coldProcess);
+    const timeout = coldAdmissionTimeoutMs(this.options.provider ?? "codex", this.options.acpxAgent, coldProcess);
     // Preserve the existing independent waits for other providers and live adoption.
     return timeout === 60_000 ? this.#waitNow() + timeout : undefined;
   }
@@ -11782,11 +11782,13 @@ export function resolveRunnerdCodexSkillInputs(
 /**
  * Controller admission budget; ordinary command and turn deadlines are independent.
  * Cold ACPX Claude and Antigravity session.open handshakes exceeded the old 30 s
- * bound on loaded hosts, so they share Pi's and OpenCode's 60 s cold budget.
+ * bound on loaded hosts, so they share Pi's, OpenCode's, and Codex's 60 s budget
+ * (matching Codex's separate 30 s initialize and 30 s thread/start or thread/resume
+ * bounds in runnerd).
  * The runner's sidecar session.open bound matches.
  */
 export function coldAdmissionTimeoutMs(provider: string | undefined, agent: string | undefined, _coldProcess: boolean): number {
-  return (provider === "acpx" && (agent === "pi" || agent === "claude" || agent === "antigravity")) || provider === "opencode" ? 60_000 : 30_000;
+  return (provider === "acpx" && (agent === "pi" || agent === "claude" || agent === "antigravity")) || provider === "opencode" || provider === "codex" ? 60_000 : 30_000;
 }
 
 /**
