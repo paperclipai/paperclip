@@ -103,8 +103,8 @@ export const PROVIDERS: ProviderCase[] = [
     resourceType: "channel",
     externalUrl:
       "https://discord.com/channels/1457808928258658549/1457808933082108089",
-    setupHeading: /Connect Maya to Discord/i,
-    setupButton: "Connect Discord bot",
+    setupHeading: /Create & install a Discord bot for Maya/i,
+    setupButton: "Connect bot",
   },
   {
     provider: "telegram",
@@ -695,7 +695,9 @@ export async function installChatControlPlaneMock(
         providerAccountId:
           provider.provider === "microsoft-teams"
             ? "00000000-0000-4000-8000-000000000002"
-            : `account-${provider.provider}`,
+            : provider.provider === "discord"
+              ? "1457808928258658549"
+              : `account-${provider.provider}`,
         providerAccountLabel: provider.accountLabel,
         botExternalId:
           provider.provider === "imessage-photon"
@@ -704,7 +706,9 @@ export async function installChatControlPlaneMock(
               : "+15555550100"
             : provider.provider === "microsoft-teams"
               ? "00000000-0000-4000-8000-000000000001"
-              : `bot-${provider.provider}`,
+              : provider.provider === "discord"
+                ? "1457808928258658549"
+                : `bot-${provider.provider}`,
         botUsername: photonShared ? null : provider.botUsername,
         botLabel: provider.botLabel,
         setup: {
@@ -759,7 +763,8 @@ export async function installChatControlPlaneMock(
     if (
       (pathname === `/api/chat-endpoints/${endpoint.id}/principals/principal-slack-self/link-intent` ||
         pathname === `/api/chat-endpoints/${endpoint.id}/principals/principal-telegram-self/link-intent` ||
-        pathname === `/api/chat-endpoints/${endpoint.id}/principals/principal-microsoft-teams-self/link-intent`) &&
+        pathname === `/api/chat-endpoints/${endpoint.id}/principals/principal-microsoft-teams-self/link-intent` ||
+        pathname === `/api/chat-endpoints/${endpoint.id}/principals/principal-discord-self/link-intent`) &&
       method === "POST"
     ) {
       await fulfill(route, { confirmationUrl: `https://paperclip.example.test/${seed.prefix}/chat-identity/confirm?token=e2e-self` });
@@ -806,7 +811,7 @@ export async function installChatControlPlaneMock(
     ) {
       await fulfill(route, {
         principals: [
-          ...((provider.provider === "slack" || provider.provider === "telegram" || provider.provider === "microsoft-teams") && (slackIdentityLinked || endpoint.setup.step === "test") ? [{
+          ...((provider.provider === "slack" || provider.provider === "telegram" || provider.provider === "microsoft-teams" || provider.provider === "discord") && (slackIdentityLinked || endpoint.setup.step === "test") ? [{
             id: `link-${provider.provider}-self`, principalId: `principal-${provider.provider}-self`, externalLabel: "Test operator",
             externalDetail: `operator@${provider.provider}`, lastConnectAt: new Date().toISOString(),
             paperclipUserId: slackIdentityLinked ? "local-board" : null,
@@ -1053,9 +1058,21 @@ export async function fillProviderSetup(page: Page, provider: ProviderCase) {
       .getByLabel("Client secret value")
       .fill("teams-client-secret");
   } else if (provider.provider === "discord") {
-    await page.getByLabel("Application ID").fill("1457808928258658549");
-    await page.getByLabel("Server ID").fill("1457808928258658549");
-    await page.getByLabel("Bot token").fill("discord-e2e-redacted");
+    await page
+      .getByLabel("Application ID", { exact: true })
+      .fill("1457808928258658549");
+    await page
+      .getByLabel("Server ID", { exact: true })
+      .fill("1457808928258658549");
+    await page
+      .getByLabel("Bot token", { exact: true })
+      .fill(
+        [
+          "syntheticDiscordBotPart1",
+          "part2x",
+          "syntheticDiscordTokenValue1234567890",
+        ].join("."),
+      );
   } else {
     await page
       .getByLabel("Bot token")
@@ -1091,7 +1108,15 @@ export async function expectSetupRail(page: Page, newDraft = false) {
             "Connect your Teams account",
             "Try it",
           ]
-        : ["Choose agent", "Connect provider", "Try it"];
+        : provider === "discord"
+          ? [
+              "Choose agent",
+              "Create & install bot",
+              "Connect account",
+              "Allowed channels",
+              "Try it",
+            ]
+          : ["Choose agent", "Connect provider", "Try it"];
   await expect(rail.getByRole("listitem")).toHaveCount(labels.length);
   for (const label of labels) {
     await expect(rail.getByText(label, { exact: true })).toBeVisible();
@@ -1184,29 +1209,40 @@ export async function expectMinimumProviderSetup(page: Page, provider: ProviderC
   }
 
   if (provider.provider === "discord") {
-    await expect(page.getByText(/enable Message Content Intent/)).toBeVisible();
-    await expect(page.getByText(/copy its Server ID/)).toBeVisible();
-    await expect(page.getByLabel("Application ID")).toHaveAttribute(
+    await expect(
+      page.getByText("Enable Message Content Intent in the Bot tab", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(
+      page.getByLabel("Application ID", { exact: true }),
+    ).toHaveAttribute("type", "text");
+    await expect(page.getByLabel("Server ID", { exact: true })).toHaveAttribute(
       "type",
       "text",
     );
-    await expect(page.getByLabel("Server ID")).toHaveAttribute("type", "text");
-    await expect(page.getByLabel("Bot token")).toHaveAttribute(
-      "type",
-      "password",
-    );
+    const tokenInput = page.getByLabel("Bot token", { exact: true });
+    await expect(tokenInput).toHaveAttribute("type", "password");
+    const publicKeyMixup = "a".repeat(64);
+    await tokenInput.fill(publicKeyMixup);
+    await expect(page.getByText(/64-character Public Key/i)).toBeVisible();
+    await expect(page.locator("body")).not.toContainText(publicKeyMixup);
+    await tokenInput.fill("");
     await expect(
-      page.getByRole("button", { name: "Open Discord Developer Portal" }),
+      page.getByRole("link", { name: /Discord Developer Portal/i }).first(),
     ).toBeVisible();
-    await page.getByLabel("Application ID").fill("1457808928258658549");
-    await page.getByLabel("Server ID").fill("1457808928258658549");
+    await page
+      .getByLabel("Application ID", { exact: true })
+      .fill("1457808928258658549");
+    await page
+      .getByLabel("Server ID", { exact: true })
+      .fill("1457808928258658549");
     await expect(
       page.getByRole("link", { name: "Install bot in this server" }),
     ).toHaveAttribute(
       "href",
       /client_id=1457808928258658549&permissions=309237763136&scope=bot&guild_id=1457808928258658549&disable_guild_select=true/,
     );
-    await expect(page.getByText(/Create Public Threads/)).toBeVisible();
     return;
   }
 
@@ -1249,6 +1285,15 @@ export async function expectProviderTryInstructions(
     await expect(page.getByText(/Allowed Channels/)).toBeVisible();
     return;
   }
+  if (provider.provider === "discord") {
+    await expect(
+      page.getByRole("button", { name: "Copy message" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("@maya-paperclip you there?", { exact: true }),
+    ).toBeVisible();
+    return;
+  }
   const expected =
     provider.provider === "github"
         ? [
@@ -1256,17 +1301,11 @@ export async function expectProviderTryInstructions(
             "Mention @maya-paperclip in a comment.",
             "Add another comment to continue the same task.",
           ]
-        : provider.provider === "discord"
-            ? [
-                "Open a text channel where the bot is installed.",
-                "Mention @maya-paperclip in a new root message.",
-                "Reply once inside Maya's new Discord thread.",
-              ]
-            : [
-                "Open the bot's private chat.",
-                "Tap Start.",
-                "Send “Help me test this”.",
-              ];
+        : [
+            "Open the bot's private chat.",
+            "Tap Start.",
+            "Send “Help me test this”.",
+          ];
   for (const instruction of expected) {
     await expect(page.getByText(instruction, { exact: true })).toBeVisible();
   }

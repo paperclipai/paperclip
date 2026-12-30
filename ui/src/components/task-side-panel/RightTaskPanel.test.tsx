@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, useEffect, useState, type ComponentProps, type ReactNode } from "react";
+import { act, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useFileViewer } from "@/context/FileViewerContext";
 import { useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
-import type { EmbeddedTaskPanelHost, EmbeddedTaskSubPanelContext } from "./right-task-types";
+import type { EmbeddedTaskPanelHost, EmbeddedTaskSubPanelContext, RightTaskStackEntry } from "./right-task-types";
 import { RightTaskPanel } from "./RightTaskPanel";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -124,21 +124,41 @@ vi.mock("./TaskDocumentPanel", () => ({
     isolateUrl?: boolean;
     locationHash?: string;
     annotationLinkPathname?: string;
-  }) => (
-    <div
-      data-testid="mock-document"
-      data-isolate-url={String(Boolean(isolateUrl))}
-      data-location-hash={locationHash ?? ""}
-      data-annotation-link-pathname={annotationLinkPathname ?? ""}
-    >
-      Document {documentKey} on {issueId}
-    </div>
-  ),
+  }) => {
+    const peek = useTaskPanelPeek();
+    return (
+      <div
+        data-testid="mock-document"
+        data-isolate-url={String(Boolean(isolateUrl))}
+        data-location-hash={locationHash ?? ""}
+        data-annotation-link-pathname={annotationLinkPathname ?? ""}
+      >
+        Document {documentKey} on {issueId}
+        <button type="button" onClick={() => peek?.open({ taskRef: "PAP-303", title: "Linked task" })}>
+          Open linked task PAP-303
+        </button>
+        <button
+          type="button"
+          onClick={() => peek?.open({ taskRef: "PAP-302", title: "Root task", hash: "#document-spec" })}
+        >
+          Open linked doc PAP-302#document-spec
+        </button>
+      </div>
+    );
+  },
 }));
 vi.mock("./TaskAttachmentPanel", () => ({
-  TaskAttachmentPanel: ({ attachmentId }: { attachmentId: string }) => (
-    <div data-testid="mock-attachment">Attachment {attachmentId}</div>
-  ),
+  TaskAttachmentPanel: ({ attachmentId }: { attachmentId: string }) => {
+    const peek = useTaskPanelPeek();
+    return (
+      <div data-testid="mock-attachment">
+        Attachment {attachmentId}
+        <button type="button" onClick={() => peek?.open({ taskRef: "PAP-303", title: "Linked task" })}>
+          Open linked task PAP-303
+        </button>
+      </div>
+    );
+  },
 }));
 vi.mock("./TaskRecordPanel", () => ({
   TaskRecordPanel: ({ recordId }: { recordId: string }) => (
@@ -232,8 +252,70 @@ vi.mock("@/pages/IssueDetail", () => ({
       return () => embeddedPanel.onSubPanelContextChange?.(null);
     }, [embeddedPanel, taskRef]);
 
+    const handledDocumentRef = useRef<string | null>(null);
+    useEffect(() => {
+      const hash = embeddedPanel?.targetHash ?? null;
+      if (!embeddedPanel || !hash) {
+        handledDocumentRef.current = null;
+        return;
+      }
+      if (!hash.startsWith("#document-") || embeddedPanel.documentHashHandled) return;
+      const key = `${taskRef}:${embeddedPanel.targetHashKey ?? 0}:${hash}`;
+      if (handledDocumentRef.current === key) return;
+      handledDocumentRef.current = key;
+      const documentKey = hash.slice("#document-".length).split("&")[0]!;
+      embeddedPanel.onDocumentHashHandled?.(embeddedPanel.targetHashKey ?? 0);
+      embeddedPanel.onOpenPanelView({
+        kind: "issue-document",
+        documentKey,
+        label: documentKey === "plan" ? "Plan" : documentKey,
+      });
+    }, [
+      embeddedPanel,
+      embeddedPanel?.documentHashHandled,
+      embeddedPanel?.targetHash,
+      embeddedPanel?.targetHashKey,
+      taskRef,
+    ]);
+
+    const handledAttachmentRef = useRef<string | null>(null);
+    useEffect(() => {
+      const hash = embeddedPanel?.targetHash ?? null;
+      if (!embeddedPanel || !hash) {
+        handledAttachmentRef.current = null;
+        return;
+      }
+      const params = new URLSearchParams(hash.split("&").slice(1).join("&"));
+      const attachmentId = params.get("attachment");
+      if (!attachmentId) {
+        handledAttachmentRef.current = null;
+        return;
+      }
+      if (embeddedPanel.attachmentHashHandled) return;
+      const key = `${taskRef}:${embeddedPanel.targetHashKey ?? 0}:${attachmentId}`;
+      if (handledAttachmentRef.current === key) return;
+      handledAttachmentRef.current = key;
+      embeddedPanel.onAttachmentHashHandled?.(embeddedPanel.targetHashKey ?? 0);
+      embeddedPanel.onOpenPanelView({
+        kind: "attachment",
+        attachmentId,
+        label: `Attachment ${attachmentId}`,
+      });
+    }, [
+      embeddedPanel,
+      embeddedPanel?.attachmentHashHandled,
+      embeddedPanel?.targetHash,
+      embeddedPanel?.targetHashKey,
+      taskRef,
+    ]);
+
     return (
-      <div data-testid={`embedded-task-${taskRef}`}>
+      <div
+        data-testid={`embedded-task-${taskRef}`}
+        data-target-hash={embeddedPanel?.targetHash ?? ""}
+        data-target-hash-key={String(embeddedPanel?.targetHashKey ?? 0)}
+        data-document-hash-handled={String(Boolean(embeddedPanel?.documentHashHandled))}
+      >
         <h2>Task {taskRef}</h2>
         <button
           type="button"
@@ -584,5 +666,191 @@ describe("RightTaskPanel", () => {
     expect(container.querySelector('[data-testid="mock-document"]')?.getAttribute("data-annotation-link-pathname")).toBe(
       "/PAP/issues/PAP-999",
     );
+  });
+
+  it("forwards target hash destinations to the embedded task surface and preserves them on Open task", async () => {
+    await renderPanel({
+      initialHash: "#interaction-dec-9",
+      initialHashKey: 1,
+    });
+
+    const surface = container.querySelector('[data-testid="embedded-task-PAP-302"]')!;
+    expect(surface.getAttribute("data-target-hash")).toBe("#interaction-dec-9");
+    expect(surface.getAttribute("data-target-hash-key")).toBe("1");
+    expect(container.querySelector('[data-testid="right-task-open-full"]')?.getAttribute("href")).toBe(
+      "/issues/PAP-302#interaction-dec-9",
+    );
+
+    // Navigating to a new hash on the same mounted task updates targetHash and key
+    await renderPanel({
+      initialHash: "#comment-42",
+      initialHashKey: 2,
+    });
+    expect(surface.getAttribute("data-target-hash")).toBe("#comment-42");
+    expect(surface.getAttribute("data-target-hash-key")).toBe("2");
+    expect(container.querySelector('[data-testid="right-task-open-full"]')?.getAttribute("href")).toBe(
+      "/issues/PAP-302#comment-42",
+    );
+  });
+
+  it("does not replay an already-handled document hash when remounting with a restored stack", async () => {
+    let savedStack: RightTaskStackEntry[] | undefined;
+    await renderPanel({
+      initialHash: "#document-spec",
+      initialHashKey: 1,
+      onStackChange: (next) => {
+        savedStack = next;
+      },
+    });
+
+    // Opening task A via #document-spec opens the document subview and marks the hash handled.
+    expect(container.querySelector('[data-testid="mock-document"]')?.textContent).toContain("Document spec on id-PAP-302");
+    expect(savedStack?.[0]?.view.kind).toBe("task");
+    if (savedStack?.[0]?.view.kind === "task") {
+      expect(savedStack[0].view.handledDocumentHashKey).toBe(1);
+    }
+
+    // Follow a link from the document to task B (PAP-303).
+    const openLinkedTaskBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === "Open linked task PAP-303",
+    )!;
+    await act(async () => openLinkedTaskBtn.click());
+    expect(container.querySelector('[data-right-task-surface="PAP-303"]')?.hasAttribute("hidden")).toBe(false);
+    expect(savedStack?.map((entry) => entry.id)).toEqual([
+      "task:PAP-302",
+      "PAP-302:document:spec",
+      "task:PAP-303",
+    ]);
+
+    // Simulate switching tabs in TaskSidePanel (unmount) and switching back (remount with savedStack).
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await renderPanel({
+      initialHash: "#document-spec",
+      initialHashKey: 1,
+      initialStack: savedStack,
+      onStackChange: (next) => {
+        savedStack = next;
+      },
+    });
+
+    // Task B must remain the active top view; task A must not replay #document-spec.
+    expect(container.querySelector('[data-right-task-surface="PAP-303"]')?.hasAttribute("hidden")).toBe(false);
+    expect(container.querySelector('[data-testid="mock-document"]')).toBeNull();
+    expect(savedStack?.map((entry) => entry.id)).toEqual([
+      "task:PAP-302",
+      "PAP-302:document:spec",
+      "task:PAP-303",
+    ]);
+
+    // A new explicit document hash request (incremented initialHashKey) still opens that document.
+    await renderPanel({
+      initialHash: "#document-plan",
+      initialHashKey: 2,
+      initialStack: savedStack,
+      onStackChange: (next) => {
+        savedStack = next;
+      },
+    });
+    expect(container.querySelector('[data-testid="mock-plan"]')?.textContent).toContain("Plan for PAP-302");
+  });
+
+  it("does not replay an already-handled attachment decision hash when remounting with a restored stack", async () => {
+    let savedStack: RightTaskStackEntry[] | undefined;
+    await renderPanel({
+      initialHash: "#interaction-dec-1&attachment=att-1",
+      initialHashKey: 1,
+      onStackChange: (next) => {
+        savedStack = next;
+      },
+    });
+
+    // Opening task A via an attachment decision hash opens the attachment subview and marks it handled.
+    expect(container.querySelector('[data-testid="mock-attachment"]')?.textContent).toContain("Attachment att-1");
+    expect(savedStack?.[0]?.view.kind).toBe("task");
+    if (savedStack?.[0]?.view.kind === "task") {
+      expect(savedStack[0].view.handledAttachmentHashKey).toBe(1);
+    }
+
+    // Follow a link from the attachment to task B (PAP-303).
+    const openLinkedTaskBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === "Open linked task PAP-303",
+    )!;
+    await act(async () => openLinkedTaskBtn.click());
+    expect(container.querySelector('[data-right-task-surface="PAP-303"]')?.hasAttribute("hidden")).toBe(false);
+    expect(savedStack?.map((entry) => entry.id)).toEqual([
+      "task:PAP-302",
+      "PAP-302:attachment:att-1",
+      "task:PAP-303",
+    ]);
+
+    // Simulate switching tabs in TaskSidePanel (unmount) and switching back (remount with savedStack).
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await renderPanel({
+      initialHash: "#interaction-dec-1&attachment=att-1",
+      initialHashKey: 1,
+      initialStack: savedStack,
+      onStackChange: (next) => {
+        savedStack = next;
+      },
+    });
+
+    // Task B must remain the active top view; task A must not replay att-1.
+    expect(container.querySelector('[data-right-task-surface="PAP-303"]')?.hasAttribute("hidden")).toBe(false);
+    expect(container.querySelector('[data-testid="mock-attachment"]')).toBeNull();
+    expect(savedStack?.map((entry) => entry.id)).toEqual([
+      "task:PAP-302",
+      "PAP-302:attachment:att-1",
+      "task:PAP-303",
+    ]);
+
+    // A new explicit attachment hash request (incremented initialHashKey) still opens that attachment.
+    await renderPanel({
+      initialHash: "#interaction-dec-2&attachment=att-2",
+      initialHashKey: 2,
+      initialStack: savedStack,
+      onStackChange: (next) => {
+        savedStack = next;
+      },
+    });
+    expect(container.querySelector('[data-testid="mock-attachment"]')?.textContent).toContain("Attachment att-2");
+  });
+
+  it("reopens a root task's same document when linked back from a nested task's document without hash-key collision", async () => {
+    await renderPanel({
+      initialHash: "#document-spec",
+      initialHashKey: 1,
+    });
+
+    // Task A opens its document with root hash key 1.
+    expect(container.querySelector('[data-testid="mock-document"]')?.textContent).toContain("Document spec on id-PAP-302");
+
+    // Follow a hashless link from task A's document to task B (PAP-303).
+    const openTaskB = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === "Open linked task PAP-303",
+    )!;
+    await act(async () => openTaskB.click());
+    expect(container.querySelector('[data-right-task-surface="PAP-303"]')?.hasAttribute("hidden")).toBe(false);
+
+    // Open task B's document via Artifacts -> Open spec.
+    const artifactsBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Artifacts"]')!;
+    await act(async () => artifactsBtn.click());
+    const openSpecBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Open spec")!;
+    await act(async () => openSpecBtn.click());
+    expect(container.querySelector('[data-testid="mock-document"]')?.textContent).toContain("Document spec on id-PAP-303");
+
+    // Follow a hash-bearing link from task B's document back to task A's same document (#document-spec).
+    const returnToTaskADoc = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === "Open linked doc PAP-302#document-spec",
+    )!;
+    await act(async () => returnToTaskADoc.click());
+
+    // Task A stayed mounted, so its subview hash key must not collide with root key 1; document spec must reopen.
+    expect(container.querySelector('[data-testid="mock-document"]')?.textContent).toContain("Document spec on id-PAP-302");
   });
 });

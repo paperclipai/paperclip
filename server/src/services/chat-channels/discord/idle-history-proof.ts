@@ -42,7 +42,18 @@ export function completedDiscordAction(a: string): string {
       SELECT 1 FROM chat_conversations conversation WHERE conversation.id = ${a}.conversation_id
         AND conversation.company_id = issue.company_id AND conversation.issue_id = issue.id
         AND conversation.endpoint_id = ${a}.endpoint_id)))`;
-  return `(${a}.kind = 'discord_native_command' AND ${a}.status = 'processed'
+  return `(${a}.kind = 'discord_connect' AND ${a}.status = 'processed'
+    AND ${a}.conversation_id IS NULL
+    AND ${a}.payload->>'version' = '1'
+    AND ${a}.payload->'invocation'->>'schema' = 'paperclip.discord.native-command.v1'
+    AND ${a}.payload->'invocation'->>'command' = 'connect'
+    AND ${a}.payload->'invocation'->>'digest' ~ '^[a-f0-9]{64}$'
+    AND ${a}.provider_action_id = 'discord-connect:' || (${a}.payload->'invocation'->>'interactionId')
+    AND ${a}.result->>'kind' = 'discord_connect_recorded'
+    AND EXISTS (SELECT 1 FROM chat_external_principals principal WHERE principal.id = ${a}.principal_id
+      AND principal.company_id = ${a}.company_id AND principal.provider = 'discord'
+      AND principal.external_id = ${a}.payload->'invocation'->>'actorExternalId'))
+    OR (${a}.kind = 'discord_native_command' AND ${a}.status = 'processed'
     AND ${a}.payload->>'version' = '1' AND ${a}.payload->'invocation'->>'schema' = 'paperclip.discord.native-command.v1'
     AND ${a}.payload->'invocation'->>'command' IN ('status', 'new', 'close', 'stop')
     AND ${a}.payload->'invocation'->>'digest' ~ '^[a-f0-9]{64}$'

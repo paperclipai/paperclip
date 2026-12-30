@@ -990,4 +990,143 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
     expect(api.listExecutionWorkspaceSummaries).not.toHaveBeenCalled();
   });
+
+  it("resolves a cold slug route as soon as projects.list completes without waiting for projectsApi.get", async () => {
+    const project = makeProject();
+    let resolveList!: (projects: Project[]) => void;
+    api.listProjects.mockImplementation(
+      () => new Promise<Project[]>((resolve) => {
+        resolveList = resolve;
+      }),
+    );
+    api.getProject.mockImplementation(() => new Promise<never>(() => {}));
+    api.listCompactIssues.mockResolvedValue([
+      createIssue({ id: "issue-cold-slug", companyId: COMPANY_ID, projectId: PROJECT_ID, title: "Cold slug task" }),
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(container.querySelector("[data-page-skeleton='detail']")).not.toBeNull();
+    expect(api.listProjects).toHaveBeenCalledTimes(1);
+    expect(api.listCompactIssues).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveList([project]);
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector("[data-page-skeleton]")).toBeNull();
+      expect(container.textContent).toContain("Platform Core");
+      expect(container.textContent).toContain("Cold slug task");
+    });
+    expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips redundant projectsApi.get on warm navigation when projects.list is fresh, and revalidates when stale or invalidated", async () => {
+    const project = makeProject();
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
+    api.getProject.mockResolvedValue(project);
+    api.listCompactIssues.mockResolvedValue([]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Platform Core");
+    });
+    expect(api.getProject).not.toHaveBeenCalled();
+
+    // Explicit invalidation still revalidates via projectsApi.get.
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.projects.detail("platform-core") });
+    });
+    await vi.waitFor(() => {
+      expect(api.getProject).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("revalidates projectsApi.get in the background when cached projects.list data is stale", async () => {
+    const project = makeProject();
+    client.setQueryData(
+      queryKeys.projects.list(COMPANY_ID, { includeArchived: true }),
+      [project],
+      { updatedAt: Date.now() - 60_000 },
+    );
+    api.getProject.mockResolvedValue(project);
+    api.listCompactIssues.mockResolvedValue([]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(container.textContent).toContain("Platform Core");
+    await vi.waitFor(() => {
+      expect(api.getProject).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("keeps page content gate pending while project tasks are still loading after project metadata resolves", async () => {
+    let now = 100;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const rafQueue: Array<FrameRequestCallback> = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => rafQueue.push(cb));
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+
+    const project = makeProject();
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
+    let resolveTasks!: (issues: Issue[]) => void;
+    api.listCompactIssues.mockImplementation(
+      () => new Promise<Issue[]>((resolve) => {
+        resolveTasks = resolve;
+      }),
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    // Flush rAFs while tasks are still pending: page must NOT report ready yet.
+    now = 200;
+    while (rafQueue.length > 0) {
+      const due = rafQueue.splice(0);
+      for (const cb of due) cb(now);
+    }
+    expect(readPageContentGates().pendingContentCount).toBeGreaterThan(0);
+
+    await act(async () => {
+      resolveTasks([
+        createIssue({ id: "issue-delayed", companyId: COMPANY_ID, projectId: PROJECT_ID, title: "Delayed task" }),
+      ]);
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Delayed task");
+    });
+
+    now = 350;
+    while (rafQueue.length > 0) {
+      const due = rafQueue.splice(0);
+      for (const cb of due) cb(now);
+    }
+    expect(readPageContentGates().pendingContentCount).toBe(0);
+    expect(readPageContentGates().lastContentReadyAt).toBe(350);
+  });
 });

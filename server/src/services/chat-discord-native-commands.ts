@@ -46,7 +46,7 @@ const rawCommand = z
           z
             .object({
               type: z.literal(1),
-              name: z.enum(["status", "new", "close", "stop"]),
+              name: z.enum(["connect", "status", "new", "close", "stop"]),
             })
             .strict(),
         ]),
@@ -73,7 +73,7 @@ export interface DiscordNativeCommandInvocation {
   interactionId: string;
   applicationId: string;
   registeredCommandId: string;
-  command: "status" | "new" | "close" | "stop";
+  command: "connect" | "status" | "new" | "close" | "stop";
   actorExternalId: string;
   sourceKind: "direct_message" | "native_thread" | "guild_channel";
   threadId: string;
