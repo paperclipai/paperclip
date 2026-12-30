@@ -48,6 +48,8 @@ import {
   withoutPortableTaskHandoff,
 } from "./plugin-task-ownership.js";
 import { withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
+import { currentControllerBootId } from "./controller-process-identity.js";
+import { readEnvironmentLeaseController } from "./environment-lease-controller.js";
 import { openPluginStartupWindow } from "./run-startup-stage.js";
 
 import {
@@ -247,6 +249,7 @@ const WARM_ATTACHMENT_PREPARE_FAST_SQL = `
       env.config as env_config,
       r.id as run_id,
       r.agent_id as run_agent_id,
+      r.controller_boot_id::text as run_controller_boot_id,
       r.responsible_user_id as run_responsible_user_id,
       r.context_snapshot as run_context_snapshot,
       p.id as plugin_id,
@@ -408,6 +411,7 @@ const WARM_ATTACHMENT_PREPARE_FAST_SQL = `
       c.env_config,
       c.run_id,
       c.run_agent_id,
+      c.run_controller_boot_id,
       c.run_responsible_user_id,
       c.run_context_snapshot,
       c.plugin_id,
@@ -560,6 +564,20 @@ const WARM_CHECK_PROJECT_AUTH_FAST_SQL = `
   )
   select * from updated`;
 
+const WARM_VERIFY_ACTIVE_PLUGIN_LEASE_SQL = `
+  select 1 as ok
+  from environment_leases el
+  where el.id = $1::uuid
+    and el.company_id = $2::uuid
+    and el.heartbeat_run_id = $3::uuid
+    and el.provider_lease_id = $4::text
+    and el.status = 'active'
+    and el.released_at is null
+    and (el.expires_at is null or el.expires_at > now())
+    and (el.provider like 'plugin:%' or el.metadata->>'driver' = 'plugin')
+    and coalesce(el.metadata->>'runnerTaskRetiring', 'false') <> 'true'
+  limit 1`;
+
 type WarmClearedAuthFastRow = {
   lease_id: string;
   task_id: string;
@@ -698,6 +716,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
         }
         let fast:
           | (WarmClearedAuthFastRow & {
+              run_controller_boot_id: string | null;
               run_responsible_user_id: string | null;
               run_context_snapshot: Record<string, unknown> | null;
               manifest_json: {
@@ -778,7 +797,25 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
                   signal: context.signal,
                   isActive: () => context.active,
                 }
-              : undefined;
+              : input.ownershipSignal
+                ? { signal: input.ownershipSignal }
+                : undefined;
+          const leaseController = readEnvironmentLeaseController(fastMeta);
+          const localBootId = currentControllerBootId();
+          // Only skip the post-RPC database ownership check when this live
+          // controller process holds the lease's `leaseController` stamp (and
+          // no foreign controller boot owns the run): cross-server cancel and
+          // orphan recovery refuse to release leases held by another live
+          // controller boot (`run-control.ts`, `ownership-registry.ts`), while
+          // every local release/cleanup/rotation writer synchronously clears
+          // `warmSyncedLeaseIdentitiesByDb`. Unstamped or foreign-boot leases
+          // re-verify active ownership against PostgreSQL after the RPC.
+          const exclusivelyOwnedByLocalController =
+            leaseController !== null &&
+            leaseController.bootId === localBootId &&
+            leaseController.pid === process.pid &&
+            !input.ownershipSignal?.aborted &&
+            (!fast.run_controller_boot_id || fast.run_controller_boot_id === localBootId);
           if (context) {
             try {
               context.assertScope({ companyId: input.companyId, agentId: fast.run_agent_id, runId: fast.run_id });
@@ -810,12 +847,14 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
                 ? ((envConfig.driverConfig as Record<string, unknown> | undefined) ?? {})
                 : {};
             const fastWorkspaceBinding = readWorkspaceProviderBinding(fastMeta);
-            noteWarmPreparedLeaseIdentitySynced(
-              db,
-              { companyId: input.companyId, leaseId: fast.lease_id, runId: fast.run_id, taskId: fast.task_id },
-              targetJson,
-              fastScope,
-            );
+            if (exclusivelyOwnedByLocalController) {
+              noteWarmPreparedLeaseIdentitySynced(
+                db,
+                { companyId: input.companyId, leaseId: fast.lease_id, runId: fast.run_id, taskId: fast.task_id },
+                targetJson,
+                fastScope,
+              );
+            }
             const fastExecutionContext = context?.pluginSupported
               ? await context.projection(
                   { pluginId: fast.plugin_id, leaseId: fast.lease_id, taskId: fast.task_id, environmentId: fast.environment_id },
@@ -975,7 +1014,20 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
                   db,
                   { companyId: input.companyId, leaseId: fast.lease_id, runId: fast.run_id, taskId: fast.task_id },
                   targetJson,
-                  fastScope,
+                  exclusivelyOwnedByLocalController ? fastScope : { ...fastScope, ephemeralHandoff: true },
+                );
+              } else if (!exclusivelyOwnedByLocalController) {
+                const [stillActive] = await executeUnsafeSql<{ ok: number }>(
+                  unsafeClient,
+                  WARM_VERIFY_ACTIVE_PLUGIN_LEASE_SQL,
+                  [fast.lease_id, input.companyId, fast.run_id, fast.task_id],
+                );
+                if (!stillActive) throw new Error("Plugin Runner project validation lease expired");
+                noteWarmPreparedLeaseIdentitySynced(
+                  db,
+                  { companyId: input.companyId, leaseId: fast.lease_id, runId: fast.run_id, taskId: fast.task_id },
+                  targetJson,
+                  { ...fastScope, ephemeralHandoff: true },
                 );
               }
               return parsedFast;

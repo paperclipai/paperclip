@@ -26,6 +26,7 @@ import {
 } from "../services/cache-invalidation-bus.js";
 import { companySkillService } from "../services/company-skills.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
+import { withEnvironmentLeaseController } from "../services/environment-lease-controller.js";
 import { environmentService } from "../services/environments.js";
 import {
   clearWarmPreparedLeaseIdentitySynced,
@@ -857,7 +858,7 @@ describeEmbedded("Round-3 warm PRP prepare & pre-submit fast paths (zero synthet
     },
   );
 
-  it("executes warm in-prepare project-auth prepare + syncAttachedPluginTaskLeaseIdentity without executionContext in 1 total DB statement/wait", async () => {
+  it("executes locally controller-stamped warm in-prepare project-auth prepare + syncAttachedPluginTaskLeaseIdentity in 1 DB statement, revokes on local release, and re-verifies Postgres post-RPC on unstamped/foreign-boot leases", async () => {
     const f = await seedFixture();
     const pluginId = randomUUID(), pluginKey = `warm-r4-${pluginId.slice(0, 8)}`;
     const environmentId = randomUUID(), projectId = randomUUID(), leaseId = randomUUID();
@@ -884,12 +885,12 @@ describeEmbedded("Round-3 warm PRP prepare & pre-submit fast paths (zero synthet
       id: leaseId, companyId: f.companyId, environmentId, issueId: f.issueId, heartbeatRunId: run2Id,
       provider: `plugin:${pluginKey}:tasks`, providerLeaseId: taskId, leasePolicy: "reuse_by_environment",
       status: "active", expiresAt: new Date("2099-01-01T00:00:00.000Z"),
-      metadata: {
+      metadata: withEnvironmentLeaseController({
         driver: "plugin", pluginId, pluginKey, driverKey: "tasks", runnerTaskLease: true, runnerTaskReused: true,
         runnerTaskDispatched: true, runnerTaskProjectIds: [projectId],
         runnerTaskProjectAuthValidation: { configurationId: "cfg-r1", provider: "openai", projectIds: [projectId] },
         runnerTaskIdentity: { runnerId: f.runnerId, leaseId, runId: f.runId, sessionId: f.sessionId, turnId: "t1", itemId: "t1" },
-      },
+      }),
     });
     const makeReqs = (runId: string, turnId: string) => ({
       schema: "paperclip.runner.launch-requirements.v1" as const,
@@ -915,7 +916,7 @@ describeEmbedded("Round-3 warm PRP prepare & pre-submit fast paths (zero synthet
         };
       }),
     };
-    // Warm Turn 2 (without executionContext) immediately preserves projectAuthValidation and skips post-RPC updates in 1 statement total!
+    // Warm Turn 2 & Turn 3 (stamped with this live controller process's leaseController) execute in 1 total DB statement/wait!
     const r2Reqs = makeReqs(run2Id, "t2");
     const beforeR2 = primaryMeter.read();
     await executeEnvironmentTask(db as Db, workers as never, {
@@ -950,12 +951,19 @@ describeEmbedded("Round-3 warm PRP prepare & pre-submit fast paths (zero synthet
 
     // Fail-closed (Greptile P2): if the worker becomes unavailable right after WARM_ATTACHMENT_PREPARE_FAST_SQL preserves validation, cleanup strips it.
     failRpc = false;
-    const reseedActiveValidation = async () => {
+    const reseedActiveValidation = async (foreignController = false) => {
       await db.update(environmentLeases).set({
         status: "active", releasedAt: null, cleanupStatus: null, heartbeatRunId: run3Id,
-        metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
-          runnerTaskProjectAuthValidation: { configurationId: "cfg-r3", provider: "openai", projectIds: [projectId] },
-        })}::jsonb`,
+        metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'leaseController') || ${JSON.stringify(
+          foreignController
+            ? {
+                leaseController: { bootId: randomUUID(), pid: 999999, hostHash: "foreign-host", processStartedAt: null },
+                runnerTaskProjectAuthValidation: { configurationId: "cfg-r3", provider: "openai", projectIds: [projectId] },
+              }
+            : withEnvironmentLeaseController({
+                runnerTaskProjectAuthValidation: { configurationId: "cfg-r3", provider: "openai", projectIds: [projectId] },
+              }),
+        )}::jsonb`,
       }).where(eq(environmentLeases.id, leaseId));
     };
     await reseedActiveValidation();
@@ -968,7 +976,7 @@ describeEmbedded("Round-3 warm PRP prepare & pre-submit fast paths (zero synthet
     const [leaseAfterWorkerExit] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
     expect(leaseAfterWorkerExit?.metadata?.runnerTaskProjectAuthValidation).toBeUndefined();
 
-    // Cross-module & peer invalidation (Greptile P1): mid-prepare releaseLease, releaseLeasesForRun, and peer cache-invalidation revoke the proof so attachment re-queries Postgres and rejects.
+    // Cross-module & cross-server release protection (Greptile P1): mid-prepare releaseLease, releaseLeasesForRun, and silent cross-server SQL release (even without any pub/sub message) fail post-RPC ownership verification and strip preserved validation.
     const envsSvc = environmentService(db as Db);
     const broadcasted: PeerCacheInvalidationEnvelope[] = [];
     const detachPeer = attachCacheInvalidationPeerTransport({
@@ -977,23 +985,15 @@ describeEmbedded("Round-3 warm PRP prepare & pre-submit fast paths (zero synthet
     });
     try {
       let currentPrior = r3Reqs.identity;
-      for (const releaseMode of ["releaseLease", "releaseLeasesForRun", "peerInvalidation"] as const) {
-        await reseedActiveValidation();
+      for (const releaseMode of ["releaseLease", "releaseLeasesForRun"] as const) {
+        await reseedActiveValidation(false);
         const turnReqs = makeReqs(run3Id, `t-${releaseMode}`);
         let statementsBeforeHook = 0;
         const beforePrepare = primaryMeter.read();
         midPrepareHook = async () => {
           statementsBeforeHook = primaryMeter.read().statements - beforePrepare.statements;
           if (releaseMode === "releaseLease") await envsSvc.releaseLease(leaseId);
-          else if (releaseMode === "releaseLeasesForRun") await envsSvc.releaseLeasesForRun(run3Id);
-          else {
-            await db.$client.unsafe(`update environment_leases set status = 'released', released_at = now() where id = $1::uuid`, [leaseId]);
-            const recv = receivePeerCacheInvalidation({
-              version: 1, originBootId: "boot-peer-r4", originSeq: 1, emittedAtMs: Date.now(),
-              scope: "environment_leases", companyId: f.companyId, reason: "releaseLease:released",
-            });
-            expect(recv.applied).toBe(true);
-          }
+          else await envsSvc.releaseLeasesForRun(run3Id);
         };
         await executeEnvironmentTask(db as Db, workers as never, {
           companyId: f.companyId, leaseId, expectedTaskId: taskId,
@@ -1007,6 +1007,21 @@ describeEmbedded("Round-3 warm PRP prepare & pre-submit fast paths (zero synthet
         ).rejects.toThrow(/native_portable_task_ownership_unverified/);
         expect(primaryMeter.read().statements - beforeReleasedSync.statements).toBeGreaterThanOrEqual(1);
       }
+      // Foreign-boot / unstamped lease: post-RPC Postgres ownership check catches silent cross-server release directly.
+      await reseedActiveValidation(true);
+      const foreignReqs = makeReqs(run3Id, "t-foreign");
+      midPrepareHook = async () => {
+        await db.$client.unsafe(`update environment_leases set status = 'released', released_at = now() where id = $1::uuid`, [leaseId]);
+      };
+      await expect(executeEnvironmentTask(db as Db, workers as never, {
+        companyId: f.companyId, leaseId, expectedTaskId: taskId,
+        operation: { kind: "prepare", projectIds: [projectId], priorIdentity: currentPrior, requirements: foreignReqs },
+      })).rejects.toThrow(/Plugin-provided Runner execution operation unavailable/);
+      const [leaseAfterForeignRelease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+      expect(leaseAfterForeignRelease?.metadata?.runnerTaskProjectAuthValidation).toBeUndefined();
+      await expect(
+        syncAttachedPluginTaskLeaseIdentity(db as Db, { companyId: f.companyId, leaseId, runId: run3Id, taskId }, foreignReqs.identity as never),
+      ).rejects.toThrow(/native_portable_task_ownership_unverified/);
       expect(broadcasted.some((e) => e.scope === "environment_leases" && e.companyId === f.companyId)).toBe(true);
     } finally {
       midPrepareHook = null;

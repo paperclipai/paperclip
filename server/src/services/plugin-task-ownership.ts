@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { types as utilTypes } from "node:util";
 import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
@@ -656,8 +657,25 @@ cacheInvalidationBus.subscribe(
   { includeLocal: false },
 );
 
+function isCacheableDrizzleDbHandle(db: unknown): db is Db {
+  if (!db || typeof db !== "object" || utilTypes.isProxy(db)) return false;
+  try {
+    if (!Object.isExtensible(db)) return false;
+    if (typeof (db as { rollback?: unknown }).rollback === "function") return false;
+    if (!Object.prototype.hasOwnProperty.call(db, "$client")) return false;
+    const candidate = db as Record<string, unknown>;
+    for (const method of ["insert", "update", "delete", "transaction"] as const) {
+      const fn = candidate[method];
+      if (typeof fn !== "function" || "mock" in fn) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function ensureWarmSyncedLeaseIdentityCacheHooks(db: Db): void {
-  if (!db || typeof db !== "object") return;
+  if (!isCacheableDrizzleDbHandle(db)) return;
   installDrizzleTableSettlementHooks(db, {
     hookedDbs: warmSyncedLeaseHookedDbs,
     watchedTables: WARM_SYNCED_LEASE_WATCHED_TABLES,
@@ -717,6 +735,8 @@ export function noteWarmPreparedLeaseIdentitySynced(
   scope?: {
     signal?: AbortSignal;
     isActive?: () => boolean;
+    /** Revoke automatically on the next check phase when used only for an immediate post-RPC handoff. */
+    ephemeralHandoff?: boolean;
   },
 ): void {
   const signal = scope?.signal;
@@ -747,6 +767,8 @@ export function noteWarmPreparedLeaseIdentitySynced(
       if (entries.size === 0) activeWarmSyncedLeaseMaps.delete(entries);
     }
   };
+  const immediateTimer = scope?.ephemeralHandoff ? setImmediate(revoke) : undefined;
+  immediateTimer?.unref?.();
   if (signal) signal.addEventListener("abort", revoke, { once: true });
   proof = {
     companyId: binding.companyId,
@@ -755,6 +777,7 @@ export function noteWarmPreparedLeaseIdentitySynced(
     signal,
     isActive: scope?.isActive,
     dispose: () => {
+      if (immediateTimer) clearImmediate(immediateTimer);
       if (signal) signal.removeEventListener("abort", revoke);
     },
   };
