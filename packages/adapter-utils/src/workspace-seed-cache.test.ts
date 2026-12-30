@@ -187,11 +187,13 @@ it("shares the cache directory scan limit across concurrent seed publishers", as
     return dir;
   });
 
-  const publish = (i: number) => publishWorkspaceSeedGeneration(f.workspace, generation(i), f.seed, { scope: "company" });
+  const publish = (i: number) => publishWorkspaceSeedGeneration(f.workspace, generation(i), f.seed, {
+    companyDirectory: f.company, scope: "company",
+  });
   expect(await Promise.all([publish(32), publish(33)])).toEqual([true, true]);
   expect(active).toBe(0);
   expect(peak).toBeGreaterThan(1);
-  expect(peak).toBeLessThanOrEqual(32);
+  expect(peak).toBeLessThanOrEqual(24);
 });
 
 it("stops new workspace generations at capacity while retaining reusable and per-run seeds", async () => {

@@ -185,7 +185,8 @@ async function evictSeedGenerations(company: string, root: string, input: {
   return true;
 }
 
-let cacheDirectorySlots = 32;
+// Leave room for merge locks and archive reads while other publishers scan.
+let cacheDirectorySlots = 24;
 const waitingForDirectory: Array<() => void> = [];
 
 async function limitedCachePaths(directory: string, limit: number) {
@@ -269,13 +270,12 @@ export async function publishWorkspaceSeedGeneration(
       const currentCompany = await fs.lstat(company);
       if (!currentCompany.isDirectory() || currentCompany.isSymbolicLink()
         || currentCompany.dev !== companyStat.dev || currentCompany.ino !== companyStat.ino) return false;
-      let totalGenerations = 0, totalBytes = 0, workspaces = 0;
+      let totalGenerations = 0, totalBytes = 0;
       let workspace = { generations: 0, bytes: 0 };
       let workspaceExists = false;
-      const directories = root === company ? [{ name: "" }] : await fs.opendir(company);
-      for await (const { name } of directories) {
-        if (++workspaces > limits.companyWorkspaces) return false;
-        const directory = root === company ? company : path.join(company, name);
+      const directories = root === company ? [company] : await limitedCachePaths(company, limits.companyWorkspaces);
+      if (!directories || directories.length > limits.companyWorkspaces) return false;
+      for (const directory of directories) {
         const stat = await fs.lstat(directory);
         if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
         const usage = await cacheUsage(directory, limits);
@@ -295,7 +295,7 @@ export async function publishWorkspaceSeedGeneration(
       if (incomingBytes > configuredLimits.workspaceBytes) return false;
       if (workspace.generations + 1 > limits.workspaceGenerations || workspace.bytes + incomingBytes > limits.workspaceBytes
         || totalGenerations + 1 > limits.companyGenerations || totalBytes + incomingBytes > limits.companyBytes
-        || workspaces + (workspaceExists ? 0 : 1) > limits.companyWorkspaces) return false;
+        || directories.length + (workspaceExists ? 0 : 1) > limits.companyWorkspaces) return false;
       assertWorkspaceManifestDiskSpace(company, incomingBytes);
       return "available";
     };
