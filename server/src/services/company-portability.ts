@@ -1,10 +1,12 @@
-import { publishActivity, type ActivityPublication } from "./activity-log.js";
+import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { reconcileAgentsBudgetHolds } from "./budgets.js";
+import { logger } from "../middleware/logger.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { createAgentLifecycle, requestAgentHireInTransaction, initializeImportedAgentConfigurationInTransaction, scheduleAgentLifecycle } from "./agent-lifecycle.js";
-import { agentAppearanceSchema, agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
+import { agentAppearanceSchema, agentHarnessType, isAwsAgentCoreRuntimeAgentConfig, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
 import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -121,6 +123,7 @@ import {
   PaperclipRunnerProviderProfileError,
   resolvePaperclipRunnerProviderProfile,
   validatePaperclipRunnerDotConfig,
+  validatePaperclipRunnerDuetConfig,
   validatePaperclipRunnerMuseConfig,
 } from "./native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "./managed-agent-profiles.js";
@@ -608,6 +611,10 @@ function normalizeProjectIconName(value: string | null | undefined): string | nu
   return value && PROJECT_ICON_NAMES.includes(value as typeof PROJECT_ICON_NAMES[number]) ? value : null;
 }
 
+function omittedSecretWarning(warningPrefix: string, key: string) {
+  return `${warningPrefix} secret ${key} was omitted from export. Provide it again after import.`;
+}
+
 function extractPortableScopedEnvInputs(
   scope: {
     label: string;
@@ -628,7 +635,13 @@ function extractPortableScopedEnvInputs(
       continue;
     }
 
+    if (isPlainRecord(binding) && binding.type === "user_secret_ref") {
+      warnings.push(omittedSecretWarning(scope.warningPrefix, key));
+      continue;
+    }
+
     if (isPlainRecord(binding) && binding.type === "secret_ref") {
+      warnings.push(omittedSecretWarning(scope.warningPrefix, key));
       inputs.push({
         key,
         description: `Provide ${key} for ${scope.label}`,
@@ -648,7 +661,9 @@ function extractPortableScopedEnvInputs(
       const portability = defaultValue && isAbsoluteCommand(defaultValue)
         ? "system_dependent"
         : "portable";
-      if (portability === "system_dependent") {
+      if (isSensitive) {
+        if (defaultValue) warnings.push(omittedSecretWarning(scope.warningPrefix, key));
+      } else if (portability === "system_dependent") {
         warnings.push(`${scope.warningPrefix} env ${key} default was exported as system-dependent.`);
       }
       inputs.push({
@@ -665,8 +680,11 @@ function extractPortableScopedEnvInputs(
     }
 
     if (typeof binding === "string") {
+      const isSensitive = isSensitiveEnvKey(key);
       const portability = isAbsoluteCommand(binding) ? "system_dependent" : "portable";
-      if (portability === "system_dependent") {
+      if (isSensitive) {
+        if (binding.trim()) warnings.push(omittedSecretWarning(scope.warningPrefix, key));
+      } else if (portability === "system_dependent") {
         warnings.push(`${scope.warningPrefix} env ${key} default was exported as system-dependent.`);
       }
       inputs.push({
@@ -674,9 +692,9 @@ function extractPortableScopedEnvInputs(
         description: `Optional default for ${key} on ${scope.label}`,
         agentSlug: scope.agentSlug,
         projectSlug: scope.projectSlug,
-        kind: isSensitiveEnvKey(key) ? "secret" : "plain",
+        kind: isSensitive ? "secret" : "plain",
         requirement: "optional",
-        defaultValue: isSensitiveEnvKey(key) ? "" : binding,
+        defaultValue: isSensitive ? "" : binding,
         portability,
       });
     }
@@ -2260,7 +2278,7 @@ function normalizePortableConfig(
       key === "bootstrapPromptTemplate" || // deprecated — kept for backward compat
       key === "paperclipSkillSync"
     ) continue;
-    if (key === "env") continue;
+    if (key === "env" || (input.provider === "claude_duet" && key === "externalBindingId")) continue;
     next[key] = entry;
   }
 
@@ -3613,6 +3631,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           validatePaperclipRunnerMuseConfig(adapterConfig, false);
           return;
         }
+        if (adapterConfig.provider === "claude_duet") {
+          validatePaperclipRunnerDuetConfig(adapterConfig, false);
+          return;
+        }
         if (adapterConfig.provider === "openai_dot") {
           validatePaperclipRunnerDotConfig(adapterConfig, false);
           await assertDotWorkspaceAccessAllowed({
@@ -3636,7 +3658,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           companyId,
           profile.managedProfileId,
         );
-      } else if (profile.provider === "aws_agentcore") {
+      } else if (
+        profile.provider === "aws_agentcore" &&
+        profile.backend === "aws_agentcore_harness_api"
+      ) {
         await remoteAgentProfileService(db).requireQualified(
           companyId,
           profile.agentCoreProfileId,
@@ -5331,7 +5356,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         });
       });
       for (const publication of publications) publishActivity(publication);
-      for (const agent of result.agents) if (agent.action === "created" && agent.id) scheduleAgentLifecycle(db, agent.id);
+      const createdAgentIds = result.agents.flatMap(agent => agent.action === "created" && agent.id ? [agent.id] : []);
+      for (const agentId of createdAgentIds) scheduleAgentLifecycle(db, agentId);
+      if (createdAgentIds.length > 0) await reconcileAgentsBudgetHolds(db, result.company.id, createdAgentIds).catch((err) => {
+        logger.warn({ err, companyId: result.company.id }, "Budget holds for imported agents remain pending");
+      });
       return result;
     }
     // The importing board user brings a CEO's recorded hiring denial with the
@@ -5416,6 +5445,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           const config = input.adapterOverrides?.[agent.slug]?.adapterConfig ?? agent.adapterConfig;
           if (config.provider === "muse") {
             if (experimental.enableMuse !== true) throw unprocessable("Muse must be enabled before importing a Muse agent.", {code:"paperclip_runner_muse_disabled"});
+          } else if (config.provider === "claude_duet") {
+            if (!experimental.enableClaudeDuet) throw unprocessable("Enable Claude Duet before importing this agent.", {
+              code: "paperclip_runner_duet_disabled",
+            });
           } else if (config.provider === "openai_dot") {
             if (experimental.enableOpenAiDot !== true) throw unprocessable(
               "OpenAI Dot is experimental and disabled on this instance.",
@@ -5425,6 +5458,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             if (experimental.enableAzureFoundry !== true) throw unprocessable(
               "Azure Foundry is experimental and disabled on this instance.",
               { code: "paperclip_runner_azure_foundry_disabled" },
+            );
+          } else if (config.provider === "aws_agentcore" && isAwsAgentCoreRuntimeAgentConfig(config)) {
+            if (experimental.enableAwsAgentcore !== true) throw unprocessable(
+              "AWS Bedrock & AgentCore is experimental and disabled on this instance.",
+              { code: "paperclip_runner_aws_agentcore_disabled" },
             );
           }
         }
@@ -5775,6 +5813,15 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               if (retainedNative.adapterConfig[field] !== undefined) baseAdapterConfig[field] = retainedNative.adapterConfig[field];
             }
           }
+          // A connector belongs to the target agent. A manifest cannot supply or replace it.
+          if (selectedAdapterType === "paperclip_runner" && baseAdapterConfig.provider === "claude_duet") {
+            delete baseAdapterConfig.externalBindingId;
+            if (existingImportAgent?.adapterType === "paperclip_runner" &&
+                existingImportAgent.adapterConfig.provider === "claude_duet" &&
+                typeof existingImportAgent.adapterConfig.externalBindingId === "string") {
+              baseAdapterConfig.externalBindingId = existingImportAgent.adapterConfig.externalBindingId;
+            }
+          }
           const normalizedAdapter = await prepareImportedAgentAdapter(
             targetCompany.id,
             selectedAdapterType,
@@ -5870,6 +5917,13 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             ...automationPausePatch,
             status: pauseAutomations ? "paused" : "idle",
           }, { createdByUserId: actorUserId, createdByAgentId: actorAgentId, createdByAgentCompanyId: actorAgentCompanyId ?? undefined });
+          if (actorAgentId) {
+            const { publication } = await persistActivity(db, {
+              companyId: targetCompany.id, actorType: "agent", actorId: actorAgentId, action: "agent.created",
+              entityType: "agent", entityId: created.id, details: { name: created.name, role: created.role, imported: true },
+            });
+            options?.interactionPublications?.push(publication);
+          }
           created = await applyImportedCeoHiringDenial(targetCompany.id, created, manifestAgent.permissions) ?? created;
           await access.ensureMembership(targetCompany.id, "agent", created.id, "member", "active");
           await access.setPrincipalPermission(

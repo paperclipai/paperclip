@@ -66,6 +66,9 @@ describe("kindFor", () => {
     expect(kindFor("md", "text/markdown")).toBe("document");
     expect(kindFor(undefined, "text/html")).toBe("code");
     expect(kindFor("png", "image/png")).toBe("image");
+    expect(kindFor("png", null)).toBe("image");
+    expect(kindFor("mp4", null)).toBe("video");
+    expect(kindFor("webm", undefined)).toBe("video");
     expect(kindFor(undefined, null, "video")).toBe("video");
     expect(kindFor("otf", "font/otf")).toBe("file");
   });

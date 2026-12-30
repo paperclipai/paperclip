@@ -9,7 +9,7 @@ import type { RunnerE2ECampaign, RunnerE2EHistoryIndex } from "./types.js";
 
 /** Index-only refresh: no provider calls, campaign rewrites, or evidence uploads. */
 export async function refreshHistoryIndex(input: {
-  history: string; output: string; publicCampaign?: string; publicUrl?: string; preset?: string;
+  history: string; output: string; publicCampaign?: string; publicUrl?: string; preset?: string; env?: NodeJS.ProcessEnv;
 }) {
   let history = JSON.parse(await readFile(input.history, "utf8")) as RunnerE2EHistoryIndex;
   if (history.schema !== "paperclip.runner-e2e.history/v1" || !Array.isArray(history.campaigns)) throw new Error("Invalid E2E history");
@@ -28,7 +28,7 @@ export async function refreshHistoryIndex(input: {
     }
     history = mergeRunnerHistory(history, record);
   } else if (input.publicUrl || input.preset) throw new Error("Campaign metadata requires a reviewed public campaign");
-  const html = renderRunnerHistoryIndex(history);
+  const html = renderRunnerHistoryIndex(history, { env: input.env });
   const pointers = buildHistoryPointers(history);
   await mkdir(input.output, { recursive: true });
   await Promise.all([

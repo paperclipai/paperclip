@@ -136,7 +136,7 @@ function AppearanceMenu({ className, variant, onAfterToggle }: ThemeToggleProps)
       >
         <span className={cn(
           "flex shrink-0 items-center justify-center text-muted-foreground",
-          compact ? "size-5" : "rounded-lg border border-border bg-background/70 p-2",
+          compact ? "size-4" : "rounded-lg border border-border bg-background/70 p-2",
         )}>
           <Contrast className="size-4" />
         </span>
@@ -185,7 +185,7 @@ function AppearanceMenu({ className, variant, onAfterToggle }: ThemeToggleProps)
                 onAfterToggle?.();
               }}
             >
-              <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground">
+              <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
                 <Icon className="size-4" />
               </span>
               {label}

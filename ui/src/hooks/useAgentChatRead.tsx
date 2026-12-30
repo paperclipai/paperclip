@@ -307,6 +307,7 @@ export function useAgentChatRead(id: string, createdAt: string | undefined, enab
         unobserveInert();
         unobserveInert = null;
       }
+      if (element.closest("[data-offscreen-row]")) return;
       if (viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 1) return;
       const message = element.getBoundingClientRect(), bounds = viewport.getBoundingClientRect();
       if (message.height > 0 && message.bottom <= bounds.bottom + 1 && message.bottom > bounds.top) controller.seen({ id, at });

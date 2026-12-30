@@ -127,6 +127,8 @@ export function providerDisplayName(provider: string): string {
   const map: Record<string, string> = {
     anthropic: "Anthropic",
     aws_bedrock: "AWS Bedrock",
+    aws_agentcore: "AWS AgentCore",
+    "aws-agentcore": "AWS Bedrock & AgentCore",
     openai: "OpenAI",
     openrouter: "OpenRouter",
     boundless: "Boundless",
@@ -217,9 +219,9 @@ export function visibleRunTokenTotal(usage: Record<string, unknown> | null | und
   return input + output + (inputExcludesCached ? cached : 0);
 }
 
-/** Muse exposes Paperclip bridge events, not raw private provider traffic. */
+/** Personal agents that report only Paperclip events have no provider traffic to trace. */
 export function supportsRawProviderTrace(adapterType: string, adapterConfig: Record<string, unknown> | null | undefined): boolean {
-  return adapterType !== "paperclip_runner" || adapterConfig?.provider !== "muse";
+  return adapterType !== "paperclip_runner" || (adapterConfig?.provider !== "muse" && adapterConfig?.provider !== "claude_duet");
 }
 
 /** Persisted accounting facts belong to this run, even after its agent changes provider. */
@@ -278,6 +280,16 @@ export function agentRouteRef(agent: { id: string; urlKey?: string | null; name?
 /** Build an agent URL using the short URL key when available. */
 export function agentUrl(agent: { id: string; urlKey?: string | null; name?: string | null }): string {
   return `/agents/${agentRouteRef(agent)}`;
+}
+
+/** Build an agent chat URL using the short URL key for active agents or ID for terminated agents. */
+export function agentChatUrl(agent: {
+  id: string;
+  urlKey?: string | null;
+  name?: string | null;
+  status?: string | null;
+}): string {
+  return `/chats/${encodeURIComponent(agent.status === "terminated" ? agent.id : agentRouteRef(agent))}`;
 }
 
 /** Build a project route reference, falling back to UUID when the derived key is ambiguous. */

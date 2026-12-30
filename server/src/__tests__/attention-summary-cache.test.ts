@@ -6,6 +6,7 @@ import {
   stopTaskDrain,
 } from "../services/task-admission.js";
 import {
+  buildAttentionSummaryCacheKey,
   DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS,
   DEFAULT_ATTENTION_SUMMARY_SWR_ERROR_BACKOFF_MS,
   DEFAULT_ATTENTION_SUMMARY_SWR_WINDOW_MS,
@@ -52,6 +53,30 @@ function deferred<T>() {
   });
   return { promise, resolve, reject };
 }
+
+describe("attention summary actor cache key", () => {
+  it("distinguishes MCP agent mutation receipts and admits their known actor keys", () => {
+    const companyId = "company-test";
+    const actor: Express.Request["actor"] = {
+      type: "agent",
+      source: "mcp_oauth",
+      agentId: "agent-test",
+      companyId,
+      authorizingUserId: "user-test",
+      mcpMutationReceiptId: "00000000-0000-4000-8000-000000000001",
+    };
+    const otherActor = { ...actor, mcpMutationReceiptId: "00000000-0000-4000-8000-000000000002" };
+    const first = buildAttentionSummaryCacheKey(companyId, { actor });
+    const second = buildAttentionSummaryCacheKey(companyId, { actor: otherActor });
+
+    expect(first).not.toBeNull();
+    expect(second).not.toBeNull();
+    expect(first).not.toBe(second);
+
+    const unknownActor = { ...actor, unknownAuthority: "unknown" };
+    expect(buildAttentionSummaryCacheKey(companyId, { actor: unknownActor })).toBeNull();
+  });
+});
 
 describe("attention summary SWR cache", () => {
   afterEach(() => {
@@ -292,6 +317,28 @@ describe("attention summary SWR cache", () => {
     });
     expect(stillFresh.totalCount).toBe(9);
     expect(calls).toBe(3);
+  });
+
+  it("keeps a cold read that took longer than the fresh window as a stale entry", async () => {
+    let nowMs = 6_000_000;
+    let calls = 0;
+    const read = () => readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId: "company-swr-slow",
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdSummary: async () => {
+        calls += 1;
+        if (calls === 1) nowMs += DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS + 1_000;
+        return makeSummary(calls);
+      },
+    });
+    const fakeDb = {};
+
+    expect((await read()).totalCount).toBe(1);
+    expect((await read()).totalCount).toBe(1);
+    await vi.waitFor(async () => expect((await read()).totalCount).toBe(2));
+    expect(calls).toBe(2);
   });
 
   it("bypasses SWR after staleUntilMs or nextSnoozeAt expires", async () => {

@@ -226,7 +226,6 @@ test.describe("Board send delivery refresh", () => {
     { classic: false, entry: "uuid" as const },
     { classic: false, entry: "uppercase-uuid" as const },
     { classic: false, entry: "wrong-prefix-identifier" as const },
-    { classic: true, entry: "wrong-prefix-identifier" as const },
   ]) {
       test(`opens external task links in their own organization and uploads safely (${entry}, classic=${classic})`, async ({
         page,
@@ -256,7 +255,6 @@ test.describe("Board send delivery refresh", () => {
         await page.route("**/api/instance/settings/experimental", (route) =>
           fulfill(route, {
             enableChatConnectors: true,
-            enableClassicTaskInterface: classic,
           }),
         );
         await page.goto(`/${selected.prefix}/issues`);

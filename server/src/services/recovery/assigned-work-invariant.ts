@@ -100,6 +100,7 @@ const WAITING_RECOVERY_CAUSES: Readonly<Record<string, WaitingReason>> = {
   dot_remote_workspace_access_unavailable: "credential",
   ownership_owner_unprovable: "board_confirmation",
   fresh_continuation_limit_reached: "board_confirmation",
+  unattended_work_limit_reached: "board_confirmation",
 };
 /** Provider usage limits are a wait only while a resume time is known. */
 const PROVIDER_LIMIT_CAUSES = new Set(["provider_quota", "native_provider_usage_limit"]);
@@ -413,7 +414,7 @@ export function continuationActivityMessage(reason: ViolationReason): string {
     case "saved_work_recovery_overdue":
       return "Paperclip started recovering this task's saved files. The task continues once they are recovered.";
     case "queued_run_stalled":
-      return "Continued automatically: this task had waited over an hour to start while its agent started other work, so Paperclip queued it again.";
+      return "Continued automatically: this task waited over an hour in the queue without starting, so Paperclip queued it again.";
     default:
       return "Continued automatically after an interruption. Nothing was running or scheduled, so Paperclip queued the task again.";
   }

@@ -3,28 +3,60 @@ import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } f
 import { projectGitAuthorizationService } from "../services/project-git-authorization.js";
 import { skillAccessRequestContext } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import multer from "multer";
+import { and, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { inUuidArray } from "../database-id-filter.js";
 import { activityLog } from "@paperclipai/db";
+import type { StorageService } from "../storage/types.js";
+import {
+  formatAttachmentSize,
+  isAllowedContentType,
+  MAX_ATTACHMENT_BYTES,
+  normalizeUploadAttachmentContentType,
+} from "../attachment-types.js";
+import { HttpError } from "../errors.js";
+import {
+  attachmentUploadSpoolLimiter,
+  createDiskSpoolMulterStorage,
+  type SpooledUploadedFile,
+} from "../services/upload-spool.js";
+import type { RecordUploadSpoolLease } from "../services/record-upload-spool-limiter.js";
+import {
+  attachProjectContextInTransaction,
+  getProjectContextFileByAssetId,
+  listProjectContext,
+  listProjectContextPage,
+  removeProjectContextFolder,
+  removeProjectContextItem,
+} from "../services/project-context.js";
+import { requireDeletionApproval } from "../services/agent-deletion-approval.js";
 import { projectToolContext } from "../services/project-tool-context.js";
 import { museExternalAgents, withExternalExecutionAdmission } from "../modules/external-agents/index.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
-import { persistActivity, publishActivity } from "../services/activity-log.js";
+import { persistActivity, publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import { z } from "zod";
 import { normalizeProjectRepositoryUrl, resolveProjectRepositorySelection } from "../services/project-repositories.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
-import { agents, authUsers, companyMemberships, instanceUserRoles, issues, projectAccessMembers, teamMembers, teams } from "@paperclipai/db";
+import { agents, authUsers, companyMemberships, instanceUserRoles, issues, projectAccessMembers, projectContextItems, projects, teamMembers, teams } from "@paperclipai/db";
 import {
   autoUnassignLowTrustAssignees,
   findPrivateSubtreeIssueIdsForProjects,
   isAgentPositivelyLowTrust,
+  teamContainsStandardTrustAgents,
 } from "../services/low-trust-privacy.js";
 import {
   addProjectAccessMemberSchema,
   createProjectSchema,
+  projectContextInputSchema,
   projectDiscoverySchema,
+  type ProjectContextInput,
   type ProjectDiscoveryPage,
   createProjectWorkspaceSchema,
   deriveProjectUrlKey,
@@ -33,21 +65,36 @@ import {
   matchWorkspaceRuntimeServiceToCommand,
   normalizeProjectUrlKey,
   updateProjectSchema,
+  projectChatTimelineQuerySchema,
+  createProjectChatMessageSchema,
   updateProjectWorkspaceSchema,
   workspaceRuntimeControlTargetSchema,
 } from "@paperclipai/shared";
-import type { WorkspaceRuntimeDesiredState, WorkspaceRuntimeServiceStateMap } from "@paperclipai/shared";
+import type { ProjectChatTask, ProjectChatTaskPage, WorkspaceRuntimeDesiredState, WorkspaceRuntimeServiceStateMap } from "@paperclipai/shared";
+import { issueReadSqlCondition, projectReadSqlCondition } from "../services/authorization.js";
+import { loadTaskGroups } from "../services/task-groups.js";
+import { getConversationByAgentRefWithReadState, withConversationReadState } from "../services/agent-chat-read-state.js";
+import { issueService } from "../services/issues.js";
+import { taskAsksPersonCondition } from "../services/task-groups.js";
+import { listProjectChatLinkedTaskIds, listProjectChatTimeline, postProjectChatMessage, type ProjectChatCursor } from "../services/project-chat.js";
 import { trackProjectCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { accessService, projectService, logActivity, teamService, workspaceOperationService } from "../services/index.js";
-import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../services/team-break-glass.js";
-import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
+import { assetService } from "../services/assets.js";
+import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { assertManagedSandboxAllowsHostWorkspaceCommand, assertManagedSandboxAllowsHostWorkspaceFolder } from "../services/managed-sandbox-host-floor.js";
-import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
+import { assertBoard, assertBoardOrAgent, assertCompanyAccess, boardAccessRequired, getAccessibleResource, getActorInfo } from "./authz.js";
 import { assertStandardTrustAgent, isStandardTrustRequest } from "./agent-person-authz.js";
-import { ensureProjectAccessMember } from "../services/projects.js";
+import { canActorReadPrivateAgent, isDirectSubordinateAgent } from "../services/agent-privacy.js";
+import { resolveActorResponsibleUserIds } from "../services/authorization-read-scope.js";
+import { ensureProjectAccessMember, type ProjectRow } from "../services/projects.js";
+import {
+  createProjectListTiming,
+  createProjectReadTiming,
+  type ProjectReadTiming,
+} from "../services/project-read-timing.js";
 import {
   buildWorkspaceRuntimeDesiredStatePatch,
   listConfiguredRuntimeServiceEntries,
@@ -65,13 +112,27 @@ import { getTelemetryClient } from "../telemetry.js";
 import { appendWithCap } from "../adapters/utils.js";
 import { secretService } from "../services/secrets.js";
 
+const ASKING_TASKS_LIMIT = 500;
 const WORKSPACE_CONTROL_OUTPUT_MAX_CHARS = 256 * 1024;
 const SHARED_WORKSPACE_STOP_AND_RESTART_ACTIONS = new Set(["stop", "restart"]);
 
-export function projectRoutes(db: Db) {
+function parseProjectChatCursor(raw: string): ProjectChatCursor {
+  try {
+    const value = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+    if (typeof value?.at !== "string" || !Number.isFinite(Date.parse(value.at)) || !z.uuid().safeParse(value?.id).success) {
+      throw new Error();
+    }
+    return { at: value.at, id: value.id };
+  } catch {
+    throw badRequest("Invalid project chat cursor");
+  }
+}
+
+export function projectRoutes(db: Db, storage?: StorageService) {
   const router = Router();
   router.use(skillAccessRequestContext);
   const svc = projectService(db);
+  const assetsSvc = assetService(db);
 
   async function repositoryViewer(req: Request) {
     if (req.actor.type === "board") return { userId: req.actor.userId ?? null, localTrusted: req.actor.source === "local_implicit" };
@@ -148,25 +209,52 @@ export function projectRoutes(db: Db) {
   }
 
   const verifiedReadableProjectByRequest = new WeakMap<Request, { id: string; companyId: string }>();
+  const resolvedProjectRowByRequest = new WeakMap<Request, ProjectRow>();
+  const projectReadTimingByRequest = new WeakMap<Request, ProjectReadTiming>();
 
-  async function normalizeProjectReference(req: Request, rawId: string) {
+  function isFullProjectRow(candidate: unknown): candidate is ProjectRow {
+    if (!candidate || typeof candidate !== "object") return false;
+    const row = candidate as Record<string, unknown>;
+    return (
+      typeof row.id === "string" &&
+      typeof row.companyId === "string" &&
+      typeof row.name === "string" &&
+      typeof row.status === "string" &&
+      typeof row.visibility === "string" &&
+      row.createdAt instanceof Date
+    );
+  }
+
+  function isProjectDetailGetRequest(req: Request): boolean {
+    return req.method === "GET" && /^\/projects\/[^/]+\/?$/.test(req.path);
+  }
+
+  async function normalizeProjectReference(req: Request, rawId: string, timing?: ProjectReadTiming) {
     if (isUuidLike(rawId)) return rawId;
     const companyId = await resolveCompanyIdForProjectReference(req);
     if (!companyId) return rawId;
     const urlKey = normalizeProjectUrlKey(rawId);
     if (!urlKey) return rawId;
-    const candidateProjects = typeof svc.listUrlKeyCandidates === "function"
-      ? await svc.listUrlKeyCandidates(companyId, urlKey)
-      : (await svc.list(companyId, { includeArchived: true })).filter(
-          (project) => deriveProjectUrlKey(project.name, project.id) === urlKey,
-        );
-    const matches = await filterProjectsForActor(req, candidateProjects);
+    const loadCandidates = async (): Promise<Array<{ id: string; companyId: string; name: string }>> =>
+      typeof svc.listUrlKeyCandidates === "function"
+        ? svc.listUrlKeyCandidates(companyId, urlKey)
+        : svc
+            .list(companyId, { includeArchived: true })
+            .then((rows) => rows.filter((project) => deriveProjectUrlKey(project.name, project.id) === urlKey));
+    const candidateProjects = timing ? await timing.time("resolve", loadCandidates) : await loadCandidates();
+    const matches = timing
+      ? await timing.time("access", () => filterProjectsForActor(req, candidateProjects))
+      : await filterProjectsForActor(req, candidateProjects);
     if (matches.length > 1) {
       throw conflict("Project shortname is ambiguous in this company. Use the project ID.");
     }
     if (matches.length === 1) {
-      verifiedReadableProjectByRequest.set(req, { id: matches[0]!.id, companyId });
-      return matches[0]!.id;
+      const match = matches[0]!;
+      verifiedReadableProjectByRequest.set(req, { id: match.id, companyId });
+      if (isFullProjectRow(match)) {
+        resolvedProjectRowByRequest.set(req, match);
+      }
+      return match.id;
     }
     return rawId;
   }
@@ -186,19 +274,6 @@ export function projectRoutes(db: Db) {
       resource: { type: "project", companyId: project.companyId, projectId: project.id },
     });
     if (decision.allowed) return true;
-    if (
-      (req.method === "GET" || req.method === "HEAD") &&
-      isBreakGlassRequested(req.query as Record<string, unknown>)
-    ) {
-      await authorizeAndAuditTeamBreakGlass(db, {
-        companyId: project.companyId,
-        teamId: project.ownerTeamId ?? null,
-        actor: req.actor,
-        resourceType: "project",
-        resourceId: project.id,
-      });
-      return true;
-    }
     res.status(404).json({ error: "Project not found" });
     return false;
   }
@@ -222,34 +297,92 @@ export function projectRoutes(db: Db) {
     return false;
   }
 
-  async function assertCanManageProjectPrivacy(req: Request, res: Response, project: {
-    companyId: string; privacyOwnerUserId?: string | null; personalOwnerUserId?: string | null; ownerTeamId?: string | null;
-  }) {
-    const actor = req.actor;
-    if (actor.type === "board" && actor.userId) {
-      if (actor.source === "local_implicit" || actor.isInstanceAdmin) return true;
-      if (actor.userId === project.privacyOwnerUserId || actor.userId === project.personalOwnerUserId) return true;
-      const instanceAdmin = actor.source !== "cloud_tenant"
-        && !actor.ignoreInstanceAdmin
-        && actor.isInstanceAdmin !== false
-        && await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
-        .where(and(eq(instanceUserRoles.userId, actor.userId), eq(instanceUserRoles.role, "instance_admin"))).limit(1).then(rows => rows.length > 0);
-      if (instanceAdmin) return true;
-      const membership = await db.select({ role: companyMemberships.membershipRole }).from(companyMemberships)
-        .where(and(eq(companyMemberships.companyId, project.companyId), eq(companyMemberships.principalType, "user"),
-          eq(companyMemberships.principalId, actor.userId), eq(companyMemberships.status, "active"))).limit(1);
-      if (["owner", "admin"].includes(membership[0]?.role ?? "")) return true;
-      if (project.ownerTeamId) {
-        const teamLead = await db.select({ id: teamMembers.id }).from(teamMembers)
-          .where(and(
+  async function canUserManageProjectPrivacy(
+    userId: string,
+    project: {
+      companyId: string;
+      privacyOwnerUserId?: string | null;
+      personalOwnerUserId?: string | null;
+      ownerTeamId?: string | null;
+    },
+    options?: { ignoreInstanceAdmin?: boolean; source?: string },
+  ): Promise<boolean> {
+    if (userId === project.privacyOwnerUserId || userId === project.personalOwnerUserId) return true;
+    const instanceAdmin =
+      options?.source !== "cloud_tenant" &&
+      !options?.ignoreInstanceAdmin &&
+      (await db
+        .select({ id: instanceUserRoles.id })
+        .from(instanceUserRoles)
+        .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
+        .limit(1)
+        .then((rows) => rows.length > 0));
+    if (instanceAdmin) return true;
+    const membership = await db
+      .select({ role: companyMemberships.membershipRole })
+      .from(companyMemberships)
+      .where(
+        and(
+          eq(companyMemberships.companyId, project.companyId),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, userId),
+          eq(companyMemberships.status, "active"),
+        ),
+      )
+      .limit(1);
+    if (["owner", "admin"].includes(membership[0]?.role ?? "")) return true;
+    if (project.ownerTeamId) {
+      const teamLead = await db
+        .select({ id: teamMembers.id })
+        .from(teamMembers)
+        .where(
+          and(
             eq(teamMembers.companyId, project.companyId),
             eq(teamMembers.teamId, project.ownerTeamId),
             eq(teamMembers.subjectType, "user"),
-            eq(teamMembers.subjectId, actor.userId),
+            eq(teamMembers.subjectId, userId),
             eq(teamMembers.role, "lead"),
-          ))
-          .limit(1);
-        if (teamLead.length > 0) return true;
+          ),
+        )
+        .limit(1);
+      if (teamLead.length > 0) return true;
+    }
+    return false;
+  }
+
+  async function assertCanManageProjectPrivacy(
+    req: Request,
+    res: Response,
+    project: {
+      companyId: string;
+      privacyOwnerUserId?: string | null;
+      personalOwnerUserId?: string | null;
+      ownerTeamId?: string | null;
+    },
+    options?: { allowSubordinateAgentDelegation?: boolean },
+  ) {
+    const actor = req.actor;
+    if (actor.type === "board" && actor.userId) {
+      if (actor.source === "local_implicit" || actor.isInstanceAdmin) return true;
+      if (
+        await canUserManageProjectPrivacy(actor.userId, project, {
+          ignoreInstanceAdmin: actor.ignoreInstanceAdmin || actor.isInstanceAdmin === false,
+          source: actor.source,
+        })
+      ) {
+        return true;
+      }
+    } else if (options?.allowSubordinateAgentDelegation && actor.type === "agent" && actor.agentId) {
+      const responsibleUserIds = resolveActorResponsibleUserIds(actor);
+      if (responsibleUserIds.length > 0) {
+        const checks = await Promise.all(
+          responsibleUserIds.map((userId) =>
+            canUserManageProjectPrivacy(userId, project, {
+              ignoreInstanceAdmin: actor.ignoreInstanceAdmin,
+            }),
+          ),
+        );
+        if (checks.every(Boolean)) return true;
       }
     }
     res.status(403).json({ error: "Only the project privacy owner, team lead, or an administrator can change project access" });
@@ -354,7 +487,11 @@ export function projectRoutes(db: Db) {
 
   router.param("id", async (req, _res, next, rawId) => {
     try {
-      req.params.id = await normalizeProjectReference(req, rawId);
+      const timing = isProjectDetailGetRequest(req)
+        ? createProjectReadTiming({ lookupKind: isUuidLike(rawId) ? "uuid" : "slug" })
+        : undefined;
+      if (timing) projectReadTimingByRequest.set(req, timing);
+      req.params.id = await normalizeProjectReference(req, rawId, timing);
       next();
     } catch (err) {
       next(err);
@@ -364,8 +501,16 @@ export function projectRoutes(db: Db) {
   router.get("/companies/:companyId/project-repositories", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    const refresh = req.query.refresh === "true" || req.query.refresh === "1";
+    if (refresh) {
+      assertBoard(req);
+    }
     const viewer = await repositoryViewer(req);
-    res.json(await toolAccessService(db).listProjectRepositories(companyId, viewer.userId, viewer.localTrusted));
+    res.json(
+      refresh
+        ? await toolAccessService(db).listProjectRepositories(companyId, viewer.userId, viewer.localTrusted, { refresh: true })
+        : await toolAccessService(db).listProjectRepositories(companyId, viewer.userId, viewer.localTrusted),
+    );
   });
 
   router.get("/companies/:companyId/project-git-authorizations", async (req, res) => {
@@ -392,17 +537,21 @@ export function projectRoutes(db: Db) {
     res.json(await projectGitAuthorizationService(db).set(project.companyId, project.id, req.actor.userId, req.body.grantId));
   });
 
-  router.put("/projects/:id/repositories", validate(z.object({ repositoryIds: z.array(z.string().regex(/^\d+$/)), gitAuthorizationGrantId: z.string().uuid().optional(), defaultRepositoryId: z.string().regex(/^\d+$/).optional() }).strict()), async (req, res) => {
+  router.put("/projects/:id/repositories", validate(z.object({ repositoryIds: z.array(z.string().regex(/^\d+$/)), gitAuthorizationGrantId: z.string().uuid().optional(), defaultRepositoryId: z.string().regex(/^\d+$/).optional(), repositoryRefs: z.record(z.string().regex(/^\d+$/), z.string().trim().max(255)).optional() }).strict()), async (req, res) => {
     assertBoard(req);
     const defaultRepositoryId: string | undefined = req.body.defaultRepositoryId;
+    const repositoryRefs: Record<string, string> | undefined = req.body.repositoryRefs;
     if (defaultRepositoryId && !req.body.repositoryIds.includes(defaultRepositoryId)) throw badRequest("defaultRepositoryId must be one of repositoryIds");
+    if (repositoryRefs && Object.keys(repositoryRefs).some((id) => !req.body.repositoryIds.includes(id))) {
+      throw badRequest("repositoryRefs keys must be included in repositoryIds");
+    }
     const project = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Project not found");
     if (!project) return;
     if (!(await assertProjectReadAllowed(req, res, project))) return;
     if (!(await assertProjectWorkspaceWriteAllowed(req, res, project))) return;
     const repositories = await selectedRepositories(req, project.companyId, req.body.repositoryIds, project.workspaces);
     const result = await db.transaction(async tx => {
-      const updated = await projectService(tx as unknown as Db).replaceRepositories(project.id, repositories, defaultRepositoryId);
+      const updated = await projectService(tx as unknown as Db).replaceRepositories(project.id, repositories, defaultRepositoryId, repositoryRefs);
       const publication = req.body.gitAuthorizationGrantId
         ? await projectGitAuthorizationService(tx as unknown as Db).setInTransaction(project.companyId, project.id,
           req.actor.userId!, req.body.gitAuthorizationGrantId) : null;
@@ -414,7 +563,7 @@ export function projectRoutes(db: Db) {
     await logActivity(db, {
       companyId: project.companyId, actorType: actor.actorType, actorId: actor.actorId,
       action: "project.repositories_updated", entityType: "project", entityId: project.id,
-      details: { repositoryIds: repositories.map((repo) => repo.id), ...(defaultRepositoryId ? { defaultRepositoryId } : {}) },
+      details: { repositoryIds: repositories.map((repo) => repo.id), ...(defaultRepositoryId ? { defaultRepositoryId } : {}), ...(repositoryRefs ? { repositoryRefs } : {}) },
     });
     res.json(updated);
   });
@@ -423,84 +572,186 @@ export function projectRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const includeArchived = req.query.includeArchived === "true";
-    if (req.query.view === "summary") {
-      const page = projectDiscoverySchema.extend({ limit: z.coerce.number().int().min(1).max(50).default(50) }).parse({
-        limit: req.query.limit, cursor: req.query.cursor,
-      });
-      const candidateIds = await access.projectDiscoveryCandidateIds(req.actor, companyId);
-      const visible: ProjectDiscoveryPage["projects"] = [];
-      let cursor = page.cursor;
-      // Scan bounded projections; authorization runs before selecting the public
-      // page/cursor so denied projects neither fill pages nor leak their IDs.
-      while (visible.length <= page.limit) {
-        const batch = await svc.listSummaries(companyId, { limit: 51, cursor, includeArchived, candidateIds });
-        const allowed = await filterProjectsForActor(req, batch.map(project => ({ ...project, companyId })));
-        visible.push(...allowed.map(({ companyId: _companyId, ...project }) => project));
-        if (batch.length < 51) break;
-        cursor = batch.at(-1)!.id;
-      }
-      const selected = visible.slice(0, page.limit);
-      res.json({ projects: selected, nextCursor: visible.length > page.limit ? selected.at(-1)!.id : null } satisfies ProjectDiscoveryPage);
-      return;
-    }
-    if (req.actor.type === "board") {
-      const [listedProjects, boardReadDecision] = await Promise.all([
-        svc.list(companyId, { includeArchived }),
-        access.decide({
-          actor: req.actor,
-          action: "project:read",
-          resource: { type: "company", companyId },
-        }),
-      ]);
-      const bypassesProjectPrivacy =
-        boardReadDecision.reason === "allow_instance_admin" ||
-        boardReadDecision.reason === "allow_local_board";
-      if (boardReadDecision.allowed) {
-        const projectsNeedingPerProjectCheck = listedProjects.filter(
-          (project) =>
-            typeof project.id !== "string" ||
-            typeof project.companyId !== "string" ||
-            project.companyId !== companyId ||
-            (!bypassesProjectPrivacy && project.visibility !== "open"),
+    const view = req.query.view === "summary" ? "summary" : "full";
+    const timing = createProjectListTiming({ view });
+    await timing.run(async () => {
+      if (view === "summary") {
+        const page = projectDiscoverySchema.extend({ limit: z.coerce.number().int().min(1).max(50).default(50) }).parse({
+          limit: req.query.limit, cursor: req.query.cursor,
+        });
+        const candidateIds = await timing.time("candidates", () =>
+          access.projectDiscoveryCandidateIds(req.actor, companyId),
         );
-        if (projectsNeedingPerProjectCheck.length === 0) {
-          res.json(listedProjects);
-          return;
+        const visible: ProjectDiscoveryPage["projects"] = [];
+        let cursor = page.cursor;
+        while (visible.length <= page.limit) {
+          const batch = await timing.time("list", () =>
+            svc.listSummaries(companyId, { limit: 51, cursor, includeArchived, candidateIds }),
+          );
+          const allowed = await timing.time("filter", () =>
+            filterProjectsForActor(req, batch.map(project => ({ ...project, companyId }))),
+          );
+          visible.push(...allowed.map(({ companyId: _companyId, ...project }) => project));
+          if (batch.length < 51) break;
+          cursor = batch.at(-1)!.id;
         }
-        const allowedCheckedProjects = await filterProjectsForActor(req, projectsNeedingPerProjectCheck);
-        const allowedCheckedSet = new Set(allowedCheckedProjects);
-        const needsCheckSet = new Set(projectsNeedingPerProjectCheck);
-        res.json(
-          listedProjects.filter(
-            (project) => !needsCheckSet.has(project) || allowedCheckedSet.has(project),
-          ),
-        );
+        const selected = visible.slice(0, page.limit);
+        timing.setAttributes({ "paperclip.project_list.count": selected.length });
+        res.setHeader("Server-Timing", timing.header());
+        res.json({ projects: selected, nextCursor: visible.length > page.limit ? selected.at(-1)!.id : null } satisfies ProjectDiscoveryPage);
         return;
       }
-      res.json(await filterProjectsForActor(req, listedProjects));
-      return;
-    }
-    const [result, standardTrust] = await Promise.all([
-      svc.list(companyId, { includeArchived }),
-      isStandardTrustRequest(db, req, companyId),
-    ]);
-    const visible = await filterProjectsForActor(req, result);
-    res.json(
-      standardTrust
+      if (req.actor.type === "board") {
+        const [listedProjects, boardReadDecision] = await Promise.all([
+          timing.time("list", () => svc.list(companyId, { includeArchived })),
+          timing.time("decide", () =>
+            access.decide({
+              actor: req.actor,
+              action: "project:read",
+              resource: { type: "company", companyId },
+            }),
+          ),
+        ]);
+        const bypassesProjectPrivacy =
+          boardReadDecision.reason === "allow_local_board";
+        if (boardReadDecision.allowed) {
+          const projectsNeedingPerProjectCheck = listedProjects.filter(
+            (project) =>
+              typeof project.id !== "string" ||
+              typeof project.companyId !== "string" ||
+              project.companyId !== companyId ||
+              (!bypassesProjectPrivacy && project.visibility !== "open"),
+          );
+          if (projectsNeedingPerProjectCheck.length === 0) {
+            timing.setAttributes({ "paperclip.project_list.count": listedProjects.length });
+            res.setHeader("Server-Timing", timing.header());
+            res.json(listedProjects);
+            return;
+          }
+          const allowedCheckedProjects = await timing.time("filter", () =>
+            filterProjectsForActor(req, projectsNeedingPerProjectCheck),
+          );
+          const allowedCheckedSet = new Set(allowedCheckedProjects);
+          const needsCheckSet = new Set(projectsNeedingPerProjectCheck);
+          const filteredProjects = listedProjects.filter(
+            (project) => !needsCheckSet.has(project) || allowedCheckedSet.has(project),
+          );
+          timing.setAttributes({ "paperclip.project_list.count": filteredProjects.length });
+          res.setHeader("Server-Timing", timing.header());
+          res.json(filteredProjects);
+          return;
+        }
+        const filteredProjects = await timing.time("filter", () =>
+          filterProjectsForActor(req, listedProjects),
+        );
+        timing.setAttributes({ "paperclip.project_list.count": filteredProjects.length });
+        res.setHeader("Server-Timing", timing.header());
+        res.json(filteredProjects);
+        return;
+      }
+      const [result, standardTrust] = await Promise.all([
+        timing.time("list", () => svc.list(companyId, { includeArchived })),
+        timing.time("trust", () => isStandardTrustRequest(db, req, companyId)),
+      ]);
+      const visible = await timing.time("filter", () => filterProjectsForActor(req, result));
+      const payload = standardTrust
         ? visible
-        : visible.map((project) => ({ ...project, goalId: null, goalIds: [], goals: [] })),
-    );
+        : visible.map((project) => ({ ...project, goalId: null, goalIds: [], goals: [] }));
+      timing.setAttributes({ "paperclip.project_list.count": payload.length });
+      res.setHeader("Server-Timing", timing.header());
+      res.json(payload);
+    });
   });
 
   router.get("/projects/:id", async (req, res) => {
     const id = req.params.id as string;
-    const project = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
+    const timing =
+      projectReadTimingByRequest.get(req) ??
+      createProjectReadTiming({ lookupKind: isUuidLike(id) ? "uuid" : "slug" });
+    const sendServerTiming = () => {
+      if (!res.headersSent) {
+        res.setHeader("Server-Timing", timing.header());
+      }
+    };
+    const checkStandardTrust = (companyId: string) =>
+      req.actor.type === "agent"
+        ? timing.time("trust", () => isStandardTrustRequest(db, req, companyId))
+        : Promise.resolve(true);
+
+    const preloadedRow = resolvedProjectRowByRequest.get(req);
+    const canHydrateRow = typeof svc.hydrateRow === "function";
+    const canLoadRow = typeof svc.getRowById === "function";
+
+    if (preloadedRow && preloadedRow.id === id && canHydrateRow) {
+      const accessibleRow = await getAccessibleResource(req, res, preloadedRow, "Project not found");
+      if (!accessibleRow) return;
+      const [project, readAllowed, standardTrust] = await Promise.all([
+        timing.time(
+          "hydrate",
+          () => svc.hydrateRow(accessibleRow, { observeSubphase: timing.subphase }),
+          { "paperclip.project_read.preloaded_row": true, "paperclip.project_read.found": true },
+        ),
+        assertProjectReadAllowed(req, res, accessibleRow),
+        checkStandardTrust(accessibleRow.companyId),
+      ]);
+      if (!readAllowed) return;
+      sendServerTiming();
+      res.json(
+        standardTrust
+          ? project
+          : { ...project, goalId: null, goalIds: [], goals: [] },
+      );
+      return;
+    }
+
+    if (canLoadRow && canHydrateRow) {
+      const row = isUuidLike(id)
+        ? await timing.time("resolve", () => svc.getRowById(id), {
+            "paperclip.project_read.preloaded_row": false,
+          })
+        : null;
+      const accessibleRow = await getAccessibleResource(req, res, row, "Project not found");
+      if (!accessibleRow) return;
+      const alreadyVerified = verifiedReadableProjectByRequest.get(req);
+      const checkReadAllowed = () =>
+        alreadyVerified && alreadyVerified.id === accessibleRow.id && alreadyVerified.companyId === accessibleRow.companyId
+          ? Promise.resolve(true)
+          : timing.time("access", () => assertProjectReadAllowed(req, res, accessibleRow));
+      const [project, readAllowed, standardTrust] = await Promise.all([
+        timing.time(
+          "hydrate",
+          () => svc.hydrateRow(accessibleRow, { observeSubphase: timing.subphase }),
+          { "paperclip.project_read.preloaded_row": false, "paperclip.project_read.found": true },
+        ),
+        checkReadAllowed(),
+        checkStandardTrust(accessibleRow.companyId),
+      ]);
+      if (!readAllowed) return;
+      sendServerTiming();
+      res.json(
+        standardTrust
+          ? project
+          : { ...project, goalId: null, goalIds: [], goals: [] },
+      );
+      return;
+    }
+
+    const project = await getAccessibleResource(
+      req,
+      res,
+      timing.time("resolve", () => svc.getById(id)),
+      "Project not found",
+    );
     if (!project) return;
+    const alreadyVerified = verifiedReadableProjectByRequest.get(req);
     const [readAllowed, standardTrust] = await Promise.all([
-      assertProjectReadAllowed(req, res, project),
-      isStandardTrustRequest(db, req, project.companyId),
+      alreadyVerified && alreadyVerified.id === project.id && alreadyVerified.companyId === project.companyId
+        ? Promise.resolve(true)
+        : timing.time("access", () => assertProjectReadAllowed(req, res, project)),
+      checkStandardTrust(project.companyId),
     ]);
     if (!readAllowed) return;
+    sendServerTiming();
     res.json(
       standardTrust
         ? project
@@ -515,6 +766,178 @@ export function projectRoutes(db: Db) {
     if (!(await assertProjectReadAllowed(req, res, project))) return;
     const summary = await externalObjectsSvc.getProjectSummary(project.id);
     res.json(summary);
+  });
+
+  async function getProjectChatAccess(req: Request, res: Response) {
+    assertBoard(req);
+    const userId = req.actor.userId;
+    if (!userId) throw forbidden("User context required");
+    const project = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Project not found");
+    if (!project || !(await assertProjectReadAllowed(req, res, project))) return null;
+    return { project, userId };
+  }
+
+  async function resolveProjectChat(req: Request, res: Response) {
+    const chat = await getProjectChatAccess(req, res);
+    if (!chat) return null;
+    const resolved = await getConversationByAgentRefWithReadState(db, {
+      companyId: chat.project.companyId,
+      userId: chat.userId,
+      agentRef: req.params.agentRef as string,
+      readCondition: await issueReadSqlCondition(db, req.actor),
+      projectId: chat.project.id,
+    });
+    if (resolved.status === "ambiguous") throw conflict("Agent reference is ambiguous");
+    if (resolved.status === "not_found") throw notFound("Agent not found");
+    if (resolved.conversation && !resolved.readable) throw notFound("Agent not found");
+    return { ...chat, resolved };
+  }
+
+  router.get("/projects/:id/chats/:agentRef", async (req, res) => {
+    const chat = await resolveProjectChat(req, res);
+    if (chat) res.json(chat.resolved.conversation);
+  });
+
+  router.post("/projects/:id/chats/:agentRef", async (req, res) => {
+    const chat = await resolveProjectChat(req, res);
+    if (!chat) return;
+    const { project, userId, resolved } = chat;
+    const [agent] = await db.select({
+      id: agents.id, companyId: agents.companyId, visibility: agents.visibility,
+      privacyOwnerUserId: agents.privacyOwnerUserId, ownerTeamId: agents.ownerTeamId, createdByUserId: agents.createdByUserId,
+    }).from(agents).where(and(eq(agents.id, resolved.agent.id), eq(agents.companyId, project.companyId)));
+    if (!agent || !(await canActorReadPrivateAgent(db, req.actor, agent))) throw notFound("Agent not found");
+    if (resolved.conversation) {
+      res.json(resolved.conversation);
+      return;
+    }
+    if (project.archivedAt) throw conflict("This project is archived. Restore it to continue the chat.");
+    const issue = await issueService(db).create(project.companyId, {
+      title: `Chat with ${resolved.agent.name}`, generateConversationTitle: true, assigneeAgentId: agent.id,
+      conversationAgentId: agent.id, conversationUserId: userId, conversationProjectId: project.id, projectId: project.id,
+      conversationState: "waiting", status: "in_review", createdByUserId: userId,
+    });
+    await logActivity(db, { companyId: project.companyId, actorType: "user", actorId: userId,
+      action: "issue.conversation_opened", entityType: "issue", entityId: issue.id,
+      details: { agentId: agent.id, conversationProjectId: project.id } });
+    res.json((await withConversationReadState(db, project.companyId, userId, [issue]))[0]);
+  });
+
+  router.get("/projects/:id/chat-timeline", async (req, res) => {
+    const chat = await getProjectChatAccess(req, res);
+    if (!chat) return;
+    const query = projectChatTimelineQuerySchema.safeParse(req.query);
+    if (!query.success) throw badRequest("Invalid project chat timeline filters");
+    const cursor = query.data.cursor ? parseProjectChatCursor(query.data.cursor) : null;
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json(await listProjectChatTimeline(db, {
+      companyId: chat.project.companyId, projectId: chat.project.id, actor: req.actor, cursor, limit: query.data.limit,
+    }));
+  });
+
+  router.post("/projects/:id/chat-messages", validate(createProjectChatMessageSchema), async (req, res) => {
+    const chat = await getProjectChatAccess(req, res);
+    if (!chat) return;
+    res.status(201).json(await postProjectChatMessage(db, {
+      companyId: chat.project.companyId, projectId: chat.project.id, userId: chat.userId, ...req.body,
+    }));
+  });
+
+  router.get("/projects/:id/chat-tasks", async (req, res) => {
+    assertBoard(req);
+    if (!req.actor.userId) throw forbidden("User context required");
+    const id = req.params.id as string;
+    const project = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
+    if (!project) return;
+    if (!(await assertProjectReadAllowed(req, res, project))) return;
+    const query = z.object({
+      companyId: z.string().uuid().optional(),
+      cursor: z.string().max(1000).optional(),
+      limit: z.coerce.number().int().min(1).max(100).optional(),
+      q: z.string().max(200).optional(),
+    }).strict().safeParse(req.query);
+    if (!query.success) throw badRequest("Invalid project chat task filters");
+    if (query.data.companyId && query.data.companyId !== project.companyId) {
+      res.status(404).json({ error: "Project not found" });
+      return;
+    }
+    const cursor = query.data.cursor ? parseProjectChatCursor(query.data.cursor) : null;
+    const [readable, readableProject, linkedTaskIds] = await Promise.all([
+      issueReadSqlCondition(db, req.actor),
+      projectReadSqlCondition(db, req.actor),
+      listProjectChatLinkedTaskIds(db, { companyId: project.companyId, projectId: project.id, actor: req.actor }),
+    ]);
+    const limit = query.data.limit ?? 50;
+    const trimmedSearch = query.data.q?.trim() ?? "";
+    const escapedSearch = trimmedSearch.replace(/[\\%_]/g, "\\$&");
+    const searchCondition = trimmedSearch
+      ? sql`(${issues.title} ILIKE ${`%${escapedSearch}%`} ESCAPE '\\' OR coalesce(${issues.identifier}, '') ILIKE ${`%${escapedSearch}%`} ESCAPE '\\')`
+      : undefined;
+    const readRows = (condition: SQL | undefined, count: number) => db
+      .select({
+        issueId: issues.id,
+        identifier: issues.identifier,
+        title: issues.title,
+        status: issues.status,
+        assigneeAgentId: issues.assigneeAgentId,
+        projectId: issues.projectId,
+        projectName: projects.name,
+        createdAt: issues.createdAt,
+        updatedAt: issues.updatedAt,
+        updatedAtCursor: sql<string>`${issues.updatedAt}::text`,
+      })
+      .from(issues)
+      .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, issues.companyId), readableProject))
+      .where(and(
+        eq(issues.companyId, project.companyId),
+        linkedTaskIds.length
+          ? or(eq(issues.projectId, project.id), inUuidArray(issues.id, linkedTaskIds))
+          : eq(issues.projectId, project.id),
+        isNull(issues.conversationAgentId),
+        isNull(issues.hiddenAt),
+        readable,
+        searchCondition,
+        condition,
+      ))
+      .orderBy(desc(issues.updatedAt), desc(issues.id))
+      .limit(count);
+    const rows = await readRows(cursor
+      ? sql`(${issues.updatedAt}, ${issues.id}) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)`
+      : undefined, limit + 1);
+    const page = rows.slice(0, limit);
+    const last = page.at(-1);
+    // A task that waits for an answer is on the first page, however long ago it last changed.
+    if (!cursor && rows.length > limit) {
+      const listed = new Set(page.map((row) => row.issueId));
+      const asking = await readRows(taskAsksPersonCondition(project.companyId, req.actor.userId), ASKING_TASKS_LIMIT);
+      page.push(...asking.filter((row) => !listed.has(row.issueId)));
+    }
+    const taskIds = page.map((row) => row.issueId);
+    const groups = await loadTaskGroups(db, {
+      companyId: project.companyId,
+      taskIds,
+      viewerUserId: req.actor.userId,
+      readable,
+    });
+    const response: ProjectChatTaskPage = {
+      items: page.map(({ updatedAtCursor: _cursor, ...row }) => ({
+        id: row.issueId,
+        issueId: row.issueId,
+        identifier: row.identifier ?? null,
+        title: row.title,
+        status: row.status as ProjectChatTask["status"],
+        assigneeAgentId: row.assigneeAgentId ?? null,
+        otherProjectName: row.projectId === project.id ? null : row.projectName ?? null,
+        group: groups.get(row.issueId)?.group,
+        groupReason: groups.get(row.issueId)?.reason,
+        createdAt: row.createdAt.toISOString(),
+        updatedAt: row.updatedAt.toISOString(),
+      })),
+      nextCursor: rows.length > limit && last
+        ? Buffer.from(JSON.stringify({ at: last.updatedAtCursor, id: last.issueId })).toString("base64url")
+        : null,
+    };
+    res.json(response);
   });
 
   router.get("/companies/:companyId/project-environments", async (req, res) => {
@@ -537,7 +960,7 @@ export function projectRoutes(db: Db) {
       expectedStorageProviderPluginId?: string | null;
     };
 
-    const { workspace, repositoryIds, repositoryUrls, idempotencyKey, environmentId, expectedStorageProviderPluginId, gitAuthorizationGrantId, ...projectData } = req.body as CreateProjectPayload & { idempotencyKey?: string; repositoryUrls?: string[]; gitAuthorizationGrantId?: string };
+    const { workspace, repositoryIds, defaultRepositoryId, repositoryRefs, repositoryUrls, idempotencyKey, environmentId, expectedStorageProviderPluginId, gitAuthorizationGrantId, context, ...projectData } = req.body as CreateProjectPayload & { idempotencyKey?: string; defaultRepositoryId?: string; repositoryRefs?: Record<string, string>; repositoryUrls?: string[]; gitAuthorizationGrantId?: string; context?: ProjectContextInput };
     if (gitAuthorizationGrantId) {
       assertBoard(req);
       if (!req.actor.userId) throw forbidden("A signed-in user must authorize project GitHub access");
@@ -577,7 +1000,7 @@ export function projectRoutes(db: Db) {
     const urlRepositories = (repositoryUrls ?? []).map(normalizeProjectRepositoryUrl);
     const repositories = repositoryIds ? await selectedRepositories(req, companyId, repositoryIds) : null;
     const actor = getActorInfo(req);
-    const fingerprint = createHash("sha256").update(JSON.stringify({ projectData, workspace, repositoryIds, repositoryUrls, environmentId, expectedStorageProviderPluginId, ...(gitAuthorizationGrantId ? { gitAuthorizationGrantId } : {}) })).digest("hex");
+    const fingerprint = createHash("sha256").update(JSON.stringify({ projectData, workspace, repositoryIds, ...(defaultRepositoryId ? { defaultRepositoryId } : {}), ...(repositoryRefs ? { repositoryRefs } : {}), repositoryUrls, environmentId, expectedStorageProviderPluginId, ...(gitAuthorizationGrantId ? { gitAuthorizationGrantId } : {}), ...(context ? { context } : {}) })).digest("hex");
     const receiptKey = idempotencyKey ? `project:${companyId}:${actor.actorId}:${runContext?.issue.id ?? "board"}:${idempotencyKey}` : null;
     const result = await db.transaction(async (tx) => {
       if (receiptKey) {
@@ -611,12 +1034,12 @@ export function projectRoutes(db: Db) {
         const [prior] = await tx.select().from(activityLog).where(and(
           eq(activityLog.companyId, companyId), eq(activityLog.action, "project.created"),
           sql`${activityLog.details}->>'idempotencyKey' = ${receiptKey}`,
-        ));
+        )).limit(1);
         if (prior) {
           if (prior.details?.fingerprint !== fingerprint) throw conflict("Project idempotency key was used with different inputs");
           const project = await projectService(tx as unknown as Db).getById(prior.entityId);
           if (!project) throw conflict("Previously created project is no longer available");
-          return { project, publication: null, gitPublication: null, duplicate: true };
+          return { project, publication: null, gitPublication: null, contextActivityPublications: [] as ActivityPublication[], duplicate: true };
         }
       }
       if (receiptOnly) return null;
@@ -629,8 +1052,12 @@ export function projectRoutes(db: Db) {
         agentId: req.actor.type === "agent" ? req.actor.agentId : null,
         actor: req.actor,
       };
-      const project = repositories ? await service.createWithRepositories(companyId, projectData, repositories, environment) : await service.create(companyId, projectData, environment);
-      if (project.visibility === "private" && !project.ownerTeamId) await addActorAsPrivateProjectPrincipal(req, project, tx as unknown as Db);
+      const project = repositories && repositories.length > 0
+        ? await service.createWithRepositories(companyId, projectData, repositories, environment, { defaultRepositoryId, repositoryRefs })
+        : await service.create(companyId, projectData, environment);
+      if (project.visibility === "private" && (!project.ownerTeamId || req.actor.type === "agent")) {
+        await addActorAsPrivateProjectPrincipal(req, project, tx as unknown as Db);
+      }
       const attachedUrls = new Set((repositories ?? []).map(repo => repo.url.toLowerCase()));
       const registeredUrls: typeof urlRepositories = [];
       for (const repo of urlRepositories) {
@@ -646,7 +1073,23 @@ export function projectRoutes(db: Db) {
       );
       const gitPublication = gitAuthorizationGrantId ? await projectGitAuthorizationService(tx as unknown as Db)
         .setInTransaction(companyId, project.id, req.actor.userId!, gitAuthorizationGrantId) : null;
-      const hydrated = await service.getById(project.id);
+      const contextActivityPublications: ActivityPublication[] = [];
+      const contextSummary = context
+        ? await attachProjectContextInTransaction(tx as unknown as Db, {
+            companyId,
+            projectId: project.id,
+            actor: req.actor,
+            createdByUserId: actor.actorType === "user" ? actor.actorId : req.actor.onBehalfOfUserId ?? null,
+            createdByAgentId: actor.agentId ?? null,
+            actorInfo: actor,
+            postCommitActivityPublications: contextActivityPublications,
+            context,
+          })
+        : null;
+      const hydrated =
+        registeredUrls.length > 0 || createdWorkspace !== null || Boolean(gitAuthorizationGrantId)
+          ? await service.getById(project.id)
+          : project;
       const activity = await persistActivity(tx as unknown as Db, {
         companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId,
         runId: actor.runId, issueId: runContext?.issue.id,
@@ -659,14 +1102,18 @@ export function projectRoutes(db: Db) {
           ],
           workspaceId: createdWorkspace?.id ?? null,
           envKeys: project.env ? Object.keys(project.env).sort() : [],
+          ...(contextSummary ? { context: contextSummary } : {}),
           ...(receiptKey ? { idempotencyKey: receiptKey, fingerprint } : {}),
         },
       });
-      return { project: hydrated ?? project, publication: activity.publication, gitPublication, duplicate: false };
+      return { project: hydrated ?? project, publication: activity.publication, gitPublication, contextActivityPublications, duplicate: false };
     });
     if (!result) { res.status(204).end(); return; }
     if (result.publication) publishActivity(result.publication);
     if (result.gitPublication) publishActivity(result.gitPublication);
+    for (const publication of result.contextActivityPublications ?? []) {
+      publishActivity(publication);
+    }
     if (result.duplicate) { res.status(200).json(result.project); return; }
     const telemetryClient = getTelemetryClient();
     if (telemetryClient) {
@@ -731,6 +1178,10 @@ export function projectRoutes(db: Db) {
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), body.env, "env") : [];
     const ownerTeamChanged =
       body.ownerTeamId !== undefined && body.ownerTeamId !== (existing.ownerTeamId ?? null);
+    const nextVisibility = body.visibility ?? existing.visibility;
+    const becomingOpen = existing.visibility === "private" && nextVisibility === "open";
+    const settingOwnerTeamOnPrivateProject =
+      ownerTeamChanged && nextVisibility === "private" && typeof body.ownerTeamId === "string" && body.ownerTeamId.length > 0;
     const updateOpts =
       req.actor.type === "agent" || ownerTeamChanged
         ? {
@@ -738,15 +1189,83 @@ export function projectRoutes(db: Db) {
             ...(ownerTeamChanged ? { actor: req.actor } : {}),
           }
         : undefined;
-    const project = body.env === undefined
+    const actor = getActorInfo(req);
+    const needsTransaction = body.env !== undefined || becomingOpen || settingOwnerTeamOnPrivateProject;
+    const project = !needsTransaction
       ? (updateOpts ? await svc.update(id, body, updateOpts) : await svc.update(id, body))
       : await db.transaction(async (tx) => {
+        if (settingOwnerTeamOnPrivateProject) {
+          // Lock the team row FOR UPDATE before mutating the project or checking
+          // team membership (lock order: agents -> teams -> projects -> issues)
+          // so concurrent addTeamMember / trust-preset changes serialize cleanly.
+          await tx
+            .select({ id: teams.id })
+            .from(teams)
+            .where(and(eq(teams.companyId, existing.companyId), eq(teams.id, body.ownerTeamId as string)))
+            .for("update");
+        }
         const updated = updateOpts
           ? await projectService(tx as unknown as Db).update(id, body, updateOpts)
           : await projectService(tx as unknown as Db).update(id, body);
-        if (updated) await secretsSvc.syncEnvBindingsForTarget?.(
+        if (updated && body.env !== undefined) await secretsSvc.syncEnvBindingsForTarget?.(
           updated.companyId, { targetType: "project", targetId: updated.id }, updated.env, { db: tx },
         );
+        if (updated && becomingOpen) {
+          // Opening a private project only exposes tasks whose own visibility is
+          // open and that do not inherit a private ancestor task boundary.
+          const openedIssues = await tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(
+              and(
+                eq(issues.companyId, updated.companyId),
+                eq(issues.projectId, updated.id),
+                eq(issues.visibility, "open"),
+                isNull(issues.privacyRootIssueId),
+              ),
+            );
+          const affectedIssueIds = openedIssues.map((row) => row.id);
+          if (affectedIssueIds.length > 0) {
+            await autoUnassignLowTrustAssignees(
+              tx,
+              updated.companyId,
+              affectedIssueIds,
+              {
+                actorType: actor.actorType,
+                actorId: actor.actorId,
+                agentId: actor.agentId,
+                runId: actor.runId,
+                agentApiKeyId: actor.agentApiKeyId,
+                reason: "project_visibility_opened",
+              },
+            );
+          }
+        } else if (
+          updated &&
+          settingOwnerTeamOnPrivateProject &&
+          (await teamContainsStandardTrustAgents(tx, updated.companyId, [body.ownerTeamId as string]))
+        ) {
+          const affectedIssueIds = await findPrivateSubtreeIssueIdsForProjects(
+            tx,
+            updated.companyId,
+            [updated.id],
+          );
+          if (affectedIssueIds.length > 0) {
+            await autoUnassignLowTrustAssignees(
+              tx,
+              updated.companyId,
+              affectedIssueIds,
+              {
+                actorType: actor.actorType,
+                actorId: actor.actorId,
+                agentId: actor.agentId,
+                runId: actor.runId,
+                agentApiKeyId: actor.agentApiKeyId,
+                reason: "project_owner_team_standard_agents",
+              },
+            );
+          }
+        }
         return updated;
       });
     if (!project) {
@@ -754,7 +1273,6 @@ export function projectRoutes(db: Db) {
       return;
     }
 
-    const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: project.companyId,
       actorType: actor.actorType,
@@ -787,13 +1305,23 @@ export function projectRoutes(db: Db) {
   });
 
   router.post("/projects/:id/access-members", validate(addProjectAccessMemberSchema), async (req, res) => {
-    assertBoard(req);
+    assertBoardOrAgent(req);
     const id = req.params.id as string;
     const project = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
     if (!project || !(await assertProjectReadAllowed(req, res, project))) return;
-    if (!(await assertCanManageProjectPrivacy(req, res, project))) return;
     const subjectType = req.body.subjectType as "user" | "agent" | "team";
     const subjectId = req.body.subjectId as string;
+    if (req.actor.type === "agent") {
+      await assertAgentCanMutateProjects(req, project.companyId);
+      if (subjectType !== "agent") {
+        throw boardAccessRequired(req);
+      }
+      if (!(await isDirectSubordinateAgent(db, project.companyId, req.actor.agentId, subjectId))) {
+        res.status(403).json({ error: "Agents can only add subordinate agents they manage to a private project" });
+        return;
+      }
+    }
+    if (!(await assertCanManageProjectPrivacy(req, res, project, { allowSubordinateAgentDelegation: req.actor.type === "agent" }))) return;
     const subjectExists = subjectType === "agent"
       ? await db.select({ id: agents.id }).from(agents)
           .where(and(eq(agents.id, subjectId), eq(agents.companyId, project.companyId)))
@@ -823,18 +1351,28 @@ export function projectRoutes(db: Db) {
       });
     }
     const actor = getActorInfo(req);
-    const addingStandardTrustAgentToPrivateProject =
-      project.visibility === "private" &&
-      subjectType === "agent" &&
-      !(await isAgentPositivelyLowTrust(db, project.companyId, subjectId));
     await db.transaction(async (tx) => {
+      if (subjectType === "team") {
+        // Lock team row FOR UPDATE before inserting access member or checking
+        // team membership (lock order: agents -> teams -> projects -> issues)
+        // so concurrent addTeamMember / trust-preset changes serialize cleanly.
+        await tx
+          .select({ id: teams.id })
+          .from(teams)
+          .where(and(eq(teams.companyId, project.companyId), eq(teams.id, subjectId)))
+          .for("update");
+      }
       await ensureProjectAccessMember(tx as unknown as Db, {
         companyId: project.companyId,
         projectId: project.id,
         subjectType,
         subjectId,
       });
-      if (addingStandardTrustAgentToPrivateProject) {
+      const addingStandardTrustToPrivateProject =
+        project.visibility === "private" &&
+        ((subjectType === "agent" && !(await isAgentPositivelyLowTrust(tx, project.companyId, subjectId))) ||
+          (subjectType === "team" && (await teamContainsStandardTrustAgents(tx, project.companyId, [subjectId]))));
+      if (addingStandardTrustToPrivateProject) {
         const affectedIssueIds = await findPrivateSubtreeIssueIdsForProjects(
           tx,
           project.companyId,
@@ -851,7 +1389,10 @@ export function projectRoutes(db: Db) {
               agentId: actor.agentId,
               runId: actor.runId,
               agentApiKeyId: actor.agentApiKeyId,
-              reason: "project_access_member_added",
+              reason:
+                subjectType === "team"
+                  ? "project_access_team_standard_agents"
+                  : "project_access_member_added",
             },
           );
         }
@@ -1291,6 +1832,10 @@ export function projectRoutes(db: Db) {
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
     if (!(await assertProjectWorkspaceWriteAllowed(req, res, existing))) return;
+    await requireDeletionApproval(db, req.actor, async () => {
+      const workspace = (await svc.listWorkspaces(id)).find((candidate) => candidate.id === workspaceId);
+      return workspace ? { companyId: existing.companyId, kind: "project workspace", id: workspace.id, name: workspace.name } : null;
+    });
     const workspace = await svc.removeWorkspace(id, workspaceId);
     if (!workspace) {
       res.status(404).json({ error: "Project workspace not found" });
@@ -1315,12 +1860,352 @@ export function projectRoutes(db: Db) {
     res.json(workspace);
   });
 
+  async function handleProjectContextMultipartUpload(
+    req: Request,
+    res: Response,
+    companyId: string,
+    namespace: string,
+  ) {
+    if (!storage) {
+      res.status(503).json({ error: "File storage is not configured" });
+      return null;
+    }
+    let spoolLease: RecordUploadSpoolLease;
+    try {
+      spoolLease = attachmentUploadSpoolLimiter.acquire(
+        companyId,
+        req.header("x-paperclip-spool-lease"),
+      );
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 429) {
+        res.setHeader("Retry-After", "5");
+        res.status(429).json({ error: err.message, code: "upload_spool_busy" });
+        return null;
+      }
+      throw err;
+    }
+
+    let tempDir: string | null = null;
+    try {
+      tempDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-project-context-upload-"));
+      const upload = multer({
+        storage: createDiskSpoolMulterStorage(tempDir, spoolLease),
+        limits: { fileSize: MAX_ATTACHMENT_BYTES, files: 1 },
+      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          upload.single("file")(req, res, (err: unknown) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        });
+      } catch (err) {
+        if (err instanceof HttpError && err.status === 429) {
+          res.setHeader("Retry-After", "5");
+          res.status(429).json({ error: err.message, code: "upload_spool_busy" });
+          return null;
+        }
+        if (err instanceof multer.MulterError) {
+          if (err.code === "LIMIT_FILE_SIZE") {
+            res.status(422).json({
+              error: `File is larger than the ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} limit`,
+            });
+            return null;
+          }
+          res.status(400).json({ error: err.message });
+          return null;
+        }
+        throw err;
+      }
+
+      const file = (req as Request & { file?: SpooledUploadedFile }).file;
+      if (!file) {
+        res.status(400).json({ error: "Missing file field 'file'" });
+        return null;
+      }
+      const contentType = normalizeUploadAttachmentContentType({
+        contentType: file.mimetype,
+        originalFilename: file.originalname,
+        isAllowedContentType,
+        inferCommonExtensions: true,
+      });
+      if (!isAllowedContentType(contentType)) {
+        res.status(422).json({ error: `Unsupported file type: ${contentType || "unknown"}` });
+        return null;
+      }
+      if (file.size <= 0) {
+        res.status(422).json({ error: "File is empty" });
+        return null;
+      }
+
+      const actor = getActorInfo(req);
+      const stored = await storage.putFile({
+        companyId,
+        namespace,
+        originalFilename: file.originalname || null,
+        contentType,
+        body: createReadStream(file.path),
+        byteSize: file.size,
+        sha256: file.sha256!,
+        sourceFile: file.path,
+      });
+
+      const asset = await assetsSvc.create(companyId, {
+        provider: stored.provider,
+        objectKey: stored.objectKey,
+        contentType: stored.contentType,
+        byteSize: stored.byteSize,
+        sha256: stored.sha256,
+        originalFilename: stored.originalFilename,
+        createdByAgentId: actor.agentId,
+        createdByUserId: actor.actorType === "user" ? actor.actorId : req.actor.onBehalfOfUserId ?? null,
+      });
+
+      await logActivity(db, {
+        companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "asset.created",
+        entityType: "asset",
+        entityId: asset.id,
+        details: {
+          contentType: asset.contentType,
+          byteSize: asset.byteSize,
+        },
+      });
+
+      const relativePath =
+        typeof (req.body as Record<string, unknown> | undefined)?.relativePath === "string"
+          ? ((req.body as Record<string, unknown>).relativePath as string)
+          : null;
+
+      return { asset, relativePath };
+    } finally {
+      if (tempDir) {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      spoolLease.release();
+    }
+  }
+
+  router.post("/companies/:companyId/project-context/uploads", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    await assertAgentCanMutateProjects(req, companyId);
+    const uploaded = await handleProjectContextMultipartUpload(req, res, companyId, "assets/projects/drafts");
+    if (!uploaded) return;
+    const { asset } = uploaded;
+    res.status(201).json({
+      assetId: asset.id,
+      originalFilename: asset.originalFilename,
+      contentType: asset.contentType,
+      byteSize: asset.byteSize,
+      sha256: asset.sha256,
+      contentPath: `/api/assets/${asset.id}/content`,
+    });
+  });
+
+  router.get("/projects/:id/context", async (req, res) => {
+    const id = req.params.id as string;
+    const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
+    if (!existing) return;
+    if (!(await assertProjectReadAllowed(req, res, existing))) return;
+    const view = typeof req.query.view === "string" ? req.query.view : undefined;
+    if (view !== undefined && view !== "paged") {
+      res.status(400).json({ error: "view must be 'paged' when provided" });
+      return;
+    }
+    if (view === "paged") {
+      const limit =
+        typeof req.query.limit === "string" && /^\d+$/.test(req.query.limit)
+          ? Number.parseInt(req.query.limit, 10)
+          : 50;
+      const offset =
+        typeof req.query.offset === "string" && /^\d+$/.test(req.query.offset)
+          ? Number.parseInt(req.query.offset, 10)
+          : 0;
+      res.json(
+        await listProjectContextPage(db, existing.companyId, existing.id, req.actor, {
+          limit,
+          offset,
+        }),
+      );
+      return;
+    }
+    res.json(await listProjectContext(db, existing.companyId, existing.id, req.actor));
+  });
+
+  router.post("/projects/:id/context/files", async (req, res) => {
+    const id = req.params.id as string;
+    const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
+    if (!existing) return;
+    if (!(await assertProjectReadAllowed(req, res, existing))) return;
+    await assertAgentCanMutateProjects(req, existing.companyId);
+
+    const uploaded = await handleProjectContextMultipartUpload(
+      req,
+      res,
+      existing.companyId,
+      `assets/projects/${existing.id}`,
+    );
+    if (!uploaded) return;
+    const { asset, relativePath } = uploaded;
+    const actor = getActorInfo(req);
+    await db.transaction(async (tx) => {
+      await attachProjectContextInTransaction(tx as unknown as Db, {
+        companyId: existing.companyId,
+        projectId: existing.id,
+        actor: req.actor,
+        createdByUserId: actor.actorType === "user" ? actor.actorId : req.actor.onBehalfOfUserId ?? null,
+        createdByAgentId: actor.agentId ?? null,
+        context: {
+          fileUploads: [{ assetId: asset.id, relativePath, title: asset.originalFilename }],
+        },
+      });
+    });
+
+    await logActivity(db, {
+      companyId: existing.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      action: "project.context_added",
+      entityType: "project",
+      entityId: existing.id,
+      details: { kind: "file", assetId: asset.id },
+    });
+
+    const created = await getProjectContextFileByAssetId(db, existing.companyId, existing.id, asset.id);
+    if (!created) {
+      res.status(500).json({ error: "Failed to load uploaded project context file" });
+      return;
+    }
+    res.status(201).json(created);
+  });
+
+  router.post("/projects/:id/context/links", validate(projectContextInputSchema), async (req, res) => {
+    const id = req.params.id as string;
+    const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
+    if (!existing) return;
+    if (!(await assertProjectReadAllowed(req, res, existing))) return;
+    await assertAgentCanMutateProjects(req, existing.companyId);
+
+    const actor = getActorInfo(req);
+    const contextActivityPublications: ActivityPublication[] = [];
+    const summary = await db.transaction(async (tx) =>
+      attachProjectContextInTransaction(tx as unknown as Db, {
+        companyId: existing.companyId,
+        projectId: existing.id,
+        actor: req.actor,
+        createdByUserId: actor.actorType === "user" ? actor.actorId : req.actor.onBehalfOfUserId ?? null,
+        createdByAgentId: actor.agentId ?? null,
+        actorInfo: actor,
+        postCommitActivityPublications: contextActivityPublications,
+        context: req.body as ProjectContextInput,
+      }),
+    );
+    for (const publication of contextActivityPublications) {
+      publishActivity(publication);
+    }
+
+    await logActivity(db, {
+      companyId: existing.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      action: "project.context_added",
+      entityType: "project",
+      entityId: existing.id,
+      details: summary,
+    });
+
+    res.json(await listProjectContext(db, existing.companyId, existing.id, req.actor));
+  });
+
+  router.delete("/projects/:id/context/folders", async (req, res) => {
+    const id = req.params.id as string;
+    const rawFolder = typeof req.query.folder === "string" ? req.query.folder : "";
+    const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
+    if (!existing) return;
+    if (!(await assertProjectReadAllowed(req, res, existing))) return;
+    await assertAgentCanMutateProjects(req, existing.companyId);
+
+    await requireDeletionApproval(db, req.actor, async () => rawFolder.trim()
+      ? { companyId: existing.companyId, kind: "project folder", id: `${existing.id}/${rawFolder.trim()}`, name: rawFolder,
+        details: "The folder and all files in it are deleted. You cannot undo a delete." }
+      : null);
+    const removed = await removeProjectContextFolder(db, existing.companyId, existing.id, rawFolder);
+    if (!removed) {
+      res.status(400).json({ error: "Valid folder name is required" });
+      return;
+    }
+
+    const actor = getActorInfo(req);
+    await logActivity(db, {
+      companyId: existing.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      action: "project.context_removed",
+      entityType: "project",
+      entityId: existing.id,
+      details: { folder: removed.folder, deletedCount: removed.deletedCount },
+    });
+
+    res.json({ folder: removed.folder, removed: true, deletedCount: removed.deletedCount });
+  });
+
+  router.delete("/projects/:id/context/:itemId", async (req, res) => {
+    const id = req.params.id as string;
+    const itemId = req.params.itemId as string;
+    const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
+    if (!existing) return;
+    if (!(await assertProjectReadAllowed(req, res, existing))) return;
+    await assertAgentCanMutateProjects(req, existing.companyId);
+    if (!isUuidLike(itemId)) {
+      res.status(404).json({ error: "Project context item not found" });
+      return;
+    }
+
+    await requireDeletionApproval(db, req.actor, async () => {
+      const [item] = await db.select({ id: projectContextItems.id, title: projectContextItems.title }).from(projectContextItems).where(and(
+        eq(projectContextItems.companyId, existing.companyId), eq(projectContextItems.projectId, existing.id), eq(projectContextItems.id, itemId)));
+      return item ? { companyId: existing.companyId, kind: "project item", id: item.id, name: item.title } : null;
+    });
+    const deleted = await removeProjectContextItem(db, existing.companyId, existing.id, itemId);
+    if (!deleted) {
+      res.status(404).json({ error: "Project context item not found" });
+      return;
+    }
+
+    const actor = getActorInfo(req);
+    await logActivity(db, {
+      companyId: existing.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      action: "project.context_removed",
+      entityType: "project",
+      entityId: existing.id,
+      details: { itemId: deleted.id, kind: deleted.kind },
+    });
+
+    res.json({ id: deleted.id, removed: true });
+  });
+
   router.delete("/projects/:id", async (req, res) => {
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
     await assertAgentCanMutateProjects(req, existing.companyId);
+    const confirmationInteractionId = await requireDeletionApproval(db, req.actor, {
+      companyId: existing.companyId, kind: "project", id: existing.id, name: existing.name,
+      details: "The project and its settings are deleted. You cannot undo a delete; archiving a project can be undone.",
+    });
     const project = await svc.remove(id);
     if (!project) {
       res.status(404).json({ error: "Project not found" });
@@ -1336,6 +2221,7 @@ export function projectRoutes(db: Db) {
       action: "project.deleted",
       entityType: "project",
       entityId: project.id,
+      ...(confirmationInteractionId ? { runId: actor.runId, details: { confirmationInteractionId } } : {}),
     });
 
     res.json(project);

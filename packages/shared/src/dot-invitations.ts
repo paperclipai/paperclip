@@ -6,6 +6,9 @@ export interface DotBinding {
   status: string;
   connected: boolean;
   subscriptionVerified: boolean;
+  subscriptionExpired?: boolean;
+  subscriptionExpiresInMs?: number | null;
+  assignment?: { status: string; attentionRequired: boolean } | null;
   hasPendingChallenge: boolean;
   pairingExpiresAt: string | null;
   challengeExpiresAt: string | null;

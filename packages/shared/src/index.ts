@@ -1,4 +1,20 @@
 export {
+  ISSUE_TIMER_STATUSES,
+  type IssueTimerStatus,
+  type IssueTimer,
+} from "./types/issue-timer.js";
+export {
+  ISSUE_TIMER_LABEL_MAX_LENGTH,
+  ISSUE_TIMER_PROMPT_MAX_LENGTH,
+  ISSUE_TIMER_TIMEZONE_MAX_LENGTH,
+  ISSUE_TIMER_IDEMPOTENCY_KEY_MAX_LENGTH,
+  issueTimerStatusSchema,
+  createIssueTimerSchema,
+  updateIssueTimerSchema,
+  type CreateIssueTimerInput,
+  type UpdateIssueTimerInput,
+} from "./validators/issue-timer.js";
+export {
   COMPUTER_FILE_UPLOAD_CONTENT_ENCODINGS,
   DEFAULT_COMPUTER_FILE_UPLOAD_MAX_BYTES,
   type ComputerFileUploadContentEncoding,
@@ -15,6 +31,7 @@ export type { InboxMineSnapshot, InboxSourceError } from "./types/inbox-mine.js"
 export * from "./slack-app-manifest.js";
 export * from "./microsoft-teams-app-manifest.js";
 export * from "./routine-suggestions.js";
+export * from "./model-upgrades.js";
 export * from "./responsibility-automation.js";
 export * from "./standing-checks.js";
 export * from "./responsibility-bars.js";
@@ -604,7 +621,11 @@ export {
   SECRET_PROJECTION_CLASSES,
   CLASS3_STATIC_LEASE_ALLOWLIST,
   SECRET_SCOPES,
+  INSTANCE_STORAGE_PROVIDERS,
+  COMPANY_STORAGE_PROVIDERS,
   STORAGE_PROVIDERS,
+  COMPANY_STORAGE_BACKEND_STATUSES,
+  COMPANY_STORAGE_AZURE_AUTH_MODES,
   BILLING_TYPES,
   FINANCE_EVENT_KINDS,
   FINANCE_DIRECTIONS,
@@ -719,6 +740,8 @@ export {
   type IssueHarnessKind,
   type IssueCommentAuthorType,
   type IssueCommentMetadataRowType,
+  MINICHAT_CONTEXT_KINDS,
+  type MinichatContextKind,
   type IssueCommentPresentationKind,
   type IssueCommentPresentationTone,
   type IssueCommentPresentationDensity,
@@ -817,7 +840,11 @@ export {
   type SecretProjectionClass,
   type Class3StaticLeaseAllowlistKey,
   type SecretScope,
+  type InstanceStorageProvider,
+  type CompanyStorageProvider,
   type StorageProvider,
+  type CompanyStorageBackendStatus,
+  type CompanyStorageAzureAuthMode,
   type BillingType,
   type CostStatus,
   type FinanceEventKind,
@@ -1049,6 +1076,9 @@ export type {
   ClearAgentErrorResponse,
   AgentPermissions,
   AgentProjectAccess,
+  AgentVisibility,
+  AgentAccessSubjectType,
+  AgentAccessMember,
   AgentPublicIdentity,
   AgentInstructionsBundleMode,
   AgentInstructionsFileSummary,
@@ -1082,6 +1112,10 @@ export type {
   Project,
   ProjectAccessMember,
   ProjectAccessSubjectType,
+  ProjectContextArtifactSource,
+  ProjectContextItem,
+  ProjectContextItemKind,
+  ProjectContextUploadResponse,
   ProjectDiscoverySummary,
   ProjectDiscoveryPage,
   ProjectBudgetSummary,
@@ -1189,6 +1223,8 @@ export type {
   CompanyArtifactMediaKind,
   CompanyArtifactProjectSummary,
   CompanyArtifactSource,
+  CompanyArtifactPickerItem,
+  CompanyArtifactsPickerResponse,
   CompanyArtifactsResponse,
   CreateDocumentAnnotationCommentRequest,
   CreateDocumentAnnotationThreadRequest,
@@ -1303,6 +1339,8 @@ export type {
   IssueExecutionStagePrincipal,
   IssueExecutionDecision,
   IssueComment,
+  IssueCommentReferencedAttachment,
+  UndoIssueMessageResult,
   IssueRecentComments,
   IssueChatBootstrap,
   IssueChatBootstrapItem,
@@ -1313,6 +1351,8 @@ export type {
   IssueQueuedCommentSteeringDisposition,
   IssueCommentDerivedAuthorSource,
   IssueCommentMetadata,
+  MinichatContextParam,
+  MinichatPageContextPayload,
   IssueCommentMetadataSection,
   IssueCommentMetadataRow,
   IssueCommentMetadataTextRow,
@@ -1339,6 +1379,11 @@ export type {
   RequestConfirmationIssueAttachmentTarget,
   ConversationTaskHandoff,
   ConversationTaskHandoffPage,
+  ProjectChatTask,
+  ProjectChatTaskPage,
+  ProjectChatLane,
+  ProjectChatTimelineEntry,
+  ProjectChatTimelinePage,
   RequestConfirmationCustomTarget,
   RequestConfirmationTarget,
   RequestConfirmationPayload,
@@ -1440,6 +1485,7 @@ export type {
   ApprovalComment,
   BudgetAttemptBreakdown,
   BudgetPolicy,
+  AgentUnpricedUsage,
   BudgetPolicySummary,
   BudgetIncident,
   BudgetOverview,
@@ -1808,6 +1854,8 @@ export type {
   RoutineWebhookDelivery,
   RoutineRun,
   RoutineTriggerSecretMaterial,
+  RoutineAccessMemberSubjectType,
+  RoutineAccessMember,
   RoutineDetail,
   RoutineRunSummary,
   RoutineExecutionIssueOrigin,
@@ -2140,6 +2188,12 @@ export {
   agentPermissionsSchema,
   updateAgentPermissionsSchema,
   addAgentProjectAccessSchema,
+  agentVisibilitySchema,
+  agentAccessMemberInputSchema,
+  addAgentAccessMemberSchema,
+  setAgentAccessMembersSchema,
+  type AddAgentAccessMember,
+  type SetAgentAccessMembers,
   type CreateAgent,
   type BuiltInAgentProvision,
   type BuiltInAgentReset,
@@ -2158,12 +2212,20 @@ export {
   type TestAdapterEnvironment,
   type UpdateAgentPermissions,
   projectDiscoverySchema,
+  projectContextFileUploadSchema,
+  projectContextArtifactLinkSchema,
+  projectContextInputSchema,
   createProjectSchema,
   updateProjectSchema,
+  projectChatTimelineQuerySchema,
+  createProjectChatMessageSchema,
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
   updateProjectWorkspaceSchema,
   isProjectWorkspaceSourceConfigured,
+  type ProjectContextFileUploadInput,
+  type ProjectContextArtifactLinkInput,
+  type ProjectContextInput,
   type CreateProject,
   type UpdateProject,
   type AddProjectAccessMember,
@@ -2243,6 +2305,9 @@ export {
   issueCommentMetadataRowSchema,
   issueCommentMetadataSectionSchema,
   issueCommentMetadataSchema,
+  minichatContextKindSchema,
+  minichatContextParamSchema,
+  minichatPageContextSchema,
   addIssueCommentSchema,
   addIssueSwarmCommentSchema,
   sendChatMessageSchema,
@@ -2306,8 +2371,10 @@ export {
   companyArtifactGroupBySchema,
   companyArtifactGroupSchema,
   companyArtifactMediaKindSchema,
+  companyArtifactPickerItemSchema,
   companyArtifactSchema,
   companyArtifactSourceSchema,
+  companyArtifactsPickerResponseSchema,
   companyArtifactsQuerySchema,
   companyArtifactsResponseSchema,
   reconcileExecutionWorkspaceBranchSchema,
@@ -2585,6 +2652,7 @@ export {
   routineVariableSchema,
   runRoutineSchema,
   rotateRoutineTriggerSecretSchema,
+  addRoutineAccessMemberSchema,
   routineRevisionSnapshotRoutineV1Schema,
   routineRevisionSnapshotTriggerV1Schema,
   routineRevisionSnapshotV1Schema,
@@ -2645,6 +2713,7 @@ export {
   type UpdateRoutineTrigger,
   type RunRoutine,
   type RotateRoutineTriggerSecret,
+  type AddRoutineAccessMember,
   createCostEventSchema,
   createServiceCostEventSchema,
   createFinanceEventSchema,
@@ -2943,6 +3012,7 @@ export type {
   EnvironmentCapabilities,
   EnvironmentProviderCapability,
   EnvironmentSupportStatus,
+  PluginEnvironmentDriverCapability,
 } from "./environment-support.js";
 
 export type { AdapterRegistryEntry } from "./types/adapter-registry.js";
@@ -3132,6 +3202,7 @@ export { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "./retired
 
 export * from "./slack-tools.js";
 export * from "./microsoft-teams-tools.js";
+export * from "./telegram-tools.js";
 
 export { MEMORY_CONNECTOR_IDS, isMemoryConnectorId, type MemoryConnectorId } from "./memory-connectors.js";
 export * from "./connection-routing.js";
@@ -3207,7 +3278,7 @@ export {
   type AntigravityThinkingLevel,
 } from "./antigravity-models.js";
 export { ANTIGRAVITY_GENERATED_MODEL_CATALOG } from "./antigravity-models.generated.js";
-export { agentHarnessName, agentHarnessType, agentRuntimeSettingsHarness, agentRunner, isProviderApiPlacementAgent, isProviderApiRunnerProvider, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness, paperclipRunnerSupportsPlatform, supportsLinuxLibc, PAPERCLIP_RUNNER_MINIMUM_GLIBC_VERSION, type AgentRunnerChoice, type AgentRunner, type AgentRunnerAvailability, type ProviderApiRunnerProvider } from "./agent-runner.js";
+export { agentHarnessName, agentHarnessType, agentRuntimeSettingsHarness, agentRunner, isAwsAgentCoreRuntimeAgentConfig, isProviderApiPlacementAgent, isProviderApiRunnerProvider, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness, paperclipRunnerSupportsPlatform, supportsLinuxLibc, PAPERCLIP_RUNNER_MINIMUM_GLIBC_VERSION, type AgentRunnerChoice, type AgentRunner, type AgentRunnerAvailability, type ProviderApiRunnerProvider } from "./agent-runner.js";
 export { normalizeClaudeRunnerOptions, type AgentConfigurationWarning } from "./runner-configuration-warnings.js";
 export { EXTERNAL_AGENT_TOOL_GUIDANCE, DOT_AGENT_TOOL_GUIDANCE, GROK_BOT_AGENT_TOOL_GUIDANCE } from "./external-agent-guidance.js";
 
@@ -3233,6 +3304,7 @@ export {
 } from "./issue-creation-source.js";
 
 export * from "./grok-bot.js";
+export * from "./claude-duet.js";
 export * from "./agent-observability.js";
 export * from "./prompt-injection-prevention.js";
 
@@ -3271,6 +3343,18 @@ export { antigravitySwarmAvailable, antigravitySwarmWorkModeAllows, isAntigravit
 export * from "./cloud-inference.js";
 export * from "./onboarding-telemetry.js";
 export * from "./connection-error-telemetry.js";
+export {
+  TASK_MODEL_TIERS,
+  TASK_REASONING_EFFORTS,
+  taskModelOverrideFieldsSchema,
+  taskModelOverrideSchema,
+  resolveFrontierModel,
+  selectSupportedReasoningEffort,
+  type TaskModelTier,
+  type TaskReasoningEffort,
+  type TaskModelOverrideInput,
+  type FrontierModelResolution,
+} from "./task-model-override.js";
 export * from "./upstream-failure-codes.js";
 export * from "./headless/index.js";
 export * from "./unified-labels.js";
@@ -3284,6 +3368,8 @@ export * from "./types/coordination.js";
 export * from "./validators/coordination.js";
 export * from "./coordination-cel.js";
 export * from "./microsoft-foundry.js";
+export * from "./aws-agentcore.js";
+export * from "./storage-backends.js";
 export * from "./types/teams.js";
 export * from "./validators/teams.js";
 export {
@@ -3291,7 +3377,8 @@ export {
   type EnvironmentAccessMember,
   type EnvironmentAccessSubjectType,
 } from "./types/environment.js";
-export { PROJECT_ACCESS_SUBJECT_TYPES } from "./types/project.js";
+export { AGENT_VISIBILITIES, AGENT_ACCESS_SUBJECT_TYPES } from "./types/agent.js";
+export { PROJECT_ACCESS_SUBJECT_TYPES, PROJECT_CONTEXT_ITEM_KINDS } from "./types/project.js";
 export { ISSUE_ACCESS_SUBJECT_TYPES, ISSUE_ACCESS_GRANT_SOURCES } from "./types/issue.js";
 export {
   TOOL_CONNECTION_INSTALL_TARGET_TYPES,
@@ -3299,3 +3386,6 @@ export {
   CONNECTION_GRANT_MEMBER_SUBJECT_TYPES,
 } from "./types/tool-access.js";
 export { connectionGrantMemberSubjectTypeSchema } from "./validators/tool-access.js";
+
+export * from "./chat-coordination.js";
+export * from "./discord-tools.js";

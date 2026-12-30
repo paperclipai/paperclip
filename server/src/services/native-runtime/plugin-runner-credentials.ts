@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { copyBackCodexAuth } from "@paperclipai/adapter-codex-local/server";
@@ -42,6 +43,12 @@ export async function readPluginRunnerCodexAuthFile(home: string | undefined): P
   }
 }
 
+function unsupportedRoutingError(): Error {
+  return Object.assign(new Error("Plugin Runner does not support the selected provider routing"), {
+    code: "configuration_incomplete",
+  });
+}
+
 /** Transfer only the selected account. Provider configuration stays at the dedicated provider boundary. */
 export async function preparePluginRunnerCredentials(input: {
   provider: string;
@@ -62,8 +69,28 @@ export async function preparePluginRunnerCredentials(input: {
   const hasLegacyOpenRouterProxy = Boolean(legacyOpenRouterProxyUrl) && Boolean(legacyOpenRouterProxyToken);
   const hasCloudTrialOpenRouterProxy =
     input.provider === "opencode" && (hasGenericAiProxy || hasLegacyOpenRouterProxy);
-  if (!input.identity && !hasCloudTrialOpenRouterProxy) return github;
-  const accountIdentity = input.accountIdentity ?? input.identity ?? "cloud-trial";
+  const envBoundKeys: string[] =
+    input.provider === "cursor" || input.provider === "kimi" || input.provider === "pi"
+      ? [...new Set<string>(ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS[input.provider].flat())].filter(
+          (key) => Boolean(input.environment[key]),
+        )
+      : [];
+  const hasEnvBoundCredential = !input.identity && !hasCloudTrialOpenRouterProxy && envBoundKeys.length > 0;
+  if (!input.identity && !hasCloudTrialOpenRouterProxy && !hasEnvBoundCredential) return github;
+  const accountIdentity =
+    input.accountIdentity ??
+    input.identity ??
+    (hasCloudTrialOpenRouterProxy
+      ? "cloud-trial"
+      : `env:${input.provider}:${createHash("sha256")
+          .update(
+            `${input.provider}\0${envBoundKeys
+              .sort()
+              .map((key) => `${key}=${input.environment[key]}`)
+              .join("\n")}`,
+          )
+          .digest("hex")
+          .slice(0, 16)}`);
   if (input.provider === "codex") {
     const { hostAuthPath, authJson } = await readPluginRunnerCodexAuthFile(input.home);
     const parsed = JSON.parse(authJson);
@@ -77,7 +104,7 @@ export async function preparePluginRunnerCredentials(input: {
     };
   }
   if (input.provider === "grok" && !input.environment.XAI_API_KEY) {
-    if (input.environment.XAI_BASE_URL) throw new Error("Plugin Runner does not support the selected provider routing");
+    if (input.environment.XAI_BASE_URL) throw unsupportedRoutingError();
     if (!input.home) throw new Error("Plugin Runner selected credential home unavailable");
     const content = await readLocalAiCredentialFile(join(await realpath(input.home), "auth.json"));
     let usable = false;
@@ -91,16 +118,24 @@ export async function preparePluginRunnerCredentials(input: {
   }
   if (input.provider === "claude") {
     if (input.environment.ANTHROPIC_BASE_URL || input.environment.ANTHROPIC_AUTH_TOKEN) {
-      throw new Error("Plugin Runner does not support the selected provider routing");
+      throw unsupportedRoutingError();
     }
     const environment = Object.fromEntries(["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
       .flatMap(key => input.environment[key] ? [[key, input.environment[key]]] : []));
     return { ...github, accountIdentity, credential: environmentTaskCredentialSchema.parse({ type: "claude-env", environment }) };
   }
-  if (input.provider === "grok" || input.provider === "copilot" || input.provider === "opencode" || input.provider === "antigravity") {
+  if (
+    input.provider === "grok" ||
+    input.provider === "copilot" ||
+    input.provider === "opencode" ||
+    input.provider === "antigravity" ||
+    input.provider === "pi" ||
+    input.provider === "cursor" ||
+    input.provider === "kimi"
+  ) {
     const provider: PluginEnvironmentTaskCredentialProvider = input.provider;
     if (provider === "grok") {
-      if (input.environment.XAI_BASE_URL) throw new Error("Plugin Runner does not support the selected provider routing");
+      if (input.environment.XAI_BASE_URL) throw unsupportedRoutingError();
     }
     if (provider === "antigravity") {
       if (input.environment[ANTIGRAVITY_SIGN_IN_ENV]?.trim()) throw new Error("Plugin Runner selected credential unavailable");

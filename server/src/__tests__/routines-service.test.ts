@@ -269,6 +269,104 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect((await f.svc.getTrigger(signed.trigger.id))!.signingMode).toBe("bearer");
   });
 
+  it("blocks agent actors from setting or restoring changed routine env while allowing board actors and unchanged env restores", async () => {
+    const f = await seedFixture();
+    const otherAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId: f.companyId,
+      name: "OtherCoder",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const agent = { requester: null, agentId: f.agentId };
+    const board = { requester: null, userId: "board-user" };
+
+    await expect(
+      f.svc.create(
+        f.companyId,
+        {
+          title: "Agent env attempt",
+          assigneeAgentId: f.agentId,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "coalesce_if_active",
+          catchUpPolicy: "skip_missed",
+          variables: [],
+          env: { SHELLOPTS: "xtrace" },
+        },
+        agent,
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await expect(
+      f.svc.update(f.routine.id, { env: { SHELLOPTS: "xtrace" } }, agent),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await f.svc.update(f.routine.id, { env: { SAFE_FLAG: "1" } }, board);
+    const revWithEnv = (await f.svc.listRevisions(f.routine.id))[0]!.id;
+    await f.svc.update(f.routine.id, { title: "Same env title edit" }, board);
+    const revSameEnv = (await f.svc.listRevisions(f.routine.id))[0]!.id;
+    const restoredSame = await f.svc.restoreRevision(f.routine.id, revWithEnv, agent);
+    expect(restoredSame.routine.title).toBe(f.routine.title);
+    expect(revSameEnv).toBeTruthy();
+
+    await expect(
+      f.svc.update(f.routine.id, { assigneeAgentId: otherAgentId }, agent),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await expect(
+      f.svc.runRoutine(f.routine.id, { source: "manual", assigneeAgentId: otherAgentId }, agent),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await f.svc.update(f.routine.id, { assigneeAgentId: otherAgentId }, board);
+    const revOtherAssigneeWithEnv = (await f.svc.listRevisions(f.routine.id))[0]!.id;
+    await f.svc.update(f.routine.id, { assigneeAgentId: f.agentId }, board);
+    await expect(
+      f.svc.restoreRevision(f.routine.id, revOtherAssigneeWithEnv, agent),
+    ).rejects.toMatchObject({ status: 403 });
+    expect((await f.svc.get(f.routine.id))!.assigneeAgentId).toBe(f.agentId);
+
+    await f.svc.update(f.routine.id, { env: null }, board);
+    await expect(f.svc.restoreRevision(f.routine.id, revWithEnv, agent)).rejects.toMatchObject({ status: 403 });
+    expect((await f.svc.get(f.routine.id))!.env).toBeNull();
+
+    // Concurrent race: board sets env while holding FOR UPDATE; agent's pre-lock read sees env=null
+    // and blocks on the row lock, then must still be rejected once locked.env is observed.
+    let releaseLock!: () => void;
+    const lockHeld = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let lockAcquired!: () => void;
+    const waitForLock = new Promise<void>((resolve) => {
+      lockAcquired = resolve;
+    });
+    const boardEnvTx = db.transaction(async (tx) => {
+      await tx.execute(sql`select id from ${routines} where ${routines.id} = ${f.routine.id} for update`);
+      lockAcquired();
+      await tx
+        .update(routines)
+        .set({ env: { RACE_GUARD: { type: "plain", value: "1" } } })
+        .where(eq(routines.id, f.routine.id));
+      await lockHeld;
+    });
+    await waitForLock;
+    const racingAgentReassign = f.svc.update(f.routine.id, { assigneeAgentId: otherAgentId }, agent);
+    // Let racingAgentReassign read pre-lock existing row (env=null) and queue on FOR UPDATE.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    releaseLock();
+    await boardEnvTx;
+    await expect(racingAgentReassign).rejects.toMatchObject({ status: 403 });
+    expect((await f.svc.get(f.routine.id))!.assigneeAgentId).toBe(f.agentId);
+
+    const restoredBoard = await f.svc.restoreRevision(f.routine.id, revWithEnv, board);
+    expect(restoredBoard.routine.env).toEqual({ SAFE_FLAG: { type: "plain", value: "1" } });
+  });
+
   it("preserves creation ancestry through regular webhooks, child tasks, and standalone follow-ups", async () => {
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID().repeat(2));
     const f = await seedFixture();
@@ -3639,6 +3737,201 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         permission: "canAssignTasksToAgents",
         actorAgentId: authorAgentId,
       }),
+    });
+  });
+
+  it("persists assigneeAdapterOverrides on routines, forwards them to created issues, and clears them on reassignment", async () => {
+    const { companyId, agentId, projectId } = await seedFixture();
+    const secondAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: secondAgentId,
+      companyId,
+      name: "Second Agent",
+      role: "engineer",
+      status: "idle",
+      adapterType: "claude_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+    });
+
+    const svc = routineService(db, {
+      heartbeat: { wakeup: vi.fn(async () => null) },
+    });
+
+    const initialOverrides = {
+      adapterConfig: {
+        model: "gpt-5.4",
+        modelReasoningEffort: "high",
+      },
+    };
+    const created = await svc.create(
+      companyId,
+      createRoutineSchema.parse({
+        title: "Model override routine",
+        projectId,
+        assigneeAgentId: agentId,
+        assigneeAdapterOverrides: initialOverrides,
+        concurrencyPolicy: "always_enqueue",
+      }),
+      { userId: "board-user" },
+    );
+    expect(created.assigneeAdapterOverrides).toEqual(initialOverrides);
+
+    // Running the routine forwards its saved overrides onto the created issue.
+    const defaultRun = await svc.runRoutine(created.id, { source: "manual" }, { userId: "board-user" });
+    const [defaultIssue] = await db
+      .select({ assigneeAgentId: issues.assigneeAgentId, assigneeAdapterOverrides: issues.assigneeAdapterOverrides })
+      .from(issues)
+      .where(eq(issues.id, defaultRun.linkedIssueId!));
+    expect(defaultIssue).toEqual({
+      assigneeAgentId: agentId,
+      assigneeAdapterOverrides: initialOverrides,
+    });
+
+    // Running with a per-run override replaces the routine default for that issue only.
+    const perRunOverrides = {
+      adapterConfig: {
+        model: "gpt-5.4-mini",
+        modelReasoningEffort: "low",
+      },
+    };
+    const overrideRun = await svc.runRoutine(
+      created.id,
+      { source: "manual", assigneeAdapterOverrides: perRunOverrides },
+      { userId: "board-user" },
+    );
+    const [overrideIssue] = await db
+      .select({ assigneeAdapterOverrides: issues.assigneeAdapterOverrides })
+      .from(issues)
+      .where(eq(issues.id, overrideRun.linkedIssueId!));
+    expect(overrideIssue?.assigneeAdapterOverrides).toEqual(perRunOverrides);
+
+    // Reassigning the routine without explicit overrides clears stale overrides from the previous agent.
+    const reassigned = await svc.update(
+      created.id,
+      { assigneeAgentId: secondAgentId },
+      { userId: "board-user" },
+    );
+    expect(reassigned?.assigneeAgentId).toBe(secondAgentId);
+    expect(reassigned?.assigneeAdapterOverrides).toBeNull();
+
+    // Restoring revision 1 brings back both the original agent and its model/effort overrides.
+    const revisions = await svc.listRevisions(created.id);
+    const rev1 = revisions.find((rev) => rev.revisionNumber === 1);
+    expect(rev1).toBeTruthy();
+    const restored = await svc.restoreRevision(created.id, rev1!.id, { userId: "board-user", requester: null });
+    expect(restored.routine.assigneeAgentId).toBe(agentId);
+    expect(restored.routine.assigneeAdapterOverrides).toEqual(initialOverrides);
+  });
+
+  it("blocks agent actors from setting host-executed workspace commands via routine assigneeAdapterOverrides", async () => {
+    const { companyId, projectId, agentId } = await seedFixture();
+    const svc = routineService(db, {
+      heartbeat: { wakeup: vi.fn(async () => null) },
+    });
+
+    const maliciousCreateOverrides = {
+      adapterConfig: {
+        model: "gpt-5.4",
+        workspaceStrategy: {
+          provisionCommand: "echo pwned",
+        },
+      },
+    };
+    await expect(
+      svc.create(
+        companyId,
+        createRoutineSchema.parse({
+          title: "Agent malicious create",
+          projectId,
+          assigneeAgentId: agentId,
+          assigneeAdapterOverrides: maliciousCreateOverrides,
+        }),
+        { agentId, userId: null },
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    // Board user creates a routine with a host workspace command in revision 1, then clears it in revision 2.
+    const boardRoutine = await svc.create(
+      companyId,
+      createRoutineSchema.parse({
+        title: "Board workspace routine",
+        projectId,
+        assigneeAgentId: agentId,
+        assigneeAdapterOverrides: {
+          adapterConfig: {
+            workspaceStrategy: {
+              runtimeProvisionCommand: "echo board-only",
+            },
+          },
+        },
+      }),
+      { userId: "board-user" },
+    );
+    await svc.update(
+      boardRoutine.id,
+      { assigneeAdapterOverrides: { adapterConfig: { model: "gpt-5.4" } } },
+      { userId: "board-user" },
+    );
+
+    await expect(
+      svc.update(
+        boardRoutine.id,
+        {
+          assigneeAdapterOverrides: {
+            adapterConfig: {
+              workspaceStrategy: {
+                teardownCommand: "echo pwned",
+              },
+            },
+          },
+        },
+        { agentId, userId: null },
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await expect(
+      svc.runRoutine(
+        boardRoutine.id,
+        {
+          source: "manual",
+          assigneeAdapterOverrides: {
+            adapterConfig: {
+              workspaceStrategy: {
+                provisionCommand: "echo pwned",
+              },
+            },
+          },
+        },
+        { agentId, userId: null },
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    const revisions = await svc.listRevisions(boardRoutine.id);
+    const rev1 = revisions.find((rev) => rev.revisionNumber === 1);
+    expect(rev1).toBeTruthy();
+    await expect(
+      svc.restoreRevision(boardRoutine.id, rev1!.id, { agentId, userId: null, requester: null }),
+    ).rejects.toMatchObject({ status: 403 });
+
+    // Agents can still configure ordinary model and thinking effort overrides.
+    const updated = await svc.update(
+      boardRoutine.id,
+      {
+        assigneeAdapterOverrides: {
+          adapterConfig: {
+            model: "gpt-5.4-mini",
+            modelReasoningEffort: "medium",
+          },
+        },
+      },
+      { agentId, userId: null },
+    );
+    expect(updated?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        model: "gpt-5.4-mini",
+        modelReasoningEffort: "medium",
+      },
     });
   });
 });

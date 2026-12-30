@@ -12,11 +12,13 @@ import {
   createRecordColumnSchema,
   createRecordDatabaseSchema,
   createRecordViewSchema,
+  getRecordDatabaseFolderPermissionsQuerySchema,
   getRecordDatabaseQuerySchema,
   linkRecordIssueSchema,
   listCompanyRecordsQuerySchema,
   listRecordDatabasesQuerySchema,
   modifyRecordRelationsSchema,
+  putRecordDatabaseFolderPermissionsSchema,
   putRecordDatabasePermissionsSchema,
   putRecordDocumentBodySchema,
   queryCompanyRecordsSchema,
@@ -53,6 +55,7 @@ import {
   resolveRecordServiceActor,
 } from "../services/index.js";
 import { RecordRequirementBlockedError } from "../services/coordination/index.js";
+import { requireDeletionApproval } from "../services/agent-deletion-approval.js";
 import { sanitizeSvgBuffer } from "./assets.js";
 import { registerRecordExportRoutes } from "./records-export.js";
 import { registerRecordHistoryRoutes } from "./records-history.js";
@@ -214,7 +217,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     res.status(201).json(created);
   });
 
-  // Register BEFORE /:dbRef so "folders/rename" never matches /:dbRef
+  // Register BEFORE /:dbRef so "folders/rename" and "folders/permissions" never match /:dbRef
   router.post("/companies/:companyId/record-databases/folders/rename", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
@@ -234,6 +237,36 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       },
     );
     res.json(result);
+  });
+
+  router.get("/companies/:companyId/record-databases/folders/permissions", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const query = getRecordDatabaseFolderPermissionsQuerySchema.parse(req.query);
+    const actor = await resolveRecordActor(req, companyId);
+    res.json(await service.getFolderPermissions(companyId, query.prefix, actor));
+  });
+
+  router.put("/companies/:companyId/record-databases/folders/permissions", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const body = putRecordDatabaseFolderPermissionsSchema.parse(req.body);
+    const actor = await resolveRecordActor(req, companyId);
+    const updated = await service.putFolderPermissions(companyId, body, actor);
+    await logMutation(
+      req,
+      companyId,
+      "record_database_folder.permissions_updated",
+      "record_database_folder",
+      updated.prefix,
+      {
+        prefix: updated.prefix,
+        accessMode: updated.accessMode,
+        grantCount: updated.permissions.length,
+        managedDatabaseCount: updated.managedDatabaseCount,
+      },
+    );
+    res.json(updated);
   });
 
   router.get("/companies/:companyId/record-databases/:dbRef", async (req, res) => {
@@ -367,6 +400,10 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       const viewId = req.params.viewId as string;
       assertCompanyAccess(req, companyId);
       const actor = await resolveRecordActor(req, companyId);
+      await requireDeletionApproval(db, req.actor, async () => {
+        const view = (await service.listViews(companyId, dbRef, actor)).views.find((candidate) => candidate.id === viewId);
+        return view ? { companyId, kind: "database view", id: view.id, name: view.name, details: "The records stay. You cannot undo a delete." } : null;
+      });
       const deleted = await service.deleteView(companyId, dbRef, viewId, actor);
       await logMutation(req, companyId, "record_view.deleted", "record_view", deleted.id, {
         dbRef,

@@ -731,7 +731,7 @@ export function runnerGoalService(
     publishLiveEvent({
       companyId,
       type: "agent.session.goal.changed",
-      payload: current as unknown as Record<string, unknown>,
+      payload: { ...(current as unknown as Record<string, unknown>), goalStatusChanged: false },
     });
     return { requestId: request.requestId, status: "accepted", projection: current };
   }
@@ -816,6 +816,7 @@ export async function applyRunnerGoalPrpEvent(
     "turn.cancelled",
   ].includes(event.eventType)) return null;
   const payload = asRecord(event.payload) ?? {};
+  let goalStatusChanged = false;
   const changed = await db.transaction(async (tx) => {
     const [issue] = await tx.select().from(issues).where(and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).for("update");
     if (issue?.conversationAgentId) {
@@ -977,7 +978,8 @@ export async function applyRunnerGoalPrpEvent(
     }
     if (writesGoal) {
       update.goalJson = goal as unknown as Record<string, unknown> | null;
-      if (session.goalStatus !== (goal?.status ?? null)) await notifyExternalConversationSettlement(tx, binding);
+      goalStatusChanged = session.goalStatus !== (goal?.status ?? null);
+      if (goalStatusChanged) await notifyExternalConversationSettlement(tx, binding);
       update.goalStatus = goal?.status ?? null;
       // Blocked and limited goals remain resumable, but must not be picked up
       // by the automatic active-goal recovery sweep until a user resumes.
@@ -1004,7 +1006,7 @@ export async function applyRunnerGoalPrpEvent(
   publishLiveEvent({
     companyId: binding.companyId,
     type: "agent.session.goal.changed",
-    payload: current as unknown as Record<string, unknown>,
+    payload: { ...(current as unknown as Record<string, unknown>), goalStatusChanged },
   });
   return current;
 }
@@ -1054,7 +1056,7 @@ export async function failRunnerGoalAction(
     publishLiveEvent({
       companyId: binding.companyId,
       type: "agent.session.goal.changed",
-      payload: current as unknown as Record<string, unknown>,
+      payload: { ...(current as unknown as Record<string, unknown>), goalStatusChanged: false },
     });
   }
   return current;
@@ -1101,7 +1103,7 @@ export async function blockRunnerGoalRecovery(
     publishLiveEvent({
       companyId: binding.companyId,
       type: "agent.session.goal.changed",
-      payload: current as unknown as Record<string, unknown>,
+      payload: { ...(current as unknown as Record<string, unknown>), goalStatusChanged: true },
     });
   }
   return current;

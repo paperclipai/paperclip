@@ -3,12 +3,17 @@ import { companyAccessIsolation } from "./company-access-flow.js";
 import type { CompanyAccessFixture, CreatedIsolationTask, IsolationWorkspace } from "./company-access-contract.js";
 import type { JourneyContext, JourneyEvidence, TargetSession } from "./types.js";
 vi.mock("@playwright/test", () => ({ expect: Object.assign(
-  (locator: { visible: boolean; text?: string }) => ({
-    async toBeVisible() { expect(locator.visible).toBe(true); },
+  (locator: { visible: boolean; readyAfter?: number; text?: string }) => ({
+    async toBeVisible(options?: { timeout?: number }) {
+      expect(options?.timeout ?? 5000).toBeGreaterThanOrEqual(locator.readyAfter ?? 0);
+      expect(locator.visible).toBe(true);
+    },
     async toContainText(value: string) { expect(locator.text).toContain(value); },
   }), { poll: (read: () => Promise<unknown>) => ({ async toBe(value: unknown) { expect(await read()).toBe(value); } }) },
 ) }));
 function system(options: {
+  headingDelay?: number;
+  failTaskNavigation?: boolean;
   newPrimaryRun?: boolean;
   retryableHistorical?: boolean;
   changedHistorical?: boolean;
@@ -57,8 +62,12 @@ function system(options: {
     },
   }])) as unknown as { primary: JourneyContext["api"]; secondary: JourneyContext["api"] };
   let secondaryMenuReads = 0;
+  const headingDelay = options.headingDelay;
   const page = {
-    async goto(url: string) { current = new URL(url); }, url: () => current.href, async reload() {},
+    async goto(url: string) {
+      if (options.failTaskNavigation && url.includes("/issues/")) throw new Error("Private navigation error");
+      current = new URL(url);
+    }, url: () => current.href, async reload() {},
     async waitForURL(accept: (url: URL) => boolean) {
       if (options.failedArrival && current.origin === workspaces[options.failedArrival].origin) {
         throw new Error("Browser navigation error with private URL");
@@ -67,7 +76,7 @@ function system(options: {
     },
     getByRole(role: string, options: { name: string }) {
       const workspace = current.origin === primary.origin ? primary : secondary;
-      return { visible: role === "button" ? options.name === `Open ${workspace.displayName} organization switcher`
+      return { readyAfter: role === "heading" ? headingDelay : 0, visible: role === "button" ? options.name === `Open ${workspace.displayName} organization switcher`
         : [...tasks.values()].some(row => row.companyId === workspace.companyId && row.title === options.name), async click() { menu = true; } };
     },
     locator() { return { async all() {
@@ -103,6 +112,21 @@ function system(options: {
   return { context, evidence, session };
 }
 describe("isolation workspace switch diagnostics", () => {
+  it("waits for a cold task heading on entry and reload", async () => {
+    const f = system({ headingDelay: 8000 });
+    await companyAccessIsolation(f.context, f.session, "journey-123-abcd1234", f.evidence);
+    expect(f.evidence.checks).toContainEqual({ id: "workspace-data-scoped", passed: true });
+  });
+  it("distinguishes task navigation from a missing heading", async () => {
+    const f = system({ failTaskNavigation: true });
+    await expect(companyAccessIsolation(f.context, f.session, "journey-123-abcd1234", f.evidence))
+      .rejects.toMatchObject({ code: "isolation_secondary_switch_task_navigation_failed" });
+  });
+  it("fails closed if the secondary heading never renders", async () => {
+    const f = system({ headingDelay: Infinity });
+    await expect(companyAccessIsolation(f.context, f.session, "journey-123-abcd1234", f.evidence))
+      .rejects.toMatchObject({ code: "isolation_secondary_switch_task_heading_failed" });
+  });
   it("continues with the entry from the successful observation", async () => {
     const f = system({ secondaryEntry: "duplicate_on_rescan" });
     await companyAccessIsolation(f.context, f.session, "journey-123-abcd1234", f.evidence);

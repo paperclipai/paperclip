@@ -12,7 +12,9 @@ export function pinDocumentScrollToZero(
   doc: Document = document,
   win: Window = window,
 ): () => void {
-  const onScroll = () => {
+  const onScroll = (event: Event) => {
+    const { target } = event;
+    if (target instanceof Element && target !== doc.documentElement && target !== doc.body) return;
     if (doc.documentElement.scrollTop !== 0) {
       doc.documentElement.scrollTop = 0;
     }

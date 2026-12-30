@@ -1,5 +1,7 @@
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { isMacPlatform } from "@/lib/keyboardShortcuts";
+import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
+import type { ComposerSubmitKey } from "@/lib/composer-submit";
+import { commandKeyLabel, isMacPlatform } from "@/lib/keyboardShortcuts";
 
 interface ShortcutEntry {
   keys: string[];
@@ -14,8 +16,13 @@ interface ShortcutSection {
   shortcuts: ShortcutEntry[];
 }
 
-function buildSections(coordinatorDecisions: boolean): ShortcutSection[] {
-  const modKey = isMacPlatform() ? "⌘" : "Ctrl";
+/** Cmd+number needs macOS and the coordinator sidebar; the classic sidebar has no pinned items. */
+function hasSidebarNumberShortcuts(coordinatorWorkspace: boolean) {
+  return coordinatorWorkspace && isMacPlatform();
+}
+
+function buildSections(coordinatorDecisions: boolean, submitKey: ComposerSubmitKey): ShortcutSection[] {
+  const modKey = commandKeyLabel();
   const decisionsShortcuts: ShortcutEntry[] = coordinatorDecisions
     ? [
         { keys: ["j"], label: "Move down" },
@@ -41,6 +48,18 @@ function buildSections(coordinatorDecisions: boolean): ShortcutSection[] {
         { keys: ["y"], label: "Dismiss decision" },
       ];
   return [
+    {
+      title: "Writing messages",
+      shortcuts: submitKey === "mod-enter"
+        ? [
+            { keys: [modKey, "Enter"], label: "Send", combo: true },
+            { keys: ["Enter"], label: "New line" },
+          ]
+        : [
+            { keys: ["Enter"], label: "Send" },
+            { keys: ["Shift", "Enter"], label: "New line", combo: true },
+          ],
+    },
     {
       title: "Inbox",
       shortcuts: [
@@ -74,6 +93,9 @@ function buildSections(coordinatorDecisions: boolean): ShortcutSection[] {
       shortcuts: [
         { keys: ["/"], label: "Search current page or quick search" },
         { keys: ["c"], label: "New task" },
+        ...(hasSidebarNumberShortcuts(coordinatorDecisions)
+          ? [{ keys: ["⌘", "1–9"], label: "Open pinned agent, project or task", combo: true }]
+          : []),
         { keys: ["["], label: "Toggle sidebar" },
         { keys: ["]"], label: "Toggle panel" },
         { keys: ["?"], label: "Show keyboard shortcuts" },
@@ -95,7 +117,7 @@ export function KeyboardShortcutsCheatsheetContent({
 }: {
   coordinatorDecisions?: boolean;
 } = {}) {
-  const sections = buildSections(coordinatorDecisions);
+  const sections = buildSections(coordinatorDecisions, useComposerSubmitKey());
   return (
     <>
       <div className="max-h-(--sz-70vh) overflow-y-auto divide-y divide-border border-t border-border">
@@ -132,6 +154,7 @@ export function KeyboardShortcutsCheatsheetContent({
       <div className="border-t border-border px-5 py-3">
         <p className="text-xs text-muted-foreground">
           Press <KeyCap>Esc</KeyCap> to close &middot; Shortcuts are disabled in text fields
+          {hasSidebarNumberShortcuts(coordinatorDecisions) && ", except ⌘+1–9"}
         </p>
       </div>
     </>

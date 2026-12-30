@@ -2,6 +2,7 @@ import { useEffect, useMemo, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
+import type { CompanyUserProfile } from "@/lib/company-members";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
 import { invalidateInteractionRecordViews } from "../lib/attention-record-views";
@@ -30,6 +31,7 @@ interface AttentionInteractionResolverProps {
   agentMap?: Map<string, Agent>;
   currentUserId?: string | null;
   userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   footerSlot?: ReactNode;
   /** A ready-made panel row for the decision's artifact, first in the compact
    * card's context panel (PAP-775). */
@@ -37,7 +39,7 @@ interface AttentionInteractionResolverProps {
   /** The same decision is shown in another view (card + Review side panel):
    * share one Revise… draft between them (PAP-773). */
   shareReviseDraft?: boolean;
-  presentation?: "default" | "coordinator-decision";
+  presentation?: "default" | "coordinator-decision" | "task-question";
   /** The card's audience line already names who may answer (PAP-767). */
   audienceStated?: boolean;
   /** Called synchronously when a terminal resolution mutation starts, for optimistic UI. */
@@ -145,6 +147,7 @@ export function AttentionInteractionResolver({
   agentMap,
   currentUserId,
   userLabelMap,
+  userProfileMap,
   presentation,
   audienceStated,
   footerSlot,
@@ -316,6 +319,7 @@ export function AttentionInteractionResolver({
       agentMap={agentMap}
       currentUserId={currentUserId}
       userLabelMap={userLabelMap}
+      userProfileMap={userProfileMap}
       onAcceptInteraction={async (target, selectedClientKeys, selectedOptionIds, rememberAction) => {
         await confirmAction();
         await acceptMutation.mutateAsync({ interaction: target, selectedClientKeys, selectedOptionIds, rememberAction });

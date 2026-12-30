@@ -202,10 +202,6 @@ vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
   useStreamlinedUiEnabled: () => ({ enabled: true, loaded: true }),
 }));
 
-vi.mock("../hooks/useClassicTaskInterfaceEnabled", () => ({
-  useClassicTaskInterfaceEnabled: () => ({ enabled: false, loaded: true }),
-}));
-
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => ({ enabled: false, loaded: true, userId: "user-1" }),
 }));
@@ -988,5 +984,66 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     const desktopTextarea = container.querySelector<HTMLTextAreaElement>("#external-board-update");
     expect(desktopTextarea).not.toBeNull();
     expect(desktopTextarea?.value).toBe("Draft update before rotation");
+  });
+
+  it.each([
+    { label: "mobile", isMobile: true },
+    { label: "desktop", isMobile: false },
+  ])("renders only one working scroll-to-latest button above the composer on $label", async ({ isMobile }) => {
+    testState.isMobile = isMobile;
+    const origInnerHeight = window.innerHeight;
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 500 });
+    const scrollHeightSpy = vi.spyOn(document.documentElement, "scrollHeight", "get").mockReturnValue(2000);
+
+    try {
+      await act(async () => {
+        root.render(
+          <Harness initialEntry="/PAP/issues/PAP-6794">
+            <main id="main-content" style={{ overflowY: isMobile ? "visible" : "auto" }}>
+              <Routes>
+                <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+              </Routes>
+            </main>
+          </Harness>,
+        );
+      });
+      await flush();
+
+      const main = document.getElementById("main-content")!;
+      Object.defineProperty(main, "clientHeight", { configurable: true, value: 500 });
+      Object.defineProperty(main, "scrollHeight", { configurable: true, value: 2000 });
+      await act(async () => {
+        main.dispatchEvent(new Event("scroll"));
+        window.dispatchEvent(new Event("scroll"));
+      });
+      await flush();
+
+      const scroller = container.querySelector<HTMLElement>('[data-testid="task-chat-scroller"]');
+      expect(scroller).not.toBeNull();
+      Object.defineProperty(scroller!, "clientHeight", { configurable: true, value: 300 });
+      Object.defineProperty(scroller!, "scrollHeight", { configurable: true, value: 1400 });
+      scroller!.scrollTop = 0;
+      await act(async () => {
+        scroller!.dispatchEvent(new Event("scroll"));
+      });
+      await flush();
+
+      const scrollButtons = document.querySelectorAll<HTMLButtonElement>(
+        'button[aria-label="Scroll to latest"], button[aria-label="Scroll to bottom"]',
+      );
+      expect(scrollButtons).toHaveLength(1);
+      expect(scrollButtons[0]!.getAttribute("aria-label")).toBe("Scroll to latest");
+
+      const dock = container.querySelector('[data-testid="task-chat-composer-dock"]');
+      expect(dock?.querySelector('button[aria-label="Scroll to bottom"]')).toBeNull();
+
+      await act(async () => {
+        scrollButtons[0]!.click();
+      });
+      expect(scroller!.scrollTop).toBe(1400);
+    } finally {
+      scrollHeightSpy.mockRestore();
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: origInnerHeight });
+    }
   });
 });

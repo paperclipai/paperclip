@@ -4,6 +4,7 @@ import { describeError } from "../api/errors";
 import { useSelectedHeartbeatRun } from "../hooks/useSelectedHeartbeatRun";
 import { grokBotApi } from "@/api/grokBot";
 import { GROK_BOT_APPROVAL_GUIDANCE } from "@/components/GrokBotWorkSummary";
+import { DuetRunPickup } from "@/components/DuetRunPickup";
 import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
 import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
@@ -26,6 +27,7 @@ import { AgentCharacter } from "../components/AgentCharacter";
 import { characterStateForAgent } from "@paperclipai/shared";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useParams, useNavigate, useLocation, Link, Navigate, useBeforeUnload, type NavigateFunction } from "@/lib/router";
+import { MinichatTrigger } from "@/components/minichat/MinichatTrigger";
 import { useQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   agentsApi,
@@ -1164,6 +1166,30 @@ export function AgentDetail() {
             </Link>
           )}
         </AgentActionButtons>}
+        <MinichatTrigger
+          context={{
+            kind: "agent_config",
+            kindLabel: "Agent config",
+            entityTitle: agent.name,
+            entityId: agent.id,
+            pageUrl: `${location.pathname}${location.search}`,
+            defaultAgentId: agent.id,
+            defaultAgentReason: "This agent",
+            params: [
+              { label: "Agent", value: agent.name },
+              {
+                label: "Tab",
+                value: activeView === "run-detail" ? "Run detail" : agentDetailViewLabel(activeView),
+              },
+              {
+                label: "Adapter",
+                value: headerManagedHarness?.label ?? getAdapterDisplay(agentDisplayAdapterType(agent)).label,
+                mono: true,
+              },
+              { label: "Status", value: agent.status },
+            ],
+          }}
+        />
       </header>
       <AgentHistoryDialog agent={agent} companyId={resolvedCompanyId ?? undefined} open={historyOpen} onOpenChange={setHistoryOpen} />
       <AlertDialog open={pendingLeave !== null} onOpenChange={(open) => (open ? undefined : setPendingLeave(null))}>
@@ -1883,13 +1909,26 @@ export function ConfigurationTab({
   const lastAgentRef = useRef(agent);
 
   const catalogProvider = agent.adapterType === "paperclip_runner" ? String(agent.adapterConfig.provider ?? "codex") : undefined;
+  const isAwsAgentCoreRuntime =
+    catalogProvider === "aws_agentcore" &&
+    (agent.adapterConfig.agentCoreMode === "runtime" ||
+      (typeof agent.adapterConfig.runtimeArn === "string" &&
+        agent.adapterConfig.runtimeArn.trim().length > 0 &&
+        !(
+          typeof agent.adapterConfig.agentCoreProfileId === "string" &&
+          agent.adapterConfig.agentCoreProfileId.trim().length > 0
+        )));
   const { data: adapterModels } = useQuery({
     queryKey:
       companyId
         ? queryKeys.agents.adapterModels(companyId, agent.adapterType, null, catalogProvider)
         : ["agents", "none", "adapter-models", agent.adapterType],
     queryFn: () => agentsApi.adapterModels(companyId!, agent.adapterType, { provider: catalogProvider }),
-    enabled: Boolean(companyId) && content === "runtime" && !["openai_dot", "grok_bot", "muse", "azure_foundry"].includes(catalogProvider ?? ""),
+    enabled:
+      Boolean(companyId) &&
+      content === "runtime" &&
+      !isAwsAgentCoreRuntime &&
+      !["openai_dot", "grok_bot", "claude_duet", "muse", "azure_foundry"].includes(catalogProvider ?? ""),
   });
 
   const lowTrustSelected = getTrustPreset(agent.permissions) === "low_trust_review";
@@ -3824,7 +3863,9 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
           break-glass handlers as the task detail page. */}
       <RunWorkspaceRecoverySurface run={run} />
       <AiConnectionPoolRunDetails context={run.contextSnapshot} />
+      <DuetRunPickup activeRun={run} />
       {grokWork && <p className="text-sm text-muted-foreground">Runs in Grok Bot. Usage not reported. Stopping this session revokes Paperclip authority; remote execution may continue. This view contains Paperclip-reported activity. {isRunning ? GROK_BOT_APPROVAL_GUIDANCE : "Open the Grok Bot desktop app to inspect it."}</p>}
+      {run.driverKind === "claude_duet_mcp" && <p className="text-sm text-muted-foreground">Claude Duet doesn’t report usage or cost. Stop ends this run’s Paperclip access. Check <a className="underline" href="https://claude.ai/duet" target="_blank" rel="noopener noreferrer">Claude Duet</a> for active work or pending approvals.</p>}
       {/* Run summary card */}
       <div className="border border-border rounded-lg overflow-hidden">
         <div className="flex flex-col sm:flex-row">

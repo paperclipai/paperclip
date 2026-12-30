@@ -31,6 +31,7 @@ import {
 import { queryKeys } from "@/lib/queryKeys";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
+import { MinichatTrigger } from "@/components/minichat/MinichatTrigger";
 import { cn } from "@/lib/utils";
 import { DatabaseShareDialog } from "@/components/records/DatabaseShareDialog";
 import { ExportDatabaseDialog } from "@/components/records/ExportDatabaseDialog";
@@ -1094,6 +1095,30 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         />
 
         <div className="flex flex-wrap items-center gap-1">
+          <MinichatTrigger
+            context={{
+              kind: "database",
+              kindLabel: "Database",
+              entityTitle: database.name,
+              entityId: database.path,
+              pageUrl: `${location.pathname}${location.search}`,
+              params: [
+                { label: "Database", value: database.path, mono: true },
+                {
+                  label: "View",
+                  value: activeSavedView
+                    ? `${activeSavedView.name} (${currentLayout})`
+                    : currentLayout,
+                },
+                ...(filters.length > 0
+                  ? [{ label: "Active Filters", value: `${filters.length} active` }]
+                  : []),
+                ...(search.trim()
+                  ? [{ label: "Search", value: search.trim() }]
+                  : []),
+              ],
+            }}
+          />
           <RecordViewToolbarActions
             columns={activeColumns}
             search={search}

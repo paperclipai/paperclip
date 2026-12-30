@@ -5,7 +5,7 @@ import { Link } from "@/lib/router";
 import { cn, formatDate } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useNearViewport } from "./v1/ArtifactPrint";
-import { withArtifactThumbnailSize } from "./thumbnail-url";
+import { withArtifactThumbnailSize, withVideoThumbnailFragment } from "./thumbnail-url";
 
 interface ArtifactCardProps {
   artifact: CompanyArtifact;
@@ -119,12 +119,15 @@ function VideoPreview({ artifact }: { artifact: PreviewArtifact }) {
   return (
     <PreviewFrame frameRef={frameRef} className="bg-black">
       <video
-        src={videoNear ? artifact.contentPath : undefined}
-        preload="none"
+        src={videoNear ? withVideoThumbnailFragment(artifact.contentPath) : undefined}
+        preload={videoNear ? "metadata" : "none"}
         muted
         playsInline
         data-frame-ready={frameReady ? "true" : "false"}
-        className={cn("h-full w-full object-contain transition-opacity", frameReady ? "opacity-100" : "opacity-0")}
+        className={cn(
+          "h-full w-full object-contain transition-opacity duration-(--motion-duration-fast) ease-(--motion-ease-standard) motion-reduce:transition-none",
+          frameReady ? "opacity-100" : "opacity-0",
+        )}
         onLoadedMetadata={videoNear ? loadThumbnailFrame : undefined}
         onLoadedData={videoNear ? handleLoadedData : undefined}
         onSeeked={videoNear ? markFrameReady : undefined}
@@ -171,6 +174,10 @@ export function ArtifactPreview({ artifact }: { artifact: PreviewArtifact }) {
       return <TextPreview artifact={artifact} />;
     case "file":
       return <PlaceholderPreview label="File" />;
+    case "pull_request":
+      return <PlaceholderPreview label="Pull request" />;
+    case "preview":
+      return <PlaceholderPreview label="Preview" />;
     case "empty":
     default:
       return <PlaceholderPreview />;

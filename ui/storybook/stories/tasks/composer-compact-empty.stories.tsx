@@ -4,6 +4,7 @@ import { expect, userEvent, waitFor, within } from "storybook/test";
 import { ChevronLeft, Ellipsis } from "lucide-react";
 import type { Agent, IssueAttachment, IssueWorkMode, RunnerGoalCapability } from "@paperclipai/shared";
 import { MobileBottomNav } from "@/components/MobileBottomNav";
+import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
 import { TaskChatComposerDock } from "@/components/task-chat/TaskChatComposerDock";
 import { saveDraft, clearDraft } from "@/lib/composer-draft";
@@ -49,9 +50,10 @@ const goalCapability: RunnerGoalCapability = {
 interface CompactComposerStoryProps {
   mobile: boolean;
   initialDraft?: string;
+  conversationMode?: boolean;
 }
 
-function CompactComposerStory({ mobile, initialDraft }: CompactComposerStoryProps) {
+function CompactComposerStory({ mobile, initialDraft, conversationMode = false }: CompactComposerStoryProps) {
   const imageUrls = useRef<string[]>([]);
   const draftKey = initialDraft ? "storybook:compact-composer-draft" : undefined;
 
@@ -94,34 +96,37 @@ function CompactComposerStory({ mobile, initialDraft }: CompactComposerStoryProp
   const currentAgentName = assignees.find((item) => item.id === assignee)?.label ?? "Claude";
 
   const composer = (
-    <TaskChatComposer
-      onAdd={async (body, _reopen, reassignment) => {
-        const nextAssignee = reassignment?.assigneeAgentId
-          ? `agent:${reassignment.assigneeAgentId}`
-          : assignee;
-        if (nextAssignee !== assignee) setAssignee(nextAssignee);
-        const label = assignees.find((item) => item.id === nextAssignee)?.label ?? currentAgentName;
-        setSent((messages) => [...messages, { body, assignee: label }]);
-      }}
-      workMode={workMode}
-      onWorkModeChange={setWorkMode}
-      onAttachImage={attachFile}
-      enableReassign
-      reassignOptions={assignees}
-      agentMap={modelAgents}
-      modelAgents={modelAgents}
-      companyId="storybook"
-      currentAssigneeValue={assignee}
-      runnerGoalCapability={goalCapability}
-      onRunnerGoalCommand={async (command) => {
-        if (command.action === "create") {
-          setSent((messages) => [...messages, { body: `/goal ${command.objective}`, assignee: currentAgentName }]);
-        }
-      }}
-      mobile={mobile}
-      compactWhenEmpty
-      draftKey={draftKey}
-    />
+    <CoordinatorPresentation.Provider value={true}>
+      <TaskChatComposer
+        onAdd={async (body, _reopen, reassignment) => {
+          const nextAssignee = reassignment?.assigneeAgentId
+            ? `agent:${reassignment.assigneeAgentId}`
+            : assignee;
+          if (nextAssignee !== assignee) setAssignee(nextAssignee);
+          const label = assignees.find((item) => item.id === nextAssignee)?.label ?? currentAgentName;
+          setSent((messages) => [...messages, { body, assignee: label }]);
+        }}
+        workMode={workMode}
+        onWorkModeChange={conversationMode ? undefined : setWorkMode}
+        onAttachImage={attachFile}
+        conversationMode={conversationMode}
+        enableReassign={!conversationMode}
+        reassignOptions={assignees}
+        agentMap={modelAgents}
+        modelAgents={modelAgents}
+        companyId="storybook"
+        currentAssigneeValue={assignee}
+        runnerGoalCapability={conversationMode ? null : goalCapability}
+        onRunnerGoalCommand={conversationMode ? undefined : async (command) => {
+          if (command.action === "create") {
+            setSent((messages) => [...messages, { body: `/goal ${command.objective}`, assignee: currentAgentName }]);
+          }
+        }}
+        mobile={mobile}
+        compactWhenEmpty
+        draftKey={draftKey}
+      />
+    </CoordinatorPresentation.Provider>
   );
 
   if (mobile) {
@@ -287,5 +292,30 @@ export const WithTextAlreadyPresent: Story = {
       expect(canvasElement.querySelector('[data-composer-compact="true"]')).toBeNull();
     });
     await expect(page.getByTestId("task-chat-composer-send")).toBeVisible();
+  },
+};
+
+export const ChatMobileCompactEmpty: Story = {
+  name: "07 · Chat mobile compact empty",
+  args: { mobile: true, conversationMode: true },
+  globals: { viewport: { value: "mobile", isRotated: false } },
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    await expect(canvasElement.querySelector('[data-composer-compact="true"]')).toBeTruthy();
+    await expect(page.getByTestId("task-chat-composer-add")).toBeVisible();
+    await expect(page.getByTestId("task-chat-composer-model")).toBeVisible();
+    await expect(page.queryByTestId("task-chat-composer-send")).not.toBeInTheDocument();
+  },
+};
+
+export const ChatDesktopCompactEmpty: Story = {
+  name: "08 · Chat desktop compact empty",
+  args: { mobile: false, conversationMode: true },
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    await expect(canvasElement.querySelector('[data-composer-compact="true"]')).toBeTruthy();
+    await expect(page.getByTestId("task-chat-composer-add")).toBeVisible();
+    await expect(page.getByTestId("task-chat-composer-model")).toBeVisible();
+    await expect(page.queryByTestId("task-chat-composer-send")).not.toBeInTheDocument();
   },
 };

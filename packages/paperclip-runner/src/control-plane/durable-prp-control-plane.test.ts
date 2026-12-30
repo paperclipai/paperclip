@@ -1605,13 +1605,16 @@ it("does not dispatch after the authenticated owner changes during checkpoint pe
   try {
     await core.start();
     const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    await vi.waitFor(() => expect(core.checkProtocolIntegrityIfIdle()).toBe(true));
     sendSecure(client, semanticInputEvent());
     await vi.waitFor(() => expect(entered).toBe(true));
+    expect(core.checkProtocolIntegrityIfIdle()).toBe(false);
     owner = "replacement-owner"; release();
     const ack = await receiveSecure(client);
     expect(dispatch).not.toHaveBeenCalled();
     expect(ack!.kind).toBe("ack");
     expect(core.store.state.commands).toEqual([]);
+    expect(core.checkProtocolIntegrityIfIdle()).toBe(false);
     client.socket.destroy();
   } finally { release(); await core.stop(); rmSync(root, { recursive: true, force: true }); }
 });
@@ -2366,6 +2369,43 @@ it("commits credential updates before ACK and preserves replay identity", async 
     expect(core.store.state.committedEvents[0].deliveryCount).toBe(2);
     expect(core.store.state.committedEvents[0].logicalEffectCount).toBe(1);
     client.socket.destroy();
+  } finally {
+    release();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("probes the local integrity latch only with an idle authenticated owner", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-idle-integrity-"));
+  let release!: () => void;
+  const barrier = new Promise<void>(resolveCommit => { release = resolveCommit; });
+  const fault = new NativeSessionProtocolIntegrityError("source_event_replay_conflict");
+  const commits = vi.fn(async () => {
+    await barrier;
+    throw fault;
+  });
+  const onProtocolIntegrityError = vi.fn();
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity,
+    expectedRunnerVersion, expectedRunnerDigest, onCommittedEvent: commits, onProtocolIntegrityError });
+  const envelope = semanticInputEvent(1);
+  const event = envelope.payload as Record<string, unknown>;
+  event.sourceEventId = "idle-integrity-1";
+  event.eventType = "auth.credentials.updated";
+  event.payload = { schema: "paperclip.auth.credentials.updated.v1", provider: "codex",
+    bindingId: "harness-auth", revision: 1, detection: "credential_store" };
+  try {
+    expect(core.checkProtocolIntegrityIfIdle()).toBe(false);
+    await core.start();
+    const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    await vi.waitFor(() => expect(core.checkProtocolIntegrityIfIdle()).toBe(true));
+    sendSecure(client, envelope);
+    await vi.waitFor(() => expect(commits).toHaveBeenCalledOnce());
+    expect(core.checkProtocolIntegrityIfIdle()).toBe(false);
+    release();
+    await vi.waitFor(() => expect(onProtocolIntegrityError).toHaveBeenCalledWith(fault));
+    expect(() => core.checkProtocolIntegrityIfIdle()).toThrow(fault);
+    expect(core.store.state.commands).toHaveLength(0);
   } finally {
     release();
     await core.stop();
@@ -3802,6 +3842,51 @@ it.each([undefined, {}, {
     expect(launches).toHaveLength(1);
     for (const name of names) expect(launches[0]!.environment[name]).toBe(environment?.[name]);
     expect(launches[0]!.environment.AZURE_FOUNDRY_UNRELATED_SECRET).toBeUndefined();
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it.each([undefined, {}, {
+  AWS_AGENTCORE_ACCESS_KEY_ID: "explicit-aws-access-key",
+  AWS_AGENTCORE_SECRET_ACCESS_KEY: "explicit-aws-secret-key",
+  AWS_AGENTCORE_SESSION_TOKEN: "explicit-aws-session-token",
+  AWS_AGENTCORE_CREDENTIALS_EXPIRES_AT_UNIX: "1800000000",
+  AWS_AGENTCORE_CREDENTIALS_REFRESH_URL: "https://relay.example.test/api/mcp/foundry-run/11111111-1111-4111-8111-111111111111",
+  AWS_AGENTCORE_CREDENTIALS_REFRESH_BEARER: "explicit-aws-refresh-token",
+  AWS_AGENTCORE_ENDPOINT_OVERRIDE: "http://127.0.0.1:43129",
+  PAPERCLIP_AGENTCORE_MCP_URL: "https://relay.example.test/api/mcp/foundry-run/11111111-1111-4111-8111-111111111111",
+  PAPERCLIP_AGENTCORE_MCP_BEARER_TOKEN: "explicit-agentcore-mcp-token",
+  PAPERCLIP_ALLOW_LOOPBACK_AGENTCORE_ENDPOINT: "1",
+  AWS_AGENTCORE_UNRELATED_SECRET: "must-not-cross",
+}])("forwards only explicitly supplied AWS AgentCore launch bindings at the runner boundary (%j)", (environment: NodeJS.ProcessEnv | undefined) => {
+  const names = [
+    "AWS_AGENTCORE_ACCESS_KEY_ID",
+    "AWS_AGENTCORE_SECRET_ACCESS_KEY",
+    "AWS_AGENTCORE_SESSION_TOKEN",
+    "AWS_AGENTCORE_CREDENTIALS_EXPIRES_AT_UNIX",
+    "AWS_AGENTCORE_CREDENTIALS_REFRESH_URL",
+    "AWS_AGENTCORE_CREDENTIALS_REFRESH_BEARER",
+    "AWS_AGENTCORE_ENDPOINT_OVERRIDE",
+    "PAPERCLIP_AGENTCORE_MCP_URL",
+    "PAPERCLIP_AGENTCORE_MCP_BEARER_TOKEN",
+    "PAPERCLIP_ALLOW_LOOPBACK_AGENTCORE_ENDPOINT",
+  ] as const;
+  for (const name of names) vi.stubEnv(name, "ambient-must-not-cross");
+  const launches: RunnerProcessLaunchSpec[] = [];
+  try {
+    spawnRunner({
+      connection: { mode: "connect", connectUrl: "ws://127.0.0.1:43127" },
+      stateDirectory: "/tmp/paperclip-runner-test", identity, ticket: "bootstrap-ticket",
+      maxOutboxBytes: 256 * 1024, p0ReserveBytes: 64 * 1024,
+      runnerVersion: expectedRunnerVersion, runnerDigest: expectedRunnerDigest, environment,
+      processLauncher: spec => {
+        launches.push(spec);
+        return { child: { pid: 42, exitCode: null, signalCode: null, kill: () => true },
+          completion: Promise.resolve({ code: 0, signal: null, stdout: "", stderr: "" }) };
+      },
+    });
+    expect(launches).toHaveLength(1);
+    for (const name of names) expect(launches[0]!.environment[name]).toBe(environment?.[name]);
+    expect(launches[0]!.environment.AWS_AGENTCORE_UNRELATED_SECRET).toBeUndefined();
   } finally { vi.unstubAllEnvs(); }
 });
 

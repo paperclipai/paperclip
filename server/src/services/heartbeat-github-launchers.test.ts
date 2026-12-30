@@ -6,9 +6,47 @@ import { promisify } from "node:util";
 import { cleanupGitHubOperationLaunchers } from "@paperclipai/adapter-utils/execution-target";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { describe, expect, it, vi } from "vitest";
-import { prepareHeartbeatGitHubLaunchers } from "./heartbeat-github-launchers.js";
+import { prepareHeartbeatGitHubExecution, prepareHeartbeatGitHubLaunchers } from "./heartbeat-github-launchers.js";
 
 const target = { kind: "remote" as const, transport: "sandbox" as const, providerKey: "daytona", remoteCwd: "/workspace" };
+
+describe("heartbeat GitHub execution preparation", () => {
+  it.each([
+    { githubConfigured: false, networkAccess: true, networkMode: "enabled" },
+    { githubConfigured: true, networkAccess: false, networkMode: "disabled" },
+  ])("keeps Grok Bot sandbox startup independent of GitHub setup ($networkMode)", async ({ githubConfigured, networkAccess, networkMode }) => {
+    const execute = vi.fn(async () => { throw new Error("Git context probe unavailable"); });
+    const createBrokerToken = vi.fn(() => { throw new Error("unexpected GitHub credential mint"); });
+    const result = await prepareHeartbeatGitHubExecution({
+      native: true, grokBotController: true, githubConfigured, hostCredentials: false, networkAccess,
+      providerApiPlacement: false, agentId: "agent-a", runId: "grok-run", target: { ...target, runner: { execute } },
+      cwd: "/core/workspace", brokerUrl: "https://paperclip.test", createBrokerToken,
+      env: { GH_TOKEN: "ambient-token", PAPERCLIP_GIT_METADATA_ROOTS: '["/injected"]',
+        PAPERCLIP_RUNNER_NETWORK_ROOTS: '["/injected"]', PAPERCLIP_RUNNER_NETWORK_ACCESS: "enabled", TURN_ID: "chat-turn" },
+    }, async (_phase, work) => work());
+    expect(result).toMatchObject({ cleanupLocation: null, env: {
+      GH_TOKEN: "", PAPERCLIP_GITHUB_AUTH_MODE: "managed", PAPERCLIP_GITHUB_BROKER_TOKEN: "",
+      PAPERCLIP_GIT_METADATA_ROOTS: "[]", PAPERCLIP_RUNNER_NETWORK_ROOTS: "[]",
+      PAPERCLIP_RUNNER_NETWORK_ACCESS: networkMode, TURN_ID: "chat-turn",
+    } });
+    expect(execute).not.toHaveBeenCalled();
+    expect(createBrokerToken).not.toHaveBeenCalled();
+  });
+
+  it("still prepares Git context for other native agents on the same sandbox transport", async () => {
+    const execute = vi.fn(async () => ({
+      stdout: "\0PAPERCLIP_GIT_CONTEXT_V1\0PAPERCLIP_GIT_METADATA_ROOT\0/workspace/.git\0\0PAPERCLIP_GIT_CONTEXT_END\0",
+      stderr: "", exitCode: 0, signal: null, timedOut: false, pid: null, startedAt: new Date().toISOString(),
+    }));
+    const result = await prepareHeartbeatGitHubExecution({
+      native: true, grokBotController: false, githubConfigured: true, hostCredentials: false, networkAccess: true,
+      providerApiPlacement: false, agentId: "agent-a", runId: "native-run", target: { ...target, runner: { execute } },
+      cwd: "/core/workspace", env: {}, brokerUrl: "", createBrokerToken: () => "",
+    }, async (_phase, work) => work());
+    expect(execute).toHaveBeenCalledOnce();
+    expect(result.env.PAPERCLIP_GIT_METADATA_ROOTS).toBe('["/workspace/.git"]');
+  });
+});
 
 describe("heartbeat GitHub launcher lifetime", () => {
   it.each([true, false])("delegates task staging with configured GitHub: %s", async (githubConfigured) => {
