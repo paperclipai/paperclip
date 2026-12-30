@@ -70,6 +70,14 @@ export function resolveCompanyArchiveDeparture(params: {
   return { kind: "companies_list" };
 }
 
+export function isManualCompanySwitchSettled(params: {
+  selectionSource: CompanySelectionSource;
+  selectedCompanyId: string | null;
+  routeCompanyId: string;
+}): boolean {
+  return params.selectionSource === "manual" && params.selectedCompanyId === params.routeCompanyId;
+}
+
 export function shouldSyncCompanySelectionFromRoute(params: {
   selectionSource: CompanySelectionSource;
   selectedCompanyId: string | null;

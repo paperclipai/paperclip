@@ -65,6 +65,12 @@ describe("plugin host navigation", () => {
     expect(resolveHostNavigationHref("/pap/wiki", "PAP")).toBe("/pap/wiki");
   });
 
+  it("keeps a path that already names another company the viewer can open", () => {
+    expect(resolveHostNavigationHref("/RET/issues/RET-1?x=1", "PAP", ["PAP", "RET"])).toBe("/RET/issues/RET-1?x=1");
+    expect(resolveHostNavigationHref("/wiki", "PAP", ["PAP", "RET"])).toBe("/PAP/wiki");
+    expect(resolveHostNavigationHref("/RET/issues", "PAP", ["PAP"])).toBe("/PAP/RET/issues");
+  });
+
   it("rewrites legacy instance settings paths into the active company settings scope", () => {
     expect(resolveHostNavigationHref("/instance/settings/plugins", "PAP")).toBe(
       "/PAP/company/settings/instance/plugins",

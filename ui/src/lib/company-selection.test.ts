@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  isManualCompanySwitchSettled,
   resolveArchivedCompanyBounce,
   resolveCompanyArchiveDeparture,
   shouldSyncCompanySelectionFromRoute,
@@ -34,6 +35,17 @@ describe("shouldSyncCompanySelectionFromRoute", () => {
         routeCompanyId: "ret",
       }),
     ).toBe(true);
+  });
+});
+
+describe("isManualCompanySwitchSettled", () => {
+  it("settles a manual switch once the route shows the chosen company", () => {
+    expect(isManualCompanySwitchSettled({ selectionSource: "manual", selectedCompanyId: "pap", routeCompanyId: "pap" })).toBe(true);
+  });
+
+  it("does not settle a switch still on its way, or one the route made", () => {
+    expect(isManualCompanySwitchSettled({ selectionSource: "manual", selectedCompanyId: "pap", routeCompanyId: "ret" })).toBe(false);
+    expect(isManualCompanySwitchSettled({ selectionSource: "route_sync", selectedCompanyId: "pap", routeCompanyId: "pap" })).toBe(false);
   });
 });
 
