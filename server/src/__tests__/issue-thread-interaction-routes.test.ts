@@ -1103,6 +1103,28 @@ describe("issue thread interaction routes", () => {
     );
   });
 
+  it("rejects a misnamed answer field and leaves the question open", async () => {
+    const app = await createApp();
+
+    const res = await request(app)
+      .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions/interaction-2/respond")
+      .send({
+        answers: [
+          { questionId: "scope", optionIds: ["phase-1"], freeText: "Start after the backup" },
+        ],
+      });
+
+    expect(res.status).toBe(400);
+    expect(res.body.details).toEqual([
+      expect.objectContaining({
+        code: "unrecognized_keys",
+        keys: ["freeText"],
+        path: ["answers", 0],
+      }),
+    ]);
+    expect(mockInteractionService.answerQuestions).not.toHaveBeenCalled();
+  });
+
   it.each(["paperclip-id:chat-owner", "chat-owner", "paperclip-id:another-user"])("keeps chat response delivery limited to the exact owner: %s", async (userId) => {
     const issue = createIssue({ conversationAgentId: ASSIGNEE_AGENT_ID, conversationUserId: "paperclip-id:chat-owner" });
     mockIssueService.getById.mockResolvedValue(issue);
