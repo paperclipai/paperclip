@@ -17,7 +17,7 @@ export interface GrokBotSetupContentProps {
   created: boolean; loading?: boolean; busy?: boolean; error?: string; accessEnded?: boolean; awaitingVerification?: boolean;
   managers: Array<{ id: string; name: string }>;
   connection?: GrokConnection; pairing: DotPairing | null; approvalHref?: string;
-  onReplacePairing?: () => void;
+  onReplacePairing?: () => void; invalidPairingExpiry?: boolean;
   webhookUrl: string; webhookKey: string; editingCredentials?: boolean;
   onEditCredentials?: () => void;
   onDetails: (details: CreateGrokInvitation) => void;
@@ -62,7 +62,9 @@ export function GrokBotSetupContent(p: GrokBotSetupContentProps) {
           <p>Copy the connection instructions into your Bot’s chat. Add the custom MCP plugin and complete its browser authorization.</p>
           {p.connection?.resourceUrl && <AgentSetupPrompt prompt={buildGrokAccessPrompt(p.connection.resourceUrl, p.details.botName)} label="Copy connection instructions" title="Connect Paperclip access" description="Send these instructions to your Bot. The pairing code stays in your browser." />}
           {p.onReplacePairing && <div className="space-y-2">
-            <p>Use the code from the original tab. If you lost it or it expired, replace it here. This invalidates the previous code.</p>
+            {p.invalidPairingExpiry
+              ? <p role="alert">The new pairing code appears expired or has an invalid expiry time. Check your device clock, then replace the code.</p>
+              : <p>Use the code from the original tab. If you lost it or it expired, replace it here. This invalidates the previous code.</p>}
             <Button variant="outline" disabled={p.busy} onClick={p.onReplacePairing}>Replace pairing code</Button>
           </div>}
           {!binding?.connected && p.pairing && <div key={p.pairing.bindingId} className="space-y-2">

@@ -3,6 +3,7 @@ import { useEffect, useId, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { DotPairing } from "@paperclipai/shared";
 import { grokBotApi } from "@/api/grokBot";
+import { useAccountIdentity } from "@/api/companies-query";
 import { buildGrokAccessPrompt, buildGrokRoutinePrompt, GROK_BOT_REFRESH_TOOLS_PROMPT } from "@/lib/grok-bot-setup-prompt";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
 import { CopyText } from "./CopyText";
@@ -12,11 +13,18 @@ import { queryKeys } from "@/lib/queryKeys";
 import { useGrokRoutineVerification } from "@/hooks/useGrokRoutineVerification";
 
 /** Configuration writes update the authoritative binding, never an unsaved agent form. */
-export function GrokBotConnection({ companyId, agentId }: { companyId?: string; agentId?: string }) {
+export function GrokBotConnection(props: { companyId?: string; agentId?: string }) {
+  const account = useAccountIdentity();
+  return <GrokRuntimeSettings key={`${props.companyId}:${props.agentId}:${account.userId}`} {...props} account={account} />;
+}
+
+function GrokRuntimeSettings({ companyId, agentId, account }: {
+  companyId?: string; agentId?: string; account: ReturnType<typeof useAccountIdentity>;
+}) {
   const pairingCodeId = useId();
   const cache = useQueryClient();
-  const key = ["grok-binding", companyId, agentId];
-  const state = useQuery({ queryKey: key, enabled: !!companyId && !!agentId,
+  const key = ["grok-binding", companyId, agentId, account.userId];
+  const state = useQuery({ queryKey: key, enabled: account.current && !!companyId && !!agentId,
     queryFn: ({ signal }) => grokBotApi.connection(companyId!, agentId!, signal), refetchInterval: 5000 });
   const [pairing, setPairing] = useState<DotPairing | null>(null);
   const [replace, setReplace] = useState(false);
@@ -26,7 +34,7 @@ export function GrokBotConnection({ companyId, agentId }: { companyId?: string; 
   const [inspected, setInspected] = useState(false);
   const binding = state.data?.binding, routine = binding?.routine, exchange = routine?.lastExchange;
   const pairingPending = binding?.status === "pairing" && !binding.connected;
-  const canPair = state.isSuccess && state.data.enabled && state.data.canConfigureConnection && state.data.agentStatus !== "pending_approval";
+  const canPair = state.isFetchedAfterMount && state.isSuccess && state.data.enabled && state.data.canConfigureConnection && state.data.agentStatus !== "pending_approval";
   const accessEnded = binding && !binding.connected && binding.status !== "pairing";
   const refresh = async () => {
     await cache.invalidateQueries({ queryKey: key });
@@ -50,6 +58,8 @@ export function GrokBotConnection({ companyId, agentId }: { companyId?: string; 
     return () => window.clearTimeout(timer);
   }, [pairing]);
   if (!agentId) return <p className="text-sm text-muted-foreground">Save the Grok Bot agent before connecting it.</p>;
+  if (account.failed) return <p role="alert">Refresh to confirm your Paperclip account.</p>;
+  if (!account.current) return <p role="status">Checking your account…</p>;
   const busy = pair.isPending || configure.isPending || verify.busy || disconnect.isPending || recover.isPending || stop.isPending || retryDelivery.isPending;
   const error = state.error ?? pair.error ?? configure.error ?? verify.error ?? disconnect.error ?? recover.error ?? stop.error ?? retryDelivery.error;
   const recovering = state.data?.recoveryNeeded || routine?.recoveryNeeded;

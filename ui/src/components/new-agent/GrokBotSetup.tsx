@@ -15,15 +15,11 @@ interface Props {
   companyId: string; companyName: string; onBack: () => void; onClose: () => void;
 }
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 export function GrokBotSetup(props: Props) {
   const account = useAccountIdentity();
-  const cache = useQueryClient();
-  if (!account.current) return <div className="space-y-3 p-6">
-    <DialogTitle>Connect your Grok Bot</DialogTitle>
-    <DialogDescription>{account.failed ? "Couldn’t confirm your Paperclip account." : "Checking your account…"}</DialogDescription>
-    {account.failed && <Button onClick={() => void cache.invalidateQueries({ queryKey: queryKeys.auth.session })}>Try again</Button>}
-  </div>;
-  return <GrokInvitationForm key={`${props.companyId}:${account.userId}`} {...props} userId={account.userId} />;
+  return <GrokInvitationForm key={`${props.companyId}:${account.userId}`} {...props} account={account} />;
 }
 
 function canPair(connection?: GrokConnection) {
@@ -31,7 +27,7 @@ function canPair(connection?: GrokConnection) {
     && (!connection.binding || connection.binding.status === "pairing" && !connection.binding.connected);
 }
 
-function GrokInvitationForm({ companyId, companyName, userId, onBack, onClose }: Props & { userId: string | null }) {
+function GrokInvitationForm({ companyId, companyName, account, onBack, onClose }: Props & { account: ReturnType<typeof useAccountIdentity> }) {
   const cache = useQueryClient();
   const [invitation, setInvitation] = useState<GrokInvitation | null>(null);
   const [details, setDetails] = useState<CreateGrokInvitation>({ name: "", botName: "", role: "general", reportsTo: null });
@@ -42,11 +38,11 @@ function GrokInvitationForm({ companyId, companyName, userId, onBack, onClose }:
   const [editingCredentials, setEditingCredentials] = useState(false);
   const attemptedPairing = useRef(false);
   const restored = useRef(false);
-  const resume = useQuery({ queryKey: ["grok-invitation", companyId, userId],
-    queryFn: ({ signal }) => grokBotApi.resume(companyId, signal), enabled: !invitation, staleTime: 0 });
-  const managers = useQuery({ queryKey: queryKeys.agents.list(companyId), queryFn: () => agentsApi.list(companyId) });
+  const resume = useQuery({ queryKey: ["grok-invitation", companyId, account.userId],
+    queryFn: ({ signal }) => grokBotApi.resume(companyId, signal), enabled: account.current && !invitation, staleTime: 0 });
+  const managers = useQuery({ queryKey: queryKeys.agents.list(companyId), queryFn: () => agentsApi.list(companyId), enabled: account.current });
   useEffect(() => {
-    if (!resume.isFetchedAfterMount || !resume.isSuccess || restored.current) return;
+    if (!account.current || !resume.isFetchedAfterMount || !resume.isSuccess || restored.current) return;
     restored.current = true;
     if (resume.data) {
       setInvitation(resume.data);
@@ -54,23 +50,27 @@ function GrokInvitationForm({ companyId, companyName, userId, onBack, onClose }:
       const binding = resume.data.binding;
       setStep(binding?.connected ? binding.routine?.configured ? 3 : 2 : 1);
     }
-  }, [resume.isFetchedAfterMount, resume.isSuccess, resume.data]);
-  const key = ["grok-binding", companyId, invitation?.agent.id, userId];
+  }, [account.current, resume.isFetchedAfterMount, resume.isSuccess, resume.data]);
+  const key = ["grok-binding", companyId, invitation?.agent.id, account.userId];
   const connection = useQuery({ queryKey: key,
     queryFn: ({ signal }) => grokBotApi.connection(companyId, invitation!.agent.id, signal),
-    enabled: !!invitation, staleTime: 0, refetchInterval: 2500 });
+    enabled: account.current && !!invitation, staleTime: 0, refetchInterval: 2500 });
   const create = useMutation({ mutationFn: async () => {
     const value = await grokBotApi.create(companyId, details); setInvitation(value);
     await cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) }); return value;
   }, onSuccess: () => setStep(1) });
   const pair = useMutation({ mutationFn: async (replaceBindingId?: string) => {
-    setPairing(await grokBotApi.pair(companyId, invitation!.agent.id, replaceBindingId));
-  }, gcTime: 0, onSettled: async () => { await connection.refetch(); } });
-  const confirmed = connection.isFetchedAfterMount && connection.isSuccess ? connection.data : undefined;
+    const issued = await grokBotApi.pair(companyId, invitation!.agent.id, replaceBindingId);
+    const remaining = Date.parse(issued.expiresAt) - Date.now();
+    if (!(remaining > 0 && remaining <= MAX_TIMEOUT_MS)) return { invalidExpiryFor: issued.bindingId };
+    setPairing(issued);
+    return null;
+  }, gcTime: 0, onSettled: () => cache.invalidateQueries({ queryKey: key }) });
+  const confirmed = account.current && connection.isFetchedAfterMount ? connection.data : undefined;
   const binding = confirmed?.binding;
   const verify = useGrokRoutineVerification(companyId, invitation?.agent.id, binding, connection.refetch);
   const accessEnded = binding != null && !binding.connected && binding.status !== "pairing";
-  const allowed = canPair(confirmed);
+  const allowed = connection.isSuccess && canPair(confirmed);
   const pendingId = allowed ? binding?.id : undefined;
   const localCode = pairing && pairing.bindingId === pendingId ? pairing : null;
   useEffect(() => {
@@ -79,11 +79,10 @@ function GrokInvitationForm({ companyId, companyName, userId, onBack, onClose }:
     pair.mutate(undefined);
   }, [invitation, allowed, connection.isFetching, binding, pair.isPending, pair.mutate]);
   useEffect(() => {
-    if (!pairing || pair.isPending || !confirmed) return;
-    if (!localCode) {
-      setPairing(null);
-      return;
-    }
+    if (pairing && !localCode && confirmed && connection.isSuccess && !connection.isFetching && !pair.isPending) setPairing(null);
+  }, [pairing, localCode, confirmed, connection.isSuccess, connection.isFetching, pair.isPending]);
+  useEffect(() => {
+    if (!localCode || pair.isPending) return;
     let cancelled = false;
     const timer = window.setTimeout(async () => {
       const current = await connection.refetch();
@@ -92,9 +91,9 @@ function GrokInvitationForm({ companyId, companyName, userId, onBack, onClose }:
       if (current.isSuccess && canPair(current.data) && current.data.binding?.id === localCode.bindingId) {
         pair.mutate(localCode.bindingId);
       }
-    }, Math.max(0, Date.parse(localCode.expiresAt) - Date.now()));
+    }, Math.min(MAX_TIMEOUT_MS, Math.max(0, Date.parse(localCode.expiresAt) - Date.now())));
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [pairing, pair.isPending, confirmed, localCode, connection.refetch, pair.mutate]);
+  }, [localCode, pair.isPending, connection.refetch, pair.mutate]);
   const configure = useMutation({ mutationFn: async () => {
     await grokBotApi.configure(companyId, invitation!.agent.id, { bindingId: binding!.id, expectedRevision: binding?.routine?.revision ?? 0, botName: details.botName, webhookUrl, webhookKey });
     setWebhookUrl(""); setWebhookKey(""); setEditingCredentials(false); verify.reset(); await connection.refetch(); setStep(3);
@@ -111,12 +110,18 @@ function GrokInvitationForm({ companyId, companyName, userId, onBack, onClose }:
     else if (ready) onClose();
     else verify.verify();
   };
+  if (!account.current) return <div className="space-y-3 p-6">
+    <DialogTitle>Connect your Grok Bot</DialogTitle>
+    <DialogDescription>{account.failed ? "Couldn’t confirm your Paperclip account." : "Checking your account…"}</DialogDescription>
+    {account.failed && <Button onClick={() => void cache.invalidateQueries({ queryKey: queryKeys.auth.session })}>Try again</Button>}
+  </div>;
   return <GrokBotSetupContent step={step} companyName={companyName} details={details} created={!!invitation} accessEnded={accessEnded}
     awaitingVerification={verify.awaitingVerification}
     managers={(managers.data ?? []).filter(agent => agent.status !== "terminated" && agent.id !== invitation?.agent.id)}
     loading={!invitation && !resume.isFetchedAfterMount} busy={busy} error={error ? describeError(error).body : undefined} connection={confirmed}
     pairing={localCode && Date.parse(localCode.expiresAt) > Date.now() ? localCode : null}
-    onReplacePairing={pendingId && !localCode && !pair.isPending ? () => pair.mutate(pendingId) : undefined}
+    invalidPairingExpiry={!!pendingId && pair.data?.invalidExpiryFor === pendingId}
+    onReplacePairing={pendingId && !pairing && !pair.isPending ? () => pair.mutate(pendingId) : undefined}
     approvalHref={invitation?.approvalId && (confirmed?.agentStatus ?? invitation.agent.status) === "pending_approval" ? `/approvals/${invitation.approvalId}` : undefined}
     webhookUrl={webhookUrl} webhookKey={webhookKey} editingCredentials={editingCredentials} onEditCredentials={() => setEditingCredentials(true)} onDetails={setDetails} onCredentials={(url, key) => { setWebhookUrl(url); setWebhookKey(key); }}
     onBack={() => step === 0 ? onBack() : setStep((step - 1) as GrokSetupStep)}

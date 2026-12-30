@@ -31,6 +31,8 @@ Opening setup in another tab keeps the original code valid. If you closed
 the original tab or lost the code, select **Replace pairing code**. This
 invalidates the previous code. Only the tab that issued the current code
 can copy it or renew it automatically when it expires.
+If a new code already appears expired, setup pauses automatic renewal.
+Check your device clock, then select **Replace pairing code**.
 Grok plugins are account-wide, so connecting a Bot does not isolate credentials
 between Bots on that Grok account.
 
