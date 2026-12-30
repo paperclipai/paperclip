@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
-import { ChevronRight } from "lucide-react";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { IssueGroupHeader } from "@/components/IssueGroupHeader";
 import { routineColumns, type RoutineColumn } from "@/lib/routine-list-view";
 export type { RoutineColumn } from "@/lib/routine-list-view";
 
@@ -68,41 +67,54 @@ export function RoutineTable({
 }
 
 export function RoutineTableGroup({
+  groupKey,
   label,
   count,
   open,
   onOpenChange,
+  actions,
   children,
 }: {
+  groupKey: string;
   label: string | null;
   count: number;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** Group menu shown after the count. */
+  actions?: ReactNode;
   children: ReactNode;
 }) {
   if (!label) {
     return <div role="rowgroup">{children}</div>;
   }
   return (
-    <Collapsible open={open} onOpenChange={onOpenChange} asChild>
-      <div role="rowgroup" aria-label={label} className="border-b border-border last:border-b-0">
-        <div role="row" className="bg-muted/30">
-          <div role="cell" className="px-3 py-2">
-            <div className="sticky left-3 inline-flex items-center gap-2">
-              <CollapsibleTrigger className="flex items-center gap-1.5 text-left">
-                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform [[data-state=open]>&]:rotate-90" />
-                <span data-routine-section-label className="text-sm font-medium">
-                  {label}
-                </span>
-              </CollapsibleTrigger>
-              <span className="text-xs text-muted-foreground">
-                {count}
+    <div role="rowgroup" aria-label={label} data-routine-group={groupKey} className="scroll-mt-16 md:scroll-mt-0">
+      <div role="row">
+        <div role="cell">
+          <IssueGroupHeader
+            label={label}
+            collapsible
+            collapsed={!open}
+            onToggle={() => onOpenChange(!open)}
+            // Stays in view while the table scrolls sideways.
+            className="sticky left-0 mt-4 w-fit max-w-xs gap-2 pl-3 sm:max-w-xl"
+            trailing={
+              <span className="flex h-6 items-center gap-1">
+                <span className="count-badge text-xs text-muted-foreground">{count}</span>
+                {actions}
               </span>
-            </div>
+            }
+          />
+        </div>
+      </div>
+      {open ? children : null}
+      {open && count === 0 ? (
+        <div role="row">
+          <div role="cell" className="sticky left-0 w-fit py-2 pl-9 text-sm text-muted-foreground">
+            No routines
           </div>
         </div>
-        <CollapsibleContent>{children}</CollapsibleContent>
-      </div>
-    </Collapsible>
+      ) : null}
+    </div>
   );
 }

@@ -1,4 +1,4 @@
-import type { LiveEvent, LiveEventType } from "@paperclipai/shared";
+import type { LiveEventType } from "@paperclipai/shared";
 
 /**
  * High-frequency run streaming telemetry events that cannot change company
@@ -19,12 +19,22 @@ export const ATTENTION_NEUTRAL_LIVE_EVENT_TYPES: ReadonlySet<LiveEventType> = ne
   "heartbeat.run.tool_progress",
 ]);
 
+const ATTENTION_NEUTRAL_ACTIVITY_ACTIONS: ReadonlySet<unknown> = new Set([
+  "tool_gateway.call_allowed",
+  "tool_gateway.call_completed",
+  "tool_gateway.discovery",
+  "tool_gateway.session_created",
+]);
+
 export function shouldInvalidateAttentionSummaryForLiveEvent(
-  event: Pick<LiveEvent, "type"> | { type?: string | null } | null | undefined,
+  event: { type?: string | null; payload?: unknown } | null | undefined,
 ): boolean {
   const eventType = event?.type;
   if (typeof eventType !== "string" || eventType.length === 0) {
     return true;
+  }
+  if (eventType === "activity.logged" && isPlainRow(event?.payload)) {
+    return !ATTENTION_NEUTRAL_ACTIVITY_ACTIONS.has(event.payload.action);
   }
   return !ATTENTION_NEUTRAL_LIVE_EVENT_TYPES.has(eventType as LiveEventType);
 }
@@ -87,6 +97,9 @@ const ATTENTION_NEUTRAL_HEARTBEAT_RUN_COLUMNS: ReadonlySet<string> = new Set([
   "runnerProfileJson",
   "nativePhase",
   "nativePhaseUpdatedAt",
+  "sessionIdBefore",
+  "sessionIdAfter",
+  "executionStatusDeliveryId",
 ]);
 
 const ATTENTION_NEUTRAL_AGENT_COLUMNS: ReadonlySet<string> = new Set(["lifecycleOperation", "lifecycleError"]);
@@ -97,12 +110,25 @@ function changesColumnOutside(set: unknown, neutralColumns: ReadonlySet<string>)
   return columns.length === 0 || columns.some((column) => !neutralColumns.has(column));
 }
 
+const attentionNeutralRunUpdates = new WeakSet<object>();
+
+export function attentionNeutralRunUpdate<T extends object>(set: T): T {
+  attentionNeutralRunUpdates.add(set);
+  return set;
+}
+
 export function shouldInvalidateAttentionSummaryForHeartbeatRunUpdate(set: unknown): boolean {
+  if (typeof set === "object" && set !== null && attentionNeutralRunUpdates.has(set)) return false;
   return changesColumnOutside(set, ATTENTION_NEUTRAL_HEARTBEAT_RUN_COLUMNS);
 }
 
 export function shouldInvalidateAttentionSummaryForAgentUpdate(set: unknown): boolean {
   return changesColumnOutside(set, ATTENTION_NEUTRAL_AGENT_COLUMNS);
+}
+
+export function shouldInvalidateAttentionSummaryForWakeupUpdate(set: unknown): boolean {
+  if (!isPlainRow(set) || set.updatedAt === undefined) return true;
+  return Object.keys(set).some((column) => column !== "updatedAt" && set[column] !== undefined);
 }
 
 const CLEAR_CAUSE_NAME = /^[A-Za-z0-9_.-]{1,60}$/;

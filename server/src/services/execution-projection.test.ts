@@ -43,6 +43,17 @@ const project = (
 ) => projectExecution(r, c, pending, undefined, now);
 
 describe("execution truth projection", () => {
+  it("distinguishes a reported Muse review hold from an ordinary wait and preserves Stop", () => {
+    const decision = (held: boolean, r = run()) =>
+      projectExecution(r, undefined, [], undefined, now, { provider: "muse", offeredAt: now, held });
+    expect(decision(false)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", cause: null });
+    expect(decision(true)).toMatchObject({
+      phase: "waiting_for_provider", cause: "muse_offer_held", label: "Muse paused for review",
+      canStop: true, nextAction: expect.stringContaining("Stop in Paperclip"),
+    });
+    expect(decision(true, run({ status: "cancelled", finishedAt: now })).phase).not.toBe("waiting_for_provider");
+  });
+
   it.each([
     ["worker", "Confirm earlier Muse worker stopped"],
     ["effects", "Review unresolved Muse effects"],

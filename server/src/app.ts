@@ -59,6 +59,7 @@ import { decisionModelRoutes } from "./routes/decision-models.js";
 import { agentObservabilityRoutes } from "./routes/agent-observability.js";
 import { toolTimingRoutes } from "./routes/tool-timings.js";
 import { aiConnectionRoutes } from "./routes/ai-connections.js";
+import { awsAgentCoreRoutes } from "./routes/aws-agentcore.js";
 import { microsoftFoundryRoutes } from "./routes/microsoft-foundry.js";
 import { taskWorkspaceRoutes } from "./routes/task-workspaces.js";
 import { projectToolRoutes } from "./routes/project-tools.js";
@@ -1150,6 +1151,7 @@ export async function createApp(
   apiDispatch.use(promptInjectionPreventionRoutes(db));
   apiDispatch.use(aiConnectionRoutes(db, { deploymentMode: opts.deploymentMode, deploymentExposure: opts.deploymentExposure, trustedLocalStdioRuntimeHost, pluginWorkerManager: workerManager }));
   apiDispatch.use(microsoftFoundryRoutes(db));
+  apiDispatch.use(awsAgentCoreRoutes(db));
   apiDispatch.use(
     toolAccessRoutes(db, {
       deploymentMode: opts.deploymentMode,

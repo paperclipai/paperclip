@@ -26,7 +26,6 @@ import { Button } from "@/components/ui/button";
 import { ExperimentalSettingCard } from "@/components/ExperimentalSettingCard";
 import { LegacyUiSetting } from "@/components/LegacyUiSetting";
 import { ClassicWorkspaceSetting } from "@/components/ClassicWorkspaceSetting";
-import { ExperimentalDecChatLayoutSetting } from "@/components/ExperimentalDecChatLayoutSetting";
 import { ExperimentalMinichatSetting } from "@/components/ExperimentalMinichatSetting";
 import { ExperimentalProjectBasedChatsSetting } from "@/components/ExperimentalProjectBasedChatsSetting";
 import { describeError } from "@/api/errors";
@@ -223,7 +222,6 @@ export function InstanceExperimentalSettings() {
     <>
       <LegacyUiSetting />
       <ClassicWorkspaceSetting />
-      <ExperimentalDecChatLayoutSetting />
       <ExperimentalMinichatSetting />
       <ExperimentalProjectBasedChatsSetting />
     </>
@@ -501,6 +499,18 @@ export function InstanceExperimentalSettings() {
           settingKey="enableAzureFoundry"
           managed={managedKeys.enableAzureFoundry}
           ariaLabel="Toggle Azure Foundry experimental setting"
+        />
+
+        <ExperimentalToggleCard
+          title="AWS Bedrock & AgentCore"
+          description="Connect AWS accounts via Workload Identity OIDC or IAM credentials for Amazon Bedrock inference, hire deployed Bedrock AgentCore Runtimes into your org chart, and run agents on AgentCore microVMs or BYO EKS + EFS."
+          footnote="Off by default. Turning this off hides AWS Bedrock & AgentCore from Onboarding, New Agent setup, Connectors, and Environments."
+          checked={experimentalQuery.data?.enableAwsAgentcore === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableAwsAgentcore: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableAwsAgentcore"
+          managed={managedKeys.enableAwsAgentcore}
+          ariaLabel="Toggle AWS Bedrock & AgentCore experimental setting"
         />
 
         <ExperimentalToggleCard

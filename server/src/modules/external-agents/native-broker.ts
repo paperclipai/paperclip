@@ -8,6 +8,7 @@ import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
 import { publishDatabaseWorkSettled, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { notifyExternalAgentSettlement } from "./muse-terminal-settlement.js";
+import { recordMuseOfferDelivery, type MuseOfferAction } from "./muse-offer-delivery.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -192,6 +193,28 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       if (r) await consumeMuseHistoryReceipt(db, r);
     }
   }
+  async function museOfferDelivery(subject: S, expected: Authority["assignment"], action: MuseOfferAction) {
+    if (provider !== "muse" || !identity.assertSubjectCredential) throw forbidden("Muse offer delivery is unavailable.");
+    const verifyCredential = identity.assertSubjectCredential;
+    return db.transaction(tx => withExecutionAdmission(tx, expected.companyId, expected.agentId, expected.runId, async () => {
+      const binding = await currentBinding(tx, expected.bindingId, expected.bindingGeneration);
+      if (binding.clientVersion !== MUSE_TASK_ACCESS_CLIENT_VERSION || binding.companyId !== expected.companyId ||
+          binding.agentId !== expected.agentId) throw forbidden("The current Muse client must be registered.");
+      await assertCurrentAuthority(tx, binding);
+      const [offer] = await tx.execute<Assignment>(sql`select ${assignmentColumns} from ${assignmentTable}
+        where id=${expected.id}::uuid and company_id=${binding.companyId}::uuid and agent_id=${binding.agentId}::uuid
+          and binding_id=${binding.id}::uuid and binding_generation=${binding.generation} for update`);
+      if (!offer || offer.runId !== expected.runId || offer.normalizedSessionId !== expected.normalizedSessionId ||
+          offer.turnId !== expected.turnId || offer.revision !== expected.revision ||
+          offer.controllerGeneration !== expected.controllerGeneration || offer.status !== "offered" || offer.claimedAt ||
+          !isFutureAssignmentTime(offer.expiresAt)) {
+        throw conflict("Muse offer changed before delivery.");
+      }
+      await authorizeController(tx, offer, offer.controllerGeneration, binding);
+      await verifyCredential(tx, subject);
+      return recordMuseOfferDelivery(tx, offer, action);
+    }));
+  }
   async function feedbackConsume(subject: S, command: Extract<MuseCommand, { command: "feedback.consume" }>) {
     if (provider !== "muse" || !identity.assertSubjectCredential) throw forbidden("Muse correction acknowledgement is unavailable.");
     const { assignment: current } = await identity.authorize(subject, command.assignmentId);
@@ -305,9 +328,12 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
         and status <> 'rejected'
         and not (status = 'settled' and coalesce(outcome->'isError' = 'true'::jsonb, false))
       ), false)` : sql`false`;
-      const [count] = await tx.execute<{ count: number; hasBlockingFinish: boolean }>(sql`
-        select count(*)::int as count, ${blockingProposal} as "hasBlockingFinish"
+      const heldOffer = provider === "muse" && command.action === "accept"
+        ? sql`coalesce(bool_or(command->>'action' = 'offer.hold'), false)` : sql`false`;
+      const [count] = await tx.execute<{ count: number; hasBlockingFinish: boolean; offerHeld: boolean }>(sql`
+        select count(*)::int as count, ${blockingProposal} as "hasBlockingFinish", ${heldOffer} as "offerHeld"
         from ${operationTable} where assignment_id = ${id}::uuid`);
+      if (count?.offerHeld) throw conflict("This Muse offer is on hold. Use Stop in Paperclip.");
       if (count && count.count >= 4000) throw conflict("Assignment operation limit reached.");
       if (count?.hasBlockingFinish) throw conflict("A finish proposal is already unresolved or accepted for this assignment.");
       if(provider==="muse") {
@@ -640,7 +666,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     return observedOutcome(row.outcome, row, current);
   }
   return {
-    operation, operationStatus, feedbackConsume, port,
+    operation, operationStatus, feedbackConsume, museOfferDelivery, port,
     submitInlineGrokReport: (subject:S, assignmentId:string, requestId:string, report:Record<string,unknown>, wait?:NativeOperationOptions) =>
       operation(subject, assignmentId, requestId, "tool", report, undefined, wait),
     revokeRun:async(runId:string)=>{await ports.get(runId)?.revoke?.().catch(()=>{});},

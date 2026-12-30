@@ -57,6 +57,21 @@ describe("routine tools", () => {
     });
   });
 
+  it("reports a task that the routine already started, so a pause does not hide it", async () => {
+    const activeIssue = { id: OTHER, identifier: "PAP-7", title: "Weekly pipeline", status: "in_progress", priority: "medium" };
+    const activeTask = { identifier: "PAP-7", title: "Weekly pipeline", status: "in_progress", href: "/PAP/issues/PAP-7" };
+    const paused = { status: "paused", lastRun: { status: "skipped", triggeredAt: "2026-12-30T06:51:22.000Z" }, activeIssue };
+    const api = fakeApi({
+      [`/companies/${COMPANY}/routines`]: [routine(paused), routine({ id: OTHER, activeIssue: null })],
+      [`GET /routines/${ROUTINE}`]: routine(paused),
+      [`PATCH /routines/${ROUTINE}`]: routine(paused),
+    });
+    expect(await callRoutineTool({ ...base, name: "update_routine", arguments: { routineId: ROUTINE, status: "paused" } }, api.fetcher))
+      .toMatchObject({ routine: { status: "paused", activeTask } });
+    expect(await callRoutineTool({ ...base, name: "list_routines", arguments: {} }, api.fetcher))
+      .toMatchObject({ routines: [{ activeTask }, { activeTask: null }] });
+  });
+
   it("changes a routine and its schedule in one call, files it, and reports each undo", async () => {
     let reads = 0;
     const scheduled = [{ id: TRIGGER, kind: "schedule", enabled: true, cronExpression: "30 9 * * 1", timezone: "Europe/Berlin", nextRunAt: null }];

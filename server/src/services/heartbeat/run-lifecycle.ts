@@ -2429,6 +2429,18 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     publishPersistedRunEvent(run, issueId, eventAt, prepared, persistedEvent.row.seq);
   }
 
+  async function publishAlreadyPersistedRunEvent(
+    run: typeof heartbeatRuns.$inferSelect,
+    event: AppendRunEventInput,
+    seq: number,
+    eventAt = new Date(),
+  ) {
+    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
+    const prepared = prepareRunEvent(event, currentUserRedactionOptions, eventAt);
+    const issueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
+    publishPersistedRunEvent(run, issueId, eventAt, prepared, seq);
+  }
+
   async function appendRunEventBatch(
     run: typeof heartbeatRuns.$inferSelect,
     events: readonly AppendRunEventInput[],
@@ -3378,6 +3390,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   return {
     appendRunEvent,
     appendRunEventBatch,
+    publishAlreadyPersistedRunEvent,
     escalatePlanApprovalResumeFailureNeedsAttention,
     recordPlanApprovalResumeFailureRetry,
     setRunStatusIfRunning,

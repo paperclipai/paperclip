@@ -154,6 +154,7 @@ export interface HeartbeatEnvironmentSelectionInput {
     resolvedInstanceSettings?: Awaited<ReturnType<ReturnType<typeof instanceSettingsService>["get"]>>;
     candidateEnvironment?: { id: string; environment: Environment | null };
     workspaceAccess?: PreloadedTaskWorkspaceExecutionAccess;
+    projectWorkspaceProviders?: Awaited<ReturnType<typeof listProjectWorkspaceProviders>>;
     executionWorkspaceHolder?: {
       workspaceId: string;
       promise: Promise<Awaited<ReturnType<ReturnType<typeof createHeartbeatRetries>["findExecutionWorkspaceHolder"]>>>;
@@ -486,7 +487,9 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       projectExecutionWorkspacePolicy?.storageProviderPluginId ||
       (executionProjectId && (workspaceProjectContext?.hasWorkspace || hasSelectedWorkspaceSource))
     ) {
-      const providers = await listProjectWorkspaceProviders(db, agent.companyId);
+      const providers =
+        input.preloaded?.projectWorkspaceProviders ??
+        (await listProjectWorkspaceProviders(db, agent.companyId));
       const storageCompatibility = evaluateProjectStorageEnvironment({
         storageProviderPluginId: projectExecutionWorkspacePolicy?.storageProviderPluginId ?? null,
         providers,

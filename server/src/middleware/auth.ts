@@ -58,8 +58,8 @@ import { resolveOwnerInstanceAdmin } from "../services/cloud-tenant-authority.js
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
 import { grantsForHumanRole, normalizeHumanRole } from "../services/company-member-roles.js";
 import {
+  dropLocalMembershipAndGrantReadCache,
   invalidateInstanceAdminReadCache,
-  invalidateMembershipReadCache,
   invalidatePermissionGrantReadCache,
   readCachedActiveUserCompanyMemberships,
   readCachedCloudTenantMembershipsWithStaleAdmin,
@@ -906,7 +906,7 @@ async function resolveCloudTenantActorOnce(
           .then((rows) => rows[0] ?? { companyId, membershipRole, status: "active" });
       }));
     });
-    invalidateMembershipReadCache(db, userScope);
+    dropLocalMembershipAndGrantReadCache(db, userScope);
 
     await measureCloudBootstrapPhase("owner.permission_grants", () =>
       withScopedMembershipCacheInvalidation(db, userScope, () => ensureHumanRoleDefaultGrants(db, {
@@ -915,7 +915,7 @@ async function resolveCloudTenantActorOnce(
         membershipRole: effectiveMembership.membershipRole ?? membershipRole,
         grantedByUserId: null,
       })));
-    invalidatePermissionGrantReadCache(db, userScope);
+    dropLocalMembershipAndGrantReadCache(db, userScope);
   });
   // Handled at once: the decision below attaches its handler only after the
   // membership read returns.
