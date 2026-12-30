@@ -190,8 +190,12 @@ function sqlPreviewImageUrlExpr(bodyCol: SQL): SQL {
 
 function sqlSubstringCoverageExpr(textExpr: SQL, tokens: string[]): SQL {
   if (tokens.length === 0) return sql`0::int`;
+  // Fold the needles through the same SQL lower(...) as the haystack so both
+  // sides share the database collation. On Unicode-aware locales an unfolded
+  // token like "Éclat" could never count as covered, while on C-locale
+  // databases lower() is a no-op and exact-case tokens still match.
   return sql`(${sql.join(
-    tokens.map((token) => sql`CASE WHEN strpos(lower(${textExpr}), ${token}) > 0 THEN 1 ELSE 0 END`),
+    tokens.map((token) => sql`CASE WHEN strpos(lower(${textExpr}), lower(${token})) > 0 THEN 1 ELSE 0 END`),
     sql` + `,
   )})::int`;
 }
