@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 pub const TOOL_SET_SCHEMA: &str = "paperclip.runner.authorized-tools.v1";
 pub const TOOL_CALL_SCHEMA: &str = "paperclip.prp.semantic_tool.v1";
 pub const TOOL_RESULT_COMMAND: &str = "semantic_tool.result";
-const MAX_AUTHORIZED_TOOLS: usize = 256;
+pub(crate) const MAX_AUTHORIZED_TOOLS: usize = 256;
 const MAX_DESCRIPTION_BYTES: usize = 16 * 1024;
 const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 // Leave room for the authenticated PRP command or event envelope inside the
@@ -384,6 +384,22 @@ impl ProviderToolBridge {
         Ok(())
     }
 
+    pub(crate) fn update_retained_results(
+        &mut self,
+        mut update: impl FnMut(&mut ToolResult) -> Result<(), ProviderBridgeError>,
+    ) -> Result<(), ProviderBridgeError> {
+        for call in self
+            .completed
+            .values_mut()
+            .chain(self.settled_results.values_mut())
+        {
+            update(&mut call.result)?;
+        }
+        self.retained_result_bytes =
+            retained_result_bytes(self.settled_results.iter().chain(self.completed.iter()))?;
+        Ok(())
+    }
+
     fn prepare_internal(
         &mut self,
         tool_set: AuthorizedToolSet,
@@ -631,6 +647,22 @@ impl ProviderToolBridge {
         self.retained_result_bytes = 0;
         self.durable_run_receipt_limit_reached = self.replay_history_blocks_admission();
         Ok(())
+    }
+
+    pub fn prepare_turn_with_closed_expiry(
+        &mut self,
+        expire_closed_calls: bool,
+    ) -> Result<Vec<ToolResult>, ProviderBridgeError> {
+        if expire_closed_calls && self.turn_closed && !self.pending.is_empty() {
+            let mut next = self.clone();
+            let expired = next.expire_closed_turn_calls()?;
+            next.prepare_turn()?;
+            *self = next;
+            Ok(expired)
+        } else {
+            self.prepare_turn()?;
+            Ok(Vec::new())
+        }
     }
 
     /// Start a receipt epoch after the process that owned the previous epoch
@@ -2690,5 +2722,26 @@ mod tests {
                 json!({}),
             )
             .expect("the fresh process generation remains live after bounded rotation");
+    }
+
+    #[test]
+    fn prepare_turn_with_closed_expiry_preserves_active_and_live_guards() {
+        let mut active = parallel_read_bridge();
+        let active_snapshot = active.clone();
+        assert!(active.prepare_turn_with_closed_expiry(true).is_err());
+        assert_eq!(active, active_snapshot);
+
+        active.settle_turn("provider_turn_terminated").unwrap();
+        let closed_snapshot = active.clone();
+        assert!(active.prepare_turn_with_closed_expiry(false).is_err());
+        assert_eq!(active, closed_snapshot);
+
+        let expired = active.prepare_turn_with_closed_expiry(true).unwrap();
+        assert_eq!(expired.len(), 2);
+        assert!(active.pending.is_empty());
+        assert!(!active.turn_closed());
+        assert_eq!(active.retained_result_bytes_for_test(), 0);
+        assert!(active.has_completed_call("4"));
+        assert!(active.has_completed_call("5"));
     }
 }

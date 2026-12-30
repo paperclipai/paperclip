@@ -23,6 +23,7 @@ import {
   type AttentionHandledSourceKind,
 } from "../services/attention-receipts.js";
 import { decisionHistoryService } from "../services/decision-history.js";
+import { decisionPrioritizationService } from "../services/decision-prioritization.js";
 import { decisionService, type DecisionServiceOptions } from "../services/decisions.js";
 import { createDecisionWakeOriginAgent } from "../services/decision-wakeup.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -32,6 +33,7 @@ import { validate } from "../middleware/validate.js";
 import { z } from "zod";
 import { badRequest, HttpError } from "../errors.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
+import { resolveUserInboxReadContext } from "./user-inbox-read-authz.js";
 import { cancelApprovalAndNotify } from "./approvals.js";
 import { withdrawIssueThreadInteractionAndNotify } from "./issues.js";
 
@@ -49,6 +51,12 @@ export function attentionRoutes(
 ) {
   const router = Router();
   const svc = attentionService(db);
+  const prioritization = decisionPrioritizationService(db);
+  const recordBehaviorSafe = (input: Parameters<typeof prioritization.recordBehaviorForCard>[0]) => {
+    void prioritization.recordBehaviorForCard(input).catch(() => {
+      // Implicit learning signals must never break user decision actions.
+    });
+  };
   const runHistoryRateLimiter = createCompanySearchRateLimiter();
   const heartbeat = heartbeatService(db, { pluginWorkerManager: options.pluginWorkerManager });
   const decisions = decisionService(db, options.decisionServiceOptions ?? {
@@ -72,35 +80,51 @@ export function attentionRoutes(
 
   router.get("/companies/:companyId/attention/summary", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    assertBoard(req);
-    if (!req.actor.userId) { res.status(403).json({ error: "User context required" }); return; }
+    const requestedUserId = optionalQueryString(req.query.userId, "userId");
+    const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
     const timing = createAttentionReadTiming();
-    const summary = await svc.summary(companyId, { userId: req.actor.userId, actor: req.actor, timing });
+    const excludeSources: readonly AttentionSourceKind[] | undefined = ctx.canReadJoinRequests ? undefined : ["join_request"];
+    const summary = await svc.summary(companyId, { userId: ctx.userId, actor: req.actor, excludeSources, timing });
     res.setHeader("Server-Timing", timing.header());
     res.json(summary);
   });
 
   router.get("/companies/:companyId/attention/tasks", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    assertBoard(req);
-    if (!req.actor.userId) { res.status(403).json({ error: "User context required" }); return; }
+    const requestedUserId = optionalQueryString(req.query.userId, "userId");
+    const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
     const timing = createAttentionReadTiming();
-    const taskIndex = await svc.taskIndex(companyId, { userId: req.actor.userId, actor: req.actor, timing });
+    const excludeSources: readonly AttentionSourceKind[] | undefined = ctx.canReadJoinRequests ? undefined : ["join_request"];
+    const taskIndex = await svc.taskIndex(companyId, { userId: ctx.userId, actor: req.actor, excludeSources, timing });
     res.setHeader("Server-Timing", timing.header());
     res.json(taskIndex);
   });
 
+  router.get("/companies/:companyId/attention/prioritization", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    const requestedUserId = optionalQueryString(req.query.userId, "userId");
+    const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
+    res.json(
+      await prioritization.getUserProfile(companyId, ctx.userId, {
+        actor: req.actor,
+        canReadJoinRequests: ctx.canReadJoinRequests,
+      }),
+    );
+  });
+
   router.get("/companies/:companyId/attention/run-history", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    assertBoard(req);
-    if (!req.actor.userId) { res.status(403).json({ error: "User context required" }); return; }
+    const requestedUserId = optionalQueryString(req.query.userId, "userId");
+    const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
+    const { userId: _ignoredUserId, ...cursorQuery } = req.query;
     const cursor = z.object({ at: z.string().datetime(), id: z.string().uuid() }).strict();
-    const before = Object.keys(req.query).length ? cursor.safeParse(req.query) : null;
+    const before = Object.keys(cursorQuery).length ? cursor.safeParse(cursorQuery) : null;
     if (before && !before.success) throw badRequest("Invalid run history cursor");
-    const rate = runHistoryRateLimiter.consume({ companyId, actorType: "board", actorId: req.actor.userId });
+    const rate = runHistoryRateLimiter.consume({
+      companyId,
+      actorType: ctx.isAgent ? "agent" : "board",
+      actorId: ctx.isAgent ? (req.actor.agentId ?? ctx.userId) : ctx.userId,
+    });
     res.setHeader("X-RateLimit-Limit", String(rate.limit));
     res.setHeader("X-RateLimit-Remaining", String(rate.remaining));
     if (!rate.allowed) {
@@ -108,14 +132,11 @@ export function attentionRoutes(
       res.status(429).json({ error: "Run history rate limit exceeded", retryAfterSeconds: rate.retryAfterSeconds });
       return;
     }
-    res.json(await attentionRunHistory(db, companyId, await issueReadSqlCondition(db, req.actor), before?.data));
+    res.json(await attentionRunHistory(db, companyId, await issueReadSqlCondition(db, req.actor), before?.data, req.actor));
   });
 
   router.get("/companies/:companyId/attention/history", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    assertBoard(req);
-    if (!req.actor.userId) { res.status(403).json({ error: "User context required" }); return; }
     const query = z.object({
       cursor: z.string().max(1000).optional(), limit: z.coerce.number().int().min(1).max(100).optional(),
       search: z.string().trim().max(200).optional(), outcome: z.string().max(40).optional(),
@@ -125,15 +146,17 @@ export function attentionRoutes(
       handledForMe: z.enum(["true", "false"]).optional(),
       // "Handled by me or for me", or everyone's history (PAP-768).
       scope: z.enum(DECISION_HISTORY_SCOPES).optional(),
+      userId: z.string().trim().min(1).max(200).optional(),
     }).strict().safeParse(req.query);
     if (!query.success) throw badRequest("Invalid decision history filters");
-    const { handledForMe, ...filters } = query.data;
+    const { handledForMe, userId: requestedUserId, ...filters } = query.data;
+    const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
     const timing = createAttentionHistoryTiming();
     const history = await decisionHistoryService(db).list(companyId, {
       ...filters,
       handledForMe: handledForMe === "true",
       actor: req.actor,
-      userId: req.actor.userId,
+      userId: ctx.userId,
       timing,
     });
     res.setHeader("Server-Timing", timing.header());
@@ -142,12 +165,8 @@ export function attentionRoutes(
 
   router.get("/companies/:companyId/attention", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    assertBoard(req);
-    if (!req.actor.userId) {
-      res.status(403).json({ error: "User context required" });
-      return;
-    }
+    const requestedUserId = optionalQueryString(req.query.userId, "userId");
+    const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
 
     const includeDismissed = req.query.includeDismissed === "true";
     const archived = req.query.archived === "true";
@@ -162,14 +181,15 @@ export function attentionRoutes(
     const queue = optionalQueryString(req.query.queue, "queue");
     const cursor = optionalQueryString(req.query.cursor, "cursor");
     const sortValue = optionalQueryString(req.query.sort, "sort");
-    if (sortValue !== undefined && sortValue !== "activity" && sortValue !== "decide") {
-      throw badRequest("sort must be 'activity' or 'decide'");
+    if (sortValue !== undefined && sortValue !== "activity" && sortValue !== "decide" && sortValue !== "priority") {
+      throw badRequest("sort must be 'activity', 'decide', or 'priority'");
     }
     const limitValue = optionalQueryString(req.query.limit, "limit");
     const limit = limitValue === undefined ? undefined : Number(limitValue);
     if (limit !== undefined && !Number.isInteger(limit)) throw badRequest("limit must be an integer");
     const timing = createAttentionReadTiming();
-    const userId = req.actor.userId;
+    const userId = ctx.userId;
+    const excludeSources: readonly AttentionSourceKind[] | undefined = ctx.canReadJoinRequests ? undefined : ["join_request"];
     const feed = await timing.run(
       { "attention.read.mode": "feed", "attention.read.all": all },
       async () => {
@@ -181,6 +201,7 @@ export function attentionRoutes(
           view,
           all,
           allowUnscopedAll: all,
+          excludeSources,
           activitySince,
           activityUntil,
           queue,
@@ -204,6 +225,33 @@ export function attentionRoutes(
     );
     res.setHeader("Server-Timing", timing.header());
     res.json(feed);
+  });
+
+  // Reset the requesting user's learned /decisions priority profile and cached
+  // Jev scores. Board users only, scoped to this company + user.
+  router.post("/companies/:companyId/attention/prioritization/reset", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    const userId = req.actor.userId;
+    if (!userId) {
+      res.status(403).json({ error: "User context required" });
+      return;
+    }
+    await prioritization.resetUserProfile(companyId, userId);
+    const actor = getActorInfo(req);
+    await logActivity(db, {
+      companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      action: "attention.prioritization_reset",
+      entityType: "company",
+      entityId: companyId,
+      details: { userId },
+    });
+    res.json({ ok: true });
   });
 
   // Claim an Unassigned card (PAP-749 plan §1, Rule 3): the claimer becomes the
@@ -237,6 +285,13 @@ export function attentionRoutes(
           claimedByUserId: claim.claimedByUserId,
           previousAddresseeAgentId: claim.previousAddresseeAgentId,
         },
+      });
+      recordBehaviorSafe({
+        companyId,
+        userId,
+        sourceKind: claim.sourceKind,
+        sourceId: claim.sourceId,
+        action: "claimed",
       });
     }
     res.json({
@@ -332,6 +387,16 @@ export function attentionRoutes(
         details: { sourceKind, sourceId, mode: body.mode, reason, until, closedByUserId: userId, ...details },
       });
       invalidateAttentionSummaryCache(db, companyId);
+      if (body.mode === "archive" || body.mode === "snooze") {
+        recordBehaviorSafe({
+          companyId,
+          userId,
+          sourceKind,
+          sourceId,
+          action: body.mode === "archive" ? "archived" : "snoozed",
+          fallbackTitle: reason,
+        });
+      }
       const result: AttentionCloseResult = { sourceKind, sourceId, mode: body.mode, closedByUserId: userId, issueId, until };
       res.json(result);
     },
@@ -383,6 +448,14 @@ export function attentionRoutes(
               ? {}
               : attentionHandledDetails(handledFor, "transferred", { reason, transferredToUserId: transfer.transferredToUserId })),
           },
+        });
+        recordBehaviorSafe({
+          companyId,
+          userId,
+          sourceKind: transfer.sourceKind,
+          sourceId: transfer.sourceId,
+          action: "transferred",
+          fallbackTitle: reason,
         });
       }
       const result: AttentionTransferResult = {

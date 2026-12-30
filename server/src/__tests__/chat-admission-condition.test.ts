@@ -550,7 +550,13 @@ describe("unadmitted chat wakeup condition", () => {
         terminalQuery.params,
         terminalQuery.params.map((p) => (typeof p === "number" ? "int" : "text")),
       );
-      expect(terminalScans).toContain("Index Scan:chat_actions_github_terminal_work_idx");
+      expect(
+        terminalScans.some(
+          (scan) =>
+            scan === "Index Scan:chat_actions_github_terminal_work_idx" ||
+            scan === "Index Scan:chat_actions_github_terminal_company_work_idx",
+        ),
+      ).toBe(true);
       expect(terminalScans.some((scan) => scan.startsWith("Seq Scan") || scan.endsWith(":chat_actions_provider_action_uq"))).toBe(false);
 
       const ackQueries = await runRegisteredSweep((coordinator) =>
@@ -563,7 +569,13 @@ describe("unadmitted chat wakeup condition", () => {
         ackQuery.params,
         ackQuery.params.map((p) => (typeof p === "number" ? "int" : "text")),
       );
-      expect(ackScans).toContain("Index Scan:chat_actions_github_ack_work_idx");
+      expect(
+        ackScans.some(
+          (scan) =>
+            scan === "Index Scan:chat_actions_github_ack_work_idx" ||
+            scan === "Index Scan:chat_actions_github_ack_company_work_idx",
+        ),
+      ).toBe(true);
       expect(ackScans.some((scan) => scan.startsWith("Seq Scan"))).toBe(false);
 
       const reviewCheckQueries = await runRegisteredSweep((coordinator) =>
@@ -576,7 +588,13 @@ describe("unadmitted chat wakeup condition", () => {
         reviewCheckQuery.params,
         reviewCheckQuery.params.map((p) => (typeof p === "number" ? "int" : "text")),
       );
-      expect(reviewCheckScans).toContain("Index Scan:chat_actions_github_check_work_idx");
+      expect(
+        reviewCheckScans.some(
+          (scan) =>
+            scan === "Index Scan:chat_actions_github_check_work_idx" ||
+            scan === "Index Scan:chat_actions_github_check_company_work_idx",
+        ),
+      ).toBe(true);
       expect(reviewCheckScans.some((scan) => scan.startsWith("Seq Scan"))).toBe(false);
 
       const newerQuery = newerAdmittedInboundWakeupQuery(db, {

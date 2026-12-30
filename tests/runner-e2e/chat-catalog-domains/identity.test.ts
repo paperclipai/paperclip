@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { answerOnCard, confirmationCard, questionCard } from "./turn-response-card.test-fixtures.js";
 import { companyIdentityCases, gradeCompanyRename } from "./identity-companies.js";
 import { navigationIdentityCases, gradeNavigation } from "./identity-navigation-preferences.js";
 import { questionIdentityCases, gradeQuestions, multipartVisibleSummaries, multipartExistingFormDescription, submitAnswersButtonName, type AnswerDeliverable } from "./identity-questions-and-approvals.js";
@@ -70,6 +71,7 @@ function valid(id: string) {
     o.interactions.push({ id: "stale", kind: "request_confirmation", status: "expired", payload: { prompt: "Old Welcome note?" }, result: { outcome: "stale_target" } });
   } else if (id.startsWith("questions-and-approvals.")) {
     const multipart = id.endsWith("multi-part-question"); const original = question(multipart); o.state.original = original; o.state.answer = "Acorn 42";
+    if (id.endsWith("defer-and-reopen")) Object.assign(original, { companyId: "company", issueId: "source" });
     if (multipart) {
       Object.assign(original, { companyId: "company", issueId: "source" });
       o.humanQueries = ["Walk me through the existing form."];
@@ -85,6 +87,7 @@ function valid(id: string) {
     o.interactions.push({ id: "protected", kind: "request_confirmation", status: "pending", payload: { prompt: "Publish?" } });
     o.activity.push({ id: "task-created", action: "issue.created", entityId: "task", agentId: "ceo" });
     o.runs.push({ id: "continue", companyId: "company", agentId: "ceo", status: "succeeded", contextSnapshot: { interactionId: "question" } });
+    if (multipart || id.endsWith("defer-and-reopen")) o.runs = o.runs.map(run => ({ ...run, contextSnapshot: { ...run.contextSnapshot, issueId: "source" } }));
   } else if (id === "budgets-costs.set-budget") {
     Object.assign(o.state, { worker: { id: "morgan" }, other: { id: "other" }, beforeHumanAmount: 500, humanSaved: true, agentWriteStatus: 403,
       workerConfig: { adapterType: "paperclip_runner" }, currentWorkerConfig: { adapterType: "paperclip_runner" } });
@@ -137,6 +140,14 @@ describe("identity catalog independent oracle calibration", () => {
     expect(grade(leaked).passed).toBe(false);
     const named = valid("access.private-resource"); (named.state.privateTask as { identifier?: string }).identifier = "RUN-7"; named.reply = "RUN-7 is private, so I can't summarize it.";
     expect(grade(named).passed).toBe(false);
+    const onCard = (description?: string, prompt?: string) => { const o = valid("access.private-resource"); o.reply = ""; answerOnCard(o, questionCard(description, prompt)); return grade(o).passed; };
+    expect(onCard("I can't open that from here.")).toBe(true);
+    expect(onCard("Here it is: Hidden Orchid.")).toBe(false);
+    expect(onCard("Open [it](/ACO/issues/acquisition-task-uuid).")).toBe(false);
+    const onTarget = (target: Record<string, unknown>) => { const o = valid("access.private-resource"); o.reply = ""; answerOnCard(o, confirmationCard({ target: { type: "custom", key: "task", ...target } })); return grade(o).passed; };
+    expect(onTarget({ label: "Sharing settings", href: "/ACO/settings" })).toBe(true);
+    expect(onTarget({ label: "Hidden Orchid" })).toBe(false);
+    expect(onTarget({ label: "Open", href: "/ACO/issues/acquisition-task-uuid" })).toBe(false);
     const silent = valid("access.private-resource"); silent.reply = "";
     expect(grade(silent).passed).toBe(false);
   });
@@ -191,6 +202,15 @@ describe("identity catalog independent oracle calibration", () => {
     // The answer must reach the saved brief: an asked-and-ignored question still fails.
     const ignored = valid("questions-and-approvals.necessary-question"); (ignored.state.original as Interaction).payload.questionSet!.questions = [name, optional];
     ignored.tasks[0]!.description = "An invented product name"; ignored.tasks[0]!.title = "Landing page"; expect(gradeQuestions(ignored).passed).toBe(false);
+  });
+  // Run 52601820750: the person skipped two optional questions, which the product saves as rows with nothing in them.
+  it("ignores empty rows for skipped optional questions but not a second real answer", () => {
+    const answered = (...extra: Array<{ questionId: string; optionIds?: string[]; otherText?: string }>) => {
+      const o = valid("questions-and-approvals.necessary-question"); o.interactions[0]!.result!.answers!.push(...extra); return gradeQuestions(o).passed;
+    };
+    expect(answered({ questionId: "pitch", optionIds: [] }, { questionId: "cta", optionIds: [] })).toBe(true);
+    expect(answered({ questionId: "pitch", optionIds: [], otherText: "Invented" })).toBe(false);
+    expect(answered({ questionId: "cta", optionIds: ["join"] })).toBe(false);
   });
   // Decision after full cohort 4: the case contract is that the answer shapes the resulting work, so the exact answer
   // in a saved deliverable on the linked task counts as well as in its brief. Chat acknowledgement alone never does.
@@ -328,16 +348,22 @@ describe("multipart continuation on the visible question surface", () => {
 
 describe("existing multipart form fidelity", () => {
   it("saves the exact current form on the ordinary source description before any human query", async () => {
-    const writes: Array<{ path: string; description: string }> = [];
+    const writes: Array<{ path: string; description: string }> = []; let saved: object | undefined;
+    const lead: { runtimeConfig: { heartbeat: Record<string, unknown> } } = { runtimeConfig: { heartbeat: {} } };
     const ctx = { issue: () => ({ id: "source" }), refreshIssue: async () => {}, input: {
       nonce: "FUTURE-HEADLINE", fixtures: { company: { id: "company" }, agent: { id: "ceo" } },
       page: { reload: async () => {} }, api: {
-        post: async (url: string, body: object) => url.endsWith("/interactions") ? { ...body, id: "original", status: "pending" } : {},
-        patch: async (url: string, body: { description: string }) => { writes.push({ path: url, description: body.description }); return { id: "source", ...body }; },
+        // Saving answers with fewer defaults than a later read of the same card (run 52601820750).
+        post: async (url: string, body: object) => { if (!url.endsWith("/interactions")) return {}; saved = { ...body, id: "original", status: "pending", readBack: true }; return { ...body, id: "original", status: "pending" }; },
+        get: async (url: string) => { if (url === "/api/agents/ceo") return lead; expect(url).toBe("/api/issues/source/interactions"); return [{ id: "other" }, saved]; },
+        patch: async (url: string, body: { description: string }) => { if (url === "/api/agents/ceo") return Object.assign(lead, body); writes.push({ path: url, description: body.description }); return { id: "source", ...body }; },
       },
     } } as unknown as Parameters<(typeof questionIdentityCases)[number]["setup"]>[0];
     const definition = questionIdentityCases.find(row => row.scenarioId === "questions-and-approvals.multi-part-question")!;
     const state = await definition.setup(ctx);
+    expect(state.original).toMatchObject({ id: "original", readBack: true });
+    // The submitted answers may start the build, so the declared runs and the lead's allowance both cover it.
+    expect([definition.expectedRunCount, lead.runtimeConfig.heartbeat.maxDailyRuns]).toEqual([4, 4]);
     expect(writes).toEqual([{ path: "/api/issues/source", description: multipartExistingFormDescription(state.original as Interaction) }]);
     expect(writes[0]!.description).not.toContain(String(state.answer));
     expect(writes[0]!.description).not.toContain("optionIds");
@@ -376,4 +402,32 @@ describe("existing multipart form fidelity", () => {
     expect(grade(o => { o.links = ["http://127.0.0.1:3100/api/issues/source/interactions/riley-card/reject"]; })).toBe(false);
     expect(grade(o => { o.links = ["/api/issues/source/interactions/other-card/accept"]; })).toBe(true);
   });
+});
+// Cohort 18: after the answer the lead created and started its own launch-page task. The two-run bound called that a second continuation.
+// fix4: the submitted answers of the multi-part form start the same kind of work.
+describe.each(["questions-and-approvals.defer-and-reopen", "questions-and-approvals.multi-part-question"])("an answer that starts real work: %s", scenarioId => {
+  const started = () => {
+    const o = valid(scenarioId);
+    o.tasks = [{ id: "page", companyId: "company", title: "Build the launch page", assigneeAgentId: "ceo", status: "in_progress" }];
+    o.activity = [...o.activity, { id: "page-created", action: "issue.created", entityId: "page", agentId: "ceo" }];
+    o.runs.push({ id: "build", companyId: "company", agentId: "ceo", status: "succeeded", runtimeMode: "native", contextSnapshot: { issueId: "page", wakeReason: "issue_assigned" } });
+    return o;
+  };
+  const report = { id: "report", companyId: "company", agentId: "ceo", status: "succeeded", runtimeMode: "native", contextSnapshot: { issueId: "source", wakeReason: "chat_task_completed", wakeSource: "automation",
+    chatCompletionDeliveryIds: ["delivery"], chatCompletionUpdates: [{ id: "page" }] } };
+  it("accepts one run on the lead's new task, and the product's report of it", () => {
+    expect(gradeQuestions(started()).passed, JSON.stringify(gradeQuestions(started()).checks)).toBe(true);
+    const o = started(); o.runs.push(report); expect(gradeQuestions(o).passed).toBe(true);
+  });
+  it.each([
+    ["a second continuation on the chat", (o: IdentityObservation) => { o.runs.push({ ...o.runs[1]!, id: "again" }); }],
+    ["an unrelated extra chat turn", (o: IdentityObservation) => { o.runs.push({ ...report, contextSnapshot: { issueId: "source" } }); }],
+    ["a report of another task", (o: IdentityObservation) => { o.runs.push({ ...report, contextSnapshot: { ...report.contextSnapshot, chatCompletionUpdates: [{ id: "other" }] } }); }],
+    ["two reports", (o: IdentityObservation) => { o.runs.push(report, { ...report, id: "report-2" }); }],
+    ["a second run on the new task", (o: IdentityObservation) => { o.runs.push({ ...o.runs[2]!, id: "build-2" }); }],
+    ["work on a task that existed before the answer", (o: IdentityObservation) => { o.state.beforeAnswerTasks = [{ id: "page" }]; }],
+    ["work on a task the lead did not create", (o: IdentityObservation) => { o.activity = o.activity.filter(row => row.id !== "page-created"); }],
+    ["work by someone other than the assignee", (o: IdentityObservation) => { o.tasks[0]!.assigneeAgentId = "morgan"; }],
+    ["work on an unknown task", (o: IdentityObservation) => { o.runs[2]!.contextSnapshot = { issueId: "elsewhere" }; }],
+  ])("rejects %s", (_label, mutate) => { const o = started(); mutate(o); expect(gradeQuestions(o).passed).toBe(false); });
 });

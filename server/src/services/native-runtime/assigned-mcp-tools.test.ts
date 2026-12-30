@@ -502,6 +502,11 @@ describe("assigned MCP runner tools", () => {
     const page = await assigned.execute({ tool: searchName, arguments: { query: "", limit: 20 } }) as { tools: unknown[]; nextOffset: number };
     expect(page.tools).toHaveLength(2);
     expect(page.nextOffset).toBe(2);
+    for (const field of ["query", "offset", "limit", "schemaTool", "schemaOffset"]) {
+      const args = { query: "", [field]: false };
+      await expect(assigned.execute({ tool: searchName, arguments: args }))
+        .rejects.toThrow(`assigned_mcp_tool_invalid_arguments: ${field} must`);
+    }
     for (const args of [null, [], { query: "x".repeat(201) }, { query: "", offset: -1 }, { query: "", limit: 21 }, { query: "", offset: 0.5 }]) {
       await expect(assigned.execute({ tool: searchName, arguments: args })).rejects.toThrow("assigned_mcp_tool_invalid_arguments");
     }

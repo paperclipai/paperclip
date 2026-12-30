@@ -214,4 +214,33 @@ describe("Claude subagent lineage", () => {
     });
     expect(valid(settledWithSummary[0]!).ok).toBe(true);
   });
+
+  it("falls back to subagentProgress.lastToolName when summary and description are absent", () => {
+    const map = pipeline();
+    map({
+      type: "tool_call", tag: "tool_call", toolCallId: "toolu_last_tool", status: "pending",
+      rawInput: { subagent_type: "Explore", description: "Inspect files", prompt: "Check src." },
+      _meta: { claudeCode: { toolName: "Agent" } },
+    });
+
+    const toolFallback = map({
+      type: "tool_call", tag: "tool_call_update", toolCallId: "toolu_last_tool",
+      _meta: { claudeCode: { subagentProgress: { lastToolName: "Grep" } } },
+    });
+    expect(toolFallback[0]).toMatchObject({
+      eventType: "delegation.updated",
+      payload: { children: [{ activitySummary: "Grep" }] },
+    });
+    expect(valid(toolFallback[0]!).ok).toBe(true);
+
+    // summary/description still take precedence over lastToolName.
+    const withSummary = map({
+      type: "tool_call", tag: "tool_call_update", toolCallId: "toolu_last_tool",
+      _meta: { claudeCode: { subagentProgress: { summary: "Scanning routes", lastToolName: "Grep" } } },
+    });
+    expect(withSummary[0]).toMatchObject({
+      eventType: "delegation.updated",
+      payload: { children: [{ activitySummary: "Scanning routes" }] },
+    });
+  });
 });

@@ -4,6 +4,7 @@ import {
   PLUGIN_STATUSES,
   PLUGIN_CATEGORIES,
   PLUGIN_CAPABILITIES,
+  WEBHOOK_BROKER_CHANNELS,
   PLUGIN_UI_SLOT_TYPES,
   PLUGIN_UI_SLOT_ENTITY_TYPES,
   PLUGIN_RESERVED_COMPANY_ROUTE_SEGMENTS,
@@ -170,6 +171,7 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
   skillKeys: z.array(z.string().min(1).max(100)).max(100).optional(),
   requiresAgent: z.boolean().optional(),
   supportsTasks: z.boolean().optional(),
+  runtimeSkillPackagesVersion: z.union([z.literal(1), z.literal(2)]).optional(),
   defaultMaxConcurrentRuns: z.number().int().min(1).max(50).optional(),
   supportedAdapters: z.array(z.string().regex(/^[a-z0-9][a-z0-9_:-]{0,63}$/)).max(64).optional(),
   freshWorkspaceVersion: z.literal(1).optional(),
@@ -206,6 +208,9 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
   supportsSetupTokenLogin: z.boolean().optional(),
   configSchema: jsonSchemaSchema,
 }).strict().superRefine((driver, ctx) => {
+  if (driver.runtimeSkillPackagesVersion && (driver.kind !== "environment_driver" || !driver.supportsTasks)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Skill packages require a task driver", path: ["runtimeSkillPackagesVersion"] });
+  }
   if (driver.warmAdapters) {
     if (new Set(driver.warmAdapters).size !== driver.warmAdapters.length) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Warm adapters must be unique", path: ["warmAdapters"] });
@@ -439,7 +444,15 @@ export const pluginUiSlotDeclarationSchema = z.object({
     message: "routePath must be a lowercase single-segment slug (letters, numbers, hyphens)",
   }).optional(),
   order: z.number().int().optional(),
+  mountScope: z.enum(["shell", "session"]).optional(),
 }).superRefine((value, ctx) => {
+  if (value.mountScope && value.type !== "appShellOverlay") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "mountScope is only supported for appShellOverlay slots",
+      path: ["mountScope"],
+    });
+  }
   if (value.agentEnvironmentDriver && (value.type !== "detailTab" || value.entityTypes?.length !== 1 || value.entityTypes[0] !== "agent")) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "agentEnvironmentDriver requires an agent-only detailTab", path: ["agentEnvironmentDriver"] });
   }
@@ -865,6 +878,9 @@ export const pluginManifestV1Schema = z.object({
   resourceLifecycle: z.array(z.enum(["agent", "project", "agent_runtime"])).min(1).max(3).optional(),
   aiConnectionRouter: z.object({ name: z.string().trim().min(1).max(100), description: z.string().trim().min(1).max(500) }).strict().optional(),
   aiProvider: aiProviderPluginDescriptorSchema.optional(),
+  webhookBroker: z.object({
+    channels: z.array(z.enum(WEBHOOK_BROKER_CHANNELS)).min(1).max(WEBHOOK_BROKER_CHANNELS.length).optional(),
+  }).strict().optional(),
   entrypoints: z.object({
     worker: z.string().min(1),
     ui: z.string().min(1).optional(),
@@ -943,6 +959,24 @@ export const pluginManifestV1Schema = z.object({
   }
   if (manifest.aiProvider && !manifest.capabilities.includes("ai.providers.provide")) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "ai.providers.provide is required for aiProvider", path: ["capabilities"] });
+  }
+  if (manifest.webhookBroker) {
+    if (!manifest.capabilities.includes("webhooks.broker.provide")) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Capability 'webhooks.broker.provide' is required when webhookBroker is declared",
+        path: ["capabilities"],
+      });
+    }
+    const channels = manifest.webhookBroker.channels ?? [];
+    const duplicateChannels = channels.filter((channel, index) => channels.indexOf(channel) !== index);
+    if (duplicateChannels.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Duplicate webhookBroker channels: ${[...new Set(duplicateChannels)].join(", ")}`,
+        path: ["webhookBroker", "channels"],
+      });
+    }
   }
 
   // Connector types require connectors.provide. A plugin app only adds a

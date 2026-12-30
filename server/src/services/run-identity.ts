@@ -10,22 +10,48 @@ import {
   runIdentityContexts,
   type Db,
 } from "@paperclipai/db";
-import { conflict, forbidden } from "../errors.js";
+import { HttpError, conflict, forbidden } from "../errors.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { boundRunIssueId, boundRunIssueIdSql, runTaskContextColumn } from "./run-task-binding.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
+import { tryInitializeRunIdentityFast } from "./run-identity-fastpath.js";
+
+export type PreloadedOperatorWakeupRequest = Pick<
+  typeof agentWakeupRequests.$inferSelect,
+  | "id"
+  | "companyId"
+  | "agentId"
+  | "runId"
+  | "idempotencyKey"
+  | "requestedByActorType"
+  | "requestedByActorId"
+  | "payload"
+>;
 
 /** Resolve an explicit click from persisted receipts, never caller context or message authors. */
 export async function explicitOperatorRunIdentity(
   executor: Pick<Db, "select">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot" | "wakeupRequestId">,
+  options?: {
+    preloadedWakeupRequest?: PreloadedOperatorWakeupRequest | null;
+  },
 ) {
-  const [request] = run.wakeupRequestId ? await executor.select().from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId),
-    eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.runId, run.id),
-  )) : [];
+  const [request] = !run.wakeupRequestId
+    ? []
+    : options && "preloadedWakeupRequest" in options
+      ? (options.preloadedWakeupRequest &&
+          options.preloadedWakeupRequest.id === run.wakeupRequestId &&
+          options.preloadedWakeupRequest.companyId === run.companyId &&
+          options.preloadedWakeupRequest.agentId === run.agentId &&
+          options.preloadedWakeupRequest.runId === run.id
+          ? [options.preloadedWakeupRequest]
+          : [])
+      : await executor.select().from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId),
+          eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.runId, run.id),
+        ));
   if (request?.payload?.manualUserWake === true) {
     if (request.requestedByActorType !== "user" || !request.requestedByActorId) {
       throw forbidden("Manual wake requires an authenticated user");
@@ -274,6 +300,9 @@ export async function initializeRunIdentity(
     cause: string;
   },
 ) {
+  const fastResult = await tryInitializeRunIdentityFast(db, input);
+  if (fastResult) return fastResult;
+
   return db.transaction(async (tx) => {
     await lockIdentityTask(tx, input.companyId, input.runId);
     const [run] = await tx
@@ -510,7 +539,9 @@ export async function prepareSteeredIdentity(
     eq(issueThreadInteractions.issueId, input.issueId),
     inArray(issueThreadInteractions.status, ["accepted", "answered", "rejected"]),
   )) : [];
-  const responsibleUserId = interaction?.resolvedByUserId ?? comment?.authorUserId;
+  const agentAuthorUserId = comment?.authorAgentId && comment.onBehalfOfUserId && comment.onBehalfOfUserId === run?.responsibleUserId
+    ? comment.onBehalfOfUserId : null;
+  const responsibleUserId = interaction?.resolvedByUserId ?? comment?.authorUserId ?? agentAuthorUserId;
   if (!run || !responsibleUserId)
     throw forbidden("Steering requires an authenticated message author");
   if (
@@ -675,12 +706,47 @@ export type RunIdentityCapture<Scope extends RunIdentityReadScope | undefined = 
   context: RunIdentityContext | null;
 };
 
+export const RUN_IDENTITY_RECONCILING_CODE = "run_identity_reconciling";
+const DEFAULT_RUN_IDENTITY_RECONCILE_RETRY_DELAYS_MS = [50, 100, 200, 400, 800] as const;
+
+export function isRunIdentityReconcilingError(error: unknown): boolean {
+  return error instanceof HttpError
+    && error.status === 409
+    && typeof error.details === "object"
+    && error.details !== null
+    && (error.details as { code?: unknown }).code === RUN_IDENTITY_RECONCILING_CODE;
+}
+
 export async function captureRunIdentity<Scope extends RunIdentityReadScope | undefined = undefined>(
   db: Db,
   input: { companyId: string; runId: string; agentId: string },
   options?: { readScope: Scope },
 ): Promise<RunIdentityCapture<Scope>> {
   return captureRunIdentityForPurpose(db, input, options);
+}
+
+/**
+ * Retry boundedly when an in-flight steered message is still awaiting its
+ * runner acknowledgement (`run_identity_reconciling` 409). Callers during a
+ * live run use this so concurrent steering does not abort credential or tool
+ * acquisition.
+ */
+export async function captureRunIdentityWithRetry<Scope extends RunIdentityReadScope | undefined = undefined>(
+  db: Db,
+  input: { companyId: string; runId: string; agentId: string },
+  options?: { readScope?: Scope; retryDelaysMs?: readonly number[] },
+): Promise<RunIdentityCapture<Scope>> {
+  const retryDelaysMs = options?.retryDelaysMs ?? DEFAULT_RUN_IDENTITY_RECONCILE_RETRY_DELAYS_MS;
+  const captureOptions = options?.readScope !== undefined ? { readScope: options.readScope } : undefined;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await captureRunIdentity(db, input, captureOptions);
+    } catch (error) {
+      if (!isRunIdentityReconcilingError(error) || attempt >= retryDelaysMs.length) throw error;
+      const delayMs = retryDelaysMs[attempt]!;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
 }
 
 export async function captureRunCompletionIdentity(
@@ -743,6 +809,7 @@ async function captureRunIdentityForPurpose<Scope extends RunIdentityReadScope |
       if (!acknowledgement)
         throw conflict(
           "Message acceptance is being reconciled; retry credential acquisition",
+          { code: RUN_IDENTITY_RECONCILING_CODE },
         );
       await acceptSteeredIdentity(tx, pending);
       run.activeIdentityContextId = pending.id;
@@ -793,7 +860,7 @@ export async function resolveRequestRunIdentity(
     return { activeIdentityContextId: run.activeIdentityContextId, responsibleUserId: run.responsibleUserId };
   }
   if (run.pendingIdentityContext) {
-    const captured = await captureRunIdentity(db, input, { readScope: "request_authentication" });
+    const captured = await captureRunIdentityWithRetry(db, input, { readScope: "request_authentication" });
     return { activeIdentityContextId: captured.context?.id ?? null, responsibleUserId: captured.context?.responsibleUserId ?? null };
   }
   assertRunTaskIdentity({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: run.taskContext });

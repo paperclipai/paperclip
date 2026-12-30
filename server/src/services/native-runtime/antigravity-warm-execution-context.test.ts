@@ -80,6 +80,8 @@ describe("parseAcpxBootstrapTimingSpans", () => {
         totalMs: 500,
         spans: [
           { name: "acpx.verify_installation", startOffsetMs: 0, durationMs: 40 },
+          { name: "acpx.credential", startOffsetMs: 40, durationMs: 35 },
+          { name: "acpx.configuration", startOffsetMs: 75, durationMs: 25 },
           { name: "acpx.spawn", startOffsetMs: 100, durationMs: 120 },
           { name: "acpx.initialize", startOffsetMs: 220, durationMs: 130 },
           { name: "acpx.session_open", startOffsetMs: 350, durationMs: 150 },
@@ -96,6 +98,8 @@ describe("parseAcpxBootstrapTimingSpans", () => {
     const spans = parseAcpxBootstrapTimingSpans(payload, 1_100, 1_800);
     expect(spans.map(span => span.name)).toEqual([
       "acpx.verify_installation",
+      "acpx.credential",
+      "acpx.configuration",
       "acpx.spawn",
       "acpx.initialize",
       "acpx.session_open",
@@ -109,8 +113,8 @@ describe("parseAcpxBootstrapTimingSpans", () => {
       await trace.record(span);
     }
     const recorded = events.filter(event => event.eventType === NATIVE_RUN_SPAN_EVENT_TYPE);
-    expect(recorded).toHaveLength(8);
-    expect(recorded[1]?.payload).toMatchObject({
+    expect(recorded).toHaveLength(10);
+    expect(recorded[3]?.payload).toMatchObject({
       span: "acpx.spawn",
       startOffsetMs: 400,
       durationMs: 120,
@@ -268,6 +272,7 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
     await mkdir(join(root, "instructions"), { recursive: true });
     await writeFile(join(root, "instructions", "AGENTS.md"), "# instructions\n", "utf8");
     vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(root, "state"));
+    vi.stubEnv("PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS", "0");
     vi.spyOn(antigravityRelease, "antigravityReleasePending").mockReturnValue(false);
     vi.spyOn(antigravityConnectionPolicy, "antigravityConnectionRefusal").mockReturnValue(null);
     vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
@@ -278,9 +283,7 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
     const second = createAntigravityExecution(root, suffix, `run-${suffix}-2`);
     const warmSession = {
       close: vi.fn(async () => undefined),
-      release: vi.fn(async () => {
-        throw new Error("Antigravity does not support host parking release/resume");
-      }),
+      release: vi.fn(async () => undefined),
     };
     const createOwner = pluginTaskRuntime.createPluginRunnerTaskOwner;
     const rebind = vi.fn();
@@ -351,6 +354,12 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
           runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
         };
       }
+      if (op.kind === "release") {
+        return { kind: "released", taskId: "antigravity-task-1" };
+      }
+      if (op.kind === "resume") {
+        return { kind: "resumed", taskId: "antigravity-task-1" };
+      }
       return { kind: "accepted", taskId: "antigravity-task-1" };
     });
 
@@ -395,16 +404,16 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
     expect(observedContexts[0]!.pluginSupported).toBe(advertiseVersion);
     // After executePaperclipNativeSession settles, both paths must close the startup context cleanly.
     expect(observedContexts[0]!.active).toBe(false);
-    expect(warmSession.release).not.toHaveBeenCalled();
+    expect(warmSession.release).toHaveBeenCalled();
     expect(rebind).toHaveBeenCalledOnce();
   });
 
   it.each([
     {
-      name: "withholds releasedSource during remoteWarmRecovery for Antigravity even when plugin advertises releaseResumeVersion=1",
+      name: "populates releasedSource during remoteWarmRecovery for qualified Antigravity when plugin advertises releaseResumeVersion=1",
       harness: "antigravity" as const,
       driftedDigest: false,
-      expectReleasedSource: false,
+      expectReleasedSource: true,
     },
     {
       name: "populates releasedSource during remoteWarmRecovery for qualified Claude when plugin advertises releaseResumeVersion=1",
@@ -443,7 +452,12 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
             permissionMode: "approve-all" as const,
             profile: driftedDigest ? { ...claudeProfile, commandDigest: `sha256:${"0".repeat(64)}` } : claudeProfile,
           }
-        : baseFirst.provider;
+        : driftedDigest && baseFirst.provider.kind === "acpx" && baseFirst.provider.profile
+          ? {
+              ...baseFirst.provider,
+              profile: { ...baseFirst.provider.profile, commandDigest: `sha256:${"0".repeat(64)}` },
+            }
+          : baseFirst.provider;
     const first = { ...baseFirst, provider: providerForRun } as NativeExecutionInput;
     const second = { ...baseSecond, provider: providerForRun } as NativeExecutionInput;
 
@@ -545,6 +559,12 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
       }
       if (op.kind === "release") {
         return { kind: "released", taskId: "antigravity-task-1" };
+      }
+      if (op.kind === "release") {
+        return { kind: "released", taskId: "antigravity-task-1" };
+      }
+      if (op.kind === "resume") {
+        return { kind: "resumed", taskId: "antigravity-task-1" };
       }
       return { kind: "accepted", taskId: "antigravity-task-1" };
     });

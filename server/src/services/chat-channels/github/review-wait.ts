@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { HttpError } from "../../../errors.js";
 import { chatRunSourceMessageId, chatRunSourceMessageIds } from "../run-origin.js";
+import { preparedStatement } from "../../prepared-statements.js";
 import { and, desc, eq, sql, type SQLWrapper } from "drizzle-orm";
 import {
   chatActions,
@@ -57,8 +58,6 @@ function inheritedReviewFields(reviews: typeof chatGitHubReviews) {
   };
 }
 
-const inheritedReviewQueries = new WeakMap<Db, ReturnType<typeof prepareInheritedReviewQuery>>();
-
 function prepareInheritedReviewQuery(db: Db) {
   return db.select(inheritedReviewFields(chatGitHubReviews)).from(chatMessageLinks)
     .innerJoin(chatConversations, and(eq(chatConversations.id, chatMessageLinks.conversationId),
@@ -74,7 +73,9 @@ function prepareInheritedReviewQuery(db: Db) {
     .innerJoin(chatGitHubReviews, and(eq(chatGitHubReviews.endpointId, chatEndpoints.id),
       eq(chatGitHubReviews.companyId, sql.placeholder("companyId")), eq(chatGitHubReviews.issueId, sql.placeholder("issueId"))))
     .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, chatGitHubReviews.runId))
-    .where(and(eq(chatMessageLinks.companyId, sql.placeholder("companyId")), eq(chatMessageLinks.commentId, sql.placeholder("commentId")),
+    .where(and(eq(chatMessageLinks.companyId, sql.placeholder("companyId")),
+      sql`${chatMessageLinks.commentId} is not null`,
+      eq(chatMessageLinks.commentId, sql.placeholder("commentId")),
       sql`${chatMessageLinks.direction} = 'inbound'`))
     .orderBy(desc(chatGitHubReviews.createdAt), desc(chatGitHubReviews.id)).limit(1)
     .prepare("inherited_github_review_wait");
@@ -82,14 +83,7 @@ function prepareInheritedReviewQuery(db: Db) {
 
 type InheritedReviewRow = Awaited<ReturnType<ReturnType<typeof prepareInheritedReviewQuery>["execute"]>>[number];
 
-function inheritedReviewQuery(db: Db) {
-  let query = inheritedReviewQueries.get(db);
-  if (!query) {
-    query = prepareInheritedReviewQuery(db);
-    inheritedReviewQueries.set(db, query);
-  }
-  return query;
-}
+const inheritedReviewQuery = preparedStatement(prepareInheritedReviewQuery);
 
 type InheritedReviewKey = { commentId: string; issueId: string; agentId: string };
 
@@ -376,7 +370,11 @@ export async function readInheritedGitHubReviewWait(db: Db, run: WaitRun): Promi
  * decision. All lineage walks share one recursive statement, and the reviews
  * and publications of one company share one combined statement, so the
  * statement count stays constant regardless of run count or lineage depth. */
-export async function readInheritedGitHubReviewWaits(db: Db, runs: WaitRun[]): Promise<InheritedGitHubReviewWait[]> {
+export async function readInheritedGitHubReviewWaits(
+  db: Db,
+  runs: WaitRun[],
+  options?: { lookupReviewFor?: (run: WaitRun, index: number) => boolean },
+): Promise<InheritedGitHubReviewWait[]> {
   if (runs.length === 0) return [];
   const sources = await inheritedSourceComments(db, runs);
   const results: InheritedGitHubReviewWait[] = sources.map(source => source && !("commentId" in source) ? source : null);
@@ -384,6 +382,7 @@ export async function readInheritedGitHubReviewWaits(db: Db, runs: WaitRun[]): P
   runs.forEach((run, index) => {
     const source = sources[index];
     if (!source || !("commentId" in source)) return;
+    if (options?.lookupReviewFor && !options.lookupReviewFor(run, index)) return;
     const entries = byCompany.get(run.companyId) ?? [];
     entries.push({ index, run, commentId: source.commentId });
     byCompany.set(run.companyId, entries);

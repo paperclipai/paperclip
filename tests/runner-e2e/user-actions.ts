@@ -27,7 +27,10 @@ export async function withBrowserEvent<T>(observe: () => Promise<T>, action: () 
 }
 
 /** Rich editors interpret pasted Markdown; fill inserts literal paragraph text. */
-export async function fillTaskPrompt(editor: Locator, prompt: string): Promise<void> {
+export async function fillTaskPrompt(dialog: Locator, name: string, prompt: string): Promise<void> {
+  const editor = dialog.getByRole("textbox", { name, exact: true });
+  await editor.focus();
+  await dialog.getByTestId("lazy-markdown-editor-fallback").waitFor({ state: "detached", timeout: 20_000 });
   if (!/^ {0,3}(?:`{3,}|~{3,})/m.test(prompt)
     || await editor.evaluate(element => element.tagName === "TEXTAREA")) {
     await editor.fill(prompt);
@@ -95,7 +98,7 @@ export async function createTaskThroughUi(input: {
     await expect(titleInput).toBeVisible();
     await titleInput.fill(input.title);
   } else if (await titleInput.isVisible()) await titleInput.fill(input.title);
-  await fillTaskPrompt(dialog.getByRole("textbox", { name: "editable markdown", exact: true }), input.prompt);
+  await fillTaskPrompt(dialog, "editable markdown", input.prompt);
   if (input.workMode !== "standard") {
     await dialog.getByRole("button", { name: "Add to composer", exact: true }).click();
     await input.page.getByTestId(input.workMode === "planning" ? "composer-add-plan" : "composer-add-ask").click();
@@ -168,6 +171,13 @@ export async function submitTaskReply(
   };
   await expect(composer).toBeVisible(remainingBudget ? options() : { timeout: 30_000 });
   const editor = composer.locator('[contenteditable="true"], textarea').first();
+  // Focus starts the lazy editor upgrade. Let it finish before inserting
+  // the reply so the replacement cannot discard the text.
+  await editor.focus(remainingBudget ? options() : { timeout: 30_000 });
+  await composer.getByTestId("lazy-markdown-editor-fallback").waitFor({
+    state: "detached",
+    timeout: remainingBudget ? options().timeout : 20_000,
+  });
   if (remainingBudget) await editor.fill(body, options());
   else await editor.fill(body);
   const submittedAtMs = Date.now();
@@ -175,4 +185,18 @@ export async function submitTaskReply(
   if (remainingBudget) await send.click(options());
   else await send.click();
   return submittedAtMs;
+}
+
+/**
+ * The page sends a person's message into a running turn that accepts steering.
+ * Scenarios about the saved queue refuse that automatic request, as a provider
+ * can, so the message stays queued. Requests the scenario sends itself pass.
+ */
+export async function holdAutomaticSteering(page: Page): Promise<() => Promise<void>> {
+  const steer = (url: URL) => /^\/api\/issues\/[^/]+\/queued-comments\/[^/]+\/steer$/.test(url.pathname);
+  await page.route(steer, route => route.fulfill({
+    status: 409, contentType: "application/json",
+    body: JSON.stringify({ error: "Held by the scenario", code: "steering_rejected", details: { code: "steering_rejected" } }),
+  }));
+  return () => page.unroute(steer);
 }

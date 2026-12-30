@@ -360,6 +360,7 @@ impl AcpxSidecarTransport {
                 "AWS_DEFAULT_REGION",
                 "AWS_EC2_METADATA_DISABLED",
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+                "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
                 "ANTHROPIC_MODEL",
                 "ANTHROPIC_DEFAULT_OPUS_MODEL",
                 "ANTHROPIC_DEFAULT_SONNET_MODEL",
@@ -492,8 +493,12 @@ impl AcpxSidecarTransport {
         }
     }
 
-    pub(crate) fn bound_requests_by(&mut self, deadline: Option<Instant>) {
-        self.request_deadline = deadline;
+    pub(crate) fn bound_requests_by(&mut self, deadline: Option<Instant>) -> Option<Instant> {
+        std::mem::replace(&mut self.request_deadline, deadline)
+    }
+
+    pub(crate) fn request_deadline(&self) -> Option<Instant> {
+        self.request_deadline
     }
 
     pub fn process_id(&self) -> u32 {
@@ -682,6 +687,29 @@ impl AcpxSidecarTransport {
         command: GeneratedAcpxSidecarCommand,
         deadline: Instant,
     ) -> Result<Option<Value>, LocalRunnerError> {
+        match self.observe_outcome(command, deadline, false)? {
+            ObservationOutcome::Success(value) => Ok(Some(value)),
+            ObservationOutcome::Rejected(_) | ObservationOutcome::TimedOut(_) => Ok(None),
+        }
+    }
+
+    /// Sends a read-only observation bounded by `deadline`, settling any
+    /// earlier abandoned observation within the same budget without poisoning
+    /// a healthy transport when `deadline` expires.
+    pub(crate) fn observe_within(
+        &mut self,
+        command: GeneratedAcpxSidecarCommand,
+        deadline: Instant,
+    ) -> Result<ObservationOutcome, LocalRunnerError> {
+        self.observe_outcome(command, deadline, true)
+    }
+
+    fn observe_outcome(
+        &mut self,
+        command: GeneratedAcpxSidecarCommand,
+        deadline: Instant,
+        settle_abandoned: bool,
+    ) -> Result<ObservationOutcome, LocalRunnerError> {
         if self.poisoned {
             return Err(LocalRunnerError::invalid(
                 "ACPX sidecar transport is unavailable",
@@ -696,8 +724,38 @@ impl AcpxSidecarTransport {
                 "ACPX observation must be read-only",
             ));
         }
-        if self.abandoned_observation.is_some() || Instant::now() >= deadline {
-            return Ok(None);
+        let deadline = self
+            .request_deadline
+            .map_or(deadline, |bound| bound.min(deadline));
+        if settle_abandoned {
+            if let Some(request_id) = self.abandoned_observation.take() {
+                match self.receive_response(
+                    GeneratedAcpxSidecarCommand::SessionSnapshot,
+                    request_id,
+                    deadline,
+                ) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        self.abandoned_observation = Some(request_id);
+                        return Ok(ObservationOutcome::TimedOut(
+                            self.request_timeout_error(command),
+                        ));
+                    }
+                    Err(error) => {
+                        self.poison();
+                        return Err(error);
+                    }
+                }
+            }
+        } else if self.abandoned_observation.is_some() {
+            return Ok(ObservationOutcome::TimedOut(
+                self.request_timeout_error(command),
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Ok(ObservationOutcome::TimedOut(
+                self.request_timeout_error(command),
+            ));
         }
         let result = self
             .send_request(command, json!({}))
@@ -709,9 +767,13 @@ impl AcpxSidecarTransport {
                 Ok(result)
             });
         match result {
-            Ok(Some(CommandOutcome::Success(value))) => Ok(Some(value)),
-            Ok(Some(CommandOutcome::Rejected { .. })) => Ok(None),
-            Ok(None) => Ok(None),
+            Ok(Some(CommandOutcome::Success(value))) => Ok(ObservationOutcome::Success(value)),
+            Ok(Some(CommandOutcome::Rejected { error, .. })) => {
+                Ok(ObservationOutcome::Rejected(error))
+            }
+            Ok(None) => Ok(ObservationOutcome::TimedOut(
+                self.request_timeout_error(command),
+            )),
             Err(error) => {
                 self.poison();
                 Err(error)
@@ -774,7 +836,11 @@ impl AcpxSidecarTransport {
             return Ok(());
         };
         let command = GeneratedAcpxSidecarCommand::SessionSnapshot;
-        match self.receive_response(command, request_id, Instant::now() + self.request_timeout) {
+        let timeout_at = Instant::now() + self.request_timeout;
+        let deadline = self
+            .request_deadline
+            .map_or(timeout_at, |bound| bound.min(timeout_at));
+        match self.receive_response(command, request_id, deadline) {
             Ok(Some(_)) => Ok(()),
             result => {
                 self.poison();
@@ -1030,6 +1096,10 @@ impl AcpxSidecarTransport {
         }
     }
 
+    pub(crate) fn is_usable(&mut self) -> bool {
+        !self.poisoned && self.exited_error("session check").is_none()
+    }
+
     fn closed_error(&mut self, stage: &str) -> LocalRunnerError {
         self.drain_diagnostics(Duration::from_millis(20));
         let suffix = self.diagnostic_suffix();
@@ -1110,6 +1180,12 @@ impl AcpxSidecarTransport {
         self.buffered_event_bytes = 0;
         let _ = self.process.terminate_group();
     }
+}
+
+pub(crate) enum ObservationOutcome {
+    Success(Value),
+    Rejected(LocalRunnerError),
+    TimedOut(LocalRunnerError),
 }
 
 enum CommandOutcome {
@@ -1425,6 +1501,7 @@ fn response_error_classification(error: &ResponseError) -> &'static str {
         "AGENT_STARTUP_FAILED.OTHER" => return "agent_startup_other",
         "AGENT_DISCONNECTED" => return "agent_disconnected",
         "ACPX_TOOL_CALL_STALE" => return "provider_tool_call_retired",
+        "ACPX_TURN_SETTLED" => return "active_turn_settled",
         "AUTH_REQUIRED" => return "authentication_required",
         "COPILOT_AUTH_REQUIRED" => return "authentication_required",
         "COPILOT_INSTALLATION_INVALID" => return "agent_installation_invalid",
@@ -1705,6 +1782,7 @@ mod tests {
             ("ACPX_RUNTIME_PACKAGE_MISSING", "runtime_package_missing"),
             ("ACPX_TOOL_CALL_STALE", "provider_tool_call_retired"),
             ("ACPX_TOOL_CALL_STALE_EXTRA", "unclassified"),
+            ("ACPX_TURN_SETTLED", "active_turn_settled"),
             ("COPILOT_AUTH_REQUIRED", "authentication_required"),
             ("COPILOT_ENTITLEMENT_DENIED", "provider_entitlement_denied"),
             ("COPILOT_MODEL_UNAVAILABLE", "requested_model_unsupported"),

@@ -1,5 +1,4 @@
 import { withoutServerEnvironmentMarker } from "@paperclipai/adapter-utils/remote-command-environment";
-import { notifyStatusCardIssueChange } from "../services/status-card-notifications.js";
 import { removePluginWorkspace } from "../services/plugin-workspaces.js";
 import { assertSupportSessionMayMintCredentials, withoutGoogleOperationsForSupportSession } from "../services/cloud-support-session.js";
 import { canActorReadWorkspaceOperation } from "../services/heartbeat-run-privacy.js";
@@ -327,7 +326,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     if (!workspace) return;
     if (!(await assertWorkspacePrivacy(req, res, workspace.id))) return;
     if (!(await assertExecutionWorkspaceReadAllowed(req, res, workspace.companyId))) return;
-    const operations = await workspaceOperationsSvc.listForExecutionWorkspace(id);
+    const operations = await workspaceOperationsSvc.listForExecutionWorkspace(id, workspace.companyId);
     const visibleOperations = [];
     for (const operation of operations) {
       if (await canActorReadWorkspaceOperation(db, access, req.actor, operation)) visibleOperations.push(operation);
@@ -523,6 +522,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     // precede it. Invalid manifest diagnostics must fail before any operation or service
     // mutation, not merely before the reseed child process is spawned.
     await workspaceOperationsSvc.assertRuntimeControlAvailable({
+      companyId: existing.companyId,
       executionWorkspaceId: existing.id,
       action,
     });
@@ -608,7 +608,11 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
             leaseClaimResult = await runtimeLeases.claim({ companyId: existing.companyId,
               executionWorkspaceId: existing.id, action, owner: authorization });
           }
-          await workspaceOperationsSvc.assertRuntimeControlAvailable({ executionWorkspaceId: existing.id, action });
+          await workspaceOperationsSvc.assertRuntimeControlAvailable({
+            companyId: existing.companyId,
+            executionWorkspaceId: existing.id,
+            action,
+          });
           // Migration uses this lifecycle fence and refuses every running operation.
           // Publish before unlocking; host I/O starts only after the row is visible.
           await publish();
@@ -1313,7 +1317,6 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
 
       if (existing.mode === "shared_workspace") {
         await db.transaction(async tx => {
-          await notifyStatusCardIssueChange(tx, existing.companyId);
           await tx
           .update(issues)
           .set({

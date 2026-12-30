@@ -34,6 +34,7 @@ import { SIDEBAR_SCROLL_RESET_STATE } from "../lib/navigation-scroll";
 import { queryKeys } from "../lib/queryKeys";
 import { cn, agentRouteRef, agentUrl } from "../lib/utils";
 import { useAgentOrder } from "../hooks/useAgentOrder";
+import { useChatInitialLoadSettled } from "../hooks/useChatInitialLoadSettled";
 import {
   isStarred,
   resourceMembershipState,
@@ -146,7 +147,7 @@ function SidebarAgentItem({
   const editHref = `${agentUrl(agent)}/configuration`;
   const isActive = activeAgentId === routeRef;
   const isPaused = agent.status === "paused";
-  const isBudgetPaused = isPaused && agent.pauseReason === "budget";
+  const isBudgetPaused = isPaused && (agent.pauseReason === "budget" || agent.pauseReason === "budget_unpriced");
   const hasInvalidOrgChain = agent.orgChainHealth?.status === "invalid_org_chain";
   const pauseResumeLabel = isPaused ? "Resume agent" : "Pause agent";
   const pauseResumeDisabled = disabled || agent.status === "pending_approval" || isBudgetPaused || (isPaused && hasInvalidOrgChain);
@@ -183,7 +184,8 @@ function SidebarAgentItem({
         ) : undefined
       }
       liveAccessory={
-        agent.pauseReason === "budget" ? <BudgetSidebarMarker title="Agent paused by budget" /> : undefined
+        agent.pauseReason === "budget" || agent.pauseReason === "budget_unpriced"
+          ? <BudgetSidebarMarker title={agent.pauseReason === "budget" ? "Agent paused by budget" : "Agent paused: a budget has usage with no known price"} /> : undefined
       }
     />
   );
@@ -261,7 +263,7 @@ function SidebarAgentItem({
               onPauseResume(agent, isPaused ? "resume" : "pause");
             }}
             disabled={pauseResumeDisabled}
-            title={isBudgetPaused ? "Agent was paused by budget limits" : undefined}
+            title={isBudgetPaused ? agent.pauseReason === "budget" ? "Agent was paused by budget limits" : "Agent was paused because a budget has usage with no known price" : undefined}
           >
             {isPaused ? <PlayCircle className="size-4" /> : <PauseCircle className="size-4" />}
             <span>{pauseResumeDisabledLabel}</span>
@@ -295,6 +297,7 @@ export function SidebarAgents({ streamlined = false }: { streamlined?: boolean }
   const { isMobile, setSidebarOpen } = useSidebar();
   const { pushToast } = useToastActions();
   const location = useLocation();
+  const chatChromeReady = useChatInitialLoadSettled();
 
   const { data: agents } = useQuery({
     ...companyAgentsQuery(selectedCompanyId!),
@@ -308,7 +311,7 @@ export function SidebarAgents({ streamlined = false }: { streamlined?: boolean }
   const { data: builtInAgents } = useQuery({
     queryKey: queryKeys.builtInAgents.list(selectedCompanyId!),
     queryFn: () => builtInAgentsApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId && builtInAgentsEnabled,
+    enabled: !!selectedCompanyId && builtInAgentsEnabled && chatChromeReady,
   });
   const builtInStatusByAgentId = useMemo(() => {
     const map = new Map<string, BuiltInAgentStatus>();
@@ -327,7 +330,7 @@ export function SidebarAgents({ streamlined = false }: { streamlined?: boolean }
     companyId: selectedCompanyId,
     resourceKey: "live-runs",
     queryKey: liveRunsQueryKey,
-    enabled: !!selectedCompanyId,
+    enabled: !!selectedCompanyId && chatChromeReady,
     // Event-sourced via LiveUpdatesProvider (issue 9627); no interval poll needed.
     refetchInterval: false,
     leaderOnly: true,

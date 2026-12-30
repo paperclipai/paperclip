@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useParams } from "@/lib/router";
 import {
   Activity,
   FileCode2,
@@ -62,26 +63,34 @@ function useAgentContextualNavigation({
   labels,
 }: AgentContextualNavigationProps) {
   const queryClient = useQueryClient();
-  const { selectedCompanyId } = useCompany();
+  const { companyPrefix } = useParams<{ companyPrefix?: string }>();
+  const { companies, selectedCompanyId } = useCompany();
+  const routeCompanyId = useMemo(() => {
+    if (!companyPrefix || !Array.isArray(companies)) return null;
+    const requestedPrefix = companyPrefix.toUpperCase();
+    return companies.find((company) => company.issuePrefix.toUpperCase() === requestedPrefix)?.id ?? null;
+  }, [companies, companyPrefix]);
+  const lookupCompanyId = routeCompanyId ?? selectedCompanyId ?? undefined;
   const shouldResolveAgent = !agentId || !agentName;
   const { data: resolvedAgent } = useQuery({
-    queryKey: agentDetailQueryKey(agentRef, selectedCompanyId),
-    queryFn: () => fetchAgentDetailWithAliases(queryClient, agentRef, selectedCompanyId),
-    enabled: shouldResolveAgent && Boolean(agentRef && selectedCompanyId),
+    queryKey: agentDetailQueryKey(agentRef, lookupCompanyId),
+    queryFn: () => fetchAgentDetailWithAliases(queryClient, agentRef, lookupCompanyId),
+    enabled: shouldResolveAgent && Boolean(agentRef && lookupCompanyId),
     staleTime: AGENT_DETAIL_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
   const resolvedId = agentId ?? resolvedAgent?.id;
+  const resolvedCompanyId = resolvedAgent?.companyId ?? lookupCompanyId;
   const { slots: declaredTabs } = usePluginSlots({
     slotTypes: ["detailTab"],
     entityType: "agent",
-    companyId: resolvedAgent?.companyId ?? selectedCompanyId,
+    companyId: resolvedCompanyId,
     enabled: Boolean(resolvedId),
   });
   const { slots: pluginTabs } = useAgentEnvironmentSlots(
     declaredTabs,
     resolvedId,
-    resolvedAgent?.companyId ?? selectedCompanyId,
+    resolvedCompanyId,
   );
   const resolvedName = agentName ?? resolvedAgent?.name ?? "Agent";
 

@@ -513,7 +513,7 @@ async function runAttempt(input: {
   const startedAtMs = Date.now();
   const sharedMemoryBaseline = snapshotDarwinSharedMemory();
   const sandboxedAgents = agentFilesystemSandboxApplies({ platform: process.platform, executions, installedRelease: Boolean(installedCli) });
-  const temporaryParent = agentTemporaryParent(sandboxedAgents);
+  const temporaryParent = agentTemporaryParent(sandboxedAgents, repositoryRoot);
   const temporaryRoot = await createRunnerE2ETemporaryRoot(temporaryParent);
   const selectedPrivateInputsDirectory = path.join(temporaryRoot, "selected-private-inputs");
   const privateDir = manualPrivateHandoff ? path.join(manualPrivateHandoff.root, "capture") : path.join(temporaryRoot, "artifacts-private");

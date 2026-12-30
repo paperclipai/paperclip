@@ -1,7 +1,7 @@
 import { REST_CONNECTORS } from "./rest-registry.js";
 import { getConnectableAppDefinition, reviewedToolRisk, type ToolRiskLevel } from "@paperclipai/shared";
 import { NATIVE_PROVIDER_CATALOGS } from "../native-provider-catalogs.js";
-import { classifyRailwayToolRisk, isRailwayEndpoint } from "../railway.js";
+import { classifyRailwayToolRisk, isRailwayEndpoint, normalizeRailwayToolName, RAILWAY_HOSTED_LOG_TOOL } from "../railway.js";
 import { braintrustRisk } from "./braintrust/risk.js";
 import { enterpretRisk } from "./enterpret/risk.js";
 import { okaraRisk } from "./okara/risk.js";
@@ -16,12 +16,17 @@ interface ConnectionIdentity {
   config: Record<string, unknown>;
 }
 
+// Returns the former Paperclip classification for a reviewed correction.
+// Catalog publication still verifies that the provider descriptor is identical.
+type PreviousRiskForRefresh = (name: string, risk: ToolRiskLevel) => ToolRiskLevel | undefined;
+
 interface ReviewedToolPolicy {
   sourceTemplateKey: string;
   classifyRisk?: (tool: ToolDescriptor) => ToolRiskLevel | null;
   quarantineNewEntries: boolean;
   matchesConnection?: (connection: ConnectionIdentity) => boolean;
   matchesEndpoint?: (connection: ConnectionIdentity) => boolean;
+  previousRiskForRefresh?: PreviousRiskForRefresh;
 }
 
 // Provider selection belongs here; authorization, catalog transitions, and
@@ -37,6 +42,8 @@ const reviewedPolicies: ReviewedToolPolicy[] = [
     sourceTemplateKey: "railway",
     quarantineNewEntries: true,
     classifyRisk: classifyRailwayToolRisk,
+    previousRiskForRefresh: (name, risk) =>
+      risk === "read" && normalizeRailwayToolName(name) === RAILWAY_HOSTED_LOG_TOOL ? "write" : undefined,
     matchesConnection: connection => isRailwayEndpoint(connection.config.url),
     // A custom connection to the exact reviewed endpoint gets the same risk
     // review and drift handling, without enabling the native API bridge.
@@ -77,13 +84,28 @@ export function connectorToolPolicy(sourceTemplateKey?: string | null, connectio
   sourceTemplateKey: string | null;
   classifyRisk?: (tool: ToolDescriptor) => ToolRiskLevel | null;
   quarantineNewEntries: boolean;
+  previousRiskForRefresh?: PreviousRiskForRefresh;
 } {
-  const policy = (connection && reviewedPolicies.find(candidate => candidate.matchesEndpoint?.(connection)))
-    || bySource.get(sourceTemplateKey ?? "")
-    || declaredPolicy(sourceTemplateKey);
+  const endpointPolicy = connection && reviewedPolicies.find(candidate => candidate.matchesEndpoint?.(connection));
+  const sourcePolicy = bySource.get(sourceTemplateKey ?? "");
+  const declared = declaredPolicy(sourceTemplateKey);
+  if (!endpointPolicy && sourcePolicy && declared) {
+    // An app can pair a reviewed REST adapter with other methods (such as a
+    // hosted MCP server) whose tools only its declared review lists. The
+    // adapter classifies its own tools; the declared review covers the rest,
+    // and connections the adapter does not serve keep the declared quarantine.
+    const servesConnection = !connection || !sourcePolicy.matchesConnection || sourcePolicy.matchesConnection(connection);
+    return {
+      sourceTemplateKey: sourcePolicy.sourceTemplateKey,
+      classifyRisk: tool => sourcePolicy.classifyRisk?.(tool) ?? declared.classifyRisk?.(tool) ?? null,
+      quarantineNewEntries: servesConnection ? sourcePolicy.quarantineNewEntries : declared.quarantineNewEntries,
+    };
+  }
+  const policy = endpointPolicy || sourcePolicy || declared;
   return {
     sourceTemplateKey: policy?.sourceTemplateKey ?? sourceTemplateKey ?? null,
     classifyRisk: policy?.classifyRisk,
+    previousRiskForRefresh: endpointPolicy?.previousRiskForRefresh,
     // Initial setup declares this default before discovery. Subsequent
     // refresh/reconnect preserves it only for the reviewed connection identity.
     quarantineNewEntries: Boolean(policy?.quarantineNewEntries

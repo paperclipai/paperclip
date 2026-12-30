@@ -27,6 +27,17 @@ export const AI_PROVIDERS: Record<
   },
 };
 
+export function aiConnectionProviderName(
+  connection: Pick<AiConnectionMetadata, "provider" | "routing">,
+): string {
+  if (connection.routing?.kind === "youcom-inference") return "You.com Inference Router";
+  if (connection.routing?.kind === "boundless") return "Boundless";
+  if (connection.routing?.kind === "bedrock") return "Amazon Bedrock";
+  if (connection.routing?.kind === "microsoft-foundry") return "Microsoft Foundry";
+  if (connection.routing?.kind === "aws-agentcore") return "AWS Bedrock & AgentCore";
+  return AI_PROVIDERS[connection.provider].name;
+}
+
 export type AiConnectionSummary = Omit<AiManagedConnectionSummary, "isDefault"> & { isDefault?: boolean };
 
 /** Before model selection, test harness support without excluding multi-provider accounts. */
@@ -67,13 +78,12 @@ export function aiMethodLabel(provider: AiProvider, method: AiAuthMethod) {
 }
 
 export function aiConnectionDisplayLabel(connection: AiConnectionSummary) {
-  const personal = connection.ownership === "personal";
-  return [
-    connection.name,
-    aiMethodLabel(connection.provider, connection.method),
-    personal ? "Personal" : "Company shared",
-    connection.accountLabel || connection.ownerName,
-  ].filter(Boolean).join(" · ");
+  const title = connection.method === "subscription"
+    ? `${aiConnectionProviderName(connection)} subscription`
+    : connection.name;
+  const whose = connection.accountLabel
+    || (connection.ownership === "shared" ? "Company shared" : connection.ownerName);
+  return [title, whose].filter(Boolean).join(" · ");
 }
 
 export function matchesAiRequirement(
@@ -147,4 +157,28 @@ export function bindingProblem(
   )
     return "This credential is not shared with you. Choose a connection you can use.";
   return aiConnectionProblem(connection);
+}
+
+export function aiConnectionRestrictedAudienceWarning(
+  binding: AiConnectionBinding | undefined,
+  connection: AiConnectionSummary | undefined,
+): string | null {
+  if (!binding || binding.mode === "responsible_user") return null;
+  if (binding.mode === "delegated") {
+    const owner = connection?.ownerName && connection.ownerName !== "You"
+      ? connection.ownerName
+      : "you";
+    return `Only ${owner} can use this connection — other teammates running this agent will need their own default or access. Use Responsible user’s default for shared agents.`;
+  }
+  const restricted = connection?.restrictedAudience;
+  if (!restricted) return null;
+  const parts: string[] = [];
+  if (restricted.userCount > 0) {
+    parts.push(`${restricted.userCount} ${restricted.userCount === 1 ? "person" : "people"}`);
+  }
+  if (restricted.teamCount > 0) {
+    parts.push(`${restricted.teamCount} ${restricted.teamCount === 1 ? "team" : "teams"}`);
+  }
+  if (parts.length === 0) return null;
+  return `Only ${parts.join(" and ")} can use this connection — other teammates running this agent will need their own default or access. Use Responsible user’s default for shared agents.`;
 }

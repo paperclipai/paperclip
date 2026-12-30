@@ -231,6 +231,29 @@ describe("runner API catalog", () => {
     expect(searchRunnerApi({ query: "for an the" }).results).toEqual([]);
   });
 
+  it("leads from a connection access summary to the call that runs an action as the other agent", () => {
+    const access = "GET /api/tool-connections/{connectionId}/test-agents/{agentId}/access";
+    const testCall = "POST /api/tool-connections/{connectionId}/test-calls";
+    expect(searchRunnerApi({ query: access }).results[0]?.description).toContain(testCall);
+    for (const query of [
+      "test connection as another agent",
+      "check whether an agent can read through a tool connection",
+    ]) expect(searchRunnerApi({ query, limit: 10 }).results.map(row => row.operationId), query).toContain(testCall);
+    expect(searchRunnerApi({ query: testCall }).results[0]?.description).toContain("agentId");
+  });
+
+  it("finds the one read that lists every decision waiting on a person", () => {
+    const feed = "GET /api/companies/{companyId}/attention";
+    for (const query of [
+      "decisions waiting on a person",
+      "pending approvals and questions for the user",
+      "pending interactions approvals inbox",
+    ]) expect(searchRunnerApi({ query }).results.map(row => row.operationId), query).toContain(feed);
+    expect(searchRunnerApi({ query: "list pending interactions for issue" }).results[0]?.operationId)
+      .toBe("GET /api/issues/{id}/interactions");
+    expect(searchRunnerApi({ query: feed }).results[0]?.description).toContain("list_approvals");
+  });
+
   it("ranks natural language, explains dedicated alternatives, and supports exact lookup", () => {
     expect(
       searchRunnerApi({ query: "create project" }).results.map(
@@ -479,6 +502,45 @@ describe("runner API request boundary", () => {
     expect(result).toMatchObject({ ok: false, error: "api_transport_failure", outcome: "unknown" });
     expect(JSON.stringify(result)).not.toContain("private-fixture-value");
     expect(request).toHaveBeenCalledOnce();
+  });
+  it("checks authority before dispatch and once after a short response body", async () => {
+    const order: string[] = [];
+    const request = vi.fn<typeof fetch>(async () => {
+      order.push("fetch");
+      return Response.json([{ id: "fixture-project" }]);
+    });
+    const result = await executeRunnerApi({ operationId: projects }, context, {
+      ...io(request), beforeDispatch: async () => { order.push("authority"); },
+    });
+    expect(result).toMatchObject({ ok: true, status: 200, data: [{ id: "fixture-project" }] });
+    expect(order).toEqual(["authority", "fetch", "authority"]);
+  });
+  it("checks authority before a large response spills to disk", async () => {
+    const order: string[] = [];
+    const request = vi.fn<typeof fetch>(async () => {
+      order.push("fetch");
+      return Response.json([{ id: "x".repeat(40_000) }]);
+    });
+    const result = await executeRunnerApi({ operationId: projects }, context, {
+      ...io(request),
+      beforeDispatch: async () => { order.push("authority"); },
+      reserveResponseCapture: async () => { order.push("reserve"); return async () => {}; },
+    });
+    expect(result).toMatchObject({ ok: true, status: 200, artifact: { artifactId: "artifact-a" } });
+    expect(order.slice(0, 4)).toEqual(["authority", "fetch", "authority", "reserve"]);
+    expect(order.at(-1)).toBe("authority");
+  });
+  it("withholds a read response when the run is revoked during HTTP", async () => {
+    let authorized = true;
+    const request = vi.fn<typeof fetch>(async () => {
+      authorized = false;
+      return Response.json({ secret: "revoked-read-fixture" });
+    });
+    const result = await executeRunnerApi({ operationId: projects }, context, {
+      ...io(request), beforeDispatch: async () => { if (!authorized) throw new Error("Run revoked"); },
+    });
+    expect(result).toMatchObject({ ok: false, error: "api_transport_failure", outcome: "read_failed" });
+    expect(JSON.stringify(result)).not.toContain("revoked-read-fixture");
   });
   it("forwards only server-owned authentication and preserves API denials", async () => {
     const request = vi.fn<typeof fetch>(async () =>
@@ -882,6 +944,14 @@ describe("runner API request boundary", () => {
       await executeRunnerApi({ operationId: optional.operationId }, context, io(request)).catch(() => undefined);
       expect(request).toHaveBeenCalledTimes(1);
     }
+  });
+  it("sends an operation that has no fields without a body and tells the model none is required", async () => {
+    const operationId = "POST /api/issues/{id}/documents/{key}/revisions/{revisionId}/restore";
+    const request = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
+    await expect(executeRunnerApi({ operationId, pathParams: { id: "issue-a", key: "plan", revisionId: "revision-a" } }, context, io(request)))
+      .resolves.toMatchObject({ ok: true });
+    expect(request.mock.calls[0]![1]?.body).toBeUndefined();
+    expect(runnerApiOperation(operationId).requestBody?.required).toBe(false);
   });
   it("keeps read-only save options off the call_api schema the model sees", () => {
     const callApi = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(descriptor => descriptor.operationId === "call_api")!;

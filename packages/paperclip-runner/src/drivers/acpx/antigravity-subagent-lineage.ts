@@ -4,12 +4,14 @@
  * Antigravity (`agy acp`) spawns subagents in two ways:
  *
  * 1. Normal mode: `invoke_subagent` tool calls (`title: "Run invoke_subagent"`,
- *    `rawInput: { Prompt, Role, TypeName, Model? }`). The tool call runs
- *    synchronously (`in_progress` -> `completed` / `failed` / `cancelled`).
+ *    `rawInput: { Prompt, Role, TypeName, Model? }`). In live `agy acp`, the
+ *    tool call often completes immediately at launch with no `rawOutput` or
+ *    `content` while the subagent runs asynchronously until turn end; when
+ *    output is present (or the call fails/cancels), it settles immediately.
  * 2. `/swarm` mode: `swarm` tool calls with `action: "add"` (`name`, `brief`,
- *    optional `model`) launch an asynchronous helper whose `add` tool call
- *    completes immediately at launch, and a later `swarm` call with
- *    `action: "kill" | "remove" | "stop"` settles that helper by name.
+ *    optional `model`, `n`, `tasks`) launch one or more asynchronous helpers
+ *    whose `add` tool call completes immediately at launch, and a later `swarm`
+ *    call with `action: "kill" | "remove" | "stop"` settles that helper by name.
  *
  * This tracker remembers subagent identity per tool call (and active swarm
  * helpers by name) and annotates matching events with `paperclipSubagent` so
@@ -25,6 +27,12 @@ import {
 } from "../../claude-subagent-lineage.js";
 import type { AcpRuntimeEventShape } from "../../provider-events.js";
 
+export interface AntigravitySwarmDelegationMember {
+  name: string;
+  summary: string | null;
+  prompt: string | null;
+}
+
 export type AntigravitySwarmDelegationMeta =
   | {
       action: "add";
@@ -32,6 +40,7 @@ export type AntigravitySwarmDelegationMeta =
       summary: string | null;
       prompt: string | null;
       model: string | null;
+      members?: readonly AntigravitySwarmDelegationMember[];
     }
   | {
       action: "stop";
@@ -43,6 +52,7 @@ export interface AntigravitySwarmEventAnnotation {
 }
 
 const MAX_TRACKED = 256;
+const MAX_SWARM_ADD_EXPANSION = 64;
 const MAX_RESULT_CHARS = 4_000;
 const TRUNCATED_RESULT_MARKER = "\n\n[Result truncated]";
 const INVOKE_SUBAGENT_TITLE = /^(?:run\s+)?invoke_subagent$/i;
@@ -131,12 +141,34 @@ function swarmMetaFromEvent(event: AcpRuntimeEventShape & AntigravitySwarmEventA
     const summary = /^monitor$/i.test(name)
       ? "Watches for stalls"
       : (firstSentence(brief, 240) ?? `Helper ${name}`);
+    const rawTasks = Array.isArray(input.tasks)
+      ? input.tasks.slice(0, MAX_SWARM_ADD_EXPANSION).map((item) => shortText(item, 4_000)).filter((item): item is string => item !== null)
+      : [];
+    const rawN = input.n;
+    const count = rawTasks.length > 0
+      ? rawTasks.length
+      : typeof rawN === "number" && Number.isInteger(rawN) && rawN > 1
+        ? Math.min(rawN, MAX_SWARM_ADD_EXPANSION)
+        : 1;
+    let members: AntigravitySwarmDelegationMember[] | undefined;
+    if (rawTasks.length > 0 || count > 1) {
+      members = Array.from({ length: count }, (_, index) => {
+        const memberName = `${name}-${index + 1}`.slice(0, 160);
+        const taskSlice = rawTasks[index];
+        return {
+          name: memberName,
+          summary: taskSlice ? (firstSentence(brief ? `${taskSlice}: ${brief}` : taskSlice, 240) ?? summary) : summary,
+          prompt: taskSlice ? (brief ? `${taskSlice}\n\n${brief}` : taskSlice).slice(0, 4_000) : brief,
+        };
+      });
+    }
     return {
       action: "add",
       name,
       summary,
       prompt: brief,
       model: shortText(input.model, 240),
+      ...(members ? { members } : {}),
     };
   }
   if (action === "kill" || action === "remove" || action === "stop") {
@@ -169,6 +201,7 @@ export function createAntigravitySubagentLineageTracker<
 >(): AntigravitySubagentLineageTracker<T> {
   const invokeSubagents = new Map<string, AcpxSubagentIdentity>();
   const swarmSubagents = new Map<string, { helperKey: string; identity: AcpxSubagentIdentity }>();
+  const swarmBatchIds = new Map<string, string[]>();
   const activeSwarmHelpers = new Map<string, string>();
   const pendingStopCalls = new Map<string, string>();
 
@@ -182,38 +215,76 @@ export function createAntigravitySubagentLineageTracker<
 
     // 1. `/swarm` add / kill / remove / stop
     const swarmMeta = swarmMetaFromEvent(event);
+    const knownBatch = swarmBatchIds.get(toolCallId);
     const knownSwarm = swarmSubagents.get(toolCallId);
-    if (swarmMeta?.action === "add" || knownSwarm !== undefined) {
-      const helperName = swarmMeta?.action === "add" ? swarmMeta.name : (knownSwarm?.identity.role ?? "helper");
-      const helperKey = helperName.toLowerCase();
-      const previous = knownSwarm?.identity;
-      let state: AcpxSubagentState;
-      if (status === "failed") {
-        state = "failed";
-        if (activeSwarmHelpers.get(helperKey) === toolCallId) activeSwarmHelpers.delete(helperKey);
-      } else if (status === "interrupted") {
-        state = "interrupted";
-        if (activeSwarmHelpers.get(helperKey) === toolCallId) activeSwarmHelpers.delete(helperKey);
-      } else {
-        // `swarm(action: "add")` completes immediately on launch while the helper runs asynchronously.
-        state = previous?.state && previous.state !== "running" ? previous.state : "running";
-        if (state === "running" && helperKey) {
-          remember(activeSwarmHelpers, helperKey, toolCallId);
+    if (swarmMeta?.action === "add" || knownBatch !== undefined || knownSwarm !== undefined) {
+      const members: ReadonlyArray<{ delegationId: string; name: string; summary: string | null; prompt: string | null }> =
+        swarmMeta?.action === "add" && swarmMeta.members?.length
+          ? swarmMeta.members.map((member, index) => ({
+              delegationId: swarmMeta.members!.length > 1 ? `${toolCallId}:${index + 1}` : toolCallId,
+              name: member.name,
+              summary: member.summary,
+              prompt: member.prompt,
+            }))
+          : knownBatch !== undefined
+            ? knownBatch.map((delegationId) => {
+                const tracked = swarmSubagents.get(delegationId);
+                return {
+                  delegationId,
+                  name: tracked?.identity.role ?? "helper",
+                  summary: tracked?.identity.description ?? null,
+                  prompt: tracked?.identity.prompt ?? null,
+                };
+              })
+            : [
+                {
+                  delegationId: toolCallId,
+                  name: swarmMeta?.action === "add" ? swarmMeta.name : (knownSwarm?.identity.role ?? "helper"),
+                  summary: swarmMeta?.action === "add" ? swarmMeta.summary : (knownSwarm?.identity.description ?? null),
+                  prompt: swarmMeta?.action === "add" ? swarmMeta.prompt : (knownSwarm?.identity.prompt ?? null),
+                },
+              ];
+
+      const identities: AcpxSubagentIdentity[] = [];
+      const delegationIds: string[] = [];
+      for (const member of members) {
+        const helperName = member.name || "helper";
+        const helperKey = helperName.toLowerCase();
+        const previous = swarmSubagents.get(member.delegationId)?.identity;
+        let state: AcpxSubagentState;
+        if (status === "failed") {
+          state = "failed";
+          if (activeSwarmHelpers.get(helperKey) === member.delegationId) activeSwarmHelpers.delete(helperKey);
+        } else if (status === "interrupted") {
+          state = "interrupted";
+          if (activeSwarmHelpers.get(helperKey) === member.delegationId) activeSwarmHelpers.delete(helperKey);
+        } else {
+          // `swarm(action: "add")` completes immediately on launch while the helper runs asynchronously.
+          state = previous?.state && previous.state !== "running" ? previous.state : "running";
+          if (state === "running" && helperKey) {
+            remember(activeSwarmHelpers, helperKey, member.delegationId);
+          }
         }
+        const next: AcpxSubagentIdentity = {
+          delegationId: member.delegationId,
+          role: helperName || previous?.role || null,
+          description: member.summary ?? previous?.description ?? null,
+          prompt: member.prompt ?? previous?.prompt ?? null,
+          model: (swarmMeta?.action === "add" ? swarmMeta.model : null) ?? previous?.model ?? null,
+          progress: previous?.progress ?? null,
+          async: true,
+          state,
+          result: state === "running" ? null : (outputText ?? previous?.result ?? null),
+        };
+        remember(swarmSubagents, member.delegationId, { helperKey, identity: next });
+        identities.push(next);
+        delegationIds.push(member.delegationId);
       }
-      const next: AcpxSubagentIdentity = {
-        delegationId: toolCallId,
-        role: helperName || previous?.role || null,
-        description: (swarmMeta?.action === "add" ? swarmMeta.summary : null) ?? previous?.description ?? null,
-        prompt: (swarmMeta?.action === "add" ? swarmMeta.prompt : null) ?? previous?.prompt ?? null,
-        model: (swarmMeta?.action === "add" ? swarmMeta.model : null) ?? previous?.model ?? null,
-        progress: previous?.progress ?? null,
-        async: true,
-        state,
-        result: state === "running" ? null : (outputText ?? previous?.result ?? null),
-      };
-      remember(swarmSubagents, toolCallId, { helperKey, identity: next });
-      return { ...event, paperclipSubagent: next };
+      if (identities.length > 1) {
+        remember(swarmBatchIds, toolCallId, delegationIds);
+        return { ...event, paperclipSubagents: identities };
+      }
+      return { ...event, paperclipSubagent: identities[0] };
     }
 
     const stopHelperKey = swarmMeta?.action === "stop"
@@ -257,6 +328,23 @@ export function createAntigravitySubagentLineageTracker<
         (rawTypeName && rawRole ? rawRole : null) ??
         knownInvoke?.description ??
         firstSentence(rawPrompt, 240);
+      const result = outputText ?? knownInvoke?.result ?? null;
+      let isAsync = knownInvoke?.async ?? false;
+      let state: AcpxSubagentState | null = knownInvoke?.state ?? null;
+      if (status === "failed") {
+        state = "failed";
+      } else if (status === "interrupted") {
+        state = "interrupted";
+      } else if (status === "completed") {
+        if (result) {
+          state = "completed";
+        } else {
+          // Live `agy acp` completes `invoke_subagent` immediately at launch with no output
+          // while the subagent continues running asynchronously until turn settlement.
+          isAsync = true;
+          state = "running";
+        }
+      }
       const next: AcpxSubagentIdentity = {
         delegationId: toolCallId,
         role,
@@ -264,9 +352,9 @@ export function createAntigravitySubagentLineageTracker<
         prompt: rawPrompt ?? knownInvoke?.prompt ?? null,
         model: shortText(input.Model ?? input.model, 240) ?? knownInvoke?.model ?? null,
         progress: knownInvoke?.progress ?? null,
-        async: false,
-        state: null,
-        result: outputText ?? knownInvoke?.result ?? null,
+        async: isAsync,
+        state,
+        result: state === "running" ? null : result,
       };
       remember(invokeSubagents, toolCallId, next);
       return { ...event, paperclipSubagent: next };
@@ -296,6 +384,22 @@ export function createAntigravitySubagentLineageTracker<
     }
     activeSwarmHelpers.clear();
     pendingStopCalls.clear();
+    for (const [callId, identity] of invokeSubagents) {
+      if (!identity.async || identity.state !== "running") continue;
+      const settled: AcpxSubagentIdentity = {
+        ...identity,
+        delegationId: callId,
+        state: "completed",
+      };
+      remember(invokeSubagents, callId, settled);
+      settledEvents.push({
+        type: "tool_call",
+        tag: "tool_call_update",
+        toolCallId: callId,
+        status: "completed",
+        paperclipSubagent: settled,
+      });
+    }
     return settledEvents;
   };
 

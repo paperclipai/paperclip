@@ -6,6 +6,12 @@ import type { NativeRunSpanScope, NativeRunTrace } from "./native-run-trace.js";
  * `receipt` is durable idempotency-receipt persistence, and `handler` is the
  * remaining tool body. Phase totals are exclusive: a nested phase is charged
  * to itself, never to its enclosing phase.
+ *
+ * Totals are wall time, not summed per-frame time. A call that runs phases
+ * concurrently (for example `run_paperclip_script` dispatching nested tools in
+ * parallel) charges each instant once, so `authorizeMs + receiptMs` never
+ * exceeds the call's duration. When an `authorize` and a `receipt` frame are
+ * both innermost at the same instant, the instant is charged to `receipt`.
  */
 export type NativeToolPhase = "authorize" | "receipt" | "handler";
 
@@ -16,12 +22,32 @@ interface ToolPhaseState {
   now: () => number;
   totals: Record<NativeToolPhase, number>;
   phaseSpans: number;
+  /** Frames per phase that are open and not inside an open nested phase. */
+  innermost: Record<NativeToolPhase, number>;
+  markMs: number;
 }
 
 interface ToolPhaseFrame {
   state: ToolPhaseState;
   phase: NativeToolPhase | null;
-  childMs: number;
+  /** Open nested phase frames started from this frame. */
+  openChildren: number;
+  parent: ToolPhaseFrame | null;
+  closed: boolean;
+}
+
+/** Charge the wall time since the last change to the phase innermost at that time. */
+function advancePhaseClock(state: ToolPhaseState, atMs: number) {
+  const elapsed = Math.max(0, atMs - state.markMs);
+  state.markMs = Math.max(state.markMs, atMs);
+  if (elapsed === 0) return;
+  if (state.innermost.receipt > 0) state.totals.receipt += elapsed;
+  else if (state.innermost.authorize > 0) state.totals.authorize += elapsed;
+  else if (state.innermost.handler > 0) state.totals.handler += elapsed;
+}
+
+function adjustInnermost(state: ToolPhaseState, frame: ToolPhaseFrame | null, delta: 1 | -1) {
+  if (frame?.phase) state.innermost[frame.phase] += delta;
 }
 
 // Each tool call bounds its OpenTelemetry phase spans; totals always accumulate.
@@ -53,7 +79,12 @@ export async function measureToolPhase<T>(phase: NativeToolPhase, work: () => Pr
       scope = undefined;
     }
   }
-  const frame: ToolPhaseFrame = { state, phase, childMs: 0 };
+  const frame: ToolPhaseFrame = { state, phase, openChildren: 0, parent, closed: false };
+  advancePhaseClock(state, startedAtMs);
+  // The parent stops being innermost while its first open child runs. A closed
+  // parent (a detached phase started after it ended) is already not innermost.
+  if (parent.openChildren++ === 0 && !parent.closed) adjustInnermost(state, parent, -1);
+  state.innermost[phase] += 1;
   let outcome: "ok" | "failed" = "ok";
   try {
     return await phaseStorage.run(frame, () => (scope ? state.trace.run(scope, work) : work()));
@@ -62,9 +93,11 @@ export async function measureToolPhase<T>(phase: NativeToolPhase, work: () => Pr
     throw error;
   } finally {
     const endedAtMs = state.now();
-    const elapsedMs = Math.max(0, endedAtMs - startedAtMs);
-    state.totals[phase] += Math.max(0, elapsedMs - frame.childMs);
-    parent.childMs += elapsedMs;
+    advancePhaseClock(state, endedAtMs);
+    // A frame with still-open children (abandoned concurrent work) is not innermost.
+    if (frame.openChildren === 0) state.innermost[phase] -= 1;
+    frame.closed = true;
+    if (--parent.openChildren === 0 && !parent.closed) adjustInnermost(state, parent, 1);
     if (scope) {
       try { await state.trace.end(scope, { endedAtMs, outcome }); } catch { /* Diagnostics never change tool control flow. */ }
     }
@@ -154,8 +187,9 @@ export function createNativeToolTrace(trace: NativeRunTrace, now: () => number, 
       const state: ToolPhaseState = {
         trace, executeScope: scope, operation: op, now,
         totals: { authorize: 0, receipt: 0, handler: 0 }, phaseSpans: 0,
+        innermost: { authorize: 0, receipt: 0, handler: 0 }, markMs: startedAtMs,
       };
-      const root: ToolPhaseFrame = { state, phase: null, childMs: 0 };
+      const root: ToolPhaseFrame = { state, phase: null, openChildren: 0, parent: null, closed: false };
       let outcome: "ok" | "failed" = "ok";
       try {
         const result = await trace.run(scope, () => phaseStorage.run(root, work));
@@ -167,6 +201,7 @@ export function createNativeToolTrace(trace: NativeRunTrace, now: () => number, 
       } finally {
         const endedAtMs = now();
         const durationMs = Math.max(0, endedAtMs - startedAtMs);
+        advancePhaseClock(state, endedAtMs);
         const authorizeMs = state.totals.authorize, receiptMs = state.totals.receipt;
         const handlerMs = Math.max(0, durationMs - authorizeMs - receiptMs);
         await trace.end(scope, { endedAtMs, outcome, attributes: { authorizeMs, receiptMs, handlerMs } });

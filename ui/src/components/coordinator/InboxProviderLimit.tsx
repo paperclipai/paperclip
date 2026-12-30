@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { AnimatePresence } from "motion/react";
 import type { AttentionItem, AttentionProviderLimit } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
@@ -20,16 +21,16 @@ export function InboxLimitCards({ items, renderCard }: {
 }) {
   const chains = items.filter(item => item.providerLimit?.grouping === "retry_chain" && item.relatedIssue);
   const taskCount = new Set(chains.map(item => item.relatedIssue!.id)).size;
-  if (taskCount < 2) return items.map(renderCard);
+  if (taskCount < 2) return <AnimatePresence mode="popLayout" initial={false}>{items.map(renderCard)}</AnimatePresence>;
   const grouped = new Set(chains);
-  return items.map(item => {
+  return <AnimatePresence mode="popLayout" initial={false}>{items.map(item => {
     if (!grouped.has(item)) return renderCard(item);
     if (item !== chains[0]) return null;
     return <details key="usage-limits" className="coordinator-decision-card">
       <summary className="cursor-pointer font-medium">{taskCount} tasks hit usage limits</summary>
-      <div className="mt-3 space-y-3">{chains.map(renderCard)}</div>
+      <div className="mt-3 space-y-3"><AnimatePresence mode="popLayout" initial={false}>{chains.map(renderCard)}</AnimatePresence></div>
     </details>;
-  });
+  })}</AnimatePresence>;
 }
 
 export function InboxProviderLimit({ item, evidence }: { item: AttentionItem; evidence: readonly AttentionItem[] }) {

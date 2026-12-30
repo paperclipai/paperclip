@@ -221,9 +221,9 @@ export async function readTaskPanelActivations(
     .where(and(
       eq(heartbeatRunEvents.companyId, companyId),
       eq(heartbeatRunEvents.runId, runId),
-      eq(heartbeatRunEvents.eventType, RUNTIME_ACTIVITY_EVENT),
+      sql`${heartbeatRunEvents.eventType} = 'runtime.activity.recorded'`,
       sql`${heartbeatRunEvents.payload}->'prpEvent'->>'sourceKind' = 'runner'`,
-      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'eventType' = ${RUNTIME_ACTIVITY_EVENT}`,
+      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'eventType' = 'runtime.activity.recorded'`,
       matchesDeclaredActivitiesSql(activityExpr, declaredPayloads),
     ))
     .limit(128);
@@ -332,9 +332,9 @@ export function buildIssuePluginChatEmbedsEventsQuery(
       FROM ${heartbeatRunEvents}
       WHERE ${heartbeatRunEvents.companyId} = ${companyId}
         AND ${heartbeatRunEvents.runId} = "target_runs"."id"
-        AND ${heartbeatRunEvents.eventType} = ${RUNTIME_ACTIVITY_EVENT}
+        AND ${heartbeatRunEvents.eventType} = 'runtime.activity.recorded'
         AND ${heartbeatRunEvents.payload}->'prpEvent'->>'sourceKind' = 'runner'
-        AND ${heartbeatRunEvents.payload}->'prpEvent'->>'eventType' = ${RUNTIME_ACTIVITY_EVENT}
+        AND ${heartbeatRunEvents.payload}->'prpEvent'->>'eventType' = 'runtime.activity.recorded'
         AND ${matchesDeclaredActivitiesSql(activityExpr, declaredPayloads)}
       GROUP BY ${activityExpr}
     ) AS "embed_rows"

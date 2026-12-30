@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   mkdtempSync,
   mkdirSync,
@@ -18,6 +19,7 @@ import {
   buildNativeModelEnvelope,
   type NativeExecutionInput,
 } from "../contracts/native-execution.js";
+import { NativeProviderStateIncompatibleError } from "../contracts/native-session-backend.js";
 import {
   nativeRunAttachReservedBytes,
   nativeSystemInstructions,
@@ -105,6 +107,7 @@ describe("native runtime context files", () => {
     for (const description of [PRP_COMPLETION_TOOL_DESCRIPTION, PRP_BLOCK_TOOL_DESCRIPTION]) {
       expect(description).toContain("If rejected, correct the report and retry.");
       expect(description).toContain("After acceptance, read the returned outcome");
+      expect(description).toContain("If the outcome tells you to withdraw an outdated request, do that first");
       expect(description).toContain("end the turn without further tool calls");
     }
     expect(PRP_COMPLETION_TOOL_DESCRIPTION).toContain("do not claim completion while gated");
@@ -115,6 +118,34 @@ describe("native runtime context files", () => {
     expect(constraints).not.toContain(
       "final response exactly once before invoking",
     );
+  });
+
+  it("lets a chat reply skip the report only when the turn allows a direct reply", () => {
+    const base = runtimeInput("/bundle", "AGENTS.md");
+    const direct = nativeTaskConstraints({ ...base, directReply: true } as NativeExecutionInput).join("\n");
+    expect(direct).toContain("without calling paperclip_finish or paperclip_block");
+    expect(direct).toContain("In all other cases");
+    expect(direct).toContain("Obtain one accepted result from paperclip_finish or paperclip_block before writing");
+    expect(nativeTaskConstraints(base).join("\n")).not.toContain("without calling paperclip_finish");
+  });
+
+  it.each([
+    ["codex", undefined, false], ["opencode", undefined, false],
+    ["acpx", "claude", true], ["acpx", "antigravity", true], ["acpx", "grok", false],
+  ])("asks %s %s to answer every message sent during the turn", (kind, agent, movesCommands) => {
+    const constraints = nativeTaskConstraints({
+      ...runtimeInput("/bundle", "AGENTS.md"),
+      provider: { kind, agent },
+    } as unknown as NativeExecutionInput);
+    const live = constraints.findIndex((constraint) => constraint.includes("Answer every new user message right away"));
+    expect(constraints[live]).toContain("when you then only wait for a running command");
+    expect(constraints[live]).toContain("needs no completion report");
+    expect(live).toBeLessThan(constraints.length - 1);
+    expect(constraints[live]!.includes("move your running command or subagent to the background")).toBe(movesCommands);
+    expect(nativeTaskConstraints({
+      ...runtimeInput("/bundle", "AGENTS.md"),
+      provider: { kind: "cursor_cloud" },
+    } as unknown as NativeExecutionInput).join("\n")).not.toContain("The user can send messages while you work.");
   });
 
   it("allows on-demand skill discovery via search_skills and load_skill when runtimeContext is present", () => {
@@ -433,6 +464,83 @@ describe("native runtime context files", () => {
     expect(() =>
       nativeSystemInstructions(runtimeInput(bundleRoot, "linked.md")),
     ).toThrow("native_runtime_context_entry_outside_bundle");
+  });
+
+  it("falls back to a digest-verified single-file workingCopy when the pinned bundle root is missing, and refuses unverified or escaped copies", () => {
+    const temporaryRoot = mkdtempSync(
+      join(tmpdir(), "paperclip-runner-working-copy-fallback-"),
+    );
+    temporaryRoots.push(temporaryRoot);
+    const missingBundleRoot = join(temporaryRoot, "missing-bundle");
+    const workingCopyRoot = join(temporaryRoot, "working-copy");
+    mkdirSync(workingCopyRoot);
+    const content = Buffer.from("# Verified working copy instructions\n", "utf8");
+    writeFileSync(join(workingCopyRoot, "AGENTS.md"), content);
+    const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+    const digest = sha256(
+      JSON.stringify([{ path: "AGENTS.md", sha256: sha256(content), mode: 0o444, size: content.byteLength }]),
+    );
+
+    const makeFallbackInput = (overrides?: {
+      fileCount?: number;
+      digest?: string;
+      totalBytes?: number;
+      workingCopy?: { rootPath: string; entryPath: string; kind?: "agent_files" };
+    }) => {
+      const base = runtimeInput(missingBundleRoot, "AGENTS.md");
+      if (!("runtimeContext" in base)) throw new Error("expected runtimeContext");
+      return {
+        ...base,
+        runtimeContext: {
+          ...base.runtimeContext,
+          instructions: {
+            entryPath: "AGENTS.md",
+            bundle: {
+              ...base.runtimeContext.instructions.bundle,
+              digest: overrides?.digest ?? digest,
+              fileCount: overrides?.fileCount ?? 1,
+              totalBytes: overrides?.totalBytes ?? content.byteLength,
+            },
+            ...(overrides && "workingCopy" in overrides
+              ? (overrides.workingCopy ? { workingCopy: overrides.workingCopy } : {})
+              : { workingCopy: { rootPath: workingCopyRoot, entryPath: "AGENTS.md", kind: "agent_files" as const } }),
+          },
+        },
+      } as NativeExecutionInput;
+    };
+
+    // Verified single-file working copy recovers cleanly when bundle root is missing.
+    expect(nativeSystemInstructions(makeFallbackInput())).toContain("# Verified working copy instructions");
+
+    // Modified working copy (digest mismatch) is refused with a structured error.
+    expect(() =>
+      nativeSystemInstructions(makeFallbackInput({ digest: "f".repeat(64) })),
+    ).toThrow(/native_runtime_context_instructions_missing/);
+
+    // Multi-file bundle cannot fall back to single-file working copy.
+    expect(() =>
+      nativeSystemInstructions(makeFallbackInput({ fileCount: 2 })),
+    ).toThrow(/native_runtime_context_instructions_missing/);
+
+    // No working copy throws a permanent NativeProviderStateIncompatibleError with a structured reason.
+    let missingError: unknown;
+    try {
+      nativeSystemInstructions(makeFallbackInput({ workingCopy: undefined }));
+    } catch (error) {
+      missingError = error;
+    }
+    expect(missingError).toBeInstanceOf(NativeProviderStateIncompatibleError);
+    expect((missingError as NativeProviderStateIncompatibleError).code).toBe("native_provider_state_incompatible");
+    expect((missingError as Error).message).toMatch(/native_runtime_context_instructions_missing/);
+
+    // Symlink escape inside workingCopy is refused.
+    writeFileSync(join(temporaryRoot, "secret.md"), content);
+    symlinkSync(join(temporaryRoot, "secret.md"), join(workingCopyRoot, "escape.md"));
+    expect(() =>
+      nativeSystemInstructions(makeFallbackInput({
+        workingCopy: { rootPath: workingCopyRoot, entryPath: "escape.md", kind: "agent_files" },
+      })),
+    ).toThrow(/native_runtime_context_instructions_missing/);
   });
 });
 

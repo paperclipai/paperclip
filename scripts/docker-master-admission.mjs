@@ -11,6 +11,8 @@ const activeRunStatusList = ["in_progress", "queued", "waiting", "requested"];
 const activeRunStatuses = new Set(activeRunStatusList);
 
 export const admitJobName = dockerMasterAdmitJob;
+export const defaultMasterMaxInFlight = 6;
+export const defaultMasterStaggerSeconds = 15;
 
 function parseTimestamp(value) {
   if (typeof value !== "string" || value.trim() === "") return null;
@@ -81,8 +83,8 @@ export function isAdmittedMasterRun(run, jobs) {
 export async function admitMasterDockerBuild({
   runId,
   api,
-  maxInFlight = 2,
-  staggerMs = 270_000,
+  maxInFlight = defaultMasterMaxInFlight,
+  staggerMs = defaultMasterStaggerSeconds * 1000,
   pollMs = 15_000,
   waitMs = 50 * 60_000,
   now = Date.now,
@@ -155,6 +157,7 @@ export async function admitMasterDockerBuild({
         return { admitted: true, activeCount: 0, elapsedMs: null };
       }
 
+      let nextWaitMs = pollMs;
       if (admittedRuns.length < maxInFlight) {
         const newestAdmittedAt = Math.max(...admittedRuns.map(run => run.admittedAt ?? currentNow));
         const elapsedMs = Math.max(0, currentNow - newestAdmittedAt);
@@ -162,10 +165,18 @@ export async function admitMasterDockerBuild({
           log(`Admitting master docker.yml build (${admittedRuns.length}/${maxInFlight} active; newest admitted ${Math.floor(elapsedMs / 1000)}s ago >= ${Math.floor(staggerMs / 1000)}s stagger).`);
           return { admitted: true, activeCount: admittedRuns.length, elapsedMs };
         }
+        nextWaitMs = Math.min(pollMs, Math.max(1_000, staggerMs - elapsedMs));
         log(`Waiting for stagger window (${admittedRuns.length}/${maxInFlight} active; newest admitted ${Math.floor(elapsedMs / 1000)}s ago, stagger ${Math.floor(staggerMs / 1000)}s).`);
       } else {
         log(`Waiting for master docker.yml build slot (${admittedRuns.length}/${maxInFlight} active builds in flight).`);
       }
+
+      const remaining = deadline - now();
+      if (remaining <= 0) {
+        throw new Error(`Timed out waiting for a staggered master docker.yml build slot after ${Math.round(waitMs / 1000)}s.`);
+      }
+      await sleep(Math.min(nextWaitMs, remaining));
+      continue;
     } catch (error) {
       if (isFatalReadError(error)) throw error;
       const remaining = deadline - now();
@@ -176,12 +187,6 @@ export async function admitMasterDockerBuild({
       await sleep(backoffMs);
       continue;
     }
-
-    const remaining = deadline - now();
-    if (remaining <= 0) {
-      throw new Error(`Timed out waiting for a staggered master docker.yml build slot after ${Math.round(waitMs / 1000)}s.`);
-    }
-    await sleep(Math.min(pollMs, remaining));
   }
 }
 
@@ -197,8 +202,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const runId = Number(process.env.GITHUB_RUN_ID);
   const rawMax = (process.env.DOCKER_MASTER_MAX_IN_FLIGHT ?? "").trim();
   const rawStagger = (process.env.DOCKER_MASTER_STAGGER_SECONDS ?? "").trim();
-  const maxInFlight = Number(rawMax || "2");
-  const staggerSeconds = Number(rawStagger || "270");
+  const maxInFlight = Number(rawMax || String(defaultMasterMaxInFlight));
+  const staggerSeconds = Number(rawStagger || String(defaultMasterStaggerSeconds));
   const waitMs = 50 * 60_000;
   const deadline = Date.now() + waitMs;
   const api = createActionsReader({

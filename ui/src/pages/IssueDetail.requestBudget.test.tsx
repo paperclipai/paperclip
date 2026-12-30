@@ -21,6 +21,7 @@ import { useIssueChatBinding } from "@/components/chat/ExternallyConnectedTaskBa
 import { useRunnerGoalControl } from "@/components/task-chat/RunnerGoalWidget";
 import { __liveUpdatesTestUtils } from "../context/LiveUpdatesProvider";
 import { IssueDetail, TaskDetailSurface } from "./IssueDetail";
+import "../adapters";
 
 const { CompanyLiveConnectionContext } = __liveUpdatesTestUtils;
 
@@ -118,6 +119,8 @@ const liveState = vi.hoisted(() => ({
   issuesByRef: new Map<string, Issue>(),
   liveRuns: [] as Array<Record<string, unknown>>,
   recentRuns: [] as Array<Record<string, unknown>>,
+  interactions: [] as Array<Record<string, unknown>>,
+  queue: null as Record<string, unknown> | null,
   pluginSlots: [] as Array<Record<string, unknown>>,
   pluginEmbeds: [] as Array<Record<string, unknown>>,
   slowCoordinatorOverlays: false,
@@ -238,6 +241,14 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
   let abortedRequests: string[];
   let originalFetch: typeof globalThis.fetch;
 
+  const renderPage = () => (
+    <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
+      <Routes>
+        <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+      </Routes>
+    </Providers>
+  );
+
   beforeEach(() => {
     resetIssueChatBootstrapsForTest();
     window.localStorage.clear();
@@ -249,6 +260,8 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     liveState.issuesByRef = new Map();
     liveState.liveRuns = [];
     liveState.pluginEmbeds = [];
+    liveState.interactions = [];
+    liveState.queue = null;
     liveState.slowCoordinatorOverlays = false;
     liveState.slowMentionPoolResolve = null;
     liveState.recentRuns = [
@@ -319,7 +332,6 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
         return json({
           session: { id: "s1", userId: "user-1" },
           user: { id: "user-1", email: "user@example.test", name: "User", image: null },
-          sentryDsn: null,
         });
       }
       if (pathname === "/api/cli-auth/me") {
@@ -342,7 +354,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
               commentInputFacts: [],
               recentActivity: [],
               recentRuns: liveState.recentRuns,
-              interactions: [],
+              interactions: liveState.interactions,
               attachments: [],
               liveRuns: liveState.liveRuns,
               activeRun: null,
@@ -395,8 +407,20 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
         return json([]);
       }
       if (/^\/api\/issues\/[^/]+\/queued-comments$/.test(pathname)) {
-        return json({ queues: [], items: [], entries: [], revision: "rev-1" });
+        return json(liveState.queue ?? { queues: [], items: [], entries: [], revision: "rev-1" });
       }
+      const resolution = /^\/api\/issues\/[^/]+\/interactions\/([^/]+)\/(accept|reject)$/.exec(pathname);
+      if (resolution) {
+        // The server saves the response behind the running turn before it answers.
+        const status = resolution[2] === "accept" ? "accepted" : "rejected";
+        const resolved: Record<string, unknown> = { ...liveState.interactions.find(row => row.id === resolution[1]), status, resolvedByUserId: "user-1", resolvedAt: "2026-08-01T10:03:00.000Z", result: { version: 1, outcome: status } };
+        liveState.interactions = [resolved];
+        liveState.queue = { issueId: ISSUE_UUID, queueId: "queue-1", state: "deferred", targetRunId: RUN_ID, revision: "rev-2", protocol: "paperclip_runner_v1", steeringDisposition: "unsupported",
+          entries: [{ position: 0, canEdit: false, canDiscard: false, comment: { id: resolved.id, companyId: COMPANY_ID, issueId: ISSUE_UUID, authorUserId: "user-1", authorAgentId: null, body: `Response: ${status}`, createdAt: resolved.resolvedAt, updatedAt: resolved.resolvedAt },
+            source: { kind: "interaction", interactionId: resolved.id, interactionKind: "request_confirmation", requiresFreshSession: true } }] };
+        return json(resolved);
+      }
+      if (/^\/api\/issues\/[^/]+\/interactions$/.test(pathname)) return json(liveState.interactions);
       if (/^\/api\/issues\/[^/]+\/live-runs$/.test(pathname)) {
         return json(liveState.liveRuns);
       }
@@ -508,13 +532,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
 
     requests.length = 0;
     act(() => {
-      root.render(
-        <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
-          <Routes>
-            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
-          </Routes>
-        </Providers>,
-      );
+      root.render(renderPage());
     });
     // Synchronous frame 1 check: must NOT flash TaskChatLoadingShell!
     expect(container.querySelector('[data-testid="task-chat-loading-shell"]')).toBeNull();
@@ -542,13 +560,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     ];
 
     await act(async () => {
-      root.render(
-        <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
-          <Routes>
-            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
-          </Routes>
-        </Providers>,
-      );
+      root.render(renderPage());
     });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2_000);
@@ -755,6 +767,38 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
       { companyId: COMPANY_ID, requestedAt },
     );
 
+  it("reuses the omitted run to join a task's first fast reply when reopening after a follow-up", async () => {
+    const newer = "55555555-5555-4555-8555-555555555555";
+    const reply = (id: string, body: string, runId: string | null, at: string) => ({
+      id, companyId: COMPANY_ID, issueId: ISSUE_UUID, authorAgentId: AGENT.id, authorUserId: null,
+      authorType: "agent", origin: runId ? "comment" : "fast_response", body, createdByRunId: runId,
+      fastResponseSourceCommentId: runId ? undefined : null,
+      createdAt: new Date(at), updatedAt: new Date(at),
+    });
+    const comments = [
+      reply("c1111111-1111-4111-8111-111111111111", "Checking the load time.", null, "2026-08-01T10:00:02Z"),
+      reply("c2222222-2222-4222-8222-222222222222", "It opens instantly.", RUN_ID, "2026-08-01T10:01:00Z"),
+      reply("c3333333-3333-4333-8333-333333333333", "I repeated the test.", newer, "2026-08-01T10:02:00Z"),
+    ];
+    const earlier = { ...liveState.recentRuns[0], status: "succeeded", hasStoredOutput: false, logBytes: 0 };
+    seedEmptyBootstrap(ISSUE_KEY, BASE_ISSUE, Date.now(), {
+      recentComments: { comments: comments as never, hasMore: false, latestCommentId: comments[2].id },
+      recentRuns: [
+        { ...earlier, runId: newer, createdAt: "2026-08-01T10:01:30Z", startedAt: "2026-08-01T10:01:31Z", finishedAt: "2026-08-01T10:02:00Z" },
+        earlier,
+      ] as never,
+    });
+    await act(async () => {
+      root.render(renderPage());
+    });
+    await settleUi(6);
+    expect(container.textContent).toContain(comments[0].body);
+    expect(container.textContent).toContain(comments[1].body);
+    expect(container.querySelector(`#comment-${comments[0].id} [data-testid="task-chat-bubble-actions"]`)).toBeNull();
+    expect(container.querySelector(`#comment-${comments[1].id} [data-testid="task-chat-agent-identity"]`)).toBeNull();
+    expect(requests.filter(request => request.includes("/runs?runIds="))).toEqual([]);
+  });
+
   it("fires 0 live-runs when preloaded 12s earlier, 0 GET /api/agents/:id when agent is in roster, and 1 clean un-aborted plugin-chat-embeds across task switch + initial socket settlement", async () => {
     liveState.connected = false;
     liveState.pluginSlots = [{ ...liveState.pluginSlots[0], agentEnvironmentDriver: "computer-vm" }];
@@ -913,13 +957,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     requests.length = 0;
 
     await act(async () => {
-      root.render(
-        <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
-          <Routes>
-            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
-          </Routes>
-        </Providers>,
-      );
+      root.render(renderPage());
     });
     await settleUi(6);
 
@@ -953,13 +991,6 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     client.setQueryData(queryKeys.liveRuns(COMPANY_ID), [], { updatedAt: Date.now() - 2_000 });
     requests.length = 0;
 
-    const renderPage = () => (
-      <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
-        <Routes>
-          <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
-        </Routes>
-      </Providers>
-    );
     await act(async () => { root.render(renderPage()); });
     await settleUi(6);
     expect(
@@ -979,4 +1010,24 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     await settleUi(6);
     expect(requests.filter((r) => r.includes(`/issues/${ISSUE_UUID}/plugin-chat-embeds`))).toEqual([]);
   });
+
+  // The page reads the queue once and does not poll an empty one while connected, so the response itself must refresh it.
+  it.each(["Approve", "Decline"])("offers Interrupt as soon as a response (%s) waits behind the running turn", async action => {
+    const agent = { ...AGENT, adapterType: "paperclip_runner" };
+    liveState.issue = { ...BASE_ISSUE, status: "in_progress", completedAt: null };
+    liveState.liveRuns = [{ id: RUN_ID, status: "running", agentId: agent.id, adapterType: "paperclip_runner", runtimeMode: "native", createdAt: "2026-08-01T10:00:00.000Z", startedAt: "2026-08-01T10:00:01.000Z" }];
+    liveState.recentRuns = [{ runId: RUN_ID, status: "running", agentId: agent.id, adapterType: "paperclip_runner", runtimeMode: "native", createdAt: "2026-08-01T10:00:00.000Z", startedAt: "2026-08-01T10:00:01.000Z" }];
+    liveState.interactions = [{ id: "approval-1", companyId: COMPANY_ID, issueId: ISSUE_UUID, kind: "request_confirmation", status: "pending", continuationPolicy: "wake_assignee", createdByUserId: "user-1", createdByAgentId: null,
+      title: "Approve the simpler layout", summary: null, payload: { version: 1, prompt: "Use the simpler layout?", acceptLabel: "Approve", rejectLabel: "Decline" }, result: null, createdAt: "2026-08-01T10:02:00.000Z", updatedAt: "2026-08-01T10:02:00.000Z" }];
+    await act(async () => { root.render(renderPage()); });
+    await settleUi(10);
+    expect(requests.filter(r => r.includes("/queued-comments"))).toHaveLength(1);
+    expect(container.querySelector('[data-testid^="task-chat-queued-interrupt-"]')).toBeNull();
+    const button = () => [...container.querySelectorAll<HTMLButtonElement>('[data-testid="task-chat-composer-takeover"] button')].find(row => row.textContent?.trim() === action);
+    for (let tries = 0; !button() && tries < 400; tries += 1) await settleUi(2);
+    await act(async () => button()!.click());
+    await settleUi(10);
+    expect(liveState.queue).not.toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-interrupt-approval-1"]')?.disabled).toBe(false);
+  }, 20_000);
 });

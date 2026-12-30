@@ -1,11 +1,11 @@
 import { adoptAgentFiles, inspectAgentFile, fileHash, agentFilePath, isAgentFilesMigrationRequired, AgentFileLimitError, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
-import { invalidateAgentFileProjection, persistDurableAgentFiles, readDurableAgentFileBytes, resolveDurableAgentFileEntry, restoreDurableAgentFiles, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type DurableAgentFileHead } from "./agent-file-durability.js";
+import { backfillLegacyDurableBinaryFlags, createDurableGenerationCache, invalidateAgentFileProjection, persistDurableAgentFiles, readDurableAgentFileBytes, readDurableAgentRoot, resolveDurableAgentFileEntry, restoreDurableAgentFiles, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type DurableAgentFileHead } from "./agent-file-durability.js";
 import fs from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { activityLog, agentFileRoots, agentInstructionHeads, agentInstructionRevisions, agents, fileStorageDb, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
-import { instructionPath, assertInstructionPathSafe, instructionBytes, MAX_INSTRUCTION_BYTES, readInstructionBytes } from "./agent-instruction-files.js";
+import { instructionPath, assertInstructionPathSafe, instructionBytes, isBinaryInstructionBuffer, MAX_INSTRUCTION_BYTES, readInstructionBytes } from "./agent-instruction-files.js";
 import { notFound, unprocessable } from "../errors.js";
 import { expandHomePrefix, resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { canonicalRelativeWithin, hostCommandsRestricted } from "./managed-sandbox-host-floor.js";
@@ -307,21 +307,12 @@ async function readFileSummary(rootPath: string, relativePath: string, entryFile
   return { ...summarizeFile(relativePath, entryFile, file?.size ?? stat.size, file?.bytes ?? null, file?.hash), ...mtime };
 }
 
-const KNOWN_BINARY_EXTENSIONS = new Set([
-  ".7z", ".avif", ".bin", ".bmp", ".bz2", ".class", ".db", ".dll", ".doc", ".docx",
-  ".dylib", ".eot", ".exe", ".gif", ".gz", ".heic", ".ico", ".jar", ".jpeg", ".jpg",
-  ".mov", ".mp3", ".mp4", ".ogg", ".otf", ".parquet", ".pdf", ".png", ".ppt", ".pptx",
-  ".rar", ".so", ".sqlite", ".sqlite3", ".tar", ".tgz", ".tif", ".tiff", ".ttf",
-  ".wasm", ".wav", ".webm", ".webp", ".woff", ".woff2", ".xls", ".xlsx", ".xz", ".zip",
-]);
-
 function summarizeDurableEntry(
   relativePath: string,
   entryFile: string,
   entry: Extract<DurableAgentFileEntry, { kind: "file" }>,
 ): AgentInstructionsFileSummary {
-  const ext = path.posix.extname(relativePath).toLowerCase();
-  const binary = entry.size > MAX_INSTRUCTION_BYTES || (entry.size > 0 && KNOWN_BINARY_EXTENSIONS.has(ext));
+  const binary = entry.binary ?? entry.size > MAX_INSTRUCTION_BYTES;
   return {
     path: relativePath,
     size: entry.size,
@@ -337,8 +328,7 @@ function summarizeDurableEntry(
 }
 
 function summarizeFile(relativePath: string, entryFile: string, size: number, bytes: Buffer | null, hash?: string): AgentInstructionsFileSummary {
-  let binary = bytes === null;
-  try { if (bytes?.includes(0)) binary = true; new TextDecoder("utf-8", { fatal: true }).decode(bytes ?? undefined); } catch { binary = true; }
+  const binary = isBinaryInstructionBuffer(bytes);
   return {
     path: relativePath,
     size,
@@ -625,81 +615,9 @@ export function syncInstructionsBundleConfigFromFilePath(
   return applyBundleConfig(next, { mode, rootPath, entryFile });
 }
 
-type CachedManagedFileDates = {
-  dates: { createdAt?: string; updatedAt?: string };
-  expiresAt: number;
-};
-
-const MANAGED_FILE_DATES_CACHE_MAX_ENTRIES = 512;
 const MANAGED_FILE_DATES_CACHE_TTL_MS = 300_000;
 const MANAGED_FILE_DATES_EMPTY_TTL_MS = 30_000;
-const managedFileDatesCaches = new WeakMap<Db, Map<string, CachedManagedFileDates>>();
-
-function getManagedFileDatesCache(db: Db): Map<string, CachedManagedFileDates> {
-  let cache = managedFileDatesCaches.get(db);
-  if (!cache) {
-    cache = new Map();
-    managedFileDatesCaches.set(db, cache);
-  }
-  return cache;
-}
-
-function managedFileDatesKey(
-  companyId: string,
-  agentId: string,
-  generation: string,
-  relativePath: string,
-  contentHash: string,
-): string {
-  return `${companyId}\0${agentId}\0${generation}\0${relativePath}\0${contentHash}`;
-}
-
-function readCachedManagedFileDates(
-  cache: Map<string, CachedManagedFileDates>,
-  key: string,
-  now = Date.now(),
-): { createdAt?: string; updatedAt?: string } | null {
-  const entry = cache.get(key);
-  if (!entry) return null;
-  if (entry.expiresAt <= now) {
-    cache.delete(key);
-    return null;
-  }
-  cache.delete(key);
-  cache.set(key, entry);
-  return { ...entry.dates };
-}
-
-function writeCachedManagedFileDates(
-  cache: Map<string, CachedManagedFileDates>,
-  key: string,
-  dates: { createdAt?: string; updatedAt?: string },
-  now = Date.now(),
-): void {
-  const ttl = dates.createdAt || dates.updatedAt
-    ? MANAGED_FILE_DATES_CACHE_TTL_MS
-    : MANAGED_FILE_DATES_EMPTY_TTL_MS;
-  if (cache.has(key)) {
-    cache.delete(key);
-  } else if (cache.size >= MANAGED_FILE_DATES_CACHE_MAX_ENTRIES) {
-    const oldestKey = cache.keys().next().value;
-    if (oldestKey !== undefined) cache.delete(oldestKey);
-  }
-  cache.set(key, { dates: { ...dates }, expiresAt: now + ttl });
-}
-
-function invalidateManagedFileDates(
-  cache: Map<string, CachedManagedFileDates>,
-  companyId: string,
-  agentId: string,
-): void {
-  const prefix = `${companyId}\0${agentId}\0`;
-  for (const key of cache.keys()) {
-    if (key.startsWith(prefix)) {
-      cache.delete(key);
-    }
-  }
-}
+const getManagedFileDatesCache = createDurableGenerationCache<{ createdAt?: string; updatedAt?: string }>();
 
 export function agentInstructionsService(db?: Db) {
   if (db) db = fileStorageDb(db);
@@ -736,12 +654,9 @@ export function agentInstructionsService(db?: Db) {
     connection: Pick<Db, "select">,
     generation?: string,
   ): Promise<{ createdAt?: string; updatedAt?: string }> {
-    const cacheKey = fileDatesCache && generation
-      ? managedFileDatesKey(agent.companyId, agent.id, generation, relativePath, contentHash)
-      : null;
-    if (fileDatesCache && cacheKey) {
-      const cached = readCachedManagedFileDates(fileDatesCache, cacheKey);
-      if (cached !== null) return cached;
+    if (fileDatesCache && generation) {
+      const cached = fileDatesCache.get(agent.companyId, agent.id, generation, relativePath, contentHash);
+      if (cached.hit) return { ...cached.value };
     }
     // One bounded lookup for the open file, never one query per tree row.
     // Match the content hash so an unrecorded external edit cannot inherit an old save date.
@@ -756,8 +671,9 @@ export function agentInstructionsService(db?: Db) {
       : saved.details?.created === true
         ? { createdAt: saved.date.toISOString() }
         : { updatedAt: saved.date.toISOString() };
-    if (fileDatesCache && cacheKey) {
-      writeCachedManagedFileDates(fileDatesCache, cacheKey, dates);
+    if (fileDatesCache && generation) {
+      const ttl = dates.createdAt || dates.updatedAt ? MANAGED_FILE_DATES_CACHE_TTL_MS : MANAGED_FILE_DATES_EMPTY_TTL_MS;
+      fileDatesCache.set(agent.companyId, agent.id, generation, relativePath, contentHash, { ...dates }, ttl);
     }
     return dates;
   }
@@ -797,6 +713,7 @@ export function agentInstructionsService(db?: Db) {
     return { rootPath: state.rootPath, entryFile: state.entryFile };
   }
   async function getBundle(agent: AgentLike, connection?: Pick<Db, "select">, prefetchedHead?: DurableAgentFileHead): Promise<AgentInstructionsBundle> {
+    if (prefetchedHead && agentInstructionsBundleMode(agent) !== "external") return (await readDurableBundle(agent, connection ?? db!, prefetchedHead))();
     const state = await resolveBundleState(agent);
     if (!state.rootPath) return toBundle(agent, state, []);
     await assertInstructionPathSafe(state.rootPath, state.entryFile);
@@ -809,13 +726,11 @@ export function agentInstructionsService(db?: Db) {
     }
     const [files, durableHead] = await Promise.all([
       listFilesRecursive(state.rootPath, { legacyExcludes: state.mode === "external" }),
-      prefetchedHead
-        ? Promise.resolve(prefetchedHead)
-        : connection && state.mode === "managed"
-          ? connection.select({ entries: agentFileRoots.entries }).from(agentFileRoots)
-            .where(and(eq(agentFileRoots.companyId, agent.companyId), eq(agentFileRoots.agentId, agent.id)))
-            .then((rows) => rows[0] ?? null)
-          : Promise.resolve(null),
+      connection && state.mode === "managed"
+        ? connection.select({ entries: agentFileRoots.entries }).from(agentFileRoots)
+          .where(and(eq(agentFileRoots.companyId, agent.companyId), eq(agentFileRoots.agentId, agent.id)))
+          .then((rows) => rows[0] ?? null)
+        : Promise.resolve(null),
     ]);
     const durableByPath = new Map((durableHead?.entries ?? []).flatMap((e) => (e.kind === "file" ? [[e.path, { size: e.size, sha256: e.sha256 }] as const] : [])));
     const summaries: AgentInstructionsFileSummary[] = [];
@@ -1051,14 +966,14 @@ export function agentInstructionsService(db?: Db) {
   async function writeFile(...args: Parameters<typeof writeFileUnversioned>) {
     const result = await withCurrentAgent(args[0], args[1], (current) => writeFileUnversioned(current, args[1], args[2], args[3]));
     if (fileDatesCache && args[1] !== LEGACY_PROMPT_TEMPLATE_PATH) {
-      invalidateManagedFileDates(fileDatesCache, args[0].companyId, args[0].id);
+      fileDatesCache.invalidateAgent(args[0].companyId, args[0].id);
     }
     return result;
   }
   async function deleteFile(...args: Parameters<typeof deleteFileUnversioned>) {
     const result = await withCurrentAgent(args[0], args[1], (current) => deleteFileUnversioned(current, args[1]));
     if (fileDatesCache && args[1] !== LEGACY_PROMPT_TEMPLATE_PATH) {
-      invalidateManagedFileDates(fileDatesCache, args[0].companyId, args[0].id);
+      fileDatesCache.invalidateAgent(args[0].companyId, args[0].id);
     }
     return result;
   }
@@ -1116,9 +1031,57 @@ export function agentInstructionsService(db?: Db) {
     };
   }
 
+  function shouldIgnoreDurableExportPath(relativePath: string): boolean {
+    const segments = relativePath.split("/");
+    for (let i = 0; i < segments.length - 1; i++) {
+      if (IGNORED_INSTRUCTIONS_DIRECTORY_NAMES.has(segments[i]!)) return true;
+    }
+    const name = segments[segments.length - 1] ?? "";
+    return (
+      IGNORED_INSTRUCTIONS_FILE_NAMES.has(name)
+      || name.startsWith("._")
+      || name.endsWith(".pyc")
+      || name.endsWith(".pyo")
+    );
+  }
+
+  async function readDurableExportFiles(
+    current: AgentLike,
+    head: DurableAgentFileHead,
+  ): Promise<ExportedFiles> {
+    const state = await resolveDurableBundleState(current, head.entries);
+    if (state.rootPath) {
+      const fileEntries = head.entries
+        .filter((entry): entry is Extract<DurableAgentFileEntry, { kind: "file" }> => entry.kind === "file")
+        .map((entry) => ({ relativePath: instructionPath(entry.path), entry }))
+        .filter(({ relativePath }) => !shouldIgnoreDurableExportPath(relativePath))
+        .sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+      if (fileEntries.length > 0) {
+        const files = Object.fromEntries(await Promise.all(fileEntries.map(async ({ relativePath, entry }) => {
+          const bytes = await readDurableAgentFileBytes(current, entry, { localRoot: state.rootPath! });
+          return [relativePath, bytes.toString("utf8")] as const;
+        })));
+        return { files, entryFile: state.entryFile, warnings: state.warnings };
+      }
+    }
+    const legacyBody = await readLegacyInstructions(current, state.config);
+    return {
+      files: { [state.entryFile]: legacyBody || "_No AGENTS instructions were resolved from current agent config._" },
+      entryFile: state.entryFile,
+      warnings: state.warnings,
+    };
+  }
+
   async function exportFilesForAgent(agent: AgentLike, options?: ExportFilesOptions): Promise<ExportedFiles> {
     const { savedRevisionsWhenFilesUnavailable, ...exportOptions } = options ?? {};
     try {
+      if (db) {
+        const durableRow = await readDurableAgentRoot(db, { companyId: agent.companyId, id: agent.id });
+        if (!durableRow) throw notFound("Agent not found");
+        if (agentInstructionsBundleMode(durableRow.agent) !== "external" && durableRow.head) {
+          return await readDurableExportFiles(durableRow.agent, durableRow.head);
+        }
+      }
       return await withProjection(agent, false, current => exportFiles(current, exportOptions));
     } catch (error) {
       if (!db || !savedRevisionsWhenFilesUnavailable || !isAgentFilesMigrationRequired(error)) throw error;
@@ -1197,7 +1160,7 @@ export function agentInstructionsService(db?: Db) {
       return materialized;
     });
     if (fileDatesCache) {
-      invalidateManagedFileDates(fileDatesCache, args[0].companyId, args[0].id);
+      fileDatesCache.invalidateAgent(args[0].companyId, args[0].id);
     }
     return result;
   }
@@ -1248,10 +1211,13 @@ export function agentInstructionsService(db?: Db) {
     const state = await resolveDurableBundleState(current, head.entries);
     if (!state.rootPath) return async () => toBundle(current, state, []);
     instructionPath(state.entryFile);
-    const summaries = head.entries
-      .filter((entry): entry is Extract<DurableAgentFileEntry, { kind: "file" }> => entry.kind === "file")
-      .map((entry) => summarizeDurableEntry(instructionPath(entry.path), state.entryFile, entry));
-    return async () => toBundle(current, state, summaries);
+    return async () => {
+      const resolvedHead = db ? await backfillLegacyDurableBinaryFlags(db, current, head, state.rootPath ?? undefined) : head;
+      const summaries = resolvedHead.entries
+        .filter((entry): entry is Extract<DurableAgentFileEntry, { kind: "file" }> => entry.kind === "file")
+        .map((entry) => summarizeDurableEntry(instructionPath(entry.path), state.entryFile, entry));
+      return toBundle(current, state, summaries);
+    };
   }
 
   async function readDurableFile(
@@ -1300,7 +1266,7 @@ export function agentInstructionsService(db?: Db) {
 
   return {
     getManagedEntryFingerprint,
-    getFileDates: (agent: AgentLike, relativePath: string, hash?: string) => getFileDates(agent, relativePath, hash, db),
+    getFileDates: (agent: AgentLike, relativePath: string, hash?: string, generation?: string) => getFileDates(agent, relativePath, hash, db, generation),
     getBundleLocation: (agent: AgentLike) => withProjection(agent, false, getBundleLocation),
     getBundle: (agent: AgentLike) => withProjection(agent, false, (current, connection, head) => getBundle(current, connection, head), false, readDurableBundle, true),
     readFile: (agent: AgentLike, relativePath: string) => withProjection(
@@ -1312,7 +1278,7 @@ export function agentInstructionsService(db?: Db) {
     ),
     updateBundle: async (agent: AgentLike, input: Parameters<typeof updateBundle>[1]) => {
       const result = await withProjection(agent, true, current => updateBundle(current, input), input.mode === "managed");
-      if (fileDatesCache) invalidateManagedFileDates(fileDatesCache, agent.companyId, agent.id);
+      if (fileDatesCache) fileDatesCache.invalidateAgent(agent.companyId, agent.id);
       return result;
     },
     writeFile,

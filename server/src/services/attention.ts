@@ -1,9 +1,10 @@
 import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutRecoveryTextForSupportSession } from "./cloud-support-session.js";
+import { comparePriorityItems, decisionPrioritizationService } from "./decision-prioritization.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
-import { shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
+import { attentionSummaryClearCauseForLiveEvent, attentionSummaryClearCauseForMutation, mutationChangedNoRows, shouldInvalidateAttentionSummaryForAgentUpdate, shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInvalidateAttentionSummaryForHeartbeatRunUpdate, shouldInvalidateAttentionSummaryForLiveEvent, shouldInvalidateAttentionSummaryForWakeupUpdate } from "./attention-live-invalidation.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
-import { Param, SQL, StringChunk, and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { Param, SQL, StringChunk, Table, getTableName, is, and, asc, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -19,6 +20,7 @@ import {
   chatEndpoints,
   chatGitHubReviews,
   companies,
+  chatTaskHandoffs,
   companyMemberships,
   decisionBundles,
   decisionRetention,
@@ -78,6 +80,7 @@ import type {
 } from "@paperclipai/shared";
 import { withoutSqlStatementText } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import {
   BLOCKER_ATTENTION_MAX_DEPTH,
@@ -86,6 +89,7 @@ import {
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
 import {
+  approvalReadSqlCondition,
   authorizationService,
   canActorReadApproval,
   issueReadSqlCondition,
@@ -133,7 +137,47 @@ import {
   loadAttentionSourceLanes,
   readRecord,
   type BlockedAttentionIssue,
+  type InteractionLaneRow,
 } from "./attention-source-lanes.js";
+import { redactUnreadablePrivateAgentsOnAttentionItems } from "./attention-agent-budget-lanes.js";
+import {
+  ATTENTION_STALE_AFTER_DAYS,
+  ATTENTION_UNOWNED_ESCALATE_AFTER_DAYS,
+  SEVERITY_RANK,
+  SOURCE_RANK,
+  activeDismissalState,
+  applyAttentionItemDismissalState,
+  attentionChangeFingerprint,
+  attentionCloseModes,
+  audienceMatchesView,
+  buildInteractionItem,
+  compareAttentionItems,
+  createItem,
+  decisionVerbs,
+  dismissalCoversChange,
+  escalateStaleAudience,
+  interactionLabel,
+  interactionRequestKind,
+  interactionResolverAudience,
+  interactionVerbs,
+  issueContext,
+  issueHref,
+  issueSubject,
+  itemId,
+  readMetadataAgentId,
+  readMetadataRequesterUserId,
+  resolveAttentionAudience,
+  resolveAttentionItemAudienceState,
+  resolveAttentionStale,
+  timestamp,
+  toIso,
+  type AttentionAudienceCompanyConfig,
+  type AttentionAudienceInput,
+  type AttentionChangeBasis,
+  type DismissalState,
+  type IssueAudienceContext,
+} from "./attention-item-model.js";
+import { loadTaskQuestions } from "./attention-task-questions.js";
 import {
   ATTENTION_READ_CONCURRENCY,
   createStatementLimitedDb,
@@ -146,7 +190,24 @@ import {
   type AttentionSummaryCacheStore,
 } from "./attention-summary-cache.js";
 
-export { invalidateAttentionSummaryCache };
+export {
+  ATTENTION_STALE_AFTER_DAYS,
+  ATTENTION_UNOWNED_ESCALATE_AFTER_DAYS,
+  attentionChangeFingerprint,
+  attentionCloseModes,
+  audienceMatchesView,
+  dismissalCoversChange,
+  escalateStaleAudience,
+  interactionLabel,
+  interactionResolverAudience,
+  invalidateAttentionSummaryCache,
+  resolveAttentionAudience,
+  resolveAttentionStale,
+  type AttentionAudienceCompanyConfig,
+  type AttentionAudienceInput,
+  type AttentionChangeBasis,
+  type IssueAudienceContext,
+};
 
 const ATTENTION_SOURCE_KINDS: AttentionSourceKind[] = [
   "approval",
@@ -161,27 +222,6 @@ const ATTENTION_SOURCE_KINDS: AttentionSourceKind[] = [
   "budget_alert",
   "agent_error_alert",
 ];
-
-const SEVERITY_RANK: Record<AttentionSeverity, number> = {
-  critical: 0,
-  high: 1,
-  medium: 2,
-  low: 3,
-};
-
-const SOURCE_RANK: Record<AttentionSourceKind, number> = {
-  failed_run: 0,
-  recovery_action: 1,
-  blocker_attention: 2,
-  budget_alert: 3,
-  agent_error_alert: 4,
-  approval: 5,
-  decision: 6,
-  issue_thread_interaction: 7,
-  review: 8,
-  productivity_review: 9,
-  join_request: 10,
-};
 
 const DETAIL_EXCERPT_LENGTH = 160;
 const OPEN_DECISION_DEFAULT_LIMIT = 500;
@@ -234,6 +274,8 @@ type SummaryMutationHooksTarget = {
   delete?: (table: unknown, ...rest: unknown[]) => unknown;
   transaction?: (callback: (tx: unknown) => unknown, ...rest: unknown[]) => unknown;
 };
+
+type SummaryMutationNotify = (companyIds: string[] | null, cause: string) => void;
 
 const hookedSummaryMutationObjects = new WeakSet<object>();
 
@@ -387,11 +429,12 @@ function hookExecutableSummaryMutation(
   table: unknown,
   method: "insert" | "update" | "delete",
   queryObj: unknown,
-  notify: (companyIds: string[] | null) => void,
+  notify: SummaryMutationNotify,
 ): unknown {
   if (!queryObj || typeof queryObj !== "object" || hookedSummaryMutationObjects.has(queryObj)) {
     return queryObj;
   }
+  const tableName = is(table, Table) ? getTableName(table) : undefined;
   const target = queryObj as {
     execute?: (...args: unknown[]) => unknown;
     prepare?: (...args: unknown[]) => unknown;
@@ -403,39 +446,22 @@ function hookExecutableSummaryMutation(
       configurable: true,
       writable: true,
       value(this: unknown, ...execArgs: unknown[]) {
+        const config = (this as { config?: { set?: unknown; returningFields?: unknown } })?.config;
+        const cause = attentionSummaryClearCauseForMutation(tableName, method, config?.set);
         const syncCompanyIds = resolveMutationBuilderCompanyIds(table, method, this);
-        if (syncCompanyIds !== null) {
-          notify(syncCompanyIds);
-          return Promise.resolve(origExecute.apply(this, execArgs)).then(
-            (res) => {
-              notify(syncCompanyIds);
-              return res;
-            },
-            (err) => {
-              notify(syncCompanyIds);
-              throw err;
-            },
-          );
-        }
-        const returningKey = builderReturningCompanyKey(table, this);
-        if (returningKey !== null) {
-          return Promise.resolve(origExecute.apply(this, execArgs)).then((rows) => {
-            const returnedIds = Array.isArray(rows)
-              ? extractPayloadCompanyIds(table, rows, returningKey)
-              : null;
-            notify(returnedIds);
-            return rows;
-          });
-        }
-        notify(null);
+        const returningKey = syncCompanyIds === null ? builderReturningCompanyKey(table, this) : null;
         return Promise.resolve(origExecute.apply(this, execArgs)).then(
-          (res) => {
-            notify(null);
-            return res;
+          (result) => {
+            if (mutationChangedNoRows(result, Boolean(config?.returningFields))) return result;
+            const returnedIds = returningKey !== null && Array.isArray(result)
+              ? extractPayloadCompanyIds(table, result, returningKey)
+              : null;
+            notify(syncCompanyIds ?? returnedIds, cause);
+            return result;
           },
-          (err) => {
-            notify(null);
-            throw err;
+          (error) => {
+            notify(syncCompanyIds, cause);
+            throw error;
           },
         );
       },
@@ -448,6 +474,8 @@ function hookExecutableSummaryMutation(
       writable: true,
       value(this: unknown, ...prepArgs: unknown[]) {
         const prepared = origPrepare.apply(this, prepArgs);
+        const config = (this as { config?: { set?: unknown; returningFields?: unknown } })?.config;
+        const cause = attentionSummaryClearCauseForMutation(tableName, method, config?.set);
         if (
           prepared &&
           typeof prepared === "object" &&
@@ -467,15 +495,14 @@ function hookExecutableSummaryMutation(
                   ? unwrapDrizzleScalarString((params as Record<string, unknown>).companyId)
                   : null;
               const ids = cid ? [cid] : null;
-              notify(ids);
               return Promise.resolve(origPrepExecute.apply(this, execArgs)).then(
-                (res) => {
-                  notify(ids);
-                  return res;
+                (result) => {
+                  if (!mutationChangedNoRows(result, Boolean(config?.returningFields))) notify(ids, cause);
+                  return result;
                 },
-                (err) => {
-                  notify(ids);
-                  throw err;
+                (error) => {
+                  notify(ids, cause);
+                  throw error;
                 },
               );
             },
@@ -492,7 +519,7 @@ function hookSummaryMutationBuilder(
   table: unknown,
   method: "insert" | "update" | "delete",
   builder: unknown,
-  notify: (companyIds: string[] | null) => void,
+  notify: SummaryMutationNotify,
 ): unknown {
   if (!builder || typeof builder !== "object") return builder;
   if (method === "delete") {
@@ -510,19 +537,21 @@ function hookSummaryMutationBuilder(
       writable: true,
       value(this: unknown, ...args: unknown[]) {
         const next = origChain.apply(this, args);
+        if (table === heartbeatRunEvents && method === "insert" && chainMethod === "values" && !shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert(args[0])) return next;
+        if (table === heartbeatRuns && method === "update" && !shouldInvalidateAttentionSummaryForHeartbeatRunUpdate(args[0])) return next;
+        if (table === agentWakeupRequests && method === "update" && !shouldInvalidateAttentionSummaryForWakeupUpdate(args[0])) return next;
+        if (table === agents && method === "update" && !shouldInvalidateAttentionSummaryForAgentUpdate(args[0])) return next;
         return hookExecutableSummaryMutation(table, method, next, notify);
       },
     });
   }
-  if (!hookedAny) {
-    return hookExecutableSummaryMutation(table, method, builder, notify);
-  }
+  if (!hookedAny) return hookExecutableSummaryMutation(table, method, builder, notify);
   return builder;
 }
 
 function installMutationMethodsOnTarget(
   targetObj: object,
-  notify: (companyIds: string[] | null) => void,
+  notify: SummaryMutationNotify,
 ): void {
   const target = targetObj as SummaryMutationHooksTarget;
   for (const method of ["insert", "update", "delete"] as const) {
@@ -550,11 +579,11 @@ function installAttentionSummaryMutationHooks(db: object, store: AttentionSummar
   store.hooked = true;
   const target = db as SummaryMutationHooksTarget;
 
-  const notifyRootDb = (companyIds: string[] | null) => {
+  const notifyRootDb: SummaryMutationNotify = (companyIds, cause) => {
     if (companyIds === null) {
-      invalidateAttentionSummaryCache(db);
+      invalidateAttentionSummaryCache(db, undefined, cause);
     } else {
-      for (const cid of companyIds) invalidateAttentionSummaryCache(db, cid);
+      for (const cid of companyIds) invalidateAttentionSummaryCache(db, cid, cause);
     }
   };
   installMutationMethodsOnTarget(db, notifyRootDb);
@@ -570,24 +599,24 @@ function installAttentionSummaryMutationHooks(db: object, store: AttentionSummar
           let touchedSummaryTable = false;
           let hasUnscopedMutation = false;
           const txCompanyIds = new Set<string>();
-          const notifyTx = (companyIds: string[] | null) => {
+          const notifyTx: SummaryMutationNotify = (companyIds, cause) => {
             touchedSummaryTable = true;
             if (companyIds === null) {
               hasUnscopedMutation = true;
-              invalidateAttentionSummaryCache(db);
+              invalidateAttentionSummaryCache(db, undefined, cause);
             } else {
               for (const cid of companyIds) {
                 txCompanyIds.add(cid);
-                invalidateAttentionSummaryCache(db, cid);
+                invalidateAttentionSummaryCache(db, cid, cause);
               }
             }
           };
           const flushTx = () => {
             if (!touchedSummaryTable) return;
             if (hasUnscopedMutation) {
-              invalidateAttentionSummaryCache(db);
+              invalidateAttentionSummaryCache(db, undefined, "commit");
             } else {
-              for (const cid of txCompanyIds) invalidateAttentionSummaryCache(db, cid);
+              for (const cid of txCompanyIds) invalidateAttentionSummaryCache(db, cid, "commit");
             }
           };
           const wrapTx = (tx: unknown): unknown => {
@@ -641,17 +670,17 @@ function installAttentionSummaryMutationHooks(db: object, store: AttentionSummar
 
 subscribeAllCompanyLiveEvents((event) => {
   if (!shouldInvalidateAttentionSummaryForLiveEvent(event)) return;
-  invalidateAttentionSummaryCache(undefined, event.companyId);
+  invalidateAttentionSummaryCache(undefined, event.companyId, attentionSummaryClearCauseForLiveEvent(event));
 });
 subscribeGlobalLiveEvents((event) => {
   if (!shouldInvalidateAttentionSummaryForLiveEvent(event)) return;
-  invalidateAttentionSummaryCache();
+  invalidateAttentionSummaryCache(undefined, undefined, attentionSummaryClearCauseForLiveEvent(event));
 });
 subscribeCompanyResyncSignals("*", (signal) => {
   if (signal.companyId === "*") {
-    invalidateAttentionSummaryCache();
+    invalidateAttentionSummaryCache(undefined, undefined, "resync");
   } else {
-    invalidateAttentionSummaryCache(undefined, signal.companyId);
+    invalidateAttentionSummaryCache(undefined, signal.companyId, "resync");
   }
 });
 for (const scope of [
@@ -664,9 +693,9 @@ for (const scope of [
     scope,
     (event) => {
       if (event.companyId) {
-        invalidateAttentionSummaryCache(undefined, event.companyId);
+        invalidateAttentionSummaryCache(undefined, event.companyId, `access.${scope}`);
       } else {
-        invalidateAttentionSummaryCache();
+        invalidateAttentionSummaryCache(undefined, undefined, `access.${scope}`);
       }
     },
     { includeLocal: true },
@@ -678,13 +707,6 @@ function chunkValues<T>(values: T[], size: number): T[][] {
   for (let index = 0; index < values.length; index += size) chunks.push(values.slice(index, index + size));
   return chunks;
 }
-
-type DismissalState = {
-  kind: "dismiss" | "snooze";
-  dismissedAt: Date;
-  snoozedUntil: Date | null;
-  fingerprint: string | null;
-};
 
 type AttentionListOptions = AttentionFeedQuery & {
   userId?: string | null;
@@ -713,42 +735,6 @@ type AttentionServiceOptions = {
 
 function emptyCounts(): Record<AttentionSourceKind, number> {
   return Object.fromEntries(ATTENTION_SOURCE_KINDS.map((kind) => [kind, 0])) as Record<AttentionSourceKind, number>;
-}
-
-function toIso(value: Date | string | null | undefined): string {
-  if (!value) return new Date(0).toISOString();
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
-}
-
-function timestamp(value: Date | string | null | undefined): number {
-  if (!value) return 0;
-  const time = new Date(value).getTime();
-  return Number.isFinite(time) ? time : 0;
-}
-
-function activeDismissalState(
-  dismissalByKey: ReadonlyMap<string, DismissalState>,
-  item: Pick<AttentionItem, "dismissalKey" | "activityAt" | "changeFingerprint">,
-  now: number,
-) {
-  const dismissal = dismissalByKey.get(item.dismissalKey);
-  if (!dismissal) return null;
-
-  const dismissedAt = toIso(dismissal.dismissedAt);
-  const snoozedUntil = dismissal.snoozedUntil ? toIso(dismissal.snoozedUntil) : null;
-  // PAP-749 Rule 9: a hidden card returns only on an important change. Rows
-  // saved before the fingerprint existed keep the old activity-time rule.
-  const covered = dismissalCoversChange(dismissal.fingerprint, item.changeFingerprint);
-  const isActive = dismissal.kind === "snooze"
-    ? dismissal.snoozedUntil != null && timestamp(dismissal.snoozedUntil) > now && covered !== false
-    : covered ?? timestamp(dismissal.dismissedAt) >= timestamp(item.activityAt);
-
-  return {
-    kind: dismissal.kind,
-    dismissedAt,
-    snoozedUntil,
-    isActive,
-  };
 }
 
 /**
@@ -788,14 +774,6 @@ function readArray(value: unknown): unknown[] {
 
 function readString(value: unknown) {
   return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function issueContext(issue: IssueSummaryRow | IssueSubjectRow | null | undefined) {
-  const summary = issue && "project" in issue ? issue : null;
-  return {
-    project: summary?.project ?? null,
-    workspace: summary?.workspace ?? null,
-  };
 }
 
 function issueImages(imageMap: ReadonlyMap<string, AttentionDetailImage[]>, issueId: string | null | undefined) {
@@ -878,161 +856,6 @@ function interactionDetail(input: {
   };
 }
 
-/**
- * What a confirmation is about (PAP-775), so the Needs You feed can pick the
- * card design before the interaction itself loads.
- */
-function interactionRequestKind(kind: string, payload: Record<string, unknown>): AttentionRequestKind | null {
-  const has = (key: string) => Object.keys(readRecord(payload[key])).length > 0;
-  if (kind === "connection_intent") return has("accessRequest") ? "access" : "connection";
-  if (kind !== "request_confirmation") return null;
-  if (has("toolAction")) return "tool_action";
-  if (has("secretProposal")) return "secret";
-  if (has("connectionAuthorization")) return "connection";
-  const target = readRecord(payload.target);
-  if (target.type === "issue_attachment" || (target.type === "issue_document" && target.key !== "plan")) return "deliverable";
-  return null;
-}
-
-function issueHref(prefix: string, issue: Pick<IssueSubjectRow, "id" | "identifier">) {
-  return `/${prefix}/issues/${issue.identifier ?? issue.id}`;
-}
-
-function issueSubject(prefix: string, issue: IssueSubjectRow): AttentionSubject {
-  return {
-    kind: "issue",
-    id: issue.id,
-    companyId: issue.companyId,
-    title: issue.title,
-    identifier: issue.identifier,
-    status: issue.status,
-    href: issueHref(prefix, issue),
-    metadata: {
-      priority: issue.priority,
-      assigneeAgentId: issue.assigneeAgentId,
-      assigneeUserId: issue.assigneeUserId,
-      // Only present when the row was selected with the column, so subjects
-      // built from narrower selects do not claim a policy they never read.
-      ...(issue.reviewPolicy !== undefined ? { reviewPolicy: issue.reviewPolicy } : {}),
-    },
-  };
-}
-
-function itemId(sourceKind: AttentionSourceKind, dedupKey: string) {
-  return `${sourceKind}:${dedupKey}`;
-}
-
-function decisionVerbs(...verbs: AttentionDecisionVerb[]): AttentionDecisionVerb[] {
-  return verbs;
-}
-
-/**
- * Which Close… verbs a card supports (PAP-749 plan §2, Rule 6). Everyone can
- * archive or snooze a card for themselves. Withdraw needs a source with a real
- * withdraw or cancel: interactions, decisions and approvals. A hire approval is
- * rejected, not withdrawn, so its pending agent still gets a decision. Budget
- * cards use Raise limit and Keep paused; reviews, blockers, recovery and
- * operator alerts have no request to withdraw.
- */
-export function attentionCloseModes(
-  sourceKind: AttentionSourceKind,
-  subject: Pick<AttentionSubject, "metadata">,
-): AttentionCloseMode[] {
-  if (sourceKind === "productivity_review") return [];
-  const withdrawable = sourceKind === "issue_thread_interaction"
-    || sourceKind === "decision"
-    || (sourceKind === "approval" && subject.metadata?.type !== "hire_agent");
-  return withdrawable ? ["withdraw", "archive", "snooze"] : ["archive", "snooze"];
-}
-
-type CreateAttentionItemInput = Omit<AttentionItem,
-  | "id"
-  | "dismissalKey"
-  | "rank"
-  | "dismissal"
-  | "audience"
-  | "stale"
-  | "required"
-  | "changeFingerprint"
-  | "closeModes"
-  | "obligationKey"
-  | "obligationLeadId"
-  | "project"
-  | "workspace"
-  | "expiresAt"
-  | "ruleKey"
-  | "originAgentName"
-  | "requester"
-  | "queues"
-  | "shelf"
-  | "retentionDays"
-  | "keep"
-  | "archivedAt"
-  | "retentionVersion"
-  | "decideBy"
-  | "decideByAttribution"
-  | "snoozedUntil"
-  | "detail"
-  | "trainingExampleId"
-> & {
-  project?: AttentionProjectRef | null;
-  workspace?: AttentionWorkspaceRef | null;
-  expiresAt?: string | null;
-  ruleKey?: string | null;
-  originAgentName?: string | null;
-  detail?: AttentionItemDetail | null;
-};
-
-function createItem(input: CreateAttentionItemInput): AttentionItem {
-  return {
-    ...input,
-    id: itemId(input.sourceKind, input.dedupKey),
-    dismissalKey: `attention:${input.dedupKey}`,
-    dismissal: null,
-    // Placeholder; the audience post-pass overwrites this once per item once the
-    // per-issue context is loaded (PAP-749 plan §1, Rule 2).
-    audience: { kind: "pool", userId: null, reason: "none" },
-    // Placeholders; the same post-pass sets these (PAP-749 plan §2, Rules 9-10).
-    stale: null,
-    required: false,
-    changeFingerprint: "",
-    closeModes: attentionCloseModes(input.sourceKind, input.subject),
-    // Set by the obligation pass (PAP-749 plan §2, Rule 11).
-    obligationKey: null,
-    obligationLeadId: null,
-    project: input.project ?? null,
-    workspace: input.workspace ?? null,
-    expiresAt: input.expiresAt ?? null,
-    ruleKey: input.ruleKey ?? null,
-    originAgentName: input.originAgentName ?? null,
-    // Set by the enrichment pass, which loads agent names (PAP-775, UI2).
-    requester: null,
-    queues: [],
-    shelf: false,
-    retentionDays: DEFAULT_DECISION_SHELF_DAYS,
-    keep: false,
-    archivedAt: null,
-    retentionVersion: 0,
-    decideBy: null,
-    decideByAttribution: null,
-    snoozedUntil: null,
-    detail: input.detail ?? null,
-    trainingExampleId: null,
-    resolverAudience: input.resolverAudience ?? null,
-    rank: 0,
-  };
-}
-
-function compareAttentionItems(left: AttentionItem, right: AttentionItem) {
-  const timeDiff = timestamp(right.activityAt) - timestamp(left.activityAt);
-  if (timeDiff !== 0) return timeDiff;
-  const severityDiff = SEVERITY_RANK[left.severity] - SEVERITY_RANK[right.severity];
-  if (severityDiff !== 0) return severityDiff;
-  const sourceDiff = SOURCE_RANK[left.sourceKind] - SOURCE_RANK[right.sourceKind];
-  if (sourceDiff !== 0) return sourceDiff;
-  return left.dedupKey.localeCompare(right.dedupKey);
-}
-
 function blockedTaskCount(item: AttentionItem) {
   return item.sourceKind === "blocker_attention"
     && item.detail?.kind === "blocker"
@@ -1065,20 +888,6 @@ function sourceKey(sourceKind: AttentionSourceKind, sourceId: string) {
 
 function itemSourceKey(item: AttentionItem) {
   return sourceKey(item.sourceKind, item.subject.id);
-}
-
-function readMetadataAgentId(item: AttentionItem) {
-  const metadata = item.subject.metadata;
-  const value = metadata?.originAgentId ?? metadata?.createdByAgentId ?? metadata?.requestedByAgentId
-    ?? metadata?.agentId ?? (item.subject.kind === "agent" ? item.subject.id : null);
-  return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-/** The person who asked, when a person (not an agent) created the request (PAP-775, UI2). */
-function readMetadataRequesterUserId(item: AttentionItem) {
-  const metadata = item.subject.metadata;
-  const value = metadata?.requestedByUserId ?? metadata?.createdByUserId;
-  return typeof value === "string" && value.length > 0 ? value : null;
 }
 
 function startOfUtcDay(now: number) {
@@ -1237,118 +1046,6 @@ export function approvalTitle(type: string, payload: Record<string, unknown>) {
   return type.replaceAll("_", " ");
 }
 
-export function interactionLabel(kind: string) {
-  switch (kind) {
-    case "request_confirmation":
-      return "Confirmation requested";
-    case "request_checkbox_confirmation":
-      return "Selection confirmation requested";
-    case "ask_user_questions":
-      return "Questions need answers";
-    case "suggest_tasks":
-      return "Suggested tasks need a decision";
-    case "request_item_verdicts":
-      return "Item verdicts need a decision";
-    case "request_decision_view":
-      return "Interactive review needs a decision";
-    default:
-      return "Interaction needs a decision";
-  }
-}
-
-function interactionVerbs(kind: string, payload: Record<string, unknown>) {
-  if (kind === "ask_user_questions") {
-    return decisionVerbs({
-      id: "respond",
-      label: "Respond",
-      description: "Submit answers to the pending questions.",
-    });
-  }
-  if (kind === "request_decision_view") {
-    const submitLabel = typeof payload.submitLabel === "string" && payload.submitLabel.trim()
-      ? payload.submitLabel.trim()
-      : "Submit decision";
-    return decisionVerbs({
-      id: "decision",
-      label: submitLabel,
-      description: "Submit your structured decision from the interactive review.",
-    });
-  }
-  if (kind === "request_confirmation") {
-    const acceptLabel = typeof payload.acceptLabel === "string" && payload.acceptLabel.trim()
-      ? payload.acceptLabel.trim()
-      : "Confirm";
-    const rejectLabel = typeof payload.rejectLabel === "string" && payload.rejectLabel.trim()
-      ? payload.rejectLabel.trim()
-      : "Decline";
-    return decisionVerbs(
-      {
-        id: "accept",
-        label: acceptLabel,
-        description: "Accept the pending confirmation.",
-      },
-      {
-        id: "reject",
-        label: rejectLabel,
-        description: "Decline the pending confirmation.",
-      },
-    );
-  }
-  return decisionVerbs(
-    {
-      id: "accept",
-      label: "Accept",
-      description: "Accept the pending interaction.",
-    },
-    {
-      id: "reject",
-      label: "Reject",
-      description: "Reject the pending interaction and provide a reason when required.",
-    },
-  );
-}
-
-/**
- * The resolver audience carried by an `issue_thread_interaction` feed row
- * (PAP-17287). A collapsed queue row offers Accept/Reject long before anything
- * fetches the interaction itself, so the audience the server will enforce has
- * to ride along with the item — the queue must never ask for a decision without
- * saying whose decision it is.
- *
- * Facts only. The stored columns are canonicalized through the same helper the
- * resolution evaluator uses, so a pre-migration row cannot read as `Anyone`
- * here while the API still treats it as `not_creator`.
- */
-export function interactionResolverAudience(
-  row: {
-    addresseeAgentId: string | null;
-    addresseeUserId?: string | null;
-    createdByAgentId: string | null;
-    requestedResolverPolicy: string;
-    effectiveResolverPolicy: string;
-    resolverPolicyProvenance: string | null;
-    effectiveResolverPolicySource: string | null;
-  },
-  agentName: (agentId: string) => string | null,
-): AttentionResolverAudience {
-  const provenance = (row.resolverPolicyProvenance
-    ?? (row.requestedResolverPolicy === "board_only" || row.requestedResolverPolicy === "board_or_agents"
-      ? "legacy_inherited_restriction"
-      : "inherited")) as IssueThreadInteractionResolverPolicyProvenance;
-  return {
-    requestedResolverPolicy: canonicalizeStoredResolverPolicy(row.requestedResolverPolicy, provenance),
-    effectiveResolverPolicy: canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, provenance),
-    effectiveResolverPolicySource:
-      (row.effectiveResolverPolicySource ?? "requested") as IssueThreadInteractionEffectiveResolverPolicySource,
-    resolverPolicyProvenance: provenance,
-    addresseeAgentId: row.addresseeAgentId,
-    addresseeUserId: row.addresseeUserId ?? null,
-    addresseeName: row.addresseeAgentId ? agentName(row.addresseeAgentId) : null,
-    createdByAgentId: row.createdByAgentId,
-    createdByAgentName: row.createdByAgentId ? agentName(row.createdByAgentId) : null,
-  };
-}
-
 function budgetObservedPercent(amountObserved: number, amountLimit: number) {
   return amountLimit > 0 ? Math.round((amountObserved / amountLimit) * 10_000) / 100 : 0;
 }
@@ -1361,7 +1058,9 @@ function budgetObservedPercent(amountObserved: number, amountLimit: number) {
  * list nobody reads.
  */
 export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
-  const row = await db
+  // Read-only select: replay it if the database connection drops or the
+  // connect attempt times out.
+  const row = await retryIdempotentDatabaseOperation(() => db
     .select({
       issuePrefix: companies.issuePrefix,
       defaultDecisionOwnerUserId: sql<string | null>`case when ${companies.defaultDecisionOwnerUserId} is not null and exists (
@@ -1381,7 +1080,7 @@ export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
     })
     .from(companies)
     .where(eq(companies.id, companyId))
-    .then((rows) => rows[0] ?? null);
+    .then((rows) => rows[0] ?? null));
   return {
     prefix: row?.issuePrefix ?? "PAP",
     defaultDecisionOwnerUserId: row?.defaultDecisionOwnerUserId ?? null,
@@ -1389,9 +1088,11 @@ export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
   };
 }
 
-async function dismissalByKey(db: Db, companyId: string, userId: string | null | undefined) {
+export async function dismissalByKey(db: Db, companyId: string, userId: string | null | undefined) {
   if (!userId) return new Map<string, DismissalState>();
-  const rows = await db
+  // Read-only select: replay it if the database connection drops or the
+  // connect attempt times out.
+  const rows = await retryIdempotentDatabaseOperation(() => db
     .select({
       itemKey: inboxDismissals.itemKey,
       kind: inboxDismissals.kind,
@@ -1400,7 +1101,7 @@ async function dismissalByKey(db: Db, companyId: string, userId: string | null |
       fingerprint: inboxDismissals.fingerprint,
     })
     .from(inboxDismissals)
-    .where(and(eq(inboxDismissals.companyId, companyId), eq(inboxDismissals.userId, userId)));
+    .where(and(eq(inboxDismissals.companyId, companyId), eq(inboxDismissals.userId, userId))));
   return new Map(rows.map((row) => [row.itemKey, {
     kind: row.kind,
     dismissedAt: row.dismissedAt,
@@ -1529,256 +1230,8 @@ function resolveBlockingIssue(
  * owner, or a manual routine starter, so it is structurally impossible to route
  * a card by any of them (PAP-749 plan §1, Rule 2).
  */
-export type AttentionAudienceInput = {
-  /** The issue the card hangs on, if any; keys the per-issue context lookup. */
-  issueId: string | null;
-  /** `issue_thread_interactions.addressee_user_id`. */
-  addresseeUserId?: string | null;
-  /** `approvals.requested_by_user_id`. */
-  requestedByUserId?: string | null;
-  /** A blocker/recovery owner that names a concrete user (never `"board"`). */
-  ownerUserId?: string | null;
-  /** The current execution review participant, when it is a user. */
-  reviewParticipantUserId?: string | null;
-  /** Company-operations alert (failed run, budget, agent error, join request, board-owned recovery). */
-  companyScoped?: boolean;
-  /**
-   * A company alert that the budget owner also gets as a personal card (a
-   * budget hard stop; PAP-749 plan §1, Rule 3). It still shows in Company.
-   */
-  escalatesToBudgetOwner?: boolean;
-};
-
-/**
- * Per-issue participation facts the resolver consults for the "issue chain"
- * steps. `instigatorUserId` is the creator of the nearest human-created
- * ancestor (reusing {@link humanCreatedIssueCondition}); it is `null` for work
- * that only agents or routines created.
- */
-export type IssueAudienceContext = {
-  conversationUserId: string | null;
-  assigneeUserId: string | null;
-  instigatorUserId: string | null;
-  /** The card's own issue status; the stale rule reads it, the resolver does not. */
-  issueStatus?: string | null;
-  /**
-   * The decision owner of the card's own project (task 1d), when it is still
-   * an active member; the first escalation owner of Rule 2 step 5.
-   */
-  projectOwnerUserId?: string | null;
-};
-
 export const MAX_INSTIGATOR_CHAIN_DEPTH = 50;
 
-/**
- * Company-level audience configuration (PAP-749 plan §1, Rule 2 step 5): the
- * default decision owner (task 1d-lite) and the budget owner (task 1d). The
- * project owner is per issue, on {@link IssueAudienceContext}.
- */
-export type AttentionAudienceCompanyConfig = {
-  /** The company's default decision owner, or `null` when none is set. */
-  defaultDecisionOwnerUserId?: string | null;
-  /** The company's budget owner, or `null` when none is set. */
-  budgetOwnerUserId?: string | null;
-};
-
-/**
- * The escalation owner for a card (Rule 2 step 5): the project's decision
- * owner, else the company's default decision owner, else nobody.
- */
-function escalationOwnerAudience(
-  ctx: IssueAudienceContext | null,
-  companyConfig: AttentionAudienceCompanyConfig,
-): AttentionAudience | null {
-  if (ctx?.projectOwnerUserId) return { kind: "user", userId: ctx.projectOwnerUserId, reason: "project_owner" };
-  if (companyConfig.defaultDecisionOwnerUserId) {
-    return { kind: "user", userId: companyConfig.defaultDecisionOwnerUserId, reason: "escalation_owner" };
-  }
-  return null;
-}
-
-/**
- * Compute where a card shows (PAP-749 plan §1, Rule 2). Apply the first step in
- * the table that yields a user; otherwise the card goes to an escalation owner
- * (step 5: the project's decision owner, then the company's default decision
- * owner); failing that it goes to the claimable Unassigned pool (step 6).
- * Placement only — the resolver policy still gates who may act.
- */
-export function resolveAttentionAudience(
-  input: AttentionAudienceInput,
-  ctx: IssueAudienceContext | null,
-  companyConfig: AttentionAudienceCompanyConfig = {},
-): AttentionAudience {
-  // Company-operations alerts belong to the operator "Company" view. A budget
-  // hard stop also goes to the budget owner, and Company still shows it (Rule 3).
-  if (input.companyScoped) {
-    if (input.escalatesToBudgetOwner && companyConfig.budgetOwnerUserId) {
-      return { kind: "user", userId: companyConfig.budgetOwnerUserId, reason: "budget_owner", alsoInCompany: true };
-    }
-    return { kind: "company", userId: null, reason: "none" };
-  }
-  // Step 1: an explicit addressee always wins, even on an automated task.
-  if (input.addresseeUserId) return { kind: "user", userId: input.addresseeUserId, reason: "addressee" };
-  // Source-specific owners that stand in for an explicit recipient.
-  if (input.requestedByUserId) return { kind: "user", userId: input.requestedByUserId, reason: "requester" };
-  if (input.ownerUserId) return { kind: "user", userId: input.ownerUserId, reason: "assignee" };
-  // Step 2: the chat user.
-  if (ctx?.conversationUserId) return { kind: "user", userId: ctx.conversationUserId, reason: "conversation" };
-  // Step 3: the current review participant, or the human assignee.
-  if (input.reviewParticipantUserId) return { kind: "user", userId: input.reviewParticipantUserId, reason: "reviewer" };
-  if (ctx?.assigneeUserId) return { kind: "user", userId: ctx.assigneeUserId, reason: "assignee" };
-  // Step 4: the instigator — the human who created the original work, up the parent chain.
-  if (ctx?.instigatorUserId) return { kind: "user", userId: ctx.instigatorUserId, reason: "instigator" };
-  // Step 5: an escalation owner, so an ownerless card lands on a real person's
-  // "For you" list instead of waiting in Unassigned.
-  const escalation = escalationOwnerAudience(ctx, companyConfig);
-  if (escalation) return escalation;
-  // Step 6: no owner — the card goes to the claimable Unassigned pool.
-  return { kind: "pool", userId: null, reason: "none" };
-}
-
-/** Whether a resolved audience belongs in the requested view (PAP-749 plan §1, Rule 3). */
-export function audienceMatchesView(
-  audience: AttentionAudience,
-  view: Exclude<AttentionFeedView, "waiting">,
-  userId: string | null | undefined,
-): boolean {
-  switch (view) {
-    // `all` is the pre-PAP-749 superset; the existing per-source filters already
-    // shaped `collected`, so every surviving item belongs in it. `archived` is
-    // every card the person hid themselves, whatever its audience (plan §3);
-    // the caller selects it by the person's own dismissal, not by audience.
-    case "all":
-    case "archived":
-      return true;
-    case "mine":
-      return audience.kind === "user" && audience.userId != null && audience.userId === userId;
-    case "unassigned":
-      return audience.kind === "pool";
-    case "company":
-      // A critical incident with a personal owner still shows here (Rule 3).
-      return audience.kind === "company" || audience.alsoInCompany === true;
-  }
-}
-
-const DAY_MS = 86_400_000;
-/** Rule 10: a card with no important change for this long is stale. */
-export const ATTENTION_STALE_AFTER_DAYS = 30;
-/** Recommendation (e): an Unassigned card with no owner for this long moves to Company. */
-export const ATTENTION_UNOWNED_ESCALATE_AFTER_DAYS = 7;
-/** Rule 10: a decision is stale once this share of its time limit is gone. */
-const DECISION_STALE_ELAPSED_RATIO = 0.8;
-
-/**
- * What counts as an important change for one card (PAP-749 plan §2, Rule 9).
- * `content` names the proposal, its options, or the state a person decides on;
- * `since` is when that content last changed. Log entries, automatic retries,
- * unrelated comments and assignee changes are deliberately not part of it.
- * `required` marks an approval or governed request: the gate stays closed until
- * a person answers, so a stale one escalates instead of fading.
- */
-export type AttentionChangeBasis = {
-  content: unknown;
-  since: Date | string;
-  required?: boolean;
-};
-
-const FINGERPRINT_FOR_VIEWER = "me";
-const FINGERPRINT_FOR_OTHER = "other";
-
-/**
- * The opaque `AttentionItem.changeFingerprint`: a hash of the important content
- * plus whether the card is addressed to the viewer, so "the card comes to you
- * again" counts as a change (Rule 9) while a hand-off away from you does not.
- */
-export function attentionChangeFingerprint(input: {
-  sourceKind: AttentionSourceKind;
-  content: unknown;
-  forViewer: boolean;
-}): string {
-  const hash = normalizedContentHash({ v: 1, sourceKind: input.sourceKind, content: input.content ?? null })
-    .slice("sha256:".length, "sha256:".length + 32);
-  return `${hash}.${input.forViewer ? FINGERPRINT_FOR_VIEWER : FINGERPRINT_FOR_OTHER}`;
-}
-
-/**
- * Whether a stored dismissal still hides the card. `null` means the row has no
- * fingerprint (saved before Rule 9), so the caller keeps the activity-time
- * rule. Otherwise the card stays hidden until its content changes or it is
- * newly addressed to the viewer.
- */
-export function dismissalCoversChange(stored: string | null | undefined, current: string): boolean | null {
-  if (!stored) return null;
-  const [storedHash, storedTarget] = stored.split(".");
-  const [currentHash, currentTarget] = current.split(".");
-  if (storedHash !== currentHash) return false;
-  return !(currentTarget === FINGERPRINT_FOR_VIEWER && storedTarget !== FINGERPRINT_FOR_VIEWER);
-}
-
-/**
- * Rule 10: why a card is stale, if it is. The first matching reason wins. The
- * label only moves the card to the Stale group; nothing here withdraws it.
- */
-export function resolveAttentionStale(input: {
-  sourceKind: AttentionSourceKind;
-  issueStatus: string | null | undefined;
-  since: Date | string;
-  createdAt: Date | string;
-  expiresAt?: Date | string | null;
-  audience: AttentionAudience;
-  now: number;
-}): AttentionStale | null {
-  if (input.issueStatus === "done" || input.issueStatus === "cancelled") return { reason: "issue_closed" };
-  if (input.sourceKind === "decision" && input.expiresAt) {
-    const created = timestamp(input.createdAt);
-    const window = timestamp(input.expiresAt) - created;
-    if (window > 0 && input.now - created >= window * DECISION_STALE_ELAPSED_RATIO) {
-      return { reason: "decision_expiring" };
-    }
-  }
-  const age = input.now - timestamp(input.since);
-  if (age >= ATTENTION_STALE_AFTER_DAYS * DAY_MS) return { reason: "aged" };
-  if (input.audience.kind === "pool" && age >= ATTENTION_UNOWNED_ESCALATE_AFTER_DAYS * DAY_MS) {
-    return { reason: "unowned" };
-  }
-  return null;
-}
-
-/**
- * Where an old card goes so it never disappears (Rule 10 and recommendation
- * (e)). An Unassigned card with no owner for 7 days moves to Company. A
- * required card (approval or governed request) waiting 30 days moves to its
- * escalation owner (the project's decision owner, else the default decision
- * owner), or to Company when there is none. Placement only: the card stays
- * pending and its gate stays closed.
- */
-export function escalateStaleAudience(input: {
-  audience: AttentionAudience;
-  since: Date | string;
-  required: boolean;
-  now: number;
-  companyConfig?: AttentionAudienceCompanyConfig;
-  /** The card's issue context, for its project's decision owner. */
-  ctx?: IssueAudienceContext | null;
-}): AttentionAudience {
-  const age = input.now - timestamp(input.since);
-  if (input.audience.kind === "pool" && age >= ATTENTION_UNOWNED_ESCALATE_AFTER_DAYS * DAY_MS) {
-    return { kind: "company", userId: null, reason: "none" };
-  }
-  if (input.required && input.audience.kind === "user" && age >= ATTENTION_STALE_AFTER_DAYS * DAY_MS) {
-    return escalationOwnerAudience(input.ctx ?? null, input.companyConfig ?? {})
-      ?? { kind: "company", userId: null, reason: "none" };
-  }
-  return input.audience;
-}
-
-/**
- * What a card says about the obligation it belongs to (PAP-749 plan §2, Rule
- * 11), captured per card during collection. `anchor` marks the card that makes
- * the obligation real: the approval itself, or a card for the blocked task. A
- * key with no anchor card in the feed (only failed runs, or a review whose
- * approval is not shown) forms no obligation.
- */
 export type AttentionObligationHint = { key: string; anchor: boolean };
 
 /** Lower leads: the card that carries the one action for its obligation. */
@@ -1998,10 +1451,12 @@ export async function resolveIssueAudienceContextMap(
     frontier = nextFrontier;
   }
 
-  const result = new Map<string, IssueAudienceContext>();
+  const instigatorByStart = new Map<string, string | null>();
+  const agentOnlyPathByStart = new Map<string, string[]>();
   for (const start of starts) {
     let cursor: string | null = start;
     let instigatorUserId: string | null = null;
+    const path: string[] = [];
     for (let steps = 0; cursor && steps <= MAX_INSTIGATOR_CHAIN_DEPTH; steps += 1) {
       const node = chain.get(cursor);
       if (!node) break;
@@ -2009,13 +1464,58 @@ export async function resolveIssueAudienceContextMap(
         instigatorUserId = node.instigatorSelf;
         break;
       }
+      path.push(cursor);
       cursor = node.parentId;
     }
+    instigatorByStart.set(start, instigatorUserId);
+    if (!instigatorUserId && path.length > 0) agentOnlyPathByStart.set(start, path);
+  }
+
+  // A task an agent created from a chat has no human creator. Its nearest
+  // handed-off ancestor names the chat, and the chat names its person
+  // (PAP-15194). Only an active member counts, like a project owner.
+  const handoffTaskIds = [...new Set([...agentOnlyPathByStart.values()].flat())];
+  const chatUserByTaskId = new Map<string, string>();
+  if (handoffTaskIds.length > 0) {
+    const chat = alias(issues, "audience_handoff_chat");
+    const handoffBatches = await Promise.all(
+      chunkValues(handoffTaskIds, 1_000).map((chunk) =>
+        db
+          .select({ taskId: chatTaskHandoffs.taskId, userId: chat.conversationUserId })
+          .from(chatTaskHandoffs)
+          .innerJoin(chat, and(
+            eq(chat.id, chatTaskHandoffs.conversationId),
+            eq(chat.companyId, companyId),
+            isNotNull(chat.conversationAgentId),
+          ))
+          .innerJoin(companyMemberships, and(
+            eq(companyMemberships.companyId, companyId),
+            eq(companyMemberships.principalType, "user"),
+            eq(companyMemberships.principalId, chat.conversationUserId),
+            eq(companyMemberships.status, "active"),
+          ))
+          .where(and(
+            eq(chatTaskHandoffs.companyId, companyId),
+            sql`${chatTaskHandoffs.taskId} = any(${sql.param(chunk)}::uuid[])`,
+          )),
+      ),
+    );
+    for (const rows of handoffBatches) {
+      for (const row of rows) if (row.userId) chatUserByTaskId.set(row.taskId, row.userId);
+    }
+  }
+
+  const result = new Map<string, IssueAudienceContext>();
+  for (const start of starts) {
+    const instigatorUserId = instigatorByStart.get(start) ?? null;
+    const handoffPath = agentOnlyPathByStart.get(start) ?? [];
+    const chatHandoffUserId = handoffPath.map((id) => chatUserByTaskId.get(id)).find(Boolean) ?? null;
     const context = starterContext.get(start);
     result.set(start, {
       conversationUserId: context?.conversationUserId ?? null,
       assigneeUserId: context?.assigneeUserId ?? null,
       instigatorUserId,
+      chatHandoffUserId,
       issueStatus: context?.issueStatus ?? null,
       projectOwnerUserId: context?.projectOwnerUserId ?? null,
     });
@@ -2053,7 +1553,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
     Math.max(Math.trunc(serviceOptions.openDecisionLimit ?? OPEN_DECISION_DEFAULT_LIMIT), 1),
     OPEN_DECISION_MAX_LIMIT,
   );
-  async function list(companyId: string, options: AttentionListOptions = {}, questionIssueIds?: readonly string[]): Promise<AttentionFeed> {
+  async function list(companyId: string, options: AttentionListOptions = {}): Promise<AttentionFeed> {
       if (options.all && !options.queue && !options.allowUnscopedAll) {
         throw badRequest("all requires a queue filter");
       }
@@ -2081,7 +1581,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
       // Wave 0: actor read condition, company config, and viewer dismissals are
       // independent; fetch in one wave before fanning out the source lanes.
-      const [readCondition, companyConfig, dismissals] = await timing.time(
+      const [readCondition, approvalReadCondition, companyConfig, dismissals] = await timing.time(
         "bootstrap",
         () =>
           Promise.all([
@@ -2090,6 +1590,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               : options.actor
                 ? issueReadSqlCondition(readDb, options.actor)
                 : Promise.resolve(sql<boolean>`true`),
+            options.actor && !options.excludeSources?.includes("approval")
+              ? approvalReadSqlCondition(readDb, options.actor)
+              : Promise.resolve(undefined),
             loadCompanyAttentionConfig(readDb, companyId),
             dismissalByKey(readDb, companyId, options.userId),
           ]),
@@ -2127,9 +1630,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         collected.push(item);
       };
 
-      const includeApprovals = !questionIssueIds && !options.excludeSources?.includes("approval");
-      const includeAllSources = !questionIssueIds;
-      const includeJoins = includeAllSources && !options.excludeSources?.includes("join_request");
+      const includeApprovals = !options.excludeSources?.includes("approval");
+      const includeAllSources = true;
+      const includeJoins = !options.excludeSources?.includes("join_request");
 
       const {
         pre: {
@@ -2157,8 +1660,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         reviewAttentionByIssueId,
       } = await loadAttentionSourceLanes({
         readDb,
+        cacheDb: db,
         companyId,
+        actor: options.actor,
         readCondition,
+        approvalReadCondition,
         dismissals,
         timing,
         summaryOnly,
@@ -2169,7 +1675,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         includeJoins,
         all: options.all,
         openDecisionLimit,
-        questionIssueIds,
       });
 
       const getExecutionIssue = (issueId: string | null | undefined): IssueSummaryRow | IssueSubjectRow | null => {
@@ -2180,11 +1685,18 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       };
       const getInteractionIssue = (issueId: string): IssueSummaryRow | IssueSubjectRow | null =>
         fetchedIssues.get(issueId) ?? reviewRowById.get(issueId) ?? blockedRowById.get(issueId) ?? null;
+      // A request the agent asks in a 1:1 chat (a question, an approval, or a
+      // decision) is a card for the chat's person, like the same request on a
+      // task (PAP-15194). Run, recovery, blocker, and review cards still skip chats.
+      const getRequestIssue = (issueId: string | null | undefined): IssueSummaryRow | IssueSubjectRow | null =>
+        issueId ? getInteractionIssue(issueId) : null;
 
       if (includeApprovals) {
         for (const approval of pendingApprovals) {
           const linkedIssueId = approval.linkedIssueId ?? null;
-          if (linkedIssueId && !getExecutionIssue(linkedIssueId)) continue;
+          const linkedIssue = getRequestIssue(linkedIssueId);
+          if (linkedIssueId && !linkedIssue) continue;
+          const chatIssue = linkedIssue?.conversationAgentId ? linkedIssue : null;
           const dedupKey = `approval:${approval.id}`;
           const title = approvalTitle(approval.type, approval.payload);
           add(createItem({
@@ -2220,7 +1732,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             activityAt: toIso(approval.updatedAt),
             createdAt: toIso(approval.createdAt),
             updatedAt: toIso(approval.updatedAt),
-            relatedIssue: null,
+            relatedIssue: chatIssue ? issueSubject(prefix, chatIssue) : null,
             detail: approvalDetail(approval.type, approval.payload),
           }), { issueId: linkedIssueId, requestedByUserId: approval.requestedByUserId }, {
             // `updatedAt` moves only when the request (re)enters pending, e.g. a
@@ -2236,57 +1748,25 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         const issue = getInteractionIssue(interaction.issueId);
         if (!issue) continue;
         const payload = readRecord(interaction.payload);
-        const isPlanTarget = interaction.kind === "request_confirmation" && isPlanDocumentTarget(payload);
-        const dedupKey = `interaction:${interaction.id}`;
+        const item = buildInteractionItem({
+          companyId,
+          prefix,
+          interaction,
+          issue,
+          payload,
+          companyAgentMap,
+        });
         if (!summaryOnly) {
-          contextIssueIdByDedupKey.set(dedupKey, interaction.issueId);
-          imageIssueIdByDedupKey.set(dedupKey, interaction.issueId);
-          interactionDetailMetaByDedupKey.set(dedupKey, {
+          contextIssueIdByDedupKey.set(item.dedupKey, interaction.issueId);
+          imageIssueIdByDedupKey.set(item.dedupKey, interaction.issueId);
+          interactionDetailMetaByDedupKey.set(item.dedupKey, {
             kind: interaction.kind,
             payload,
             issueId: interaction.issueId,
             issue,
           });
         }
-        add(createItem({
-          companyId,
-          sourceKind: "issue_thread_interaction",
-          subject: {
-            kind: "interaction",
-            id: interaction.id,
-            companyId,
-            title: isPlanTarget && issue ? `Plan approval - ${issue.title}` : interaction.title ?? interaction.summary ?? interactionLabel(interaction.kind),
-            identifier: null,
-            status: interaction.status,
-            href: issue ? `${issueHref(prefix, issue)}#interaction-${interaction.id}` : null,
-            metadata: {
-              kind: interaction.kind,
-              issueId: interaction.issueId,
-              createdByAgentId: interaction.createdByAgentId,
-              createdByUserId: interaction.createdByUserId,
-              isPlanTarget,
-              targetDocumentKey: isPlanTarget ? "plan" : null,
-              requestKind: interactionRequestKind(interaction.kind, payload),
-            },
-          },
-          whyNow: `${interactionLabel(interaction.kind)} on an issue thread.`,
-          decisionVerbs: interactionVerbs(interaction.kind, payload),
-          inlineResolvable: true,
-          entryRule: "issue_thread_interactions.status = 'pending'",
-          exitRule: "Interaction resolves, expires, fails, or is cancelled.",
-          dedupKey,
-          severity: "medium",
-          activityAt: toIso(interaction.updatedAt),
-          createdAt: toIso(interaction.createdAt),
-          updatedAt: toIso(interaction.updatedAt),
-          relatedIssue: issue ? issueSubject(prefix, issue) : null,
-          ...issueContext(issue),
-          detail: null,
-          resolverAudience: interactionResolverAudience(
-            interaction,
-            (agentId) => companyAgentMap.get(agentId)?.name ?? null,
-          ),
-        }), { issueId: interaction.issueId, addresseeUserId: interaction.addresseeUserId }, {
+        add(item, { issueId: interaction.issueId, addresseeUserId: interaction.addresseeUserId }, {
           content: interaction.changeContent,
           since: interaction.createdAt,
           required: interaction.required,
@@ -2296,7 +1776,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       if (includeAllSources) {
         const bundleTitleMap = new Map(bundleRows.map((row) => [row.id, row.title]));
         for (const decision of openDecisions) {
-          const issue = getExecutionIssue(decision.originIssueId);
+          const issue = getRequestIssue(decision.originIssueId);
           if (decision.originIssueId && !issue) continue;
           const dedupKey = `decision:${decision.id}`;
           if (!summaryOnly && issue) {
@@ -2332,7 +1812,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             activityAt: toIso(decision.updatedAt),
             createdAt: toIso(decision.createdAt),
             updatedAt: toIso(decision.updatedAt),
-            relatedIssue: issue ? issueSubject(prefix, issue) : null,
+            relatedIssue: issue ? issueSubject(prefix, issue, `decision-${decision.id}`) : null,
             ...issueContext(issue),
             detail: { kind: "generic", summaryExcerpt: decision.body.slice(0, DETAIL_EXCERPT_LENGTH), images: [] },
           }), { issueId: decision.originIssueId }, {
@@ -2926,34 +2406,17 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           const input = audienceInputByDedupKey.get(item.dedupKey) ?? { issueId: null };
           const ctx = input.issueId ? audienceContext.get(input.issueId) ?? null : null;
           const change = changeBasisByDedupKey.get(item.dedupKey) ?? { content: null, since: item.createdAt };
-          const audience = resolveAttentionAudience(input, ctx, audienceConfig);
-          // Rule 10: label stale cards and move old ones to a person or Company.
-          // Nothing here withdraws a card or treats it as answered.
-          item.stale = summaryOnly
-            ? null
-            : resolveAttentionStale({
-                sourceKind: item.sourceKind,
-                issueStatus: ctx?.issueStatus,
-                since: change.since,
-                createdAt: item.createdAt,
-                expiresAt: item.expiresAt,
-                audience,
-                now,
-              });
-          item.required = change.required === true;
-          item.audience = escalateStaleAudience({
-            audience,
-            since: change.since,
-            required: item.required,
-            now,
-            companyConfig: audienceConfig,
+          const keepForViewer = resolveAttentionItemAudienceState({
+            item,
+            input,
             ctx,
+            change,
+            audienceConfig,
+            userId: options.userId,
+            summaryOnly,
+            now,
           });
-          // Explicit recipients stay private to their addressee until required
-          // work escalates. Apply this after routing so the escalation owner or
-          // Company can collect the request while task read access still applies.
-          if (input.addresseeUserId && input.addresseeUserId !== options.userId
-            && item.audience.kind === "user" && item.audience.userId !== options.userId) continue;
+          if (!keepForViewer) continue;
           resolvedItems.push(item);
         }
         // Rule 11: one card for each obligation. Members share one placement, so
@@ -2964,19 +2427,15 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           : earlyLegacyLimitDismissals;
         groupProviderLimits(resolvedItems, legacyLimitDismissals);
         for (const item of resolvedItems) {
-          // A count reads a fingerprint only to compare it with a dismissal.
           if (summaryOnly && !dismissals.has(item.dismissalKey)) continue;
           const change = changeBasisByDedupKey.get(item.dedupKey) ?? { content: null, since: item.createdAt };
-          item.changeFingerprint = attentionChangeFingerprint({
-            sourceKind: item.providerLimit ? "recovery_action" : item.sourceKind,
-            content: item.providerLimit ? { needsRetry: item.providerLimit.state === "needs_retry" } : change.content,
-            forViewer: item.audience.kind === "user" && item.audience.userId != null
-              && item.audience.userId === options.userId,
+          applyAttentionItemDismissalState({
+            item,
+            content: change.content,
+            userId: options.userId,
+            dismissals,
+            now,
           });
-          // Rule 9: a personally hidden card returns only on a fingerprint change.
-          // Hidden cards stay in the snapshot so the Archived view and its tab
-          // count can read them; the view filter below drops them elsewhere.
-          item.dismissal = activeDismissalState(dismissals, item, now);
         }
         return resolvedItems;
       });
@@ -3110,8 +2569,21 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         return { ...summary, nextCursor: null, items: visibleItems };
       }
 
-      const sort = options.sort ?? "activity";
-      if (sort !== "activity" && sort !== "decide") throw badRequest("sort must be 'activity' or 'decide'");
+      const requestedSort = options.sort;
+      if (requestedSort !== undefined && requestedSort !== "activity" && requestedSort !== "decide" && requestedSort !== "priority") {
+        throw badRequest("sort must be 'activity', 'decide', or 'priority'");
+      }
+      const prioritizationSvc = options.userId && (requestedSort === "priority" || options.view === "mine")
+        ? decisionPrioritizationService(db)
+        : null;
+      const attachedPrioritization = prioritizationSvc
+        ? await timing.time("prioritization", () =>
+            prioritizationSvc.attachCachedScoresForRead(companyId, options.userId!, visibleItems),
+          )
+        : undefined;
+      let prioritization = attachedPrioritization?.meta;
+      const sort: AttentionSortMode = requestedSort
+        ?? (options.view === "mine" && prioritization?.active ? "priority" : "activity");
       let effectiveLimit = ATTENTION_PAGE_DEFAULT_LIMIT;
       if (options.all) {
         if (options.cursor || options.limit !== undefined) {
@@ -3185,11 +2657,17 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
       const selectedComparator = sort === "decide"
         ? (left: AttentionItem, right: AttentionItem) => compareDecideItems(left, right, now)
-        : compareAttentionItems;
-      const rankedItems = keepObligationsTogether(orderBlockedAttentionByWeight(
-        visibleItems.sort(selectedComparator),
-        selectedComparator,
-      ))
+        : sort === "priority"
+          ? (left: AttentionItem, right: AttentionItem) => comparePriorityItems(left, right, now, compareAttentionItems)
+          : compareAttentionItems;
+      const sortedItems = visibleItems.sort(selectedComparator);
+      // In priority mode, blocker weight is already applied within each priority
+      // tier inside `comparePriorityItems` so an undated heavy blocker cannot
+      // displace a due-today/imminent Tier 0 guardrail.
+      const blockerOrdered = sort === "priority"
+        ? sortedItems
+        : orderBlockedAttentionByWeight(sortedItems, selectedComparator);
+      const rankedItems = keepObligationsTogether(blockerOrdered)
         .map((item, index) => ({ ...item, rank: index + 1 }));
       let items: AttentionItem[];
       let nextCursor: string | null;
@@ -3229,6 +2707,15 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           readMetadataAgentId,
           readMetadataRequesterUserId,
         });
+        if (options.actor) {
+          await redactUnreadablePrivateAgentsOnAttentionItems(readDb, companyId, options.actor, items);
+        }
+      }
+
+      if (prioritizationSvc && attachedPrioritization && options.userId && items.length > 0 && options.actor?.type !== "agent") {
+        prioritization = await timing.time("prioritization", () =>
+          prioritizationSvc.enqueueUnscoredForRead(companyId, options.userId!, items, attachedPrioritization),
+        );
       }
 
       setRootAttrs({
@@ -3247,6 +2734,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         nextCursor,
         countsBySourceKind,
         items,
+        ...(prioritization ? { prioritization } : {}),
       };
         },
       );
@@ -3254,12 +2742,28 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
   }
   return {
     list: (companyId: string, options: AttentionListOptions = {}) => list(companyId, options),
-    taskQuestions: async (companyId: string, issueIds: readonly string[], options: { actor: AuthorizationActor; userId: string; precomputedReadCondition?: SQL<boolean> }): Promise<AttentionItem[]> => {
-      if (issueIds.length === 0) return [];
-      const feed = await list(companyId, { ...options, all: true, allowUnscopedAll: true }, issueIds);
-      return feed.items;
-    },
-    summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing"> = {}): Promise<AttentionSummary> => {
+    taskQuestions: (
+      companyId: string,
+      issueIds: readonly string[],
+      options: { actor: AuthorizationActor; userId: string; precomputedReadCondition?: SQL<boolean> },
+    ): Promise<AttentionItem[]> =>
+      loadTaskQuestions(
+        db,
+        companyId,
+        issueIds,
+        options,
+        serviceOptions.now?.() ?? Date.now(),
+        {
+          loadCompanyAttentionConfig,
+          dismissalByKey,
+          resolveIssueAudienceContextMap,
+          enrichAttentionItems,
+          interactionDetail,
+          resolveBlockingIssue,
+          issueImages,
+        },
+      ),
+    summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing" | "excludeSources"> = {}): Promise<AttentionSummary> => {
       const loadColdSummary = async ({ background }: { background: boolean }): Promise<AttentionSummary> => {
         const { items: _items, nextCursor: _cursor, ...summary } = await list(companyId, {
           ...options,
@@ -3277,6 +2781,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           options,
           now: serviceOptions.now,
           onStoreCreate: installAttentionSummaryMutationHooks,
+          onForegroundLoad: (clearCauses) => options.timing?.noteCleared(clearCauses),
           loadColdSummary,
         });
       const timing = options.timing;
@@ -3300,7 +2805,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         },
       );
     },
-    taskIndex: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing"> = {}): Promise<AttentionTaskIndex> => {
+    taskIndex: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing" | "excludeSources"> = {}): Promise<AttentionTaskIndex> => {
       const { items, nextCursor: _cursor, ...summary } = await list(companyId, {
         ...options, all: true, allowUnscopedAll: true, summaryOnly: true,
       });

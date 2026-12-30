@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useMemo, useState, useSyncExterna
 import { useQuery } from "@tanstack/react-query";
 import {
   boundToolCallProgressMessage,
+  directAppDisplayName,
   normalizeToolCallProgress,
   toolCallProgressFraction,
   type ToolCallProgressSnapshot,
@@ -60,9 +61,14 @@ export function readToolCallProgressEvent(payload: Record<string, unknown>): Too
 /** Whether a row is a call of this tool, under its gateway name or the native runner's name for it. */
 export function rowShowsTool(item: Pick<TaskChatToolItem, "rawName" | "name" | "appToolName">, entry: Pick<ToolCallProgressSnapshot, "toolName" | "nativeToolName">): boolean {
   // A wrapper call (OpenCode's paperclip_call_assigned_tool) is matched by the tool it runs.
-  return [item.appToolName, item.rawName ?? item.name].some((rowName) => Boolean(rowName) && (
-    toolCallNameMatches(rowName, entry.toolName)
-    || (Boolean(entry.nativeToolName) && toolCallNameMatches(rowName, entry.nativeToolName!))));
+  return [item.appToolName, item.rawName ?? item.name].some((rowName) => {
+    if (!rowName) return false;
+    if (toolCallNameMatches(rowName, entry.toolName)) return true;
+    if (!entry.nativeToolName) return false;
+    if (toolCallNameMatches(rowName, entry.nativeToolName)) return true;
+    const version = /_v[0-9a-f]{12}$/.exec(rowName);
+    return !!version && toolCallNameMatches(rowName.slice(0, version.index), directAppDisplayName(entry.nativeToolName));
+  });
 }
 
 /** The progress for a row: the latest unfinished call of the same tool, in the same run when known. */

@@ -4,10 +4,11 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import type { DurablePrpControlPlane } from "../control-plane/durable-prp-control-plane.js";
+import { DurablePrpControlPlane as DurablePrpControlPlaneClass, type DurablePrpControlPlane } from "../control-plane/durable-prp-control-plane.js";
+import { dispatchToolCallback, TOOL_CALLBACK_INTERRUPTED_CODE, toolCallbackOwnedByThisProcess } from "../control-plane/orphaned-tool-callback.js";
 import { expect, it, vi } from "vitest";
 import { createCapabilityRunnerdCodexTransport, type CapabilityRunnerdCodexTransportOptions } from "./runnerd-codex-transport.js";
-import { createRunnerProviderLaunch, runnerLaunchRequirementsDigest, runnerProviderLaunchRequirements, type RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
+import { createRunnerProviderLaunch, preparedLaunchPolicy, runnerLaunchRequirementsDigest, runnerProviderLaunchRequirements, type RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
 import { defaultCapabilityRunnerdBinary, fakeCodex, fakeCodexArgs } from "../../test/support/runnerd-transport.js";
 import { createNativeSessionBackend } from "../backends/native-backend-factory.js";
 import type { NativeExecutionInput } from "../contracts/native-execution.js";
@@ -18,7 +19,8 @@ const read = async (path: string) => JSON.parse(await readFile(path, "utf8"));
 const absent = (pid: number) => { try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; } };
 const kill = (pid: number | null) => { if (pid) { try { process.kill(-pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; } } };
 
-async function sourceFixture(registration?: CapabilityRunnerdCodexTransportOptions["controlPlaneRegistration"], nativeSource = false, homeMode: "isolated" | "preconfigured" = "isolated", disableCodexWebSearch = false) {
+async function sourceFixture(registration?: CapabilityRunnerdCodexTransportOptions["controlPlaneRegistration"], nativeSource = false, homeMode: "isolated" | "preconfigured" = "isolated", disableCodexWebSearch = false,
+  unansweredTool?: (call: { callId: string; runId: string }) => Promise<Record<string, unknown>>) {
   const root = await mkdtemp(join(tmpdir(), "runner-source-reconciliation-"));
   const home = join(root, "empty-codex-home"); await mkdir(home);
   const report = join(root, "completion.json");
@@ -28,7 +30,8 @@ async function sourceFixture(registration?: CapabilityRunnerdCodexTransportOptio
   const identity = { runnerInstanceId: "runner-source", environmentLeaseId: "lease-source", runId: "run-source", normalizedSessionId: "session-source", turnId: "turn-source", itemId: "item-source" };
   const options = {
     runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodex,
-    codexArgs: fakeCodexArgs(root, "--call-log", join(root, "calls"), "--record-process-start", "--durable-turn-ids", ...(nativeSource ? ["--terminal-result-file", report] : [])),
+    codexArgs: fakeCodexArgs(root, "--call-log", join(root, "calls"), "--record-process-start", "--durable-turn-ids",
+      ...(unansweredTool ? ["--emit-tool-call", "--finish-turn-with-pending-tool"] : []), ...(nativeSource ? ["--terminal-result-file", report] : [])),
     stateDirectory: root, sourceCodexHome: home, prpIdentity: identity, homeMode,
     ...(disableCodexWebSearch ? { disableCodexWebSearch: true } : {}),
     ...(homeMode === "preconfigured" ? { environment: { ...process.env, HOME: home, CODEX_HOME: home } } : {}),
@@ -37,6 +40,10 @@ async function sourceFixture(registration?: CapabilityRunnerdCodexTransportOptio
   };
   const bundles: Bundle[] = [];
   const first = createCapabilityRunnerdCodexTransport(options); bundles.push(first);
+  if (unansweredTool) {
+    first.transport.setServerRequestHandler(async request => unansweredTool({
+      callId: String((request.params as Record<string, unknown>).callId), runId: identity.runId }));
+  }
   const runnerFile = join(root, "runner", "runner-state.json"), providerFile = join(root, "runner", "codex-provider-state.json"), coreFile = join(root, "control-plane", "control-plane-state.json");
   const calls = async (method: string) => (await readFile(join(root, "calls"), "utf8")).split("\n").filter(line => line === method).length;
   const settled = async (completed = true) => vi.waitFor(async () => {
@@ -77,7 +84,8 @@ async function sourceFixture(registration?: CapabilityRunnerdCodexTransportOptio
       expect(nativeSnapshot.terminal?.runTerminalState).toBe("succeeded");
       thread = { id: nativeSnapshot.sessionId, sessionId: nativeSnapshot.providerSessionId! };
     } else {
-      const opened = await first.transport.request("thread/start", { cwd: root, dynamicTools: [] });
+      const opened = await first.transport.request("thread/start", { cwd: root, dynamicTools: unansweredTool ? [{ name: "get_task_context",
+        description: "Read the active task.", inputSchema: { type: "object", properties: {}, additionalProperties: false } }] : [] });
       const originalThread = opened.thread as { id: string; sessionId: string };
       thread = { id: originalThread.id, sessionId: originalThread.sessionId };
       await complete(first, "Complete before abrupt loss.");
@@ -270,7 +278,7 @@ it.each([["launch", "default"], ["adopt", "default"], ["adopt-denied", "default"
     await resumed.transport.attachRun!({ ...target, ...(grant ? { currentRunGrant: grant } : {}) });
     expect(prepare.mock.calls.at(-1)?.[0].instructions).toBe(grant?.instructions ?? requirements.instructions);
     if (policy === "saved") expect(prepare.mock.calls.at(-1)?.[0].settings.disableCodexWebSearch).toBe(true);
-    expect((await read(fixture.coreFile)).preparedLaunchConfigurations).toContainEqual({ identity: target, configurationId: "target-configuration" });
+    expect((await read(fixture.coreFile)).preparedLaunchConfigurations).toContainEqual({ identity: target, configurationId: "target-configuration", launchPolicy: preparedLaunchPolicy(requirements) });
     expect((await read(join(fixture.root, "launch-preparation.json"))).entries).toContainEqual(expect.objectContaining({ prepared: expect.objectContaining({ configurationId: "target-configuration" }) }));
     if (mode === "launch") {
       expect(attachedAuthority.store.state.identity).toEqual(target);
@@ -331,5 +339,68 @@ it("retains replayed source tool inputs without dispatching business work or att
     expect(dispatch).not.toHaveBeenCalled();
     expect((await read(fixture.coreFile)).commands.some((command: { type: string }) => command.type === "run.attach")).toBe(false);
     expect(await fixture.calls("turn/start")).toBe(1);
+  } finally { await fixture.dispose(); }
+}, 30_000);
+
+it("settles a source tool call that a restart orphaned after its turn closed, then attaches the next run without running it", async () => {
+  // Staging shape: the provider called a Paperclip tool, a deploy restarted the
+  // server before the controller journaled a result, the provider gave up and
+  // the turn still completed. The follow-up run restores that journal on the
+  // same warm session. The input's owner is gone and its turn is closed, so it
+  // settles as interrupted with an unknown outcome instead of blocking attach.
+  const unanswered = vi.fn(() => new Promise<Record<string, unknown>>(() => undefined));
+  const fixture = await sourceFixture(undefined, false, "isolated", false, unanswered);
+  try {
+    expect(unanswered).toHaveBeenCalledTimes(1);
+    const source = await read(fixture.coreFile);
+    const input = source.committedEvents.find((event: { eventType: string }) => event.eventType === "semantic_tool.input");
+    expect(input).toBeDefined();
+    expect(source.commands.some((command: { type: string }) => command.type === "semantic_tool.result")).toBe(false);
+    const queued = vi.spyOn(DurablePrpControlPlaneClass.prototype, "queueCommand");
+    const resumed = fixture.recover(), dispatch = vi.fn(async (_request: unknown) => ({ success: true, contentItems: [] }));
+    resumed.transport.setServerRequestHandler(dispatch);
+    await resumed.transport.request("thread/read", {});
+    const target = { ...fixture.identity, runId: "run-target", turnId: "turn-target", itemId: "item-target" };
+    await resumed.transport.attachRun!(target);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(unanswered).toHaveBeenCalledTimes(1);
+    const attached = await read(fixture.coreFile);
+    expect(attached.identity).toEqual(target);
+    const settled = queued.mock.calls.filter(([type]) => type === "semantic_tool.result");
+    queued.mockRestore();
+    expect(settled).toHaveLength(1);
+    expect(settled[0]![1]).toMatchObject({ callId: input.envelope.payload.payload.semantic_tool.callId,
+      sourceEventId: input.sourceEventId, isError: true, correlation: { runId: fixture.identity.runId, normalizedSessionId: fixture.identity.normalizedSessionId,
+        turnId: fixture.identity.turnId, itemId: fixture.identity.itemId } });
+    expect(JSON.stringify(settled[0]![1]!.result)).toContain(TOOL_CALLBACK_INTERRUPTED_CODE);
+    expect(resumed.evidence().diagnostics).toContain("settled 1 source tool input(s) a restart orphaned after their turn closed");
+    // The next run's own turn works normally; its new tool call dispatches,
+    // and the settled source call is never dispatched again.
+    await fixture.complete(resumed, "Continue under new authority.");
+    expect(await fixture.calls("turn/start")).toBe(2);
+    expect(dispatch.mock.calls.map(([request]) => (request as { paperclipTrace?: { sourceEventId?: string } }).paperclipTrace?.sourceEventId))
+      .not.toContain(input.sourceEventId);
+    expect(unanswered).toHaveBeenCalledTimes(1);
+  } finally { await fixture.dispose(); }
+}, 30_000);
+
+it("keeps refusing the next run while this process still runs the source tool callback", async () => {
+  let callback: { callId: string; runId: string } | null = null;
+  const fixture = await sourceFixture(undefined, false, "isolated", false, call => {
+    callback = call;
+    return dispatchToolCallback(call.runId, call.callId, () => new Promise<Record<string, unknown>>(() => undefined));
+  });
+  try {
+    expect(callback).not.toBeNull();
+    expect(toolCallbackOwnedByThisProcess(callback!.runId, callback!.callId)).toBe(true);
+    const resumed = fixture.recover(), dispatch = vi.fn(async () => ({ success: true, contentItems: [] }));
+    resumed.transport.setServerRequestHandler(dispatch);
+    await resumed.transport.request("thread/read", {});
+    await expect(resumed.transport.attachRun!({ runId: "run-target", turnId: "turn-target", itemId: "item-target" }))
+      .rejects.toThrow("native_runner_source_semantic_reconciliation_required");
+    expect(dispatch).not.toHaveBeenCalled();
+    const core = await read(fixture.coreFile);
+    expect(core.identity).toEqual(fixture.identity);
+    expect(core.commands.some((command: { type: string }) => ["run.attach", "semantic_tool.result"].includes(command.type))).toBe(false);
   } finally { await fixture.dispose(); }
 }, 30_000);

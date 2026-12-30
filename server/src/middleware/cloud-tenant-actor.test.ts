@@ -15,6 +15,10 @@ import { actorMiddleware, cloudActorHeaderSourceFromHeaders, resolveCloudTenantA
 import { idleAdmissionMiddleware, trackIdleRequestHandlers } from "./idle-admission.js";
 import { idleWorkSnapshot, startTaskDrain, stopTaskDrain } from "../services/task-admission.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
+import * as skills from "../services/company-skills.js";
+
+beforeEach(() => { vi.spyOn(skills, "initializeCompanySkills").mockResolvedValue(undefined); });
+afterEach(() => { vi.restoreAllMocks(); });
 
 // Minimal fake Drizzle Db: records every table passed to .insert() / .delete() and
 // supports the chained call shapes used by resolveCloudTenantActor (values /
@@ -215,7 +219,8 @@ describe("resolveCloudTenantActor (shared-pool hardening)", () => {
 
   it("still upserts the user, company, and membership", async () => {
     const { db, insertedTables } = createFakeDb();
-    await resolveCloudTenantActor(db, fakeReq(VALID_HEADERS));
+    const actor = await resolveCloudTenantActor(db, fakeReq(VALID_HEADERS));
+    expect(skills.initializeCompanySkills).toHaveBeenCalledWith(db, actor!.companyIds![0]);
     expect(insertedTables).toContain(authUsers);
     expect(insertedTables).toContain(companies);
     expect(insertedTables).toContain(companyMemberships);

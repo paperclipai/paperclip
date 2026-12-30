@@ -820,7 +820,7 @@ describeAttentionEmbeddedPostgres("attention service: failed runs", () => {
     expect(unfilteredRows.map((row) => row.id)).toContain(legacyClosedRunId);
   });
 
-  it("scopes issue_approvals to reviewIssueIds when no blocked roots exist and preserves company scope for blocked graphs", async () => {
+  it("preloads company-wide pending/revision approvals in Wave 1 while keeping review mapping exact", async () => {
     const { companyId, workerId } = await seedCompany("APS");
     const reviewIssueId = await insertIssue({
       companyId, identifier: "APS-1", title: "Review with approval", status: "in_review", assigneeAgentId: workerId,
@@ -879,12 +879,11 @@ describeAttentionEmbeddedPostgres("attention service: failed runs", () => {
       (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
     }
 
-    expect(approvalJoinSql).toMatch(/"issue_approvals"\."issue_id"\s*=\s*any\(/i);
+    expect(approvalJoinSql).not.toMatch(/"issue_approvals"\."issue_id"\s*=\s*any\(/i);
     expect(noBlockedLanes.pre.pendingApprovalByIssueId.get(reviewIssueId)).toBe(reviewApprovalId);
-    expect(noBlockedLanes.pre.pendingOrRevisionApprovalFacts.map((row) => row.id)).toEqual([reviewApprovalId]);
+    expect(noBlockedLanes.pre.pendingApprovalByIssueId.size).toBe(1);
+    expect(noBlockedLanes.pre.pendingOrRevisionApprovalFacts.map((row) => row.id)).toContain(reviewApprovalId);
 
-    // When a blocked root exists, the approval preload must stay company-scoped so
-    // transitive blockers outside reviewIssueIds retain approval coverage.
     const blockedRootId = await insertIssue({
       companyId, identifier: "APS-99", title: "Blocked root", status: "blocked", assigneeAgentId: workerId,
     });

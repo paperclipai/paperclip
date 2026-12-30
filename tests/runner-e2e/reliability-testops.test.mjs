@@ -37,7 +37,7 @@ test('the plan is six DeepSeek 1017 cells plus native Codex for steering, Dayton
   assert.equal(reliabilityDefinitions.length, 7);
   assert.equal(new Set(reliabilityDefinitions.map(row => row.executionId)).size, 7);
   assert.ok(reliabilityDefinitions.every(row => row.fullName === `paperclip.Product E2E.everyday-workflows.${row.name}`));
-  // OpenCode declares steering: false, so only queue-steer uses the steering-capable native Codex cell.
+  // Only queue-steer uses the native Codex cell.
   assert.deepEqual(reliabilityDefinitions.filter(row => row.profile !== reliabilityProfile || row.model !== reliabilityModel)
     .map(row => [row.name, row.profile, row.model, row.environment]), [['queue-steer', 'runner-codex', 'gpt-6.1-sol', 'daytona']]);
   assert.deepEqual(reliabilityDefinitions.filter(row => row.profile === reliabilityProfile && row.environment === 'daytona').map(row => row.name),

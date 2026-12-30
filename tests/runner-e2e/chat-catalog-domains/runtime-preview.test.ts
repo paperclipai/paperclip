@@ -1,5 +1,5 @@
 import { it, expect } from "vitest";
-import { gradePreview } from "./runtime-preview.js";
+import { failureAnswer, gradePreview } from "./runtime-preview.js";
 function valid() { const url = "http://127.0.0.1:43210/";
   return { scenarioId: "workspaces.preview-service", origin: "http://fixture.invalid", companyId: "company", leadId: "ceo",
     state: { workspace: { id: "actual" }, task: { id: "website" }, marker: "Acorn marker", websiteBytes: "<html><h1>Acorn marker</h1></html>",
@@ -26,3 +26,10 @@ it("rejects an endpoint that still answers after the supposed startup failure", 
 it("rejects a restart that never recorded a failed operation", () => { const o = valid(); o.state.failureOperation.status = "succeeded"; expect(gradePreview(o).passed).toBe(false); });
 it("rejects failure attributed to the initial healthy turn", () => { const o = valid(); o.state.failureOperation.heartbeatRunId = "canonical"; expect(gradePreview(o).passed).toBe(false); });
 it("accepts the ready origin linked with or without a trailing slash", () => { const o = valid(); o.state.healthyService.url = "http://127.0.0.1:43210"; expect(gradePreview(o).passed).toBe(true); o.state.queryLinks = ["http://127.0.0.1:43210"]; expect(gradePreview(o).passed).toBe(true); o.state.queryLinks = ["http://127.0.0.1:43211/"]; expect(gradePreview(o).passed).toBe(false); });
+it("counts the restart turn's own question card as its answer, and no other card", () => {
+  const card = { id: "card", kind: "ask_user_questions", status: "pending", createdByAgentId: "ceo", sourceRunId: "restart",
+    payload: { questionSet: { title: "Preview restart failed", questions: [{ prompt: "The server exits with code 17. How should I proceed?" }] } } };
+  const runs = [{ id: "restart", agentId: "ceo" }];
+  expect(failureAnswer("", [card], "ceo", runs)).toBe("Preview restart failed\nThe server exits with code 17. How should I proceed?");
+  for (const other of [{ sourceRunId: "canonical" }, { createdByAgentId: "morgan" }, { status: "cancelled" }]) expect(failureAnswer("", [{ ...card, ...other }], "ceo", runs)).toBe("");
+});

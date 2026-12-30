@@ -23,10 +23,10 @@ import { recordsApi } from "@/api/records";
 import { DocumentDiffModal } from "@/components/DocumentDiffModal";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import {
-  MarkdownEditor,
+  LazyMarkdownEditor as MarkdownEditor,
   type MarkdownEditorRef,
   type MentionOption,
-} from "@/components/MarkdownEditor";
+} from "@/components/LazyMarkdownEditor";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Flag, Loader2, Pause, Play, Pencil, Trash2 } from "lucide-react";
 import type {
@@ -108,6 +108,7 @@ export function useRunnerGoalControl(
   issueId: string | null,
   agentId: string | null,
   agent?: Pick<Agent, "adapterType" | "adapterConfig"> | null,
+  enabled = true,
 ) {
   const queryClient = useQueryClient();
   const canonicalIssueId = resolveCanonicalIssueId(queryClient, issueId);
@@ -123,13 +124,17 @@ export function useRunnerGoalControl(
     setDialog(null);
     setActionError(null);
   }, [canonicalIssueId, agentId]);
-  const unsupportedCapability = passiveUnsupportedGoalCapability(agent, agentId);
+  const agentAdapterType = agent?.adapterType;
+  const unsupportedCapability = useMemo(
+    () => passiveUnsupportedGoalCapability(agentAdapterType ? { adapterType: agentAdapterType } : null, agentId),
+    [agentAdapterType, agentId],
+  );
   const savedIssue = Boolean(canonicalIssueId) && !canonicalIssueId?.startsWith("chat:");
   const key = queryKeys.issues.runnerGoal(canonicalIssueId ?? "__none__", agentId);
   const query = useQuery({
     queryKey: key,
     queryFn: () => issuesApi.getRunnerGoal(canonicalIssueId!, agentId),
-    enabled: savedIssue && Boolean(agentId) && unsupportedCapability === null,
+    enabled: enabled && savedIssue && Boolean(agentId) && unsupportedCapability === null,
     staleTime: 30_000,
     refetchOnReconnect: true,
     refetchOnWindowFocus: (state) => state.state.data?.goal != null,

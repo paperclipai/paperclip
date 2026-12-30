@@ -40,7 +40,7 @@ export function useAiConnectionDefaults(companyId: string | null, identity: { us
     activeScope.current = scope;
     return () => { activeScope.current = null; };
   }, [scope]);
-  const listKey = ["ai-connections", companyId, undefined, identity.userId];
+  const listKey = [...queryKeys.aiConnections.prefix, companyId, undefined, identity.userId];
   const accounts = useQuery({
     queryKey: listKey,
     queryFn: async ({ signal }) => {
@@ -77,7 +77,7 @@ export function useAiConnectionDefaults(companyId: string | null, identity: { us
       if (!account.isDefault) await aiConnectionsApi.setDefault(account.companyId, account.grantId);
     },
     onSuccess: async (_result, target) => {
-      await client.invalidateQueries({ queryKey: ["ai-connections", target.account.companyId] });
+      await client.invalidateQueries({ queryKey: queryKeys.aiConnections.all(target.account.companyId) });
       if (activeScope.current !== target.scope) return;
       const saved = client.getQueryData<AiConnectionList>(listKey)?.connections.find(account => account.grantId === target.account.grantId);
       toast?.pushToast(saved?.isDefault

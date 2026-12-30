@@ -1,17 +1,17 @@
 import { DEVICE_STORAGE_KEYS } from "./device-storage";
 
-function readUiRefresh() {
+function readLegacyUi() {
   try {
-    return window.localStorage.getItem(DEVICE_STORAGE_KEYS.uiRefresh) === "true";
+    return window.localStorage.getItem(DEVICE_STORAGE_KEYS.legacyUi) === "true";
   } catch {
     return false;
   }
 }
 
-export const uiRefresh = readUiRefresh();
+export const uiRefresh = !readLegacyUi();
 
-export function saveUiRefresh(enabled: boolean) {
-  window.localStorage.setItem(DEVICE_STORAGE_KEYS.uiRefresh, String(enabled));
+export function saveLegacyUi(enabled: boolean) {
+  window.localStorage.setItem(DEVICE_STORAGE_KEYS.legacyUi, String(enabled));
 }
 
 export function uiStyle(production: string, refresh: string) {

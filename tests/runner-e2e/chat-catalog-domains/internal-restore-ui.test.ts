@@ -31,9 +31,26 @@ const compiledPlans = transformSync(planSource, { loader: "tsx", jsx: "automatic
 const plansModule = { exports: {} as { IssuePropertiesPlansTab?: unknown } };
 runInNewContext(compiledPlans, { module: plansModule, exports: plansModule.exports, require: (name: string) => {
   if (name === "react" || name === "react/jsx-runtime") return uiRequire(name);
-  if (name === "@tanstack/react-query") return { useQuery: () => ({ data: [] }) };
+  if (name === "@tanstack/react-query") return {
+    useQuery: () => ({ data: [], isFetching: false, error: null, refetch: () => {} }),
+    useMutation: () => ({ mutate: () => {}, isPending: false }),
+    useQueryClient: () => ({ invalidateQueries: () => {} }),
+  };
+  if (name === "@/api/errors") return { describeError: () => ({ title: "Error", body: "Error", retryable: false }) };
   if (name === "@/api/issues") return { issuesApi: {} };
-  if (name === "@/lib/queryKeys") return { queryKeys: { issues: { acceptedPlanDecompositions: () => [], interactions: () => [] } } };
+  if (name === "@/components/DocumentDiffModal") return { DocumentDiffModal: () => null };
+  if (name === "@/components/DocumentRevisionControls") return {
+    DocumentRevisionPicker: ({ displayedRevisionNumber }: { displayedRevisionNumber: number }) =>
+      createElement("span", {}, `Revision ${displayedRevisionNumber}`),
+    DocumentHistoricalPreviewBanner: () => null,
+  };
+  if (name === "@/lib/document-revisions") return {
+    deriveDocumentRevisionState: (doc: { latestRevisionId: string; latestRevisionNumber: number; body: string; updatedAt: string }) => ({
+      currentRevision: { id: doc.latestRevisionId, revisionNumber: doc.latestRevisionNumber, body: doc.body, createdAt: doc.updatedAt },
+      revisions: [],
+    }),
+  };
+  if (name === "@/lib/queryKeys") return { queryKeys: { issues: { acceptedPlanDecompositions: () => [], interactions: () => [], documentRevisions: () => [], documents: () => [], detail: () => [] } } };
   if (name === "@/components/IssuePlanDecompositionsSection") return { IssuePlanDecompositionsSection: () => null };
   if (name === "@/components/MarkdownBody") return { MarkdownBody: ({ children }: { children: string }) => createElement(Markdown, {}, children) };
   if (name === "@/components/IssueDocumentAnnotations") return { DocumentAnnotationsCountChip: () => null, IssueDocumentAnnotations: ({ children }: { children: unknown }) => children };

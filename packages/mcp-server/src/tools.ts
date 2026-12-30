@@ -283,16 +283,16 @@ async function getIssueWorkspaceRuntime(client: PaperclipApiClient, issueId: str
 
 export interface CreateToolDefinitionsOptions {
   /**
-   * When true, exposes the experimental `paperclipRequestDecisionView` tool.
-   * Defaults to false so agents do not receive the tool unless the instance's
-   * `enableInteractiveDecisionViews` experimental flag is turned on.
+   * @deprecated Compatibility key only. Interactive decision views graduated
+   * from Experimental and `paperclipRequestDecisionView` is always exposed;
+   * this option is ignored.
    */
   enableInteractiveDecisionViews?: boolean;
 }
 
 export function createToolDefinitions(
   client: PaperclipApiClient,
-  options: CreateToolDefinitionsOptions = {},
+  _options: CreateToolDefinitionsOptions = {},
 ): ToolDefinition[] {
   const allTools: ToolDefinition[] = [
     makeTool(
@@ -626,7 +626,7 @@ export function createToolDefinitions(
     ),
     makeTool(
       "paperclipRequestDecisionView",
-      "Create an interactive sandboxed request_decision_view interaction on an issue",
+      "Create an interactive sandboxed decision view (request_decision_view) on an issue when the user needs to review/edit multiple items side-by-side (copy, replies, visual picks, diffs, budgets). Use pre-injected .pv-* classes + var(--pv-*) tokens, never duplicate Paperclip's header/footer/submit, keep default inline view <=560px, and call window.paperclip.setDraft({ value, summary, valid }). See references/decision-view-design-guide.md for patterns.",
       createRequestDecisionViewToolSchema,
       async ({ issueId, ...body }) =>
         client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/interactions`, {
@@ -716,17 +716,11 @@ export function createToolDefinitions(
       "paperclipApiRequest",
       "Make a JSON request to an existing Paperclip /api endpoint for unsupported operations",
       apiRequestSchema,
-      async ({ method, path, jsonBody }) => {
-        if (!path.startsWith("/") || path.includes("..")) {
-          throw new Error("path must start with / and be relative to /api, and must not contain '..'");
-        }
-        return client.requestJson(method, path, {
+      async ({ method, path, jsonBody }) =>
+        client.requestJson(method, path, {
           body: parseOptionalJson(jsonBody),
-        });
-      },
+        }),
     ),
   ];
-  return options.enableInteractiveDecisionViews === true
-    ? allTools
-    : allTools.filter((tool) => tool.name !== "paperclipRequestDecisionView");
+  return allTools;
 }

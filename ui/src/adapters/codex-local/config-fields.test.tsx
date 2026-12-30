@@ -328,6 +328,13 @@ describe("Paperclip Runner Codex configuration", () => {
     expect(html).not.toContain('aria-label="Harness"');
     expect(html).toContain("Save the Grok Bot agent before connecting it.");
   });
+  it("offers a Claude Duet connection without local workspace or model controls", async () => {
+    const html = await renderRunner({ provider: "claude_duet" });
+    expect(html).toContain("Claude Duet connection");
+    for (const field of ['aria-label="Harness"', "Runner lifecycle", "Workspace files and commands", "Working directory", 'aria-label="Model"']) {
+      expect(html).not.toContain(field);
+    }
+  });
   it.each([
     [undefined, "Full auto (approve all)"],
     ["approve-paperclip", "Automatic Paperclip actions"],
@@ -435,5 +442,43 @@ describe("Paperclip Runner Codex configuration", () => {
     expect(warmHtml).toContain('value="45000"');
     expect(warmHtml).toContain('max="86400000"');
     expect(turnHtml).not.toContain("Warm idle timeout (ms)");
+  });
+
+  it("hides Dot workspace access when dotWorkspaceAccessUnsupported is true unless already enabled", async () => {
+    const renderDot = async (
+      config: Record<string, unknown>,
+      dotWorkspaceAccessUnsupported: boolean,
+    ) => {
+      return renderMarkup(
+        <TooltipProvider>
+          <CodexLocalConfigFields
+            companyId="company-1"
+            agentId="agent-1"
+            mode="edit"
+            isCreate={false}
+            adapterType="paperclip_runner"
+            values={null}
+            set={null}
+            config={config}
+            eff={(_group, _field, original) => original}
+            mark={() => undefined}
+            models={[]}
+            hideInstructionsFile
+            dotWorkspaceAccessUnsupported={dotWorkspaceAccessUnsupported}
+          />
+        </TooltipProvider>,
+      );
+    };
+
+    const localHtml = await renderDot({ provider: "openai_dot", dotWorkspaceAccess: false }, false);
+    expect(localHtml).toContain("Workspace files and commands");
+    expect(localHtml).not.toContain("Managed Dot runners do not expose workspace access.");
+
+    const unsupportedOffHtml = await renderDot({ provider: "openai_dot", dotWorkspaceAccess: false }, true);
+    expect(unsupportedOffHtml).not.toContain("Workspace files and commands");
+
+    const unsupportedAlreadyOnHtml = await renderDot({ provider: "openai_dot", dotWorkspaceAccess: true }, true);
+    expect(unsupportedAlreadyOnHtml).toContain("Workspace files and commands");
+    expect(unsupportedAlreadyOnHtml).toContain("Managed Dot runners do not expose workspace access.");
   });
 });

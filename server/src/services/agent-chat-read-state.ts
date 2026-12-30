@@ -1,6 +1,8 @@
-import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, ilike, inArray, isNotNull, isNull, ne, sql, type SQL } from "drizzle-orm";
 import { agents, issueComments, issueReadStates, issues, type Db } from "@paperclipai/db";
-import { isUuidLike, normalizeAgentUrlKey } from "@paperclipai/shared";
+import { isUuidLike, normalizeAgentUrlKey, type IssueDisplayStatus } from "@paperclipai/shared";
+import { sqlPositiveIntLiteral } from "../database-id-filter.js";
+import { issueDisplayStatusSql } from "./issue-display-status.js";
 
 export type ConversationReadStateFields = {
   isUnreadForMe: boolean;
@@ -10,6 +12,7 @@ export type ConversationReadStateFields = {
 };
 
 type IssueRow = typeof issues.$inferSelect;
+type AgentRow = typeof agents.$inferSelect;
 
 function toDateOrNull(value: unknown): Date | null {
   if (value instanceof Date) return value;
@@ -130,7 +133,7 @@ export async function listConversationsWithReadState(
     userId: string;
     readCondition: SQL<boolean>;
   },
-): Promise<Array<IssueRow & ConversationReadStateFields>> {
+): Promise<Array<IssueRow & ConversationReadStateFields & { conversationAgentStatus: AgentRow["status"] | null }>> {
   const { companyId, userId, readCondition } = input;
   const { latestExternalComment, unreadMessages } = buildConversationCommentLaterals(
     db,
@@ -140,11 +143,17 @@ export async function listConversationsWithReadState(
   const rows = await db
     .select({
       issue: getTableColumns(issues),
+      conversationAgentStatus: agents.status,
       latest: latestExternalComment.createdAt,
       unreadMessageCount: sql<number>`coalesce(${unreadMessages.unreadCount}, 0)::int`.mapWith(Number),
       lastReadAt: issueReadStates.lastReadAt,
     })
     .from(issues)
+    .leftJoin(agents, and(
+      eq(agents.companyId, companyId),
+      eq(agents.id, issues.conversationAgentId),
+      ne(agents.visibility, "private"),
+    ))
     .leftJoin(
       issueReadStates,
       and(
@@ -160,13 +169,87 @@ export async function listConversationsWithReadState(
         eq(issues.companyId, companyId),
         eq(issues.conversationUserId, userId),
         isNotNull(issues.conversationAgentId),
+        isNull(issues.conversationProjectId),
         readCondition,
       ),
     )
     .orderBy(desc(issues.updatedAt), asc(issues.id));
 
-  return rows.map((row) => attachReadState(row.issue, row.latest, row.unreadMessageCount, row.lastReadAt));
+  return rows.map((row) => attachReadState(
+    { ...row.issue, conversationAgentStatus: row.conversationAgentStatus },
+    row.latest,
+    row.unreadMessageCount,
+    row.lastReadAt,
+  ));
 }
+
+export interface AgentChatPickerItem {
+  id: string;
+  title: string;
+  scope: string;
+  identifier: string | null;
+  updatedAt: Date;
+}
+
+export async function listConversationsForPicker(
+  db: Db,
+  input: {
+    companyId: string;
+    userId: string;
+    readCondition: SQL<boolean>;
+    q?: string | null;
+    limit?: number;
+    offset?: number;
+  },
+): Promise<{ items: AgentChatPickerItem[]; hasMore: boolean }> {
+  const { companyId, userId, readCondition } = input;
+  const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), 100);
+  const offset = Math.max(Math.trunc(input.offset ?? 0), 0);
+  const trimmedQ = input.q?.trim() ?? "";
+
+  const conditions: SQL[] = [
+    eq(issues.companyId, companyId),
+    eq(issues.conversationUserId, userId),
+    isNotNull(issues.conversationAgentId),
+    isNull(issues.conversationProjectId),
+    readCondition,
+  ];
+  if (trimmedQ.length > 0) {
+    const escaped = trimmedQ.replace(/[\\%_]/g, "\\$&");
+    const pattern = `%${escaped}%`;
+    if (/^[A-Za-z]+-\d+$/.test(trimmedQ)) {
+      conditions.push(ilike(issues.identifier, pattern));
+    } else {
+      conditions.push(ilike(issues.title, pattern));
+    }
+  }
+
+  const pageLimit = sqlPositiveIntLiteral(limit + 1) as unknown as number;
+  const rows = await db
+    .select({
+      id: issues.id,
+      title: issues.title,
+      scope: issues.scope,
+      identifier: issues.identifier,
+      updatedAt: issues.updatedAt,
+    })
+    .from(issues)
+    .where(and(...conditions))
+    .orderBy(desc(issues.updatedAt), asc(issues.id))
+    .limit(pageLimit)
+    .offset(offset);
+
+  return {
+    items: rows.slice(0, limit),
+    hasMore: rows.length > limit,
+  };
+}
+
+export type ProjectedConversationIssue = Omit<IssueRow, "claimTokenHash"> & {
+  claimTokenHash: null;
+  displayStatus: IssueDisplayStatus;
+  externalConversationState: "active" | "waiting" | null;
+};
 
 export type ResolvedConversationByAgentRef =
   | { status: "not_found" }
@@ -175,6 +258,7 @@ export type ResolvedConversationByAgentRef =
       status: "found";
       agent: { id: string; name: string };
       conversation: (IssueRow & ConversationReadStateFields) | null;
+      projectedIssue?: ProjectedConversationIssue | null;
       readable: boolean;
     };
 
@@ -185,9 +269,11 @@ export async function getConversationByAgentRefWithReadState(
     userId: string;
     agentRef: string;
     readCondition: SQL<boolean>;
+    includeIssueProjections?: boolean;
+    projectId?: string | null;
   },
 ): Promise<ResolvedConversationByAgentRef> {
-  const { companyId, userId, readCondition } = input;
+  const { companyId, userId, readCondition, includeIssueProjections = false, projectId = null } = input;
   const raw = input.agentRef.trim();
   if (raw.length === 0) return { status: "not_found" };
 
@@ -240,6 +326,11 @@ export async function getConversationByAgentRefWithReadState(
       latest: latestExternalComment.createdAt,
       unreadMessageCount: sql<number>`coalesce(${unreadMessages.unreadCount}, 0)::int`.mapWith(Number),
       lastReadAt: issueReadStates.lastReadAt,
+      ...(includeIssueProjections
+        ? {
+            displayStatus: sql<IssueDisplayStatus | null>`case when ${issues.id} is null then null else (${issueDisplayStatusSql()}) end`,
+          }
+        : {}),
     })
     .from(matchedAgents)
     .leftJoin(
@@ -248,6 +339,7 @@ export async function getConversationByAgentRefWithReadState(
         eq(issues.companyId, companyId),
         eq(issues.conversationAgentId, matchedAgents.id),
         eq(issues.conversationUserId, userId),
+        projectId ? eq(issues.conversationProjectId, projectId) : isNull(issues.conversationProjectId),
       ),
     )
     .leftJoin(
@@ -268,7 +360,24 @@ export async function getConversationByAgentRefWithReadState(
   const row = rows[0]!;
   const agent = { id: row.agentId, name: row.agentName };
   if (!row.issue?.id) {
-    return { status: "found", agent, conversation: null, readable: false };
+    return {
+      status: "found",
+      agent,
+      conversation: null,
+      ...(includeIssueProjections ? { projectedIssue: null } : {}),
+      readable: false,
+    };
+  }
+
+  let projectedIssue: ProjectedConversationIssue | undefined;
+  if (includeIssueProjections) {
+    const { claimTokenHash: _claimTokenHash, ...publicIssue } = row.issue;
+    projectedIssue = {
+      ...publicIssue,
+      claimTokenHash: null,
+      displayStatus: (row as { displayStatus?: IssueDisplayStatus | null }).displayStatus ?? (row.issue.status as IssueDisplayStatus),
+      externalConversationState: null,
+    };
   }
 
   return {
@@ -276,5 +385,6 @@ export async function getConversationByAgentRefWithReadState(
     agent,
     readable: Boolean(row.readable),
     conversation: attachReadState(row.issue, row.latest, row.unreadMessageCount, row.lastReadAt),
+    ...(includeIssueProjections ? { projectedIssue } : {}),
   };
 }

@@ -146,3 +146,22 @@ export function openCodeProxyUpstreamUsage(
   const providerRequestId = field("providerRequestId");
   return { upstreamProvider, ...(providerRequestId ? { providerRequestId } : {}) };
 }
+
+export function openCodeProxyContextUsage(
+  value: unknown,
+): { context?: { usedTokens: number; windowTokens: number } } {
+  const context = record(record(value).context);
+  const usedTokens = context.usedTokens;
+  const windowTokens = context.windowTokens;
+  if (
+    typeof usedTokens === "number" &&
+    Number.isSafeInteger(usedTokens) &&
+    usedTokens >= 0 &&
+    typeof windowTokens === "number" &&
+    Number.isSafeInteger(windowTokens) &&
+    windowTokens > 0
+  ) {
+    return { context: { usedTokens, windowTokens } };
+  }
+  return {};
+}

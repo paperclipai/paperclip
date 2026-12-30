@@ -4,8 +4,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
-import { useCloudInstance } from "../hooks/useCloudInstance";
+import { useDeploymentHealth } from "../hooks/useDeploymentHealth";
 import { useCompanyLifecycleAccess } from "../hooks/useCompanyLifecycleAccess";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { companiesApi } from "../api/companies";
 import { describeError } from "@/api/errors";
 import { queryKeys } from "../lib/queryKeys";
@@ -48,15 +49,18 @@ export function Companies() {
   const { openOnboarding } = useDialogActions();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
-  // A cloud stack holds exactly one company; creating another is a 403 floor
-  // server-side, so the wizard entry point is hidden rather than dead-ending.
-  const isCloud = Boolean(useCloudInstance());
+  // Hosts that manage company creation forbid POST /companies here, so the
+  // wizard entry point is hidden rather than dead-ending.
+  const health = useDeploymentHealth();
+  const companyCreationManaged = (health?.features?.companyCreation?.mode ?? "local") !== "local";
   const lifecycleAccess = useCompanyLifecycleAccess();
 
   const { data: stats } = useQuery({
     queryKey: queryKeys.companies.stats,
     queryFn: () => companiesApi.stats(),
   });
+
+  usePageContentReady(!loading);
 
   // Inline edit state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -116,7 +120,7 @@ export function Companies() {
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-end">
-        {isCloud ? null : (
+        {companyCreationManaged ? null : (
           <Button size="sm" onClick={() => openOnboarding()}>
             <Plus className="h-3.5 w-3.5 mr-1.5" />
             New Organization

@@ -50,7 +50,7 @@ function makeExecution(runId: string, mode: "warm" | "per_turn" = "warm") {
   });
 }
 
-async function makeFakeDb(priorExecution: ReturnType<typeof makeExecution>): Promise<Db> {
+async function makeFakeDb(priorExecution: ReturnType<typeof makeExecution>, options?: { activePriorLease?: boolean }): Promise<Db> {
   const controller = await currentNativeControllerIdentity();
   const committedPrior = {
     run: {
@@ -83,6 +83,11 @@ async function makeFakeDb(priorExecution: ReturnType<typeof makeExecution>): Pro
   return {
     select: (fields?: Record<string, unknown>) => ({
       from: () => ({
+        innerJoin: () => ({
+          where: () => ({
+            limit: async () => (fields && "run" in fields && "owner" in fields ? [committedPrior] : []),
+          }),
+        }),
         leftJoin: () => ({
           where: () => ({
             limit: async () => (fields && "run" in fields && "owner" in fields ? [committedPrior] : []),
@@ -93,7 +98,38 @@ async function makeFakeDb(priorExecution: ReturnType<typeof makeExecution>): Pro
             fields && "status" in fields && "runnerProfileJson" in fields
               ? [{ status: committedPrior.run.status, runnerProfileJson: committedPrior.run.runnerProfileJson }]
               : [],
-          then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve([]).then(resolve),
+          then: (resolve: (rows: unknown[]) => unknown) =>
+            Promise.resolve(
+              options?.activePriorLease === true
+                ? [{ id: "prior-lease", companyId: priorExecution.binding.companyId, heartbeatRunId: priorExecution.binding.runId, provider: "plugin:fixture:tasks", providerLeaseId: "prior-task-id", status: "active", releasedAt: null, cleanupStatus: null, metadata: { driver: "plugin", runnerTaskExecutionStopped: false, runnerTaskLease: true } }]
+                : options?.activePriorLease === false
+                  ? [{
+                      id: "prior-lease",
+                      companyId: priorExecution.binding.companyId,
+                      heartbeatRunId: priorExecution.binding.runId,
+                      provider: "plugin:fixture:tasks",
+                      providerLeaseId: "prior-task-id",
+                      status: "released",
+                      releasedAt: new Date(),
+                      cleanupStatus: "success",
+                      metadata: {
+                        driver: "plugin",
+                        runnerTaskExecutionStopped: true,
+                        runnerTaskLease: true,
+                        remoteExecutionTermination: {
+                          schema: "paperclip.remote-termination.v1",
+                          companyId: priorExecution.binding.companyId,
+                          runId: priorExecution.binding.runId,
+                          leaseId: "prior-lease",
+                          provider: "plugin:fixture:tasks",
+                          providerLeaseId: "prior-task-id",
+                          state: "stopped",
+                          confirmedAt: new Date().toISOString(),
+                        },
+                      },
+                    }]
+                  : [],
+            ).then(resolve),
         }),
       }),
     }),
@@ -192,6 +228,69 @@ describe("recoverPluginRunnerCheckpoint on quarantined prior roots", () => {
     );
     expect(second).toBeUndefined();
     expect(runnerTask).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses to retire a quarantined root on predecessor identity mismatch when predecessor lease is still active", async () => {
+    const { priorExecution, execution, scoped, quarantinedRoot } = setupQuarantinedPriorRoot(
+      "60000000-0000-4000-8000-000000000003",
+      "60000000-0000-4000-8000-000000000004",
+    );
+    const db = await makeFakeDb(priorExecution, { activePriorLease: true });
+    vi.spyOn(environmentTaskRuntime, "resolvePluginTaskResume").mockRejectedValue(
+      new Error("Plugin Runner retained session is not authorized (reason: predecessor_candidate_missing_identity_mismatch)"),
+    );
+    const runnerTask = vi.fn(async () => {
+      throw new Error("unexpected runnerTask call");
+    });
+    const target = {
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      remoteCwd: ".",
+      leaseId: "next-lease",
+      runnerTask,
+      sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: "next-task" },
+    };
+
+    await expect(
+      recoverPluginRunnerCheckpoint(
+        { db, execution, runnerExecutionTarget: target as never },
+        scoped,
+      ),
+    ).rejects.toThrow(/quarantined_owner_unstopped/);
+    expect(existsSync(quarantinedRoot)).toBe(true);
+  });
+
+  it("retires a quarantined root on predecessor identity mismatch when predecessor lease ended and owner finished", async () => {
+    const { priorExecution, execution, scoped, quarantineDir, quarantinedRoot } = setupQuarantinedPriorRoot(
+      "60000000-0000-4000-8000-000000000005",
+      "60000000-0000-4000-8000-000000000006",
+    );
+    const db = await makeFakeDb(priorExecution, { activePriorLease: false });
+    vi.spyOn(environmentTaskRuntime, "resolvePluginTaskResume").mockRejectedValue(
+      new Error("Plugin Runner retained session is not authorized (reason: predecessor_candidate_missing_identity_mismatch)"),
+    );
+    const runnerTask = vi.fn(async () => {
+      throw new Error("unexpected runnerTask call");
+    });
+    const target = {
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      remoteCwd: ".",
+      leaseId: "next-lease",
+      runnerTask,
+      sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: "next-task" },
+    };
+
+    const result = await recoverPluginRunnerCheckpoint(
+      { db, execution, runnerExecutionTarget: target as never },
+      scoped,
+    );
+    expect(result).toEqual({ checkpointUnavailable: true, quarantinedOwnerRetired: true });
+    expect(existsSync(quarantinedRoot)).toBe(false);
+    const retiredEntries = readdirSync(quarantineDir).filter((name) =>
+      name.startsWith(`${basename(scoped)}.retired_unavailable.`),
+    );
+    expect(retiredEntries).toHaveLength(1);
   });
 
   // A sandbox admits a new task when it is described, and refuses every earlier operation. A task that is still
@@ -524,4 +623,84 @@ describe("recoverPluginRunnerCheckpoint on quarantined prior roots", () => {
       }
     },
   );
+
+  it("recovers a settled plugin Runner checkpoint when a failed warm adoption left a trailing recovery-probe runner.drain", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "paperclip-plugin-trailing-drain-"));
+    tempDirs.push(stateDir);
+    process.env.PAPERCLIP_RUNNER_STATE_DIR = stateDir;
+
+    const priorRunId = "60000000-0000-4000-8000-000000000041";
+    const nextRunId = "60000000-0000-4000-8000-000000000042";
+    const priorExecution = makeExecution(priorRunId, "warm");
+    const execution = makeExecution(nextRunId, "warm");
+    const scoped = scopedRunnerdStateRoot(execution);
+    mkdirSync(join(scoped, "control-plane"), { recursive: true, mode: 0o700 });
+
+    const identity = {
+      runnerInstanceId: "prior-runner",
+      environmentLeaseId: "prior-lease",
+      runId: priorRunId,
+      normalizedSessionId: execution.session.normalizedSessionId!,
+      turnId: "prior-turn",
+      itemId: "prior-item",
+    };
+    writeFileSync(
+      join(scoped, "control-plane", "control-plane-state.json"),
+      JSON.stringify({
+        schema: "paperclip.runner.durable.control-plane-state.v1",
+        identity,
+        commands: [
+          { commandId: "turn-start", controllerSeq: 1, type: "turn.start", status: "completed" },
+          { commandId: "command_resume_probe_0123456789abcdef", controllerSeq: 2, type: "runner.drain", status: "pending", payload: {} },
+        ],
+        committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
+      }),
+      { mode: 0o600 },
+    );
+
+    const db = await makeFakeDb(priorExecution);
+    vi.spyOn(environmentTaskRuntime, "resolvePluginTaskResume").mockResolvedValue("prior-task");
+    const runnerTask = vi.fn(async (operation: { kind: string }) => {
+      if (operation.kind === "describe") {
+        return { kind: "description", taskId: "next-task", runner: { version: "1", digest: `sha256:${"a".repeat(64)}` } };
+      }
+      return {
+        kind: "state",
+        taskId: "next-task",
+        state: {
+          schema: "paperclip.runner.durable.state.v1",
+          ...identity,
+          lifecycle: "suspended",
+          lastControllerCommandSeq: 1,
+          ackedSourceSeq: 3,
+          nextSourceSeq: 4,
+          outbox: [],
+          processedCommands: {
+            "turn-start": { commandId: "turn-start", controllerSeq: 1, commandType: "turn.start", status: "completed" },
+          },
+          pendingTerminalDelivery: null,
+          pendingProviderCleanup: null,
+          warmTransition: null,
+        },
+      };
+    });
+
+    const target = {
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      remoteCwd: ".",
+      leaseId: "next-lease",
+      runnerTask,
+      sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: "next-task" },
+    };
+
+    await expect(
+      recoverPluginRunnerCheckpoint({ db, execution, runnerExecutionTarget: target as never }, scoped),
+    ).resolves.toBeUndefined();
+    expect(JSON.parse(readFileSync(join(scoped, "plugin-runner-state.json"), "utf8"))).toEqual({
+      schema: "paperclip.runner.durable.state.v1",
+      lifecycle: "suspended",
+      ...identity,
+    });
+  });
 });

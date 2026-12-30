@@ -33,6 +33,7 @@ import { completedWorkspaceRecoveryCondition } from "../workspace-recovery-recei
 import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { verifiedWorkspaceSnapshotReuse } from "../remote-workspace-snapshot-reuse-receipt.js";
 import { RECOVERY_CONTINUATION_MAX_HOLD_MS } from "../recovery-continuation-pacing.js";
+import { ACPX_STALLED_TOOL_ERROR_CODE } from "./native-provider-failure.js";
 
 export const NATIVE_SAFE_REPLACEMENT_REASON = "native_safe_replacement";
 const record = (v: unknown): Record<string, unknown> =>
@@ -247,7 +248,7 @@ export function nativeReplacementPending() {
     eq(nativeRunFinalizations.phase, "terminal_failure"),
     or(inArray(
       nativeRunFinalizations.failureCode,
-      ["native_provider_terminal_failed", "native_session_cleanup_quarantined", "provider_transport_failed"],
+      ["native_provider_terminal_failed", ACPX_STALLED_TOOL_ERROR_CODE, "native_session_cleanup_quarantined", "provider_transport_failed"],
     ), historicalListenerGuardPending(), preClaimFailurePending()),
     isNull(nativeRunFinalizations.resultId),
     sql`coalesce(${nativeRunFinalizations.failureDetail}->>'successorRunId', '') = ''`,
@@ -260,7 +261,8 @@ const OWNERSHIP_UNVERIFIED = "provider_ownership_unverified";
 const ownershipProofDeadline = () => sql`(coalesce(${heartbeatRuns.finishedAt}, ${nativeRunFinalizations.updatedAt})
   + ${NATIVE_OWNERSHIP_PROOF_BOUND_MS}::integer * interval '1 millisecond')`;
 const ownershipProofWaiting = () => and(
-  eq(nativeRunFinalizations.failureCode, "native_provider_terminal_failed"), isNull(nativeRunFinalizations.leaseOwner));
+  inArray(nativeRunFinalizations.failureCode, ["native_provider_terminal_failed", ACPX_STALLED_TOOL_ERROR_CODE]),
+  isNull(nativeRunFinalizations.leaseOwner));
 
 async function ownershipProofExpired(db: ReplacementDb, run: typeof heartbeatRuns.$inferSelect) {
   const [row] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
@@ -431,16 +433,19 @@ export async function reconcileSafeNativeReplacements(
       let overdue: boolean | undefined;
       const ownershipOverdue = async () => overdue ??= await ownershipProofExpired(db, run);
       const leaseHeld = leases.some((lease) => lease.releasedAt === null);
+      const providerTerminalFailure =
+        coordinator.failureCode === "native_provider_terminal_failed" ||
+        coordinator.failureCode === ACPX_STALLED_TOOL_ERROR_CODE;
       // Teardown is still in progress. The next sweep rechecks its durable outcome.
       if (leaseHeld && !await ownershipOverdue()) {
-        if (coordinator.failureCode === "native_provider_terminal_failed") await markOwnershipProofWaiting(db, run);
+        if (providerTerminalFailure) await markOwnershipProofWaiting(db, run);
         continue;
       }
       const historicalListener = coordinator.failureCode === "native_session_interrupted";
       if (historicalListener && !await historicalListenerGuardEvidence(db, run)) continue;
       const preClaim = coordinator.failureCode === NATIVE_PRE_CLAIM_FAILURE_CODE;
       if (preClaim && !await preClaimFailureEvidence(db, run)) continue;
-      const needsStopProof = coordinator.failureCode !== "native_provider_terminal_failed" && !historicalListener && !preClaim;
+      const needsStopProof = !providerTerminalFailure && !historicalListener && !preClaim;
       const stoppedSession = needsStopProof ? await options.verifyStoppedSession?.(run) ?? null : null;
       // A transport label alone is not evidence. Keep inspecting these candidates
       // as process cleanup and the final transcript become durable.
@@ -577,6 +582,30 @@ export async function reconcileSafeNativeReplacements(
         }),
       ])] : [];
       const unprovenAction = unconfirmedActions[0];
+      const isContextWindowExhausted =
+        coordinator.failureDetail?.originalFailureCode === "context_window_exhausted";
+      const contextWindowExhaustedToolEvent = isContextWindowExhausted && invocations.length === 0 && uncertainProviderActions.length === 0
+        ? await db
+            .select({ id: heartbeatRunEvents.id })
+            .from(heartbeatRunEvents)
+            .where(and(
+              eq(heartbeatRunEvents.companyId, run.companyId),
+              eq(heartbeatRunEvents.runId, run.id),
+              sql`(${heartbeatRunEvents.eventType} like 'tool.%'
+                or ${heartbeatRunEvents.eventType} like 'semantic_tool.%'
+                or (${heartbeatRunEvents.eventType} in ('item.started', 'item.completed')
+                  and coalesce(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}', ${heartbeatRunEvents.payload} ->> 'kind', '') not in ('', 'agentMessage', 'userMessage', 'reasoning', 'usage', 'steering_acknowledgement', 'plan')))`,
+            ))
+            .limit(1)
+            .then(rows => rows.length > 0)
+        : false;
+      const contextWindowExhausted = isContextWindowExhausted
+        ? {
+            resumedPriorSession: Boolean(run.sessionIdBefore),
+            providerToolWorkStarted:
+              invocations.length > 0 || uncertainProviderActions.length > 0 || contextWindowExhaustedToolEvent,
+          }
+        : undefined;
       const decision: NativeReplacementDecision = stopProofUnavailable ? unprovenAction ? { allowed: false,
         cause: "uncertain_external_action",
         nextAction: `Reconcile ${unprovenAction} and preserve its result before continuing. Do not repeat it automatically.` }
@@ -608,12 +637,15 @@ export async function reconcileSafeNativeReplacements(
           ))),
         historyComplete,
         effectInventoryComplete:
-          preClaim || Boolean(stoppedSession) || (record(run.runnerProfileJson).recoveryEventInventoryVersion === 1 &&
+          preClaim || Boolean(stoppedSession)
+          || Boolean(contextWindowExhausted && contextWindowExhausted.resumedPriorSession && !contextWindowExhausted.providerToolWorkStarted)
+          || (record(run.runnerProfileJson).recoveryEventInventoryVersion === 1 &&
           record(execution.provider).kind === "codex"),
         attempts: coordinator.attempt,
         invocations,
         apiReceipts: record(record(run.resultJson).apiToolReceipts),
         uncertainProviderActions,
+        ...(contextWindowExhausted ? { contextWindowExhausted } : {}),
       });
       if (!decision.allowed) {
         // Lack of containment can be temporary; do not prevent the next proof.

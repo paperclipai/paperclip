@@ -1169,4 +1169,96 @@ describe("native same-conversation historical attachment reading", () => {
       await reader.close();
     }
   });
+
+  it("allows an agent in a Paperclip native chat to list and read files attached to its own chat comments", async () => {
+    const [priorRun] = await db
+      .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, runId));
+    // Mark the issue as the agent's own Paperclip chat without external-chat wake context.
+    await db
+      .update(issues)
+      .set({
+        conversationAgentId: agentId,
+        conversationUserId: userId,
+        conversationState: "active",
+      })
+      .where(eq(issues.id, issueId));
+    await db
+      .update(heartbeatRuns)
+      .set({ contextSnapshot: { source: "issue.comment", issueId } })
+      .where(eq(heartbeatRuns.id, runId));
+
+    const target = selection();
+    const reader = scope();
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId,
+      agentId,
+      issueId,
+      runId,
+      chatAttachmentReadScope: reader,
+    });
+    try {
+      const listed = await authority.execute({
+        tool: "list_chat_attachments",
+        callId: "native-chat-list",
+        arguments: {},
+      });
+      expect(listed).toMatchObject({
+        attachments: expect.arrayContaining([
+          expect.objectContaining({
+            attachmentId: target.attachmentId,
+            sourceCommentId: target.sourceCommentId,
+            contentAccess: "metadata_only",
+          }),
+        ]),
+      });
+
+      const opened = (await authority.execute({
+        tool: "read_chat_attachment",
+        callId: "native-chat-read",
+        arguments: target,
+      })) as { workspaceRelativePath: string };
+      expect(opened).toMatchObject({
+        attachmentId: target.attachmentId,
+        sourceCommentId: target.sourceCommentId,
+        contentAccess: "staged_workspace_file",
+      });
+      const stagedBytes = await readFile(
+        path.join(workspaceRoot, opened.workspaceRelativePath),
+      );
+      expect(stagedBytes.length).toBeGreaterThan(0);
+
+      // Deleted comment attachments remain denied.
+      await db
+        .update(issueComments)
+        .set({ deletedAt: new Date() })
+        .where(eq(issueComments.id, target.sourceCommentId));
+      await expect(
+        authority.execute({
+          tool: "read_chat_attachment",
+          callId: "native-chat-deleted-read",
+          arguments: target,
+        }),
+      ).rejects.toThrow("paperclip_runner_chat_attachment_source_denied");
+    } finally {
+      await reader.close();
+      await db
+        .update(issueComments)
+        .set({ deletedAt: null })
+        .where(eq(issueComments.id, target.sourceCommentId));
+      await db
+        .update(issues)
+        .set({
+          conversationAgentId: null,
+          conversationUserId: null,
+          conversationState: null,
+        })
+        .where(eq(issues.id, issueId));
+      await db
+        .update(heartbeatRuns)
+        .set({ contextSnapshot: priorRun!.contextSnapshot })
+        .where(eq(heartbeatRuns.id, runId));
+    }
+  });
 });

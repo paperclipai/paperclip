@@ -30,6 +30,13 @@ const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const TRANSFERRED_BY_CHUNK_SIZE = 200;
 const PROVIDER_LIMIT_DISMISSAL_PREFIX = "attention:provider-limit:";
 
+
+/** The agent of the 1:1 chat a card belongs to, when it belongs to one (PAP-15194). */
+function chatAgentIdOf(item: AttentionItem): string | null {
+  const value = item.relatedIssue?.metadata?.conversationAgentId;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
 export const EMPTY_DISMISSAL_MAP: ReadonlyMap<string, unknown> = new Map();
 
 export function hasProviderLimitDismissalKey(dismissals: ReadonlyMap<string, unknown>): boolean {
@@ -187,6 +194,8 @@ export async function loadAttentionPresentationBundle(params: {
   interactionDetailMetaByDedupKey: ReadonlyMap<string, InteractionDetailMeta>;
   blockedOwnerByDedupKey: ReadonlyMap<string, BlockedOwnerMeta>;
   readMetadataAgentId: (item: AttentionItem) => string | null;
+  preloadedContextByIssueId?: Map<string, DeferredIssueContext>;
+  extraAgentIds?: readonly string[];
 }): Promise<AttentionPresentationBundle> {
   const {
     readDb,
@@ -201,6 +210,8 @@ export async function loadAttentionPresentationBundle(params: {
     interactionDetailMetaByDedupKey,
     blockedOwnerByDedupKey,
     readMetadataAgentId,
+    preloadedContextByIssueId,
+    extraAgentIds,
   } = params;
 
   const pageContextIssueIds: string[] = [];
@@ -230,6 +241,8 @@ export async function loadAttentionPresentationBundle(params: {
     const originAgentId = readMetadataAgentId(item);
     if (originAgentId) pageAgentIds.push(originAgentId);
     if (item.decideByAttribution?.agentId) pageAgentIds.push(item.decideByAttribution.agentId);
+    const chatAgentId = chatAgentIdOf(item);
+    if (chatAgentId) pageAgentIds.push(chatAgentId);
     if (item.sourceKind === "issue_thread_interaction") {
       pageInteractionIds.push(item.subject.id);
     }
@@ -281,7 +294,7 @@ export async function loadAttentionPresentationBundle(params: {
     return Promise.resolve([]);
   };
 
-  const uniqueAgentIds = [...new Set(pageAgentIds)];
+  const uniqueAgentIds = [...new Set([...pageAgentIds, ...(extraAgentIds ?? [])])];
   const preloadedAgentNames = new Map<string, string>();
   const missingAgentIds: string[] = [];
   for (const agentId of uniqueAgentIds) {
@@ -291,8 +304,9 @@ export async function loadAttentionPresentationBundle(params: {
   }
 
   const supportSession = isCloudSupportSession(actor);
-  const contextByIssueIdPromise =
-    pageContextIssueIds.length > 0
+  const contextByIssueIdPromise = preloadedContextByIssueId
+    ? Promise.resolve(preloadedContextByIssueId)
+    : pageContextIssueIds.length > 0
       ? loadIssueContextByIds(readDb, companyId, pageContextIssueIds, readCondition, { alreadyReadChecked: true })
       : Promise.resolve(new Map<string, DeferredIssueContext>());
 
@@ -457,6 +471,13 @@ export function applyAttentionPresentationBundle(params: {
         : requesterUserId
           ? { kind: "user" as const, id: requesterUserId, name: null }
           : null;
+    const chatAgentId = chatAgentIdOf(item);
+    if (chatAgentId && item.relatedIssue) {
+      item.relatedIssue = {
+        ...item.relatedIssue,
+        metadata: { ...item.relatedIssue.metadata, conversationAgentName: bundle.agentNameById.get(chatAgentId) ?? null },
+      };
+    }
     if (item.decideByAttribution?.agentId) {
       item.decideByAttribution = {
         ...item.decideByAttribution,

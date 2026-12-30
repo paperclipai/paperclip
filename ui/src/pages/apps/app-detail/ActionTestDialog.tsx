@@ -12,20 +12,21 @@ import {
   Search,
   ShieldQuestion,
 } from "lucide-react";
-import type {
-  ToolCatalogEntry,
-  ToolConnectionAccessSummary,
-  ToolConnectionTestAgent,
-  ToolConnectionTestCallResult,
-  ToolConnectionTestCallStatus,
-  ToolConnectionTestDecision,
-  ToolUpstreamPending,
+import {
+  checkOAuthEndpointUrl,
+  type ToolCatalogEntry,
+  type ToolConnectionAccessSummary,
+  type ToolConnectionTestAgent,
+  type ToolConnectionTestCallResult,
+  type ToolConnectionTestCallStatus,
+  type ToolConnectionTestDecision,
+  type ToolUpstreamPending,
 } from "@paperclipai/shared";
-import { checkOAuthEndpointUrl } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { describeError } from "@/api/errors";
 import { toolsApi } from "@/api/tools";
 import { queryKeys } from "@/lib/queryKeys";
+import { toolCatalogQuery } from "@/lib/tools-queries";
 import { useCompany } from "@/context/CompanyContext";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -700,7 +701,7 @@ function ProviderResumeControls({ pending, connectionId, agent, onResult }: {
   pending: ToolUpstreamPending; connectionId: string; agent: TestAgentWithAccess;
   onResult: (result: { outcome: RunOutcome; entry: ToolCatalogEntry; action: "accept" | "decline" | "cancel" }) => void;
 }) {
-  const catalog = useQuery({ queryKey: queryKeys.tools.catalog(connectionId), queryFn: () => toolsApi.listCatalog(connectionId) });
+  const catalog = useQuery(toolCatalogQuery(connectionId));
   const catalogView = useQueryView(catalog);
   const entry = catalog.data?.catalog.find((item) => item.toolName === pending.resumeTool && item.status === "active");
   const schema = (pending.requestedSchema ?? { type: "object", properties: {} }) as JsonSchemaNode;
