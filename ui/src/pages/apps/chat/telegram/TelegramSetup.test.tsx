@@ -265,7 +265,7 @@ describe("TelegramSetup", () => {
     expect(container.textContent).toContain("Create a Telegram bot for Codie");
   });
 
-  it("opens the BotFather API token help tooltip when clicking the ? button on Step 2", async () => {
+  it("toggles the BotFather API token help tooltip on mouse click and touch tap", async () => {
     currentSearchParams = new URLSearchParams(
       "provider=telegram&purpose=chat&resume=endpoint-1",
     );
@@ -276,10 +276,33 @@ describe("TelegramSetup", () => {
     );
     expect(helpButton).toBeTruthy();
 
-    await act(async () => {
-      helpButton!.click();
-    });
+    const triggerTap = async (pointerType: "mouse" | "touch") => {
+      await act(async () => {
+        helpButton!.dispatchEvent(
+          new Event("pointerdown", { bubbles: true, cancelable: true }),
+        );
+        if (pointerType === "mouse") {
+          helpButton!.focus();
+        }
+        helpButton!.dispatchEvent(
+          new Event("pointerup", { bubbles: true, cancelable: true }),
+        );
+        helpButton!.click();
+      });
+    };
 
+    // Mouse click opens, second click closes
+    await triggerTap("mouse");
     expect(document.body.textContent).toContain("In @BotFather, run /newbot");
+
+    await triggerTap("mouse");
+    expect(document.body.textContent).not.toContain("In @BotFather, run /newbot");
+
+    // Touch tap opens, second tap closes
+    await triggerTap("touch");
+    expect(document.body.textContent).toContain("In @BotFather, run /newbot");
+
+    await triggerTap("touch");
+    expect(document.body.textContent).not.toContain("In @BotFather, run /newbot");
   });
 });

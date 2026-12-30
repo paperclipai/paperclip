@@ -76,6 +76,7 @@ export function TelegramSetup() {
   const [starterCopied, setStarterCopied] = useState(false);
   const [starterCopyError, setStarterCopyError] = useState(false);
   const [tokenHelpOpen, setTokenHelpOpen] = useState(false);
+  const tokenHelpOpenOnPointerDownRef = useRef<boolean | null>(null);
 
   useEffect(() => {
     setBreadcrumbs([
@@ -545,7 +546,15 @@ export function TelegramSetup() {
                   <button
                     type="button"
                     aria-label="BotFather API token instructions"
-                    onClick={() => setTokenHelpOpen((open) => !open)}
+                    onPointerDown={(event) => {
+                      tokenHelpOpenOnPointerDownRef.current = tokenHelpOpen;
+                      event.preventDefault();
+                    }}
+                    onClick={() => {
+                      const wasOpen = tokenHelpOpenOnPointerDownRef.current;
+                      tokenHelpOpenOnPointerDownRef.current = null;
+                      setTokenHelpOpen((open) => !(wasOpen ?? open));
+                    }}
                     className="inline-flex text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
                   >
                     <CircleHelp className="size-4" />
