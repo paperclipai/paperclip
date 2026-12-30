@@ -1,6 +1,7 @@
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { renderAgentChatDirective } from "../../services/agent-conversations.js";
 import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
+import { publishLiveEvent } from "../../services/live-events.js";
 import { notifyWaitingMuseRuns } from "./muse-dispatch.js";
 import { heldMuseOffer, previousMuseOffer } from "./muse-offer-delivery.js";
 import { pendingMuseTerminalAssignmentCondition, releaseCommittedMuseResult } from "./muse-terminal-settlement.js";
@@ -669,10 +670,12 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         return admitMuseTask(db, s, c, { connectionResource, subjectContext, directTask, taskUrl, heartbeat });
       }
       if (c.command === "offer.hold") {
-        const { a } = await authorizeAssignment(s, c.assignmentId);
-        const outcome = await nativeBroker.museOfferDelivery(s, a, { kind: "hold", requestId: c.requestId });
-        if (typeof outcome === "string") throw conflict("Muse offer hold receipt is unavailable.");
-        return outcome;
+        const { a, issue } = await authorizeAssignment(s, c.assignmentId);
+        const receipt = await nativeBroker.museOfferDelivery(s, a, { kind: "hold", requestId: c.requestId });
+        if (typeof receipt === "string") throw conflict("Muse offer hold receipt is unavailable.");
+        if (receipt.inserted && issue) publishLiveEvent({ companyId: a.companyId, type: "heartbeat.run.progress",
+          payload: { issueId: issue.id, runId: a.runId, agentId: a.agentId, executionProjectionChanged: true } });
+        return receipt.outcome;
       }
       if(c.command==="feedback.consume") return nativeBroker.feedbackConsume(s,c);
       const input=c.command==="accept"?{}:c.command==="tool"?{name:c.name,arguments:c.arguments}:c.command==="progress"?{text:c.text}:c.command==="finish"?{result:c.result}:c.command==="renew"?{expiresAtUnixMs:c.expiresAtUnixMs}:c.command==="request_user_input"?{requestId:c.nativeRequestId,questionSet:c.questionSet}:{requestId:c.nativeRequestId,inputDigest:c.inputDigest};

@@ -34,6 +34,7 @@ import * as activityLogModule from "../services/activity-log.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { museRunnerBroker } from "../services/muse-runner-broker.js";
 import { museReceiver } from "../services/muse-receiver.js";
+import { executionProjectionForRun } from "../services/execution-projection.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { boardAuthService } from "../services/board-auth.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
@@ -3758,6 +3759,10 @@ describe("personal Muse control plane",()=>{
   it("requires a presented v11 offer before recording a durable hold", async () => {
     const f = await active();
     const offer = offerControls(f);
+    const updates: unknown[] = [];
+    const unsubscribe = subscribeCompanyLiveEvents(f.company.id, event => {
+      if (event.type === "heartbeat.run.progress" && event.payload.executionProjectionChanged) updates.push(event.payload);
+    });
     let detach = f.detach;
     try {
       await offer.identify("10");
@@ -3768,7 +3773,12 @@ describe("personal Muse control plane",()=>{
       expect(await offer.read()).toMatchObject({ status: "offered" });
       const requestId = randomUUID();
       const held = { status: "held", requestId, assignmentId: f.assignment.id };
+      await db.update(nativeRunFinalizations).set({ phase: "observed" }).where(eq(nativeRunFinalizations.runId, f.runId));
+      expect(await executionProjectionForRun(db, f.company.id, f.runId)).toMatchObject({ label: "Waiting for Muse" });
       expect(await offer.hold(requestId)).toEqual(held);
+      expect(await executionProjectionForRun(db, f.company.id, f.runId)).toMatchObject({
+        label: "Muse paused for review", cause: "muse_offer_held", canStop: true,
+      });
       expect(await offer.hold(requestId)).toEqual(held);
       expect(await offer.read()).toMatchObject({ status: "held" });
       await expect(offer.accept(requestId)).rejects.toThrow();
@@ -3780,9 +3790,10 @@ describe("personal Muse control plane",()=>{
       await db.update(assignments).set({ acceptBy: new Date(Date.now() - 1_000) }).where(eq(assignments.id, f.assignment.id));
       expect(await offer.hold(requestId)).toEqual(held);
       await expect(offer.hold()).rejects.toThrow();
+      expect(updates).toEqual([{ issueId: f.issue.id, runId: f.runId, agentId: f.agent.id, executionProjectionChanged: true }]);
       expect(f.sent).toHaveLength(0);
       expect(send).not.toHaveBeenCalled();
-    } finally { await detach(); }
+    } finally { unsubscribe(); await detach(); }
   });
 
   it.each([false, true])("serializes v11 acceptance against a hold (same request key: %s)", async sameKey => {

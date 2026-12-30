@@ -1,5 +1,5 @@
-import { and, eq } from "drizzle-orm";
-import { museMailboxItems as mailbox, museRunnerOperations as operations } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { museMailboxItems as mailbox, museRunnerAssignments as assignments, museRunnerOperations as operations } from "@paperclipai/db";
 import { conflict } from "../../errors.js";
 import { externalOperationDigest } from "../../vendor/paperclip-runner/index.js";
 import type { ExternalAdmissionTransaction } from "./admission.js";
@@ -15,6 +15,15 @@ type Offer = {
 };
 
 export type MuseOfferAction = { kind: "present" } | { kind: "recover"; revision: number } | { kind: "hold"; requestId: string };
+
+export function museOfferHeldSql() {
+  return sql<boolean>`${assignments.status} = 'offered' and exists (
+    select 1 from ${operations}
+    where ${operations.companyId} = ${assignments.companyId}
+      and ${operations.assignmentId} = ${assignments.id}
+      and ${operations.status} = 'settled' and ${operations.command}->>'action' = 'offer.hold'
+  )`;
+}
 
 export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, offer: Offer, action: MuseOfferAction) {
   const [item] = await tx.select({ id: mailbox.id, references: mailbox.references }).from(mailbox)
@@ -43,7 +52,7 @@ export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, 
     .where(and(scope, eq(operations.requestId, holdRequestId)));
   if (prior) {
     if (prior.digest !== digest || !prior.outcome) throw conflict("requestId was reused with different arguments.");
-    return prior.outcome;
+    return { outcome: prior.outcome, inserted: false };
   }
   if (item.references.offerHeld === true) throw conflict("This Muse offer is already on hold.");
   if (!(new Date(offer.acceptBy).getTime() > Date.now())) throw conflict("Muse offer expired.");
@@ -54,7 +63,7 @@ export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, 
   });
   await tx.update(mailbox).set({ references: { ...item.references, offerHeld: true } })
     .where(and(eq(mailbox.companyId, offer.companyId), eq(mailbox.id, item.id)));
-  return outcome;
+  return { outcome, inserted: true };
 }
 
 export const previousMuseOffer = {
