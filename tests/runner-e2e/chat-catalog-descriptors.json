@@ -5295,7 +5295,7 @@
       "chat-catalog-domains/identity-support.ts",
       "chat-scenarios/steering.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime-discard.v9",
+    "oracleVersion": "paperclip.chat-catalog.runtime-discard.v10",
     "coverageGaps": [],
     "expectedRunCount": 8,
     "minimumRunCount": 4,
