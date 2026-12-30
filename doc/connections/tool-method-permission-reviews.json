@@ -3619,6 +3619,39 @@
       "evidenceLimit": "Qualification used only public documentation and did not use a Hugging Face account, OAuth, API key, private repo, write, inference, Space execution, or job. Anonymous endpoint was directly probed separately and returned 4 read tools, matching Paperclip discovery. The setup flow says no identity required; a one-member human audience was saved before reload, but human identity controls were not shown after reload. A root browser inspection confirmed four read actions and zero agents selected; a privacy-safe permissions screenshot was saved. Rate limits and later provider catalog changes remain outside this proof."
     },
     {
+      "app": "fsome",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "read"
+      ],
+      "capability": "read",
+      "supportedActions": "Search and enrich business contacts and companies, and read funding, acquisition, investment, leadership and news records. Every tool only reads.",
+      "evidence": [
+        "https://fsome.com/platform/mcp",
+        "https://fsome.com/.well-known/oauth-protected-resource"
+      ],
+      "reviewedAt": "2026-12-30",
+      "liveProof": "not-run"
+    },
+    {
+      "app": "fsome",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Search and enrich business contacts and companies, and read funding, acquisition, investment, leadership and news records. Every tool only reads.",
+      "evidence": [
+        "https://fsome.com/platform/mcp",
+        "https://fsome.com/.well-known/oauth-protected-resource"
+      ],
+      "reviewedAt": "2026-12-30",
+      "liveProof": "not-run",
+      "keyPermissions": "FSOME API keys read data and use the plan's credits until revoked."
+    },
+    {
       "app": "hunter",
       "method": "mcp-api-key",
       "auth": "api_key",

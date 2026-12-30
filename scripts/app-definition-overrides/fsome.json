@@ -1,0 +1,115 @@
+{
+  "schemaVersion": 1,
+  "slug": "fsome",
+  "name": "FSOME",
+  "description": "Search and enrich human-verified business contacts and companies, and follow funding, acquisitions, leadership changes and news via FSOME's official hosted MCP server.",
+  "categories": [
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/fsome.svg"
+  },
+  "urlPatterns": [
+    "https://fsome.com/*"
+  ],
+  "docsUrl": "https://fsome.com/platform/mcp",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with FSOME",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "oauthClientRegistration": "dcr",
+      "whenToUse": "Connect FSOME via browser sign-in instead of pasting an API key.",
+      "defaults": {
+        "serverUrl": "https://fsome.com/mcp",
+        "discoveryUrl": "https://fsome.com/.well-known/oauth-protected-resource",
+        "scopesHint": [
+          "read"
+        ]
+      },
+      "guidanceMd": "Sign in to your FSOME account in the browser and allow Paperclip to read data for you. The connection is read-only.",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "docs": "https://fsome.com/platform/mcp"
+      }
+    },
+    {
+      "key": "mcp-api-key",
+      "label": "Connect with FSOME API key",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect without a browser using an API key.",
+      "defaults": {
+        "serverUrl": "https://fsome.com/mcp"
+      },
+      "guidanceMd": "Create a key in your FSOME account under API keys (https://fsome.com/my-account#api-keys) and paste it here. Paperclip stores the key in its encrypted vault and sends it as `Authorization: Bearer <key>`.",
+      "riskTier": "S1",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "FSOME API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Your FSOME API key",
+          "secret": true,
+          "helperMd": "The key can read data and use your plan's credits until you revoke it."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://fsome.com/my-account#api-keys",
+        "docs": "https://fsome.com/platform/mcp"
+      }
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-30",
+    "sourceUrl": "https://fsome.com/platform/mcp",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "autocomplete_values",
+      "count_records",
+      "get_usage",
+      "list_filters"
+    ],
+    "write": [
+      "enrich_contacts",
+      "find_company",
+      "get_company",
+      "get_company_contacts",
+      "get_company_events",
+      "get_contact",
+      "get_executive",
+      "search_acquisitions",
+      "search_companies",
+      "search_contacts",
+      "search_executives",
+      "search_funding_rounds",
+      "search_investments",
+      "search_news"
+    ],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "fsome-default-v1",
+    "version": 1,
+    "text": "FSOME only reads data, but records use plan credits. Size a search first with the free tools (`list_filters`, `count_records`, `get_usage`), then fetch only the rows you need with narrow filters. Tools that return records are listed as write because they spend credits."
+  }
+}
