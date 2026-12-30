@@ -338,6 +338,17 @@ export function errorHandler(
     return;
   }
 
+  // body-parser answers an unrecognized Content-Encoding or body charset with
+  // a 415. That is a client request the server cannot decode, not a server
+  // fault. Its message quotes the client's header value, so answer with a
+  // constant response and keep the raw error out of crash reporting.
+  const unsupportedBodyFormat = readUnsupportedBodyFormat(err);
+  if (unsupportedBodyFormat) {
+    if (!res.headersSent) res.status(415).json(unsupportedBodyFormat);
+    else res.end();
+    return;
+  }
+
   const rootError = err instanceof Error ? err : new Error(String(err));
 
   // The client tore down the connection mid-request (closed tab, dropped
@@ -482,6 +493,26 @@ export function errorHandler(
       ? { message: rootError.message }
       : {}),
   });
+}
+
+const UNSUPPORTED_BODY_FORMAT_RESPONSES: Record<string, { error: string; code: string }> = {
+  "encoding.unsupported": {
+    error: "Unsupported request body encoding",
+    code: "request_body_encoding_unsupported",
+  },
+  "charset.unsupported": {
+    error: "Unsupported request body charset",
+    code: "request_body_charset_unsupported",
+  },
+};
+
+function readUnsupportedBodyFormat(err: unknown) {
+  if (!(err instanceof Error)) return null;
+  const { status, type } = err as Error & { status?: unknown; type?: unknown };
+  if (status !== 415 || typeof type !== "string") return null;
+  return Object.hasOwn(UNSUPPORTED_BODY_FORMAT_RESPONSES, type)
+    ? UNSUPPORTED_BODY_FORMAT_RESPONSES[type]
+    : null;
 }
 
 const MULTIPART_CLIENT_DISCONNECT_MESSAGES = new Set(["Request aborted", "Request closed"]);
