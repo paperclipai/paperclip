@@ -2237,6 +2237,50 @@ describe("personal Muse control plane",()=>{
     await db.update(agents).set({ status: "paused", lifecycleState: "paused", lifecycleHolds: ["manual"] }).where(agent);
     await status().expect(403);
   });
+  it.each([false, true])("keeps Muse setup pending across OAuth repair until Stop review clears (unknown effects %s)", async unknownEffects => {
+    const oauth = await oauthFixture(true);
+    const f = await active(oauth);
+    try {
+      const app = transport();
+      const identify = (token: string, clientVersion?: string) => request(app).post("/api/muse/v1/queries")
+        .set("Authorization", "Bearer " + token).send({ version: 1, query: "identify", clientVersion });
+      await f.broker.act(f.subject, { version: 1, command: "accept", assignmentId: f.assignment.id, requestId: randomUUID() });
+      expect((await identify(oauth.tokens!.access_token, "11").expect(200)).body)
+        .toMatchObject({ backgroundReplyVerified: true, setupComplete: true });
+      if (unknownEffects) await db.insert(operations).values({ companyId: f.company.id, assignmentId: f.assignment.id,
+        requestId: randomUUID(), digest: "pending-tool", command: { action: "tool" }, status: "pending" });
+
+      await f.port.dispatch({ sourceEventId: randomUUID(), payload: { kind: "authority_revoked", binding: f.ref } });
+      const before = (await f.broker.bindingForAgent(f.company.id, f.agent.id))!;
+      await f.broker.cleanup(f.subject, { command: "worker.quiescent", boundary: before.stop.boundary!, requestId: randomUUID() });
+      const pairing = await f.broker.createPairing({ companyId: f.company.id, agentId: f.agent.id, operatorId: f.operatorId,
+        replaceBindingId: f.binding.id, expectedRevision: before.revision });
+      await identify(oauth.tokens!.access_token, "11").expect(401);
+      const redirect = await oauth.oauth.authorize({ ...oauth.input, pairing_ticket: pairing.ticket });
+      const tokens = await oauth.oauth.token({ ...oauth.tokenInput(), code: new URL(redirect).searchParams.get("code")! });
+      const subject = await f.identity.authenticateOAuthAccess(tokens.access_token, oauthOrigin);
+      await museReceiver(db).signal(pairing.bindingId, oauthResource);
+      const page = await f.broker.inspect(subject, { version: 1, query: "mailbox", after: 0 }) as { items: { references: { nonce: string } }[] };
+      const confirm = { version: 1, command: "challenge.confirm", nonce: page.items[0].references.nonce, requestId: randomUUID() } as const;
+      await expect(f.broker.act(subject, confirm)).resolves.toMatchObject({ status: "ready", bindingId: pairing.bindingId });
+      await expect(f.broker.act(subject, confirm)).rejects.toMatchObject({ status: 409 });
+
+      const state = (await f.broker.bindingForAgent(f.company.id, f.agent.id))!;
+      expect(state.stop).toMatchObject({ status: "worker_reported", nativeEffectsUnknown: unknownEffects, boundary: { bindingId: f.binding.id } });
+      const [agent] = await db.select().from(agents).where(eq(agents.id, f.agent.id));
+      expect(agent.adapterConfig.museBindingId).toBe(pairing.bindingId);
+      const verified = { bindingId: pairing.bindingId, generation: pairing.generation, backgroundReplyVerified: true };
+      expect(await canStartNewExternalBotWork(db, agent)).toBe(false);
+      for (const version of ["11", "11", undefined]) {
+        expect((await identify(tokens.access_token, version).expect(200)).body).toMatchObject({ ...verified, setupComplete: false });
+      }
+      await f.broker.attestStop(f.company.id, f.agent.id, f.operatorId, {
+        boundary: state.stop.boundary!, expectedRevision: state.stop.bindingRevision!, workerStopped: true,
+      });
+      expect(await canStartNewExternalBotWork(db, agent)).toBe(!unknownEffects);
+      expect((await identify(tokens.access_token, "11").expect(200)).body).toMatchObject({ ...verified, setupComplete: !unknownEffects });
+    } finally { await f.detach(); }
+  });
   it("waits briefly for Muse invitation setup before idle intake, without relaxing paused-agent authority", async () => {
     const f = await oauthFixture(true);
     let setup: Promise<void> | undefined;

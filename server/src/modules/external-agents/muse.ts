@@ -2,7 +2,7 @@ import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { renderAgentChatDirective } from "../../services/agent-conversations.js";
 import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
 import { publishLiveEvent } from "../../services/live-events.js";
-import { notifyWaitingMuseRuns } from "./muse-dispatch.js";
+import { museStopHold, notifyWaitingMuseRuns } from "./muse-dispatch.js";
 import { fitsMuseOfferResponse, heldMuseOffer, oversizedMuseOffer, previousMuseOffer, repeatedMuseRead } from "./muse-offer-delivery.js";
 import { pendingMuseTerminalAssignmentCondition, releaseCommittedMuseResult } from "./muse-terminal-settlement.js";
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage } from "./direct-chat.js";
@@ -708,18 +708,30 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       }
       const { binding: b, agent } = await subjectContext(s,q.query!=="mailbox"&&q.query!=="identify",q.query==="mailbox",q.query==="mailbox");
       if(q.query==="identify") {
-        if(q.clientVersion)await db.transaction(tx=>withExternalAdmissionGuard(tx,b.companyId,b.agentId,async()=>{
-          const [current]=await tx.select().from(bindings).where(and(eq(bindings.id,b.id),eq(bindings.companyId,s.companyId),eq(bindings.agentId,s.agentId),eq(bindings.generation,s.generation),isNull(bindings.revokedAt))).for("update");
-          if(!current)throw forbidden("Muse connection authority is unavailable.");
-          await assertMuseSubjectCredential(tx,s,connectionResource());await assertMuseCurrentAuthority(tx,current,true);
-          if (Number(current.clientVersion) >= Number(q.clientVersion)) return;
-          await tx.update(bindings).set({clientVersion:q.clientVersion}).where(and(eq(bindings.id,current.id),eq(bindings.generation,s.generation),isNull(bindings.revokedAt)));
-        }));
-        // The challenge verifies a reply before the hire finishes. Reuse the
-        // authenticated snapshot so status can distinguish these two milestones.
-        const backgroundReplyVerified = b.verifiedReplyAt !== null;
-        const setupComplete = backgroundReplyVerified && b.status === "ready" && b.revokedAt === null
-          && agent.lifecycleState === "ready" && agent.status !== "paused" && agent.noLifecycleHolds;
+        const readStatus = async (database: Db | ExternalAdmissionTransaction, clientVersion?: string) => {
+          const lookup = database.select({ binding: bindings, stopId: holds.id }).from(bindings)
+            .leftJoin(holds, museStopHold()).where(and(
+              eq(bindings.id, b.id), eq(bindings.companyId, s.companyId), eq(bindings.agentId, s.agentId),
+              eq(bindings.generation, s.generation), isNull(bindings.revokedAt),
+            )).limit(1);
+          const [row] = await (clientVersion ? lookup.for("update", { of: bindings }) : lookup);
+          if (!row) throw forbidden("Muse connection authority is unavailable.");
+          if (!clientVersion) return { ...row, agent };
+          await assertMuseSubjectCredential(database, s, connectionResource());
+          const currentAgent = await assertMuseCurrentAuthority(database, row.binding, true);
+          if (!row.binding.clientVersion || Number(row.binding.clientVersion) < Number(clientVersion)) {
+            await database.update(bindings).set({ clientVersion }).where(and(
+              eq(bindings.id, row.binding.id), eq(bindings.generation, s.generation), isNull(bindings.revokedAt),
+            ));
+          }
+          return { ...row, agent: currentAgent };
+        };
+        const current = q.clientVersion
+          ? await db.transaction(tx => withExternalAdmissionGuard(tx, b.companyId, b.agentId, () => readStatus(tx, q.clientVersion)))
+          : await readStatus(db);
+        const backgroundReplyVerified = current.binding.verifiedReplyAt !== null;
+        const setupComplete = backgroundReplyVerified && current.binding.status === "ready" && current.stopId === null
+          && current.agent.lifecycleState === "ready" && current.agent.status !== "paused" && current.agent.noLifecycleHolds;
         return { companyId:b.companyId, agentId:b.agentId, bindingId:b.id, generation:b.generation,
           authorizingUserId:b.operatorId, backgroundReplyVerified, setupComplete,
           supportedClientVersions: MUSE_SUPPORTED_CLIENT_VERSIONS,

@@ -19,7 +19,7 @@ function waitingForReceiver(now: number) {
   );
 }
 
-function stopHold() {
+export function museStopHold() {
   return and(
     eq(holds.companyId, bindings.companyId), eq(holds.agentId, bindings.agentId), eq(holds.provider, "muse"),
     isNull(holds.releasedAt), isNotNull(holds.stopBoundary),
@@ -33,7 +33,7 @@ function waitingForMuse(now: number) {
 
 export async function museDispatchMustWait(db: Db, companyId: string, agentId: string, bindingId: unknown) {
   if (typeof bindingId !== "string" || !isCanonicalUuid(bindingId)) return false;
-  const [held] = await db.select({ id: bindings.id }).from(bindings).leftJoin(holds, stopHold()).where(and(
+  const [held] = await db.select({ id: bindings.id }).from(bindings).leftJoin(holds, museStopHold()).where(and(
     eq(bindings.id, bindingId), eq(bindings.companyId, companyId), eq(bindings.agentId, agentId),
     waitingForMuse(Date.now()),
   ));
@@ -65,7 +65,7 @@ export async function museQueueWaitsByAgent(
   const rows = await db.select({
     id: bindings.id, agentId: bindings.agentId, holdId: holds.id, effectsUnknown: holds.nativeEffectsUnknown,
     status: bindings.status,
-  }).from(bindings).leftJoin(holds, stopHold()).where(and(
+  }).from(bindings).leftJoin(holds, museStopHold()).where(and(
     eq(bindings.companyId, companyId), inUuidArray(bindings.id, [...new Set(bindingByAgent.values())]),
     waitingForMuse(now.getTime()),
   ));
@@ -79,7 +79,7 @@ export async function museQueueWaitsByAgent(
 
 export function excludeWaitingMuseRuns(db: Db) {
   const bindingId = textAsUuid(sql`${agents.adapterConfig}->>'museBindingId'`);
-  const held = db.select({ id: bindings.id }).from(bindings).leftJoin(holds, stopHold()).where(and(
+  const held = db.select({ id: bindings.id }).from(bindings).leftJoin(holds, museStopHold()).where(and(
     eq(bindings.companyId, heartbeatRuns.companyId), eq(bindings.agentId, heartbeatRuns.agentId),
     eq(bindings.id, bindingId), waitingForMuse(Date.now()),
   ));
