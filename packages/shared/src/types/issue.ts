@@ -1514,6 +1514,8 @@ export interface ProjectChatTask {
   title: string;
   status: IssueStatus;
   assigneeAgentId?: string | null;
+  /** Set when a chat of this project works on a task that belongs to another project. */
+  otherProjectName?: string | null;
   group?: TaskGroup;
   groupReason?: string;
   createdAt: string;

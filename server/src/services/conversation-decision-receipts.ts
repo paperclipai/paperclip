@@ -53,13 +53,14 @@ export function conversationDecisionReceiptsService(db: Db) {
     executionWorkspaceId: issues.executionWorkspaceId,
     conversationAgentId: issues.conversationAgentId,
     conversationUserId: issues.conversationUserId,
+    conversationProjectId: issues.conversationProjectId,
     conversationSessionGeneration: issues.conversationSessionGeneration,
     conversationBoundaryCommentId: issues.conversationBoundaryCommentId,
     createdAt: issues.createdAt,
   };
   type AuthorizedConversation = Pick<
     typeof issues.$inferSelect,
-    "id" | "companyId" | "conversationAgentId" | "conversationUserId" | "conversationSessionGeneration" | "conversationBoundaryCommentId" | "createdAt"
+    "id" | "companyId" | "conversationAgentId" | "conversationUserId" | "conversationProjectId" | "conversationSessionGeneration" | "conversationBoundaryCommentId" | "createdAt"
   >;
   function matchedConversation(
     companyId: string,
@@ -153,16 +154,16 @@ export function conversationDecisionReceiptsService(db: Db) {
           }
         : {}),
     });
-    const handoffArm = (taskLink: typeof issues.id | typeof issues.parentId, extraCondition?: SQL) => {
+    const linkArm = (links: typeof chatTaskHandoffs | typeof chatTaskFollows, taskLink: typeof issues.id | typeof issues.parentId, extraCondition?: SQL) => {
       const base = db
         .select(selectFields(true))
-        .from(chatTaskHandoffs)
-        .innerJoin(issues, and(eq(taskLink, chatTaskHandoffs.taskId), eq(issues.companyId, companyId)));
+        .from(links)
+        .innerJoin(issues, and(eq(taskLink, links.taskId), eq(issues.companyId, companyId)));
       if (!options.verifyLiveConversation) {
         return base.where(and(
-          eq(chatTaskHandoffs.companyId, companyId),
-          eq(chatTaskHandoffs.conversationId, conversation.id),
-          eq(chatTaskHandoffs.agentId, conversation.conversationAgentId!),
+          eq(links.companyId, companyId),
+          eq(links.conversationId, conversation.id),
+          eq(links.agentId, conversation.conversationAgentId!),
           readable,
           extraCondition,
           options.extraIssueCondition,
@@ -171,21 +172,39 @@ export function conversationDecisionReceiptsService(db: Db) {
       const conversationIssue = alias(issues, "conversation_issue");
       return base
         .innerJoin(conversationIssue, and(
-          eq(conversationIssue.id, chatTaskHandoffs.conversationId),
-          eq(conversationIssue.companyId, chatTaskHandoffs.companyId),
+          eq(conversationIssue.id, links.conversationId),
+          eq(conversationIssue.companyId, links.companyId),
         ))
         .where(and(
-          eq(chatTaskHandoffs.companyId, companyId),
-          eq(chatTaskHandoffs.conversationId, conversation.id),
-          eq(chatTaskHandoffs.agentId, conversationIssue.conversationAgentId),
+          eq(links.companyId, companyId),
+          eq(links.conversationId, conversation.id),
+          eq(links.agentId, conversationIssue.conversationAgentId),
           eq(conversationIssue.conversationUserId, options.userId),
           readable,
           extraCondition,
           options.extraIssueCondition,
         ));
     };
-    const handoffQuery = handoffArm(issues.id).unionAll(handoffArm(issues.parentId,
-      sql`not exists (select 1 from chat_task_handoffs own_handoff where own_handoff.task_id = ${issues.id})`));
+    const withoutOwnLink = sql`not exists (select 1 from chat_task_handoffs own_handoff where own_handoff.task_id = ${issues.id})`;
+    // A project chat is one feed of the person's lanes, one per agent. Each task shows in one lane of that feed:
+    // the lane it reports to, else the first lane that sent it work, else the lane of its agent.
+    const projectId = conversation.conversationProjectId;
+    const linkedInProjectChat = (links: typeof chatTaskHandoffs | typeof chatTaskFollows, lanes?: SQL) => {
+      const table = sql.identifier(getTableName(links));
+      return sql`exists (select 1 from ${table} lane_link join ${issues} lane on lane.id = lane_link.conversation_id
+        where lane_link.task_id = ${issues.id} and lane.company_id = ${companyId}
+          and lane.conversation_project_id = ${projectId} and lane.conversation_user_id = ${options.userId} ${lanes ?? sql``})`;
+    };
+    const firstLaneWithTask = projectId
+      ? sql`not ${linkedInProjectChat(chatTaskHandoffs)} and not ${linkedInProjectChat(chatTaskFollows, sql`and lane.id < ${conversation.id}`)}`
+      : undefined;
+    const projectTaskWithoutLane = projectId
+      ? sql`${issues.projectId} = ${projectId} and not ${linkedInProjectChat(chatTaskHandoffs)} and not ${linkedInProjectChat(chatTaskFollows)}`
+      : undefined;
+    const handoffQuery = linkArm(chatTaskHandoffs, issues.id)
+      .unionAll(linkArm(chatTaskHandoffs, issues.parentId, withoutOwnLink))
+      .unionAll(linkArm(chatTaskFollows, issues.id, firstLaneWithTask))
+      .unionAll(linkArm(chatTaskFollows, issues.parentId, withoutOwnLink));
 
     // Combine handoff, handed-off subtask and direct branches into one UNION ALL query so each arm
     // drives from its own index (chat_task_handoffs_source_idx and
@@ -208,10 +227,13 @@ export function conversationDecisionReceiptsService(db: Db) {
               eq(issues.createdByUserId, options.userId),
               eq(issues.assigneeAgentId, conversation.conversationAgentId!),
               readable,
+              projectTaskWithoutLane,
               // An older or different chat handoff must not re-enter through the
               // direct-task branch and bypass its original session/audience scope.
               sql`not exists (select 1 from ${chatTaskHandoffs} where ${chatTaskHandoffs.taskId} = ${issues.id}
                 and (${chatTaskHandoffs.origin} = 'created' or ${chatTaskHandoffs.conversationId} = ${conversation.id}))`,
+              sql`not exists (select 1 from ${chatTaskFollows} where ${chatTaskFollows.taskId} = ${issues.id}
+                and (${chatTaskFollows.origin} = 'created' or ${chatTaskFollows.conversationId} = ${conversation.id}))`,
               options.extraIssueCondition,
             )),
         )
@@ -336,7 +358,7 @@ export function conversationDecisionReceiptsService(db: Db) {
         .where(and(eq(chatTaskHandoffs.companyId, companyId), eq(chatTaskHandoffs.conversationId, conversationId),
           eq(chatTaskHandoffs.agentId, conversation.conversationAgentId!)))
         .unionAll(db.select({ taskId: chatTaskFollows.taskId, createdAt: chatTaskFollows.createdAt, sourceCommentId: chatTaskFollows.sourceCommentId,
-          origin: sql<"created" | "followed">`'followed'` }).from(chatTaskFollows)
+          origin: chatTaskFollows.origin }).from(chatTaskFollows)
           .where(and(eq(chatTaskFollows.companyId, companyId), eq(chatTaskFollows.conversationId, conversationId),
             eq(chatTaskFollows.agentId, conversation.conversationAgentId!)))).as("links");
       const rows = await db.select({ issueId: issues.id, identifier: issues.identifier, title: issues.title,
