@@ -22,6 +22,7 @@ import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { cn } from "../lib/utils";
+import { uiStyle } from "@/lib/ui-refresh";
 import { useSignOut } from "@/hooks/useSignOut";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 
@@ -342,8 +343,8 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
                   className={cn(
                     "rounded-md border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60",
                     active
-                      ? "border-foreground bg-selected text-foreground"
-                      : "border-border bg-background hover:bg-muted",
+                      ? cn("border-foreground text-foreground", uiStyle("bg-accent", "bg-selected"))
+                      : cn("border-border bg-background", uiStyle("hover:bg-accent/50", "hover:bg-muted")),
                   )}
                   onClick={() => updateGeneralMutation.mutate({ maxRemoteMcpResponseBytes: bytes })}
                 >
