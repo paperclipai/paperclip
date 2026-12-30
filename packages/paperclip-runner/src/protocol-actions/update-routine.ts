@@ -1,5 +1,5 @@
 const uuidPattern = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
-const description = "Update a routine's title, instructions, agent, project, status, schedule, event triggers, or responsibility. You may change your own routines, and those the person who directed your run is responsible for. Pausing stops new runs only: a task that the routine already started keeps running, so check lastRun from list_routines and tell the person when that task is still active.";
+const description = "Update a routine's title, instructions, agent, project, status, schedule, event triggers, or responsibility. You may change your own routines, and those the person who directed your run is responsible for. Pausing stops new runs only: a task that the routine already started keeps running. The result returns it as activeTask; when it is not null, tell the person and link it.";
 
 export const updateRoutineInputSchema = {
   type: "object", additionalProperties: false, required: ["routineId"],
