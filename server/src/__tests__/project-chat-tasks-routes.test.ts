@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { eq, like, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -395,6 +395,85 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(context).not.toContain("Plan the launch page");
       const task = await db.select({ id: issues.id }).from(issues).where(eq(issues.identifier, "PCT-1"));
       expect(await loadProjectChatRoomContext(db, { companyId, issueId: task[0]!.id, agentId: mayerId })).toBeNull();
+    });
+
+    describe("tasks of other projects", () => {
+      let elsewhere: { id: string; status: string; identifier: string | null }[];
+      const asAgent = (issueId: string) => async () => {
+        const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: mayerId, status: "running", invocationSource: "automation",
+          issueId, nativeIssueId: issueId, contextSnapshot: { issueId, conversationSessionGeneration: 0 } }).returning();
+        return createApp({ type: "agent", agentId: mayerId, companyId, runId: run!.id, userId: undefined, source: "agent_jwt" } as Partial<Express.Request["actor"]>);
+      };
+      const listed = async (user: string) => ((await request(as(user)).get(`/api/projects/${roomId}/chat-tasks`).expect(200)).body as ProjectChatTaskPage).items;
+
+      beforeAll(async () => {
+        const [other] = await db.insert(projects).values({ companyId, name: "Product launches", status: "in_progress" }).returning();
+        elsewhere = await db.insert(issues).values(["in_review", "done", "in_review", "in_progress"].map((status, index) => ({
+          companyId, projectId: other!.id, identifier: `PCT-5${index}`, title: `Launch part ${index}`, status, assigneeAgentId: mayerId,
+        }))).returning();
+      });
+
+      it("lists a task once an agent reopens it from this chat, and names its project", async () => {
+        expect((await listed(dana)).map((task) => task.identifier)).not.toContain("PCT-50");
+        const agentTurn = await asAgent(lanes.danaMayer!)();
+        await request(agentTurn).patch(`/api/issues/${elsewhere[0]!.id}`).send({ status: "todo", comment: "Rewrite the beats first" }).expect(200);
+        await request(agentTurn).patch(`/api/issues/${elsewhere[1]!.id}`).send({ status: "todo" }).expect(200);
+        for (const user of [dana, sam]) {
+          const tasks = (await listed(user)).filter((task) => task.identifier?.startsWith("PCT-5"));
+          expect(tasks.map((task) => [task.identifier, task.otherProjectName]).sort()).toEqual([
+            ["PCT-50", "Product launches"], ["PCT-51", "Product launches"],
+          ]);
+        }
+        const page = (await request(as(dana)).get(`/api/issues/${lanes.danaMayer}/chat-handoffs`).expect(200)).body;
+        expect(page.items.map((item: { identifier: string }) => item.identifier).sort()).toEqual(["PCT-50", "PCT-51"]);
+      });
+
+      it("does not list a task that the chat only commented on, or that was reopened outside a chat", async () => {
+        await request(await asAgent(lanes.danaMayer!)()).patch(`/api/issues/${elsewhere[3]!.id}`).send({ comment: "For your information" }).expect(200);
+        await request(await asAgent(elsewhere[2]!.id)()).patch(`/api/issues/${elsewhere[2]!.id}`).send({ status: "in_progress" }).expect(200);
+        const identifiers = (await listed(dana)).map((task) => task.identifier);
+        expect(identifiers).not.toContain("PCT-52");
+        expect(identifiers).not.toContain("PCT-53");
+      });
+
+      it("shows an agent's requests here only for tasks in this chat's list, and all of them in the agent's own chat", async () => {
+        const [own] = await db.insert(issues).values({ companyId, title: "Chat with Mayer", status: "in_review", conversationState: "waiting",
+          assigneeAgentId: mayerId, conversationAgentId: mayerId, conversationUserId: dana }).returning();
+        const task = (identifier: string, projectOfTask: string | null, assigneeAgentId = mayerId) => ({ companyId, projectId: projectOfTask, identifier,
+          title: identifier, status: "in_review", assigneeAgentId, createdByUserId: dana });
+        const [, , reopened, , handedOver] = await db.insert(issues).values([task("PCT-70", roomId), task("PCT-71", projectId),
+          task("PCT-72", projectId), task("PCT-73", null), task("PCT-74", roomId, cliptoonId)]).returning();
+        const agentTurn = await asAgent(lanes.danaMayer!)();
+        for (const sent of [reopened!, handedOver!]) {
+          await request(agentTurn).patch(`/api/issues/${sent.id}`).send({ status: "todo", comment: "One more round" }).expect(200);
+        }
+        const asked = await db.select().from(issues).where(like(issues.identifier, "PCT-7%"));
+        const ask = (issueId: string) => ({ companyId, issueId, kind: "ask_user_questions" as const, createdByAgentId: mayerId,
+          payload: { version: 1 as const, questions: [{ id: "logo", prompt: "Which logo?", selectionMode: "single" as const, required: true, options: [{ id: "new", label: "New" }] }] } });
+        await db.insert(issueThreadInteractions).values(asked.flatMap(({ id }) => [
+          { ...ask(id), status: "pending" as const },
+          { ...ask(id), status: "answered" as const, resolvedByUserId: dana, resolvedAt: new Date(),
+            result: { version: 1 as const, answers: [{ questionId: "logo", optionIds: ["new"] }] } },
+        ]));
+        const names = new Map(asked.map(({ id, identifier }) => [id, identifier]));
+        const shown = async (chatId: string) => {
+          const questions = (await request(as(dana)).get(`/api/issues/${chatId}/pending-questions`).expect(200)).body as { relatedIssue: { id: string } }[];
+          const receipts = (await request(as(dana)).get(`/api/issues/${chatId}/decision-receipts`).expect(200)).body as { items: unknown[] };
+          return {
+            questions: questions.flatMap(({ relatedIssue }) => names.get(relatedIssue.id) ?? []).sort(),
+            receipts: [...names].flatMap(([id, identifier]) => receipts.items.some((item) => JSON.stringify(item).includes(id)) ? [identifier] : []).sort(),
+          };
+        };
+        const both = (identifiers: string[]) => ({ questions: identifiers, receipts: identifiers });
+        expect(await shown(lanes.danaMayer!)).toEqual(both(["PCT-70", "PCT-72", "PCT-74"]));
+        expect(await shown(lanes.danaCliptoon!)).toEqual(both(["PCT-74"]));
+        expect(await shown(own!.id)).toEqual(both(["PCT-70", "PCT-71", "PCT-72", "PCT-73"]));
+      });
+
+      it("leaves the project name out for tasks of this project", async () => {
+        await db.insert(issues).values({ companyId, projectId: roomId, identifier: "PCT-60", title: "Pick a header", status: "todo" });
+        expect((await listed(dana)).find((task) => task.identifier === "PCT-60")).toMatchObject({ otherProjectName: null });
+      });
     });
 
     it("leaves a private conversation out of the background of an agent without access to it", async () => {

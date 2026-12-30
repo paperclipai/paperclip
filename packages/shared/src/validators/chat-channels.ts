@@ -280,3 +280,11 @@ export const replayChatDeliverySchema = z.object({}).strict();
 export const chatPublicEndpointIdSchema = z
   .string()
   .regex(/^[a-zA-Z0-9_-]{32,128}$/);
+
+export const telegramTestMessageSchema = z
+  .object({
+    requestId: z.string().uuid(),
+  })
+  .strict();
+
+export type TelegramTestMessageInput = z.infer<typeof telegramTestMessageSchema>;

@@ -103,8 +103,15 @@ export function createProjectChatFeedNode(lane: string | null, anchor?: string) 
 }
 
 export function orderProjectChatRows(rows: readonly ProjectChatFeedRow[], windowStart: number) {
+  const shown = new Set<string>();
+  const firstCopy = ({ item }: ProjectChatFeedRow) => {
+    if (item?.kind !== "pending_question" && item?.kind !== "decision_receipt") return true;
+    if (shown.has(item.id)) return false;
+    shown.add(item.id);
+    return true;
+  };
   return rows
-    .filter((row) => !(row.ms < windowStart) || row.item?.kind === "pending_question")
+    .filter((row) => (!(row.ms < windowStart) || row.item?.kind === "pending_question") && firstCopy(row))
     .map((row, index) => ({ row, index }))
     .sort((left, right) => left.row.ms - right.row.ms || left.index - right.index)
     .map(({ row }) => row);

@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 
-import { act } from "react";
+import { act, lazy, Suspense } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { AgentChats } from "./AgentChats";
@@ -189,5 +189,30 @@ describe("AgentChats route entry", () => {
     renderChatsRoute();
 
     expect(container.querySelector('[data-testid="location"]')?.textContent).toBe("/PAP/chats/recent-agent");
+  });
+
+  it("opens the chat when Chat is clicked again while the chat page is still loading", async () => {
+    mockNavState.userId = "user-without-visits";
+    let finishLoading!: () => void;
+    const loading = new Promise<void>((resolve) => { finishLoading = resolve; });
+    const SlowChat = lazy(async () => { await loading; return { default: LocationProbe }; });
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <MemoryRouter initialEntries={["/PAP/chats"]}>
+          <Link to="/PAP/chats">Chat</Link>
+          <Suspense fallback={null}>
+            <Routes>
+              <Route path="/:companyPrefix/chats" element={<AgentChats />} />
+              <Route path="/:companyPrefix/chats/:agentRef" element={<SlowChat />} />
+            </Routes>
+          </Suspense>
+        </MemoryRouter>,
+      );
+    });
+    await act(async () => container.querySelector("a")!.click());
+    await act(async () => finishLoading());
+
+    expect(container.querySelector('[data-testid="location"]')?.textContent).toBe("/PAP/chats/first-active");
   });
 });

@@ -167,6 +167,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableTelegramBot: {
+    title: "Telegram Bot",
+    description:
+      "Show Telegram Bot setup and task conversation controls independently of other experimental chat connectors. Existing connections keep running when hidden.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enablePaperclipNotebook: {
     title: "Paperclip Notebook",
     description: "Allow Paperclip Notebook connections and publishing through an explicitly enabled instance rollout.",
@@ -199,6 +207,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     title: "Azure Foundry",
     description:
       "Show Microsoft Foundry project connections in Onboarding and Connectors, allow hiring custom Foundry agents, and enable Azure Foundry Hosted Agents and BYO AKS sandbox environments.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
+  enableAwsAgentcore: {
+    title: "AWS Bedrock & AgentCore",
+    description:
+      "Show AWS Bedrock & AgentCore connections (Workload Identity OIDC or IAM keys) in Onboarding and Connectors, allow hiring custom AgentCore runtimes, and enable AWS AgentCore Runtime and BYO EKS + EFS environments.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
@@ -242,10 +258,10 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     selfHostedDefault: true,
   },
   enableClassicTaskInterface: {
-    title: "Classic Task Interface",
+    title: "Classic Task Interface (compatibility)",
     description:
-      "Restore the pre-chat task detail page: the page-level header with inline description editor, the plain comment thread, and the fixed Properties sidebar. Chat-only features (streaming activity folding, inline plan/question cards, the three-mode composer) are unavailable in the classic view.",
-    tier: "preference",
+      "Deprecated compatibility key. Classic Task Interface has been removed; stored and managed values are ignored.",
+    tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
   },

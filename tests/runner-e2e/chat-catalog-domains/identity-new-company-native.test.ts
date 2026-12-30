@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { NEW_COMPANY_MODEL, NativeProofFailure, nativeSetupRequest, requireNativeFirstAgentProof } from "./identity-new-company-native-proof.js";
+import { NATIVE_PROBE_CHECK_CODES, NEW_COMPANY_MODEL, NativeProofFailure, nativeProbeCause, nativeProbeFailureReason, nativeSetupRequest, requireNativeFirstAgentProof } from "./identity-new-company-native-proof.js";
+import { IDENTITY_PRIVATE_STEPS } from "./identity-private-browser-steps.js";
 import { aiRoutingModel, isAiRoutingCompatible } from "../../../packages/shared/src/ai-provider-routing.js";
 import { createAiConnectionSchema } from "../../../packages/shared/src/ai-connections.js";
 import { resolveRouteOnboardingOptions } from "../../../ui/src/lib/onboarding-route.js";
@@ -88,6 +89,42 @@ describe("native first-agent public setup custody", () => {
       .toMatchObject({ agentId, environmentId: "local-target", containsCredential: false, binding: p.agent.runtimeConfig.aiConnection });
     const result = nativeSetupRequest({ companyId, adapterType: "paperclip_runner", sequence: 2, body: { setupAgentId: agentId, defaultEnvironmentId: "local-target", adapterConfig: { ...config, env: { OPENROUTER_API_KEY: "synthetic-private-key" } }, runtimeConfig: p.agent.runtimeConfig } }, "synthetic-private-key");
     expect(result).toMatchObject({ agentId, environmentId: "local-target", containsCredential: true }); expect(JSON.stringify(result)).not.toContain("synthetic-private-key");
+  });
+});
+describe("closed first-agent model test failure", () => {
+  const probe = (code: string, level = "error", status = "fail", httpStatus = 200) => ({ httpStatus, status, checks: [{ code: "ai_connection_tested", level: "info" }, { code, level }] });
+  it("reports nothing for a passing test", () => expect(nativeProbeFailureReason(probe("codex_hello_probe_passed", "info", "pass"))).toBeUndefined());
+  it("names each known failing check through a step the parent will echo", () => {
+    for (const code of NATIVE_PROBE_CHECK_CODES) {
+      const step = `new-company-test-${nativeProbeFailureReason(probe(code))}`;
+      expect(step).toBe(`new-company-test-${code.replaceAll("_", "-")}`);
+      expect(IDENTITY_PRIVATE_STEPS).toContain(step);
+    }
+    for (const step of IDENTITY_PRIVATE_STEPS) expect(step).toMatch(/^[a-z][a-z0-9-]{0,63}$/);
+  });
+  it("prefers the failing check over a warning and reports a warning-only test", () => {
+    expect(nativeProbeFailureReason({ httpStatus: 200, status: "fail", checks: [{ code: "codex_hello_probe_timed_out", level: "warn" }, { code: "adapter_auth_missing", level: "error" }] })).toBe("adapter-auth-missing");
+    expect(nativeProbeFailureReason(probe("codex_hello_probe_unexpected_output", "warn", "warn"))).toBe("codex-hello-probe-unexpected-output");
+  });
+  it("never echoes an unlisted code or a refused request's body", () => {
+    expect(nativeProbeFailureReason(probe("synthetic-private-key"))).toBe("unlisted");
+    expect(nativeProbeFailureReason(probe("synthetic-private-key", "error", "", 422))).toBe("http-client-error");
+    expect(nativeProbeFailureReason(probe("synthetic-private-key", "error", "", 500))).toBe("http-server-error");
+  });
+  it("separates a blocked process sandbox from other generic failures without keeping the message", () => {
+    const cause = nativeProbeCause([{ level: "error", message: "error creating thread: fs sandbox helper failed: bwrap: synthetic-private-key" }]);
+    expect(cause).toBe("process-sandbox");
+    expect(nativeProbeFailureReason({ ...probe("codex_hello_probe_failed"), cause })).toBe("cause-process-sandbox");
+    expect(nativeProbeCause([{ level: "error", message: "synthetic-private-key" }])).toBeUndefined();
+    expect(nativeProbeCause([{ level: "info", message: "bwrap" }])).toBeUndefined();
+  });
+  it.each([
+    ["state-database", "failed to start Codex provider: Codex initialize process exited before responding stderrTail=\"Error: failed to initialize sqlite state runtime under /private/home: unable to open database file\""],
+    ["codex-startup", "failed to start Codex provider: Codex initialize process exited before responding"],
+    ["session-open", "runnerd exited while waiting for session.open"],
+  ])("separates a failed session open into %s", (expected, message) => {
+    const text = `PRP command session.open failed: ${JSON.stringify({ result: { message } })}`;
+    expect(nativeProbeCause([{ level: "error", message: text }])).toBe(expected);
   });
 });
 describe("actual supported route and provider contracts", () => {

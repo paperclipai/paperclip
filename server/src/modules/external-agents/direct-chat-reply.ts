@@ -1,5 +1,24 @@
 import { z } from "zod";
 
+export const DIRECT_CHAT_TOOLS = new Set([
+  "get_task_context", "get_task_history", "paperclip_block", "paperclip_finish", "report_progress",
+]);
+
+export function splitDirectChatTools<T extends { operationId: string }>(tools: readonly T[], immediateIds: ReadonlySet<string>) {
+  const available = new Set(tools.map(tool => tool.operationId));
+  if ([...DIRECT_CHAT_TOOLS].some(id => !available.has(id))) return undefined;
+  const immediate = tools.filter(tool => immediateIds.has(tool.operationId));
+  const deferredToolIds = tools.filter(tool => !immediateIds.has(tool.operationId)).map(tool => tool.operationId);
+  return { tools: immediate, deferredToolIds };
+}
+
+export function previewDirectChatTools<T extends { operationId: string }>(
+  tools: readonly T[], immediateIds: ReadonlySet<string> = DIRECT_CHAT_TOOLS,
+) {
+  const preview = splitDirectChatTools(tools, immediateIds);
+  return preview?.deferredToolIds.length ? preview : undefined;
+}
+
 export const directChatReplyReportSchema = z.object({
   name: z.literal("paperclip_finish"),
   arguments: z.object({

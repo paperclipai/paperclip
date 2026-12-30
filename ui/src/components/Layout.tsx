@@ -558,6 +558,11 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     let tracking = false;
 
     const onTouchStart = (e: TouchEvent) => {
+      const target = e.target instanceof Element ? e.target : null;
+      if (target?.closest('[data-sortable-handle-id], [data-sidebar-edit="true"], [data-dragging="true"]')) {
+        tracking = false;
+        return;
+      }
       const t = e.touches[0];
       if (!t) return;
       startX = t.clientX;

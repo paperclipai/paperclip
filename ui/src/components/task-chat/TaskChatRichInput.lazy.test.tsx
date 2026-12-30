@@ -235,7 +235,7 @@ describe("TaskChatRichInput lazy MarkdownEditor mounting", () => {
       '[data-testid="question-text-answer-composer"] textarea',
     );
     expect(placeholderTextarea).not.toBeNull();
-    expect(placeholderTextarea?.placeholder).toBe("Add context for the agent…");
+    expect(placeholderTextarea?.placeholder).toBe("Write your answer");
 
     await act(async () => {
       placeholderTextarea!.focus();

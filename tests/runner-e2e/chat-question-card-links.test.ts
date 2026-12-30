@@ -14,6 +14,12 @@ it("collects the links the pending card renders", async () => {
   show('Open <a href="/COM/agents/new">/COM/agents/new</a>.');
   expect(await collect()).toEqual(["/COM/agents/new"]);
 });
+it("collects the target link of a confirmation card, which has no question prompt id", async () => {
+  const showConfirmation = (id: string) => { document.body.innerHTML = `<section data-testid="task-chat-composer-takeover"><div data-interaction-id="${id}"><p>Open the access settings.</p>
+    <a href="/COM/projects/p/configuration">Acquisition research access settings</a></div></section>`; };
+  showConfirmation("card"); expect(await collect()).toEqual(["/COM/projects/p/configuration"]);
+  showConfirmation("other"); expect(await collect()).toEqual([]);
+});
 it("does not count a path the card shows as plain text", async () => {
   show("Open /COM/agents/new.");
   expect(await collect()).toEqual([]);
@@ -30,8 +36,8 @@ it.each([
 const run = { id: "run", companyId: "company", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "source" } } as unknown as ChatRun;
 const card: QuestionCardInteraction = { id: "card", companyId: "company", issueId: "source", kind: "ask_user_questions", status: "pending", createdByAgentId: "ceo", createdByUserId: null, sourceRunId: "run" };
 const pending = (change: Partial<QuestionCardInteraction> = {}) => pendingLeadQuestionCards({ companyId: "company", sourceId: "source", leadId: "ceo", runs: [run], interactions: [{ ...card, ...change }] });
-it("takes only the lead's own pending question in this conversation", () => {
-  expect(pending()).toEqual(["card"]);
+it("takes only the lead's own pending card in this conversation", () => {
+  for (const kind of ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation"]) expect(pending({ kind }), kind).toEqual(["card"]);
   for (const change of [{ status: "answered" }, { createdByAgentId: "morgan" }, { createdByUserId: "person" }, { sourceRunId: "other" }, { issueId: "other" }, { companyId: "other" },
-    { kind: "request_confirmation" }, { dismissedAt: "2026-12-29T00:00:00Z" }]) expect(pending(change), JSON.stringify(change)).toEqual([]);
+    { kind: "suggest_tasks" }, { kind: undefined }, { kind: "request_confirmation", createdByAgentId: "morgan" }, { dismissedAt: "2026-12-29T00:00:00Z" }]) expect(pending(change), JSON.stringify(change)).toEqual([]);
 });

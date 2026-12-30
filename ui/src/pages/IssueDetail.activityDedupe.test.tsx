@@ -176,16 +176,11 @@ vi.mock("../context/DesignSandboxContext", () => ({
 }));
 
 const uiMode = vi.hoisted(() => ({
-  streamlined: false,
-  classic: true,
+  streamlined: true,
 }));
 
 vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
   useStreamlinedUiEnabled: () => ({ enabled: uiMode.streamlined, loaded: true }),
-}));
-
-vi.mock("../hooks/useClassicTaskInterfaceEnabled", () => ({
-  useClassicTaskInterfaceEnabled: () => ({ enabled: uiMode.classic, loaded: true }),
 }));
 
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
@@ -253,8 +248,7 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
   let originalFetch: typeof globalThis.fetch;
 
   beforeEach(() => {
-    uiMode.streamlined = false;
-    uiMode.classic = true;
+    uiMode.streamlined = true;
     resetIssueChatBootstrapsForTest();
     window.localStorage.clear();
     window.sessionStorage.clear();
@@ -474,110 +468,8 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
     expect(client.getQueryState(queryKeys.issues.activity(ISSUE_UUID))?.isInvalidated).toBe(true);
   });
 
-  it("fires full activity at most once across panels and caches sub-issue lists until WS invalidation", async () => {
-    const renderDetail = () => (
-      <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
-        <Routes>
-          <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
-        </Routes>
-      </Providers>
-    );
-
-    await act(async () => {
-      root.render(renderDetail());
-    });
-    await flushUi(12);
-
-    const activityTabButton = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="tab"]')).find(
-      (btn) => btn.textContent?.trim() === "Activity",
-    );
-    expect(activityTabButton).toBeTruthy();
-    await act(async () => {
-      activityTabButton!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
-      activityTabButton!.click();
-    });
-    await flushUi(8);
-    expect(activityTabButton!.getAttribute("data-state")).toBe("active");
-    await vi.waitFor(() => {
-      expect(container.textContent).toContain("Run ledger");
-      expect(container.textContent).toContain("made You responsible for the task");
-    });
-
-    const fullActivityRequests = () =>
-      requests.filter((r) => /^GET \/api\/issues\/[^/]+\/activity$/.test(r));
-    const descendantRequests = () =>
-      requests.filter((r) => r.includes(`descendantOf=${ISSUE_UUID}`));
-    const createdFromRequests = () =>
-      requests.filter((r) => r.includes(`createdFromIssueId=${ISSUE_UUID}`));
-    const siblingRequests = () =>
-      requests.filter((r) => r.includes(`parentId=${PARENT_UUID}`));
-
-    expect(fullActivityRequests()).toHaveLength(1);
-    expect(descendantRequests()).toHaveLength(1);
-    expect(siblingRequests()).toHaveLength(1);
-    expect(createdFromRequests()).toHaveLength(0);
-
-    await act(async () => {
-      await client.invalidateQueries({ queryKey: queryKeys.issues.activity(ISSUE_UUID) });
-    });
-    await flushUi(8);
-    expect(fullActivityRequests()).toHaveLength(2);
-
-    const countsBeforeRemount = {
-      activity: fullActivityRequests().length,
-      descendants: descendantRequests().length,
-      createdFrom: createdFromRequests().length,
-      siblings: siblingRequests().length,
-    };
-
-    await act(async () => {
-      root.unmount();
-    });
-    root = createRoot(container);
-    await act(async () => {
-      root.render(renderDetail());
-    });
-    await flushUi(10);
-
-    expect(fullActivityRequests()).toHaveLength(countsBeforeRemount.activity);
-    expect(descendantRequests()).toHaveLength(countsBeforeRemount.descendants);
-    expect(createdFromRequests()).toHaveLength(countsBeforeRemount.createdFrom);
-    expect(siblingRequests()).toHaveLength(countsBeforeRemount.siblings);
-
-    await act(async () => {
-      handleLiveEvent(
-        client,
-        COMPANY_ID,
-        `/ACME/issues/${ISSUE_KEY}`,
-        {
-          id: 1,
-          companyId: COMPANY_ID,
-          type: "activity.logged",
-          createdAt: "2026-08-01T10:06:00.000Z",
-          payload: {
-            actorType: "user",
-            actorId: "user-2",
-            action: "issue.updated",
-            entityType: "issue",
-            entityId: ISSUE_UUID,
-            details: { identifier: ISSUE_KEY },
-          },
-        },
-        () => null,
-        { cooldownHits: new Map(), suppressUntil: 0, observedRunOutcomes: new Set() },
-        { userId: "user-1", agentId: null },
-      );
-    });
-    await flushUi(8);
-
-    expect(fullActivityRequests().length).toBeGreaterThan(countsBeforeRemount.activity);
-    expect(descendantRequests().length).toBeGreaterThan(countsBeforeRemount.descendants);
-    expect(siblingRequests().length).toBeGreaterThan(countsBeforeRemount.siblings);
-  });
-
   it("caches created-from issue list across remounts and refreshes on WS invalidation", async () => {
     uiMode.streamlined = true;
-    uiMode.classic = false;
 
     const renderDetail = () => (
       <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>

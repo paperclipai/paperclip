@@ -9,7 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import multer from "multer";
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { inUuidArray } from "../database-id-filter.js";
 import { activityLog } from "@paperclipai/db";
 import type { StorageService } from "../storage/types.js";
 import {
@@ -43,7 +44,7 @@ import { normalizeProjectRepositoryUrl, resolveProjectRepositorySelection } from
 import { toolAccessService } from "../services/tool-access.js";
 import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
-import { agents, authUsers, companyMemberships, instanceUserRoles, issues, projectAccessMembers, projectContextItems, teamMembers, teams } from "@paperclipai/db";
+import { agents, authUsers, companyMemberships, instanceUserRoles, issues, projectAccessMembers, projectContextItems, projects, teamMembers, teams } from "@paperclipai/db";
 import {
   autoUnassignLowTrustAssignees,
   findPrivateSubtreeIssueIdsForProjects,
@@ -70,11 +71,11 @@ import {
   workspaceRuntimeControlTargetSchema,
 } from "@paperclipai/shared";
 import type { ProjectChatTask, ProjectChatTaskPage, WorkspaceRuntimeDesiredState, WorkspaceRuntimeServiceStateMap } from "@paperclipai/shared";
-import { issueReadSqlCondition } from "../services/authorization.js";
+import { issueReadSqlCondition, projectReadSqlCondition } from "../services/authorization.js";
 import { loadTaskGroups } from "../services/task-groups.js";
 import { getConversationByAgentRefWithReadState, withConversationReadState } from "../services/agent-chat-read-state.js";
 import { issueService } from "../services/issues.js";
-import { listProjectChatTimeline, postProjectChatMessage, type ProjectChatCursor } from "../services/project-chat.js";
+import { listProjectChatLinkedTaskIds, listProjectChatTimeline, postProjectChatMessage, type ProjectChatCursor } from "../services/project-chat.js";
 import { trackProjectCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { accessService, projectService, logActivity, teamService, workspaceOperationService } from "../services/index.js";
@@ -720,7 +721,11 @@ export function projectRoutes(db: Db, storage?: StorageService) {
       return;
     }
     const cursor = query.data.cursor ? parseProjectChatCursor(query.data.cursor) : null;
-    const readable = await issueReadSqlCondition(db, req.actor);
+    const [readable, readableProject, linkedTaskIds] = await Promise.all([
+      issueReadSqlCondition(db, req.actor),
+      projectReadSqlCondition(db, req.actor),
+      listProjectChatLinkedTaskIds(db, { companyId: project.companyId, projectId: project.id, actor: req.actor }),
+    ]);
     const limit = query.data.limit ?? 50;
     const trimmedSearch = query.data.q?.trim() ?? "";
     const escapedSearch = trimmedSearch.replace(/[\\%_]/g, "\\$&");
@@ -734,14 +739,19 @@ export function projectRoutes(db: Db, storage?: StorageService) {
         title: issues.title,
         status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
+        projectId: issues.projectId,
+        projectName: projects.name,
         createdAt: issues.createdAt,
         updatedAt: issues.updatedAt,
         updatedAtCursor: sql<string>`${issues.updatedAt}::text`,
       })
       .from(issues)
+      .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, issues.companyId), readableProject))
       .where(and(
         eq(issues.companyId, project.companyId),
-        eq(issues.projectId, project.id),
+        linkedTaskIds.length
+          ? or(eq(issues.projectId, project.id), inUuidArray(issues.id, linkedTaskIds))
+          : eq(issues.projectId, project.id),
         isNull(issues.conversationAgentId),
         isNull(issues.hiddenAt),
         readable,
@@ -769,6 +779,7 @@ export function projectRoutes(db: Db, storage?: StorageService) {
         title: row.title,
         status: row.status as ProjectChatTask["status"],
         assigneeAgentId: row.assigneeAgentId ?? null,
+        otherProjectName: row.projectId === project.id ? null : row.projectName ?? null,
         group: groups.get(row.issueId)?.group,
         groupReason: groups.get(row.issueId)?.reason,
         createdAt: row.createdAt.toISOString(),

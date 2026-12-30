@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
-import type { InstanceExperimentalSettings, InstanceGeneralSettings, Issue, IssueComment } from "@paperclipai/shared";
+import type { InstanceGeneralSettings, Issue, IssueComment } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
 import { getIssueRecentCommentsQueryOptions } from "./issue-comment-window-query";
 import {
@@ -485,8 +485,7 @@ export function prefetchIssueDetailForNavigation(
   issueRef: string,
   options?: { issue?: Issue | null; history?: boolean },
 ) {
-  const fullHistory = queryClient.getQueryData(["issues", "history-expanded", issueRef]) === true
-    || queryClient.getQueryData<InstanceExperimentalSettings>(queryKeys.instance.experimentalSettings)?.enableClassicTaskInterface === true;
+  const fullHistory = queryClient.getQueryData(["issues", "history-expanded", issueRef]) === true;
   if (fullHistory) {
     return Promise.all([
       prefetchIssueDetail(queryClient, issueRef, options),

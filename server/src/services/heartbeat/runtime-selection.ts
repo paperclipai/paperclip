@@ -52,6 +52,7 @@ import type { PluginTaskDescription } from "../environment-task-runtime.js";
 import { managedAgentProfileService } from "../managed-agent-profiles.js";
 import { remoteAgentProfileService } from "../remote-agent-profiles.js";
 import { authorizeCompanyMicrosoftFoundryConnection } from "../microsoft-foundry/index.js";
+import { authorizeCompanyAwsAgentCoreConnection } from "../aws-agentcore/index.js";
 import {
   buildNativeExecutionInput,
   buildNativeExecutionWithCheckpoint,
@@ -117,7 +118,12 @@ import { hasAttachedTaskRunner } from "../native-runtime/attached-task-runners.j
 import {
   hasCachedIdleWarmPluginTaskDescription,
   hasIdleWarmPluginTaskSession,
+  rememberVerifiedTerminalPriorNativeRun,
 } from "../native-runtime/native-session-executor.js";
+import {
+  tryFastCommitWarmNativeRuntimeSelectionDetailed,
+  type FusedWarmExecutionStartInput,
+} from "./runtime-selection-fast-commit.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -193,6 +199,19 @@ export interface HeartbeatRuntimeSelectionInput {
   /** Optional post-commit barrier (e.g. overlapped `run started` event write) awaited
    * alongside `runtime_selection.transaction` before returning. */
   afterRuntimeSelectionCommit?: () => Promise<void>;
+  /** Invoked immediately before `tryFastCommitWarmNativeRuntimeSelectionDetailed` after all provider discovery/selection reads have settled. */
+  onBeforeFastWarmCommit?: () => void;
+  /** Optional deferred `execution_start` fused atomically into `tryFastCommitWarmNativeRuntimeSelection`. */
+  deferredExecutionStart?: {
+    fusedInput: FusedWarmExecutionStartInput;
+    timeExecutionStart: <T>(work: () => Promise<T>) => Promise<T>;
+    onFusedCommit: (info: {
+      startedEventSeq: number;
+      committedAt: Date;
+      persistedContextSnapshot: Record<string, unknown>;
+    }) => Promise<void>;
+    ensureFallbackStarted: () => Promise<boolean>;
+  };
   /** Optional read-only queries pre-started in parallel with `execution_start`. */
   prestartedReads?: {
     previousNativeRunPromise?: Promise<Awaited<ReturnType<typeof findNativeSessionResumeRun>>>;
@@ -571,6 +590,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     (runtimeSelectionCommitBarrier ??= beforeRuntimeSelectionCommit
       ? beforeRuntimeSelectionCommit()
       : Promise.resolve());
+  let deferredStartSettled = !input.deferredExecutionStart;
+  const ensureExecutionStartedForFallback = async (): Promise<boolean> => {
+    if (deferredStartSettled || !input.deferredExecutionStart) return true;
+    deferredStartSettled = true;
+    return input.deferredExecutionStart.ensureFallbackStarted();
+  };
+  try {
   const { issueRef, issueContext, context, executionContinuation, safeWakeComments, safeWakeCommentContext,
     paperclipWakePayload, acceptedPlanContinuationWake } = input.task;
   const { persistedNativeExecutionInput, persistedRunnerProfile, taskResumeSessionId, isFailedChatRunRetry, getFreshSessionHandoff } = input.session;
@@ -610,12 +636,15 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       && nativeRuntimeResolution.profile.backend !== "cursor_cloud_api"
       && nativeRuntimeResolution.profile.backend !== "claude_managed_agents_api"
       && nativeRuntimeResolution.profile.backend !== "aws_agentcore_harness_api"
+      && nativeRuntimeResolution.profile.backend !== "aws_agentcore_runtime_api"
       && nativeRuntimeResolution.profile.backend !== "azure_foundry_agent_api") {
       assertPaperclipRunnerBinaryConfiguration();
     }
     const nativeExecutionWorkspaceId =
       persistedNativeExecutionInput?.provider.kind === "cursor_cloud" ||
-      persistedNativeExecutionInput?.provider.kind === "azure_foundry"
+      persistedNativeExecutionInput?.provider.kind === "azure_foundry" ||
+      (persistedNativeExecutionInput?.provider.kind === "aws_agentcore" &&
+        "awsAgentCoreRuntimeProfile" in persistedNativeExecutionInput.provider)
         // Older API-placed runs keep their admitted binding identity. Their task
         // files and Computer are not part of the recovered API controller.
         ? persistedNativeExecutionInput.binding.executionWorkspaceId
@@ -758,6 +787,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         };
       }
       await awaitRuntimeSelectionCommitBarrier();
+      if (!(await ensureExecutionStartedForFallback())) {
+        return {
+          contract: null as never,
+          prefetchedCandidate: null,
+        };
+      }
       return {
         contract: await measureRunPhase("runtime_selection.contract_ensure", () =>
           ensureNativeCompletionContract(completionContractInput),
@@ -971,6 +1006,20 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             })),
           )
         : Promise.resolve(null),
+      nativeRuntimeResolution.profile.backend === "aws_agentcore_runtime_api"
+        ? measureRunPhase("runtime_selection.profile", () =>
+            authorizeCompanyAwsAgentCoreConnection(db, {
+              companyId: agent.companyId,
+              connectionId: readNonEmptyString(runnerAdapterConfig.connectionId) ?? "",
+              userId: run.responsibleUserId ?? null,
+              agentId: agent.id,
+              allowSystemSharedWithoutUser: !run.responsibleUserId,
+            }).then((authorized) => ({
+              id: authorized.connectionId,
+              region: authorized.config.region,
+            })),
+          )
+        : Promise.resolve(null),
       agent.adapterType === "paperclip_runner"
         ? input.prestartedReads?.hasSwarmRequestPromise ??
           measureRunPhase("runtime_selection.antigravity_swarm", () =>
@@ -1079,6 +1128,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     let completionContract = completionContractResult.value.contract;
     let prefetchedContractCandidate = completionContractResult.value.prefetchedCandidate;
     const { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId, previousNativeRun } = resumeStateResult.value;
+    if (previousNativeRun) {
+      rememberVerifiedTerminalPriorNativeRun(previousNativeRun);
+    }
     if (portable) pluginTaskDescription = portable.description;
     nativeRunnerInstanceId =
       previousNativeRun?.runnerInstanceId &&
@@ -1165,7 +1217,28 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           stored: recoveryProfile,
         });
       }
-      if (nativeExecution.provider.kind === "aws_agentcore") {
+      if (
+        nativeExecution.provider.kind === "aws_agentcore" &&
+        "awsAgentCoreRuntimeProfile" in nativeExecution.provider
+      ) {
+        const recoveryConnectionId = nativeExecution.provider.awsAgentCoreRuntimeProfile.connectionId;
+        const recoveryRegion = nativeExecution.provider.awsAgentCoreRuntimeProfile.region;
+        const recoveryConnection = await measureRunPhase("runtime_selection.profile", () =>
+          authorizeCompanyAwsAgentCoreConnection(db, {
+            companyId: agent.companyId,
+            connectionId: recoveryConnectionId,
+            userId: run.responsibleUserId ?? null,
+            agentId: agent.id,
+            allowSystemSharedWithoutUser: !run.responsibleUserId,
+          }),
+        );
+        if (recoveryConnection.config.region !== recoveryRegion) {
+          throw new PaperclipRunnerProviderProfileError(
+            "paperclip_runner_aws_agentcore_recovery_region_mismatch",
+            "The persisted AWS AgentCore region no longer matches the company connection.",
+          );
+        }
+      } else if (nativeExecution.provider.kind === "aws_agentcore") {
         const recoveryProfileId = nativeExecution.provider.agentCoreProfile.profileId;
         const recoveryProfile = await measureRunPhase("runtime_selection.profile", () => remoteAgentProfileService(
           db,
@@ -1209,6 +1282,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         museBindingResult,
         dotBindingResult,
         azureFoundryConnectionResult,
+        awsAgentCoreConnectionResult,
         hasSwarmRequestResult,
       ] = readOnlyInputsResult.value!;
       const [
@@ -1223,6 +1297,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const museBinding = unwrapSettled(museBindingResult);
       const dotBinding = unwrapSettled(dotBindingResult);
       const azureFoundryConnection = unwrapSettled(azureFoundryConnectionResult);
+      const awsAgentCoreConnection = unwrapSettled(awsAgentCoreConnectionResult);
       const nativeRuntimeContext = unwrapSettled(nativeRuntimeContextResult);
       const workspaceMigration = unwrapSettled(workspaceMigrationResult);
       const hasSwarmRequest = unwrapSettled(hasSwarmRequestResult);
@@ -1291,7 +1366,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const requestedNativeProvider = resolvePaperclipRunnerNativeProviderInput({
         companyId: agent.companyId,
         backend: nativeRuntimeResolution.profile.backend,
-        adapterConfig: nativeProviderConfig, managedProfile, agentCoreProfile, dotBinding, museBinding, azureFoundryConnection,
+        adapterConfig: nativeProviderConfig, managedProfile, agentCoreProfile, dotBinding, museBinding, azureFoundryConnection, awsAgentCoreConnection,
       });
       const codexCliVersion = agent.adapterType === "paperclip_runner" && requestedNativeProvider.provider === "codex"
         ? precomputedCodexModel && requestedNativeProvider.model === precomputedCodexModel.model
@@ -1307,10 +1382,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         ? resolvePaperclipRunnerNativeProviderInput({
             companyId: agent.companyId,
             backend: nativeRuntimeResolution.profile.backend,
-            adapterConfig: nativeProviderConfig, codexCliVersion, managedProfile, agentCoreProfile, dotBinding, museBinding, azureFoundryConnection,
+            adapterConfig: nativeProviderConfig, codexCliVersion, managedProfile, agentCoreProfile, dotBinding, museBinding, azureFoundryConnection, awsAgentCoreConnection,
           }) : requestedNativeProvider;
       if (nativeProvider.model !== requestedNativeProvider.model) {
         await awaitRuntimeSelectionCommitBarrier();
+        if (!(await ensureExecutionStartedForFallback())) {
+          return { selected: false };
+        }
         await postNativeModelFallbackWarning({
           issuesSvc, onEvent: onAdapterEvent, issueId: issueRef.id, runId: run.id,
           requestedModel: requestedNativeProvider.model, effectiveModel: nativeProvider.model,
@@ -1339,7 +1417,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                 ["codex", "opencode", "acpx"].includes(nativeProvider.provider)
                   ? worktreeGuidance(persistedExecutionWorkspace)
                   : null,
-                !["openai_dot_mcp", "grok_bot_mcp", "claude_duet_mcp", "muse_external", "cursor_cloud_api", "azure_foundry_agent_api"].includes(nativeRuntimeResolution.profile.backend) && projectRepositoryPaths.length > 0
+                !["openai_dot_mcp", "grok_bot_mcp", "claude_duet_mcp", "muse_external", "cursor_cloud_api", "azure_foundry_agent_api", "aws_agentcore_runtime_api"].includes(nativeRuntimeResolution.profile.backend) && projectRepositoryPaths.length > 0
                   ? `## Project repositories\nThe task workspace also contains these editable Git repositories:\n${projectRepositoryPaths.map((repo) => `- ${repo}`).join("\n")}`
                   : null,
                 nativeProvider.provider === "claude_duet" ? null : configuredSecretGuidance(input.config.configuredSecretNames ?? []),
@@ -1544,6 +1622,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       skipPreBindDbCheckOnFullCacheHit:
         !persistedNativeExecutionInput && persistedRunnerProfile.nativeRuntimeSkillPreservation == null,
     }));
+    if (nativeExecution && !runOptions.nativeRestartRecovery && usesLiveApps(nativeExecution)) {
+      prefetchLiveAppsForRun(run.id, db, nativeExecution);
+    }
     await beforeNativeRuntimeSelection?.(run.id);
     let ownershipHeld = false;
     const runSelectionTx = () =>
@@ -1703,7 +1784,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                   ...nativeRuntimeResolution.profile,
                   ...lockedProfile,
                   ...(runtimeSkillPreservation ? { nativeRuntimeSkillPreservation: runtimeSkillPreservation } : {}),
-                  ...(nativeExecution?.provider.kind === "cursor_cloud" || nativeExecution?.provider.kind === "azure_foundry" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
+                  ...(nativeExecution?.provider.kind === "cursor_cloud" ||
+                  nativeExecution?.provider.kind === "azure_foundry" ||
+                  (nativeExecution?.provider.kind === "aws_agentcore" &&
+                    "awsAgentCoreRuntimeProfile" in nativeExecution.provider)
+                    ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) }
+                    : {}),
                   nativePreparationFencingVersion: !lockedRun.runnerInstanceId && !lockedRun.nativeSessionId
                     ? NATIVE_PREPARATION_FENCING_VERSION
                     : lockedProfile.nativePreparationFencingVersion,
@@ -1837,6 +1923,108 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     let nativeSelected: boolean;
     for (let fallbackAttempt = 0; ; fallbackAttempt += 1) {
       try {
+        const canTryFastWarmCommit =
+          fallbackAttempt === 0 &&
+          Boolean(previousNativeRun) &&
+          !beforeNativeRuntimeSelection &&
+          !persistedNativeExecutionInput &&
+          !runOptions.nativeRestartRecovery &&
+          !runOptions.nativeLeaseOwner &&
+          prefetchedContractCandidate !== null &&
+          (prefetchedContractCandidate.expectedLatestId === null) ===
+            (prefetchedContractCandidate.expectedLatestRevision === null) &&
+          stagedRuntimeSkills === null &&
+          nativeExecution !== null &&
+          "session" in (db as object) &&
+          typeof (db as { execute?: unknown }).execute === "function";
+        if (canTryFastWarmCommit && previousNativeRun && prefetchedContractCandidate && nativeExecution) {
+          const fastNativeExecution = nativeExecution;
+          const fastPrefetchedCandidate = prefetchedContractCandidate;
+          const fastPreviousRun = previousNativeRun;
+          const promptKey = String(parseObject(parseObject(fastNativeExecution).task).prompt ?? "");
+          const deliveredEntry = deliveredContinuationByPrompt.get(promptKey);
+          const fusingStart =
+            !deferredStartSettled && input.deferredExecutionStart
+              ? input.deferredExecutionStart
+              : null;
+          input.onBeforeFastWarmCommit?.();
+          const runFastCommit = () =>
+            tryFastCommitWarmNativeRuntimeSelectionDetailed(db, {
+              companyId: agent.companyId,
+              agentId: agent.id,
+              issueId: issueRef.id,
+              runId: run.id,
+              nativeSessionId,
+              nativeRunnerInstanceId: nativeRunnerInstanceId!,
+              nativeExecution: fastNativeExecution,
+              nativeRuntimeResolution: {
+                resolverVersion: nativeRuntimeResolution.resolverVersion,
+                reason: nativeRuntimeResolution.reason,
+                profile: nativeRuntimeResolution.profile,
+              },
+              prefetchedContractCandidate: fastPrefetchedCandidate,
+              completionContractId: completionContract.row.id,
+              completionContractSha256: completionContract.row.canonicalSha256,
+              previousNativeRun: {
+                id: fastPreviousRun.id,
+                nativeSessionId: fastPreviousRun.nativeSessionId,
+                runnerInstanceId: fastPreviousRun.runnerInstanceId,
+                processPid: fastPreviousRun.processPid,
+                processGroupId: fastPreviousRun.processGroupId,
+                processStartedAt: fastPreviousRun.processStartedAt,
+                processHostHash: fastPreviousRun.processHostHash,
+              },
+              executionPlacement:
+                fastNativeExecution.provider.kind === "cursor_cloud" ||
+                fastNativeExecution.provider.kind === "azure_foundry"
+                  ? resolveProviderApiPlacement({ agent, run })
+                  : undefined,
+              providerTraceRequested: Boolean(providerTraceRequested),
+              providerTraceId: providerTraceCapture?.metadata.id ?? null,
+              nativeGrokChatNoteStart:
+                grokChatNoteStartByPrompt.size > 0
+                  ? grokChatNoteStartByPrompt.get(fastNativeExecution.task.prompt)
+                  : undefined,
+              deliveredContinuationMessages: deliveredEntry?.delivered ?? {},
+              bootstrapDeliveredContinuationMessages: deliveredEntry?.bootstrap ?? {},
+              toolRefreshOnResume: toolRefreshOnResume === true,
+              providerResourceDisposition: providerResourceDispositionForRun,
+              nativeToolContractFingerprint: nativeToolContractFingerprintForTarget(
+                executionTarget?.kind ?? "local",
+                fastNativeExecution.provider.kind,
+                {
+                  codeModeEnabled: input.config.codeModeEnabled === true,
+                  interactiveDecisionViewsEnabled: input.config.interactiveDecisionViewsEnabled === true,
+                  installableRoutinesEnabled: input.config.installableRoutinesEnabled === true,
+                  liveApps: usesLiveApps(fastNativeExecution),
+                },
+              ),
+              nativeResumeCheckpoint: nativeResumeCheckpoint
+                ? (nativeResumeCheckpoint as unknown as Record<string, unknown>)
+                : null,
+              ...(fusingStart ? { fusedExecutionStart: fusingStart.fusedInput } : {}),
+            });
+          const fastResult = fusingStart
+            ? await fusingStart.timeExecutionStart(runFastCommit)
+            : await runFastCommit();
+          if (fastResult.committed) {
+            if (fusingStart) {
+              deferredStartSettled = true;
+              await fusingStart.onFusedCommit({
+                startedEventSeq: fastResult.startedEventSeq ?? 1,
+                committedAt: fastResult.committedAt,
+                persistedContextSnapshot:
+                  fastResult.persistedContextSnapshot ??
+                  fusingStart.fusedInput.getContextSnapshot(),
+              });
+            }
+            nativeSelected = true;
+            break;
+          }
+        }
+        if (!(await ensureExecutionStartedForFallback())) {
+          return { selected: false };
+        }
         nativeSelected = await runSelectionTx();
         break;
       } catch (err) {
@@ -1897,8 +2085,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       });
     }
     stopControllerLease();
-    if (nativeExecution?.provider.kind !== "cursor_cloud" && nativeExecution?.provider.kind !== "azure_foundry" && !activeEnvironmentLease) throw new Error("native_environment_lease_unavailable");
-    nativeWorkspaceSync = nativeExecution?.provider.kind === "cursor_cloud" || nativeExecution?.provider.kind === "azure_foundry" || readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata) ? null
+    const isProviderApiExecution =
+      nativeExecution?.provider.kind === "cursor_cloud" ||
+      nativeExecution?.provider.kind === "azure_foundry" ||
+      (nativeExecution?.provider.kind === "aws_agentcore" &&
+        "awsAgentCoreRuntimeProfile" in nativeExecution.provider);
+    if (!isProviderApiExecution && !activeEnvironmentLease) throw new Error("native_environment_lease_unavailable");
+    nativeWorkspaceSync = isProviderApiExecution || readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata) ? null
       : await measureRunPhase("runtime_selection.workspace_sync", () => prepareNativeWorkspaceSync({
       db,
       runId: run.id,
@@ -1937,6 +2130,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       onProviderResourceDisposition(providerResourceDispositionForRun);
     }
     await awaitRuntimeSelectionCommitBarrier();
+    if (!(await ensureExecutionStartedForFallback())) {
+      return { selected: false };
+    }
     await measureRunPhase("runtime_selection.run_write", () => db
       .update(heartbeatRuns)
       .set({
@@ -1967,4 +2163,16 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     prefetchLiveAppsForRun(run.id, db, nativeExecution);
   }
   return { selected: true, nativeExecution, nativeRunnerInstanceId, brandNewNativeSession, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync };
+  } catch (selectionErr) {
+    if (!deferredStartSettled && input.deferredExecutionStart) {
+      deferredStartSettled = true;
+      const started = await input.deferredExecutionStart
+        .ensureFallbackStarted()
+        .catch(() => true);
+      if (!started) {
+        return { selected: false };
+      }
+    }
+    throw selectionErr;
+  }
 }

@@ -593,38 +593,29 @@ export async function filterActorReadableAssetIds(
   const issueIdList = [...distinctIssueIds];
   const projectIdList = [...distinctProjectIds];
   const boundDbIdList = [...distinctBoundDbIds];
+  const readResources = [
+    ...issueIdList.map((issueId) => ({
+      type: "issue" as const,
+      companyId,
+      issueId,
+    })),
+    ...projectIdList.map((projectId) => ({
+      type: "project" as const,
+      companyId,
+      projectId,
+    })),
+  ];
 
-  const [runDecisions, issueDecisions, projectDecisions, recordActor, permRows] = await Promise.all([
+  const [runDecisions, readDecisions, recordActor, permRows] = await Promise.all([
     Promise.all(
       runEntries.map(async ([runId, run]) => [
         runId,
         await canActorReadHeartbeatRun(db, access, actor, run),
       ] as const),
     ),
-    Promise.all(
-      issueIdList.map(async (issueId) => [
-        issueId,
-        (
-          await access.decide({
-            actor,
-            action: "issue:read",
-            resource: { type: "issue", companyId, issueId },
-          })
-        ).allowed,
-      ] as const),
-    ),
-    Promise.all(
-      projectIdList.map(async (projectId) => [
-        projectId,
-        (
-          await access.decide({
-            actor,
-            action: "project:read",
-            resource: { type: "project", companyId, projectId },
-          })
-        ).allowed,
-      ] as const),
-    ),
+    readResources.length > 0
+      ? access.decideReads(actor, readResources)
+      : Promise.resolve([]),
     anyNeedsRecordCheck
       ? resolveRecordServiceActorFromAuthorizationActor(db, actor, companyId)
       : Promise.resolve(null),
@@ -642,8 +633,17 @@ export async function filterActorReadableAssetIds(
   ]);
 
   const allowedRuns = new Map<string, boolean>(runDecisions);
-  const allowedIssues = new Map<string, boolean>(issueDecisions);
-  const allowedProjects = new Map<string, boolean>(projectDecisions);
+  const allowedIssues = new Map<string, boolean>();
+  for (let i = 0; i < issueIdList.length; i += 1) {
+    allowedIssues.set(issueIdList[i]!, Boolean(readDecisions[i]?.allowed));
+  }
+  const allowedProjects = new Map<string, boolean>();
+  for (let i = 0; i < projectIdList.length; i += 1) {
+    allowedProjects.set(
+      projectIdList[i]!,
+      Boolean(readDecisions[issueIdList.length + i]?.allowed),
+    );
+  }
 
   let agentLowTrustAllowed = true;
   if (anyNeedsRecordCheck && actor.type === "agent" && recordActor) {

@@ -862,7 +862,7 @@ function TaskSidePanelForScope({
         icon: <ListChecks />,
         alreadyOpen: controller.tabs.some((tab) => tab.id === "agent-tasks"),
       },
-      { id: "artifacts", label: "Artifacts", description: "Files this agent produced", icon: <Box />, alreadyOpen: controller.tabs.some((tab) => tab.id === "artifacts") },
+      { id: "artifacts", label: "Artifacts", description: projectId ? "Files in this project" : "Files this agent produced", icon: <Box />, alreadyOpen: controller.tabs.some((tab) => tab.id === "artifacts") },
       { id: "properties", label: "Properties", icon: <SlidersHorizontal />, alreadyOpen: controller.tabs.some((tab) => tab.id === "properties") },
     ] : [
       { id: "properties", label: "Properties", icon: <SlidersHorizontal />, alreadyOpen: controller.tabs.some((tab) => tab.id === "properties") },
@@ -920,7 +920,7 @@ function TaskSidePanelForScope({
       });
     }
     return sections;
-  }, [pluginPanels, browsersQuery.data, conversationAgentId, taskCount, taskLabel, tasksTab, controller.tabs, documents, fileTabsEnabled, planDocument, recentFilesQuery.data, recentFilesView.kind, recentFilesQuery.isLoading, subtasksAvailable]);
+  }, [pluginPanels, browsersQuery.data, conversationAgentId, projectId, taskCount, taskLabel, tasksTab, controller.tabs, documents, fileTabsEnabled, planDocument, recentFilesQuery.data, recentFilesView.kind, recentFilesQuery.isLoading, subtasksAvailable]);
 
   function selectLauncherItem(item: SidePanelLauncherItem) {
     markInteracted();
@@ -1109,7 +1109,7 @@ function TaskSidePanelForScope({
         <section aria-label="Conversation documents">
           <TaskGeneralDocuments issue={issue} documentEditor={documentEditor ?? {}} />
         </section>
-        <AgentArtifactsPanel companyId={issue.companyId} agentId={conversationAgentId} />
+        <AgentArtifactsPanel companyId={issue.companyId} agentId={conversationAgentId} projectId={projectId} />
       </div>
     );
   } else if (activeTab.payload.kind === "artifacts") {

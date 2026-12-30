@@ -32,6 +32,8 @@ import { assertTaskWorkspaceExecutionAccess } from "../task-workspace-access.js"
 import { preparePluginWorkspace, type WorkspaceWorkers } from "../plugin-workspaces.js";
 import { hasAttachedTaskRunner } from "../native-runtime/attached-task-runners.js";
 import { findUnreleasedIdleWarmSessionForWorkspace } from "../native-runtime/native-session-executor.js";
+import { isFastRotatedControllerFencedLease } from "../environments.js";
+import { LEGACY_CONTROLLER_RENEW_MS, legacyControllerBootId } from "../legacy-controller-lease.js";
 import { readWorkspaceProviderBinding } from "@paperclipai/shared";
 import { nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
 import { readGitCacheRestoration } from "../git-workspace-restoration.js";
@@ -178,6 +180,8 @@ export interface HeartbeatWorkspacePreparationInput {
     preverifiedAccessPromise?: Promise<
       import("../environment-run-orchestrator.js").VerifiedEnvironmentAccessProof | null
     > | null;
+    /** Optional Wave-2 preloaded active/retained/pending_cleanup plugin lease rows for fast rotation before `environmentResumeLease`. */
+    preloadedPluginLeaseRows?: import("../environment-runtime.js").PreloadedPluginTaskLeaseCandidates;
   };
   config: {
     mergedConfig: Record<string, unknown>;
@@ -208,6 +212,8 @@ export interface HeartbeatWorkspacePreparationInput {
   controllerLease: Pick<ReturnType<typeof watchLegacyControllerLease>, "assertOwned">;
   nativeRunnerPreparationSpans: NativeRunHistoricalSpan[];
   onBeforeEnvironmentAcquire?: (input: { runId: string; environmentAcquireStartedAtMs: number }) => void;
+  /** Optional sidecar work overlapped with attached warm plugin `environmentResumeLease` RPC. */
+  onWarmAttachedResumeRpc?: () => Promise<void>;
   /** Optional ledgerScope folded into the Wave 3 heartbeat_runs write to avoid a separate persistLedgerScope RTT. */
   pendingLedgerScope?: Record<string, unknown> | null;
   /** Optional missing responsibleUserId to persist onto issues in parallel with Wave 3 writes. */
@@ -742,6 +748,7 @@ async function prepareHeartbeatWorkspaceLocked(
             workspaceHints: [], warnings: remoteSourceState.value.warnings ?? [], baseCwdFallback: false,
             materializationFailures: [], additionalWorkspaces: [],
             referencedProjectFailures: remoteSourceState.value.referencedProjectFailures ?? [],
+            ...(sourceState.unusedSavedFolder ? { unusedSavedFolder: sourceState.unusedSavedFolder } : {}),
           };
         }
       }
@@ -750,11 +757,13 @@ async function prepareHeartbeatWorkspaceLocked(
         // External providers receive workspace.access=none and cwd=null.
         const controllerDir = providerApiPlacement?.provider === "azure_foundry"
           ? "azure-foundry-controllers"
-          : providerApiPlacement
-            ? "cursor-cloud-controllers"
-            : (persistedNativeExecutionInput?.provider.kind ?? mergedConfig.provider) === "muse"
-              ? "muse-controllers"
-              : "dot-controllers";
+          : providerApiPlacement?.provider === "aws_agentcore"
+            ? "aws-agentcore-controllers"
+            : providerApiPlacement
+              ? "cursor-cloud-controllers"
+              : (persistedNativeExecutionInput?.provider.kind ?? mergedConfig.provider) === "muse"
+                ? "muse-controllers"
+                : "dot-controllers";
         const cwd = path.resolve(resolvePaperclipInstanceRoot(), "runtime", "paperclip-runner", controllerDir, agent.companyId, ...(providerApiPlacement ? [agent.id, issueId ?? run.id] : [run.id]));
         await fs.mkdir(cwd, { recursive: true, mode: 0o700 });
         return { cwd, source: "agent_home" as const, projectId: null, workspaceId: null, repoUrl: null, repoRef: null,
@@ -1054,6 +1063,12 @@ async function prepareHeartbeatWorkspaceLocked(
     ...(verifiedAccessProof ? { verifiedAccessProof } : {}),
     censorUsernameInLogs: resolvedInstanceSettings.general.censorUsernameInLogs,
     ...(input.deferEnvironmentActivityLogToRunSettlement ? { deferActivityLog: true } : {}),
+    ...(input.onWarmAttachedResumeRpc
+      ? { onWarmAttachedResumeRpc: input.onWarmAttachedResumeRpc }
+      : {}),
+    ...(input.environment.preloadedPluginLeaseRows
+      ? { preloadedPluginLeaseRows: input.environment.preloadedPluginLeaseRows }
+      : {}),
     ...(priorVerificationLease && persistedExecutionWorkspace && persistedExecutionWorkspace.id !== refusedWorkspaceId
       ? { replacementWorkspaceCreation: persistedExecutionWorkspace.id } : {}),
     executionWorkspaceSettings: environmentExecutionWorkspaceSettings,
@@ -2312,7 +2327,35 @@ async function prepareHeartbeatWorkspaceLocked(
     ReturnType<typeof envOrchestrator.acquireForRun>
   > | undefined;
   try {
-    await controllerLease.assertOwned();
+    const attachedWarmCandidate =
+      agent.adapterType === "paperclip_runner" &&
+      selectedEnvironmentForConfig?.driver === "plugin" &&
+      !workspaceAcquisition &&
+      !runOptions.nativeRestartRecovery &&
+      !runOptions.nativeLeaseOwner &&
+      issueId
+        ? findUnreleasedIdleWarmSessionForWorkspace({
+            companyId: agent.companyId,
+            agentId: agent.id,
+            issueId,
+            executionWorkspaceId: persistedExecutionWorkspace?.id ?? null,
+            environmentId: selectedEnvironmentForConfig.id,
+          })
+        : null;
+    const canRelyOnFastRotateControllerFence = Boolean(
+      attachedWarmCandidate?.pluginTaskId &&
+        hasAttachedTaskRunner(attachedWarmCandidate.pluginTaskId) &&
+        (run.runtimeMode === "native" ||
+          !run.controllerBootId ||
+          (run.controllerBootId === legacyControllerBootId &&
+            (run.controllerLeaseExpiresAt?.getTime() ?? 0) - Date.now() >
+              2 * LEGACY_CONTROLLER_RENEW_MS)),
+    );
+    if (!canRelyOnFastRotateControllerFence) {
+      await controllerLease.assertOwned();
+    } else {
+      input.signal?.throwIfAborted();
+    }
     const remoteRecovery = runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
       ? runOptions.nativeRestartRecovery : null;
     const sandboxRecovery = remoteRecovery && remoteRecovery.remote.kind !== "plugin_task" ? remoteRecovery.remote : null;
@@ -2376,6 +2419,9 @@ async function prepareHeartbeatWorkspaceLocked(
           verifiedAccessProof,
         ),
         deferActivityLog: true,
+        ...(canRelyOnFastRotateControllerFence
+          ? { onBeforeSlowAcquire: () => controllerLease.assertOwned() }
+          : {}),
         ...(pluginRecovery ? { reattachRemoteLease: pluginRecovery } : sandboxRecovery && (recoveryWorkspace || remoteRecoveryLocation) ? { reattachRemoteLease: {
           leaseId: (remoteRecoveryLocation ?? recoveryWorkspace)!.leaseId,
           providerLeaseId: sandboxRecovery.providerLeaseId,
@@ -2383,7 +2429,9 @@ async function prepareHeartbeatWorkspaceLocked(
         } } : {}),
       });
     });
-    await controllerLease.assertOwned();
+    if (!isFastRotatedControllerFencedLease(acquiredEnvironment.lease)) {
+      await controllerLease.assertOwned();
+    }
     input.signal?.throwIfAborted();
     if (!deferredCleanReuseWritesSettled && !canDeferCleanReuseWritesToRunSettlement) {
       await settlePreAcquireWorkspaceWrites();

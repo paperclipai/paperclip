@@ -215,7 +215,7 @@ export async function excludeIdleSlackReviewIssues(
           and ${chatConversations.issueId} is not null
           and ${chatConversations.issueId} = any(${sql.param(candidateIds)}::uuid[])
           and ${chatConversations.state} = 'waiting'
-          and ${chatEndpoints.provider} IN ('slack', 'speko', 'microsoft-teams')
+          and ${chatEndpoints.provider} IN ('slack', 'speko', 'microsoft-teams', 'discord')
           and ${chatEndpoints.status} IN ('active', 'verifying')
       )
       select ${issues.id} as "id"
@@ -349,7 +349,7 @@ const CANONICAL_LOWER_UUID_SQL_REGEX =
   "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
 const SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD = 16;
 const SHARED_CANDIDATE_WAKE_PROBE_LIMIT = 64;
-const SHARED_ACTIVE_WAKE_KEY_LIMIT = 128;
+const SHARED_ACTIVE_WAKE_KEY_LIMIT = 32;
 const CANONICAL_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -609,16 +609,31 @@ export async function loadSharedAttentionLivenessFacts(
         where ${heartbeatRuns.companyId} = ${companyId}
           and ${heartbeatRuns.status} IN ('queued', 'running')
       ),
-      _shared_active_issue_wake_bounds as materialized (
-        select count(*)::int as sample_count
+      _shared_active_null_wake_count as materialized (
+        select count(*)::int as null_count
         from (
           select 1
           from ${agentWakeupRequests}
           where ${agentWakeupRequests.companyId} = ${companyId}
             and ${activeWakeupRequestStatusCondition()}
-            and (${agentWakeupRequests.payload} ->> 'issueId') is not null
-          limit ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD + 1))}
-        ) _active_wake_probe
+            and (${agentWakeupRequests.payload} ->> 'issueId') is null
+          order by ${agentWakeupRequests.companyId}, ${agentWakeupRequests.status}
+        ) _active_null_wake_probe
+      ),
+      _shared_active_issue_wake_bounds as materialized (
+        select greatest(
+          (
+            select count(*)::int
+            from (
+              select 1
+              from ${agentWakeupRequests}
+              where ${agentWakeupRequests.companyId} = ${companyId}
+                and ${activeWakeupRequestStatusCondition()}
+              limit (${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD + 1))} + (select null_count from _shared_active_null_wake_count))
+            ) _active_wake_probe
+          ) - (select null_count from _shared_active_null_wake_count),
+          0
+        )::int as sample_count
       ),
       _shared_candidate_wake_probe as materialized (
         select candidate."issueId"
@@ -804,6 +819,7 @@ export async function loadSharedAttentionLivenessFacts(
         where ${agentWakeupRequests.companyId} = ${companyId}
           and ${activeWakeupRequestStatusCondition()}
           and (${agentWakeupRequests.payload} ->> 'recoveryActionId') is not null
+        order by (${agentWakeupRequests.payload} ->> 'recoveryActionId') asc
       ),
       _shared_active_wakes as materialized (
         select distinct on (w."id")
@@ -906,6 +922,30 @@ export async function loadSharedAttentionLivenessFacts(
           left join _shared_active_recovery_wakes rec
             on rec."id" = matched."id"
           where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
+            and (select count(*) from _shared_candidate_wake_issue_ids) <= ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
+          union all
+          select
+            ${agentWakeupRequests.id} as "id",
+            ${agentWakeupRequests.companyId} as "companyId",
+            ${agentWakeupRequests.payload} ->> 'issueId' as "issueId",
+            ${agentWakeupRequests.payload} ->> 'issueId' as "payloadIssueId",
+            rec."recoveryActionId" as "recoveryActionId",
+            ${agentWakeupRequests.agentId} as "agentId",
+            ${agentWakeupRequests.status} as "status",
+            ${agentWakeupRequests.reason} as "reason",
+            ${agentWakeupRequests.idempotencyKey} as "idempotencyKey",
+            ${agentWakeupRequests.runId} as "runId",
+            ${agentWakeupRequests.requestedAt} as "createdAt"
+          from ${agentWakeupRequests}
+          left join _shared_active_recovery_wakes rec
+            on rec."id" = ${agentWakeupRequests.id}
+          where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
+            and (select count(*) from _shared_candidate_wake_issue_ids) > ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
+            and ${agentWakeupRequests.companyId} = ${companyId}
+            and ${activeWakeupRequestStatusCondition()}
+            and (${agentWakeupRequests.payload} ->> 'issueId') = any(
+              array(select "issueId" from _shared_candidate_wake_issue_ids)
+            )
           union all
           select
             rec."id",
