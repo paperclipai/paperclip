@@ -4,6 +4,9 @@ import { explicitlyRequestsFileOutput, explicitlyRequestsTaskDocumentOutput } fr
 describe("explicit file output requirements", () => {
   it.each([
     "Prepare a requested file",
+    "Export the file changes as a ZIP archive.",
+    "Attach the file changes as an archive.",
+    "Publish the file changes as a ZIP archive.",
     "Publish file changes and attach a PDF.",
     "Publish the file changes.txt.",
     "Make a Markdown file named checklist.md with three items.",
@@ -126,6 +129,7 @@ describe("explicit file output requirements", () => {
     "Write a summary of this PDF in chat.",
     "Create a review of README.md; reply inline.",
     "Give me advice on file permissions.",
+    "Publish tested file changes directly through GitHub’s Git Data API.",
     "If the push fails, publish tested file changes through the Git API.",
     "Post exactly one durable progress comment whose entire body is TRACKED, then finish this child task. Create no files and do not delegate or create any further tasks.",
     "Create no files.",
