@@ -409,8 +409,6 @@ pub trait CommandExecutor {
         false
     }
 
-    /// Sequence of the command that most recently appended still-retained
-    /// output. A scheduling hint only. Never restore or poll to answer it.
     fn retained_output_command_seq(&self) -> Option<u64> {
         None
     }
@@ -989,7 +987,6 @@ fn run_durable_runner_session<E: CommandExecutor>(
         }
         let mut sent_source_seq = state.acked_source_seq;
         let replayed_through_source_seq = state.highest_source_seq();
-        // A replayed command must not release the previous connection's FIFO.
         let mut quiet_through_command_seq = state.last_controller_command_seq;
         let mut ack_persistence = CumulativeAckPersistence::default();
 
@@ -1248,9 +1245,6 @@ fn run_durable_runner_session<E: CommandExecutor>(
             let live_output = control_frame_consumed
                 && state.highest_source_seq() > quiet_through_source_seq
                 && executor.provider_poll_is_live();
-            // A command can leave durable output at the provider without
-            // advancing the outbox cursor. Check for queued control first,
-            // and try one short read only when that output can be polled.
             let can_poll_provider = state.pending_provider_cleanup.is_none()
                 && state.acked_source_seq >= sent_source_seq;
             let retained_output = can_poll_provider

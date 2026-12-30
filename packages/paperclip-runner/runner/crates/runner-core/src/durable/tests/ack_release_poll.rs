@@ -105,7 +105,6 @@ fn acknowledged_prefix_releases_provider_output(mode: AckRelease) {
                 return Ok(Vec::new());
             }
             if let Some(empty_poll_at) = self.empty_poll_at {
-                // The hint is still set. A second short read would spin.
                 assert!(empty_poll_at.elapsed() >= RUNTIME_READ_TIMEOUT / 2);
             } else {
                 *self.poll_delay.lock().unwrap() =

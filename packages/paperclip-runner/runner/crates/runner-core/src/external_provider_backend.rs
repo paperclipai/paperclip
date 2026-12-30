@@ -497,7 +497,6 @@ pub struct ExternalCommandExecutor {
     restored: bool,
     codec: ExternalProviderCodec,
     recover_external_bot: bool,
-    // In-memory scheduling only. Restoring a checkpoint never arms the hint.
     retained_output_command_seq: Option<u64>,
 }
 
