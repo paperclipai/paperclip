@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createTelegramMaintenance } from "./maintenance.js";
 import { TELEGRAM_ALLOWED_UPDATES, TELEGRAM_POLLING_OFFSET_KEY } from "./polling.js";
 import { createPaperclipChatSdkState } from "../../chat-sdk-state.js";
@@ -70,6 +71,7 @@ export function createTelegramSetup(db: Db, options: TelegramSetupOptions) {
     endpoint: EndpointRow,
     transport: "webhook" | "long_polling",
     credentialLease: CredentialMutationLeaseGuard,
+    webhookSecretSha256?: string | null,
   ) {
     const verifiedAt = new Date();
     await db.transaction(async (tx) => {
@@ -81,14 +83,20 @@ export function createTelegramSetup(db: Db, options: TelegramSetupOptions) {
         .for("update")
         .then((rows) => rows[0] ?? null);
       if (!current) return;
+      const nextSetup: InternalSetupState = {
+        ...current.setup,
+        webhookVerifiedAt: verifiedAt.toISOString(),
+        telegramTransport: transport,
+      };
+      if (transport === "webhook" && webhookSecretSha256) {
+        nextSetup.webhookSecretSha256 = webhookSecretSha256;
+      } else {
+        delete nextSetup.webhookSecretSha256;
+      }
       await tx
         .update(chatEndpoints)
         .set({
-          setup: {
-            ...current.setup,
-            webhookVerifiedAt: verifiedAt.toISOString(),
-            telegramTransport: transport,
-          } as InternalSetupState,
+          setup: nextSetup,
           updatedAt: verifiedAt,
         })
         .where(eq(chatEndpoints.id, endpoint.id));
@@ -151,10 +159,15 @@ export function createTelegramSetup(db: Db, options: TelegramSetupOptions) {
             runtimeContextForRecord(next),
             credentialLease,
           );
+          const webhookSecretSha256 =
+            typeof credentials.webhookSecret === "string" && credentials.webhookSecret.length > 0
+              ? createHash("sha256").update(credentials.webhookSecret).digest("hex")
+              : null;
           await recordTelegramTransportVerified(
             next.endpoint,
             "webhook",
             credentialLease,
+            webhookSecretSha256,
           );
         }
         // Command discovery is optional for ingress, but its provider mutation

@@ -69,6 +69,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableMuse: z.boolean().default(false),
   enableChatConnectors: z.boolean().default(false),
   enableMicrosoftTeamsBot: z.boolean().default(false),
+  enableTelegramBot: z.boolean().default(false),
   // Compatibility only: old stored and managed values must still parse.
   enableMcpAggregators: z.boolean().default(true),
   enablePaperclipNotebook: z.boolean().default(false),

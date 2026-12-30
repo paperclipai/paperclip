@@ -262,6 +262,7 @@ export function InstanceExperimentalSettings() {
   );
   const enableChatConnectors = experimentalQuery.data?.enableChatConnectors === true;
   const enableMicrosoftTeamsBot = experimentalQuery.data?.enableMicrosoftTeamsBot === true;
+  const enableTelegramBot = experimentalQuery.data?.enableTelegramBot === true;
   const enableManagedSandboxOnly = experimentalQuery.data?.enableManagedSandboxOnly === true;
   const enableIsolatedWorkspaces = experimentalQuery.data?.enableIsolatedWorkspaces === true;
   const enableIsolatedWorkspacesByDefault =
@@ -369,6 +370,18 @@ export function InstanceExperimentalSettings() {
           settingKey="enableMicrosoftTeamsBot"
           managed={managedKeys.enableMicrosoftTeamsBot}
           ariaLabel="Toggle Microsoft Teams Bot experimental setting"
+        />
+
+        <ExperimentalToggleCard
+          title="Telegram Bot"
+          description="Let people start and continue Paperclip work with an agent from Telegram."
+          footnote="Turning this off hides Telegram Bot setup and connected-task controls. Existing connections keep running."
+          checked={enableTelegramBot}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableTelegramBot: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableTelegramBot"
+          managed={managedKeys.enableTelegramBot}
+          ariaLabel="Toggle Telegram Bot experimental setting"
         />
 
         <ExperimentalToggleCard

@@ -167,6 +167,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableTelegramBot: {
+    title: "Telegram Bot",
+    description:
+      "Show Telegram Bot setup and task conversation controls independently of other experimental chat connectors. Existing connections keep running when hidden.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enablePaperclipNotebook: {
     title: "Paperclip Notebook",
     description: "Allow Paperclip Notebook connections and publishing through an explicitly enabled instance rollout.",

@@ -69,6 +69,8 @@ export interface InstanceExperimentalSettings {
   enableChatConnectors: boolean;
   /** Exposes Microsoft Teams Bot setup and Board surfaces independently of other chat connectors; existing delivery continues when hidden. */
   enableMicrosoftTeamsBot: boolean;
+  /** Exposes Telegram Bot setup and Board surfaces independently of other chat connectors; existing delivery continues when hidden. */
+  enableTelegramBot: boolean;
   /** @deprecated Compatibility key only. Assistant connections (MCP) are always enabled. */
   enablePublicMcp: boolean;
   /** Enable the standalone Dot choice and dedicated agent MCP connection independently of the general Runner rollout. */

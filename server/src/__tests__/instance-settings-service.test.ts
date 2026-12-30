@@ -128,6 +128,16 @@ describe("instance settings service", () => {
     const disabled = applyExperimentalSettingsPatch(enabled, { enableChatConnectors: false });
     expect(disabled).toMatchObject({ enableApps: true, enableChatConnectors: false });
   });
+  it("preserves Telegram access for legacy enableChatConnectors installs while honoring explicit enableTelegramBot choices", () => {
+    expect(normalizeExperimentalSettings({}).enableTelegramBot).toBe(false);
+    expect(normalizeExperimentalSettings({ enableChatConnectors: true }).enableTelegramBot).toBe(true);
+    expect(
+      normalizeExperimentalSettings({ enableChatConnectors: true, enableTelegramBot: false }).enableTelegramBot,
+    ).toBe(false);
+    expect(
+      normalizeExperimentalSettings({ enableChatConnectors: false, enableTelegramBot: true }).enableTelegramBot,
+    ).toBe(true);
+  });
   it("always enables Paperclip Runner and ignores stored or patched off values", () => {
     for (const stored of [undefined, null, {}, { enableNativeRunner: false }, { enableNativeRunner: "invalid" }]) {
       expect(normalizeExperimentalSettings(stored).enableNativeRunner).toBe(true);
@@ -184,6 +194,7 @@ describe("instance settings service", () => {
       enableArtifactsV1: true,
       enableChatConnectors: false,
       enableMicrosoftTeamsBot: false,
+      enableTelegramBot: false,
       enablePaperclipNotebook: false,
       enableGoogleWorkspaceConnector: false,
       enableGoogleWorkspaceSelfManagedConnector: true,
