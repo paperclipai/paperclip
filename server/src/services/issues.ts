@@ -10489,78 +10489,146 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           ? candidateSelection.archiveRowsByIssueId
           : null;
 
-      const startIdOnlyWave3 = (targetIds: string[]) =>
-        Promise.all([
-          contextUserId
-            ? timePhase("user_stats", () =>
-                userCommentStatsForIssues(db, companyId, contextUserId, targetIds, {
-                  alreadyTouched: participationCandidates && contextUserId === participationUserId,
-                }),
-              )
-            : Promise.resolve([]),
-          contextUserId
-            ? timePhase("read_stats", async () => undefined)
-            : Promise.resolve(undefined),
-          timePhase("last_activity", async () =>
-            precomputedLastActivity
-              ? targetIds.map((issueId) => ({
-                  issueId,
-                  latestCommentAt: precomputedLastActivity.get(issueId)?.latestCommentAt ?? null,
-                  latestLogAt: precomputedLastActivity.get(issueId)?.latestLogAt ?? null,
-                }))
-              : lastActivityStatsForIssues(db, companyId, targetIds),
-          ),
-          contextUserId
-            ? timePhase("archives", async () => {
-                if (precomputedArchiveRows) {
-                  return [...precomputedArchiveRows.values()];
-                }
+      const createConcurrencyLimiter = (maxConcurrent: number) => {
+        let active = 0;
+        const waiting: Array<() => void> = [];
+        return async <T>(fn: () => Promise<T>): Promise<T> => {
+          if (active >= maxConcurrent) {
+            await new Promise<void>((resolve) => waiting.push(resolve));
+          }
+          active++;
+          try {
+            return await fn();
+          } finally {
+            active--;
+            waiting.shift()?.();
+          }
+        };
+      };
+
+      const startIdOnlyWave3 = (
+        targetIds: string[],
+        runSideQuery: <T>(fn: () => Promise<T>) => Promise<T> = (fn) => fn(),
+      ) => {
+        const archivesPromise = contextUserId
+          ? precomputedArchiveRows
+            ? timePhase("archives", async () => [...precomputedArchiveRows.values()])
+            : (() => {
                 const archiveTargetIds =
                   candidateSelection?.archivedIssueIds != null &&
                   contextUserId === inboxArchivedByUserId
                     ? candidateSelection.archivedIssueIds
                     : targetIds;
-                if (archiveTargetIds.length === 0) return [];
-                return inboxArchiveRowsForIssues(db, companyId, contextUserId, archiveTargetIds);
-              })
-            : Promise.resolve([]),
-          inboxArchive?.mode === "include"
-            ? timePhase("active_archives", async () => {
-              const archived = await db
-                .select({ id: issues.id })
-                .from(issueInboxArchives)
-                .innerJoin(
-                  issues,
-                  and(
-                    eq(issues.companyId, issueInboxArchives.companyId),
-                    eq(issues.id, issueInboxArchives.issueId),
-                  ),
-                )
-                .where(
-                  and(
-                    eq(issueInboxArchives.companyId, companyId),
-                    eq(issueInboxArchives.userId, inboxArchive.userId),
-                    sql`${issueInboxArchives.issueId} = ANY(${sql.param(targetIds)}::uuid[])`,
-                    eq(issues.companyId, companyId),
-                    sql`${issues.id} = ANY(${sql.param(targetIds)}::uuid[])`,
-                    sql<boolean>`NOT ${inboxArchiveReactivatedCondition(companyId, inboxArchive.userId, {
-                      issueId: sql`${issues.id}`,
-                      status: sql`${issues.status}`,
-                      completedAt: sql`${issues.completedAt}`,
-                      archivedAt: sql`${issueInboxArchives.archivedAt}`,
-                    })}`,
+                if (archiveTargetIds.length === 0) {
+                  return timePhase("archives", async () => [] as InboxArchiveAttributionRow[]);
+                }
+                return runSideQuery(() =>
+                  timePhase("archives", () =>
+                    inboxArchiveRowsForIssues(db, companyId, contextUserId, archiveTargetIds),
                   ),
                 );
-              return new Set(archived.map(row => row.id));
-            })
-            : Promise.resolve(null),
+              })()
+          : Promise.resolve([] as InboxArchiveAttributionRow[]);
+
+        const queryActiveArchivesForIds = async (archivedIds: string[]) => {
+          const archived = await db
+            .select({ id: issues.id })
+            .from(issueInboxArchives)
+            .innerJoin(
+              issues,
+              and(
+                eq(issues.companyId, issueInboxArchives.companyId),
+                eq(issues.id, issueInboxArchives.issueId),
+              ),
+            )
+            .where(
+              and(
+                eq(issueInboxArchives.companyId, companyId),
+                eq(issueInboxArchives.userId, inboxArchive!.userId),
+                sql`${issueInboxArchives.issueId} = ANY(${sql.param(archivedIds)}::uuid[])`,
+                eq(issues.companyId, companyId),
+                sql`${issues.id} = ANY(${sql.param(archivedIds)}::uuid[])`,
+                sql<boolean>`NOT ${inboxArchiveReactivatedCondition(companyId, inboxArchive!.userId, {
+                  issueId: sql`${issues.id}`,
+                  status: sql`${issues.status}`,
+                  completedAt: sql`${issues.completedAt}`,
+                  archivedAt: sql`${issueInboxArchives.archivedAt}`,
+                })}`,
+              ),
+            );
+          return new Set(archived.map((row) => row.id));
+        };
+
+        const activeArchivesPromise = inboxArchive?.mode === "include"
+          ? targetIds.length === 0
+            ? timePhase("active_archives", async () => new Set<string>())
+            : contextUserId === inboxArchive.userId
+              ? (async () => {
+                  const archivedRows = await archivesPromise;
+                  const archivedIds = archivedRows.map((row) => row.issueId);
+                  if (archivedIds.length === 0) {
+                    return timePhase("active_archives", async () => new Set<string>());
+                  }
+                  return runSideQuery(() =>
+                    timePhase("active_archives", () => queryActiveArchivesForIds(archivedIds)),
+                  );
+                })()
+              : runSideQuery(() =>
+                  timePhase("active_archives", async () => {
+                    const archivedRows = await db
+                      .select({ issueId: issueInboxArchives.issueId })
+                      .from(issueInboxArchives)
+                      .where(
+                        and(
+                          eq(issueInboxArchives.companyId, companyId),
+                          eq(issueInboxArchives.userId, inboxArchive.userId),
+                          sql`${issueInboxArchives.issueId} = ANY(${sql.param(targetIds)}::uuid[])`,
+                        ),
+                      );
+                    if (archivedRows.length === 0) {
+                      return new Set<string>();
+                    }
+                    return queryActiveArchivesForIds(archivedRows.map((row) => row.issueId));
+                  }),
+                )
+          : Promise.resolve(null);
+
+        return Promise.all([
+          contextUserId
+            ? runSideQuery(() =>
+                timePhase("user_stats", () =>
+                  userCommentStatsForIssues(db, companyId, contextUserId, targetIds, {
+                    alreadyTouched: participationCandidates && contextUserId === participationUserId,
+                  }),
+                ),
+              )
+            : Promise.resolve([]),
+          contextUserId
+            ? timePhase("read_stats", async () => undefined)
+            : Promise.resolve(undefined),
+          precomputedLastActivity
+            ? timePhase("last_activity", async () =>
+                targetIds.map((issueId) => ({
+                  issueId,
+                  latestCommentAt: precomputedLastActivity.get(issueId)?.latestCommentAt ?? null,
+                  latestLogAt: precomputedLastActivity.get(issueId)?.latestLogAt ?? null,
+                })),
+              )
+            : runSideQuery(() =>
+                timePhase("last_activity", () => lastActivityStatsForIssues(db, companyId, targetIds)),
+              ),
+          archivesPromise,
+          activeArchivesPromise,
           includeBlockedBy
-            ? timePhase("blocked_by", () => blockedByMapForIssues(db, companyId, targetIds))
+            ? runSideQuery(() => timePhase("blocked_by", () => blockedByMapForIssues(db, companyId, targetIds)))
             : Promise.resolve(new Map<string, IssueRelationIssueSummary[]>()),
           includeLiveDescendantSummary
-            ? timePhase("live_descendants", () => liveDescendantCountMapForIssues(db, companyId, targetIds))
+            ? runSideQuery(() =>
+                timePhase("live_descendants", () => liveDescendantCountMapForIssues(db, companyId, targetIds)),
+              )
             : Promise.resolve(new Map<string, LiveDescendantCounts>()),
         ] as const);
+      };
 
       if (overlapPageQueryWithWave3 && pageIds && candidateSelection?.parentIdByIssueId) {
         options?.onPageRowRefs?.(
@@ -10571,11 +10639,19 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         );
       }
 
+      // Cap overlapped side-query concurrency to 2 alongside `pageQuery` (max 3
+      // concurrent DB queries total) to avoid pool contention on 2-4 connection
+      // web containers while keeping labels and Wave 3 overlapped with pageQuery.
+      const overlappedSideQueryLimiter = overlapPageQueryWithWave3
+        ? createConcurrencyLimiter(2)
+        : null;
       const overlappedLabelsPromise = overlapPageQueryWithWave3
-        ? timePhase("labels", () => labelAndCatalogForIssues(db, companyId, overlapTargetIds!))
+        ? overlappedSideQueryLimiter!(() =>
+            timePhase("labels", () => labelAndCatalogForIssues(db, companyId, overlapTargetIds!)),
+          )
         : null;
       const overlappedWave3Promise = overlapPageQueryWithWave3
-        ? startIdOnlyWave3(overlapTargetIds!)
+        ? startIdOnlyWave3(overlapTargetIds!, overlappedSideQueryLimiter!)
         : null;
       overlappedLabelsPromise?.catch(() => {});
       overlappedWave3Promise?.catch(() => {});
