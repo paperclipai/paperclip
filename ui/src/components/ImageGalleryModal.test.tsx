@@ -839,6 +839,57 @@ describe("ImageGalleryModal video autoplay & kebab menu", () => {
     expect(video.controls).toBe(true);
   });
 
+  it("does not retry muted playback on a stale video when play() rejects after navigation", async () => {
+    let rejectFirstPlay!: (reason?: unknown) => void;
+    const playedVideos: HTMLVideoElement[] = [];
+    const playSpy = vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (this: HTMLVideoElement) {
+      playedVideos.push(this);
+      if (playedVideos.length === 1) {
+        return new Promise<void>((_, reject) => {
+          rejectFirstPlay = reject;
+        });
+      }
+      return Promise.resolve();
+    });
+
+    await renderModal(
+      <ImageGalleryModal
+        items={MIXED_ITEMS}
+        initialIndex={1}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    const firstVideo = document.body.querySelector<HTMLVideoElement>("video")!;
+    expect(firstVideo).not.toBeNull();
+    expect(playSpy).toHaveBeenCalledTimes(1);
+    expect(playedVideos[0]).toBe(firstVideo);
+
+    // Navigate away to the second video while the first video's play() is still pending
+    const nextBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Next"]')!;
+    await act(async () => {
+      nextBtn.click();
+      await Promise.resolve();
+    });
+
+    const secondVideo = document.body.querySelector<HTMLVideoElement>("video")!;
+    expect(secondVideo).not.toBe(firstVideo);
+    expect(playSpy).toHaveBeenCalledTimes(2);
+    expect(playedVideos[1]).toBe(secondVideo);
+
+    // Reject the first video's pending play() with NotAllowedError after navigation
+    await act(async () => {
+      rejectFirstPlay(new DOMException("Autoplay blocked", "NotAllowedError"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(firstVideo.muted).toBe(false);
+    expect(playSpy).toHaveBeenCalledTimes(2);
+    expect(playedVideos.filter((v) => v === firstVideo)).toHaveLength(1);
+  });
+
   it("toggles and persists Autoplay videos via the header kebab menu without closing the modal", async () => {
     const playSpy = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
     const onOpenChange = vi.fn();
