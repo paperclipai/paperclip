@@ -5,7 +5,8 @@ import { parseObject } from "../../adapters/utils.js";
 import { assertLowTrustRuntimeServicesAllowed } from "../low-trust-runtime-containment.js";
 import {
   buildWorkspaceReadyComment, buildWorkspaceReadyMetadata, buildWorkspaceReadyPresentation,
-  ensureRuntimeServicesForRun, listServicesNotStartedForRun, persistAdapterManagedRuntimeServices,
+  ensureRuntimeServicesForRun, listConfiguredRuntimeServiceEntries, listServicesNotStartedForRun,
+  persistAdapterManagedRuntimeServices,
   type RealizedExecutionWorkspace, type RuntimeServiceRef,
 } from "../workspace-runtime.js";
 import { clearPendingFolderNotice, postUnusedSettingNotice, readPendingFolderNotice, servicesNotStartedNotice, unusedFolderNotice, type UnusedSettingNotice } from "./unused-saved-settings.js";
@@ -100,8 +101,8 @@ export async function startHeartbeatRuntimeServices(db: Db, input: RuntimeServic
 }) {
   const { run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog,
     persistedExecutionWorkspace, hostExecutionWorkspaceConfig, adapterEnv, workspaceOperationRecorder } = input;
-  const configuredServices = parseObject(hostExecutionWorkspaceConfig.workspaceRuntime).services;
-  const hasConfiguredServices = Array.isArray(configuredServices) && configuredServices.length > 0;
+  const hasConfiguredServices =
+    listConfiguredRuntimeServiceEntries(hostExecutionWorkspaceConfig).length > 0;
   if (
     input.skipHostProvision === true &&
     !hasConfiguredServices &&

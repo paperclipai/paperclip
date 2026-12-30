@@ -4255,8 +4255,16 @@ function getDbPluginDriverCache(
     installDrizzleTableSettlementHooks(db, {
       hookedDbs: pluginDriverCacheHookedDbs,
       watchedTables: new Set([plugins]),
-      onSettled: () => {
+      onSettled: ({ companyId, reason }) => {
         pluginDriverCacheGeneration += 1;
+        publishCacheInvalidation(
+          {
+            scope: "plugins",
+            ...(companyId ? { companyId } : {}),
+            ...(reason ? { reason } : {}),
+          },
+          { skipLocalSubscribers: true },
+        );
       },
     });
   } else if (state.generation !== pluginDriverCacheGeneration) {
@@ -4273,29 +4281,26 @@ function createPluginEnvironmentDriver(
   const environmentsSvc = environmentService(db);
   const pluginRegistry = pluginRegistryService(db);
 
+  function pluginDriverCacheIfReal() {
+    return !(
+      "mock" in (pluginRegistry.getByKey as unknown as Record<string, unknown>)
+    )
+      ? getDbPluginDriverCache(db)
+      : null;
+  }
+
   async function resolvePluginDriver(config: PluginEnvironmentConfig) {
-    const cachedPluginsByKey =
-      !(
-        "mock" in (pluginRegistry.getByKey as unknown as Record<string, unknown>)
-      )
-        ? getDbPluginDriverCache(db)
-        : null;
-    const cached = cachedPluginsByKey?.get(config.pluginKey);
-    let plugin =
-      cached && Date.now() - cached.cachedAtMs <= 60_000 ? cached.plugin : undefined;
-    if (!plugin) {
-      const loaded = await pluginRegistry.getByKey(config.pluginKey);
-      if (loaded && loaded.status === "ready" && cachedPluginsByKey) {
-        cachedPluginsByKey.set(config.pluginKey, {
-          plugin: loaded,
-          cachedAtMs: Date.now(),
-        });
-      }
-      plugin = loaded ?? undefined;
-    }
+    const cachedPluginsByKey = pluginDriverCacheIfReal();
+    const plugin = await pluginRegistry.getByKey(config.pluginKey);
     if (!plugin || plugin.status !== "ready") {
       cachedPluginsByKey?.delete(config.pluginKey);
       throw new Error(`Plugin environment driver "${pluginDriverProviderKey(config)}" is not ready.`);
+    }
+    if (cachedPluginsByKey) {
+      cachedPluginsByKey.set(config.pluginKey, {
+        plugin,
+        cachedAtMs: Date.now(),
+      });
     }
     const driver = plugin.manifestJson.environmentDrivers?.find(
       (candidate) => candidate.driverKey === config.driverKey,
@@ -4307,6 +4312,22 @@ function createPluginEnvironmentDriver(
       throw new Error(`Plugin environment driver "${pluginDriverProviderKey(config)}" has no running worker.`);
     }
     return { plugin, driver };
+  }
+
+  async function resolvePluginDriverForFastRotate(config: PluginEnvironmentConfig) {
+    const cachedPluginsByKey = pluginDriverCacheIfReal();
+    const cached = cachedPluginsByKey?.get(config.pluginKey);
+    if (cached && Date.now() - cached.cachedAtMs <= 60_000 && cached.plugin.status === "ready") {
+      const driver = cached.plugin.manifestJson.environmentDrivers?.find(
+        (candidate) => candidate.driverKey === config.driverKey,
+      );
+      if (driver && workerManager.isRunning(cached.plugin.id)) {
+        return { plugin: cached.plugin, driver, fromCache: true as const };
+      }
+      cachedPluginsByKey?.delete(config.pluginKey);
+    }
+    const resolved = await resolvePluginDriver(config);
+    return { ...resolved, fromCache: false as const };
   }
 
   async function resolvePluginDriverForRelease(input: { environment: Environment | null; lease: EnvironmentDriverReleaseInput["lease"] }) {
@@ -4455,7 +4476,8 @@ function createPluginEnvironmentDriver(
           environmentId: input.environment.id,
         });
         if (liveWarm?.pluginTaskId && hasAttachedTaskRunner(liveWarm.pluginTaskId)) {
-          const { plugin: fastPlugin, driver: fastDriver } = await resolvePluginDriver(parsed.config);
+          const { plugin: fastPlugin, driver: fastDriver, fromCache: fastPluginFromCache } =
+            await resolvePluginDriverForFastRotate(parsed.config);
           const fastPerTurnHarness =
             Boolean(input.newRunHarness) &&
             !warmHarnessesForTaskDriver(fastDriver).includes(input.newRunHarness!);
@@ -4481,6 +4503,12 @@ function createPluginEnvironmentDriver(
               )
               .digest("hex");
             const fastProvider = `plugin:${parsed.config.pluginKey}:${parsed.config.driverKey}`;
+            const fastPluginUpdatedAtIso =
+              fastPlugin.updatedAt instanceof Date
+                ? fastPlugin.updatedAt.toISOString()
+                : typeof fastPlugin.updatedAt === "string"
+                  ? new Date(fastPlugin.updatedAt).toISOString()
+                  : undefined;
             const fastAcquired = await measureRunPhase("environment.acquire.db_record", () =>
               environmentsSvc.tryFastRotateAttachedPluginTaskLease({
                 companyId: input.companyId,
@@ -4490,6 +4518,9 @@ function createPluginEnvironmentDriver(
                 heartbeatRunId: input.heartbeatRunId!,
                 agentId: input.agentId!,
                 pluginId: fastPlugin.id,
+                ...(fastPluginFromCache && fastPluginUpdatedAtIso
+                  ? { expectedPluginUpdatedAtIso: fastPluginUpdatedAtIso }
+                  : {}),
                 driverKey: parsed.config.driverKey,
                 provider: fastProvider,
                 expectedProviderLeaseId: liveWarm.pluginTaskId!,
@@ -4523,6 +4554,9 @@ function createPluginEnvironmentDriver(
                 rememberVerifiedTaskSupportLease(db, fastAcquired.id);
               }
               return fastAcquired;
+            }
+            if (fastPluginFromCache) {
+              pluginDriverCacheIfReal()?.delete(parsed.config.pluginKey);
             }
           }
         }

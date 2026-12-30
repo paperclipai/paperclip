@@ -2468,6 +2468,7 @@ export function environmentService(db: Db) {
       heartbeatRunId: string;
       agentId: string;
       pluginId: string;
+      expectedPluginUpdatedAtIso?: string;
       driverKey: string;
       provider: string;
       expectedProviderLeaseId: string;
@@ -2501,6 +2502,14 @@ export function environmentService(db: Db) {
       let fastRows: Array<Parameters<typeof mapRawCteEnvironmentLeaseRow>[0]> | {
         rows?: Array<Parameters<typeof mapRawCteEnvironmentLeaseRow>[0]>;
       };
+      const pluginCurrentSql = input.expectedPluginUpdatedAtIso
+        ? sql`EXISTS (
+            SELECT 1 FROM ${plugins} p
+            WHERE p.id = ${input.pluginId}::uuid
+              AND p.status = 'ready'
+              AND p.updated_at = ${input.expectedPluginUpdatedAtIso}::timestamptz
+          )`
+        : sql`true`;
       try {
         fastRows = await db.execute<
           Parameters<typeof mapRawCteEnvironmentLeaseRow>[0]
@@ -2511,6 +2520,7 @@ export function environmentService(db: Db) {
               ? sql`SELECT e.id
                 FROM ${environments} e
                 WHERE e.id = ${input.environmentId}::uuid
+                  AND ${pluginCurrentSql}
                   AND (
                     NOT EXISTS (
                       SELECT 1 FROM ${builtInManagedResources} bmr
@@ -2525,7 +2535,7 @@ export function environmentService(db: Db) {
                     )
                   )
                 FOR KEY SHARE`
-              : sql`SELECT 1 AS id`
+              : sql`SELECT 1 AS id WHERE ${pluginCurrentSql}`
           }
         ),
         candidates AS (
