@@ -28,6 +28,7 @@ import { documentDisplayTitle } from "@/lib/issue-artifacts";
 import { resolveIssueDocumentDeepLink, sameIssueDocumentHash } from "@/lib/issue-document-deep-link";
 import { createIssueDetailPath } from "@/lib/issueDetailBreadcrumb";
 import { useLocation } from "@/lib/router";
+import { allocateRightTaskHashKey } from "@/lib/task-side-panel-state";
 import { cn } from "@/lib/utils";
 import { PluginSlotMount } from "@/plugins/slots";
 import { EmbeddedTaskSlot } from "./EmbeddedTaskSlot";
@@ -40,7 +41,6 @@ import { TaskSkillPanel } from "./TaskSkillPanel";
 import { TaskWorkspaceFilePanel } from "./TaskWorkspaceFilePanel";
 import {
   activeRightTaskOwner,
-  allocateRightTaskHashKey,
   createRightTaskStack,
   popRightTaskStackOne,
   popRightTaskStackTo,

@@ -114,18 +114,6 @@ export interface EmbeddedTaskPanelHost {
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/**
- * Allocates strictly decreasing negative hash keys for nested/subview task opens
- * so they can never collide with positive root `initialHashKey` values (1, 2, ...)
- * or repeat across remounts.
- */
-let nextNestedRightTaskHashKey = 0;
-
-export function allocateRightTaskHashKey(): number {
-  nextNestedRightTaskHashKey -= 1;
-  return nextNestedRightTaskHashKey;
-}
-
 export function rightTaskEntryId(ownerTaskRef: string, view: RightTaskSubView): string {
   switch (view.kind) {
     case "task":

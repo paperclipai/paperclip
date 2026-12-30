@@ -4,6 +4,18 @@ import type { SidePanelTabRecord, SidePanelTabsState } from "@/components/side-p
 const STORAGE_VERSION = 1;
 const MAX_TASK_STATES = 50;
 
+/**
+ * Allocates strictly decreasing negative hash keys for nested/subview task opens
+ * so they can never collide with positive root `initialHashKey` values (1, 2, ...)
+ * or repeat across remounts.
+ */
+let nextNestedRightTaskHashKey = 0;
+
+export function allocateRightTaskHashKey(): number {
+  nextNestedRightTaskHashKey -= 1;
+  return nextNestedRightTaskHashKey;
+}
+
 export function shouldSuppressTaskPanelUntilPlan(input: {
   deferredPlanAvailable: boolean;
   panelBeforePlanOverride: boolean;

@@ -328,10 +328,9 @@ import {
 import type { ExternalComposerDraft } from "../components/chat/ExternallyConnectedTaskBanner";
 import type { IssuePropertiesDocumentDeepLink } from "../components/IssueProperties";
 import type { TaskSidePanelProps } from "../components/task-side-panel";
-import {
-  allocateRightTaskHashKey,
-  type EmbeddedTaskPanelHost,
-  type EmbeddedTaskSubPanelContext,
+import type {
+  EmbeddedTaskPanelHost,
+  EmbeddedTaskSubPanelContext,
 } from "../components/task-side-panel/right-task-types";
 import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { documentDisplayTitle } from "@/lib/issue-artifacts";
@@ -410,7 +409,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { formatIssueActivityAction } from "@/lib/activity-format";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { buildIssuePropertiesPanelKey } from "../lib/issue-properties-panel-key";
-import { openSkillPanelState, shouldSuppressTaskPanelUntilPlan } from "../lib/task-side-panel-state";
+import { allocateRightTaskHashKey, openSkillPanelState, shouldSuppressTaskPanelUntilPlan } from "../lib/task-side-panel-state";
 import {
   interactionReadinessRefetchInterval,
   isDeferredConversationInteraction,
