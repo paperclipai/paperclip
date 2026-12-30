@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   assets,
@@ -789,25 +789,102 @@ describeEmbeddedPostgres("companySkillService skill test runs", () => {
       slug: "concurrent-skill",
       markdown: "# Concurrent Skill\n",
     });
+    const priorRun = await svc.createTestRun(
+      companyId,
+      skill.id,
+      { content: "completed prior run", agentId },
+      { type: "user", userId: "local-board" },
+      runDeps(companyId),
+    );
+    await db
+      .update(companySkillTestRuns)
+      .set({ status: "succeeded" })
+      .where(eq(companySkillTestRuns.id, priorRun.id));
 
-    let startedRunId: string | null = null;
-    await expect(
-      svc.deleteSkill(companyId, skill.id, undefined, async () => {
-        const run = await svc.createTestRun(
-          companyId,
-          skill.id,
-          { content: "active skill test", agentId },
-          { type: "user", userId: "local-board" },
-          runDeps(companyId),
-        );
-        startedRunId = run.id;
-      }),
-    ).rejects.toMatchObject({
-      status: 422,
-      message: 'Cannot delete skill "Concurrent Skill" while an active or recovering run may still need it.',
+    let lockedPriorRun!: () => void;
+    const priorRunLocked = new Promise<void>((resolve) => {
+      lockedPriorRun = resolve;
+    });
+    let releasePriorRun!: () => void;
+    const priorRunBarrier = new Promise<void>((resolve) => {
+      releasePriorRun = resolve;
     });
 
-    expect(startedRunId).toBeTruthy();
+    const holdPriorRunTx = db.transaction(async (tx) => {
+      await tx
+        .select({ id: companySkillTestRuns.id })
+        .from(companySkillTestRuns)
+        .where(eq(companySkillTestRuns.id, priorRun.id))
+        .for("update");
+      lockedPriorRun();
+      await priorRunBarrier;
+    });
+
+    let deleteSettled = false;
+    let createPromise!: ReturnType<typeof svc.createTestRun>;
+    let deleteResult!: Promise<{ ok: true } | { ok: false; error: unknown }>;
+
+    try {
+      await priorRunLocked;
+
+      createPromise = svc.createTestRun(
+        companyId,
+        skill.id,
+        { content: "active skill test", agentId },
+        { type: "user", userId: "local-board" },
+        runDeps(companyId),
+      );
+
+      await vi.waitFor(async () => {
+        let lockCode: string | undefined;
+        try {
+          await db.transaction(async (tx) => {
+            await tx
+              .select({ id: companySkills.id })
+              .from(companySkills)
+              .where(eq(companySkills.id, skill.id))
+              .for("update", { noWait: true });
+          });
+        } catch (err) {
+          const pgErr = err as { code?: string; cause?: { code?: string } };
+          lockCode = pgErr.code ?? pgErr.cause?.code;
+        }
+        expect(lockCode).toBe("55P03");
+      }, { timeout: 5_000, interval: 20 });
+
+      deleteResult = svc.deleteSkill(companyId, skill.id).then(
+        () => {
+          deleteSettled = true;
+          return { ok: true as const };
+        },
+        (error: unknown) => {
+          deleteSettled = true;
+          return { ok: false as const, error };
+        },
+      );
+
+      await vi.waitFor(async () => {
+        const rows = await db.execute<{ count: number }>(
+          sql`select count(*)::int as count from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and wait_event = 'transactionid'`,
+        );
+        expect(Number(rows[0]?.count ?? 0)).toBeGreaterThanOrEqual(2);
+      }, { timeout: 5_000, interval: 20 });
+      expect(deleteSettled).toBe(false);
+    } finally {
+      releasePriorRun();
+      await holdPriorRunTx;
+    }
+
+    const startedRun = await createPromise;
+    expect(startedRun.status).toBe("queued");
+    const deletion = await deleteResult;
+    expect(deletion.ok).toBe(false);
+    if (!deletion.ok) {
+      expect(deletion.error).toMatchObject({
+        status: 422,
+        message: 'Cannot delete skill "Concurrent Skill" while an active or recovering run may still need it.',
+      });
+    }
     expect(await svc.getById(companyId, skill.id)).not.toBeNull();
   });
 });

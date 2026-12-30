@@ -7298,23 +7298,36 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   ): Promise<CompanySkill[]> {
     const initial = (await Promise.all([...new Set(skillIds)].sort().map(id => getById(companyId, id))))
       .filter((skill): skill is CompanySkill => Boolean(skill));
-    async function assertUnused(skill: CompanySkill, database: DbOrTransaction = db) {
+    async function activeTestRunSkillIds(
+      ids: string[],
+      database: DbOrTransaction = db,
+    ): Promise<Set<string>> {
+      if (ids.length === 0) return new Set();
+      const rows = await database
+        .selectDistinct({ skillId: companySkillTestRuns.skillId })
+        .from(companySkillTestRuns)
+        .where(and(
+          eq(companySkillTestRuns.companyId, companyId),
+          inArray(companySkillTestRuns.skillId, ids),
+          inArray(companySkillTestRuns.status, ["queued", "running"]),
+          isNull(companySkillTestRuns.deletedAt),
+          isNull(companySkillTestRuns.supersededAt),
+        ));
+      return new Set(rows.map(row => row.skillId));
+    }
+    async function assertUnused(
+      skill: CompanySkill,
+      database: DbOrTransaction = db,
+      activeTestRuns?: Set<string>,
+    ) {
       const usedByAgents = await usage(companyId, skill.key, database);
       const pins = await protectedVersions(database as Db, companyId, { createdAt: skill.createdAt });
       const versions = await database.select({ id: companySkillVersions.id }).from(companySkillVersions).where(and(
         eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.companySkillId, skill.id)));
-      const [activeTestRun] = await database
-        .select({ id: companySkillTestRuns.id })
-        .from(companySkillTestRuns)
-        .where(and(
-          eq(companySkillTestRuns.companyId, companyId),
-          eq(companySkillTestRuns.skillId, skill.id),
-          inArray(companySkillTestRuns.status, ["queued", "running"]),
-          isNull(companySkillTestRuns.deletedAt),
-          isNull(companySkillTestRuns.supersededAt),
-        ))
-        .limit(1);
-      if (activeTestRun || pins === null || versions.some(version => pins.has(version.id))) {
+      const hasActiveTestRun = activeTestRuns
+        ? activeTestRuns.has(skill.id)
+        : (await activeTestRunSkillIds([skill.id], database)).has(skill.id);
+      if (hasActiveTestRun || pins === null || versions.some(version => pins.has(version.id))) {
         throw unprocessable(`Cannot delete skill "${skill.name}" while an active or recovering run may still need it.`,
           { skillId: skill.id, skillKey: skill.key });
       }
@@ -7324,11 +7337,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         { skillId: skill.id, skillKey: skill.key, usedByAgents: usedByAgents.map(({ id, name, urlKey, adapterType }) => ({ id, name, urlKey, adapterType })) },
       );
     }
+    const initialActiveTestRuns = await activeTestRunSkillIds(initial.map(skill => skill.id));
     for (const skill of initial) {
-      await assertUnused(skill);
+      await assertUnused(skill, db, initialActiveTestRuns);
       if (missing) {
-        // A mount syscall may outlive the refresh deadline. Confirm absence
-        // before opening the deletion transaction.
         missing.signal?.throwIfAborted();
         const folder = await skillFolder(skill, projectRootsOnce(companyId, db));
         if (!folder || await isSkillPathOutside(folder) || !await isLocalSkillMissing(folder)) return [];
@@ -7345,12 +7357,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     try {
       deleted = await db.transaction(async tx => {
         await beforeDelete?.(tx);
-        const deleted: CompanySkill[] = [];
+        const lockedSkills: CompanySkill[] = [];
         for (const before of initial) {
           const slugKey = sql`hashtextextended(${`${companyId}:${before.slug}`}, 0)`;
           if (missing) {
-            // Do not queue behind a publisher with an obsolete observation.
-            // A changed or busy link can be reconsidered on the next scan.
             const [lock] = await tx.execute<{ acquired: boolean }>(sql`select pg_try_advisory_xact_lock(${slugKey}) as acquired`);
             if (!lock?.acquired) continue;
             const [unchanged] = await tx.select({ id: companySkills.id }).from(companySkills).where(and(
@@ -7369,9 +7379,16 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           const skill = await getById(companyId, before.id, tx);
           if (!skill) continue;
           if (skill.slug !== before.slug) throw conflict("Skill changed during deletion. Retry the request.");
-          await assertUnused(skill, tx);
+          lockedSkills.push(skill);
+        }
+        const lockedActiveTestRuns = await activeTestRunSkillIds(
+          lockedSkills.map(skill => skill.id),
+          tx,
+        );
+        const deleted: CompanySkill[] = [];
+        for (const skill of lockedSkills) {
+          await assertUnused(skill, tx, lockedActiveTestRuns);
           missing?.signal?.throwIfAborted();
-          // A stale or busy cleanup must not wake another scan of itself.
           if (!deleted.length) {
             await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
             if (initial.some(item => item.sourceType === "local_path")) await notifyDeliveryWork(tx, DELIVERY_QUEUES.localSkills, companyId);
