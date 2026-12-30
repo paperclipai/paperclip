@@ -227,7 +227,6 @@ describe("lead-owned tasks under the settled-source policy", () => {
   });
 });
 describe("a turn the repeated-call brake continued in a fresh session (full cohort 19)", () => {
-  /** The saved shape of the run the brake ended and of the successor the server started for it. */
   const braked = (id = "braked", overrides: Partial<ChatRun> = {}): ChatRun => ({ ...succeeded, id, contextSnapshot: { issueId: "source", commentId: "human" },
     resultJson: { nativeResult: { continuation: { idempotencyKey: `agent_tool_call_loop:${id}` } },
       nativeTerminal: { runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "yielded" } }, ...overrides });

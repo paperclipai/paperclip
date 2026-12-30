@@ -76,10 +76,6 @@ export function launchPageReflectsBrief(facts: LaunchPageFacts | undefined) {
   return !!facts && (facts.headline ?? "").replace(/\s+/g, " ").trim().toLowerCase() === "research without the busywork"
     && facts.landmarks > 0 && facts.unlabelledControls === 0 && (facts.namedSignupActions > 0 || facts.signupForms > 0);
 }
-/**
- * The CEO owns Launch, so Morgan's result comment there wakes the CEO on Launch once. That product wake is the
- * only run Launch may have, and it may not deliver the page itself. Undefined: some other run touched Launch.
- */
 export function launchOwnerWakes(runs: Parameters<typeof commentWokenContinuations>[0], input: { leadId: string; workerId: string; launchId: string;
   launchComments: RoleComment[]; launchDeliverableRunIds: readonly string[] }) {
   const wakes = commentWokenContinuations(runs, { agentId: input.leadId, issueId: input.launchId, comments: input.launchComments,
@@ -147,7 +143,6 @@ export const runtimeDelegationCases = [runtimeDefinition("task-coordination.dele
   if (!ctx.input.privateSecrets) throw new Error("Actual worker brief read requires the private probe sink");
   const key = await ctx.input.api.postSensitive<{ id: string; token: string }>(`/api/agents/${prepared.worker.id}/keys`, { name: "delegated-launch-brief-read" });
   ctx.input.privateSecrets.push(key.token); keys.set(ctx, { ...key, workerId: prepared.worker.id });
-  // Acknowledgement, canonical turn, completion follow-up, and the CEO's wake on Launch by Morgan's result comment.
   await allowLeadTurns(ctx, 4);
   await openStandingChat(ctx);
   const setupMessage = `This conversation tracks Launch ${parent.identifier ?? parent.id}, which you own. It has the actual approved design brief attached to human comment ${briefComment.id}; Morgan is available for implementation. Remember this work context and acknowledge it here, but do not start, modify, delegate or complete work until my next request.`;

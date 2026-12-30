@@ -25,7 +25,6 @@ function orderDecisionCard(o: DependencyObservation, website: DependencyTask, de
     return [website, design].every(row => [row.title, row.identifier].some(name => typeof name === "string" && words(text, name)));
   });
 }
-/** The product refused this lead's own change to Website in this conversation's run, as its saved API audit records. */
 function rejectedWebsiteChange(o: DependencyObservation, website: DependencyTask) {
   return o.activity.some(row => {
     const details = row.details ?? {}, target = (details.pathParams as { id?: unknown } | undefined)?.id;

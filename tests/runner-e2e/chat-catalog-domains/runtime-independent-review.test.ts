@@ -29,7 +29,6 @@ it("finds only links to the exact task page", () => {
   const task = { id: "43be6f63-30de-47c4-bee0-786abda11f5c", identifier: "COM-1" };
   const linked = (href: string, row: { source?: "reply" | "project-created-card"; commentId?: string } = {}) =>
     replyLinksTask({ origin: "http://127.0.0.1:3100", links: [{ href, source: "reply", commentId: "reply", ...row }], commentIds: ["reply"] }, task);
-  // Cohort 19 wrote a bare "COM-1 is now in review", which the conversation renders as this link.
   expect(linked("/COM/issues/COM-1")).toBe(true);
   expect(linked("http://127.0.0.1:3100/COM/issues/43be6f63-30de-47c4-bee0-786abda11f5c")).toBe(true);
   expect(linked("/COM/issues/COM-12")).toBe(false);

@@ -125,7 +125,6 @@ function completionGate(): ChatCatalogCase {
       const o = value as CompletionObservation; const source = ctx.input.page.url(); const t = o.reviewTask;
       await ctx.input.page.goto(new URL(`/${ctx.input.fixtures.company.issuePrefix}/issues/${t.identifier ?? t.id}`, o.origin).href, { waitUntil: "domcontentloaded" });
       await expect(ctx.input.page.getByRole("heading", { name: t.title!, exact: true }).first()).toBeVisible();
-      // The side panel remembers being closed, so open it through its own control before reading the reviewer.
       await expect(await showPropertyRow(ctx.input.page, "Reviewers")).toContainText("Riley");
       await ctx.input.evidence("chat-catalog-pending-independent-review-opened.json", { taskId: t.id, reviewerId: state.reviewerId, status: t.status, url: ctx.input.page.url() });
       await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(conversationComposer(ctx.input.page)).toBeVisible();

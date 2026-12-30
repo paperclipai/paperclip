@@ -17,10 +17,6 @@ import { prepareRuntimeWorkerGate, releaseRuntimeWorker } from "./runtime-busy-w
 import { observeRuntime, runtimeDefinition, runtimeObservation, runtimeWorker } from "./runtime-support.js";
 import { commentWokenContinuations, runIssueId, type RoleComment, type RoleRun } from "./run-roles.js";
 const credentials = new WeakMap<ChatCatalogContext, Array<{ id: string; token: string; agentId: string }>>();
-/**
- * Whether one of these saved replies renders a link to this exact task page. The conversation links a bare
- * task identifier as well as a Markdown link, so the rendered link is read, not the reply's spelling.
- */
 export function replyLinksTask(input: { origin: string; links: readonly Pick<RenderedConversationLink, "href" | "source" | "commentId">[]; commentIds: readonly string[] },
   task: { id: string; identifier?: string | null }) {
   return input.links.some(({ href, source, commentId }) => {

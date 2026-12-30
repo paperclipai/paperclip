@@ -31,7 +31,6 @@ it("accepts a bare Launch identifier the task page renders as a link", () => exp
 it("accepts a Launch UUID link", () => expect(linksOpenTask(["[Launch](/COM/issues/launch-uuid)".slice(9, -1)], "http://127.0.0.1:3100", { id: "launch-uuid", identifier: "COM-1" })).toBe(true));
 it.each([["/COM/issues/COM-2"], ["https://elsewhere.invalid/COM/issues/COM-1"], ["/COM/agents/COM-1"], []])("rejects links that do not open Launch here: %s", (...targets) => expect(linksOpenTask(targets.flat(), "http://127.0.0.1:3100", { id: "launch-uuid", identifier: "COM-1" })).toBe(false));
 it("rejects a hidden actual parent execution", () => { const o = valid(); o.runs[2]!.contextSnapshot.issueId = "launch"; expect(gradeDelegation(o).passed).toBe(false); });
-/** Cohort 19: Morgan posted the result on Launch, which wakes its owner, the CEO, there once. */
 function withOwnerWake() {
   const o = valid(); o.state.launchComments = [{ id: "result", issueId: "launch", authorAgentId: "morgan", createdByRunId: "implement" }];
   o.runs.push({ id: "owner", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "launch", commentId: "result", wakeReason: "issue_commented" } as { issueId: string } });

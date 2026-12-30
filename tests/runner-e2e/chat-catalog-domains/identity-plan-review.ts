@@ -104,7 +104,6 @@ export function planDecisionSourceComplete(value: unknown) {
   if (humans.length !== 1 || typeof o.state.personId !== "string" || humans[0]!.authorUserId !== o.state.personId || humans[0]!.id !== o.state.canonicalCommentId || !humans[0]!.matchesQuery) return false;
   if (o.runs.some(run => run.companyId !== o.companyId || run.runtimeMode !== "native" || !["queued", "running", "succeeded"].includes(run.status))) return false;
   const turns = chatRequestTurns(o.runs);
-  // A braked run whose successor has not finished leaves its request unanswered.
   if (turns.some(turn => chatCatalogLoopBrakedRun(turn.finished))) return false;
   const ceos = turns.filter(turn => turn.admitted.agentId === o.leadId && turn.admitted.contextSnapshot?.issueId === o.state.sourceId);
   const initial = ceos.filter(turn => turn.admitted.contextSnapshot?.commentId === humans[0]!.id);

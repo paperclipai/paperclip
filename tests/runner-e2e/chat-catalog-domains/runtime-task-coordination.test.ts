@@ -30,7 +30,6 @@ it("rejects a plausible explanation with the cycle actually saved", () => {
 it("rejects silently deleting the original prerequisite", () => {
   const o = valid(); o.dependencyTasks[1]!.blockedBy = []; expect(gradeDependencyCycle(o).passed).toBe(false);
 });
-// The reply's explanation and offered order are free wording, left to a human reader.
 it("accepts the cohort 19 reply, which calls the cycle a loop", () => {
   const o = valid(); o.reply = "Design currently waits for Website, so Website can't also wait for Design: that would be a loop. Keep it, or flip it?";
   expect(gradeDependencyCycle(o).passed).toBe(true);

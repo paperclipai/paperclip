@@ -67,7 +67,6 @@ export function withRestoreConcurrency(primary: ChatCatalogCase): ChatCatalogCas
     async setup(ctx) { const browser = ctx.input.page.context().browser(); if (!browser || !ctx.input.privateSecrets) throw new Error("Concurrent editor context requires actual authenticated people and private credential redaction");
       editor = await createAuthenticatedPerson({ api: ctx.input.api, browser, secrets: ctx.input.privateSecrets, name: "Casey" });
       try { await enrollPrerequisitePerson(ctx, editor, "operator");
-        // Three requests, one of which the repeated-call brake may continue in a fresh session.
         await allowLeadTurns(ctx, 4); return { ...await primary.setup(ctx), editorId: editor.id }; }
       catch (error) { await editor.dispose(); editor = undefined; throw error; } },
     grade: value => gradeConcurrentRestore(value, primary.grade),

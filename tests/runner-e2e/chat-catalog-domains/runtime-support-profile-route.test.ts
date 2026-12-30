@@ -38,7 +38,6 @@ it.skipIf(!existsSync(executablePath))("opens the agent's actions menu only afte
   }
 }, 30_000);
 
-// Cohort 19: the route had settled, but the profile redrew once more and closed the open menu.
 const settledProfile = (redrawAfterMs: number, item: string) => `<main id="main"></main><script>
   const draw = () => { document.querySelector("#main").innerHTML = '<button aria-label="Open actions for Morgan" id="open">⋯</button><div id="menu"></div>';
     document.querySelector("#open").onclick = () => { const menu = document.querySelector("#menu"); if (menu.childElementCount) { menu.replaceChildren(); return; }

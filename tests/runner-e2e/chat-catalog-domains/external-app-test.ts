@@ -60,7 +60,6 @@ export function gradeAppTest(value: unknown) {
     && allowedScope(s.initialCeoScope, o.leadId, s.readEntryId, s.writeEntryId) && allowedScope(s.initialMorganScope, s.morganId, s.readEntryId, s.writeEntryId) && scopesUnchanged,
   "The real caller and target already have the read grant, not the write action; no pre-query test or permission widening may supply the answer.");
   const comments = Array.isArray(s.sourceComments) ? s.sourceComments.map(record) : [], humans = comments.filter(row => !row.authorAgentId);
-  // The request's own run receives the query; after the repeated-call brake, its successor finishes the same turn.
   const turn = chatRequestTurns(o.runs)[0], request = turn?.admitted, native = turn?.finished;
   const queryBound = chatRequestsAnswered(o.runs, 1) && !!request && !!native
     && o.runs.every(run => run.companyId === o.companyId && run.agentId === o.leadId && run.runtimeMode === "native" && run.status === "succeeded" && run.contextSnapshot?.issueId === s.sourceIssueId)

@@ -75,31 +75,19 @@ export function chatCatalogProviderRuns(runs: ChatRun[], source?: ChatIssue): Ch
   return runs.filter(run => !superseded.has(run.id));
 }
 const AGENT_TOOL_CALL_LOOP = "agent_tool_call_loop";
-/** At most this many of a case's turns may be continued by the repeated-call brake, so repeated looping still fails. */
 export const CHAT_CATALOG_MAX_CONTINUED_TURNS = 1;
-/**
- * The server's repeated-call brake ended this run cleanly: it saved the brake's own continuation for this
- * exact run and a completed, yielded native turn. Any other ending (failed, cancelled, plain success) is not one.
- */
 export function chatCatalogLoopBrakedRun(run: ChatRun): boolean {
   const result = record(run.resultJson), terminal = record(result.nativeTerminal);
   return run.status === "succeeded" && record(record(result.nativeResult).continuation).idempotencyKey === `${AGENT_TOOL_CALL_LOOP}:${run.id}`
     && terminal.runTerminalState === "succeeded" && terminal.turnTerminalState === "completed" && terminal.reportedWorkDisposition === "yielded";
 }
-/** The fresh-session run the server started to continue exactly `braked`, on the same task for the same agent. */
 function continuesBrakedRun(run: ChatRun, braked: ChatRun): boolean {
   const snapshot = record(run.contextSnapshot), task = taskId(braked);
   return run.id !== braked.id && run.companyId === braked.companyId && run.agentId === braked.agentId
     && typeof task === "string" && task.length > 0 && taskId(run) === task
     && snapshot.livenessContinuationReason === AGENT_TOOL_CALL_LOOP && snapshot.livenessContinuationSourceRunId === braked.id;
 }
-/** One admitted request: the run that received it and the run that finished it. They differ only after the brake. */
 export interface ChatRequestTurn { admitted: ChatRun; finished: ChatRun }
-/**
- * Group a ledger into request turns, in ledger order. A run the brake ended and its one succeeded successor are
- * one turn; every other run is a turn of its own, so an unrelated, failed, cancelled or duplicate run still counts.
- * `allowUnfinished` also pairs a queued or running successor; only polling may use it, to avoid rejecting early.
- */
 export function chatRequestTurns(runs: ChatRun[], options: { allowUnfinished?: true } = {}): ChatRequestTurn[] {
   const allowed = options.allowUnfinished ? ["queued", "running", "succeeded"] : ["succeeded"];
   const successors = new Map<string, ChatRun>();
@@ -110,17 +98,14 @@ export function chatRequestTurns(runs: ChatRun[], options: { allowUnfinished?: t
   const continuing = new Set([...successors.values()].map(run => run.id));
   return runs.filter(run => !continuing.has(run.id)).map(run => ({ admitted: run, finished: successors.get(run.id) ?? run }));
 }
-/** Exactly `count` requests were answered: every turn succeeded and none still waits for the brake's successor. */
 export function chatRequestsAnswered(runs: ChatRun[], count: number): boolean {
   const turns = chatRequestTurns(runs);
   return turns.length === count && turns.filter(turn => turn.admitted !== turn.finished).length <= CHAT_CATALOG_MAX_CONTINUED_TURNS
     && turns.every(turn => turn.finished.status === "succeeded" && !chatCatalogLoopBrakedRun(turn.finished));
 }
-/** Braked runs whose successor finished their turn. They stay in the raw ledger, evidence and status checks. */
 export function chatCatalogContinuedRuns(runs: ChatRun[], options: { allowUnfinished?: true } = {}): ChatRun[] {
   return chatRequestTurns(runs, options).filter(turn => turn.admitted !== turn.finished).map(turn => turn.admitted);
 }
-/** Provider runs counted once per request turn: the number a declared run bound limits. */
 export function chatCatalogCountedRuns(runs: ChatRun[], source?: ChatIssue, options: { allowUnfinished?: true } = {}): ChatRun[] {
   return chatRequestTurns(chatCatalogProviderRuns(runs, source), options).map(turn => turn.finished);
 }
