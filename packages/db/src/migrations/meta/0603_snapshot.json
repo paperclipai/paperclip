@@ -1,6 +1,6 @@
 {
-  "id": "a423d194-32f2-4a49-a9f4-1b68a8b34d36",
-  "prevId": "30cd33bf-f770-4fb0-91ce-94d4196ec987",
+  "id": "a558fe3b-1222-42a4-9772-a72e28717ec6",
+  "prevId": "d512b8ef-f290-4f13-8674-46ebfff590d1",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -15887,6 +15887,13 @@
           "primaryKey": false,
           "notNull": true
         },
+        "origin": {
+          "name": "origin",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'followed'"
+        },
         "source_comment_id": {
           "name": "source_comment_id",
           "type": "uuid",
@@ -16052,6 +16059,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "latest_source_comment_id": {
+          "name": "latest_source_comment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -16157,6 +16170,19 @@
           "tableTo": "issue_comments",
           "columnsFrom": [
             "source_comment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "chat_task_handoffs_latest_source_comment_id_issue_comments_id_fk": {
+          "name": "chat_task_handoffs_latest_source_comment_id_issue_comments_id_fk",
+          "tableFrom": "chat_task_handoffs",
+          "tableTo": "issue_comments",
+          "columnsFrom": [
+            "latest_source_comment_id"
           ],
           "columnsTo": [
             "id"
@@ -52997,6 +53023,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "conversation_project_id": {
+          "name": "conversation_project_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "project_id": {
           "name": "project_id",
           "type": "uuid",
@@ -53473,8 +53505,8 @@
         }
       },
       "indexes": {
-        "issues_conversation_identity_idx": {
-          "name": "issues_conversation_identity_idx",
+        "issues_direct_conversation_identity_idx": {
+          "name": "issues_direct_conversation_identity_idx",
           "columns": [
             {
               "expression": "company_id",
@@ -53496,7 +53528,42 @@
             }
           ],
           "isUnique": true,
-          "concurrently": false,
+          "where": "\"issues\".\"conversation_project_id\" is null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issues_project_conversation_identity_idx": {
+          "name": "issues_project_conversation_identity_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_project_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"issues\".\"conversation_project_id\" is not null",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -54528,6 +54595,40 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
+        },
+        "issues_company_project_visible_updated_idx": {
+          "name": "issues_company_project_visible_updated_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "project_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "updated_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issues\".\"hidden_at\" IS NULL AND \"issues\".\"conversation_agent_id\" IS NULL AND \"issues\".\"project_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -54550,6 +54651,19 @@
           "tableTo": "agents",
           "columnsFrom": [
             "conversation_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "issues_conversation_project_id_projects_id_fk": {
+          "name": "issues_conversation_project_id_projects_id_fk",
+          "tableFrom": "issues",
+          "tableTo": "projects",
+          "columnsFrom": [
+            "conversation_project_id"
           ],
           "columnsTo": [
             "id"
@@ -54760,6 +54874,10 @@
         "issues_scope_check": {
           "name": "issues_scope_check",
           "value": "\"issues\".\"scope\" in ('board', 'channel', 'agent', 'chat')"
+        },
+        "issues_conversation_project_check": {
+          "name": "issues_conversation_project_check",
+          "value": "\"issues\".\"conversation_project_id\" is null or (\n      \"issues\".\"conversation_agent_id\" is not null and \"issues\".\"project_id\" is not null and \"issues\".\"project_id\" = \"issues\".\"conversation_project_id\"\n    )"
         },
         "issues_conversation_identity_check": {
           "name": "issues_conversation_identity_check",
@@ -59173,6 +59291,145 @@
           "value": "\"project_access_members\".\"subject_type\" in ('user', 'agent', 'team')"
         }
       },
+      "isRLSEnabled": false
+    },
+    "public.project_chat_messages": {
+      "name": "project_chat_messages",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "project_id": {
+          "name": "project_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "author_user_id": {
+          "name": "author_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "client_request_id": {
+          "name": "client_request_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "body": {
+          "name": "body",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "clock_timestamp()"
+        }
+      },
+      "indexes": {
+        "project_chat_messages_request_idx": {
+          "name": "project_chat_messages_request_idx",
+          "columns": [
+            {
+              "expression": "project_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "author_user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "client_request_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "project_chat_messages_timeline_idx": {
+          "name": "project_chat_messages_timeline_idx",
+          "columns": [
+            {
+              "expression": "project_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "project_chat_messages_company_id_companies_id_fk": {
+          "name": "project_chat_messages_company_id_companies_id_fk",
+          "tableFrom": "project_chat_messages",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "project_chat_messages_project_id_projects_id_fk": {
+          "name": "project_chat_messages_project_id_projects_id_fk",
+          "tableFrom": "project_chat_messages",
+          "tableTo": "projects",
+          "columnsFrom": [
+            "project_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
       "isRLSEnabled": false
     },
     "public.project_context_items": {
