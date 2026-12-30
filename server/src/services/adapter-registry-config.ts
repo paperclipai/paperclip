@@ -45,3 +45,25 @@ export function parseAdapterRegistryEnv(
   return structuredClone(result.data);
 }
 
+
+const BUILT_IN_SESSIONED_LOCAL_ADAPTERS = new Set([
+  "claude_local",
+  "codex_local",
+  "cursor",
+  "gemini_local",
+  "hermes_local",
+  "kimi_local",
+  "opencode_local",
+  "pi_local",
+]);
+
+export function isTrackedLocalChildProcessAdapter(
+  adapterType: string,
+  env: AdapterRegistryEnv = process.env,
+): boolean {
+  if (BUILT_IN_SESSIONED_LOCAL_ADAPTERS.has(adapterType)) return true;
+  const registry = parseAdapterRegistryEnv(env);
+  return registry?.some(
+    (entry) => entry.adapterType === adapterType && entry.tracksLocalChildProcess === true,
+  ) ?? false;
+}
