@@ -3655,7 +3655,7 @@
       "chat-catalog-domains/internal-support.ts",
       "chat-scenarios/onboarding.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.identity.new-company.v4",
+    "oracleVersion": "paperclip.chat-catalog.identity.new-company.v5",
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 600000,
