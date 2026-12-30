@@ -5,7 +5,8 @@ import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { useCompany } from "@/context/CompanyContext";
 import { useSubmitWithModEnter } from "@/hooks/useComposerSubmitKey";
 import { useSaveWorkspacePreference } from "@/hooks/useWorkspacePreference";
-import { isMacPlatform } from "@/lib/keyboardShortcuts";
+import { composerSubmitKeyLabel } from "@/lib/composer-submit";
+import { enterKeyLabel } from "@/lib/keyboardShortcuts";
 
 /** Personal choice of the key that sends messages. */
 export function ComposerSubmitSetting() {
@@ -16,7 +17,7 @@ export function ComposerSubmitSetting() {
   return (
     <ExperimentalSettingCard
       id="composer-submit"
-      title={`Use ${isMacPlatform() ? "⌘" : "Ctrl"}+Enter to send`}
+      title={`Use ${composerSubmitKeyLabel("mod-enter")} to send`}
       titleId="composer-submit-title"
       toggle={
         <ToggleSwitch
@@ -33,8 +34,8 @@ export function ComposerSubmitSetting() {
       }
     >
       <p id="composer-submit-description">
-        Enter adds a new line instead of sending. On mobile, Return always adds a new line and you
-        send with the send button.
+        {enterKeyLabel()} adds a new line instead of sending. On mobile, it always adds a new line
+        and you send with the send button.
       </p>
       {saving.error ? (
         <p role="alert" className="text-destructive">

@@ -1763,7 +1763,7 @@ beforeEach(() => {
       submitLabel: "Create task", onSelectFiles: vi.fn(), runSettings: null, onRunSettingsChange: vi.fn(),
     };
     render(<QueryClientProvider client={client}><TaskChatComposer creation={creation} workMode="standard" /></QueryClientProvider>);
-    expect(sendButton().title).toBe(`Create task (${legacy ? "⌘/Ctrl+Enter" : "Enter"})`);
+    expect(sendButton().title).toBe(`Create task (${legacy ? "Ctrl+Enter" : "Enter"})`);
     pressKey("Enter", { shiftKey: true });
     expect(creation.onSubmit).not.toHaveBeenCalled();
     pressKey("Enter");
@@ -1818,7 +1818,7 @@ beforeEach(() => {
     const onAdd = vi.fn().mockResolvedValue(undefined);
     render(<QueryClientProvider client={client}><TaskChatComposer onAdd={onAdd} workMode="standard" /></QueryClientProvider>);
     typeText("first message");
-    expect(sendButton().title).toBe("Send (⌘/Ctrl+Enter)");
+    expect(sendButton().title).toBe("Send (Ctrl+Enter)");
     pressKey("Enter");
     pressKey("Enter", { shiftKey: true });
     await flushAsync();

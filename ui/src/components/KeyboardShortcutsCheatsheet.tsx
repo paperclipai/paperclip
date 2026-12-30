@@ -1,7 +1,7 @@
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
 import type { ComposerSubmitKey } from "@/lib/composer-submit";
-import { commandKeyLabel, isMacPlatform } from "@/lib/keyboardShortcuts";
+import { commandKeyLabel, enterKeyLabel, isMacPlatform } from "@/lib/keyboardShortcuts";
 
 interface ShortcutEntry {
   keys: string[];
@@ -23,14 +23,15 @@ function hasSidebarNumberShortcuts(coordinatorWorkspace: boolean) {
 
 function buildSections(coordinatorDecisions: boolean, submitKey: ComposerSubmitKey): ShortcutSection[] {
   const modKey = commandKeyLabel();
+  const enterKey = enterKeyLabel();
   const decisionsShortcuts: ShortcutEntry[] = coordinatorDecisions
     ? [
         { keys: ["j"], label: "Move down" },
         { keys: ["↓"], label: "Move down" },
         { keys: ["k"], label: "Move up" },
         { keys: ["↑"], label: "Move up" },
-        { keys: [modKey, "Enter"], label: "Run primary card action", combo: true },
-        { keys: ["Enter"], label: "Preview artifact or open decision" },
+        { keys: [modKey, enterKey], label: "Run primary card action", combo: true },
+        { keys: [enterKey], label: "Preview artifact or open decision" },
         { keys: ["o"], label: "Open linked task" },
         { keys: ["y"], label: "Archive selected card" },
         { keys: ["u"], label: "Undo last archive" },
@@ -43,7 +44,7 @@ function buildSections(coordinatorDecisions: boolean, submitKey: ComposerSubmitK
         { keys: ["↓"], label: "Move down" },
         { keys: ["k"], label: "Move up" },
         { keys: ["↑"], label: "Move up" },
-        { keys: ["Enter"], label: "Expand or collapse decision" },
+        { keys: [enterKey], label: "Expand or collapse decision" },
         { keys: ["x"], label: "Dismiss decision" },
         { keys: ["y"], label: "Dismiss decision" },
       ];
@@ -52,12 +53,12 @@ function buildSections(coordinatorDecisions: boolean, submitKey: ComposerSubmitK
       title: "Writing messages",
       shortcuts: submitKey === "mod-enter"
         ? [
-            { keys: [modKey, "Enter"], label: "Send", combo: true },
-            { keys: ["Enter"], label: "New line" },
+            { keys: [modKey, enterKey], label: "Send", combo: true },
+            { keys: [enterKey], label: "New line" },
           ]
         : [
-            { keys: ["Enter"], label: "Send" },
-            { keys: ["Shift", "Enter"], label: "New line", combo: true },
+            { keys: [enterKey], label: "Send" },
+            { keys: ["Shift", enterKey], label: "New line", combo: true },
           ],
     },
     {
@@ -69,7 +70,7 @@ function buildSections(coordinatorDecisions: boolean, submitKey: ComposerSubmitK
         { keys: ["↑"], label: "Move up" },
         { keys: ["←"], label: "Collapse selected group" },
         { keys: ["→"], label: "Expand selected group" },
-        { keys: ["Enter"], label: "Open selected item" },
+        { keys: [enterKey], label: "Open selected item" },
         { keys: ["a"], label: "Archive item" },
         { keys: ["y"], label: "Archive item" },
         { keys: ["r"], label: "Mark as read" },
