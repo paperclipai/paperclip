@@ -118,6 +118,14 @@ describe("closed first-agent model test failure", () => {
     expect(nativeProbeCause([{ level: "error", message: "synthetic-private-key" }])).toBeUndefined();
     expect(nativeProbeCause([{ level: "info", message: "bwrap" }])).toBeUndefined();
   });
+  it.each([
+    ["state-database", "failed to start Codex provider: Codex initialize process exited before responding stderrTail=\"Error: failed to initialize sqlite state runtime under /private/home: unable to open database file\""],
+    ["codex-startup", "failed to start Codex provider: Codex initialize process exited before responding"],
+    ["session-open", "runnerd exited while waiting for session.open"],
+  ])("separates a failed session open into %s", (expected, message) => {
+    const text = `PRP command session.open failed: ${JSON.stringify({ result: { message } })}`;
+    expect(nativeProbeCause([{ level: "error", message: text }])).toBe(expected);
+  });
 });
 describe("actual supported route and provider contracts", () => {
   it("opens the wizard on the company onboarding route and files its first agent as general", () => {
