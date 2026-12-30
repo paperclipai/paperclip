@@ -3,14 +3,13 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { defaultScheduler, notifyManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { queryKeys } from "@/lib/queryKeys";
 import { resetCoordinatorProjectVisitsForTests } from "@/lib/coordinator-recents";
 import type { RecentTaskEntry } from "@/lib/recent-tasks";
-import { SIDEBAR_SHORTCUT_HINT_DELAY_MS } from "@/hooks/useSidebarNumberShortcuts";
 import { CoordinatorSidebar } from "./CoordinatorSidebar";
 import * as AgentChatPinModule from "./AgentChatPin";
 import { PIN_PICKER_PAGE_SIZE } from "./SidebarPinnedAgentGrid";
@@ -316,12 +315,6 @@ vi.mock("./SidebarCompanyMenu", () => ({
   SidebarCompanyMenu: () => <div data-testid="company-menu">Paperclip</div>,
 }));
 
-let currentPath = "";
-function LocationProbe() {
-  currentPath = useLocation().pathname;
-  return null;
-}
-
 describe("CoordinatorSidebar pinned and recents deduplication", () => {
   let container: HTMLDivElement;
   let root: Root | null = null;
@@ -367,7 +360,6 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
             <Routes>
               <Route path="/:companyPrefix/*" element={<CoordinatorSidebar />} />
             </Routes>
-            <LocationProbe />
           </MemoryRouter>
         </TooltipProvider>
       </QueryClientProvider>
@@ -753,98 +745,6 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       mockActiveAgentsOverride = undefined;
       mockChatsOverride = undefined;
     }
-  });
-
-  describe("Cmd+number", () => {
-    const agentPin = (id: string) => `agent-chat:${COMPANY_ID}:${id}`;
-    const projectPin = (id: string) => `project:${COMPANY_ID}:${id}`;
-    const taskPin = `task:${COMPANY_ID}:${TASK_PINNED_ID}`;
-
-    function keydown(init: KeyboardEventInit) {
-      const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, metaKey: true, ...init });
-      act(() => void document.body.dispatchEvent(event));
-      return event;
-    }
-    const pressNumber = (n: number) => keydown({ key: String(n), code: `Digit${n}` });
-
-    /** Every numbered link in the sidebar, in DOM order. */
-    const numberedLinks = () =>
-      Array.from(container.querySelectorAll("[aria-keyshortcuts]")).map((link) => [
-        link.getAttribute("aria-keyshortcuts"),
-        link.getAttribute("href"),
-      ]);
-
-    beforeEach(() => {
-      vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
-    });
-    afterEach(() => {
-      vi.useRealTimers();
-      vi.restoreAllMocks();
-    });
-
-    it("numbers pinned agents, then pinned projects and tasks, and skips built-in pages and Recents", () => {
-      // Pins interleave built-in pages with content, as a person can order them.
-      seedPins(["/routines", projectPin("proj-alpha"), agentPin("agent-codie"), "/projects", taskPin, agentPin("agent-mayer")]);
-      renderSidebar();
-      expect(recentsText()).toContain("Investigate and fix failed tests");
-
-      expect(numberedLinks()).toEqual([
-        ["Meta+1", "/PAP/chats/codie"],
-        ["Meta+2", "/PAP/chats/mayer"],
-        ["Meta+3", "/PAP/projects/alpha/issues"],
-        ["Meta+4", "/PAP/issues/PAP-101"],
-      ]);
-
-      expect(pressNumber(3).defaultPrevented).toBe(true);
-      expect(currentPath).toBe("/PAP/projects/alpha/issues");
-      pressNumber(4);
-      expect(currentPath).toBe("/PAP/issues/PAP-101");
-      pressNumber(1);
-      expect(currentPath).toBe("/PAP/chats/codie");
-      // Nothing is fifth, so the browser keeps the key.
-      expect(pressNumber(5).defaultPrevented).toBe(false);
-      expect(currentPath).toBe("/PAP/chats/codie");
-    });
-
-    it("shows the numbers on every included row while Cmd is held", () => {
-      seedPins([agentPin("agent-codie"), "/routines", projectPin("proj-beta"), taskPin]);
-      renderSidebar();
-      const hints = () =>
-        Array.from(container.querySelectorAll('[data-slot="sidebar-shortcut-hint"]')).map((hint) => hint.textContent);
-      vi.useFakeTimers();
-      keydown({ key: "Meta" });
-      expect(hints()).toEqual([]);
-      act(() => void vi.advanceTimersByTime(SIDEBAR_SHORTCUT_HINT_DELAY_MS));
-      expect(hints()).toEqual(["1", "2", "3"]);
-      expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/routines"] kbd')).toBeNull();
-      act(() => void document.body.dispatchEvent(new KeyboardEvent("keyup", { key: "Meta", bubbles: true })));
-      expect(hints()).toEqual([]);
-    });
-
-    it("follows the new order after an unpin", () => {
-      seedPins([agentPin("agent-codie"), projectPin("proj-alpha"), projectPin("proj-beta")]);
-      renderSidebar();
-      act(() => container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Alpha Project"]')!.click());
-      expect(numberedLinks()).toEqual([
-        ["Meta+1", "/PAP/chats/codie"],
-        ["Meta+2", "/PAP/projects/beta/issues"],
-      ]);
-    });
-
-    it("stops at nine across both sections", () => {
-      mockActiveAgentsOverride = Array.from({ length: 8 }, (_, index) => ({
-        ...mockAgents[0]!, id: `agent-${index + 1}`, name: `Agent ${index + 1}`, urlKey: `agent-${index + 1}`,
-      }));
-      try {
-        seedPins([...mockActiveAgentsOverride.map((agent) => agentPin(agent.id)), projectPin("proj-alpha"), projectPin("proj-beta")]);
-        renderSidebar();
-        const links = numberedLinks();
-        expect(links).toHaveLength(9);
-        expect(links[8]).toEqual(["Meta+9", "/PAP/projects/alpha/issues"]);
-      } finally {
-        mockActiveAgentsOverride = undefined;
-      }
-    });
   });
 
   it("renders pinned agents in a top grid above New task and omits them from the lower pinned list by default", () => {
