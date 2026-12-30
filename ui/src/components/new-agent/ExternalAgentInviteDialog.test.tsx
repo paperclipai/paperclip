@@ -483,8 +483,9 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
       stop: { status: stop, nativeEffectsUnknown },
     };
     mocks.resumeMuse.mockResolvedValue({ agent: { id: "maia", name: "Maia", status: "idle" }, binding });
-    mocks.getMuseConnection.mockResolvedValue({ enabled: true, publicOrigin: "https://paperclip.example",
-      canConfigureConnection: true, agentLifecycleState: "ready", agentStatus: "idle", binding });
+    const connection = { enabled: true, publicOrigin: "https://paperclip.example",
+      canConfigureConnection: true, agentLifecycleState: "ready", agentStatus: "idle", binding };
+    mocks.getMuseConnection.mockResolvedValue(connection);
     const client = await renderDialog({ experimental: { enableMuse: true }, initialPreset: "muse" });
     await vi.waitFor(() => expect(document.body.textContent).toContain(message));
     expect(document.body.textContent).toContain("Reconnecting Maia in Acme won’t clear the earlier Stop");
@@ -494,6 +495,21 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(document.querySelector('button[aria-label="Copy setup prompt"]')).toBeNull();
     expect(mocks.pairMuse).not.toHaveBeenCalled();
     expect(mocks.verifyMuse).not.toHaveBeenCalled();
+
+    mocks.getMuseConnection.mockResolvedValue({ ...connection,
+      binding: { ...binding, stop: { status: "none", nativeEffectsUnknown: false } } });
+    await client.invalidateQueries({ queryKey: ["muse-binding", "company-1", "user-1", "maia"] });
+    if (status === "pairing") {
+      await vi.waitFor(() => expect(mocks.pairMuse).toHaveBeenCalledExactlyOnceWith(
+        "company-1", "maia", { replaceBindingId: binding.id, expectedRevision: binding.revision },
+      ));
+    } else if (status === "connected") {
+      await vi.waitFor(() => expect(mocks.verifyMuse).toHaveBeenCalledExactlyOnceWith(
+        "company-1", "maia", { bindingId: binding.id, generation: binding.generation, expectedRevision: binding.revision },
+      ));
+    } else {
+      await vi.waitFor(() => expect(document.body.textContent).toContain(status === "ready" ? "Muse is connected" : "Reconnect Muse"));
+    }
     client.clear();
   });
 
