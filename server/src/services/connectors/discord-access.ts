@@ -298,6 +298,7 @@ export async function authorizeDiscordChannel(
   options?: {
     requireReadHistory?: boolean;
     guildContext?: GuildPermissionContext;
+    enabledResourceIds?: ReadonlySet<string>;
   },
 ): Promise<AuthorizedDiscordChannel> {
   const requireReadHistory = options?.requireReadHistory ?? true;
@@ -453,24 +454,29 @@ export async function authorizeDiscordChannel(
 
   // Allowed Channels controls responses and writes, not reads.
   const resourceChannelId = isThread ? permissionChannel.id : channel.id;
-  const [resource] = await db
-    .select({
-      enabled: chatEndpointResources.enabled,
-      availability: chatEndpointResources.availability,
-    })
-    .from(chatEndpointResources)
-    .where(
-      and(
-        eq(chatEndpointResources.companyId, authority.endpoint.companyId),
-        eq(chatEndpointResources.endpointId, authority.endpoint.id),
-        eq(chatEndpointResources.providerResourceId, resourceChannelId),
-      ),
-    )
-    .limit(1);
+  let responsesEnabled: boolean;
+  if (options?.enabledResourceIds) {
+    responsesEnabled = options.enabledResourceIds.has(resourceChannelId);
+  } else {
+    const [resource] = await db
+      .select({
+        enabled: chatEndpointResources.enabled,
+        availability: chatEndpointResources.availability,
+      })
+      .from(chatEndpointResources)
+      .where(
+        and(
+          eq(chatEndpointResources.companyId, authority.endpoint.companyId),
+          eq(chatEndpointResources.endpointId, authority.endpoint.id),
+          eq(chatEndpointResources.providerResourceId, resourceChannelId),
+        ),
+      )
+      .limit(1);
 
-  const responsesEnabled = Boolean(
-    resource && resource.enabled && resource.availability === "available",
-  );
+    responsesEnabled = Boolean(
+      resource && resource.enabled && resource.availability === "available",
+    );
+  }
 
   return {
     id: channel.id,
@@ -493,10 +499,56 @@ export async function authorizeDiscordChannel(
 }
 
 /**
- * Records a durable `discord_private_source` taint marker BEFORE returning
- * content from a 1:1 DM, private thread (`type === 12`), or restricted guild
- * channel where `@everyone` lacks `VIEW_CHANNEL`.
+ * Records durable `discord_private_source` taint markers BEFORE returning
+ * content or metadata from 1:1 DMs, private threads (`type === 12`), or
+ * restricted guild channels where `@everyone` lacks `VIEW_CHANNEL`.
  */
+export async function recordDiscordPrivateSourceBoundaries(
+  db: DiscordBoundaryDb,
+  authority: Pick<
+    DiscordTaskAuthority,
+    "endpoint" | "issueId" | "conversation" | "principalId" | "discordUserId"
+  >,
+  sources: ReadonlyArray<
+    Pick<AuthorizedDiscordChannel, "id" | "isPrivateSource" | "surface">
+  >,
+): Promise<void> {
+  const uniquePrivate = new Map<
+    string,
+    Pick<AuthorizedDiscordChannel, "id" | "isPrivateSource" | "surface">
+  >();
+  for (const source of sources) {
+    if (source.isPrivateSource && !uniquePrivate.has(source.id)) {
+      uniquePrivate.set(source.id, source);
+    }
+  }
+  if (uniquePrivate.size === 0) return;
+
+  const rows = [...uniquePrivate.values()].map((source) => ({
+    companyId: authority.endpoint.companyId,
+    endpointId: authority.endpoint.id,
+    conversationId: authority.conversation?.id ?? null,
+    principalId: authority.principalId,
+    kind: "discord_private_source",
+    providerActionId: `discord-private:${authority.issueId}:${source.id}:${authority.discordUserId}`,
+    status: "processed",
+    payload: {
+      issueId: authority.issueId,
+      channelId: source.id,
+      surface: source.surface,
+      requesterId: authority.discordUserId,
+    },
+    result: null,
+  }));
+
+  await db
+    .insert(chatActions)
+    .values(rows)
+    .onConflictDoNothing({
+      target: [chatActions.endpointId, chatActions.providerActionId],
+    });
+}
+
 export async function recordDiscordPrivateSourceBoundary(
   db: DiscordBoundaryDb,
   authority: Pick<
@@ -505,33 +557,91 @@ export async function recordDiscordPrivateSourceBoundary(
   >,
   source: Pick<AuthorizedDiscordChannel, "id" | "isPrivateSource" | "surface">,
 ): Promise<void> {
-  if (!source.isPrivateSource) return;
+  await recordDiscordPrivateSourceBoundaries(db, authority, [source]);
+}
 
-  // In a Discord-origin task that started in a public guild channel, reading a
-  // second distinct private source still records the taint so no exfiltration
-  // can ever leave to the public channel.
-  const providerActionId = `discord-private:${authority.issueId}:${source.id}:${authority.discordUserId}`;
-  await db
-    .insert(chatActions)
-    .values({
-      companyId: authority.endpoint.companyId,
-      endpointId: authority.endpoint.id,
-      conversationId: authority.conversation?.id ?? null,
-      principalId: authority.principalId,
-      kind: "discord_private_source",
-      providerActionId,
-      status: "processed",
-      payload: {
-        issueId: authority.issueId,
-        channelId: source.id,
-        surface: source.surface,
-        requesterId: authority.discordUserId,
-      },
-      result: null,
-    })
-    .onConflictDoNothing({
-      target: [chatActions.endpointId, chatActions.providerActionId],
+/**
+ * Records a durable `discord_private_source` taint marker when the task itself
+ * originated in a private Discord surface (1:1 DM, private thread, or
+ * restricted guild channel), so private-start tasks cannot exfiltrate to public
+ * channels even without calling a Discord read tool first.
+ */
+export async function recordDiscordOriginBoundary(
+  db: Db,
+  authority: Pick<
+    DiscordTaskAuthority,
+    | "endpoint"
+    | "guildId"
+    | "botUserId"
+    | "discordUserId"
+    | "issueId"
+    | "principalId"
+    | "conversation"
+  >,
+  client: DiscordClient,
+): Promise<void> {
+  if (!authority.conversation) return;
+  const originChannelId = discordChannelIdFromConversation(authority.conversation);
+  if (!originChannelId) return;
+
+  if (authority.conversation.isDirectMessage) {
+    await recordDiscordPrivateSourceBoundary(db, authority, {
+      id: originChannelId,
+      isPrivateSource: true,
+      surface: "dm",
     });
+    return;
+  }
+
+  const originChannel = await authorizeDiscordChannel(
+    db,
+    authority,
+    client,
+    originChannelId,
+    { requireReadHistory: false },
+  );
+  await recordDiscordPrivateSourceBoundary(db, authority, originChannel);
+}
+
+export interface DiscordPrivateSourceRecord {
+  endpointId: string;
+  channelId: string;
+}
+
+/**
+ * Lists all recorded `discord_private_source` taint markers for a task across
+ * ALL Discord endpoints in the company so a second bot connection cannot bypass
+ * another endpoint's private-source taint.
+ */
+export async function listDiscordPrivateSources(
+  db: DiscordBoundaryDb,
+  companyId: string,
+  issueId: string,
+): Promise<DiscordPrivateSourceRecord[]> {
+  const rows = await db
+    .select({
+      endpointId: chatActions.endpointId,
+      channelId: sql<string>`${chatActions.payload}->>'channelId'`,
+    })
+    .from(chatActions)
+    .where(
+      and(
+        eq(chatActions.companyId, companyId),
+        eq(chatActions.kind, "discord_private_source"),
+        eq(chatActions.status, "processed"),
+        sql`${chatActions.payload}->>'issueId' = ${issueId}`,
+      ),
+    );
+  const seen = new Set<string>();
+  const result: DiscordPrivateSourceRecord[] = [];
+  for (const row of rows) {
+    if (!row.channelId) continue;
+    const key = `${row.endpointId}:${row.channelId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({ endpointId: row.endpointId, channelId: row.channelId });
+  }
+  return result;
 }
 
 export async function listDiscordPrivateSourceChannels(
@@ -540,31 +650,25 @@ export async function listDiscordPrivateSourceChannels(
   endpointId: string,
   issueId: string,
 ): Promise<string[]> {
-  const rows = await db
-    .select({
-      channelId: sql<string>`${chatActions.payload}->>'channelId'`,
-    })
-    .from(chatActions)
-    .where(
-      and(
-        eq(chatActions.companyId, companyId),
-        eq(chatActions.endpointId, endpointId),
-        eq(chatActions.kind, "discord_private_source"),
-        eq(chatActions.status, "processed"),
-        sql`${chatActions.payload}->>'issueId' = ${issueId}`,
-      ),
-    );
-  return [...new Set(rows.map((r) => r.channelId).filter(Boolean))];
+  const sources = await listDiscordPrivateSources(db, companyId, issueId);
+  return [
+    ...new Set(
+      sources
+        .filter((source) => source.endpointId === endpointId)
+        .map((source) => source.channelId),
+    ),
+  ];
 }
 
 /**
  * Enforces the `discord_private_source` taint boundary for automatic
  * `chat_publications` in `publications/authorization.ts`.
  *
- * A tainted task may only publish to:
+ * A tainted task may only publish on the same Discord endpoint to:
  * - the exact single private source channel/thread, OR
  * - the requester's 1:1 DM (`isDirectMessage === true`).
- * Publishing to any public guild channel or a different private channel fails closed.
+ * Publishing to any public guild channel, a different private channel, or any
+ * destination on a different Discord endpoint fails closed.
  */
 export async function discordPublicationAllowed(
   db: DiscordBoundaryDb,
@@ -575,17 +679,18 @@ export async function discordPublicationAllowed(
   isDirectMessage: boolean,
 ): Promise<boolean> {
   if (!issueId) return true;
-  const privateSources = await listDiscordPrivateSourceChannels(
-    db,
-    companyId,
-    endpointId,
-    issueId,
-  );
+  const privateSources = await listDiscordPrivateSources(db, companyId, issueId);
   if (privateSources.length === 0) return true;
+  if (privateSources.some((source) => source.endpointId !== endpointId)) {
+    return false;
+  }
   if (isDirectMessage) return true;
   const targetChannelId = extractDiscordChannelId(externalDestinationId);
   if (!targetChannelId) return false;
-  return privateSources.length === 1 && privateSources[0] === targetChannelId;
+  return (
+    privateSources.length === 1 &&
+    privateSources[0]!.channelId === targetChannelId
+  );
 }
 
 /**
@@ -630,21 +735,33 @@ export async function authorizeDiscordWrite(
     }
   }
 
-  // Enforce discord_private_source taint boundary
-  const privateSources = await listDiscordPrivateSourceChannels(
+  // Enforce discord_private_source taint boundary across all Discord endpoints
+  const privateSources = await listDiscordPrivateSources(
     db,
     authority.endpoint.companyId,
-    authority.endpoint.id,
     authority.issueId,
   );
-  if (privateSources.length > 0 && authorized.surface !== "dm") {
-    const matchesSinglePrivateSource =
-      privateSources.length === 1 && privateSources[0] === authorized.id;
-    if (!matchesSinglePrivateSource) {
+  if (privateSources.length > 0) {
+    if (
+      privateSources.some(
+        (source) => source.endpointId !== authority.endpoint.id,
+      )
+    ) {
       throw forbidden(
-        "Private Discord content cannot be posted to a public or different channel. Reply in the same private channel/thread or use discord_open_dm to send to the requester's 1:1 DM.",
+        "Private Discord content from another Discord connection cannot be written through a different Discord connection.",
         { code: "discord_private_research_boundary" },
       );
+    }
+    if (authorized.surface !== "dm") {
+      const matchesSinglePrivateSource =
+        privateSources.length === 1 &&
+        privateSources[0]!.channelId === authorized.id;
+      if (!matchesSinglePrivateSource) {
+        throw forbidden(
+          "Private Discord content cannot be posted to a public or different channel. Reply in the same private channel/thread or use discord_open_dm to send to the requester's 1:1 DM.",
+          { code: "discord_private_research_boundary" },
+        );
+      }
     }
   }
 

@@ -42,6 +42,16 @@ export function DiscordCapabilitiesView({
       )}
       {capabilities && (
         <div className="space-y-3">
+          {capabilities.checkedChannel && (
+            <p className="text-xs text-muted-foreground">
+              Checked against channel{" "}
+              <span className="font-mono text-foreground">
+                {capabilities.checkedChannel.name}
+              </span>
+              . Channel-specific permission overwrites in other channels may
+              differ.
+            </p>
+          )}
           {!capabilities.messageContentIntentEnabled && (
             <div className="rounded-lg border border-border bg-muted p-3 space-y-1">
               <p className="text-sm font-medium">

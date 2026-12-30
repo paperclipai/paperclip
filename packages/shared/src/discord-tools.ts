@@ -345,6 +345,10 @@ export interface DiscordToolCapabilities {
   botTokenAvailable: boolean;
   guildVerified: boolean;
   messageContentIntentEnabled: boolean;
+  checkedChannel: {
+    id: string;
+    name: string;
+  } | null;
   permissions: Array<{
     permission: DiscordPermissionName;
     required: boolean;

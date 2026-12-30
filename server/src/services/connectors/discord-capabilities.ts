@@ -214,6 +214,14 @@ export async function discordCapabilities(
     botTokenAvailable,
     guildVerified,
     messageContentIntentEnabled,
+    checkedChannel: sampleChannel
+      ? {
+          id: sampleChannel.id,
+          name: sampleChannel.name
+            ? `#${sampleChannel.name}`
+            : sampleChannel.id,
+        }
+      : null,
     permissions,
     missingPermissions,
     limitations: [

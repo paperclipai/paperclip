@@ -23,6 +23,7 @@ import {
   authorizeDiscordWrite,
   DISCORD_PERMISSION_BITS,
   isDiscordThreadType,
+  recordDiscordOriginBoundary,
   type AuthorizedDiscordChannel,
 } from "./discord-access.js";
 import {
@@ -71,6 +72,7 @@ async function verifyBotAuthoredDiscordMessage(
           eq(chatActions.endpointId, authority.endpoint.id),
           eq(chatActions.kind, "discord_tool_write"),
           eq(chatActions.status, "processed"),
+          sql`${chatActions.payload}->>'name' in ('discord_post_message', 'discord_upload_file')`,
           sql`${chatActions.result}->>'messageId' = ${messageId}`,
           sql`${chatActions.result}->>'channel' = ${target.id}`,
         ),
@@ -186,6 +188,9 @@ export async function executeDiscordWrite(
     authority.botToken,
     options.fetchImpl ?? fetch,
   );
+
+  // Record origin private-source taint for private-start tasks BEFORE write authorization.
+  await recordDiscordOriginBoundary(db, authority, client);
 
   // Pre-flight authority & destination validation BEFORE claiming a durable receipt.
   let authorizedTarget: AuthorizedDiscordChannel | null = null;
@@ -370,30 +375,17 @@ export async function executeDiscordWrite(
 
   const action = claim.action;
 
-  // Recheck live authority right before transport I/O
-  const liveAuthority = await resolveDiscordTaskAuthority(db, binding);
-  if (liveAuthority.revision !== authority.revision) {
-    await db.transaction(async (tx) => {
-      await notifyChatPublicationWork(tx);
-      await tx
-        .update(chatActions)
-        .set({
-          status: "failed",
-          result: {
-            code: "discord_authorization_changed",
-            retryable: false,
-            message: "Discord authority changed before execution",
-          },
-          updatedAt: new Date(),
-        })
-        .where(eq(chatActions.id, action.id));
-    });
-    throw forbidden("Discord authority changed before execution", {
-      code: "discord_authorization_changed",
-    });
-  }
-
   try {
+    // Recheck live authority right before transport I/O inside settlement try
+    // so any pre-send failure/revocation settles the claimed processing receipt
+    // as a definite failed receipt instead of stranding it in processing.
+    const liveAuthority = await resolveDiscordTaskAuthority(db, binding);
+    if (liveAuthority.revision !== authority.revision) {
+      throw forbidden("Discord authority changed before execution", {
+        code: "discord_authorization_changed",
+      });
+    }
+
     let receipt: DiscordObject;
 
     switch (tool.name) {

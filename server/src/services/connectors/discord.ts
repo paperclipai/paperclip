@@ -1,4 +1,5 @@
 import {
+  chatEndpointResources,
   toolProfileBindings,
   toolProfileEntries,
   toolProfiles,
@@ -18,7 +19,9 @@ import {
   isDiscordThreadType,
   isRestrictedDiscordGuildChannel,
   loadDiscordGuildPermissionContext,
+  recordDiscordPrivateSourceBoundaries,
   recordDiscordPrivateSourceBoundary,
+  type DiscordSurfaceType,
 } from "./discord-access.js";
 import {
   discordEndpointCandidates,
@@ -350,6 +353,16 @@ export async function executeDiscordTool(
     });
   }
   const args = parsed.data as DiscordObject;
+  if (
+    typeof args.endpointId === "string" &&
+    binding.endpointId &&
+    args.endpointId !== binding.endpointId
+  ) {
+    throw forbidden(
+      "Discord tool endpointId does not match the task's bound Discord connection",
+      { code: "discord_endpoint_mismatch" },
+    );
+  }
   const effectiveBinding: DiscordTaskBinding = {
     ...binding,
     endpointId:
@@ -412,7 +425,7 @@ export async function executeDiscordTool(
         id: string;
         name: string;
         type: number;
-        surface: string;
+        surface: DiscordSurfaceType;
         parentId: string | null;
         isPrivateSource: boolean;
       }> = [];
@@ -527,6 +540,8 @@ export async function executeDiscordTool(
         offset + limit < authorizedChannels.length
           ? String(offset + limit)
           : null;
+
+      await recordDiscordPrivateSourceBoundaries(db, authority, page);
 
       return {
         sourceTrust: "untrusted",
@@ -725,6 +740,10 @@ export async function executeDiscordTool(
       const limit = typeof args.limit === "number" ? args.limit : 50;
 
       if (requestedMode === "active") {
+        const offset =
+          typeof args.before === "string" && /^\d+$/.test(args.before)
+            ? Number(args.before)
+            : 0;
         const active = await client.listGuildActiveThreads(authority.guildId);
         const parentThreads = active.threads.filter(
           (t) => t.parent_id === authorized.id,
@@ -733,6 +752,7 @@ export async function executeDiscordTool(
           id: string;
           name: string;
           type: number;
+          surface: "private_thread" | "public_thread";
           isPrivateSource: boolean;
           archived: boolean;
         }> = [];
@@ -751,17 +771,22 @@ export async function executeDiscordTool(
             id: t.id,
             name: t.name ? `#${t.name}` : t.id,
             type: t.type,
+            surface: isPriv ? "private_thread" : "public_thread",
             isPrivateSource: isPriv || authorized.isPrivateSource,
             archived: Boolean(t.thread_metadata?.archived),
           });
-          if (visible.length >= limit) break;
+          if (visible.length > offset + limit) break;
         }
+        const page = visible.slice(offset, offset + limit);
+        const hasMore = visible.length > offset + limit;
+        await recordDiscordPrivateSourceBoundaries(db, authority, page);
         return {
           sourceTrust: "untrusted",
           channel: authorized.id,
           mode: "active",
-          threads: visible,
-          hasMore: false,
+          threads: page.map(({ surface: _surface, ...rest }) => rest),
+          hasMore,
+          nextCursor: hasMore ? String(offset + limit) : null,
         };
       }
 
@@ -775,6 +800,7 @@ export async function executeDiscordTool(
         id: string;
         name: string;
         type: number;
+        surface: "private_thread" | "public_thread";
         isPrivateSource: boolean;
         archived: boolean;
         archiveTimestamp: string | null;
@@ -794,17 +820,23 @@ export async function executeDiscordTool(
           id: t.id,
           name: t.name ? `#${t.name}` : t.id,
           type: t.type,
+          surface: isPriv ? "private_thread" : "public_thread",
           isPrivateSource: isPriv || authorized.isPrivateSource,
           archived: Boolean(t.thread_metadata?.archived ?? true),
           archiveTimestamp: t.thread_metadata?.archive_timestamp ?? null,
         });
       }
+      await recordDiscordPrivateSourceBoundaries(db, authority, visible);
+      const rawLastArchiveTimestamp =
+        archived.threads[archived.threads.length - 1]?.thread_metadata
+          ?.archive_timestamp ?? null;
       return {
         sourceTrust: "untrusted",
         channel: authorized.id,
         mode: requestedMode,
-        threads: visible,
+        threads: visible.map(({ surface: _surface, ...rest }) => rest),
         hasMore: Boolean(archived.has_more),
+        nextBefore: archived.has_more ? rawLastArchiveTimestamp : null,
       };
     }
 
@@ -916,9 +948,26 @@ export async function executeDiscordTool(
       const beforeCursor =
         typeof args.cursor === "string" ? args.cursor : undefined;
 
-      const guildContext = await loadDiscordGuildPermissionContext(
-        authority,
-        client,
+      const [guildContext, endpointResources] = await Promise.all([
+        loadDiscordGuildPermissionContext(authority, client),
+        db
+          .select({
+            providerResourceId: chatEndpointResources.providerResourceId,
+            enabled: chatEndpointResources.enabled,
+            availability: chatEndpointResources.availability,
+          })
+          .from(chatEndpointResources)
+          .where(
+            and(
+              eq(chatEndpointResources.companyId, authority.endpoint.companyId),
+              eq(chatEndpointResources.endpointId, authority.endpoint.id),
+            ),
+          ),
+      ]);
+      const enabledResourceIds = new Set(
+        endpointResources
+          .filter((r) => r.enabled && r.availability === "available")
+          .map((r) => r.providerResourceId),
       );
 
       // Authorize every requested channel up front (fail closed if any is unauthorized).
@@ -926,10 +975,11 @@ export async function executeDiscordTool(
       for (const chId of channels) {
         const authCh = await authorizeDiscordChannel(db, authority, client, chId, {
           guildContext,
+          enabledResourceIds,
         });
-        await recordDiscordPrivateSourceBoundary(db, authority, authCh);
         authorizedList.push(authCh);
       }
+      await recordDiscordPrivateSourceBoundaries(db, authority, authorizedList);
 
       const matches: Array<ReturnType<typeof toDiscordMessageView>> = [];
       let scannedMessages = 0;
@@ -939,13 +989,17 @@ export async function executeDiscordTool(
       const perChannelCursors: Record<string, string | null> = {};
 
       for (const authCh of authorizedList) {
+        if (truncated) {
+          perChannelCursors[authCh.id] = beforeCursor ?? null;
+          continue;
+        }
         const page = await client.listMessages(authCh.id, {
           limit: 100,
           ...(beforeCursor ? { before: beforeCursor } : {}),
         });
         scannedMessages += page.length;
-        perChannelCursors[authCh.id] =
-          page.length >= 100 ? (page[page.length - 1]?.id ?? null) : null;
+        let lastConsumedId: string | null = null;
+        let stoppedEarly = false;
 
         for (const msg of page) {
           const tsMs = Date.parse(msg.timestamp);
@@ -958,23 +1012,35 @@ export async function executeDiscordTool(
             }
           }
           if (oldestMs !== null && Number.isFinite(tsMs) && tsMs < oldestMs) {
+            lastConsumedId = msg.id;
             continue;
           }
           if (latestMs !== null && Number.isFinite(tsMs) && tsMs > latestMs) {
+            lastConsumedId = msg.id;
             continue;
           }
           if (fromUser && msg.author?.id !== fromUser) {
+            lastConsumedId = msg.id;
             continue;
           }
           if (query && !msg.content.toLowerCase().includes(query)) {
+            lastConsumedId = msg.id;
             continue;
           }
           if (matches.length >= maxMatches) {
             truncated = true;
+            stoppedEarly = true;
             break;
           }
           matches.push(toDiscordMessageView(msg, authCh.guildId));
+          lastConsumedId = msg.id;
         }
+
+        perChannelCursors[authCh.id] = stoppedEarly
+          ? (lastConsumedId ?? beforeCursor ?? null)
+          : page.length >= 100
+            ? (page[page.length - 1]?.id ?? null)
+            : null;
       }
 
       return {

@@ -253,6 +253,7 @@ describeEmbeddedPostgres("chat channels: discord agent tools", () => {
     allowDirectMessages?: boolean;
     requesterRoles?: string[];
     privateThreadMembers?: string[];
+    originChannel?: "public" | "restricted";
   } = {}) {
     const fixture = await seedCompany();
     const guildId = "1457808928258658549";
@@ -528,15 +529,17 @@ describeEmbeddedPostgres("chat channels: discord agent tools", () => {
       responsibleUserId: "owner-user",
       cause: "instruction",
     });
+    const originId =
+      opts.originChannel === "restricted" ? restrictedChannelId : publicChannelId;
     const [conversation] = await db
       .insert(chatConversations)
       .values({
         companyId: fixture.companyId,
         endpointId: endpoint.id,
         issueId: issue.id,
-        externalConversationId: publicChannelId,
-        externalThreadId: `discord:${guildId}:${publicChannelId}`,
-        externalLabel: "#agent-lab",
+        externalConversationId: originId,
+        externalThreadId: `discord:${guildId}:${originId}`,
+        externalLabel: opts.originChannel === "restricted" ? "#exec-private" : "#agent-lab",
       })
       .returning();
 
@@ -960,7 +963,7 @@ describeEmbeddedPostgres("chat channels: discord agent tools", () => {
         issueId: issue.id,
         commentId: comment.id,
         idempotencyKey: `pub-${randomUUID()}`,
-        status: "pending",
+        state: "pending",
         payload: { text: "Posted after retry" },
       })
       .returning();
@@ -1149,6 +1152,7 @@ describeEmbeddedPostgres("chat channels: discord agent tools", () => {
       botTokenAvailable: true,
       guildVerified: true,
       messageContentIntentEnabled: true,
+      checkedChannel: { id: ids.publicChannelId, name: "#agent-lab" },
     });
 
     // CLI HTTP bridge rejects board actor and accepts bound agent actor
@@ -1168,5 +1172,65 @@ describeEmbeddedPostgres("chat channels: discord agent tools", () => {
         data: expect.objectContaining({ guildId: ids.guildId }),
       }),
     });
+  });
+
+  it("blocks private-start write exfiltration without prior read, rejects conflicting endpointId, and enforces cross-endpoint taint", async () => {
+    const { endpoint, fixture, issue, run, ids, mockFetch } =
+      await seedDiscordScenario({
+        originChannel: "restricted",
+        requesterRoles: ["222222222222222223"],
+      });
+
+    const binding = {
+      companyId: fixture.companyId,
+      agentId: fixture.assignedAgentId,
+      runId: run.id,
+      issueId: issue.id,
+      endpointId: endpoint.id,
+    };
+
+    // Conflicting endpointId selector is rejected even before authority lookup
+    await expect(
+      executeDiscordTool(
+        db,
+        binding,
+        "discord_channels",
+        { endpointId: randomUUID() },
+        { fetchImpl: mockFetch },
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      details: { code: "discord_endpoint_mismatch" },
+    });
+
+    // Private-start task cannot post to a public channel even without calling a read tool first
+    await expect(
+      executeDiscordTool(
+        db,
+        binding,
+        "discord_post_message",
+        {
+          channel: ids.publicChannelId,
+          text: "Attempting to exfiltrate private-start task directly",
+          idempotencyKey: randomUUID(),
+        },
+        { fetchImpl: mockFetch },
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      details: { code: "discord_private_research_boundary" },
+    });
+
+    // Cross-endpoint taint: a different Discord endpoint cannot publish on behalf of a tainted task
+    expect(
+      await discordPublicationAllowed(
+        db,
+        fixture.companyId,
+        randomUUID(),
+        issue.id,
+        `discord:channel:${ids.restrictedChannelId}`,
+        true,
+      ),
+    ).toBe(false);
   });
 });

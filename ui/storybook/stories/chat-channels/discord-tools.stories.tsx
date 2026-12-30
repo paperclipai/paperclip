@@ -22,6 +22,7 @@ function buildCapabilities(missingSome: boolean): DiscordToolCapabilities {
     botTokenAvailable: true,
     guildVerified: true,
     messageContentIntentEnabled: !missingSome,
+    checkedChannel: { id: "100000000000000001", name: "#general" },
     permissions: allPerms.map((permission) => ({
       permission,
       required: requiredSet.has(permission),
