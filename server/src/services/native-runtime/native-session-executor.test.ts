@@ -117,6 +117,7 @@ import { DatabaseSync } from "node:sqlite";
 import { nativeSha256 } from "./canonical.js";
 import { resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 import { captureNativeHarnessArchive } from "./native-harness-backup-archive.js";
+import { omitUnsafeRemoteCheckpointEntries } from "./remote-checkpoint-archive.js";
 import { REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT, RemoteRunnerRecoveryError, readRemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
 import { REMOTE_RUNNER_RECONNECT_GRACE_MS } from "./native-runner-recovery-contract.js";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
@@ -6857,6 +6858,136 @@ describe("remote provider checkpoint snapshots", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("omits a symlink chain that escapes through another confined link", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-checkpoint-link-chain-"));
+    const live = join(root, "live");
+    const backup = join(root, "backup");
+    const replacement = join(root, "replacement");
+    try {
+      await mkdir(join(live, "real"), { recursive: true });
+      await mkdir(join(live, "a"), { recursive: true });
+      await writeFile(join(live, "session.json"), "resume-state");
+      await writeFile(join(root, "outside.txt"), "secret-outside");
+      await symlink("../real", join(live, "a", "b"));
+      await symlink("a/b/../../outside.txt", join(live, "c"));
+      await syncRemoteRunnerDirectoryOut({
+        runner: { execute: localCheckpointExecute() } as never,
+        sourcePath: live,
+        targetPath: backup,
+        mode: 0o700,
+      });
+      expect(await readFile(join(backup, "session.json"), "utf8")).toBe("resume-state");
+      expect(await readlink(join(backup, "a", "b"))).toBe("../real");
+      await expect(lstat(join(backup, "c"))).rejects.toMatchObject({ code: "ENOENT" });
+      await symlink("a/b/../../outside.txt", join(backup, "c"));
+      await mkdir(replacement, { recursive: true });
+      await writeFile(join(replacement, "preserved.txt"), "preserved");
+      await expect(
+        stageRemoteRunnerDirectory({
+          target: { kind: "remote", transport: "ssh", remoteCwd: root } as never,
+          runner: { execute: localCheckpointExecute() } as never,
+          sourcePath: backup,
+          targetPath: replacement,
+          mode: 0o700,
+          checkpointRestore: true,
+        }),
+      ).rejects.toThrow("runner_remote_checkpoint_unsafe_entry");
+      expect(await readFile(join(replacement, "preserved.txt"), "utf8")).toBe("preserved");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { name: "SSH", syncIn: false },
+    { name: "sandbox", syncIn: true },
+  ])("restores an older $name checkpoint that still contains hard-linked files", async ({ syncIn }) => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-checkpoint-restore-hardlink-"));
+    const backup = join(root, "backup");
+    const replacement = join(root, "replacement");
+    try {
+      await mkdir(backup, { recursive: true });
+      await writeFile(join(backup, "session.json"), "resume-state");
+      await writeFile(join(backup, "shared"), "shared-body");
+      await link(join(backup, "shared"), join(backup, "shared-alias"));
+      expect((await lstat(join(backup, "shared"))).nlink).toBeGreaterThan(1);
+      await stageRemoteRunnerDirectory({
+        target: {
+          kind: "remote",
+          transport: syncIn ? "provider" : "ssh",
+          remoteCwd: root,
+          runner: { syncIn: copyCheckpointTree },
+        } as never,
+        runner: {
+          execute: localCheckpointExecute(),
+          ...(syncIn ? { syncIn: copyCheckpointTree } : {}),
+        } as never,
+        sourcePath: backup,
+        targetPath: replacement,
+        mode: 0o700,
+        checkpointRestore: true,
+      });
+      expect(await readFile(join(replacement, "session.json"), "utf8")).toBe("resume-state");
+      expect(await readFile(join(replacement, "shared"), "utf8")).toBe("shared-body");
+      expect(await readFile(join(replacement, "shared-alias"), "utf8")).toBe("shared-body");
+      expect((await lstat(join(replacement, "shared"))).nlink).toBe(1);
+      expect((await lstat(join(replacement, "shared-alias"))).nlink).toBe(1);
+      expect((await lstat(join(backup, "shared"))).nlink).toBeGreaterThan(1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a hard-linked session file when the old copy name already exists", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-checkpoint-hardlink-copy-"));
+    const live = join(root, "live");
+    const backup = join(root, "backup");
+    try {
+      await mkdir(live, { recursive: true });
+      await writeFile(join(live, "session.json"), "resume-state");
+      await writeFile(join(live, "shared"), "shared-body");
+      await writeFile(join(live, "shared.paperclip-checkpoint-copy"), "keep-me");
+      await link(join(live, "shared"), join(live, "shared-alias"));
+      await syncRemoteRunnerDirectoryOut({
+        runner: { execute: localCheckpointExecute() } as never,
+        sourcePath: live,
+        targetPath: backup,
+        mode: 0o700,
+      });
+      expect(await readFile(join(backup, "shared"), "utf8")).toBe("shared-body");
+      expect(await readFile(join(backup, "shared-alias"), "utf8")).toBe("shared-body");
+      expect(await readFile(join(backup, "shared.paperclip-checkpoint-copy"), "utf8")).toBe("keep-me");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects rewriting a checkpoint archive that expands past the byte limit", async () => {
+    const pack = tar.pack();
+    const chunks: Buffer[] = [];
+    const gzip = createGzip();
+    const collected = pipeline(
+      pack,
+      gzip,
+      new Writable({
+        write(chunk, _encoding, callback) {
+          chunks.push(Buffer.from(chunk));
+          callback();
+        },
+      }),
+    );
+    pack.entry({ name: "huge.bin", type: "file" }, Buffer.alloc(64, 0));
+    pack.finalize();
+    await collected;
+    await expect(
+      omitUnsafeRemoteCheckpointEntries(Buffer.concat(chunks), {
+        maxArchiveBytes: 1024,
+        maxExpandedBytes: 16,
+        maxEntries: 10,
+      }),
+    ).rejects.toThrow("runner_remote_checkpoint_archive_expanded_too_large");
   });
 });
 

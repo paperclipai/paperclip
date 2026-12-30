@@ -634,6 +634,9 @@ FIFO, or other special file is omitted so one disposable runtime entry cannot
 fail the save. SSH capture rewrites the received archive before extract.
 Sandbox capture snapshots, sanitizes the copy, and leaves the live tree
 untouched. Restore still fails closed: a received archive or durable backup
-that still names an absolute or escaping link is refused. If sandbox disk is
+that still names an absolute or escaping link is refused. A saved tree that
+still contains hard-linked regular files is copied into a staging tree and
+those names become independent files before restore. A received SSH archive
+that still names a hard-link member remains rejected. If sandbox disk is
 full and the snapshot cannot be written, provider `syncOut` may still refuse
 an escaping link.
