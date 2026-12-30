@@ -1,4 +1,9 @@
 import {
+  discordCardPayloadFromMessage,
+  discordSelectionValues,
+  normalizeDiscordSelectionAction,
+} from "./chat-channels/discord/cards.js";
+import {
   isPassiveTeamsAction,
   normalizeTeamsSelectionAction,
   teamsAdaptiveCardFromMessage,
@@ -912,6 +917,127 @@ function installDiscordNativeCommands(
   };
 }
 
+function enhanceDiscordAdapter(adapter: DiscordAdapter): DiscordAdapter {
+  const discord = adapter as unknown as {
+    buildMessagePayload?: (
+      message: AdapterPostableMessage,
+      options?: { clearContentForCard?: boolean },
+    ) => {
+      componentCount: number;
+      embedCount: number;
+      payload: Record<string, unknown>;
+    };
+    handleGatewayInteraction?: (interaction: unknown) => Promise<void>;
+    postEphemeral?: (
+      threadId: string,
+      userId: string,
+      message: AdapterPostableMessage,
+    ) => Promise<{
+      id: string;
+      threadId: string;
+      usedFallback: boolean;
+      raw: unknown;
+    } | null>;
+  };
+
+  if (typeof discord.buildMessagePayload === "function") {
+    const originalBuild = discord.buildMessagePayload.bind(discord);
+    discord.buildMessagePayload = (message, options) => {
+      const cardPayload = discordCardPayloadFromMessage(message);
+      if (!cardPayload) {
+        return originalBuild(message, options);
+      }
+      const payload: Record<string, unknown> = {};
+      if (options?.clearContentForCard) {
+        payload.content = "";
+      }
+      if (cardPayload.embeds.length > 0) {
+        payload.embeds = cardPayload.embeds;
+      }
+      if (cardPayload.components.length > 0 || options?.clearContentForCard) {
+        payload.components = cardPayload.components;
+      }
+      return {
+        componentCount: cardPayload.components.length,
+        embedCount: cardPayload.embeds.length,
+        payload,
+      };
+    };
+  }
+
+  const componentNoticeScope = new AsyncLocalStorage<{ notice?: string }>();
+  const extractNoticeText = (message: AdapterPostableMessage): string => {
+    if (typeof message === "string") return message.trim().slice(0, 1_900);
+    if (message && typeof message === "object") {
+      if ("markdown" in message && typeof message.markdown === "string") {
+        return message.markdown.trim().slice(0, 1_900);
+      }
+      if ("raw" in message && typeof message.raw === "string") {
+        return message.raw.trim().slice(0, 1_900);
+      }
+    }
+    return "";
+  };
+
+  discord.postEphemeral = async (threadId, _userId, message) => {
+    const scope = componentNoticeScope.getStore();
+    const notice = extractNoticeText(message);
+    if (!scope || !notice) return null;
+    scope.notice = notice;
+    return {
+      id: "discord-ephemeral-pending",
+      threadId,
+      usedFallback: false,
+      raw: {},
+    };
+  };
+
+  if (typeof discord.handleGatewayInteraction === "function") {
+    const originalHandle = discord.handleGatewayInteraction.bind(discord);
+    discord.handleGatewayInteraction = async (interaction) => {
+      const candidate = interaction as {
+        isMessageComponent?: () => boolean;
+        deferUpdate?: () => Promise<unknown>;
+        reply?: (payload: Record<string, unknown>) => Promise<unknown>;
+      } | null;
+      if (
+        !candidate ||
+        typeof candidate !== "object" ||
+        typeof candidate.isMessageComponent !== "function" ||
+        !candidate.isMessageComponent()
+      ) {
+        return await originalHandle(interaction);
+      }
+      const scope: { notice?: string } = {};
+      const proxied = new Proxy(candidate, {
+        get(target, prop, receiver) {
+          if (prop === "deferUpdate") {
+            return async () => {
+              if (scope.notice && typeof target.reply === "function") {
+                return await target.reply({
+                  content: scope.notice,
+                  flags: 64,
+                  allowedMentions: { parse: [] },
+                });
+              }
+              return typeof target.deferUpdate === "function"
+                ? await target.deferUpdate()
+                : undefined;
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      return await componentNoticeScope.run(scope, () =>
+        originalHandle(proxied),
+      );
+    };
+  }
+
+  return adapter;
+}
+
 function assertDiscordAdapterCompatibility(adapter: Adapter, chat: Chat): void {
   const discord = adapter as unknown as DiscordAdapterInternals;
   if (discord.paperclipCompatibilityRevision !== "paperclip-discord-v6") {
@@ -1604,7 +1730,7 @@ function createProviderAdapter(
         },
         userName: config.userName,
       };
-      return createDiscordAdapter(adapterConfig);
+      return enhanceDiscordAdapter(createDiscordAdapter(adapterConfig));
     }
     case "microsoft-teams": {
       const adapterConfig: TeamsAdapterConfig = {
@@ -2111,15 +2237,19 @@ function registerCallbacks(
       const event =
         provider === "slack"
           ? normalizeSlackSelectionAction(sourceEvent)
-          : provider === "microsoft-teams"
-            ? normalizeTeamsSelectionAction(sourceEvent)
-            : sourceEvent;
+          : provider === "discord"
+            ? normalizeDiscordSelectionAction(sourceEvent)
+            : provider === "microsoft-teams"
+              ? normalizeTeamsSelectionAction(sourceEvent)
+              : sourceEvent;
       const selectionValues =
         provider === "slack"
           ? slackSelectionValues(sourceEvent)
-          : provider === "microsoft-teams"
-            ? teamsSelectionValues(sourceEvent)
-            : undefined;
+          : provider === "discord"
+            ? discordSelectionValues(sourceEvent)
+            : provider === "microsoft-teams"
+              ? teamsSelectionValues(sourceEvent)
+              : undefined;
       const transport = actionTransport();
       if (!acceptsProviderScope(event.raw)) {
         if (transport === "discord_gateway") {
