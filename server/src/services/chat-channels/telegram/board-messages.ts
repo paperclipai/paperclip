@@ -171,18 +171,23 @@ export function createTelegramBoardMessages(
             }
 
             // Persist the resume and its marker together before waking. Lock
-            // chat_endpoints -> chat_endpoint_resources -> chat-identity
-            // advisory lock -> chat_identity_links -> company_memberships BEFORE
-            // issues FOR UPDATE (#23924).
+            // chat_endpoints -> issues FOR UPDATE -> chat_endpoint_resources ->
+            // chat-identity advisory lock -> chat_identity_links ->
+            // company_memberships (#23924) so concurrent inbound Telegram wakes
+            // cannot deadlock on issues <-> chat_endpoint_resources.
             const issue = await lease.commit(async (tx) => {
-              if (
-                !(await authorizeTelegramBoardPublication(
-                  tx,
-                  currentEndpoint.endpoint,
-                  conversation,
-                  publication,
-                ))
-              ) {
+              const [lockedEndpoint] = await tx
+                .select()
+                .from(chatEndpoints)
+                .where(
+                  and(
+                    eq(chatEndpoints.id, currentEndpoint.endpoint.id),
+                    eq(chatEndpoints.companyId, currentEndpoint.endpoint.companyId),
+                  ),
+                )
+                .for("share")
+                .limit(1);
+              if (!lockedEndpoint) {
                 throw forbidden(
                   "The Telegram message author no longer has access to this conversation",
                 );
@@ -201,6 +206,19 @@ export function createTelegramBoardMessages(
               if (!current) {
                 throw forbidden(
                   "The task is no longer assigned to the Telegram agent",
+                );
+              }
+              if (
+                !(await authorizeTelegramBoardPublication(
+                  tx,
+                  lockedEndpoint,
+                  conversation,
+                  publication,
+                  { endpointAlreadyLocked: true },
+                ))
+              ) {
+                throw forbidden(
+                  "The Telegram message author no longer has access to this conversation",
                 );
               }
               await assertSlackBoardWorkAllowed(
@@ -399,14 +417,18 @@ export function createTelegramBoardMessages(
       requestedAt: saved.createdAt,
       resumeDeferred: true,
       authorize: async (tx) => {
-        if (
-          !(await authorizeTelegramBoardPublication(
-            tx,
-            currentEndpoint.endpoint,
-            conversation,
-            publication,
-          ))
-        ) {
+        const [lockedEndpoint] = await tx
+          .select()
+          .from(chatEndpoints)
+          .where(
+            and(
+              eq(chatEndpoints.id, currentEndpoint.endpoint.id),
+              eq(chatEndpoints.companyId, currentEndpoint.endpoint.companyId),
+            ),
+          )
+          .for("share")
+          .limit(1);
+        if (!lockedEndpoint) {
           throw forbidden(
             "The Telegram message author no longer has access to this conversation",
           );
@@ -425,6 +447,19 @@ export function createTelegramBoardMessages(
         if (!current) {
           throw forbidden(
             "The task is no longer assigned to the Telegram agent",
+          );
+        }
+        if (
+          !(await authorizeTelegramBoardPublication(
+            tx,
+            lockedEndpoint,
+            conversation,
+            publication,
+            { endpointAlreadyLocked: true },
+          ))
+        ) {
+          throw forbidden(
+            "The Telegram message author no longer has access to this conversation",
           );
         }
         await assertSlackBoardWorkAllowed(tx as unknown as Db, current, "Telegram");
