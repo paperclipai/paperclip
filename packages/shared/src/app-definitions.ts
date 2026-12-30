@@ -598,7 +598,8 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
     app.slug === "okara" ||
     app.slug === "kitful" ||
     app.slug === "lovable" ||
-    app.slug === "greptile"
+    app.slug === "greptile" ||
+    app.slug === "empiriolabs"
   ) {
     return {
       access: "all_agents",

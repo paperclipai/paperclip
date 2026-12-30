@@ -1991,6 +1991,51 @@
       "evidenceLimit": "Provider documentation was unavailable or not readable during this review; metadata/registered source only. Account-bound proof remains outstanding."
     },
     {
+      "app": "empiriolabs",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Browse the model catalog, prices, templates, voices and platform status, and read jobs, batches, agent tasks, usage, GPU Cloud and hosted agent resources (37 read tools); run chat, embedding, reranking, decision, search, research, image, video, audio, 3D, transcription and document models, start batches and agent tasks, and add SSH keys, agent skills and agent connectors (25 write tools); deploy, change, run commands on and remove GPU Cloud resources, create, change, message and delete hosted agents, and cancel or delete jobs, batches, files, voices and face data (30 destructive tools). Nine tools that use credits but carry readOnlyHint (analyze_image, chat, decide, detect_ai_text, embeddings, rerank, web_answer, web_research, web_search) are reviewed as write. Access is bounded by the account that owns the key.",
+      "evidence": [
+        "https://docs.empiriolabs.ai/mcp",
+        "https://docs.empiriolabs.ai/rate-limits-api-keys"
+      ],
+      "reviewedAt": "2026-12-30",
+      "liveProof": "Isolated local instance, 2026-12-30. A key connected through the setup screen. Discovery found the same 92 actions and classes. list_models and get_account_usage passed through Permissions Test. web_search was on Ask first, waited for approval and was declined without running. Catalog refresh kept 92 actions. An exact-value scan of five API responses and the server logs did not find the key. Removal deleted the key secret, and the next call failed with tool_not_found.",
+      "keyPermissions": "Create a separate key for Paperclip on the API keys page so you can delete it on its own. A key reaches every tool on the account. You can set a spending limit on the key for model requests; GPU Cloud and hosted agents draw from the account balance separately.",
+      "evidenceLimit": "No write or destructive action ran. A connected status does not prove the key: a made-up key connected, its first call failed, and the connection changed to error. No run-scoped agent gateway call ran because the instance had no agent runtime."
+    },
+    {
+      "app": "empiriolabs",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "models",
+        "text",
+        "search",
+        "media",
+        "jobs",
+        "agents",
+        "account",
+        "batch",
+        "gpu",
+        "hosted_agents"
+      ],
+      "capability": "write",
+      "supportedActions": "Browse the model catalog, prices, templates, voices and platform status, and read jobs, batches, agent tasks, usage, GPU Cloud and hosted agent resources (37 read tools); run chat, embedding, reranking, decision, search, research, image, video, audio, 3D, transcription and document models, start batches and agent tasks, and add SSH keys, agent skills and agent connectors (25 write tools); deploy, change, run commands on and remove GPU Cloud resources, create, change, message and delete hosted agents, and cancel or delete jobs, batches, files, voices and face data (30 destructive tools). Nine tools that use credits but carry readOnlyHint (analyze_image, chat, decide, detect_ai_text, embeddings, rerank, web_answer, web_research, web_search) are reviewed as write. Access is bounded by the signed-in user's EmpirioLabs AI account.",
+      "evidence": [
+        "https://docs.empiriolabs.ai/mcp",
+        "https://mcp.empiriolabs.ai/.well-known/oauth-protected-resource/mcp",
+        "https://platform.empiriolabs.ai/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-30",
+      "liveProof": "Isolated local instance, 2026-12-30. DCR registered a public client and browser consent connected an EmpirioLabs AI account with exactly the ten requested scopes. Discovery found 92 actions: 37 read, 25 write, 30 destructive, and every class matched the reviewed list. list_models passed through Permissions Test. chat was on Ask first, waited for approval and was declined without running. Catalog refresh kept 92 actions and the policy. A forced token refresh rotated the access and refresh tokens, and list_models passed again. Removal deleted both token secrets, and the next call failed with tool_not_found.",
+      "evidenceLimit": "No write or destructive action ran. Removal did not call the EmpirioLabs AI revocation endpoint; the grant was disconnected in the EmpirioLabs AI dashboard. No run-scoped agent gateway call ran because the instance had no agent runtime. Client ID metadata documents and an HTTPS callback were not run. API responses and server logs were scanned for the token formats; tokens were not decrypted for an exact-value scan."
+    },
+    {
       "app": "enterpret",
       "method": "mcp-api-key",
       "auth": "api_key",
