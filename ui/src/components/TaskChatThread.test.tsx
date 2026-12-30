@@ -37,7 +37,7 @@ import type {
   TaskBrowser,
 } from "@paperclipai/shared";
 import { heartbeatsApi } from "@/api/heartbeats";
-import { dotInvitationsApi } from "@/api/dotInvitations";
+import { dotInvitationsApi, type DotConnection } from "@/api/dotInvitations";
 import * as companiesQuery from "@/api/companies-query";
 import * as nativeTranscripts from "./transcript/useNativeRunTranscripts";
 import { nativeRunEventsToTranscript } from "./transcript/native-run-events";
@@ -2377,6 +2377,15 @@ describe("TaskChatThread runtime transcript selection", () => {
     write.mockRejectedValueOnce(new Error("clipboard is unavailable"));
     await act(async () => { copy()!.click(); });
     await vi.waitFor(() => expect(document.body.querySelector<HTMLTextAreaElement>('textarea[aria-label="Setup prompt"]')?.value).toContain(run.id));
+
+    let finishRecheck: ((value: DotConnection) => void) | undefined;
+    readConnection.mockImplementationOnce(() => new Promise(resolve => { finishRecheck = resolve; }));
+    await act(async () => { copy()!.click(); });
+    expect(finishRecheck).toBeDefined();
+    expect(document.body.querySelector('[aria-label="Setup prompt"]')).toBeNull();
+    await act(async () => { finishRecheck!({ ...connection, binding: { ...binding, pickupOffer: undefined } }); });
+    expect(write).toHaveBeenCalledTimes(1);
+    await refreshPickup();
     await act(async () => { copy()!.click(); });
     const prompt = write.mock.calls.at(-1)?.[0];
     for (const value of [agent.companyId, agent.id, run.id, bindingId, assignmentId]) expect(prompt).toContain(value);
@@ -2387,6 +2396,11 @@ describe("TaskChatThread runtime transcript selection", () => {
     readConnection.mockRejectedValueOnce(new Error("connection interrupted"));
     await refreshPickup();
     expect(copy()).toBeNull();
+    const retry = container.querySelector<HTMLButtonElement>('[data-query-view="error"] button');
+    expect(retry?.textContent).toBe("Retry");
+    await act(async () => { retry!.click(); });
+    await vi.waitFor(() => expect(copy()).not.toBeNull());
+    expect(write).toHaveBeenCalledTimes(2);
     readConnection.mockResolvedValueOnce({ ...connection, binding: { ...binding, pickupOffer: { ...binding.pickupOffer, runId: "different-run" } } });
     await refreshPickup();
     expect(copy()).toBeNull();
