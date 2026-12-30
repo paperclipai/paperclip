@@ -1,6 +1,7 @@
 import type { Agent } from "@paperclipai/shared";
 import type { ActiveRunForIssue } from "@/api/heartbeats";
 import { duetPickupPrompt, DUET_URL } from "@/lib/duet-setup-prompt";
+import { issueRunQueueOrder } from "@/lib/issueActiveRun";
 import { Link } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
 import { agentDetailHref } from "@/pages/agent-detail-navigation";
@@ -20,7 +21,7 @@ export function DuetRunPickup({ activeRun, liveRuns = [], agentMap }: {
     ((run.status === "queued" && !run.startedAt && run.execution.phase === "queued") ||
       (run.status === "running" && run.execution.phase === "waiting_for_provider")));
   if (!waiting.length) return null;
-  waiting.sort((a, b) => (a.execution?.agentQueue?.position ?? 0) - (b.execution?.agentQueue?.position ?? 0));
+  waiting.sort((a, b) => issueRunQueueOrder(a) - issueRunQueueOrder(b));
   return <div className="space-y-2 text-xs text-muted-foreground">
     {waiting.map(run => {
       const agent = agentMap?.get(run.agentId);
