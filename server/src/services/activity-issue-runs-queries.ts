@@ -21,10 +21,6 @@ function activityIssueConversationPredicateSql(isConversationExpr: SQL, issueIdT
   )`;
 }
 
-// Guard against Postgres building an instance-wide BitmapAnd over activity_log_run_id_idx
-// when filtering an issue's activity stream in reverse chronological order.
-const nonNullActivityRunIdFilterSql = sql`coalesce(al.run_id::text, '') <> ''`;
-
 function buildMatchedRunsUnionSql(input: {
   companyId: string;
   issueIdUuidExpr: SQL;
@@ -79,12 +75,10 @@ function buildMatchedRunsUnionSql(input: {
     const initialScanRows = Math.max(limitPerIssue * 32, 100);
     const walkPageRows = 64;
     const maxWalkSteps = Math.min(Math.max(limitPerIssue * 4 + 4, 12), 24);
-    const burstJumpThresholdRows = initialScanRows + walkPageRows * 2;
     const limitLiteral = sqlPositiveIntLiteral(limitPerIssue);
     const activityScanLimitLiteral = sqlPositiveIntLiteral(initialScanRows);
     const walkPageLimitLiteral = sqlPositiveIntLiteral(walkPageRows);
     const maxWalkStepsLiteral = sqlPositiveIntLiteral(maxWalkSteps);
-    const burstJumpRowThresholdLiteral = sqlPositiveIntLiteral(burstJumpThresholdRows);
     const maxRawActivityRowsBudgetLiteral = sqlPositiveIntLiteral(initialScanRows + walkPageRows * maxWalkSteps);
     return sql`
       with company_agents as (
@@ -117,10 +111,10 @@ function buildMatchedRunsUnionSql(input: {
         where al.company_id = ${companyId}::uuid
           and al.entity_type = 'issue'
           and al.entity_id = ${issueIdTextExpr}
-          and ${nonNullActivityRunIdFilterSql}
           and al.created_at >= (select min_created_at from direct_bounds)
         order by al.created_at desc, al.id desc
         limit ${activityScanLimitLiteral}
+        offset 0
       ),
       recent_cursor as (
         select rar.created_at, rar.id
@@ -134,13 +128,14 @@ function buildMatchedRunsUnionSql(input: {
         where hr2.company_id = ${companyId}::uuid
           and hr2.id = any(
             coalesce(
-              (select array_agg(distinct rar.run_id) from recent_activity_rows rar),
+              (select array_agg(distinct rar.run_id) from recent_activity_rows rar where rar.run_id is not null),
               array[]::uuid[]
             )
           )
           and hr2.agent_id = any((select agent_ids from company_agents)::uuid[])
           and hr2.issue_id is distinct from ${issueIdUuidExpr}
           and ${activityConversationPredicate}
+        offset 0
       ),
       early_top_runs as (
         select combined_early.run_id, combined_early.created_at
@@ -157,7 +152,10 @@ function buildMatchedRunsUnionSql(input: {
           select
             0::int as step,
             (select count(*)::int from recent_activity_rows) as raw_rows_read,
-            coalesce((select array_agg(distinct rar.run_id) from recent_activity_rows rar), array[]::uuid[]) as seen_run_ids,
+            coalesce(
+              (select array_agg(distinct rar.run_id) from recent_activity_rows rar where rar.run_id is not null),
+              array[]::uuid[]
+            ) as seen_run_ids,
             coalesce((select array_agg(etr.run_id order by etr.created_at desc, etr.run_id desc) from early_top_runs etr), array[]::uuid[]) as top_run_ids,
             coalesce((select array_agg(etr.created_at order by etr.created_at desc, etr.run_id desc) from early_top_runs etr), array[]::timestamptz[]) as top_run_dates,
             case
@@ -185,16 +183,8 @@ function buildMatchedRunsUnionSql(input: {
             updated_top.top_run_ids,
             updated_top.top_run_dates,
             updated_top.top_cutoff_at,
-            case
-              when burst_jump.burst_floor_at is not null and burst_jump.burst_floor_at < page.min_at
-                then burst_jump.burst_floor_at
-              else coalesce(page.min_at, w.cursor_at)
-            end,
-            case
-              when burst_jump.burst_floor_at is not null and burst_jump.burst_floor_at < page.min_at
-                then 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid
-              else coalesce(page.min_id, w.cursor_id)
-            end,
+            coalesce(page.min_at, w.cursor_at),
+            coalesce(page.min_id, w.cursor_id),
             (
               page.page_count < ${walkPageLimitLiteral}
               or (
@@ -209,24 +199,41 @@ function buildMatchedRunsUnionSql(input: {
               (array_agg(p.created_at order by p.created_at asc, p.id asc))[1] as min_at,
               (array_agg(p.id order by p.created_at asc, p.id asc))[1] as min_id,
               coalesce(
-                array_agg(distinct p.run_id) filter (where not (p.run_id = any(w.seen_run_ids))),
+                array_agg(distinct p.run_id) filter (
+                  where p.run_id is not null and not (p.run_id = any(w.seen_run_ids))
+                ),
                 array[]::uuid[]
-              ) as new_run_ids,
-              coalesce(array_agg(distinct p.run_id), array[]::uuid[]) as page_run_ids
+              ) as new_run_ids
             from (
               select al.id, al.run_id, al.created_at
               from ${activityLog} al
               where al.company_id = ${companyId}::uuid
                 and al.entity_type = 'issue'
                 and al.entity_id = ${issueIdTextExpr}
-                and ${nonNullActivityRunIdFilterSql}
                 and al.created_at <= w.cursor_at
                 and (al.created_at < w.cursor_at or al.id < w.cursor_id)
                 and al.created_at >= coalesce(w.top_cutoff_at, '-infinity'::timestamptz)
               order by al.created_at desc, al.id desc
               limit ${walkPageLimitLiteral}
+              offset 0
             ) p
           ) page
+          cross join lateral (
+            select
+              coalesce(array_agg(pqr.run_id), array[]::uuid[]) as qual_ids,
+              coalesce(array_agg(pqr.created_at), array[]::timestamptz[]) as qual_dates
+            from (
+              select hr2.id as run_id, hr2.created_at
+              from ${heartbeatRuns} hr2
+              where cardinality(page.new_run_ids) > 0
+                and hr2.company_id = ${companyId}::uuid
+                and hr2.id = any(page.new_run_ids)
+                and hr2.agent_id = any((select agent_ids from company_agents)::uuid[])
+                and hr2.issue_id is distinct from ${issueIdUuidExpr}
+                and ${activityConversationPredicate}
+              offset 0
+            ) pqr
+          ) page_qual
           cross join lateral (
             select
               coalesce(array_agg(q.rid order by q.dt desc, q.rid desc), array[]::uuid[]) as top_run_ids,
@@ -234,44 +241,73 @@ function buildMatchedRunsUnionSql(input: {
               case when count(*) >= ${limitLiteral} then min(q.dt) else null::timestamptz end as top_cutoff_at
             from (
               select cand.rid, cand.dt
-              from (
-                select u.rid, u.dt
-                from unnest(w.top_run_ids, w.top_run_dates) as u(rid, dt)
-                union all
-                select hr2.id as rid, hr2.created_at as dt
-                from ${heartbeatRuns} hr2
-                where cardinality(page.new_run_ids) > 0
-                  and hr2.company_id = ${companyId}::uuid
-                  and hr2.id = any(page.new_run_ids)
-                  and hr2.agent_id = any((select agent_ids from company_agents)::uuid[])
-                  and hr2.issue_id is distinct from ${issueIdUuidExpr}
-                  and ${activityConversationPredicate}
-              ) cand
+              from unnest(
+                w.top_run_ids || page_qual.qual_ids,
+                w.top_run_dates || page_qual.qual_dates
+              ) as cand(rid, dt)
               order by cand.dt desc, cand.rid desc
               limit ${limitLiteral}
             ) q
           ) updated_top
-          left join lateral (
-            select min(hr_b.created_at) as burst_floor_at
-            from ${heartbeatRuns} hr_b
-            where page.page_count >= ${walkPageLimitLiteral}
-              and cardinality(page.new_run_ids) = 0
-              and (w.raw_rows_read + page.page_count) >= ${burstJumpRowThresholdLiteral}
-              and hr_b.company_id = ${companyId}::uuid
-              and hr_b.id = any(page.page_run_ids)
-          ) burst_jump on true
           where not w.exhausted
             and w.step < ${maxWalkStepsLiteral}
             and w.raw_rows_read < ${maxRawActivityRowsBudgetLiteral}
             and w.cursor_at is not null
         )
-        select top_run_ids
+        select top_run_ids, exhausted
         from _activity_run_walk
         order by step desc
         limit 1
       )
-      select unnest(wf.top_run_ids) as run_id
-      from walk_final wf
+      select matched.run_id
+      from (
+        select unnest(wf.top_run_ids) as run_id
+        from walk_final wf
+        where wf.exhausted
+        union all
+        select fallback_runs.run_id
+        from (
+          select combined_fallback.run_id, combined_fallback.created_at
+          from (
+            select dr.run_id, dr.created_at
+            from direct_runs dr
+            union
+            select fb_hr.run_id, fb_hr.created_at
+            from (
+              select hr2.id as run_id, hr2.created_at
+              from ${heartbeatRuns} hr2
+              where exists (select 1 from walk_final wf where not wf.exhausted)
+                and hr2.company_id = ${companyId}::uuid
+                and hr2.id = any(
+                  coalesce(
+                    (
+                      select array_agg(distinct raw_al.run_id)
+                      from (
+                        select al.run_id
+                        from ${activityLog} al
+                        where exists (select 1 from walk_final wf where not wf.exhausted)
+                          and al.company_id = ${companyId}::uuid
+                          and al.entity_type = 'issue'
+                          and al.entity_id = ${issueIdTextExpr}
+                          and al.created_at >= (select min_created_at from direct_bounds)
+                        offset 0
+                      ) raw_al
+                      where raw_al.run_id is not null
+                    ),
+                    array[]::uuid[]
+                  )
+                )
+                and hr2.agent_id = any((select agent_ids from company_agents)::uuid[])
+                and hr2.issue_id is distinct from ${issueIdUuidExpr}
+                and ${activityConversationPredicate}
+              offset 0
+            ) fb_hr
+          ) combined_fallback
+          where exists (select 1 from walk_final wf where not wf.exhausted)
+          order by combined_fallback.created_at desc, combined_fallback.run_id desc
+          limit ${limitLiteral}
+        ) fallback_runs
+      ) matched
       limit ${limitLiteral}
     `;
   }
@@ -295,12 +331,16 @@ function buildMatchedRunsUnionSql(input: {
       (
         select hr2.id as run_id, hr2.created_at
         from (
-          select distinct al.run_id
-          from ${activityLog} al
-          where al.company_id = ${companyId}::uuid
-            and al.entity_type = 'issue'
-            and al.entity_id = ${issueIdTextExpr}
-            and ${nonNullActivityRunIdFilterSql}
+          select distinct raw_al.run_id
+          from (
+            select al.run_id
+            from ${activityLog} al
+            where al.company_id = ${companyId}::uuid
+              and al.entity_type = 'issue'
+              and al.entity_id = ${issueIdTextExpr}
+            offset 0
+          ) raw_al
+          where raw_al.run_id is not null
         ) al_runs
         inner join ${heartbeatRuns} hr2
           on hr2.id = al_runs.run_id and hr2.company_id = ${companyId}::uuid
