@@ -11,6 +11,7 @@ import {
 import { validatePrpEvent } from "../../protocol/replay-contract.js";
 import { createAntigravityToolEventProjection } from "./antigravity-activity.js";
 import { createAntigravitySubagentLineageTracker } from "./antigravity-subagent-lineage.js";
+import { canonicalChildToolCallId } from "./antigravity-subagent-tail-helpers.js";
 import { createAntigravitySubagentTail } from "./antigravity-subagent-tail.js";
 import { antigravitySwarmEvent } from "./antigravity-swarm-presentation.js";
 
@@ -777,6 +778,196 @@ describe("Antigravity swarm helper multi-turn lifecycle", () => {
         status: "completed",
         children: [{ status: "completed", result: "Final board summary" }],
       },
+    });
+  });
+
+  it("hashes overlong parent and child tool call IDs deterministically without colliding with parent delegations", () => {
+    expect(canonicalChildToolCallId("call_short", "c1")).toBe("call_short:c1");
+    const exactParent = `p_${"a".repeat(154)}`;
+    expect(canonicalChildToolCallId(exactParent, "c12")).toBe(`${exactParent}:c12`);
+
+    const parent160 = `call_${"a".repeat(155)}`;
+    const child160Ids = ["call_1", "call_2", "child:1", "child:2"].map((id) => canonicalChildToolCallId(parent160, id));
+    expect(new Set(child160Ids).size).toBe(4);
+    expect(canonicalChildToolCallId(parent160, "call_1")).toBe(child160Ids[0]);
+    for (const id of child160Ids) {
+      expect(id.length).toBeLessThanOrEqual(160);
+      expect(Buffer.byteLength(id)).toBeLessThanOrEqual(160);
+      expect(id).not.toBe(parent160);
+      expect(id).toMatch(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
+    }
+
+    const parent240A = `call_${"b".repeat(234)}A`;
+    const parent240B = `call_${"b".repeat(234)}B`;
+    const child240Ids = [
+      canonicalChildToolCallId(parent240A, "call_1"),
+      canonicalChildToolCallId(parent240A, "call_2"),
+      canonicalChildToolCallId(parent240B, "call_1"),
+    ];
+    expect(new Set(child240Ids).size).toBe(3);
+    expect(canonicalChildToolCallId(parent240A, "call_1")).toBe(child240Ids[0]);
+    for (const id of child240Ids) {
+      expect(id.length).toBeLessThanOrEqual(160);
+      expect(Buffer.byteLength(id)).toBeLessThanOrEqual(160);
+      expect(id).not.toBe(parent240A);
+      expect(id).not.toBe(parent240A.slice(0, 160));
+    }
+
+    const longCallA = canonicalChildToolCallId("call_short", "x".repeat(200));
+    const longCallB = canonicalChildToolCallId("call_short", `${"x".repeat(199)}y`);
+    expect(longCallA).not.toBe(longCallB);
+    expect(longCallA).not.toBe("call_short");
+    expect(canonicalChildToolCallId("", "z".repeat(200))).toMatch(/^h_[0-9a-f]{24}$/);
+
+    for (const multiByteParent of ["视".repeat(60), "😀".repeat(50)]) {
+      const hashed = canonicalChildToolCallId(multiByteParent, "call_1");
+      expect(hashed.length).toBeLessThanOrEqual(160);
+      expect(Buffer.byteLength(hashed)).toBeLessThanOrEqual(160);
+      expect(hashed.isWellFormed()).toBe(true);
+      expect(hashed).not.toBe(multiByteParent);
+    }
+  });
+
+  it("emits distinct child toolCallIds and reconciles live and artifact updates for 160-char and 240-char parent delegationIds", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-ag-long-ids-")));
+    roots.push(root);
+    const workspace = join(root, "ws");
+    const stateDir = join(root, "gemini-dir");
+    const sessionId = "coord-long-ids";
+    const child160Uuid = "66666666-7777-4888-8999-aaaaaaaaaaa1";
+    const child240Uuid = "66666666-7777-4888-8999-aaaaaaaaaaa2";
+    const parent160 = `call_parent_${"p".repeat(148)}`;
+    const parent240 = `call_parent_${"q".repeat(228)}`;
+    const expected240DelegationId = parent240.slice(0, 160);
+    const parentLogs = join(stateDir, "antigravity-cli", "brain", sessionId, ".system_generated", "logs");
+    const child160Logs = join(stateDir, "antigravity-cli", "brain", child160Uuid, ".system_generated", "logs");
+    const child240Logs = join(stateDir, "antigravity-cli", "brain", child240Uuid, ".system_generated", "logs");
+    await mkdir(workspace, { recursive: true });
+    await mkdir(parentLogs, { recursive: true });
+    await mkdir(child160Logs, { recursive: true });
+    await mkdir(child240Logs, { recursive: true });
+
+    await writeFile(
+      join(parentLogs, "transcript.jsonl"),
+      `${[
+        JSON.stringify({ tool_call_id: parent160, conversation_id: child160Uuid }),
+        JSON.stringify({ tool_call_id: parent240, conversation_id: child240Uuid }),
+      ].join("\n")}\n`,
+    );
+
+    const emitted: AcpRuntimeEvent[] = [];
+    const tail = createAntigravitySubagentTail({
+      sessionId,
+      stateDirectory: stateDir,
+      workspace,
+      pushEvent: (event) => emitted.push(event),
+      enableWatch: false,
+      initialPollMs: 5_000,
+    });
+    const map = createProjectionPipeline(workspace);
+    const canonical: ReturnType<typeof map> = [];
+
+    for (const [id, role] of [[parent160, "Researcher 160"], [parent240, "Researcher 240"]] as const) {
+      const update = {
+        sessionUpdate: "tool_call",
+        toolCallId: id,
+        name: "invoke_subagent",
+        args: { TypeName: "research", Role: role, Prompt: "Inspect files" },
+        rawInput: { TypeName: "research", Role: role, Prompt: "Inspect files" },
+        status: "in_progress",
+        kind: "other",
+        title: "Run invoke_subagent",
+      };
+      const event = {
+        type: "tool_call",
+        tag: "tool_call",
+        toolCallId: id,
+        kind: "other",
+        title: "Run invoke_subagent",
+        status: "in_progress",
+        rawInput: update.rawInput,
+        paperclipToolDetail: { toolName: "invoke_subagent" },
+      } as unknown as AcpRuntimeEvent;
+      tail.handleSessionUpdate(update, event);
+      canonical.push(...map(event));
+    }
+
+    await tail.refreshNow();
+    const liveUpdate = {
+      sessionUpdate: "tool_call",
+      toolCallId: `${child160Uuid}:call_live_1`,
+      name: "read_file",
+      title: "read_file src/a.ts",
+      status: "in_progress",
+      kind: "read",
+      rawInput: { path: "src/a.ts" },
+    };
+    const liveEvent = {
+      type: "tool_call",
+      tag: "tool_call",
+      toolCallId: `${child160Uuid}:call_live_1`,
+      kind: "read",
+      title: "read_file src/a.ts",
+      status: "in_progress",
+      paperclipToolDetail: { toolName: "read_file", subject: "read_file src/a.ts" },
+    } as unknown as AcpRuntimeEvent;
+    expect(tail.handleSessionUpdate(liveUpdate, liveEvent)).toBe(true);
+
+    await writeFile(
+      join(child160Logs, "transcript.jsonl"),
+      `${[
+        JSON.stringify({
+          PLANNER_RESPONSE: {
+            tool_calls: [
+              { id: "call_live_1", name: "read_file", arguments: { path: "src/a.ts" }, status: "completed", output: "ok-a" },
+              { id: "call_art_2", name: "read_file", arguments: { path: "src/b.ts" }, status: "completed", output: "ok-b" },
+              { name: "read_file", arguments: { path: "src/c.ts" }, status: "completed", output: "ok-c" },
+              { name: "read_file", arguments: { path: "src/d.ts" }, status: "completed", output: "ok-d" },
+            ],
+          },
+        }),
+        JSON.stringify({ type: "turn_complete", response: "Finished 160-char reads." }),
+      ].join("\n")}\n`,
+    );
+    await writeFile(
+      join(child240Logs, "transcript.jsonl"),
+      `${[
+        JSON.stringify({
+          PLANNER_RESPONSE: {
+            tool_calls: [
+              { id: "c1", name: "read_file", arguments: { path: "src/x.ts" }, status: "completed", output: "ok-x" },
+              { id: "c2", name: "read_file", arguments: { path: "src/y.ts" }, status: "completed", output: "ok-y" },
+            ],
+          },
+        }),
+        JSON.stringify({ type: "turn_complete", response: "Finished 240-char reads." }),
+      ].join("\n")}\n`,
+    );
+
+    await tail.drain();
+    for (const evt of emitted.splice(0)) canonical.push(...map(evt));
+    for (const evt of canonical) expect(validateCanonical(evt).ok).toBe(true);
+
+    const toolEvents = canonical.filter((evt) => evt.payload.schema === "paperclip.tool.execution.v1");
+    const tools160 = toolEvents.filter((evt) => evt.payload.parentItemId === parent160);
+    const ids160 = new Set(tools160.map((evt) => String(evt.payload.executionId)));
+    expect(ids160.size).toBe(4);
+    for (const id of ids160) expect(id).not.toBe(parent160);
+    const reconciledLive = tools160.filter(
+      (evt) => evt.payload.executionId === canonicalChildToolCallId(parent160, "call_live_1"),
+    );
+    expect(reconciledLive.map((evt) => evt.eventType)).toEqual(["tool.execution.started", "tool.execution.completed"]);
+
+    const tools240 = toolEvents.filter((evt) => evt.payload.parentItemId === expected240DelegationId);
+    expect(tools240).toHaveLength(2);
+    expect(new Set(tools240.map((evt) => String(evt.payload.executionId))).size).toBe(2);
+    for (const evt of tools240) expect(evt.payload.executionId).not.toBe(expected240DelegationId);
+
+    const completed240 = canonical.filter(
+      (evt) => evt.eventType === "delegation.completed" && evt.payload.delegationId === expected240DelegationId,
+    );
+    expect(completed240.at(-1)).toMatchObject({
+      payload: { status: "completed", children: [{ status: "completed", result: "Finished 240-char reads." }] },
     });
   });
 });

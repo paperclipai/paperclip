@@ -26,6 +26,7 @@ import {
   type AcpxSubagentState,
 } from "../../claude-subagent-lineage.js";
 import type { AcpRuntimeEventShape } from "../../provider-events.js";
+import { canonicalChildToolCallId } from "./antigravity-subagent-tail-helpers.js";
 
 export interface AntigravitySwarmDelegationMember {
   name: string;
@@ -227,12 +228,12 @@ export function createAntigravitySubagentLineageTracker<
     }
     const annotatedMeta = event.paperclipAntigravitySwarm;
     if (annotatedMeta?.action === "child_tool") {
-      const parentId = shortText(annotatedMeta.delegationId, 160);
+      const parentId = shortText(annotatedMeta.delegationId, 240);
       if (!parentId) return event;
       return { ...event, paperclipParentToolCallId: projectToolCallId(parentId) };
     }
     if (annotatedMeta?.action === "progress") {
-      const targetId = shortText(annotatedMeta.delegationId, 160);
+      const targetId = shortText(annotatedMeta.delegationId, 240);
       if (!targetId) return { ...event, paperclipSuppressToolExecution: true };
       const nextProgress = shortText(annotatedMeta.progress, 240);
       const nextModel = shortText(annotatedMeta.model, 240);
@@ -306,7 +307,10 @@ export function createAntigravitySubagentLineageTracker<
       const members: ReadonlyArray<{ delegationId: string; name: string; summary: string | null; prompt: string | null }> =
         swarmMeta?.action === "add" && swarmMeta.members?.length
           ? swarmMeta.members.map((member, index) => ({
-              delegationId: swarmMeta.members!.length > 1 ? `${toolCallId}:${index + 1}` : toolCallId,
+              delegationId:
+                swarmMeta.members!.length > 1
+                  ? canonicalChildToolCallId(toolCallId, String(index + 1))
+                  : toolCallId,
               name: member.name,
               summary: member.summary,
               prompt: member.prompt,

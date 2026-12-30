@@ -183,9 +183,10 @@ export function createAntigravitySubagentTail(
     }
     const toolCallId =
       prev?.toolCallId ??
-      (call.callId
-        ? canonicalChildToolCallId(delegation.delegationId, call.callId)
-        : `${delegation.delegationId}:child:${delegation.emittedChildTools.size + 1}`);
+      canonicalChildToolCallId(
+        delegation.delegationId,
+        call.callId ?? `child:${delegation.emittedChildTools.size + 1}`,
+      );
     const subject = formatToolActionSummary(call.name, call.summary, call.target);
     const locations =
       call.target && !call.target.startsWith("/") && !call.target.includes("..")

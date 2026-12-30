@@ -12,6 +12,8 @@ export const MAX_CHILD_TOOLS_PER_DELEGATION = 64;
 export const MAX_SWEEPS = 1_200;
 export const MAX_SWARM_ADD_EXPANSION = 64;
 export const MAX_DRAIN_CATCHUP_PASSES = 16;
+export const MAX_CANONICAL_CHILD_TOOL_CALL_ID_LENGTH = 160;
+const CHILD_TOOL_CALL_HASH_LENGTH = 24;
 
 export const SWARM_BOOKKEEPING_TOOLS = new Set([
   "read_board",
@@ -158,8 +160,36 @@ export function normalizeUpdateStatus(value: unknown): ChildToolStatus {
   return "running";
 }
 
+function boundedUtf8Prefix(value: string, maxLength: number): string {
+  let end = 0;
+  let bytes = 0;
+  for (const ch of value) {
+    const charBytes = Buffer.byteLength(ch);
+    if (end + ch.length > maxLength || bytes + charBytes > maxLength) break;
+    end += ch.length;
+    bytes += charBytes;
+  }
+  return value.slice(0, end);
+}
+
 export function canonicalChildToolCallId(delegationId: string, callId: string): string {
-  return `${delegationId}:${callId}`.slice(0, 160);
+  const combined = `${delegationId}:${callId}`;
+  if (
+    combined.length <= MAX_CANONICAL_CHILD_TOOL_CALL_ID_LENGTH &&
+    Buffer.byteLength(combined) <= MAX_CANONICAL_CHILD_TOOL_CALL_ID_LENGTH
+  ) {
+    return combined;
+  }
+  const digest = createHash("sha256")
+    .update(`${delegationId.length}:${delegationId}:${callId}`)
+    .digest("hex")
+    .slice(0, CHILD_TOOL_CALL_HASH_LENGTH);
+  const suffix = `:h_${digest}`;
+  const prefix = boundedUtf8Prefix(
+    delegationId,
+    MAX_CANONICAL_CHILD_TOOL_CALL_ID_LENGTH - suffix.length,
+  );
+  return prefix ? `${prefix}${suffix}` : `h_${digest}`;
 }
 
 export function boundedPayloadSignature(value: unknown): string {
@@ -447,7 +477,8 @@ export function parseDelegationToolUpdate(
         const entries: TrackedDelegationSeed[] = [];
         for (let index = 0; index < count; index += 1) {
           const memberName = `${baseName}-${index + 1}`.slice(0, 160);
-          const delegationId = count > 1 ? `${toolCallId}:${index + 1}` : toolCallId;
+          const delegationId =
+            count > 1 ? canonicalChildToolCallId(toolCallId, String(index + 1)) : toolCallId;
           entries.push({
             delegationId,
             kind: "swarm",

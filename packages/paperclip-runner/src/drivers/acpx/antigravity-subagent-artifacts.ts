@@ -486,7 +486,7 @@ export async function readSubagentMetadataRecords(
     const rawSummary = trimmedString(data.summary ?? data.description ?? data.task, 240);
     records.push({
       conversationId: conv,
-      toolCallId: trimmedString(data.tool_call_id ?? data.toolCallId ?? data.call_id ?? data.callId, 160),
+      toolCallId: trimmedString(data.tool_call_id ?? data.toolCallId ?? data.call_id ?? data.callId, 240),
       role: trimmedString(data.role ?? data.name, 160),
       typeName: trimmedString(data.type_name ?? data.typeName ?? data.type, 160),
       model: trimmedString(data.applied_model ?? data.model, 240),
@@ -614,7 +614,7 @@ function extractTerminalStatusFromEntry(
 function extractChildLinkFromEntry(
   entry: Record<string, unknown>,
 ): { toolCallId: string; conversationId: string } | null {
-  const toolCallId = trimmedString(entry.tool_call_id ?? entry.toolCallId ?? entry.call_id ?? entry.id, 160);
+  const toolCallId = trimmedString(entry.tool_call_id ?? entry.toolCallId ?? entry.call_id ?? entry.id, 240);
   if (!toolCallId) return null;
   const candidates = [
     entry.conversation_id,
@@ -681,7 +681,7 @@ export function parseAntigravityTranscriptEntries(
       const target = extractToolTarget(args, workspaceVariants);
       const rawOutput = trimmedString(call.output ?? call.result, 1_000);
       toolCalls.push({
-        callId: trimmedString(call.id ?? call.call_id ?? call.toolCallId, 160),
+        callId: trimmedString(call.id ?? call.call_id ?? call.toolCallId, 240),
         name,
         summary,
         target,
@@ -696,7 +696,7 @@ export function parseAntigravityTranscriptEntries(
       const rawSummary = trimmedString(args.toolSummary ?? entry.summary, 240);
       const rawOutput = trimmedString(entry.output ?? entry.result, 1_000);
       toolCalls.push({
-        callId: trimmedString(entry.tool_call_id ?? entry.toolCallId ?? entry.call_id ?? entry.id, 160),
+        callId: trimmedString(entry.tool_call_id ?? entry.toolCallId ?? entry.call_id ?? entry.id, 240),
         name: directTool,
         summary: rawSummary ? sanitizeAntigravityArtifactText(rawSummary, workspaceVariants, 240) : null,
         target: extractToolTarget(args, workspaceVariants),
