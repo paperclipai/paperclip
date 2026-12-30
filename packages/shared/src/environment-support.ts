@@ -67,11 +67,24 @@ export interface PluginLoginTarget {
   loginAdapters: string[];
 }
 
+export interface PluginEnvironmentDriverCapability {
+  pluginKey: string;
+  pluginId: string;
+  driverKey: string;
+  displayName: string;
+  description?: string;
+  configSchema?: JsonSchema;
+  supportsTasks?: boolean;
+  supportsLoginPty?: boolean;
+}
+
 export interface EnvironmentCapabilities {
   /** Company-visible login environments in manifest preference order, keyed by plugin. */
   pluginLoginTargets?: Record<string, PluginLoginTarget[]>;
   /** Namespaced plugin driver keys that can host a login on a saved agent. */
   loginPtyDrivers?: Record<string, { supportsLoginPty: boolean; supportsAgentlessLogin?: boolean; loginAdapters: string[] }>;
+  /** Customer-configurable `driver: "plugin"` environment drivers (such as BYOC Agent Computer). */
+  pluginEnvironmentDrivers?: Record<string, PluginEnvironmentDriverCapability>;
   adapters: AdapterEnvironmentSupport[];
   drivers: Record<EnvironmentDriver, EnvironmentSupportStatus>;
   sandboxProviders: Record<SandboxEnvironmentProvider, EnvironmentProviderCapability>;

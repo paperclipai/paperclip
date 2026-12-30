@@ -316,7 +316,7 @@ describe.skipIf(!support.supported)("presentation and ownership PostgreSQL read 
       const roots = spans.filter(span => span.name === "task.response_presentation");
       expect(roots).toHaveLength(lane === "discovery and worker" ? 2 : 1);
       for (const root of roots) {
-        expect(root.parentSpanContext).toBeUndefined();
+        expect(root.parentSpanContext).toBeDefined();
         expect(root.attributes).toEqual({ "paperclip.task.run.run_id": createHash("sha256").update(f.run.id).digest("hex").slice(0, 12) });
       }
       const root = roots.at(-1)!;

@@ -1,6 +1,5 @@
 /**
- * Normalized presentation model for the chat-style task thread (the default
- * task view; the classic legacy view sits behind enableClassicTaskInterface).
+ * Normalized presentation model for the task chat thread.
  *
  * This is a deliberately small, protocol-agnostic model that the new render
  * layer consumes. Two producers feed it:
@@ -12,6 +11,7 @@
  * inventory for the mapping. No timing/motion values live here — those are
  * CSS motion tokens in ui/src/index.css.
  */
+import type { TaskStatusPresentationInput } from "@/lib/task-status-presentation";
 import type { TaskChatMcpStartupFailure } from "./TaskChatRunHealthBanner";
 import type { TaskChatRecordActivityItem } from "./record-activity-items";
 export type { TaskChatRecordActivityItem };
@@ -19,6 +19,7 @@ import type { TaskChatRoutineEditItem } from "./routine-edit-items";
 export type { TaskChatRoutineEditItem };
 import type {
   Issue,
+  IssueTimer,
   TaskBrowser,
   IssueAttachment,
   IssueCommentMetadata,
@@ -126,10 +127,29 @@ export interface TaskChatTokenUsage {
 }
 
 /** A human/agent/system message bubble. */
+export interface TaskChatReplyTarget {
+  id: string;
+  authorName: string;
+  isCurrentUser?: boolean;
+  excerpt: string;
+  preview?: string;
+}
+
+export type TaskChatLinkedTask = Pick<ConversationTaskHandoff, "id" | "issueId" | "identifier" | "title" | "group" | "groupReason">
+  & Partial<TaskStatusPresentationInput> & { status?: ConversationTaskHandoff["status"]; animateEntry?: boolean };
+
 export interface TaskChatMessageItem {
+  startedTasks?: readonly TaskChatLinkedTask[];
+  messagedTasks?: readonly TaskChatLinkedTask[];
+  reportedTasks?: readonly TaskChatLinkedTask[];
+  sourceTask?: TaskChatLinkedTask;
+  replyTo?: TaskChatReplyTarget;
+  reactions?: import("@paperclipai/shared").CommentReaction[];
+  referencedAttachments?: readonly import("@paperclipai/shared").IssueCommentReferencedAttachment[];
   questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
   hasContinuation?: boolean;
+  isTailOpening?: boolean;
   fastReplyText?: string;
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
@@ -533,6 +553,7 @@ export interface TaskChatRuntimeRequestItem {
   id: string;
   kind: "protocol";
   surface: "runtime_request";
+  carried?: boolean;
   runId: string;
   requestId: string;
   requestKind:
@@ -663,6 +684,7 @@ export interface TaskChatTurnItem {
   animateFold?: boolean;
   /** New-runner turns keep Worked/Stopped fixed above their ordered timeline. */
   standaloneHeader?: boolean;
+  runStatus?: string;
   /** This segment resumes the same native run after a steering input. */
   continuedAfterSteering?: boolean;
   runActive?: boolean;
@@ -724,11 +746,19 @@ export interface TaskChatBrowserItem {
   timestamp: string;
 }
 
+export interface TaskChatTimerItem {
+  id: string;
+  kind: "timer";
+  timer: IssueTimer;
+  timestamp: string;
+}
+
 export type TaskChatItem =
   | { id: string; kind: "pending_question"; question: AttentionItem }
   | { id: string; kind: "decision_receipt"; receipt: DecisionHistoryItem }
   | { id: string; kind: "task_handoff"; handoff: ConversationTaskHandoff; animateEntry?: boolean }
   | TaskChatBrowserItem
+  | TaskChatTimerItem
   | TaskChatTaskCreatedItem
   | TaskChatProjectCreatedItem
   | TaskChatSkillCreatedItem

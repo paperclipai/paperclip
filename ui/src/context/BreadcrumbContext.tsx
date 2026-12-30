@@ -35,6 +35,8 @@ interface BreadcrumbContextValue {
   setBreadcrumbs: (crumbs: Breadcrumb[]) => void;
   breadcrumbToolbar: ReactNode | null;
   setBreadcrumbToolbar: (node: ReactNode | null) => void;
+  breadcrumbToolbarAction: ReactNode | null;
+  setBreadcrumbToolbarAction: (node: ReactNode | null) => void;
   breadcrumbPanelControl: BreadcrumbPanelControl | null;
   setBreadcrumbPanelControl: (control: BreadcrumbPanelControl | null) => void;
   mobileToolbar: ReactNode | null;
@@ -94,6 +96,7 @@ export function buildDocumentTitle(breadcrumbs: Breadcrumb[], companyName?: stri
 export function BreadcrumbProvider({ children, companyName }: BreadcrumbProviderProps) {
   const [breadcrumbs, setBreadcrumbsState] = useState<Breadcrumb[]>([]);
   const [breadcrumbToolbar, setBreadcrumbToolbarState] = useState<ReactNode | null>(null);
+  const [breadcrumbToolbarAction, setBreadcrumbToolbarActionState] = useState<ReactNode | null>(null);
   const [breadcrumbPanelControl, setBreadcrumbPanelControlState] =
     useState<BreadcrumbPanelControl | null>(null);
   const [mobileToolbar, setMobileToolbarState] = useState<ReactNode | null>(null);
@@ -108,6 +111,10 @@ export function BreadcrumbProvider({ children, companyName }: BreadcrumbProvider
 
   const setBreadcrumbToolbar = useCallback((node: ReactNode | null) => {
     setBreadcrumbToolbarState(node);
+  }, []);
+
+  const setBreadcrumbToolbarAction = useCallback((node: ReactNode | null) => {
+    setBreadcrumbToolbarActionState(node);
   }, []);
 
   const setBreadcrumbPanelControl = useCallback((control: BreadcrumbPanelControl | null) => {
@@ -125,6 +132,8 @@ export function BreadcrumbProvider({ children, companyName }: BreadcrumbProvider
         setBreadcrumbs,
         breadcrumbToolbar,
         setBreadcrumbToolbar,
+        breadcrumbToolbarAction,
+        setBreadcrumbToolbarAction,
         breadcrumbPanelControl,
         setBreadcrumbPanelControl,
         mobileToolbar,

@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { agentHarnessType } from "@paperclipai/shared";
+import { agentHarnessType, type Agent } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { ExternalAgentInviteDialog } from "@/components/new-agent/ExternalAgentInviteDialog";
+import { HireFromAwsAgentCoreDialog } from "@/components/aws-agentcore/HireFromAwsAgentCoreDialog";
 import { HireFromFoundryDialog } from "@/components/foundry/HireFromFoundryDialog";
 import {
   AgentBasicsDialog,
@@ -11,8 +12,9 @@ import {
 } from "@/components/new-agent/AgentBasicsDialog";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
+import { useAwsAgentcoreEnabled } from "@/hooks/useAwsAgentcoreEnabled";
 import { useAzureFoundryEnabled } from "@/hooks/useAzureFoundryEnabled";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { pendingAgentSetupChoice } from "@/lib/agent-setup-choice";
 import { queryKeys } from "@/lib/queryKeys";
 import { useNavigate, useSearchParams } from "@/lib/router";
@@ -43,8 +45,9 @@ export function NewAgent() {
   const { selectedCompanyId } = useCompany();
   const [params] = useSearchParams();
   const navigate = useNavigate();
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
   const { enabled: azureFoundryEnabled } = useAzureFoundryEnabled();
+  const { enabled: awsAgentcoreEnabled } = useAwsAgentcoreEnabled();
 
   useEffect(() => {
     setBreadcrumbs([
@@ -55,7 +58,6 @@ export function NewAgent() {
 
   const setupAgentId = params.get("setupAgentId") ?? undefined;
   const createdAgentId = params.get("createdAgentId") ?? undefined;
-  const targetAgentId = createdAgentId ?? setupAgentId;
   const paramAdapterType = params.get("adapterType");
   const paramRunnerProvider = params.get("runnerProvider");
   const paramName = params.get("name") ?? "";
@@ -64,6 +66,19 @@ export function NewAgent() {
       paramAdapterType === "azure_foundry" ||
       paramRunnerProvider === "azure_foundry",
   );
+  const [hireAwsAgentcore, setHireAwsAgentcore] = useState<{
+    open: boolean;
+    setupAgentId?: string;
+    initialName?: string;
+    appearance?: Agent["appearance"];
+  }>(() => ({
+    open:
+      paramAdapterType === "aws_agentcore" ||
+      paramRunnerProvider === "aws_agentcore",
+    setupAgentId,
+    initialName: paramName,
+  }));
+  const targetAgentId = createdAgentId ?? setupAgentId ?? hireAwsAgentcore.setupAgentId;
 
   const existingQuery = useQuery({
     queryKey: queryKeys.agents.detail(targetAgentId ?? "new"),
@@ -101,15 +116,15 @@ export function NewAgent() {
     );
   }
 
-  if (
-    harnessPolicy.isCloudRunnerProviderAllowed("muse") &&
-    (paramAdapterType === "muse" || paramRunnerProvider === "muse")
-  ) {
+  const externalPreset = paramAdapterType === "claude_duet" || paramRunnerProvider === "claude_duet" ? "claude_duet"
+    : paramAdapterType === "muse" || paramRunnerProvider === "muse" ? "muse" : null;
+  if (externalPreset && harnessPolicy.isCloudRunnerProviderAllowed(externalPreset)) {
     return (
       <ExternalAgentInviteDialog
         companyId={selectedCompanyId}
-        initialPreset="muse"
+        initialPreset={externalPreset}
         initialMuseName={paramName}
+        initialDuetName={paramName}
         onClose={() => navigate("/agents/all")}
         onBack={() => navigate("/agents/all")}
       />
@@ -128,15 +143,18 @@ export function NewAgent() {
     return null;
   }
 
+  const effectiveSetupAgentId =
+    existingAgent?.id ?? hireAwsAgentcore.setupAgentId ?? setupAgentId;
   const initialAdapter =
     existingHarness || resolveRequestedHarness(paramAdapterType, paramRunnerProvider);
-  const initialName = existingAgent?.name ?? paramName;
+  const initialName =
+    existingAgent?.name ?? (hireAwsAgentcore.initialName || paramName);
   const initialStep: AgentBasicsStep =
     existingAgent && existingAgent.metadata?.setupAdapterPending === true && !existingPendingChoice
       ? "adapter"
       : existingAgent && isCoreProviderAdapter(initialAdapter)
         ? "connect"
-        : initialName && isCoreProviderAdapter(initialAdapter) && setupAgentId
+        : initialName && isCoreProviderAdapter(initialAdapter) && effectiveSetupAgentId
           ? "connect"
           : initialName
             ? "adapter"
@@ -154,15 +172,45 @@ export function NewAgent() {
     );
   }
 
+  if (hireAwsAgentcore.open && awsAgentcoreEnabled) {
+    return (
+      <HireFromAwsAgentCoreDialog
+        open
+        companyId={selectedCompanyId}
+        setupAgentId={hireAwsAgentcore.setupAgentId}
+        initialName={hireAwsAgentcore.initialName}
+        appearance={hireAwsAgentcore.appearance ?? existingAgent?.appearance}
+        onClose={() => navigate("/agents/all")}
+        onBack={() =>
+          setHireAwsAgentcore((prev) => ({
+            ...prev,
+            open: false,
+          }))
+        }
+        onHired={(agent) => navigate(`${agentUrl(agent)}/runtime`, { replace: true })}
+      />
+    );
+  }
+
   return (
     <AgentBasicsDialog
-      key={`${selectedCompanyId}:${setupAgentId ?? "new"}`}
+      key={`${selectedCompanyId}:${effectiveSetupAgentId ?? "new"}`}
       open
-      setupAgentId={existingAgent?.id ?? setupAgentId}
+      setupAgentId={effectiveSetupAgentId}
       initialName={initialName}
       initialAdapter={initialAdapter}
       initialStep={initialStep}
-      onHireFoundry={azureFoundryEnabled ? () => setHireFoundry(true) : undefined}
+      onHireAwsAgentCore={
+        awsAgentcoreEnabled
+          ? (draft) =>
+              setHireAwsAgentcore({
+                open: true,
+                setupAgentId: draft.setupAgentId,
+                initialName: draft.name,
+                appearance: draft.appearance,
+              })
+          : undefined
+      }
       onClose={() => navigate("/agents/all")}
       onComplete={(agent) => navigate(`${agentUrl(agent)}/runtime`, { replace: true })}
     />

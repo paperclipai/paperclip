@@ -274,6 +274,51 @@ describe.skipIf(!recoveryPostgresSupport.supported)("native task monitors", () =
     }
     await expect(value.call({ taskId: otherId, idempotencyKey: "review-other", monitor: value.monitor })).rejects.toThrow();
     expect((await db.select().from(issues).where(eq(issues.id, otherId)))[0]!.monitorNextCheckAt).toBeNull();
+    // Timer tools enforce the same low-trust boundary: allowed on contained task, denied on out-of-boundary task
+    const ownTimer = await value.authority.execute({
+      tool: "schedule_timer",
+      callId: randomUUID(),
+      arguments: {
+        idempotencyKey: "review-timer-own",
+        fireAt: value.monitor.nextCheckAt,
+        label: "Follow up on review",
+        prompt: "Check review status.",
+      },
+    }) as { timer: { id: string } };
+    expect(ownTimer.timer.id).toBeTruthy();
+    await expect(value.authority.execute({
+      tool: "list_task_timers",
+      callId: randomUUID(),
+      arguments: { taskId: otherId },
+    })).rejects.toThrow();
+    await expect(value.authority.execute({
+      tool: "schedule_timer",
+      callId: randomUUID(),
+      arguments: {
+        taskId: otherId,
+        idempotencyKey: "review-timer-other",
+        fireAt: value.monitor.nextCheckAt,
+        label: "Injected",
+        prompt: "Should be denied.",
+      },
+    })).rejects.toThrow();
+    await expect(value.authority.execute({
+      tool: "cancel_task_timer",
+      callId: randomUUID(),
+      arguments: {
+        taskId: otherId,
+        idempotencyKey: "review-timer-cancel-other",
+        timerId: ownTimer.timer.id,
+      },
+    })).rejects.toThrow();
+    await expect(value.authority.execute({
+      tool: "cancel_task_timer",
+      callId: randomUUID(),
+      arguments: {
+        idempotencyKey: "review-timer-cancel-own",
+        timerId: ownTimer.timer.id,
+      },
+    })).resolves.toMatchObject({ taskId: value.issueId, timer: { id: ownTimer.timer.id, status: "cancelled" } });
     await expect(value.call({ idempotencyKey: "review-clear", monitor: null }))
       .resolves.toMatchObject({ taskId: value.issueId, replayed: false });
     expect((await value.read()).monitorNextCheckAt).toBeNull();

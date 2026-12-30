@@ -6,7 +6,7 @@ import { InboxRunHistory } from "./InboxRunHistory";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
 import { attentionCardType, type AttentionCloseMode, type AttentionItem, type AttentionPersonalView, type DecisionHistoryItem } from "@paperclipai/shared";
 import { useOptionalToastActions } from "@/context/ToastContext";
@@ -19,12 +19,13 @@ import { usePanel } from "@/context/PanelContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { useAttentionPrioritization } from "@/hooks/useAttentionPrioritization";
 import { useAttentionCloseActions, useAttentionEveryoneAccess, useClaimAttentionItem, useCoordinatorAttentionCounts, useDismissAttentionReceipt } from "@/hooks/useAttentionViews";
 import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { queryKeys } from "@/lib/queryKeys";
 import { COORDINATOR_ASSIGNEE_PARAM, COORDINATOR_RECENT_DECISION_MS, DEFAULT_DECISION_HISTORY_SCOPE, coordinatorAssignee, coordinatorAssigneeNeedsEveryone, coordinatorAssigneeTarget, coordinatorAudienceKey, coordinatorCardDetail, coordinatorCardTitle, loadNeedsYouToolbar, needsYouToolbarStorageKey, openingCoordinatorAssignee, recentDecisionReceipts, saveNeedsYouToolbar, type CoordinatorAssignee, type NeedsYouGroup, type NeedsYouToolbar } from "@/lib/coordinator-attention";
-import { attentionDetailLine, isInlineResolvable } from "@/lib/attention";
+import { attentionDetailLine, buildPriorityShelves, isInlineResolvable, sortAttentionItems } from "@/lib/attention";
 import { ATTENTION_VIEW_PARAM, EMPTY_ATTENTION_VIEW_COUNTS, attentionAudienceLineNamesResponders, parseAttentionView } from "@/lib/attention-views";
 import { splitArchivedAttentionItems, splitStaleAttentionItems } from "@/lib/attention-close";
 import { useCoordinatorDecisionKeyboard } from "./useCoordinatorDecisionKeyboard";
@@ -42,6 +43,8 @@ import { useSidePanelTabs } from "@/components/side-panel";
 import { EmptyState } from "@/components/EmptyState";
 import { ToolbarSearch } from "@/components/ToolbarSearch";
 import { CoordinatorNeedsYouFiltersPopover } from "./CoordinatorNeedsYouFiltersPopover";
+import { CoordinatorNeedsYouGroupPopover } from "./CoordinatorNeedsYouGroupPopover";
+import { CoordinatorNeedsYouSortPopover } from "./CoordinatorNeedsYouSortPopover";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -56,12 +59,13 @@ import { NEEDS_YOU_SECTIONS, NeedsYouAnchor, NeedsYouPanelRow, isPlainPrimaryCli
 import { NeedsYouAudience, NeedsYouReceiptCard, NeedsYouRequester, NeedsYouTaskLink, NeedsYouTypeLabel, needsYouTaskRef } from "./NeedsYouCardParts";
 import { CoordinatorNeedsYouSidePanel, needsYouReviewTab, needsYouReviewTabId, needsYouTabArtifact, type NeedsYouReviewPayload } from "./CoordinatorNeedsYouSidePanel";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { markInteractionCelebrated } from "@/lib/interaction-celebration";
 import { cn } from "@/lib/utils";
 
 const inboxFolders: ReadonlyArray<{ value: "needs" | "waiting" | "history"; label: string; description?: string }> = [
   { value: "needs", label: "Needs attention" },
-  { value: "waiting", label: "Waiting", description: "See what you’ve snoozed and which tasks are waiting for an automatic retry." },
-  { value: "history", label: "History", description: "Look back at past decisions and see what happened to failed runs." },
+  { value: "waiting", label: "Waiting" },
+  { value: "history", label: "History" },
 ];
 
 /** Rule 7: a card that cannot answer inline links to the exact control, named by its verb. */
@@ -413,7 +417,28 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
   const activeAgentId = waitingOpen ? waitingFilters.agentId : toolbar.agentId;
   const agentFilter = agentMap.has(activeAgentId) ? activeAgentId : "";
   const projectFilter = waitingOpen ? waitingFilters.projectId : toolbar.project?.id ?? "";
-  const groupBy = toolbar.groupBy;
+  const [threeColumnGroupBy, setThreeColumnGroupBy] = useState<NeedsYouGroup>(() => {
+    try {
+      const saved = window.localStorage.getItem("paperclip:decision-inbox:group-by:v1");
+      if (saved === "none" || saved === "type" || saved === "agent" || saved === "project") return saved;
+    } catch {
+      // Ignore storage errors.
+    }
+    return "none";
+  });
+  const updateGroupBy = useCallback((next: NeedsYouGroup) => {
+    if (threeColumn) {
+      setThreeColumnGroupBy(next);
+      try {
+        window.localStorage.setItem("paperclip:decision-inbox:group-by:v1", next);
+      } catch {
+        // Ignore storage errors.
+      }
+      return;
+    }
+    keepToolbar({ groupBy: next });
+  }, [threeColumn, keepToolbar]);
+  const groupBy = threeColumn ? threeColumnGroupBy : toolbar.groupBy;
   const recentItems = useMemo(() => recentDecisionReceipts(recent.data?.items ?? [], now), [recent.data, now]);
   const settlingIds = useMemo(() => new Set(settling.map(item => `${item.sourceKind}:${item.subject.id}`)), [settling]);
   // One card for each obligation (PAP-749 Rule 11): evidence folds into its
@@ -434,10 +459,17 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
       return settlingIds.has(key) || (!receipts.has(key) && !locallyHidden);
     }).map(([, item]) => item);
   }, [obligations, archivedView, restoredItems, settling, settlingIds, recentItems, savedIds, feed.dataUpdatedAt]);
-  const filtered = useMemo(() => pendingItems.filter((item) => {
-    if (forUserId && coordinatorAudienceKey(item) !== `user:${forUserId}`) return false;
-    return inboxCardMatchesFilters(obligations, item, { query, agentId: agentFilter, agentName: agentMap.get(agentFilter)?.name, projectId: projectFilter });
-  }).sort((a, b) => Date.parse(b.activityAt) - Date.parse(a.activityAt)), [pendingItems, obligations, agentFilter, projectFilter, forUserId, query, agentMap]);
+  const { prioritizationActive, sortOrder, updateSortOrder, resetPrioritization, resettingPrioritization } = useAttentionPrioritization({ companyId: selectedCompanyId, view, meta: waitingOpen ? undefined : feed.data?.prioritization });
+  const feedNow = useMemo(() => (feed.data?.generatedAt ? new Date(feed.data.generatedAt).getTime() : Date.now()), [feed.data?.generatedAt]);
+  const filtered = useMemo(() => {
+    const matched = pendingItems.filter((item) => {
+      if (forUserId && coordinatorAudienceKey(item) !== `user:${forUserId}`) return false;
+      return inboxCardMatchesFilters(obligations, item, { query, agentId: agentFilter, agentName: agentMap.get(agentFilter)?.name, projectId: projectFilter });
+    });
+    return sortOrder === "priority" && prioritizationActive
+      ? buildPriorityShelves(matched, feedNow).flatMap((shelf) => shelf.items)
+      : sortAttentionItems(matched, sortOrder);
+  }, [pendingItems, obligations, agentFilter, projectFilter, forUserId, query, agentMap, sortOrder, prioritizationActive, feedNow]);
   // Stale cards go to the collapsed group at the bottom of each view (Rule 10).
   // The Archived view keeps stale cards in place with their chip, and puts
   // snoozed cards in their own group (plan §3).
@@ -449,8 +481,12 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
     return { ...splitStaleAttentionItems(filtered), snoozed: [] as AttentionItem[] };
   }, [archivedView, filtered]);
   const groups = useMemo(() => {
+    const visible = currentItems.slice(0, renderLimit);
+    if (groupBy === "none" && sortOrder === "priority" && prioritizationActive) {
+      return buildPriorityShelves(visible, feedNow).map((shelf) => [shelf.label, shelf.items] as [string, AttentionItem[]]);
+    }
     const result = new Map<string, AttentionItem[]>();
-    for (const item of currentItems.slice(0, renderLimit)) {
+    for (const item of visible) {
       const label = groupBy === "type" ? needsYouSection(item) : groupBy === "task" ? item.relatedIssue?.identifier ?? item.relatedIssue?.title ?? "Other decisions"
         : groupBy === "agent" ? item.originAgentName ?? "Other agents" : groupBy === "project" ? item.project?.name ?? "No project" : "";
       const group = result.get(label);
@@ -459,7 +495,7 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
     }
     // By type, decisions come before problems (Paper "A · Compact cards").
     return groupBy === "type" ? [...result].sort(([a], [b]) => (a === "decisions" ? 0 : 1) - (b === "decisions" ? 0 : 1)) : [...result];
-  }, [currentItems, groupBy, renderLimit]);
+  }, [currentItems, groupBy, renderLimit, sortOrder, prioritizationActive, feedNow]);
   const keyboardItems = useMemo(() => {
     const list = groups.flatMap(([, items]) => items);
     if (staleOpen) list.push(...staleItems);
@@ -502,15 +538,25 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
   const clearAllFilters = () => {
     if (waitingOpen) {
       setWaitingFilters({ agentId: "", projectId: "" });
-      keepToolbar({ groupBy: "type" });
+      if (threeColumn) updateGroupBy("none");
+      else keepToolbar({ groupBy: "type" });
       return;
     }
-    keepToolbar({
-      agentId: "",
-      project: null,
-      groupBy: "type",
-      ...(assignee && assignee !== "me" ? { assignee: "me" } : {}),
-    });
+    if (threeColumn) {
+      updateGroupBy("none");
+      keepToolbar({
+        agentId: "",
+        project: null,
+        ...(assignee && assignee !== "me" ? { assignee: "me" } : {}),
+      });
+    } else {
+      keepToolbar({
+        agentId: "",
+        project: null,
+        groupBy: "type",
+        ...(assignee && assignee !== "me" ? { assignee: "me" } : {}),
+      });
+    }
     if (assignee && assignee !== "me") setView("mine", null);
   };
   // Cards whose artifact can open beside them: the + launcher lists these.
@@ -561,6 +607,9 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
   const onResolving = useCallback((item: AttentionItem, originCompanyId: string | null, optimistic?: { label?: string; outcome?: string }) => {
     if (activeCompanyIdRef.current !== originCompanyId) return;
     const id = `${item.sourceKind}:${item.subject.id}`;
+    if (optimistic?.outcome === "accepted" || optimistic?.outcome === "answered") {
+      markInteractionCelebrated(item.subject.id);
+    }
     settledMotionIdsRef.current.delete(id);
     optimisticResolvedKeysRef.current.add(id);
     hideCard(item, true, true);
@@ -736,7 +785,7 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
         <time dateTime={item.activityAt} title={new Date(item.activityAt).toLocaleString()} className={cn("shrink-0 whitespace-nowrap text-xs leading-4.5 text-muted-foreground", isMobile && "ms-auto")}>{timeAgo(item.activityAt)}</time>
         <AttentionCloseMenu className={isMobile ? "size-11 -me-2 text-muted-foreground" : undefined} item={item} currentUserId={userId} userLabelMap={userLabelMap} userProfileMap={userProfileMap}
           busy={closeActions.closingItemId === item.id || closeActions.transferringItemId === item.id}
-          onWithdraw={(entry, reason) => closeActions.close({ item: entry, mode: "withdraw", reason })}
+          onWithdraw={(entry) => closeActions.close({ item: entry, mode: "withdraw" })}
           onArchive={archiveCard}
           onSnooze={(entry, until) => closeActions.close({ item: entry, mode: "snooze", until })}
           onTransfer={(entry, target) => closeActions.transfer({ item: entry, userId: target })}
@@ -767,7 +816,7 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
       </div>
       <AttentionForOtherGate item={item} currentUserId={userId} userLabelMap={userLabelMap}>
       {item.providerLimit ? <InboxProviderLimit item={item} evidence={attentionObligationEvidence(obligations, item)} />
-        : interaction ? <AttentionInteractionResolver footerSlot={strictMaskTaskLink} artifactRow={artifactRow} presentation="coordinator-decision" audienceStated={attentionAudienceLineNamesResponders(item, userId)} companyId={selectedCompanyId!} issueId={issueId} interactionId={item.subject.id} initialInteraction={item.interaction} shareReviseDraft agentMap={agentMap} currentUserId={userId} onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={(err) => onResolveFailed(item, selectedCompanyId, err)} onResolved={resolved => {
+        : interaction ? <AttentionInteractionResolver footerSlot={strictMaskTaskLink} artifactRow={artifactRow} presentation="coordinator-decision" audienceStated={attentionAudienceLineNamesResponders(item, userId)} companyId={selectedCompanyId!} issueId={issueId} interactionId={item.subject.id} initialInteraction={item.interaction} shareReviseDraft agentMap={agentMap} currentUserId={userId} userLabelMap={userLabelMap} userProfileMap={userProfileMap} onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={(err) => onResolveFailed(item, selectedCompanyId, err)} onResolved={resolved => {
         if (!resolved || resolved.status === "pending") { refetchAll(); return; }
         onResolved(item, selectedCompanyId);
       }} />
@@ -791,33 +840,151 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
   // that repeats Recent Decisions beside them.
   const activeFolder = inboxFolders.find(({ value }) =>
     value === "needs" ? !waitingOpen && !historyOpen && !archivedView : value === folder);
+  const activeThreeColumnView = historyOpen
+    ? "history"
+    : waitingOpen
+      ? "waiting"
+      : archivedView
+        ? "archived"
+        : "needs";
+  const threeColumnViews: ReadonlyArray<{
+    value: "needs" | "waiting" | "archived" | "history";
+    label: string;
+    href: string;
+    badge?: number;
+    replace?: boolean;
+    resetSearch?: boolean;
+  }> = [
+    { value: "needs", label: "Needs attention", href: folderHref("needs"), resetSearch: true },
+    { value: "waiting", label: "Waiting", href: folderHref("waiting"), badge: waitingCount || undefined, resetSearch: true },
+    { value: "archived", label: "Archived", href: viewHref("archived"), badge: viewCounts.archived || undefined, replace: true },
+    { value: "history", label: "Decision history", href: folderHref("history"), resetSearch: true },
+  ];
+  const activeThreeColumnEntry = threeColumnViews.find((entry) => entry.value === activeThreeColumnView) ?? threeColumnViews[0];
+  const folderDropdown = (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="gap-1.5 font-medium text-foreground"
+          data-inbox-folder-dropdown=""
+          aria-label={`Inbox view: ${activeThreeColumnEntry.label}`}
+        >
+          <span>{activeThreeColumnEntry.label}</span>
+          {activeThreeColumnEntry.badge ? (
+            <Badge variant="secondary">{activeThreeColumnEntry.badge}</Badge>
+          ) : null}
+          <ChevronDown className="size-4 text-muted-foreground" aria-hidden="true" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" collisionPadding={8} className="w-56">
+        {threeColumnViews.map((entry) => {
+          const selected = entry.value === activeThreeColumnView;
+          return (
+            <DropdownMenuItem key={entry.value} asChild>
+              <Link
+                to={entry.href}
+                replace={entry.replace}
+                aria-current={selected ? "page" : undefined}
+                className="flex items-center justify-between gap-2"
+                onClick={(event) => {
+                  if (entry.resetSearch && isPlainPrimaryClick(event)) resetFolderSearch();
+                }}
+              >
+                <span className="flex items-center gap-2">
+                  <span>{entry.label}</span>
+                  {entry.badge ? (
+                    <Badge variant="secondary">{entry.badge}</Badge>
+                  ) : null}
+                </span>
+                {selected ? <Check className="size-3.5 shrink-0 text-foreground" aria-hidden="true" /> : null}
+              </Link>
+            </DropdownMenuItem>
+          );
+        })}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+  const folderNav = <nav className="flex items-center gap-1" aria-label="Inbox views">{inboxFolders.map(({ value, label }) => {
+    const selected = value === activeFolder?.value;
+    return <Button key={value} asChild size="sm" variant={selected ? "secondary" : "ghost"}>
+      <Link to={folderHref(value)} aria-current={selected ? "page" : undefined} onClick={(event) => { if (isPlainPrimaryClick(event)) resetFolderSearch(); }}>
+        {label}
+        {value === "waiting" && waitingCount
+          ? uiRefresh ? <Badge variant="secondary">{waitingCount}</Badge> : ` · ${waitingCount}`
+          : null}
+      </Link>
+    </Button>;
+  })}</nav>;
   const folders = <div className="space-y-2" data-inbox-folders>
-    <nav className="flex gap-1" aria-label="Inbox views">{inboxFolders.map(({ value, label }) => {
-      const selected = value === activeFolder?.value;
-      return <Button key={value} asChild size="sm" variant={selected ? "secondary" : "ghost"}>
-        <Link to={folderHref(value)} aria-current={selected ? "page" : undefined} onClick={(event) => { if (isPlainPrimaryClick(event)) resetFolderSearch(); }}>
-          {label}
-          {value === "waiting" && waitingCount
-            ? uiRefresh ? <Badge variant="secondary">{waitingCount}</Badge> : ` · ${waitingCount}`
-            : null}
-        </Link>
-      </Button>;
-    })}</nav>
+    {folderNav}
     {activeFolder?.description && <p className="text-sm text-muted-foreground">{activeFolder.description}</p>}
   </div>;
   const receipts = feed.data?.receipts ?? mine.data?.receipts ?? [];
-  if (historyOpen) return <section className="coordinator-needs-you w-full space-y-6" aria-label="Decision history" data-coordinator-decision-history>
-    <DecisionHistoryPanel companyId={selectedCompanyId} agents={agentQuery.data ?? []} userLabelMap={userLabelMap} onReadyChange={handleHistoryReadyChange} afterControls={<>
-      {folders}
-      {receipts.length > 0 && <section className="space-y-3"><h2>Updates</h2>{receipts.map(entry => <NeedsYouReceiptCard key={entry.id} receipt={entry} userLabelMap={userLabelMap}
-          onDismiss={receiptActions.dismiss} dismissing={receiptActions.dismissingId === entry.id} />)}</section>}
-      <h1 className="text-2xl font-medium">Decision history</h1>
-    </>} />
-    <InboxRunHistory companyId={selectedCompanyId} userId={userId} />
-  </section>;
+  if (historyOpen) {
+    if (threeColumn) {
+      return (
+        <section
+          className="coordinator-needs-you flex h-full min-h-0 w-full flex-col gap-3"
+          aria-label="Decision history"
+          data-three-column="true"
+          data-coordinator-decision-history
+        >
+          <div className="shrink-0" data-inbox-folders>
+            <div data-canonical-toolbar="inbox" className="design-page-toolbar" role="toolbar" aria-label="Decisions controls">
+              {folderDropdown}
+            </div>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto border-t border-border/60 px-6 py-4">
+            <div className="mx-auto w-full max-w-4xl space-y-6">
+              {receipts.length > 0 ? (
+                <section className="space-y-3">
+                  <h2 className="text-base font-semibold">Updates</h2>
+                  {receipts.map((entry) => (
+                    <NeedsYouReceiptCard
+                      key={entry.id}
+                      receipt={entry}
+                      userLabelMap={userLabelMap}
+                      onDismiss={receiptActions.dismiss}
+                      dismissing={receiptActions.dismissingId === entry.id}
+                    />
+                  ))}
+                </section>
+              ) : null}
+              <DecisionHistoryPanel
+                companyId={selectedCompanyId}
+                agents={agentQuery.data ?? []}
+                userLabelMap={userLabelMap}
+                onReadyChange={handleHistoryReadyChange}
+              />
+              <InboxRunHistory companyId={selectedCompanyId} userId={userId} />
+            </div>
+          </div>
+        </section>
+      );
+    }
+    return <section className="coordinator-needs-you w-full space-y-6" aria-label="Decision history" data-coordinator-decision-history>
+      <DecisionHistoryPanel companyId={selectedCompanyId} agents={agentQuery.data ?? []} userLabelMap={userLabelMap} onReadyChange={handleHistoryReadyChange} afterControls={<>
+        {folders}
+        {receipts.length > 0 && <section className="space-y-3"><h2>Updates</h2>{receipts.map(entry => <NeedsYouReceiptCard key={entry.id} receipt={entry} userLabelMap={userLabelMap}
+            onDismiss={receiptActions.dismiss} dismissing={receiptActions.dismissingId === entry.id} />)}</section>}
+        <h1 className="text-2xl font-medium">Decision history</h1>
+      </>} />
+      <InboxRunHistory companyId={selectedCompanyId} userId={userId} />
+    </section>;
+  }
   const counts = { decisions: 0, problems: 0, updates: 0 };
   for (const item of currentItems) counts[needsYouSection(item)]++;
   const summarySections = (Object.keys(counts) as NeedsYouSection[]).filter(section => counts[section] > 0);
+  const summaryContent = feed.data && !waitingOpen && summarySections.length > 0 ? (
+    <span data-needs-you-summary>
+      {summarySections.map((section, index) => {
+        const label = NEEDS_YOU_SECTIONS[section].title.toLocaleLowerCase();
+        return <span key={section}>{index ? " · " : ""}{counts[section]} {counts[section] === 1 ? label.slice(0, -1) : label}</span>;
+      })}
+    </span>
+  ) : null;
 
   const sectionHeading = (section: NeedsYouSection) => <h2 className="text-base font-medium" data-needs-you-section={section}>
     {NEEDS_YOU_SECTIONS[section].title}
@@ -832,70 +999,123 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
     ? needsYouTabArtifact(mobileActiveItem, mobileActiveTab.payload)
     : null;
 
+  const baseThreeColumnGroups = groups.map(([label, items]) => ({
+    label: groupBy === "type" ? NEEDS_YOU_SECTIONS[label as NeedsYouSection].title : label,
+    items,
+  }));
+  const threeColumnGroups = archivedView && snoozedItems.length > 0
+    ? [
+        ...baseThreeColumnGroups.map((group) =>
+          !group.label && group.items.length > 0 ? { ...group, label: "Archived" } : group,
+        ),
+        { label: "Snoozed", items: snoozedItems },
+      ]
+    : baseThreeColumnGroups;
+  const threeColumnItems = threeColumnGroups.flatMap((group) => group.items);
+  const threeColumnSelectedIndex = threeColumnItems.findIndex((item) => item.id === selectedCardId);
+  const threeColumnCurrentIndex = Math.max(threeColumnSelectedIndex, 0);
+
   const showMore = currentItems.length > renderLimit
     ? <Button variant="outline" onClick={() => setRenderLimit((value) => value + 40)}>Show more decisions</Button>
     : null;
-  return <LayoutGroup id="coordinator-decisions"><section ref={sectionRef} className="coordinator-needs-you w-full space-y-6" aria-label="Inbox"
+  return <LayoutGroup id="coordinator-decisions"><section ref={sectionRef}
+    className={cn(
+      "coordinator-needs-you w-full",
+      threeColumn ? "flex h-full min-h-0 flex-col gap-3" : "space-y-6",
+    )}
+    aria-label="Inbox"
+    data-three-column={threeColumn ? "true" : undefined}
     data-shortcut-hints={cmdHeld ? "cmd" : undefined}
     data-shortcut-platform={isMac ? "mac" : "other"}>
-    {archivedView ? <div className="flex items-center gap-2"><Button asChild variant="ghost" size="icon-sm"><Link to={viewHref(null)} replace aria-label="Back to Needs You"><ArrowLeft className="size-4" /></Link></Button><h1 className="text-2xl font-medium">Archived</h1></div> : null}
-    <div data-canonical-toolbar="inbox" className="design-page-toolbar" role="toolbar" aria-label="Decisions controls">
-      <ToolbarSearch query={query} onQueryChange={setQuery} label="Search decisions" placeholder="Search…" />
-      <div className="design-toolbar-actions">
-        <div className="design-toolbar-filter">
-          <CoordinatorNeedsYouFiltersPopover
-            agentFilter={agentFilter}
-            onAgentChange={chooseAgent}
-            agents={agentQuery.data ?? EMPTY_AGENTS}
-            projectFilter={projectFilter}
-            onProjectChange={chooseProject}
-            projects={projects}
-            assignee={assignee}
-            assigneeOptions={assigneeOptions}
-            onAssigneeChange={chooseAssignee}
-            assigneeDisabled={awaitingEveryone}
-            showAssigneeFilter={!waitingOpen && Boolean(assignee)}
-            groupBy={groupBy}
-            onGroupByChange={(next) => keepToolbar({ groupBy: next })}
-            onClear={clearAllFilters}
-          />
+    {!threeColumn && archivedView ? <div className="flex items-center gap-2"><Button asChild variant="ghost" size="icon-sm"><Link to={viewHref(null)} replace aria-label="Back to Needs You"><ArrowLeft className="size-4" /></Link></Button><h1 className="text-2xl font-medium">Archived</h1></div> : null}
+    <div className="shrink-0 space-y-2" data-inbox-folders>
+      <div data-canonical-toolbar="inbox" className="design-page-toolbar" role="toolbar" aria-label="Decisions controls">
+        {threeColumn ? folderDropdown : folderNav}
+        <div className="design-toolbar-actions">
+          <ToolbarSearch expandable query={query} onQueryChange={setQuery} label="Search decisions" placeholder="Search…" />
+          <CoordinatorNeedsYouSortPopover sortOrder={sortOrder} onSortOrderChange={updateSortOrder} prioritizationActive={prioritizationActive}
+            onResetPrioritization={resetPrioritization} resettingPrioritization={resettingPrioritization} />
+          {threeColumn ? (
+            <CoordinatorNeedsYouGroupPopover groupBy={groupBy} onGroupByChange={updateGroupBy} />
+          ) : null}
+          <div className="design-toolbar-filter">
+            <CoordinatorNeedsYouFiltersPopover
+              agentFilter={agentFilter}
+              onAgentChange={chooseAgent}
+              agents={agentQuery.data ?? EMPTY_AGENTS}
+              projectFilter={projectFilter}
+              onProjectChange={chooseProject}
+              projects={projects}
+              assignee={assignee}
+              assigneeOptions={assigneeOptions}
+              onAssigneeChange={chooseAssignee}
+              assigneeDisabled={awaitingEveryone}
+              showAssigneeFilter={!waitingOpen && Boolean(assignee)}
+              showGroupFilter={!threeColumn}
+              groupBy={groupBy}
+              onGroupByChange={updateGroupBy}
+              onClear={clearAllFilters}
+            />
+          </div>
+          {!threeColumn ? (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild><Button variant="ghost" size="sm" data-attention-view-menu>View<ChevronDown className="size-4" /></Button></DropdownMenuTrigger>
+              <DropdownMenuContent align="end" collisionPadding={8} className="w-(--sz-260px)">
+                <DropdownMenuLabel>View</DropdownMenuLabel>
+                <DropdownMenuItem asChild><Link to={viewHref("archived")} replace>Archived{viewCounts.archived ? ` · ${viewCounts.archived}` : ""}</Link></DropdownMenuItem>
+                <DropdownMenuItem asChild><Link to={folderHref("history")} onClick={(event) => { if (isPlainPrimaryClick(event)) resetFolderSearch(); }}>Decision history</Link></DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : null}
+          {threeColumn && threeColumnItems.length > 0 ? (
+            <div className="hidden items-center gap-1 border-l border-border/60 pl-2 text-xs text-muted-foreground md:flex" data-decision-paginator="">
+              <span className="px-1 tabular-nums">
+                {threeColumnCurrentIndex + 1} of {threeColumnItems.length}
+              </span>
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                data-toolbar-icon-bare=""
+                aria-label="Previous decision"
+                disabled={threeColumnCurrentIndex <= 0}
+                onClick={() => setSelectedCardId(threeColumnItems[threeColumnCurrentIndex - 1].id)}
+              >
+                <ChevronLeft className="size-4" />
+              </Button>
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                data-toolbar-icon-bare=""
+                aria-label="Next decision"
+                disabled={threeColumnCurrentIndex >= threeColumnItems.length - 1}
+                onClick={() => setSelectedCardId(threeColumnItems[threeColumnCurrentIndex + 1].id)}
+              >
+                <ChevronRight className="size-4" />
+              </Button>
+            </div>
+          ) : null}
         </div>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild><Button variant="ghost" size="sm" data-attention-view-menu>View<ChevronDown className="size-4" /></Button></DropdownMenuTrigger>
-          <DropdownMenuContent align="end" collisionPadding={8} className="w-(--sz-260px)">
-            <DropdownMenuLabel>View</DropdownMenuLabel>
-            <DropdownMenuItem asChild><Link to={viewHref("archived")} replace>Archived{viewCounts.archived ? ` · ${viewCounts.archived}` : ""}</Link></DropdownMenuItem>
-            <DropdownMenuItem asChild><Link to={folderHref("history")} onClick={(event) => { if (isPlainPrimaryClick(event)) resetFolderSearch(); }}>Decision history</Link></DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
       </div>
+      {activeFolder?.description && <p className="text-sm text-muted-foreground">{activeFolder.description}</p>}
     </div>
-    {folders}
-    {feed.data && !waitingOpen && summarySections.length > 0 ? <p className="text-sm text-muted-foreground" data-needs-you-summary>
-      {summarySections.map((section, index) => {
-        const label = NEEDS_YOU_SECTIONS[section].title.toLocaleLowerCase();
-        return <span key={section}>{index ? " · " : ""}{counts[section]} {counts[section] === 1 ? label.slice(0, -1) : label}</span>;
-      })}
-    </p> : null}
+    {!threeColumn && summaryContent ? <p className="text-sm text-muted-foreground">{summaryContent}</p> : null}
     {feedWaiting ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />Loading decisions…</p> : null}
     {feedView.kind === "error" ? <QueryErrorState error={feedView.error} onRetry={feedView.retry} /> : null}
-    {!feedWaiting && feedView.kind !== "error" && currentItems.length === 0 && (
-      staleItems.length || snoozedItems.length
+    {!feedWaiting && feedView.kind !== "error" && (threeColumn ? threeColumnItems.length === 0 : currentItems.length === 0) && (
+      !threeColumn && (staleItems.length || snoozedItems.length)
         ? <p className="py-8 text-center text-sm text-muted-foreground">{staleItems.length ? "No current cards. Stale cards are below." : "No archived cards. Snoozed cards are below."}</p>
         : <EmptyState placement="upper" message={pendingItems.length ? "No open decisions match these filters." : waitingOpen ? "Nothing is waiting." : view === "mine" && feed.data?.waitingCount ? `You’re caught up. ${feed.data.waitingCount} ${feed.data.waitingCount === 1 ? "item is" : "items are"} waiting.` : EMPTY_VIEW_TEXT[view]} />
     )}
     {threeColumn ? (
       <DecisionInboxColumns
         key={viewScopeKey}
-        groups={groups.map(([label, items]) => ({
-          label: groupBy === "type" ? NEEDS_YOU_SECTIONS[label as NeedsYouSection].title : label,
-          items,
-        }))}
+        groups={threeColumnGroups}
         selectedId={selectedCardId}
         select={setSelectedCardId}
         renderCard={renderCard}
         settlingIds={settlingIds}
         more={showMore}
+        agentMap={agentMap}
       />
     ) : <>
     {groups.map(([label, items], index) => <div key={label} className="space-y-3" role={groupBy === "type" ? "group" : undefined} aria-label={groupBy === "type" ? NEEDS_YOU_SECTIONS[label as NeedsYouSection].title : undefined}>
@@ -904,14 +1124,18 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
     </div>)}
     {showMore}
     </>}
-    <AttentionStaleGroup items={staleItems} open={staleOpen} onToggle={() => setStaleOpen(open => !open)} onWithdrawAll={closeActions.withdrawAll}
-      busy={closeActions.bulkPending} currentUserId={userId} userLabelMap={userLabelMap} titleOf={coordinatorCardTitle}>
-      <InboxLimitCards items={staleItems} renderCard={renderCard} />
-    </AttentionStaleGroup>
-    {/* Snoozed by you: each card says when it comes back (PAP-749 plan §3). */}
-    <AttentionSnoozedGroup count={snoozedItems.length} open={snoozedOpen} onToggle={() => setSnoozedOpen(open => !open)}>
-      <InboxLimitCards items={snoozedItems} renderCard={renderCard} />
-    </AttentionSnoozedGroup>
+    {!threeColumn ? (
+      <>
+        <AttentionStaleGroup items={staleItems} open={staleOpen} onToggle={() => setStaleOpen(open => !open)} onWithdrawAll={closeActions.withdrawAll}
+          busy={closeActions.bulkPending} currentUserId={userId} userLabelMap={userLabelMap} titleOf={coordinatorCardTitle}>
+          <InboxLimitCards items={staleItems} renderCard={renderCard} />
+        </AttentionStaleGroup>
+        {/* Snoozed by you: each card says when it comes back (PAP-749 plan §3). */}
+        <AttentionSnoozedGroup count={snoozedItems.length} open={snoozedOpen} onToggle={() => setSnoozedOpen(open => !open)}>
+          <InboxLimitCards items={snoozedItems} renderCard={renderCard} />
+        </AttentionSnoozedGroup>
+      </>
+    ) : null}
     <Sheet open={isMobile && reviewPanelOpen} onOpenChange={(open) => { if (!open) setReviewPanelOpen(false); }}>
       <SheetContent
         side="bottom"

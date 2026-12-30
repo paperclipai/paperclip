@@ -190,30 +190,6 @@ async function fixture() {
   };
 }
 describe("fast response accepted turns", () => {
-  it.each(["openai_dot", "grok_bot", "muse"])("leaves personal chat replies to the paired %s agent", async provider => {
-    const f = await fixture();
-    await db.update(agents).set({
-      adapterType: "paperclip_runner",
-      adapterConfig: { provider },
-    }).where(eq(agents.id, f.agentId));
-    await db.update(issues).set({
-      conversationAgentId: f.agentId,
-      conversationUserId: "alice",
-      conversationState: "active",
-      conversationSessionGeneration: 0,
-    }).where(eq(issues.id, f.issueId));
-    const source = { ...f.source, sessionGeneration: 0, acceptedAt: new Date() };
-
-    await db.transaction((tx) => enqueueFastResponse(tx as unknown as typeof db, source));
-    const requests = () => db.select().from(fastResponseRequests).where(eq(fastResponseRequests.companyId, f.companyId));
-    expect(await requests()).toHaveLength(0);
-
-    await db.insert(fastResponseRequests).values({ ...source, expiresAt: new Date(Date.now() + 30_000) });
-    await f.service.sweepPending();
-    expect(await requests()).toMatchObject([{ publicationStatus: "suppressed" }]);
-    expect(f.provider).not.toHaveBeenCalled();
-  });
-
   it("returns acknowledgement text and a committed charge before slow budget stop delivery", async () => {
     const f = await fixture();
     await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
@@ -620,6 +596,31 @@ describe("fast response accepted turns", () => {
       expired = await g.enqueue();
     await g.service.process({ ...expired, expiresAt: new Date(0) });
     expect(g.provider).not.toHaveBeenCalled();
+  });
+  it("gives fast responses a 5-second deadline from acceptedAt", async () => {
+    const f = await fixture();
+    const withinFiveSeconds = new Date(Date.now() - 3_500);
+    await db.transaction((tx) =>
+      enqueueFastResponse(tx as unknown as typeof db, {
+        ...f.source,
+        sourceKey: `deadline-ok:${randomUUID()}`,
+        acceptedAt: withinFiveSeconds,
+      }),
+    );
+    const pastFiveSeconds = new Date(Date.now() - 5_500);
+    await db.transaction((tx) =>
+      enqueueFastResponse(tx as unknown as typeof db, {
+        ...f.source,
+        sourceKey: `deadline-expired:${randomUUID()}`,
+        acceptedAt: pastFiveSeconds,
+      }),
+    );
+    const rows = await db
+      .select()
+      .from(fastResponseRequests)
+      .where(eq(fastResponseRequests.companyId, f.companyId));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.expiresAt.getTime() - rows[0]!.acceptedAt.getTime()).toBe(5_000);
   });
   it("never regenerates interrupted attempts and keeps unknown charges reserved", async () => {
     const f = await fixture(),

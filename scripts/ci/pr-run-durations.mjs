@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import { e2eTimingPrefix } from "./e2e-timing-reporter.mjs";
 
 // e2e and the Runner package lane never run on master. Their weights come from
 // PR-workflow runs of PRs that merged into master, pinned to the final head SHA.
@@ -14,6 +15,10 @@ const api = `/repos/${repository}`;
 export const runnerPackageRoot = "packages/paperclip-runner";
 export const e2eManifest = "scripts/e2e-shard-durations.json";
 export const runnerManifest = `${runnerPackageRoot}/scripts/vitest-lane-durations.json`;
+// Full-suite PR runs carry 85+ jobs with nested step payloads; 50- and 100-job
+// pages hit GitHub's ~10s REST gateway timeout (HTTP 502), whereas 30-job pages
+// stay around 4.5-5s.
+export const runJobsPageSize = 30;
 
 // The source record shape every timing manifest may carry. Protected-master
 // sources have run, attempt, sha and url; merged-PR sources (written by
@@ -103,13 +108,33 @@ export function attributeSpec(location, title, shardSpecs) {
   return named[0];
 }
 
-// The e2e lane runs one Playwright worker, so each gap between consecutive
-// result lines is the finishing test's cost including fixtures and navigation.
-// The first gap starts when Playwright reports "Running N tests".
+// Parallel Playwright shards emit structured PAPERCLIP_E2E_TIMING lines from
+// E2eTimingReporter (summing per-test durations including hooks and fixtures).
+// Older logs without structured records fall back to 1-worker console gaps.
 export function parseE2eLog(log, inventory) {
-  let shardSpecs = null, start = null, previous = null, expected = null, seen = 0;
-  const totals = new Map();
+  let shardSpecs = null, start = null, previous = null, expected = null, workers = null, seen = 0;
+  const totals = new Map(), structured = new Map();
   for (const raw of log.split("\n")) {
+    const clean = stripVTControlCharacters(raw).replace(/\r$/, "");
+    const timingOffset = clean.indexOf(e2eTimingPrefix);
+    if (timingOffset >= 0) {
+      const record = JSON.parse(clean.slice(timingOffset + e2eTimingPrefix.length));
+      assert.equal(record.version, 1);
+      assert.equal(typeof record.file, "string");
+      assert.match(record.file, /^tests\/e2e\/.+\.spec\.[cm]?[jt]sx?$/);
+      assert.ok(!record.file.split("/").some(part => part === ".." || part === "." || part === ""), record.file);
+      assert.ok(!record.file.includes("\\"));
+      assert.ok(!shardSpecs || shardSpecs.includes(record.file), `${record.file} is not in this shard`);
+      assert.ok(Number.isFinite(record.durationMs) && record.durationMs >= 0 && record.durationMs <= 3_600_000,
+        `${record.file}: implausible ${record.durationMs}ms`);
+      if (inventory.has(record.file)) {
+        structured.set(record.file, {
+          ms: Math.max(structured.get(record.file)?.ms ?? 0, Math.round(record.durationMs)),
+          complete: true,
+        });
+      }
+      continue;
+    }
     const { time, text } = splitLogLine(raw);
     if (time === null || text.startsWith("[WebServer]")) continue;
     const specs = /^shard \d+\/\d+ specs: (.+)$/.exec(text);
@@ -120,12 +145,12 @@ export function parseE2eLog(log, inventory) {
     const running = /^Running (\d+) tests? using (\d+) workers?\b/.exec(text);
     if (running) {
       assert.equal(start, null, "Expected one Playwright run per job");
-      assert.equal(Number(running[2]), 1, "Gap attribution requires a single Playwright worker");
       expected = Number(running[1]);
+      workers = Number(running[2]);
       start = previous = time;
       continue;
     }
-    if (start === null) continue;
+    if (start === null || workers !== 1) continue;
     const result = /^\s*\S+\s+\d+\s+\[[^\]]+\]\s+›\s+(tests\/e2e\/[^\s:]+):\d+:\d+\s+›\s+(.*)$/.exec(text);
     if (!result) continue;
     assert.ok(!result[1].split("/").some(part => part === ".." || part === "."), result[1]);
@@ -136,6 +161,8 @@ export function parseE2eLog(log, inventory) {
     totals.set(spec, (totals.get(spec) ?? 0) + gap);
   }
   assert.notEqual(start, null, "No Playwright run found");
+  if (structured.size > 0) return structured;
+  assert.equal(workers, 1, "Gap attribution requires a single Playwright worker");
   assert.equal(seen, expected, `Parsed ${seen} of ${expected} Playwright results`);
   const parsed = new Map();
   for (const [spec, ms] of totals) {
@@ -232,9 +259,9 @@ export async function collectMergedPrSamples({ gh, lanes, maxRuns = 3, pullLimit
     const run = runs[0];
     const jobs = [];
     for (let page = 1; ; page++) {
-      const response = await gh(`${api}/actions/runs/${run.id}/jobs?filter=latest&per_page=100&page=${page}`);
+      const response = await gh(`${api}/actions/runs/${run.id}/jobs?filter=latest&per_page=${runJobsPageSize}&page=${page}`);
       jobs.push(...response.jobs);
-      if (response.jobs.length < 100) break;
+      if (response.jobs.length < runJobsPageSize) break;
     }
     for (const lane of pending) {
       const selected = completeShardSet(jobs, lane.classify);

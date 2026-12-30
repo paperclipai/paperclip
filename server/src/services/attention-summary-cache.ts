@@ -26,6 +26,7 @@ const SUMMARY_ACTOR_KEY_REGISTRY = {
   isInstanceAdmin: true,
   ignoreInstanceAdmin: true,
   canManageExperimentalSettings: true,
+  experimentalFeatureGrants: true,
   supportSession: true,
   keyId: true,
   keyScope: true,
@@ -66,9 +67,16 @@ export type CompanySummaryCacheBucket = {
   inFlight: Map<string, InFlightSummaryEntry>;
 };
 
+type SummaryClear = { atMs: number; companyId: string | null; cause: string };
+
+const MAX_RECENT_SUMMARY_CLEARS = 64;
+const RECENT_SUMMARY_CLEAR_WINDOW_MS = 5_000;
+const MAX_REPORTED_SUMMARY_CLEAR_CAUSES = 6;
+
 export type AttentionSummaryCacheStore = {
   hooked: boolean;
   globalGeneration: number;
+  recentClears: SummaryClear[];
   byCompanyId: Map<string, CompanySummaryCacheBucket>;
 };
 
@@ -113,7 +121,9 @@ function attentionSummarySwrWindowMs(): number {
   return Math.min(configured, MAX_ATTENTION_SUMMARY_SWR_WINDOW_MS);
 }
 
-function invalidateStoreForCompany(store: AttentionSummaryCacheStore, companyId?: string): void {
+function invalidateStoreForCompany(store: AttentionSummaryCacheStore, companyId: string | undefined, cause: string): void {
+  store.recentClears.push({ atMs: Date.now(), companyId: companyId ?? null, cause });
+  if (store.recentClears.length > MAX_RECENT_SUMMARY_CLEARS) store.recentClears.shift();
   if (!companyId) {
     store.globalGeneration += 1;
     for (const bucket of store.byCompanyId.values()) {
@@ -131,10 +141,32 @@ function invalidateStoreForCompany(store: AttentionSummaryCacheStore, companyId?
   bucket.inFlight.clear();
 }
 
-export function invalidateAttentionSummaryCache(targetDb?: Db | object, companyId?: string): void {
+export function recentAttentionSummaryClearCauses(db: object, companyId: string): string[] {
+  const since = Date.now() - RECENT_SUMMARY_CLEAR_WINDOW_MS;
+  const stats = new Map<string, { count: number; lastSeq: number }>();
+  const recentClears = summaryCacheStores.get(db)?.recentClears ?? [];
+  for (let seq = 0; seq < recentClears.length; seq += 1) {
+    const clear = recentClears[seq]!;
+    if (clear.atMs < since || (clear.companyId !== null && clear.companyId !== companyId)) continue;
+    const label = clear.companyId === null ? `${clear.cause}:all` : clear.cause;
+    const existing = stats.get(label);
+    if (existing) {
+      existing.count += 1;
+      existing.lastSeq = seq;
+    } else {
+      stats.set(label, { count: 1, lastSeq: seq });
+    }
+  }
+  return [...stats.entries()]
+    .sort((a, b) => b[1].count - a[1].count || b[1].lastSeq - a[1].lastSeq)
+    .slice(0, MAX_REPORTED_SUMMARY_CLEAR_CAUSES)
+    .map(([label, { count }]) => `${label}=${count}`);
+}
+
+export function invalidateAttentionSummaryCache(targetDb?: Db | object, companyId?: string, cause = "direct"): void {
   if (targetDb && typeof targetDb === "object") {
     const store = summaryCacheStores.get(targetDb);
-    if (store) invalidateStoreForCompany(store, companyId);
+    if (store) invalidateStoreForCompany(store, companyId, cause);
   }
   for (const ref of summaryLiveDbRefs) {
     const dbRef = ref.deref();
@@ -144,7 +176,7 @@ export function invalidateAttentionSummaryCache(targetDb?: Db | object, companyI
     }
     if (dbRef === targetDb) continue;
     const store = summaryCacheStores.get(dbRef);
-    if (store) invalidateStoreForCompany(store, companyId);
+    if (store) invalidateStoreForCompany(store, companyId, cause);
   }
 }
 
@@ -157,6 +189,7 @@ export function getAttentionSummaryCacheStore(
     store = {
       hooked: false,
       globalGeneration: 0,
+      recentClears: [],
       byCompanyId: new Map(),
     };
     summaryCacheStores.set(db, store);
@@ -243,7 +276,7 @@ function canonicalizeCompanyMemberships(
 
 export function buildAttentionSummaryCacheKey(
   companyId: string,
-  options: { userId?: string | null; actor?: AuthorizationActor },
+  options: { userId?: string | null; actor?: AuthorizationActor; excludeSources?: readonly string[] },
 ): string | null {
   try {
     const actor = options.actor;
@@ -264,6 +297,7 @@ export function buildAttentionSummaryCacheKey(
         isInstanceAdmin: Boolean(actorRecord.isInstanceAdmin),
         ignoreInstanceAdmin: Boolean(actorRecord.ignoreInstanceAdmin),
         supportSession: Boolean(actorRecord.supportSession),
+        experimentalFeatureGrants: actorRecord.experimentalFeatureGrants ?? null,
         onBehalfOfUserId: actorRecord.onBehalfOfUserId ?? null,
         authorizingUserId: actorRecord.authorizingUserId ?? null,
         mcpMutationReceiptId: actorRecord.mcpMutationReceiptId ?? null,
@@ -288,6 +322,7 @@ export function buildAttentionSummaryCacheKey(
       companyId,
       privacyMode: issuePrivacyMode(),
       userId: options.userId ?? null,
+      excludeSources: options.excludeSources ? [...options.excludeSources].sort() : null,
       actor: canonicalActor,
     });
   } catch {
@@ -321,12 +356,13 @@ function pruneCompanySummaryBucket(
 export async function readAttentionSummaryWithSwr(params: {
   db: object;
   companyId: string;
-  options: { userId?: string | null; actor?: AuthorizationActor };
+  options: { userId?: string | null; actor?: AuthorizationActor; excludeSources?: readonly string[] };
   now?: () => number;
   onStoreCreate?: (db: object, store: AttentionSummaryCacheStore) => void;
+  onForegroundLoad?: (clearCauses: string[]) => void;
   loadColdSummary: (callOptions: { background: boolean }) => Promise<AttentionSummary>;
 }): Promise<AttentionSummary> {
-  const { db, companyId, options, now, onStoreCreate, loadColdSummary } = params;
+  const { db, companyId, options, now, onStoreCreate, onForegroundLoad, loadColdSummary } = params;
   const ttlMs = attentionSummaryCacheTtlMs();
   const actorCacheKey = ttlMs > 0 && !isDatabaseTransactionHandle(db)
     ? buildAttentionSummaryCacheKey(companyId, options)
@@ -359,7 +395,7 @@ export async function readAttentionSummaryWithSwr(params: {
           const freshUntilMs = baseTimeMs + ttlMs;
           const staleUntilMs = freshUntilMs + swrWindowMs;
           const nextSnoozeAtMs = value.nextSnoozeAt ? Date.parse(value.nextSnoozeAt) : NaN;
-          if (freshUntilMs > writeNowMs) {
+          if (staleUntilMs > writeNowMs) {
             pruneCompanySummaryBucket(store, bucket, writeNowMs);
             bucket.entries.set(actorCacheKey, {
               value: structuredClone(value),
@@ -439,6 +475,7 @@ export async function readAttentionSummaryWithSwr(params: {
     bucket.entries.delete(actorCacheKey);
   }
 
+  onForegroundLoad?.(recentAttentionSummaryClearCauses(db, companyId));
   const pending = bucket.inFlight.get(actorCacheKey);
   if (
     pending &&

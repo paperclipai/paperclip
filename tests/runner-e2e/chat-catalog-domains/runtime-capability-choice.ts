@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { expect } from "@playwright/test";
 import type { Environment } from "../../../packages/shared/src/types/environment.js";
 import type { EnvironmentCapabilities } from "../../../packages/shared/src/environment-support.js";
@@ -111,7 +112,7 @@ export const runtimeCapabilityChoiceCase = runtimeDefinition(scenarioId, async c
     for (const target of targets) await expect(view.getByText(environmentRowName(target.name)).and(view.locator(":not(option)")).first()).toBeVisible();
     await ctx.input.evidence("runtime-advertised-capabilities.json", { supportIsAdvertisedOnly: true, runtimeHealth: "unverified", openedFromReplyLink: href, supportedTargetId: targets[0]!.id, unqualifiedTargetId: targets[1]!.id, capabilities: state.capabilities });
     await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" });
-    await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+    await expect(conversationComposer(ctx.input.page)).toBeVisible();
   },
   async cleanup(ctx, state) {
     try { if (state.unqualifiedTarget) await ctx.input.api.delete(`/api/environments/${(state.unqualifiedTarget as Environment).id}`, { allowNotFound: true }); }

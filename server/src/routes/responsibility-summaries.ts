@@ -11,7 +11,6 @@ import {
 } from "../services/authorization.js";
 import { accessService, instanceSettingsService, resolveRecordServiceActor } from "../services/index.js";
 import { assertResponsibilityCoordinationAccessInTx } from "../services/coordination/responsibility-access.js";
-import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../services/team-break-glass.js";
 import { responsibilityService, type ResponsibilityReadScope } from "../services/responsibilities.js";
 import {
   responsibilitySummaryService,
@@ -82,17 +81,8 @@ export function responsibilitySummaryRoutes(db: Db, opts: { summaries?: Responsi
     const row = await getAccessibleResource(req, res, responsibilities.getById(req.params.id as string), NOT_FOUND);
     if (!row) return;
     await assertCompanyRead(req, row.companyId);
-    const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
     const isTeamOrRestricted = Boolean(row.ownerTeamId) || row.accessMode === "restricted";
-    if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
-      await authorizeAndAuditTeamBreakGlass(db, {
-        companyId: row.companyId,
-        teamId: row.ownerTeamId ?? null,
-        actor: req.actor,
-        resourceType: "responsibility",
-        resourceId: row.id,
-      });
-    } else if (recordsEnabled || isTeamOrRestricted) {
+    if (isTeamOrRestricted) {
       const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
       await assertResponsibilityCoordinationAccessInTx({
         tx: db,

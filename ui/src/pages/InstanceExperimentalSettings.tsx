@@ -14,6 +14,7 @@ import { experimentalSettingKey, INSTANCE_FEATURE_CATALOG } from "@paperclipai/s
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { focusAwareExperimentalSettingsQueryOptions } from "@/api/companies-query";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
+import { useDeploymentHealth } from "@/hooks/useDeploymentHealth";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { getWorktreeInstanceId, isWorktreeRuntime } from "../lib/worktree-branding";
@@ -25,8 +26,8 @@ import { Button } from "@/components/ui/button";
 import { ExperimentalSettingCard } from "@/components/ExperimentalSettingCard";
 import { LegacyUiSetting } from "@/components/LegacyUiSetting";
 import { ClassicWorkspaceSetting } from "@/components/ClassicWorkspaceSetting";
-import { ExperimentalDecChatLayoutSetting } from "@/components/ExperimentalDecChatLayoutSetting";
 import { ExperimentalMinichatSetting } from "@/components/ExperimentalMinichatSetting";
+import { ExperimentalProjectBasedChatsSetting } from "@/components/ExperimentalProjectBasedChatsSetting";
 import { describeError } from "@/api/errors";
 
 type WorktreeRunExecutionDisplayState =
@@ -66,14 +67,13 @@ function formatActivationTimestamp(iso: string): string {
   return parsed.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
-// PAP-11233: keep Conference Room code intact, but hide the user-facing opt-in for now.
-const SHOW_CONFERENCE_ROOM_EXPERIMENTAL_SETTING = false;
 
-function ManagedByCloudBadge() {
+function ManagedSettingBadge({ managedByLabel }: { managedByLabel?: string | null }) {
+  const label = managedByLabel?.trim();
   return (
     <Badge variant="outline" className="max-w-full whitespace-normal text-muted-foreground">
       <Lock aria-hidden="true" />
-      Managed by Paperclip Cloud
+      {label ? `Managed by ${label}` : "Managed by deployment"}
     </Badge>
   );
 }
@@ -105,6 +105,7 @@ function ExperimentalToggleCard({
   ariaLabel: string;
 }) {
   const { hidden: hiddenSettings } = useHiddenSettings();
+  const managedByLabel = useDeploymentHealth()?.features?.managedByLabel;
   const isManaged = managed?.managed === true;
   if (hiddenSettings.has(experimentalSettingKey(settingKey))) return null;
   return (
@@ -112,7 +113,7 @@ function ExperimentalToggleCard({
       id={`experimental-${settingKey}`}
       title={title}
       heading={heading}
-      badge={isManaged ? <ManagedByCloudBadge /> : null}
+      badge={isManaged ? <ManagedSettingBadge managedByLabel={managedByLabel} /> : null}
       toggle={
         <ToggleSwitch
           checked={checked}
@@ -136,6 +137,7 @@ export function InstanceExperimentalSettings() {
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
   const { hidden: hiddenSettings } = useHiddenSettings();
+  const managedByLabel = useDeploymentHealth()?.features?.managedByLabel;
   const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -220,8 +222,8 @@ export function InstanceExperimentalSettings() {
     <>
       <LegacyUiSetting />
       <ClassicWorkspaceSetting />
-      <ExperimentalDecChatLayoutSetting />
       <ExperimentalMinichatSetting />
+      <ExperimentalProjectBasedChatsSetting />
     </>
   );
 
@@ -248,9 +250,9 @@ export function InstanceExperimentalSettings() {
   }
 
   const inWorktree = isWorktreeRuntime();
-  // Present only on cloud-managed instances: keys the managed overlay controls
-  // render locked with the "Managed by Paperclip Cloud" badge. Self-hosted
-  // responses carry no `managedKeys`, so every card stays editable.
+  // Present only on managed instances: keys the deployment overlay controls
+  // render locked with the managed badge. Self-hosted responses carry no
+  // `managedKeys`, so every card stays editable.
   const managedKeys = experimentalQuery.data?.managedKeys ?? {};
   const enableWorktreeRunExecution = experimentalQuery.data?.enableWorktreeRunExecution === true;
   const worktreeRunExecutionManaged = managedKeys.enableWorktreeRunExecution?.managed === true;
@@ -260,14 +262,16 @@ export function InstanceExperimentalSettings() {
   );
   const enableChatConnectors = experimentalQuery.data?.enableChatConnectors === true;
   const enableMicrosoftTeamsBot = experimentalQuery.data?.enableMicrosoftTeamsBot === true;
+  const enableTelegramBot = experimentalQuery.data?.enableTelegramBot === true;
   const enableManagedSandboxOnly = experimentalQuery.data?.enableManagedSandboxOnly === true;
   const enableIsolatedWorkspaces = experimentalQuery.data?.enableIsolatedWorkspaces === true;
   const enableIsolatedWorkspacesByDefault =
     experimentalQuery.data?.enableIsolatedWorkspacesByDefault === true;
-  // Streamlined left navigation and Streamlined UI are now standard;
-  // their experimental opt-outs were retired, so neither surfaces a toggle here.
-  const enableConferenceRoomChat = experimentalQuery.data?.enableConferenceRoomChat === true;
-  const enableClassicTaskInterface = experimentalQuery.data?.enableClassicTaskInterface === true;
+  // Streamlined left navigation, Streamlined UI, and the chat-style task
+  // interface are now standard; their experimental/legacy opt-outs were retired,
+  // so none surface a toggle here.
+  const enableSeparateInboxAndTaskList =
+    experimentalQuery.data?.enableCombinedInboxTasks === false;
   const enableIssuePlanDecompositions =
     experimentalQuery.data?.enableIssuePlanDecompositions === true;
   const enableExperimentalFileViewer =
@@ -276,7 +280,6 @@ export function InstanceExperimentalSettings() {
   const enableBetaSkills = experimentalQuery.data?.enableBetaSkills === true;
   const enableInstallableRoutines =
     experimentalQuery.data?.enableInstallableRoutines === true;
-  const enableRecords = experimentalQuery.data?.enableRecords === true;
   const enableTeams = experimentalQuery.data?.enableTeams === true;
   const enableResponsibilities = experimentalQuery.data?.enableResponsibilities === true;
   const enableGoalsSidebarLink = experimentalQuery.data?.enableGoalsSidebarLink === true;
@@ -296,7 +299,9 @@ export function InstanceExperimentalSettings() {
     "enableServerInfoDebugView",
     "enableIssuePlanDecompositions",
   ] satisfies InstanceFeatureKey[]).some(isVisible);
-  const showLegacySection = isVisible("enableClassicTaskInterface") || isVisible("enableGoalsSidebarLink");
+  const showLegacySection =
+    isVisible("enableGoalsSidebarLink")
+    || isVisible("enableCombinedInboxTasks");
   return (
     <div className="max-w-6xl space-y-6">
       {header}
@@ -367,6 +372,18 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Telegram Bot"
+          description="Let people start and continue Paperclip work with an agent from Telegram."
+          footnote="Turning this off hides Telegram Bot setup and connected-task controls. Existing connections keep running."
+          checked={enableTelegramBot}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableTelegramBot: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableTelegramBot"
+          managed={managedKeys.enableTelegramBot}
+          ariaLabel="Toggle Telegram Bot experimental setting"
+        />
+
+        <ExperimentalToggleCard
           title="Code Mode"
           description="Expose the sandboxed run_paperclip_script tool to Paperclip Runner agents so they can compose multiple Paperclip and connector tool calls, filter payloads, and reduce results in a single JavaScript step."
           footnote="Turning this off hides run_paperclip_script from agent tool definitions and refuses new script executions."
@@ -379,31 +396,6 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
-          title="Combined Inbox + Task List"
-          description="In the Classic workspace, fold Inbox into Tasks. One Tasks row carries the unread badge, and a Views menu reaches every personal and organization task view."
-          footnote="Coordinator always includes personal views in Tasks. For Classic, turning this off restores its separate Inbox. No data changes."
-          checked={experimentalQuery.data?.enableCombinedInboxTasks ?? false}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableCombinedInboxTasks: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableCombinedInboxTasks"
-          managed={managedKeys.enableCombinedInboxTasks}
-          ariaLabel="Toggle combined inbox and task list experimental setting"
-        />
-
-        {SHOW_CONFERENCE_ROOM_EXPERIMENTAL_SETTING ? (
-          <ExperimentalToggleCard
-            title="Conference Room Chat"
-            description="Adds a Conference Room — one chat where you and your whole team work together — plus the live activity feed and the redesigned onboarding. Also restyles task threads as chat bubbles. Turn off anytime to restore the classic UI."
-            checked={enableConferenceRoomChat}
-            onCheckedChange={(checked) => toggleMutation.mutate({ enableConferenceRoomChat: checked })}
-            disabled={toggleMutation.isPending}
-            settingKey="enableConferenceRoomChat"
-            managed={managedKeys.enableConferenceRoomChat}
-            ariaLabel="Toggle conference room chat experimental setting"
-          />
-        ) : null}
-
-        <ExperimentalToggleCard
           title="Command/Ctrl+Enter to Submit"
           description="Restore the previous keyboard shortcut for task replies and new tasks: Command/Ctrl+Enter submits, and Enter adds a new line."
           footnote="Off by default: Enter submits, and Shift+Enter adds a new line."
@@ -413,18 +405,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableLegacyComposerSubmit"
           managed={managedKeys.enableLegacyComposerSubmit}
           ariaLabel="Toggle Command/Ctrl+Enter to submit"
-        />
-
-        <ExperimentalToggleCard
-          title="Dotta's Right Task"
-          description="Open tasks in the right side panel using the full task view — the same header, conversation thread, and bottom-aligned composer as the center pane — with an Open task button up top and breadcrumbs when drilling into documents, properties, files, or nested tasks."
-          footnote="Turning this off restores the read-only task preview in the right side panel."
-          checked={experimentalQuery.data?.enableDottasRightTask === true}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableDottasRightTask: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableDottasRightTask"
-          managed={managedKeys.enableDottasRightTask}
-          ariaLabel="Toggle Dotta's Right Task experimental setting"
         />
 
         {experimentalQuery.data?.canUseThreeColumnDecisionInbox === true && (
@@ -534,6 +514,30 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="AWS Bedrock & AgentCore"
+          description="Connect AWS accounts via Workload Identity OIDC or IAM credentials for Amazon Bedrock inference, hire deployed Bedrock AgentCore Runtimes into your org chart, and run agents on AgentCore microVMs or BYO EKS + EFS."
+          footnote="Off by default. Turning this off hides AWS Bedrock & AgentCore from Onboarding, New Agent setup, Connectors, and Environments."
+          checked={experimentalQuery.data?.enableAwsAgentcore === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableAwsAgentcore: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableAwsAgentcore"
+          managed={managedKeys.enableAwsAgentcore}
+          ariaLabel="Toggle AWS Bedrock & AgentCore experimental setting"
+        />
+
+        <ExperimentalToggleCard
+          title="Company BYO Object Storage"
+          description="Route company attachments, artifacts, skill packages, runner checkpoints, workspace snapshots, and run logs to a company-configured AWS S3 / S3-compatible bucket or Azure Blob container."
+          footnote="Off by default. Turning this off returns object reads and writes to the instance's default storage backend."
+          checked={experimentalQuery.data?.enableByocStorage === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableByocStorage: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableByocStorage"
+          managed={managedKeys.enableByocStorage}
+          ariaLabel="Toggle Company BYO Object Storage experimental setting"
+        />
+
+        <ExperimentalToggleCard
           title="Google Workspace connector (Paperclip)"
           description="Show the built-in Google Workspace connector for Gmail, Drive, and Calendar while Google verification is pending."
           footnote="Off by default. While off, Google apps are offered through Composio and Arcade instead, and the built-in connector cannot be set up or run."
@@ -558,6 +562,18 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Claude Duet"
+          description="Invite an existing Claude Duet as a named agent. Ask Duet to check Paperclip for new messages and assignments."
+          footnote="Requires Paperclip Runner and an authenticated public HTTPS address. The connector is shared across your Claude account. Claude does not report usage or cost to Paperclip."
+          checked={experimentalQuery.data?.enableClaudeDuet === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableClaudeDuet: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableClaudeDuet"
+          managed={managedKeys.enableClaudeDuet}
+          ariaLabel="Toggle Claude Duet experimental setting"
+        />
+
+        <ExperimentalToggleCard
           title="Muse — Personal agent"
           description="Connect your personal Meta Muse. Pair it, detect its receiver, and verify an independent background reply before assigning tasks."
           footnote="Requires Paperclip Runner and an authenticated instance with a public HTTPS URL. Turning this off blocks new work; cleanup and stop evidence remain available. Provider usage and cost are unavailable."
@@ -579,28 +595,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableOpenAiDot"
           managed={managedKeys.enableOpenAiDot}
           ariaLabel="Toggle OpenAI Dot experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Record Databases"
-          description="Browse and edit structured company records in typed databases with lazy slash-path folders, Table and Board views, two-way relations, files & media, linked tasks, and Markdown document bodies."
-          footnote="Turning this off hides the Databases web UI routes; agent APIs, CLI commands, and existing database and record data remain active."
-          action={
-            enableRecords ? (
-              <Button asChild variant="outline" size="sm">
-                <Link to="/records">
-                  Open Databases
-                  <ArrowUpRight className="size-3.5" />
-                </Link>
-              </Button>
-            ) : null
-          }
-          checked={enableRecords}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableRecords: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableRecords"
-          managed={managedKeys.enableRecords}
-          ariaLabel="Toggle Record Databases experimental setting"
         />
 
         <ExperimentalToggleCard
@@ -711,7 +705,7 @@ export function InstanceExperimentalSettings() {
             <ExperimentalSettingCard
               title="Run tasks in this worktree"
               heading="h3"
-              badge={worktreeRunExecutionManaged ? <ManagedByCloudBadge /> : null}
+              badge={worktreeRunExecutionManaged ? <ManagedSettingBadge managedByLabel={managedByLabel} /> : null}
               toggle={
                 <ToggleSwitch
                   checked={enableWorktreeRunExecution}
@@ -801,21 +795,6 @@ export function InstanceExperimentalSettings() {
 
           <ExperimentalToggleCard
             heading="h3"
-            title="Classic Task Interface"
-            description="Restores the previous task detail page: the page-level header with inline description editing, the plain comment thread, and the fixed Properties sidebar. Chat-only features — streaming activity folding, inline plan and question cards, the three-mode composer — are unavailable in the classic view."
-            footnote="Switching takes effect immediately. No task data is affected."
-            checked={enableClassicTaskInterface}
-            onCheckedChange={(checked) =>
-              toggleMutation.mutate({ enableClassicTaskInterface: checked })
-            }
-            disabled={toggleMutation.isPending}
-            settingKey="enableClassicTaskInterface"
-            managed={managedKeys.enableClassicTaskInterface}
-            ariaLabel="Toggle classic task interface experimental setting"
-          />
-
-          <ExperimentalToggleCard
-            heading="h3"
             title="Goals Sidebar Link"
             description="Restore the Goals item in the main sidebar while the goals surface is being evaluated."
             checked={enableGoalsSidebarLink}
@@ -826,6 +805,21 @@ export function InstanceExperimentalSettings() {
             settingKey="enableGoalsSidebarLink"
             managed={managedKeys.enableGoalsSidebarLink}
             ariaLabel="Toggle goals sidebar link experimental setting"
+          />
+
+          <ExperimentalToggleCard
+            heading="h3"
+            title="Separate Inbox + Task List"
+            description="Restore the separate Inbox navigation item and pages in the Classic workspace instead of folding Inbox into Tasks."
+            footnote="Coordinator always includes personal views in Tasks. Turning this off returns to the default Combined Inbox + Task List. No data changes."
+            checked={enableSeparateInboxAndTaskList}
+            onCheckedChange={(checked) =>
+              toggleMutation.mutate({ enableCombinedInboxTasks: !checked })
+            }
+            disabled={toggleMutation.isPending}
+            settingKey="enableCombinedInboxTasks"
+            managed={managedKeys.enableCombinedInboxTasks}
+            ariaLabel="Toggle separate inbox and task list legacy setting"
           />
         </section>
       ) : null}

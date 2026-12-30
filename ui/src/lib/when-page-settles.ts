@@ -1,4 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
+import { subscribeToQueryState } from "./query-cache-events";
 
 const IDLE_TIMEOUT_MS = 2_000;
 
@@ -43,7 +44,7 @@ export function whenPageSettles(queryClient: QueryClient, start: () => void) {
       return;
     }
     if (queryClient.isFetching() > 0) {
-      add(queryClient.getQueryCache().subscribe(() => {
+      add(subscribeToQueryState(queryClient, () => {
         // Wait two frames after queries drain so React can commit and paint
         // newly loaded page sections (and register their warmup sources) before
         // idle work fires.

@@ -1,3 +1,4 @@
+import { captureRunSpans } from "./helpers/capture-run-spans.js";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
@@ -465,11 +466,13 @@ describeEmbeddedPostgres("budget guardrails: attempted-run cap, emergency stop, 
       expect(viewerRes.status).toBe(403);
 
       // Owner triggers Emergency STOP
+      const spans = captureRunSpans();
       const status = await emergencyStopCompany(db, companyId, {
         reason: "Pilot stop verification",
         actor: { actorType: "user", actorId: "owner-1" },
       });
 
+      expect(spans().filter(span => span.name === "Process task run")).toHaveLength(3);
       expect(status.emergencyStopped).toBe(true);
       expect(status.admissionBlocked).toBe(true);
       expect(status.stopReason).toBe("Pilot stop verification");

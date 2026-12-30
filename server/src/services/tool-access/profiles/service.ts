@@ -28,8 +28,9 @@ import {
 } from "../agent-policy-relaxation-guard.js";
 import { normalizeKey } from "../identifiers.js";
 import { isCompanyManagedProfile } from "./native-assignment.js";
+import { readGroupedIndexedProfileSummaryEntries } from "./summary-entries.js";
 import { createRequestPromiseMemo } from "../../../lib/request-promise-memo.js";
-import { toProfile, toProfileEntry, toProfileBinding, profileCatalogColumns, profileReviewCatalogColumns, pendingNewToolsForProfile, countPendingNewToolsForProfile, createCatalogById, createProfileCatalogStats, buildProfileDetails, profileSummaryEntryColumns, summarizeProfile } from "./projection.js";
+import { toProfile, toProfileEntry, toProfileBinding, profileCatalogColumns, profileReviewCatalogColumns, pendingNewToolsForProfile, countPendingNewToolsForProfile, createCatalogById, createProfileCatalogStats, buildProfileDetails, summarizeProfile } from "./projection.js";
 
 const coalesceListProfiles = createRequestPromiseMemo<Db, ToolProfileWithDetails[]>({
   shouldCache: () => false,
@@ -432,14 +433,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
       if (!profiles.length) return [];
       const ids = profiles.map(profile => profile.id);
       const [entryGroups, bindings, catalog, companyAgents] = await Promise.all([
-        db.select({
-          ...profileSummaryEntryColumns,
-          profiles: sql<number[]>`json_agg(summary_profiles.ordinal)`,
-        }).from(toolProfileEntries)
-          .innerJoin(sql`unnest(${sql.param(ids)}::uuid[]) with ordinality as summary_profiles(id, ordinal)`,
-            sql`summary_profiles.id = ${toolProfileEntries.profileId}`)
-          .where(eq(toolProfileEntries.companyId, companyId))
-          .groupBy(...Object.values(profileSummaryEntryColumns)),
+        readGroupedIndexedProfileSummaryEntries(db, companyId, ids),
         db.select({
           profileId: toolProfileBindings.profileId,
           targetType: toolProfileBindings.targetType,

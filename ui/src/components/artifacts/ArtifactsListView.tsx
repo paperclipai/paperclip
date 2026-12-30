@@ -16,7 +16,7 @@ function TaskGroup({ companyId, group, kind, query, openTarget }: { companyId: s
   const [expanded, setExpanded] = useState(false);
   const children = useQuery({
     queryKey: [...queryKeys.artifacts.list(companyId, kind, query, group.groupBy, group.issue.id), "list-group"],
-    queryFn: () => artifactsApi.list(companyId, { kind, q: query || undefined, groupBy: group.groupBy, groupIssueId: group.issue.id, limit: GROUP_ARTIFACT_LIMIT }),
+    queryFn: () => artifactsApi.list(companyId, { scope: "library", kind, q: query || undefined, groupBy: group.groupBy, groupIssueId: group.issue.id, limit: GROUP_ARTIFACT_LIMIT }),
     enabled: expanded,
   });
   const view = useQueryView(children);

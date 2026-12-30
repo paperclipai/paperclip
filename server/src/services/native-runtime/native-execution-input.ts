@@ -1,6 +1,7 @@
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
+import { moveChatGuidesToSession } from "./chat-session-guides.js";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
 import {
   AZURE_FOUNDRY_TURN_INPUT_MIN_SIDE_BYTES,
@@ -115,7 +116,7 @@ export interface BuildNativeExecutionInput {
     branchName: string | null;
   };
   normalizedSessionId: string | null;
-  provider?: "cursor_cloud" | "codex" | "opencode" | "claude_managed" | "aws_agentcore" | "azure_foundry" | "acpx" | "openai_dot" | "grok_bot" | "muse";
+  provider?: "cursor_cloud" | "codex" | "opencode" | "claude_managed" | "aws_agentcore" | "azure_foundry" | "acpx" | "openai_dot" | "grok_bot" | "claude_duet" | "muse";
   museBinding?: MuseBindingSnapshot;
   dotBinding?: DotBindingSnapshot;
   acpxAgent?: NativeAcpxAgent;
@@ -146,8 +147,12 @@ export interface BuildNativeExecutionInput {
   maxSessionListCostUsd?: number;
   agentCoreProfile?: Extract<
     NativeExecutionInputV5["provider"],
-    { kind: "aws_agentcore" }
+    { kind: "aws_agentcore"; agentCoreProfile: unknown }
   >["agentCoreProfile"];
+  awsAgentCoreRuntimeProfile?: Extract<
+    NativeExecutionInputV5["provider"],
+    { kind: "aws_agentcore"; awsAgentCoreRuntimeProfile: unknown }
+  >["awsAgentCoreRuntimeProfile"];
   azureFoundryProfile?: Extract<
     NativeExecutionInputV5["provider"],
     { kind: "azure_foundry" }
@@ -155,7 +160,7 @@ export interface BuildNativeExecutionInput {
   maxEstimatedSessionCostUsd?: number;
   invocationLimits?: Extract<
     NativeExecutionInputV5["provider"],
-    { kind: "aws_agentcore" }
+    { kind: "aws_agentcore"; invocationLimits: unknown }
   >["invocationLimits"];
   lifecyclePolicy?: NativeExecutionInputV5["session"]["lifecyclePolicy"];
   executionMode?: "default" | "plan";
@@ -171,8 +176,8 @@ export interface BuildNativeExecutionInput {
   runtimeContext: NativeRuntimeContextSnapshot;
 }
 export function buildNativeExecutionInput(input: BuildNativeExecutionInput & { provider: "muse"; museBinding: MuseBindingSnapshot }): NativeExecutionInputV8;
-export function buildNativeExecutionInput(input: BuildNativeExecutionInput & { provider: "openai_dot" | "grok_bot"; dotBinding: DotBindingSnapshot }): NativeExecutionInputV6;
-export function buildNativeExecutionInput(input: BuildNativeExecutionInput & { provider?: Exclude<BuildNativeExecutionInput["provider"], "openai_dot" | "grok_bot" | "muse"> }): NativeExecutionInputV5 | NativeExecutionInputV7 | NativeExecutionInputV9 | NativeExecutionInputV10;
+export function buildNativeExecutionInput(input: BuildNativeExecutionInput & { provider: "openai_dot" | "grok_bot" | "claude_duet"; dotBinding: DotBindingSnapshot }): NativeExecutionInputV6;
+export function buildNativeExecutionInput(input: BuildNativeExecutionInput & { provider?: Exclude<BuildNativeExecutionInput["provider"], "openai_dot" | "grok_bot" | "claude_duet" | "muse"> }): NativeExecutionInputV5 | NativeExecutionInputV7 | NativeExecutionInputV9 | NativeExecutionInputV10;
 export function buildNativeExecutionInput(input: BuildNativeExecutionInput): NativeExecutionInputV5 | NativeExecutionInputV6 | NativeExecutionInputV7 | NativeExecutionInputV8 | NativeExecutionInputV9 | NativeExecutionInputV10;
 export function buildNativeExecutionInput(input: BuildNativeExecutionInput): NativeExecutionInputV5 | NativeExecutionInputV6 | NativeExecutionInputV7 | NativeExecutionInputV8 | NativeExecutionInputV9 | NativeExecutionInputV10 {
   if (input.issue.workMode !== "standard" && input.issue.workMode !== "planning" && input.issue.workMode !== "ask" && input.issue.workMode !== "skill_test") {
@@ -239,7 +244,9 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       : input.wakePayload;
   // Build the full bootstrap through the same owner as legacy adapters.
   // Verified native resume selection stays at the existing session boundary.
-  const assignmentPrompt = input.taskPrompt;
+  const { taskPrompt: assignmentPrompt, runtimeContext } = input.conversationMode && input.provider === "acpx" && input.acpxAgent === "grok"
+    ? moveChatGuidesToSession(input.taskPrompt, input.runtimeContext)
+    : input;
   // The envelope copies these beside the task prompt; they get their own share.
   const interactionResponses = boundInteractionResponsesForRunnerTurn(input.interactionResponses ?? []);
   // The bounded continuation the bootstrap prompt actually renders.
@@ -256,7 +263,9 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     boundContinuationForRunnerTurn: {
       maxBytes: Math.max(RUNNER_TURN_HISTORY_MIN_BYTES,
         RUNNER_TURN_PROMPT_MAX_BYTES - Buffer.byteLength(assignmentPrompt, "utf8") - RUNNER_TURN_WAKE_RESERVE_BYTES
-          - (input.provider === "azure_foundry" ? AZURE_FOUNDRY_TURN_INPUT_TOTAL_RESERVE_BYTES : 0)
+          - (input.provider === "azure_foundry" || (input.provider === "aws_agentcore" && Boolean(input.awsAgentCoreRuntimeProfile))
+              ? AZURE_FOUNDRY_TURN_INPUT_TOTAL_RESERVE_BYTES
+              : 0)
           - runnerCommandBytes(interactionResponses)),
       onBound: (continuation: ExecutionContinuationEnvelope) => { renderedContinuation = continuation; },
     },
@@ -313,6 +322,10 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const completionSources = !externalChatTurn && !input.conversationMode && input.taskPrompt.trim()
     ? verifiedCompletionSources(input.turnContext, input.completionContract.sources ?? [])
     : [];
+  const directReply = input.conversationMode === true && !externalChatTurn && executionMode !== "plan"
+    && wake?.reason === "issue_commented"
+    && (input.provider === undefined || input.provider === "codex" || input.provider === "opencode"
+      || (input.provider === "acpx" && swarmRequest === undefined && ["claude", "grok", "antigravity"].includes(acpxProfile!.agent)));
   const prepared = {
     schema: input.grokEffort !== undefined || input.grokDisableWebSearch !== undefined ? "paperclip.native-execution-input.v10"
       : input.claudeEffort !== undefined ? "paperclip.native-execution-input.v9"
@@ -368,7 +381,9 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
         : input.provider === "claude_managed"
           ? "claude_managed_agents_api"
           : input.provider === "aws_agentcore"
-            ? "aws_agentcore_harness_api"
+            ? input.awsAgentCoreRuntimeProfile
+              ? "aws_agentcore_runtime_api"
+              : "aws_agentcore_harness_api"
           : input.provider === "azure_foundry"
             ? "azure_foundry_agent_api"
         : input.provider === "acpx"
@@ -384,6 +399,13 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
           managedProfile: input.managedProfile,
           maxSessionListCostUsd: input.maxSessionListCostUsd,
         }
+      : input.provider === "aws_agentcore" && input.awsAgentCoreRuntimeProfile
+        ? {
+            kind: "aws_agentcore",
+            model: input.model ?? null,
+            awsAgentCoreRuntimeProfile: input.awsAgentCoreRuntimeProfile,
+            maxEstimatedSessionCostUsd: input.maxEstimatedSessionCostUsd,
+          }
       : input.provider === "aws_agentcore"
         ? {
             kind: "aws_agentcore",
@@ -448,7 +470,8 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       contractRevision: input.completionContract.contract.revision,
       criteria: completionSources,
     } } : {}),
-    ...(input.provider === "azure_foundry" ? (() => {
+    ...(directReply ? { directReply: true as const } : {}),
+    ...((input.provider === "azure_foundry" || (input.provider === "aws_agentcore" && Boolean(input.awsAgentCoreRuntimeProfile))) ? (() => {
       const guidance = [input.initialCommunicationGuidance, input.freshSessionHandoff].filter(Boolean).join("\n\n");
       const envelopePrompt = guidance ? `${guidance}\n\n${taskPrompt}` : taskPrompt;
       const baseEnvelopeBytes = runnerCommandBytes({
@@ -483,7 +506,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     })() : {}),
     interactionResponses,
     credentialBindings: [],
-    runtimeContext: input.runtimeContext,
+    runtimeContext,
   };
   // Report the messages this turn delivers whole, from the structures it sends:
   // the compact resume delta when present, else the bounded bootstrap history.
@@ -510,10 +533,10 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     schema: "paperclip.native-execution-input.v8", provider: { kind: "muse", model: null, binding: input.museBinding, bridgeRevision: "muse-v1" },
     workspace: { access: "none", cwd: null, repoUrl: null, repoRef: null, branchName: null },
     session: { ...prepared.session, driverKind: "muse_external", lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } }
-  } : ["openai_dot", "grok_bot"].includes(input.provider ?? "") ? { ...prepared,
+  } : ["openai_dot", "grok_bot", "claude_duet"].includes(input.provider ?? "") ? { ...prepared,
     schema: "paperclip.native-execution-input.v6", provider: { kind: input.provider, model: null, binding: input.dotBinding },
     workspace: { access: "none", cwd: null, repoUrl: null, repoRef: null, branchName: null },
-    session: { ...prepared.session, driverKind: input.provider === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp", lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } }
+    session: { ...prepared.session, driverKind: `${input.provider}_mcp`, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } }
   } : prepared) as NativeExecutionInputV5 | NativeExecutionInputV6 | NativeExecutionInputV7 | NativeExecutionInputV8 | NativeExecutionInputV9 | NativeExecutionInputV10;
 }
 

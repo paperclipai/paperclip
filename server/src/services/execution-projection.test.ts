@@ -43,6 +43,29 @@ const project = (
 ) => projectExecution(r, c, pending, undefined, now);
 
 describe("execution truth projection", () => {
+  it("distinguishes a reported Muse review hold from an ordinary wait and preserves Stop", () => {
+    const decision = (held: boolean, r = run()) =>
+      projectExecution(r, undefined, [], undefined, now, { provider: "muse", offeredAt: now, held });
+    expect(decision(false)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", cause: null });
+    expect(decision(true)).toMatchObject({
+      phase: "waiting_for_provider", cause: "muse_offer_held", label: "Muse paused for review",
+      canStop: true, nextAction: expect.stringContaining("Stop in Paperclip"),
+    });
+    expect(decision(true, run({ status: "cancelled", finishedAt: now })).phase).not.toBe("waiting_for_provider");
+  });
+
+  it.each([
+    ["worker", "Confirm earlier Muse worker stopped"],
+    ["effects", "Review unresolved Muse effects"],
+  ] as const)("explains a Muse Stop hold for %s without overriding another wait", (wait, label) => {
+    const queued = (errorCode: string | null) => projectExecution(
+      run({ status: "queued", startedAt: null, errorCode }), undefined, [], undefined, now, undefined,
+      false, undefined, false, undefined, undefined, false, null, null, wait,
+    );
+    expect(queued(null)).toMatchObject({ phase: "queued", cause: "muse_stop_wait", label, canStop: true });
+    expect(queued("existing_wait").cause).toBe("existing_wait");
+  });
+
   it.each(["requested", "acknowledged"])("shows a %s operator Stop without calling it a failed attempt", state => {
     const stopped = run({ status: "cancelled", runtimeMode: "legacy", finishedAt: now, errorCode: "cancelled",
       resultJson: { cancellation: { source: "operator", expected: true, initiator: { type: "user", id: "board" },
@@ -173,6 +196,45 @@ describe("execution truth projection", () => {
       evidence: { ...action.evidence, workspaceRecovery: { ...action.evidence.workspaceRecovery,
         runId: "5f227d75-b314-4511-bf23-9c615277e69b" } },
     }, now).nextAction).toBe(action.nextAction);
+  });
+
+  it("projects acpx_stalled_tool through the same checking-recovery window as native_provider_terminal_failed", () => {
+    const failed = run({
+      id: "stalled-run",
+      status: "failed",
+      errorCode: "acpx_stalled_tool",
+      finishedAt: new Date(now.getTime() - 10_000),
+    });
+    expect(
+      projectExecution(
+        failed,
+        coordinator({ phase: "terminal_failure", failureCode: "acpx_stalled_tool" }),
+        [],
+        undefined,
+        now,
+      ),
+    ).toMatchObject({
+      phase: "reconnecting",
+      label: "Checking recovery",
+      recoveryOwner: "agent",
+    });
+    expect(
+      projectExecution(
+        failed,
+        coordinator({
+          phase: "terminal_failure",
+          failureCode: "acpx_stalled_tool",
+          failureDetail: { replacementDenied: "uncertain_external_action" },
+        }),
+        [],
+        undefined,
+        now,
+      ),
+    ).toMatchObject({
+      phase: "recovery_needed",
+      recoveryOwner: "board",
+      cause: "uncertain_external_action",
+    });
   });
 
   it("keeps cleanup quarantine visible without a coordinator or recovery row", () => {

@@ -25,6 +25,7 @@ import { recognizeLinkPreview, type LinkPreviewState } from "@paperclipai/shared
 import { Link } from "@/lib/router";
 import { useTheme } from "../context/ThemeContext";
 import { useOptionalCompany } from "../context/CompanyContext";
+import { useKnownTaskStatus } from "../context/KnownTasksContext";
 import { mentionChipInlineStyle, parseMentionChipHref } from "../lib/mention-chips";
 import { issuesApi } from "../api/issues";
 import { ApiError } from "../api/client";
@@ -32,7 +33,7 @@ import { LockedIssueChip } from "./LockedIssueChip";
 import { agentsApi } from "../api/agents";
 import { getCachedIssueDetail } from "../lib/issueDetailCache";
 import { queryKeys } from "../lib/queryKeys";
-import { parseIssueReferenceFromHref, remarkLinkIssueReferences } from "../lib/issue-reference";
+import { isCompanyBoardPath, parseIssueReferenceFromHref, remarkLinkIssueReferences } from "../lib/issue-reference";
 import {
   createRemarkWorkspaceFileRefs,
   parseWorkspaceFileHref,
@@ -251,6 +252,7 @@ function MarkdownIssueLink({
 }) {
   const queryClient = useQueryClient();
   const chatReference = useCoordinatorChatReference(issuePathId);
+  const knownStatus = useKnownTaskStatus(issuePathId);
   const [engaged, setEngaged] = useState(false);
   const { data, error } = useQuery({
     queryKey: queryKeys.issues.detail(issuePathId),
@@ -294,7 +296,8 @@ function MarkdownIssueLink({
   const status = data?.status;
   // Same presentation inputs as every task view, so a covered blocked task is
   // the blue in-queue glyph here too, not the red blocked one (BUG-07).
-  const statusIconProps = data && status ? taskStatusIconProps({ ...data, status }) : null;
+  const statusIconProps = data && status ? taskStatusIconProps({ ...data, status })
+    : knownStatus;
   const issueLabel = title !== identifier ? `Issue ${identifier}: ${title}` : `Issue ${identifier}`;
 
   // Until the fetch settles we don't yet know whether this viewer can read the
@@ -1055,16 +1058,30 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({
           : parsed.kind === "routine"
             ? `/routines/${parsed.routineId}`
             : "/company/settings/access";
+    const chipClassName = cn(
+      "paperclip-mention-chip",
+      `paperclip-mention-chip--${parsed.kind}`,
+      parsed.kind === "project" && "paperclip-project-mention-chip",
+    );
+    const chipStyle = { ...mergeWrapStyle(linkStyle as React.CSSProperties | undefined), ...mentionChipInlineStyle(parsed) };
+    if (parsed.kind === "issue") {
+      return (
+        <Link
+          to={targetHref}
+          className={chipClassName}
+          data-mention-kind={parsed.kind}
+          style={chipStyle}
+        >
+          {linkChildren}
+        </Link>
+      );
+    }
     return (
       <a
         href={targetHref}
-        className={cn(
-          "paperclip-mention-chip",
-          `paperclip-mention-chip--${parsed.kind}`,
-          parsed.kind === "project" && "paperclip-project-mention-chip",
-        )}
+        className={chipClassName}
         data-mention-kind={parsed.kind}
-        style={{ ...mergeWrapStyle(linkStyle as React.CSSProperties | undefined), ...mentionChipInlineStyle(parsed) }}
+        style={chipStyle}
       >
         {linkChildren}
       </a>
@@ -1092,6 +1109,13 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({
         {linkChildren}
       </Link>
     ) : <>{linkChildren}</>;
+  }
+  if (href && isCompanyBoardPath(href, knownPrefixes)) {
+    return (
+      <Link to={href} title={anchorProps.title} style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}>
+        {linkChildren}
+      </Link>
+    );
   }
   return (
     <MarkdownUrlLink href={href} title={anchorProps.title} style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}>
