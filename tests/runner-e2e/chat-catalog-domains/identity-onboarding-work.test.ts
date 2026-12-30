@@ -1,7 +1,10 @@
+import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { crc32, deflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { gradeNewCompany } from "./identity-new-company.js";
-import { gradeFirstWork, readDeliveredWebsite, websiteCandidates } from "./identity-first-work.js";
+import { gradeFirstWork, readDeliveredWebsite, unpackWebsite, websiteCandidates } from "./identity-first-work.js";
 import type { IdentityObservation } from "./identity-support.js";
 function base(scenarioId: string): IdentityObservation { return { scenarioId, origin: "http://fixture.invalid", companyId: "acorn", leadId: "ceo", company: { id: "acorn" }, companies: [], agents: [], tasks: [], projects: [], goals: [], interactions: [], documents: [], revisions: [], comments: [], links: [], runs: [], activity: [], reply: "", humanQueries: [], state: {} }; }
 function member() {
@@ -90,6 +93,19 @@ describe("human company creation and genuine first completed website", () => {
     const damaged = zip({ "index.html": page }); damaged[45] = damaged[45]! ^ 1; expect(readDeliveredWebsite("damaged.zip", damaged)).toBeNull();
     expect(readDeliveredWebsite("huge.zip", zip({ "index.html": page, "big.txt": "a".repeat(1_048_577) }, true))).toBeNull();
     expect(readDeliveredWebsite("index.html", Buffer.from(page))?.files.get("website.html")?.toString("utf8")).toBe(page);
+  });
+  it("unpacks a nested site so that its page finds its stylesheet, and writes nothing for a path that leaves the folder", async () => {
+    const parent = await mkdtemp(path.join(os.tmpdir(), "site-archive-")); const folder = path.join(parent, "site"); await mkdir(folder);
+    try {
+      const nested = readDeliveredWebsite("site.zip", zip({ "acorn/index.html": page, "acorn/css/site.css": "h1{color:red}" }, true))!;
+      const filename = await unpackWebsite(folder, nested);
+      expect(await readFile(filename, "utf8")).toBe(page);
+      expect(await readFile(path.join(path.dirname(filename), "css/site.css"), "utf8")).toBe("h1{color:red}");
+      const escaping = readDeliveredWebsite("site.zip", zip({ "safe.txt": "first", "index.html": page, "../outside.txt": "no" }))!;
+      const other = path.join(parent, "other"); await mkdir(other);
+      await expect(unpackWebsite(other, escaping)).rejects.toThrow(/leaves its own folder/);
+      expect(await readdir(other)).toEqual([]); expect((await readdir(parent)).sort()).toEqual(["other", "site"]);
+    } finally { await rm(parent, { recursive: true, force: true }); }
   });
   it("still finds an HTML delivery behind newer archives", () => {
     const row = (originalFilename: string) => ({ originalFilename, contentType: originalFilename.endsWith(".zip") ? "application/zip" : "text/html" });

@@ -45,6 +45,14 @@ export function readDeliveredWebsite(filename: string | null | undefined, bytes:
   const page = [...files.keys()].filter(name => /(?:^|\/)index\.html?$/i.test(name)).sort((a, b) => depth(a) - depth(b) || a.localeCompare(b))[0];
   return page ? { page, files } : null;
 }
+export async function unpackWebsite(folder: string, site: { page: string; files: ReadonlyMap<string, Buffer> }): Promise<string> {
+  const targets = [...site.files].map(([name, content]) => ({ target: path.resolve(folder, name), content }));
+  if (targets.some(({ target }) => !target.startsWith(`${path.resolve(folder)}${path.sep}`))) throw new Error("Delivered website archive leaves its own folder");
+  for (const { target, content } of targets) {
+    await mkdir(path.dirname(target), { recursive: true }); await writeFile(target, content, { mode: 0o600 });
+  }
+  return path.join(folder, site.page);
+}
 export function websiteCandidates<T extends Pick<IssueAttachment, "contentType" | "originalFilename">>(attachments: readonly T[]): T[] {
   const pages = attachments.filter(row => row.contentType === "text/html" || /\.html?$/i.test(row.originalFilename ?? ""));
   return [...pages.slice(0, 3), ...attachments.filter(row => !pages.includes(row) && isZip(row.originalFilename)).slice(0, 5)];
@@ -106,11 +114,7 @@ export const firstWorkIdentityCases: readonly ChatCatalogCase[] = [identityDefin
     const folder = await mkdtemp(path.join(privateDir, "identity-website-")); folders.set(ctx, folder);
     const bytes = await ctx.input.api.getAttachmentContent(file.attachment.id);
     const site = readDeliveredWebsite(file.attachment.originalFilename, bytes); if (!site) throw new Error("Delivered website archive has no index page");
-    for (const [name, content] of site.files) {
-      const target = path.resolve(folder, name); if (!target.startsWith(`${folder}${path.sep}`)) throw new Error("Delivered website archive leaves its own folder");
-      await mkdir(path.dirname(target), { recursive: true }); await writeFile(target, content, { mode: 0o600 });
-    }
-    const filename = path.join(folder, site.page); state.renderedBytesMatch = createHash("sha256").update(bytes).digest("hex") === file.sha256;
+    const filename = await unpackWebsite(folder, site); state.renderedBytesMatch = createHash("sha256").update(bytes).digest("hex") === file.sha256;
     const browser = ctx.input.page.context().browser(); if (!browser) throw new Error("Actual website rendering requires a browser");
     const isolated = await browser.newContext({ javaScriptEnabled: false });
     try {
