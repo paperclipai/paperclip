@@ -12,7 +12,15 @@ import {
   PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD,
   supportsPgInputIsValid,
 } from "./issue-participation-candidates.js";
-import { parseSqlTimestamp, toArray } from "./issue-comment-stats.js";
+import { positiveIntSqlLiteral } from "./issue-participation-cutoff.js";
+import { toArray } from "./issue-comment-stats.js";
+import {
+  fetchUpdatedDeltaCandidates,
+  toBigInt,
+  toRankedRow,
+  type CandidateRowRaw,
+  type RankedCandidateRow,
+} from "./issue-updated-delta-candidates.js";
 
 export type IssueUpdatedCandidate = {
   id: string;
@@ -23,22 +31,9 @@ export type IssueUpdatedCandidate = {
 const NARROW_INLINE_PROBE_LIMIT = PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD;
 const PRIORITY_BOUNDED_CUTOFF_ROW_CAP = 500;
 
-type RankedCandidateRow = {
-  id: string;
-  updatedAtUs: bigint;
-  canonicalAtUs: bigint;
-  canonicalAtIso: string;
-  latestCommentAt: Date | null;
-  latestLogAt: Date | null;
-};
-
 type PriorityRankedRow = RankedCandidateRow & {
   priorityRank: number;
 };
-
-function toBigInt(value: bigint | number | string): bigint {
-  return typeof value === "bigint" ? value : BigInt(value);
-}
 
 function compareDescCandidate(a: RankedCandidateRow, b: RankedCandidateRow): number {
   if (a.canonicalAtUs !== b.canonicalAtUs) return a.canonicalAtUs > b.canonicalAtUs ? -1 : 1;
@@ -49,273 +44,6 @@ function compareDescCandidate(a: RankedCandidateRow, b: RankedCandidateRow): num
 function comparePriorityCandidate(a: PriorityRankedRow, b: PriorityRankedRow): number {
   if (a.priorityRank !== b.priorityRank) return a.priorityRank - b.priorityRank;
   return compareDescCandidate(a, b);
-}
-
-type CandidateRowRaw = {
-  total_cnt?: number;
-  id: string;
-  updated_at_us: string | bigint;
-  canonical_at_us: string | bigint;
-  canonical_at_iso: string;
-  latest_comment_at: Date | string | null;
-  latest_log_at: Date | string | null;
-};
-
-function toRankedRow(row: CandidateRowRaw): RankedCandidateRow {
-  return {
-    id: row.id,
-    updatedAtUs: toBigInt(row.updated_at_us),
-    canonicalAtUs: toBigInt(row.canonical_at_us),
-    canonicalAtIso: row.canonical_at_iso,
-    latestCommentAt: parseSqlTimestamp(row.latest_comment_at),
-    latestLogAt: parseSqlTimestamp(row.latest_log_at),
-  };
-}
-
-async function fetchUpdatedDeltaCandidates(
-  db: Db,
-  params: {
-    companyId: string;
-    whereClause: SQL | undefined;
-    canonicalLogFilter: SQL;
-    tCutoffIso: string;
-    excludeIds: string[];
-    pageWindow: number;
-    includeComments?: boolean;
-    includeLogs?: boolean;
-    inclusiveCutoff?: boolean;
-  },
-): Promise<RankedCandidateRow[]> {
-  const {
-    companyId,
-    whereClause,
-    canonicalLogFilter,
-    tCutoffIso,
-    excludeIds,
-    pageWindow,
-    includeComments = true,
-    includeLogs = true,
-    inclusiveCutoff = false,
-  } = params;
-
-  if (!includeComments && !includeLogs) return [];
-
-  const commentCutoffCond = inclusiveCutoff
-    ? sql`${issueComments.createdAt} >= ${tCutoffIso}::timestamptz`
-    : sql`${issueComments.createdAt} > ${tCutoffIso}::timestamptz`;
-  const logCutoffCond = inclusiveCutoff
-    ? sql`${activityLog.createdAt} >= ${tCutoffIso}::timestamptz`
-    : sql`${activityLog.createdAt} > ${tCutoffIso}::timestamptz`;
-
-  if (includeComments && !includeLogs) {
-    const extraMatched = toArray<CandidateRowRaw>(
-      await db.execute(sql`
-        WITH
-          recent_comment_issues AS MATERIALIZED (
-            SELECT
-              ${issueComments.issueId} AS id,
-              MAX(${issueComments.createdAt}) AS latest_comment_at
-            FROM ${issueComments}
-            WHERE ${issueComments.companyId} = ${companyId}
-              AND ${commentCutoffCond}
-            GROUP BY ${issueComments.issueId}
-          ),
-          extra_ranked AS MATERIALIZED (
-            SELECT
-              rc.id,
-              rc.latest_comment_at,
-              rc.latest_comment_at AS activity_at
-            FROM recent_comment_issues rc
-            WHERE NOT (rc.id = ANY(${sql.param(excludeIds)}::uuid[]))
-            ORDER BY rc.latest_comment_at DESC
-          ),
-          matched_extra AS MATERIALIZED (
-            SELECT
-              matched.id,
-              matched.updated_at,
-              er.latest_comment_at,
-              er.activity_at
-            FROM extra_ranked er
-            CROSS JOIN LATERAL (
-              SELECT ${issues.id} AS id, ${issues.updatedAt} AS updated_at
-              FROM ${issues}
-              WHERE ${issues.id} = er.id
-                AND ${whereClause}
-              LIMIT 1
-            ) matched
-            ORDER BY er.activity_at DESC
-            FETCH FIRST ${pageWindow} ROWS WITH TIES
-          )
-        SELECT
-          m.id::text AS id,
-          (EXTRACT(EPOCH FROM m.updated_at) * 1000000)::bigint AS updated_at_us,
-          (EXTRACT(EPOCH FROM GREATEST(
-            m.updated_at,
-            COALESCE(m.latest_comment_at, to_timestamp(0)),
-            COALESCE(ll.latest_log_at, to_timestamp(0))
-          )) * 1000000)::bigint AS canonical_at_us,
-          GREATEST(
-            m.updated_at,
-            COALESCE(m.latest_comment_at, to_timestamp(0)),
-            COALESCE(ll.latest_log_at, to_timestamp(0))
-          )::text AS canonical_at_iso,
-          m.latest_comment_at,
-          ll.latest_log_at
-        FROM matched_extra m
-        LEFT JOIN LATERAL (
-          SELECT ${activityLog.createdAt} AS latest_log_at
-          FROM ${activityLog}
-          WHERE ${canonicalLogFilter}
-            AND ${activityLog.entityId} = m.id::text
-          ORDER BY ${activityLog.createdAt} DESC
-          LIMIT 1
-        ) ll ON TRUE
-      `),
-    );
-    return extraMatched.map(toRankedRow);
-  }
-
-  const usePgInputIsValid = await supportsPgInputIsValid(db);
-  const uuidCondition = lowercaseUuidTextCondition(sql`entity_id`, usePgInputIsValid);
-
-  if (!includeComments && includeLogs) {
-    const extraMatched = toArray<CandidateRowRaw>(
-      await db.execute(sql`
-        WITH
-          recent_log_issues AS MATERIALIZED (
-            SELECT
-              ${activityLog.entityId} AS entity_id,
-              MAX(${activityLog.createdAt}) AS latest_log_at
-            FROM ${activityLog}
-            WHERE ${canonicalLogFilter}
-              AND ${logCutoffCond}
-            GROUP BY ${activityLog.entityId}
-          ),
-          recent_log_uuids AS MATERIALIZED (
-            SELECT
-              entity_id::uuid AS id,
-              latest_log_at
-            FROM recent_log_issues
-            WHERE ${uuidCondition}
-          ),
-          extra_ranked AS MATERIALIZED (
-            SELECT
-              rl.id,
-              rl.latest_log_at,
-              rl.latest_log_at AS activity_at
-            FROM recent_log_uuids rl
-            WHERE NOT (rl.id = ANY(${sql.param(excludeIds)}::uuid[]))
-            ORDER BY rl.latest_log_at DESC
-          ),
-          matched_extra AS MATERIALIZED (
-            SELECT
-              matched.id,
-              matched.updated_at,
-              er.latest_log_at,
-              er.activity_at
-            FROM extra_ranked er
-            CROSS JOIN LATERAL (
-              SELECT ${issues.id} AS id, ${issues.updatedAt} AS updated_at
-              FROM ${issues}
-              WHERE ${issues.id} = er.id
-                AND ${whereClause}
-              LIMIT 1
-            ) matched
-            ORDER BY er.activity_at DESC
-            FETCH FIRST ${pageWindow} ROWS WITH TIES
-          )
-        SELECT
-          m.id::text AS id,
-          (EXTRACT(EPOCH FROM m.updated_at) * 1000000)::bigint AS updated_at_us,
-          (EXTRACT(EPOCH FROM GREATEST(
-            m.updated_at,
-            COALESCE(lc.latest_comment_at, to_timestamp(0)),
-            COALESCE(m.latest_log_at, to_timestamp(0))
-          )) * 1000000)::bigint AS canonical_at_us,
-          GREATEST(
-            m.updated_at,
-            COALESCE(lc.latest_comment_at, to_timestamp(0)),
-            COALESCE(m.latest_log_at, to_timestamp(0))
-          )::text AS canonical_at_iso,
-          lc.latest_comment_at,
-          m.latest_log_at
-        FROM matched_extra m
-        LEFT JOIN LATERAL (
-          SELECT ${issueComments.createdAt} AS latest_comment_at
-          FROM ${issueComments}
-          WHERE ${issueComments.companyId} = ${companyId}
-            AND ${issueComments.issueId} = m.id
-          ORDER BY ${issueComments.createdAt} DESC
-          LIMIT 1
-        ) lc ON TRUE
-      `),
-    );
-    return extraMatched.map(toRankedRow);
-  }
-
-  const extraMatched = toArray<CandidateRowRaw>(
-    await db.execute(sql`
-      WITH
-        recent_comment_issues AS MATERIALIZED (
-          SELECT
-            ${issueComments.issueId} AS id,
-            MAX(${issueComments.createdAt}) AS latest_comment_at
-          FROM ${issueComments}
-          WHERE ${issueComments.companyId} = ${companyId}
-            AND ${commentCutoffCond}
-          GROUP BY ${issueComments.issueId}
-        ),
-        recent_log_issues AS MATERIALIZED (
-          SELECT
-            ${activityLog.entityId} AS entity_id,
-            MAX(${activityLog.createdAt}) AS latest_log_at
-          FROM ${activityLog}
-          WHERE ${canonicalLogFilter}
-            AND ${logCutoffCond}
-          GROUP BY ${activityLog.entityId}
-        ),
-        recent_log_uuids AS MATERIALIZED (
-          SELECT
-            entity_id::uuid AS id,
-            latest_log_at
-          FROM recent_log_issues
-          WHERE ${uuidCondition}
-        ),
-        extra_ranked AS MATERIALIZED (
-          SELECT
-            COALESCE(rc.id, rl.id) AS id,
-            rc.latest_comment_at,
-            rl.latest_log_at,
-            GREATEST(
-              COALESCE(rc.latest_comment_at, to_timestamp(0)),
-              COALESCE(rl.latest_log_at, to_timestamp(0))
-            ) AS activity_at
-          FROM recent_comment_issues rc
-          FULL OUTER JOIN recent_log_uuids rl ON rl.id = rc.id
-          WHERE NOT (COALESCE(rc.id, rl.id) = ANY(${sql.param(excludeIds)}::uuid[]))
-          ORDER BY activity_at DESC
-        )
-      SELECT
-        matched.id::text AS id,
-        (EXTRACT(EPOCH FROM matched.updated_at) * 1000000)::bigint AS updated_at_us,
-        (EXTRACT(EPOCH FROM GREATEST(matched.updated_at, er.activity_at)) * 1000000)::bigint AS canonical_at_us,
-        GREATEST(matched.updated_at, er.activity_at)::text AS canonical_at_iso,
-        er.latest_comment_at,
-        er.latest_log_at
-      FROM extra_ranked er
-      CROSS JOIN LATERAL (
-        SELECT ${issues.id} AS id, ${issues.updatedAt} AS updated_at
-        FROM ${issues}
-        WHERE ${issues.id} = er.id
-          AND ${whereClause}
-        LIMIT 1
-      ) matched
-      ORDER BY er.activity_at DESC
-      FETCH FIRST ${pageWindow} ROWS WITH TIES
-    `),
-  );
-
-  return extraMatched.map(toRankedRow);
 }
 
 export async function selectUpdatedCandidatePage(
@@ -569,9 +297,10 @@ const STANDARD_PRIORITY_NAMES = ["critical", "high", "medium", "low"] as const;
 const OTHER_PRIORITY_BUCKET_CONDITION = sql`(${issues.priority} NOT IN ('critical', 'high', 'medium', 'low') OR ${issues.priority} IS NULL)`;
 
 type PrioritySeedRaw = {
-  row_kind: "seed" | "extra";
+  row_kind: "seed" | "inline" | "overflow";
   seed_cnt: number;
   max_rank: number;
+  remaining_cnt: number;
   comments_complete: boolean;
   logs_complete: boolean;
   comment_watermark_us: string | bigint | null;
@@ -600,6 +329,9 @@ export async function selectPriorityCandidatePage(
   const whereClause = and(...baseConditions);
   const usePgInputIsValid = await supportsPgInputIsValid(db);
   const uuidCondition = lowercaseUuidTextCondition(sql`entity_id`, usePgInputIsValid);
+  const probeCapSql = positiveIntSqlLiteral(NARROW_INLINE_PROBE_LIMIT);
+  const probeLimitSql = positiveIntSqlLiteral(NARROW_INLINE_PROBE_LIMIT + 1);
+  const scanCapSql = positiveIntSqlLiteral(PRIORITY_BOUNDED_CUTOFF_ROW_CAP);
 
   const rawRows = toArray<PrioritySeedRaw>(
     await db.execute(sql`
@@ -666,75 +398,127 @@ export async function selectPriorityCandidatePage(
             MAX(priority_rank)::int AS max_rank
           FROM seed_top
         ),
-        boundary_cutoff AS MATERIALIZED (
+        cutoff AS MATERIALIZED (
           SELECT MIN(canonical_at) AS t_cutoff
           FROM seed_top
           WHERE priority_rank = (SELECT max_rank FROM boundary_meta)
         ),
-        recent_company_comments AS MATERIALIZED (
+        remaining_probe AS MATERIALIZED (
           SELECT
-            ${issueComments.issueId} AS issue_id,
-            ${issueComments.createdAt} AS created_at
-          FROM ${issueComments}
+            ${issues.id} AS id,
+            ${issues.updatedAt} AS updated_at
+          FROM ${issues}
           WHERE (SELECT seed_cnt FROM boundary_meta) >= ${pageWindow}
-            AND (SELECT t_cutoff FROM boundary_cutoff) IS NOT NULL
-            AND ${issueComments.companyId} = ${companyId}
-            AND ${issueComments.createdAt} > (SELECT t_cutoff FROM boundary_cutoff)
-          ORDER BY ${issueComments.createdAt} DESC
-          LIMIT ${PRIORITY_BOUNDED_CUTOFF_ROW_CAP + 1}
+            AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
+            AND ${whereClause}
+            AND ${issues.priority} = (
+              SELECT priority_val
+              FROM buckets
+              WHERE priority_rank = (SELECT max_rank FROM boundary_meta)
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM seed_top s WHERE s.id_uuid = ${issues.id}
+            )
+          LIMIT ${probeLimitSql}
         ),
-        recent_company_logs AS MATERIALIZED (
-          SELECT
-            ${activityLog.entityId} AS entity_id,
-            ${activityLog.createdAt} AS created_at
-          FROM ${activityLog}
-          WHERE (SELECT seed_cnt FROM boundary_meta) >= ${pageWindow}
-            AND (SELECT t_cutoff FROM boundary_cutoff) IS NOT NULL
-            AND ${canonicalLogFilter}
-            AND ${activityLog.createdAt} > (SELECT t_cutoff FROM boundary_cutoff)
-          ORDER BY ${activityLog.createdAt} DESC
-          LIMIT ${PRIORITY_BOUNDED_CUTOFF_ROW_CAP + 1}
+        remaining_probe_meta AS MATERIALIZED (
+          SELECT count(*)::int AS remaining_cnt FROM remaining_probe
         ),
-        cutoff_flags AS MATERIALIZED (
+        remaining_eligible AS MATERIALIZED (
+          SELECT id, updated_at
+          FROM remaining_probe
+        ),
+        ${buildBoundedRecentCutoffCtes(companyId, canonicalLogFilter, {
+          enforceUpperBound: false,
+          scanCap: PRIORITY_BOUNDED_CUTOFF_ROW_CAP,
+          parameterizeScanLimit: true,
+        })},
+        inline_probed AS (
           SELECT
-            (SELECT seed_cnt FROM boundary_meta) >= ${pageWindow}
-              AND (SELECT t_cutoff FROM boundary_cutoff) IS NOT NULL
-              AND (SELECT count(*) FROM recent_company_comments) <= ${PRIORITY_BOUNDED_CUTOFF_ROW_CAP} AS comments_complete,
-            (SELECT seed_cnt FROM boundary_meta) >= ${pageWindow}
-              AND (SELECT t_cutoff FROM boundary_cutoff) IS NOT NULL
-              AND (SELECT count(*) FROM recent_company_logs) <= ${PRIORITY_BOUNDED_CUTOFF_ROW_CAP} AS logs_complete,
+            (SELECT max_rank FROM boundary_meta) AS priority_rank,
+            e.id::text AS id,
+            (EXTRACT(EPOCH FROM e.updated_at) * 1000000)::bigint AS updated_at_us,
+            COALESCE(rc.latest_comment_at, lc.latest_comment_at) AS latest_comment_at,
+            COALESCE(rl.latest_log_at, ll.latest_log_at) AS latest_log_at,
+            GREATEST(
+              e.updated_at,
+              COALESCE(rc.latest_comment_at, lc.latest_comment_at, to_timestamp(0)),
+              COALESCE(rl.latest_log_at, ll.latest_log_at, to_timestamp(0))
+            ) AS canonical_at
+          FROM remaining_eligible e
+          LEFT JOIN recent_comments_agg rc
+            ON (SELECT use_recent_comments FROM recent_cutoff_flags)
+            AND rc.issue_id = e.id
+          LEFT JOIN LATERAL (
+            SELECT ${issueComments.createdAt} AS latest_comment_at
+            FROM ${issueComments}
+            WHERE NOT (SELECT use_recent_comments FROM recent_cutoff_flags)
+              AND ${issueComments.companyId} = ${companyId}
+              AND ${issueComments.issueId} = e.id
+              AND ${issueComments.createdAt} > (SELECT t_cutoff FROM cutoff)
+            ORDER BY ${issueComments.createdAt} DESC
+            LIMIT 1
+          ) lc ON TRUE
+          LEFT JOIN recent_logs_agg rl
+            ON (SELECT use_recent_logs FROM recent_cutoff_flags)
+            AND rl.entity_id = e.id::text
+          LEFT JOIN LATERAL (
+            SELECT ${activityLog.createdAt} AS latest_log_at
+            FROM ${activityLog}
+            WHERE NOT (SELECT use_recent_logs FROM recent_cutoff_flags)
+              AND ${canonicalLogFilter}
+              AND ${activityLog.entityId} = e.id::text
+              AND ${activityLog.createdAt} > (SELECT t_cutoff FROM cutoff)
+            ORDER BY ${activityLog.createdAt} DESC
+            LIMIT 1
+          ) ll ON TRUE
+          WHERE (SELECT remaining_cnt FROM remaining_probe_meta) <= ${probeCapSql}
+            AND (
+              COALESCE(rc.latest_comment_at, lc.latest_comment_at) > (SELECT t_cutoff FROM cutoff)
+              OR COALESCE(rl.latest_log_at, ll.latest_log_at) > (SELECT t_cutoff FROM cutoff)
+            )
+        ),
+        overflow_flags AS MATERIALIZED (
+          SELECT
+            (SELECT count(*) FROM recent_company_comments_scan) <= ${scanCapSql} AS comments_complete,
+            (SELECT count(*) FROM recent_company_logs_scan) <= ${scanCapSql} AS logs_complete,
             (
               SELECT (EXTRACT(EPOCH FROM MIN(created_at)) * 1000000)::bigint
-              FROM recent_company_comments
+              FROM recent_company_comments_scan
             ) AS comment_watermark_us,
             (
               SELECT (EXTRACT(EPOCH FROM MIN(created_at)) * 1000000)::bigint
-              FROM recent_company_logs
+              FROM recent_company_logs_scan
             ) AS log_watermark_us
         ),
-        recent_comments_agg AS MATERIALIZED (
+        overflow_comments_agg AS MATERIALIZED (
           SELECT issue_id AS id, MAX(created_at) AS latest_comment_at
-          FROM recent_company_comments
+          FROM recent_company_comments_scan
+          WHERE (SELECT remaining_cnt FROM remaining_probe_meta) > ${probeCapSql}
+            AND created_at > (SELECT t_cutoff FROM cutoff)
           GROUP BY issue_id
         ),
-        recent_logs_agg AS MATERIALIZED (
+        overflow_logs_agg AS MATERIALIZED (
           SELECT entity_id::uuid AS id, MAX(created_at) AS latest_log_at
-          FROM recent_company_logs
-          WHERE ${uuidCondition}
+          FROM recent_company_logs_scan
+          WHERE (SELECT remaining_cnt FROM remaining_probe_meta) > ${probeCapSql}
+            AND created_at > (SELECT t_cutoff FROM cutoff)
+            AND ${uuidCondition}
           GROUP BY entity_id
         ),
-        extra_candidates AS MATERIALIZED (
+        overflow_candidates AS MATERIALIZED (
           SELECT
             COALESCE(rc.id, rl.id) AS id,
             rc.latest_comment_at,
             rl.latest_log_at
-          FROM recent_comments_agg rc
-          FULL OUTER JOIN recent_logs_agg rl ON rl.id = rc.id
-          WHERE NOT EXISTS (
-            SELECT 1 FROM seed_top s WHERE s.id_uuid = COALESCE(rc.id, rl.id)
-          )
+          FROM overflow_comments_agg rc
+          FULL OUTER JOIN overflow_logs_agg rl ON rl.id = rc.id
+          WHERE (SELECT remaining_cnt FROM remaining_probe_meta) > ${probeCapSql}
+            AND NOT EXISTS (
+              SELECT 1 FROM seed_top s WHERE s.id_uuid = COALESCE(rc.id, rl.id)
+            )
         ),
-        extra_in_bucket AS MATERIALIZED (
+        overflow_extra_in_bucket AS (
           SELECT
             (SELECT max_rank FROM boundary_meta) AS priority_rank,
             i.id::text AS id,
@@ -746,7 +530,7 @@ export async function selectPriorityCandidatePage(
             ) AS canonical_at,
             ec.latest_comment_at,
             ec.latest_log_at
-          FROM extra_candidates ec
+          FROM overflow_candidates ec
           CROSS JOIN LATERAL (
             SELECT ${issues.id} AS id, ${issues.updatedAt} AS updated_at
             FROM ${issues}
@@ -759,15 +543,17 @@ export async function selectPriorityCandidatePage(
               )
             LIMIT 1
           ) i
+          WHERE (SELECT remaining_cnt FROM remaining_probe_meta) > ${probeCapSql}
         )
       SELECT
         'seed'::text AS row_kind,
         (SELECT seed_cnt FROM boundary_meta) AS seed_cnt,
         (SELECT max_rank FROM boundary_meta) AS max_rank,
-        (SELECT comments_complete FROM cutoff_flags) AS comments_complete,
-        (SELECT logs_complete FROM cutoff_flags) AS logs_complete,
-        (SELECT comment_watermark_us FROM cutoff_flags) AS comment_watermark_us,
-        (SELECT log_watermark_us FROM cutoff_flags) AS log_watermark_us,
+        (SELECT remaining_cnt FROM remaining_probe_meta) AS remaining_cnt,
+        (SELECT comments_complete FROM overflow_flags) AS comments_complete,
+        (SELECT logs_complete FROM overflow_flags) AS logs_complete,
+        (SELECT comment_watermark_us FROM overflow_flags) AS comment_watermark_us,
+        (SELECT log_watermark_us FROM overflow_flags) AS log_watermark_us,
         s.priority_rank,
         s.id,
         s.updated_at_us,
@@ -778,13 +564,14 @@ export async function selectPriorityCandidatePage(
       FROM seed_top s
       UNION ALL
       SELECT
-        'extra'::text AS row_kind,
+        'inline'::text AS row_kind,
         (SELECT seed_cnt FROM boundary_meta) AS seed_cnt,
         (SELECT max_rank FROM boundary_meta) AS max_rank,
-        (SELECT comments_complete FROM cutoff_flags) AS comments_complete,
-        (SELECT logs_complete FROM cutoff_flags) AS logs_complete,
-        (SELECT comment_watermark_us FROM cutoff_flags) AS comment_watermark_us,
-        (SELECT log_watermark_us FROM cutoff_flags) AS log_watermark_us,
+        (SELECT remaining_cnt FROM remaining_probe_meta) AS remaining_cnt,
+        true AS comments_complete,
+        true AS logs_complete,
+        null::bigint AS comment_watermark_us,
+        null::bigint AS log_watermark_us,
         e.priority_rank,
         e.id,
         e.updated_at_us,
@@ -792,12 +579,31 @@ export async function selectPriorityCandidatePage(
         e.canonical_at::text AS canonical_at_iso,
         e.latest_comment_at,
         e.latest_log_at
-      FROM extra_in_bucket e
+      FROM inline_probed e
+      UNION ALL
+      SELECT
+        'overflow'::text AS row_kind,
+        (SELECT seed_cnt FROM boundary_meta) AS seed_cnt,
+        (SELECT max_rank FROM boundary_meta) AS max_rank,
+        (SELECT remaining_cnt FROM remaining_probe_meta) AS remaining_cnt,
+        (SELECT comments_complete FROM overflow_flags) AS comments_complete,
+        (SELECT logs_complete FROM overflow_flags) AS logs_complete,
+        (SELECT comment_watermark_us FROM overflow_flags) AS comment_watermark_us,
+        (SELECT log_watermark_us FROM overflow_flags) AS log_watermark_us,
+        o.priority_rank,
+        o.id,
+        o.updated_at_us,
+        (EXTRACT(EPOCH FROM o.canonical_at) * 1000000)::bigint AS canonical_at_us,
+        o.canonical_at::text AS canonical_at_iso,
+        o.latest_comment_at,
+        o.latest_log_at
+      FROM overflow_extra_in_bucket o
     `),
   );
 
   const seedRows: PriorityRankedRow[] = [];
-  const extraCandidateRows: PriorityRankedRow[] = [];
+  const inlineExtraRows: PriorityRankedRow[] = [];
+  const overflowExtraRows: PriorityRankedRow[] = [];
   for (const row of rawRows) {
     const ranked: PriorityRankedRow = {
       priorityRank: Number(row.priority_rank),
@@ -805,8 +611,10 @@ export async function selectPriorityCandidatePage(
     };
     if (row.row_kind === "seed") {
       seedRows.push(ranked);
+    } else if (row.row_kind === "inline") {
+      inlineExtraRows.push(ranked);
     } else {
-      extraCandidateRows.push(ranked);
+      overflowExtraRows.push(ranked);
     }
   }
 
@@ -839,14 +647,32 @@ export async function selectPriorityCandidatePage(
 
   const first = rawRows[0]!;
   const maxRank = Number(first.max_rank);
-  const commentsComplete = Boolean(first.comments_complete);
-  const logsComplete = Boolean(first.logs_complete);
+  const remainingCnt = Number(first.remaining_cnt ?? 0);
   const boundaryPriority = STANDARD_PRIORITY_NAMES[maxRank]!;
 
   const higherRows = seedRows.filter((row) => row.priorityRank < maxRank);
   const boundaryRows = seedRows.filter((row) => row.priorityRank === maxRank);
   const boundaryNeeded = boundaryRows.length;
+  const seenIds = new Set(seedRows.map((row) => row.id));
 
+  if (remainingCnt <= NARROW_INLINE_PROBE_LIMIT) {
+    for (const row of inlineExtraRows) {
+      if (seenIds.has(row.id)) continue;
+      seenIds.add(row.id);
+      boundaryRows.push(row);
+    }
+    boundaryRows.sort(compareDescCandidate);
+    higherRows.sort(comparePriorityCandidate);
+    const finalRows = [...higherRows, ...boundaryRows.slice(0, boundaryNeeded)];
+    return finalRows.slice(offset, offset + limit).map((row) => ({
+      id: row.id,
+      latestCommentAt: row.latestCommentAt,
+      latestLogAt: row.latestLogAt,
+    }));
+  }
+
+  const commentsComplete = Boolean(first.comments_complete);
+  const logsComplete = Boolean(first.logs_complete);
   let tCutoffRow = boundaryRows[0]!;
   for (let i = 1; i < boundaryRows.length; i++) {
     if (boundaryRows[i]!.canonicalAtUs < tCutoffRow.canonicalAtUs) {
@@ -864,8 +690,7 @@ export async function selectPriorityCandidatePage(
     if (lw > watermarkUs) watermarkUs = lw;
   }
 
-  const seenIds = new Set(seedRows.map((row) => row.id));
-  const candidatesToVerify = extraCandidateRows
+  const candidatesToVerify = overflowExtraRows
     .filter((row) => !seenIds.has(row.id) && row.canonicalAtUs > tCutoffRow.canonicalAtUs)
     .sort(compareDescCandidate);
 
