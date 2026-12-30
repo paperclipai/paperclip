@@ -2323,6 +2323,7 @@ function buildRunStatusToast(
     errorCode === "workspace_busy" ||
     errorCode === "agent_directory_busy" ||
     errorCode === "workspace_runtime_updating" ||
+    errorCode === "workspace_runtime_capacity_unavailable" ||
     errorCode === "runner_revision_mismatch"
   ) {
     return null;

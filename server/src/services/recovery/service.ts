@@ -224,7 +224,7 @@ import {
 } from "./origins.js";
 import { withRecoveryContext } from "./status-only-context.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
-import { readWorkspaceProviderFailure, WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE, workspaceProviderFailureMessage } from "../workspace-provider-failure.js";
+import { readWorkspaceProviderFailure, WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_RUNTIME_CAPACITY_CODE, WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE, workspaceProviderFailureMessage } from "../workspace-provider-failure.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import {
@@ -950,6 +950,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   WORKSPACE_STORAGE_PENDING_CODE,
   WORKSPACE_STORAGE_INCOMPLETE_CODE,
   WORKSPACE_RUNTIME_UPDATING_CODE,
+  WORKSPACE_RUNTIME_CAPACITY_CODE,
   WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
   WORKSPACE_PROVIDER_FAILED_CODE,
   ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,

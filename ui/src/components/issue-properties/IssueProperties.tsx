@@ -2716,6 +2716,10 @@ export function IssueProperties({
           <PropertyRow label="Computer">
             <span className="text-sm text-muted-foreground">Waiting for update</span>
           </PropertyRow>
+        ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "runtime_capacity_wait" ? (
+          <PropertyRow label="Computer">
+            <span className="text-sm text-muted-foreground">Waiting for free capacity</span>
+          </PropertyRow>
         ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "runner_revision_wait" ? (
           <PropertyRow label="Runner">
             <span className="text-sm text-muted-foreground">Waiting for update</span>
