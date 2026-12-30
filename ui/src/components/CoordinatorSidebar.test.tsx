@@ -236,8 +236,16 @@ vi.mock("@/context/DialogContext", () => ({
   useDialogActions: () => ({ openNewIssue: mockOpenNewIssue, openNewProject: mockOpenNewProject }),
 }));
 
+let mockIsMobile = false;
+let mockSidebarOpen = true;
+const mockSetSidebarOpen = vi.fn();
+
 vi.mock("@/context/SidebarContext", () => ({
-  useSidebar: () => ({ isMobile: false, setSidebarOpen: vi.fn() }),
+  useSidebar: () => ({
+    isMobile: mockIsMobile,
+    sidebarOpen: mockSidebarOpen,
+    setSidebarOpen: mockSetSidebarOpen,
+  }),
 }));
 
 let mockSessionIsSuccess = true;
@@ -342,19 +350,27 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     queryClient.setQueryData(queryKeys.auth.session, { user: { id: USER_ID } });
     queryClient.setQueryData(queryKeys.sidebarPreferences.pinnedNavigation(COMPANY_ID, USER_ID), { pins: seededPins, updatedAt: null });
     root = createRoot(container);
+    const renderTree = () => (
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <MemoryRouter initialEntries={[initialPath]}>
+            <Routes>
+              <Route path="/:companyPrefix/*" element={<CoordinatorSidebar />} />
+            </Routes>
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>
+    );
     act(() => {
-      root!.render(
-        <QueryClientProvider client={queryClient}>
-          <TooltipProvider>
-            <MemoryRouter initialEntries={[initialPath]}>
-              <Routes>
-                <Route path="/:companyPrefix/*" element={<CoordinatorSidebar />} />
-              </Routes>
-            </MemoryRouter>
-          </TooltipProvider>
-        </QueryClientProvider>,
-      );
+      root!.render(renderTree());
     });
+    return {
+      rerender: () => {
+        act(() => {
+          root!.render(renderTree());
+        });
+      },
+    };
   }
 
   function recentsText() {
@@ -837,5 +853,107 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       mockActiveAgentsOverride = undefined;
       mockChatsOverride = undefined;
     }
+  });
+
+  it("hides unpin and drag controls by default on mobile/touch, reveals them via Edit/Done or long-press, and resets Edit mode when the drawer closes", () => {
+    vi.useFakeTimers();
+    mockIsMobile = true;
+    mockSidebarOpen = true;
+    try {
+      seedPins(["/projects", "/routines"]);
+      const { rerender } = renderSidebar("/PAP/issues");
+
+      const aside = container.querySelector<HTMLElement>("aside.coordinator-sidebar")!;
+      expect(aside.getAttribute("data-touch-sidebar")).toBe("true");
+      expect(aside.getAttribute("data-sidebar-edit")).toBeNull();
+
+      const editToggle = container.querySelector<HTMLButtonElement>('[data-slot="sidebar-edit-toggle"]')!;
+      expect(editToggle).not.toBeNull();
+      expect(editToggle.textContent).toBe("Edit");
+      expect(editToggle.getAttribute("aria-pressed")).toBe("false");
+
+      // By default on mobile/touch, drag handles are disabled/absent and unpin buttons are hidden,
+      // while the + quick-add on Projects stays visible at the trailing edge.
+      expect(container.querySelector('[data-sortable-handle-id="/projects"]')).toBeNull();
+      expect(container.querySelector('[data-sortable-handle-id="/routines"]')).toBeNull();
+      const unpinProjects = container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Projects"]')!;
+      expect(unpinProjects.className).toContain("opacity-0");
+      expect(unpinProjects.className).toContain("pointer-events-none");
+      const newProjectButton = container.querySelector<HTMLButtonElement>('button[aria-label="New project"]')!;
+      expect(newProjectButton.className).toContain("opacity-100");
+      expect(newProjectButton.className).toContain("right-3");
+
+      // Tapping Edit enters Edit mode, revealing drag handles and unpin buttons.
+      act(() => {
+        editToggle.click();
+      });
+      expect(aside.getAttribute("data-sidebar-edit")).toBe("true");
+      expect(editToggle.textContent).toBe("Done");
+      expect(editToggle.getAttribute("aria-pressed")).toBe("true");
+      expect(container.querySelector('[data-sortable-handle-id="/projects"]')).not.toBeNull();
+      expect(container.querySelector('[data-sortable-handle-id="/routines"]')).not.toBeNull();
+      expect(container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Projects"]')?.className).toContain("opacity-100");
+      expect(container.querySelector<HTMLButtonElement>('button[aria-label="New project"]')?.className).toContain("right-17");
+
+      // Tapping Done exits Edit mode.
+      act(() => {
+        editToggle.click();
+      });
+      expect(aside.getAttribute("data-sidebar-edit")).toBeNull();
+      expect(editToggle.textContent).toBe("Edit");
+      expect(container.querySelector('[data-sortable-handle-id="/projects"]')).toBeNull();
+
+      // Normal tap navigates and closes the mobile drawer (also proves mockSetSidebarOpen is wired).
+      const projectsLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects"]')!;
+      mockSetSidebarOpen.mockClear();
+      act(() => {
+        projectsLink.click();
+      });
+      expect(mockSetSidebarOpen).toHaveBeenCalledWith(false);
+
+      // Long-pressing a pinned nav row past 850ms enters Edit mode and suppresses release click navigation/drawer close.
+      const createTouchPointerEvent = (type: string, pointerId: number, clientX: number, clientY: number) => {
+        const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY });
+        Object.defineProperties(event, {
+          pointerType: { value: "touch", configurable: true },
+          pointerId: { value: pointerId, configurable: true },
+          isPrimary: { value: true, configurable: true },
+        });
+        return event;
+      };
+      mockSetSidebarOpen.mockClear();
+      const routinesLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/routines"]')!;
+      const routinesRow = routinesLink.closest(".design-sidebar-pinned-row")!;
+      act(() => {
+        routinesRow.dispatchEvent(createTouchPointerEvent("pointerdown", 1, 16, 16));
+        vi.advanceTimersByTime(1000);
+        routinesRow.dispatchEvent(createTouchPointerEvent("pointerup", 1, 16, 16));
+        routinesLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      });
+      expect(aside.getAttribute("data-sidebar-edit")).toBe("true");
+      expect(editToggle.textContent).toBe("Done");
+      expect(mockSetSidebarOpen).not.toHaveBeenCalled();
+      expect(routinesLink.getAttribute("aria-current")).toBeNull();
+
+      // Closing the mobile drawer resets Edit mode cleanly.
+      mockSidebarOpen = false;
+      rerender();
+      expect(container.querySelector<HTMLElement>("aside.coordinator-sidebar")?.getAttribute("data-sidebar-edit")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      mockIsMobile = false;
+      mockSidebarOpen = true;
+    }
+  });
+
+  it("omits the Edit toggle on desktop and preserves hover-based pinned nav controls", () => {
+    mockIsMobile = false;
+    mockSidebarOpen = true;
+    seedPins(["/projects", "/routines"]);
+    renderSidebar("/PAP/issues");
+
+    expect(container.querySelector('[data-slot="sidebar-edit-toggle"]')).toBeNull();
+    expect(container.querySelector('[data-sortable-handle-id="/projects"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="Unpin Projects"]')).not.toBeNull();
   });
 });

@@ -13,6 +13,7 @@ import { useRecentTaskOpenWarmup } from "@/hooks/useRecentTaskOpenWarmup";
 import { projectPinKey, usePinnedNavigation } from "@/hooks/usePinnedNavigation";
 import { useDialogActions } from "@/context/DialogContext";
 import { useSidebar } from "@/context/SidebarContext";
+import { useCoarsePointer } from "@/hooks/useCoarsePointer";
 import {
   buildCoordinatorRecents,
   recordProjectRecentVisit,
@@ -246,7 +247,15 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     hasMore: hasMoreRecentTasks,
     loadMore: loadMoreRecentTasks,
   } = useRecentTasks({ companyId: session.isSuccess ? companyId : null, userId, pinnedTaskIds });
-  const { isMobile, setSidebarOpen } = useSidebar();
+  const { isMobile, sidebarOpen, setSidebarOpen } = useSidebar();
+  const isCoarsePointer = useCoarsePointer();
+  const isTouchOrMobile = isMobile || isCoarsePointer;
+  const [editMode, setEditMode] = useState(false);
+  useEffect(() => {
+    if (!isTouchOrMobile || (isMobile && !sidebarOpen)) {
+      setEditMode(false);
+    }
+  }, [isTouchOrMobile, isMobile, sidebarOpen]);
   // Warm opens only while the Recents list is on screen. Switching between
   // agent chat threads keeps a stable navigation key so it does not tear down
   // and re-fire a background recent-task warmup.
@@ -389,9 +398,27 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     <SquarePen aria-hidden />
     <span className="truncate">New task</span>
   </Button>;
-  return <FlyoutAppearanceProvider><TruncatedTextMarqueeProvider><aside className="coordinator-sidebar design-sidebar w-full min-w-0">
+  const showEditToggle = isTouchOrMobile && pinnedNavigation.canPin;
+  return <FlyoutAppearanceProvider><TruncatedTextMarqueeProvider><aside
+    data-sidebar-edit={editMode ? "true" : undefined}
+    data-touch-sidebar={isTouchOrMobile ? "true" : undefined}
+    className="coordinator-sidebar design-sidebar w-full min-w-0"
+  >
     <div className="design-sidebar-brand">
       <SidebarCompanyMenu />
+      {showEditToggle && (
+        <Button
+          type="button"
+          variant={editMode ? "secondary" : "ghost"}
+          size="sm"
+          data-slot="sidebar-edit-toggle"
+          aria-pressed={editMode}
+          onClick={() => setEditMode((prev) => !prev)}
+          className="h-7 shrink-0 px-2 text-xs font-medium"
+        >
+          {editMode ? "Done" : "Edit"}
+        </Button>
+      )}
       <Tooltip><TooltipTrigger asChild><Button variant="ghost" size="icon-sm" className="design-sidebar-search" aria-label="Global search" onClick={() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }))}><Search aria-hidden /></Button></TooltipTrigger><TooltipContent side="right">Search tasks, agents, projects</TooltipContent></Tooltip>
     </div>
     <nav ref={primaryNavRef} className="design-sidebar-navigation" aria-label="Workspace navigation">
@@ -400,6 +427,8 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
           items={pinnedAgentGridItems}
           availableAgents={unpinnedGridAgents}
           canPin={pinnedNavigation.canPin}
+          touchMode={isTouchOrMobile}
+          editMode={editMode}
           onPin={pinnedNavigation.toggle}
           onUnpin={pinnedNavigation.toggle}
           onReorder={(orderedAgentKeys) => {
@@ -423,7 +452,15 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
         onLoadMore={loadMoreRecentTasks}
       >
         <div className="design-sidebar-primary">
-          {orderedPins.length > 0 && <PinnedNavigationList key={`${companyId}:${userId}`} items={orderedPins} onReorder={pinnedNavigation.reorder} onUnpin={pinnedNavigation.toggle} />}
+          {orderedPins.length > 0 && <PinnedNavigationList
+            key={`${companyId}:${userId}`}
+            items={orderedPins}
+            onReorder={pinnedNavigation.reorder}
+            onUnpin={pinnedNavigation.toggle}
+            editMode={editMode}
+            touchMode={isTouchOrMobile}
+            onEnterEditMode={showEditToggle ? () => setEditMode(true) : undefined}
+          />}
           {unpinnedDestinations.length > 0 && <Flyout open={moreOpen} onOpenChange={setMoreOpen}>
             <FlyoutTrigger asChild><button type="button" aria-label="More workspace pages" className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring"><MoreHorizontal className="size-4 shrink-0" /><span>More</span></button></FlyoutTrigger>
             <FlyoutContent ref={moreContentRef} tabIndex={-1} onOpenAutoFocus={(event) => { event.preventDefault(); moreContentRef.current?.focus(); }} side={isMobile ? "bottom" : "right"} align="start" className="w-56 p-1" aria-label="More workspace pages">
