@@ -107,7 +107,7 @@ Let rows share hairlines. Reserve `--shadow-segment` for the active segment, `--
 
 Give each inbox decision one raised surface. Apply `--shadow-decision` to the outer card only. In dark mode, `--decision-surface` is a step lighter than the page and a fine edge replaces the shadow. Use `--decision-inset` for supporting questions and documents. Selected answers use `--selected` and a filled marker.
 
-Task and chat composers keep the production 16px corner, padding and light shadow. The dark composer uses a borderless `--composer-surface` one step above decisions. Keep the send action neutral.
+Task and chat composers keep the production 16px corner, padding and light shadow. The dark composer uses a borderless `--composer-surface` one step above decisions. Keep the send action neutral. A multiline input that sends on Enter uses `useComposerSubmit` or `useComposerSubmitKey`, so it follows the person's send shortcut and adds a line on mobile Return.
 
 ## Shapes
 
@@ -309,6 +309,11 @@ specific server holds, such as `Waiting for maintenance`, agent setup, or anothe
 open task of the same routine, visible during admission. Admission normally starts a run within seconds,
 so this startup feedback lasts at most 30 seconds: a turn still queued after that
 with no named hold says `Waiting to start`, without spinner or shimmer.
+For a native Runner turn, keep the live `Working` clock counting from the
+run's creation when the worker claims it. Start a new clock at the latest
+steering message's conversation anchor or at the next run's creation.
+Keep provider pickup, connection guidance and reported run durations on
+their own clocks.
 A queued turn's hold is named once, in the turn header; the turn body adds no
 second line for it. This also applies to `Taking longer than usual…` while
 the submitted message is still waiting for a run.

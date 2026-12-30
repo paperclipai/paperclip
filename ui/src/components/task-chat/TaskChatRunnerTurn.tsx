@@ -179,6 +179,7 @@ interface RunnerHeaderProps {
   execution?: ExecutionProjection | null;
   preparationLabel?: string;
   startedAtMs: number | null;
+  turnStartedAtMs?: number | null;
   finishedAtMs?: number | null;
   continuedAfterSteering?: boolean;
 }
@@ -226,6 +227,11 @@ export function TaskChatRunnerHeader({
   const providerPickupWait = waitingForProvider && Boolean(waitAction);
   const offeredAtMs = providerPickupWait ? Date.parse(props.execution?.lastConfirmedActivityAt ?? "") : NaN;
   const pickupStartedAtMs = Number.isFinite(offeredAtMs) ? offeredAtMs : null;
+  const displayStartedAtMs = providerPickupWait
+    ? pickupStartedAtMs
+    : props.status === "running" && !waitingLabel
+      ? props.turnStartedAtMs ?? props.startedAtMs
+      : props.startedAtMs;
   const workingWithAction = props.status === "running" && props.execution?.phase === "working" && Boolean(waitAction);
   const providerDelayed = useWaitingToStart(
     (providerPickupWait && !museOfferHeld) || workingWithAction,
@@ -252,7 +258,7 @@ export function TaskChatRunnerHeader({
       {replySlot}
       <div className={cn("flex min-h-6 min-w-0 items-center gap-2", !compactBottom && "pb-1", !props.agentName && "px-1", waitingAction && "flex-wrap")} data-testid="task-chat-runner-identity-row">
         {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
-        {(museOfferHeld ? null : statusContent) ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={providerPickupWait ? pickupStartedAtMs : props.startedAtMs}
+        {(museOfferHeld ? null : statusContent) ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={displayStartedAtMs}
           finishedAtMs={props.finishedAtMs} continuedAfterSteering={props.continuedAfterSteering}
           waitingLabel={waitingLabel} waitingForProvider={waitingForProvider} />}
         {waitingAction}
