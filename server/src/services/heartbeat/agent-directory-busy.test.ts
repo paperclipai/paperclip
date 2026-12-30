@@ -92,7 +92,7 @@ describe("collectStoppedInstructionCopyWithRetries", () => {
     expect(sleep).toHaveBeenCalledTimes(2);
   });
 
-  it("returns null and defers to recovery sweep when AgentDirectoryOperationBusyError persists", async () => {
+  it("returns null and defers to recovery sweep when AgentDirectoryOperationBusyError persists for non-warm copy", async () => {
     const sleep = vi.fn(async () => undefined);
     const collect = vi.fn(async () => {
       throw new AgentDirectoryOperationBusyError();
@@ -100,6 +100,18 @@ describe("collectStoppedInstructionCopyWithRetries", () => {
 
     const result = await collectStoppedInstructionCopyWithRetries(collect, { maxBusyAttempts: 3, sleep });
     expect(result).toBeNull();
+    expect(collect).toHaveBeenCalledTimes(3);
+  });
+
+  it("throws AgentDirectoryOperationBusyError when throwOnExhaustedBusy is true to allow warm session release retry", async () => {
+    const sleep = vi.fn(async () => undefined);
+    const collect = vi.fn(async () => {
+      throw new AgentDirectoryOperationBusyError();
+    });
+
+    await expect(
+      collectStoppedInstructionCopyWithRetries(collect, { maxBusyAttempts: 3, throwOnExhaustedBusy: true, sleep }),
+    ).rejects.toBeInstanceOf(AgentDirectoryOperationBusyError);
     expect(collect).toHaveBeenCalledTimes(3);
   });
 });

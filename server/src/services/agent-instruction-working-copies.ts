@@ -75,10 +75,11 @@ export async function collectStoppedInstructionCopyWithRetries<T extends Pick<Co
     maxBusyAttempts?: number;
     initialDelayMs?: number;
     maxDelayMs?: number;
+    throwOnExhaustedBusy?: boolean;
     sleep?: (ms: number) => Promise<void>;
   } = {},
 ): Promise<T | null> {
-  const maxBusyAttempts = options.maxBusyAttempts ?? 6;
+  const maxBusyAttempts = options.maxBusyAttempts ?? 10;
   const sleep = options.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms)));
   let busyDelayMs = options.initialDelayMs ?? 100;
   const maxDelayMs = options.maxDelayMs ?? 2_000;
@@ -96,6 +97,7 @@ export async function collectStoppedInstructionCopyWithRetries<T extends Pick<Co
         if (!(error instanceof AgentDirectoryOperationBusyError)) throw error;
         busyAttempts += 1;
         if (busyAttempts >= maxBusyAttempts) {
+          if (options.throwOnExhaustedBusy) throw error;
           logger.warn({ err: error }, "Post-turn agent directory collection remained busy after retries; deferring to recovery sweep");
           return null;
         }
