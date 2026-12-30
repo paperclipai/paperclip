@@ -4,7 +4,7 @@ import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
-import { invalidateCommentInputFacts } from "../lib/issue-chat-history-queries";
+import { invalidateCommentInputFacts, recentIssueRunWindowQueryKey } from "../lib/issue-chat-history-queries";
 import { isLiveReconciledQuery, isVisibilityReconciledQuery } from "../lib/live-reconcile";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
 import {
@@ -827,6 +827,23 @@ function invalidateVisibleIssueRunQueries(
     }
   }
   return true;
+}
+
+function refreshUnfocusedChatOnRunEnd(
+  queryClient: QueryClient,
+  pathname: string,
+  payload: Record<string, unknown>,
+) {
+  const { visible, focused } = getPageVisibility();
+  if (!visible || focused || !toCompanyRelativePath(pathname).startsWith("/chats/")) return;
+  const chat = resolveVisibleIssueRouteContext(queryClient, pathname, { isForegrounded: true });
+  if (!chat) return;
+  const issueId = readString(payload.issueId) ?? readString(payload.taskId);
+  const runId = readString(payload.runId);
+  const matches = issueId ? chat.issueRefs.has(issueId) : runId && chat.runIds.has(runId);
+  if (!matches) return;
+  void queryClient.invalidateQueries({ queryKey: recentIssueRunWindowQueryKey(chat.routeIssueRef), exact: true });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(chat.routeIssueRef), exact: true });
 }
 
 function invalidateCachedQueriesOnly(
@@ -3362,6 +3379,9 @@ function handleLiveEvent(
     markNonVisibleIssueRunQueriesStale(queryClient, expectedCompanyId, payload, visibleRefs);
     if (event.type === "heartbeat.run.status") {
       const runStatus = String(payload.status);
+      if (TERMINAL_RUN_STATUSES.has(runStatus)) {
+        refreshUnfocusedChatOnRunEnd(queryClient, pathname, payload);
+      }
       if (!unchangedActiveStatus) {
         invalidateChatDecisionPanels(queryClient, expectedCompanyId, { entityType: "issue", entityId: payload.issueId, action: event.type });
       }
