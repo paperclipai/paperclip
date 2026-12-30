@@ -154,10 +154,12 @@ function SidebarNavigationScrollRegion({
   children,
   hasMore,
   onLoadMore,
+  unified = false,
 }: {
   children: ReactNode;
   hasMore: boolean;
   onLoadMore: () => void;
+  unified?: boolean;
 }) {
   const boundaryRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -173,7 +175,7 @@ function SidebarNavigationScrollRegion({
     if (!viewport || !boundary) return;
     const measure = () => {
       const remaining = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
-      const overflowTop = String(viewport.scrollTop > 1);
+      const overflowTop = unified ? "false" : String(viewport.scrollTop > 1);
       const overflowBottom = String(remaining > 1);
       if (boundary.dataset.overflowTop !== overflowTop) boundary.dataset.overflowTop = overflowTop;
       if (boundary.dataset.overflowBottom !== overflowBottom) boundary.dataset.overflowBottom = overflowBottom;
@@ -187,9 +189,16 @@ function SidebarNavigationScrollRegion({
     observer?.observe(viewport);
     if (contentRef.current) observer?.observe(contentRef.current);
     return () => { viewport.removeEventListener("scroll", measure); observer?.disconnect(); };
-  }, []);
-  return <div ref={boundaryRef} className="design-sidebar-scroll-frame">
-    <div ref={scrollRef} className="design-sidebar-scroll-viewport scrollbar-while-scrolling" onScroll={handleScroll} role="region" aria-label="Sidebar shortcuts and recents" tabIndex={0}>
+  }, [unified]);
+  return <div ref={boundaryRef} className="design-sidebar-scroll-frame" data-unified={unified ? "true" : undefined}>
+    <div
+      ref={scrollRef}
+      className="design-sidebar-scroll-viewport scrollbar-while-scrolling"
+      onScroll={handleScroll}
+      role="region"
+      aria-label={unified ? "Sidebar navigation" : "Sidebar shortcuts and recents"}
+      tabIndex={0}
+    >
       <div ref={contentRef} className="design-sidebar-scroll-content">
         {children}
       </div>
@@ -399,6 +408,86 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     <span className="truncate">New task</span>
   </Button>;
   const showEditToggle = isTouchOrMobile && pinnedNavigation.canPin;
+  const hasMoreScrollRecents = session.isSuccess && recentsOpen && recents.length > 0 && hasMoreRecentTasks;
+  const primarySection = <>
+    <SidebarPinnedAgentGrid
+      items={pinnedAgentGridItems}
+      availableAgents={unpinnedGridAgents}
+      canPin={pinnedNavigation.canPin}
+      touchMode={isTouchOrMobile}
+      editMode={editMode}
+      onPin={pinnedNavigation.toggle}
+      onUnpin={pinnedNavigation.toggle}
+      onReorder={(orderedAgentKeys) => {
+        pinnedNavigation.reorder(mergeReorderedAgentPinKeys(pinnedNavigation.pins, orderedAgentKeys));
+      }}
+    />
+    {newTaskButton}
+    <div className="design-sidebar-primary mt-2">
+      {responsibilitiesHome && <SidebarNavItem className="design-sidebar-item" to="/responsibilities" label="Dashboard" icon={Compass} />}
+      <SidebarNavItem className="design-sidebar-item" to="/chats" label="Chat" icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" />
+      <div className="group/coordinator-new relative">
+        <SidebarNavItem to="/issues" label="Tasks" icon={CircleCheck} className="design-sidebar-item pr-9" linkHandlers={tasksPrefetchHandlers} />
+        <button type="button" aria-label="New task" title="New task" onClick={() => openNewIssue()}
+          className="absolute right-3 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover/coordinator-new:opacity-100 group-focus-within/coordinator-new:opacity-100 pointer-coarse:opacity-100 hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring"><Plus className="size-4" /></button>
+      </div>
+      <SidebarNavItem className="design-sidebar-item" to="/decisions" label="Inbox" icon={Inbox} badge={attentionCount} badgeLabel="decisions" />
+    </div>
+  </>;
+  const pinnedAndMoreItems = <>
+    {orderedPins.length > 0 && <PinnedNavigationList
+      key={`${companyId}:${userId}`}
+      items={orderedPins}
+      onReorder={pinnedNavigation.reorder}
+      onUnpin={pinnedNavigation.toggle}
+      editMode={editMode}
+      touchMode={isTouchOrMobile}
+      onEnterEditMode={showEditToggle ? () => setEditMode(true) : undefined}
+    />}
+    {unpinnedDestinations.length > 0 && <Flyout open={moreOpen} onOpenChange={setMoreOpen}>
+      <FlyoutTrigger asChild><button type="button" aria-label="More workspace pages" className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring"><MoreHorizontal className="size-4 shrink-0" /><span>More</span></button></FlyoutTrigger>
+      <FlyoutContent ref={moreContentRef} tabIndex={-1} onOpenAutoFocus={(event) => { event.preventDefault(); moreContentRef.current?.focus(); }} side={isMobile ? "bottom" : "right"} align="start" className="w-56 p-1" aria-label="More workspace pages">
+        {unpinnedDestinations.map(({ label, to, icon: Icon, group }, index) => <div key={to}>
+            {index > 0 && unpinnedDestinations[index - 1]!.group !== group ? <div role="separator" className="my-1 border-t border-border" /> : null}
+            <div className="group/navigation-pin relative flex items-center rounded-sm transition-colors hover:bg-accent">
+              <Link to={to} data-more-destination={to} onClick={() => { setMoreOpen(false); if (isMobile) setSidebarOpen(false); }} className="flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1.5 pr-10 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                <Icon className="size-4 shrink-0 text-muted-foreground" />{label}
+              </Link>
+              <NavigationPinButton pinKey={to} label={label} pins={morePinControls} className="absolute right-0.5 top-1/2 size-8 -translate-y-1/2 rounded-sm opacity-0 transition-opacity group-hover/navigation-pin:opacity-100 group-focus-within/navigation-pin:opacity-100 pointer-coarse:opacity-100" />
+            </div>
+          </div>)}
+      </FlyoutContent>
+    </Flyout>}
+  </>;
+  const recentsAndExtra = <>
+    {pinnedNavigation.error && <div role="alert" className="flex items-center gap-2 px-4 py-2 text-xs text-destructive">
+      <span>{pinnedNavigation.error}</span>
+      {pinnedNavigation.retry && <Button type="button" variant="link" size="sm" className="h-auto p-0 text-xs" onClick={pinnedNavigation.retry}>Try again</Button>}
+    </div>}
+    {session.isSuccess && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
+      <div className="design-sidebar-recent-content" role="region" aria-label="Recents">
+      {recents.map(item => item.kind === "task"
+        ? <RecentTaskPinRow key={`${scope}:${item.id}`} task={item.task} pins={pinnedNavigation} />
+        : item.kind === "chat"
+          ? <RecentPinRow key={item.id} pinKey={agentChatPinKey(item.agent.companyId, item.agent.id)} label={item.agent.name} pins={pinnedNavigation}>
+              <SidebarNavItem className="design-sidebar-item" to={`/chats/${encodeURIComponent(agentRouteRef(item.agent))}`} label={item.agent.name} iconNode={<AgentAvatar agent={item.agent} size={uiRefresh ? 24 : 16} />} />
+            </RecentPinRow>
+          : <RecentPinRow key={`${scope}:${item.id}`} pinKey={projectPinKey(item.project)} label={item.project.name} pins={pinnedNavigation}>
+              <SidebarNavItem className="design-sidebar-item" to={`${projectUrl(item.project)}/issues`} label={item.project.name} iconNode={<SidebarProjectIcon project={item.project} />} />
+            </RecentPinRow>)}
+      {hasMoreRecentTasks && (
+        <button
+          type="button"
+          onClick={loadMoreRecentTasks}
+          className="design-sidebar-item w-full text-left text-xs text-muted-foreground hover:text-foreground"
+        >
+          Show more
+        </button>
+      )}
+      </div>
+    </SidebarSection></div>}
+    {children}
+  </>;
   return <FlyoutAppearanceProvider><TruncatedTextMarqueeProvider><aside
     data-sidebar-edit={editMode ? "true" : undefined}
     data-touch-sidebar={isTouchOrMobile ? "true" : undefined}
@@ -422,88 +511,34 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       <Tooltip><TooltipTrigger asChild><Button variant="ghost" size="icon-sm" className="design-sidebar-search" aria-label="Global search" onClick={() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }))}><Search aria-hidden /></Button></TooltipTrigger><TooltipContent side="right">Search tasks, agents, projects</TooltipContent></Tooltip>
     </div>
     <nav ref={primaryNavRef} className="design-sidebar-navigation" aria-label="Workspace navigation">
-      <div className="design-sidebar-primary design-sidebar-fixed-primary">
-        <SidebarPinnedAgentGrid
-          items={pinnedAgentGridItems}
-          availableAgents={unpinnedGridAgents}
-          canPin={pinnedNavigation.canPin}
-          touchMode={isTouchOrMobile}
-          editMode={editMode}
-          onPin={pinnedNavigation.toggle}
-          onUnpin={pinnedNavigation.toggle}
-          onReorder={(orderedAgentKeys) => {
-            pinnedNavigation.reorder(mergeReorderedAgentPinKeys(pinnedNavigation.pins, orderedAgentKeys));
-          }}
-        />
-        {newTaskButton}
-        <div className="design-sidebar-primary mt-2">
-          {responsibilitiesHome && <SidebarNavItem className="design-sidebar-item" to="/responsibilities" label="Dashboard" icon={Compass} />}
-          <SidebarNavItem className="design-sidebar-item" to="/chats" label="Chat" icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" />
-          <div className="group/coordinator-new relative">
-            <SidebarNavItem to="/issues" label="Tasks" icon={CircleCheck} className="design-sidebar-item pr-9" linkHandlers={tasksPrefetchHandlers} />
-            <button type="button" aria-label="New task" title="New task" onClick={() => openNewIssue()}
-              className="absolute right-3 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover/coordinator-new:opacity-100 group-focus-within/coordinator-new:opacity-100 pointer-coarse:opacity-100 hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring"><Plus className="size-4" /></button>
+      {isMobile ? (
+        <SidebarNavigationScrollRegion
+          hasMore={hasMoreScrollRecents}
+          onLoadMore={loadMoreRecentTasks}
+          unified
+        >
+          <div className="design-sidebar-primary">
+            {primarySection}
+            {pinnedAndMoreItems}
           </div>
-          <SidebarNavItem className="design-sidebar-item" to="/decisions" label="Inbox" icon={Inbox} badge={attentionCount} badgeLabel="decisions" />
-        </div>
-      </div>
-      <SidebarNavigationScrollRegion
-        hasMore={session.isSuccess && recentsOpen && recents.length > 0 && hasMoreRecentTasks}
-        onLoadMore={loadMoreRecentTasks}
-      >
-        <div className="design-sidebar-primary">
-          {orderedPins.length > 0 && <PinnedNavigationList
-            key={`${companyId}:${userId}`}
-            items={orderedPins}
-            onReorder={pinnedNavigation.reorder}
-            onUnpin={pinnedNavigation.toggle}
-            editMode={editMode}
-            touchMode={isTouchOrMobile}
-            onEnterEditMode={showEditToggle ? () => setEditMode(true) : undefined}
-          />}
-          {unpinnedDestinations.length > 0 && <Flyout open={moreOpen} onOpenChange={setMoreOpen}>
-            <FlyoutTrigger asChild><button type="button" aria-label="More workspace pages" className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring"><MoreHorizontal className="size-4 shrink-0" /><span>More</span></button></FlyoutTrigger>
-            <FlyoutContent ref={moreContentRef} tabIndex={-1} onOpenAutoFocus={(event) => { event.preventDefault(); moreContentRef.current?.focus(); }} side={isMobile ? "bottom" : "right"} align="start" className="w-56 p-1" aria-label="More workspace pages">
-              {unpinnedDestinations.map(({ label, to, icon: Icon, group }, index) => <div key={to}>
-                  {index > 0 && unpinnedDestinations[index - 1]!.group !== group ? <div role="separator" className="my-1 border-t border-border" /> : null}
-                  <div className="group/navigation-pin relative flex items-center rounded-sm transition-colors hover:bg-accent">
-                    <Link to={to} data-more-destination={to} onClick={() => { setMoreOpen(false); if (isMobile) setSidebarOpen(false); }} className="flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1.5 pr-10 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                      <Icon className="size-4 shrink-0 text-muted-foreground" />{label}
-                    </Link>
-                    <NavigationPinButton pinKey={to} label={label} pins={morePinControls} className="absolute right-0.5 top-1/2 size-8 -translate-y-1/2 rounded-sm opacity-0 transition-opacity group-hover/navigation-pin:opacity-100 group-focus-within/navigation-pin:opacity-100 pointer-coarse:opacity-100" />
-                  </div>
-                </div>)}
-            </FlyoutContent>
-          </Flyout>}
-        </div>
-        {pinnedNavigation.error && <div role="alert" className="flex items-center gap-2 px-4 py-2 text-xs text-destructive">
-          <span>{pinnedNavigation.error}</span>
-          {pinnedNavigation.retry && <Button type="button" variant="link" size="sm" className="h-auto p-0 text-xs" onClick={pinnedNavigation.retry}>Try again</Button>}
-        </div>}
-        {session.isSuccess && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
-          <div className="design-sidebar-recent-content" role="region" aria-label="Recents">
-          {recents.map(item => item.kind === "task"
-            ? <RecentTaskPinRow key={`${scope}:${item.id}`} task={item.task} pins={pinnedNavigation} />
-            : item.kind === "chat"
-              ? <RecentPinRow key={item.id} pinKey={agentChatPinKey(item.agent.companyId, item.agent.id)} label={item.agent.name} pins={pinnedNavigation}>
-                  <SidebarNavItem className="design-sidebar-item" to={`/chats/${encodeURIComponent(agentRouteRef(item.agent))}`} label={item.agent.name} iconNode={<AgentAvatar agent={item.agent} size={uiRefresh ? 24 : 16} />} />
-                </RecentPinRow>
-              : <RecentPinRow key={`${scope}:${item.id}`} pinKey={projectPinKey(item.project)} label={item.project.name} pins={pinnedNavigation}>
-                  <SidebarNavItem className="design-sidebar-item" to={`${projectUrl(item.project)}/issues`} label={item.project.name} iconNode={<SidebarProjectIcon project={item.project} />} />
-                </RecentPinRow>)}
-          {hasMoreRecentTasks && (
-            <button
-              type="button"
-              onClick={loadMoreRecentTasks}
-              className="design-sidebar-item w-full text-left text-xs text-muted-foreground hover:text-foreground"
-            >
-              Show more
-            </button>
-          )}
+          {recentsAndExtra}
+        </SidebarNavigationScrollRegion>
+      ) : (
+        <>
+          <div className="design-sidebar-primary design-sidebar-fixed-primary">
+            {primarySection}
           </div>
-        </SidebarSection></div>}
-        {children}
-      </SidebarNavigationScrollRegion>
+          <SidebarNavigationScrollRegion
+            hasMore={hasMoreScrollRecents}
+            onLoadMore={loadMoreRecentTasks}
+          >
+            <div className="design-sidebar-primary">
+              {pinnedAndMoreItems}
+            </div>
+            {recentsAndExtra}
+          </SidebarNavigationScrollRegion>
+        </>
+      )}
     </nav>
   </aside></TruncatedTextMarqueeProvider></FlyoutAppearanceProvider>;
 }

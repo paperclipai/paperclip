@@ -326,6 +326,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     localStorage.clear();
     seededPins = null;
     mockHasMoreRecents = false;
+    mockIsMobile = false;
   });
 
   afterEach(() => {
@@ -416,6 +417,49 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     mockLoadMoreRecents.mockClear();
     act(() => { scroll.scrollTop = 680; scroll.dispatchEvent(new Event("scroll", { bubbles: true })); });
     expect(mockLoadMoreRecents).not.toHaveBeenCalled();
+  });
+
+  it("removes the fixed top section and top separator on mobile so the full sidebar scrolls as one unified container", () => {
+    mockIsMobile = true;
+    mockHasMoreRecents = true;
+    seedPins([`agent-chat:${COMPANY_ID}:agent-codie`, "/projects", "/routines"]);
+    renderSidebar("/PAP/decisions");
+
+    expect(container.querySelector(".design-sidebar-fixed-primary")).toBeNull();
+    expect(container.querySelector('[role="region"][aria-label="Sidebar shortcuts and recents"]')).toBeNull();
+
+    const scroll = container.querySelector<HTMLDivElement>('[role="region"][aria-label="Sidebar navigation"]')!;
+    expect(scroll).toBeTruthy();
+    const boundary = scroll.parentElement!;
+    expect(boundary.dataset.unified).toBe("true");
+    expect(boundary.dataset.overflowTop).toBe("false");
+
+    const grid = container.querySelector('[data-slot="pinned-agent-grid"]');
+    const newTaskButton = container.querySelector('button[aria-label="New task"]');
+    expect(grid).toBeTruthy();
+    expect(newTaskButton).toBeTruthy();
+    expect(scroll.contains(grid)).toBe(true);
+    expect(scroll.contains(newTaskButton)).toBe(true);
+
+    for (const href of ["/PAP/chats", "/PAP/issues", "/PAP/decisions", "/PAP/projects", "/PAP/routines"]) {
+      const link = container.querySelector(`a[href="${href}"]`)!;
+      expect(link).toBeTruthy();
+      expect(scroll.contains(link)).toBe(true);
+    }
+    expect(scroll.contains(container.querySelector('button[aria-label="More workspace pages"]'))).toBe(true);
+    expect(scroll.contains(container.querySelector('[role="region"][aria-label="Recents"]'))).toBe(true);
+
+    Object.defineProperties(scroll, {
+      clientHeight: { configurable: true, value: 200 },
+      scrollHeight: { configurable: true, value: 900 },
+    });
+    act(() => { scroll.scrollTop = 200; scroll.dispatchEvent(new Event("scroll", { bubbles: true })); });
+    expect(boundary.dataset.overflowTop).toBe("false");
+    expect(mockLoadMoreRecents).not.toHaveBeenCalled();
+
+    act(() => { scroll.scrollTop = 670; scroll.dispatchEvent(new Event("scroll", { bubbles: true })); });
+    expect(boundary.dataset.overflowTop).toBe("false");
+    expect(mockLoadMoreRecents).toHaveBeenCalledTimes(1);
   });
 
   it("omits pinned agents, tasks, and projects from Recents and updates when pinning or unpinning", () => {
