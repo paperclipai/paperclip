@@ -1335,8 +1335,16 @@ async function recoverCommittedNativeChatResponseInScope(
       // Publishing that reply must not resolve the interaction or the task.
       // A task woken by an external chat message (for example a GitHub review
       // comment) gets the same final reply as on the live completion path,
-      // which a post-result failure such as copy-back can skip.
-      const externalChatContext = isExternalChatPresentationContext(run.contextSnapshot);
+      // which a post-result failure such as copy-back can skip. Read the chat
+      // origin proof first, so a run that a monitor or an answered card
+      // started is classified exactly as live completion classifies it.
+      const replyBaseEligible = run.status === "succeeded" &&
+        terminal.runTerminalState === "succeeded" &&
+        terminal.turnTerminalState === "completed" &&
+        record(run.contextSnapshot).skipIssueComment !== true;
+      const replyAuthorization = replyBaseEligible ? await resolveChatRunPresentationAuthorizationReason(tx, input) : null;
+      const externalChatContext = isExternalChatPresentationContext(run.contextSnapshot,
+        !conversation && replyAuthorization === CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON);
       const externalChatTaskReply = !conversation && externalChatContext;
       const boardResponseTaskReply = !conversation && !externalChatContext &&
         result.reportedWorkDisposition === "yielded" &&
@@ -1357,14 +1365,8 @@ async function recoverCommittedNativeChatResponseInScope(
           // A conversation turn can yield while an approval, an execution
           // stage or a blocker holds its task; it still answered the person.
           (currentConversation && result.reportedWorkDisposition === "yielded" && terminal.reportedWorkDisposition === "yielded"));
-      const taskReplyEligible = run.status === "succeeded" &&
-        record(run.contextSnapshot).skipIssueComment !== true &&
-        terminal.runTerminalState === "succeeded" &&
-        terminal.turnTerminalState === "completed" &&
-        (ordinaryTaskReply || blockedTaskReply);
-      const replyAuthorization = taskReplyEligible ? await resolveChatRunPresentationAuthorizationReason(tx, input) : null;
-      const externalChatBlockedReply = blockedTaskReply &&
-        isExternalChatPresentationContext(run.contextSnapshot, replyAuthorization === CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON);
+      const taskReplyEligible = replyBaseEligible && (ordinaryTaskReply || blockedTaskReply);
+      const externalChatBlockedReply = blockedTaskReply && externalChatContext;
       if (taskReplyEligible && replyAuthorization &&
           (blockedTaskReply || externalChatTaskReply || replyAuthorization === "internal_agent_write")) {
         const rows = await tx.select({ seq: heartbeatRunEvents.seq, payload: heartbeatRunEvents.payload })

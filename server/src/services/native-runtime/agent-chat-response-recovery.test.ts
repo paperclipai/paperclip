@@ -870,6 +870,35 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     expect(await comments(f.runId)).toEqual([expect.objectContaining({ body: f.reply,
       metadata: expect.objectContaining({ authorizationReason: CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON }) })]);
   });
+  it.each([
+    ["issue.monitor", "done"],
+    ["issue.interaction.respond", "done"],
+    ["issue.interaction.respond", "needs_review"],
+  ] as const)("posts a chat task's reply when %s started a %s run", async (source, disposition) => {
+    // The live completion path checks the chat origin proof before it treats a
+    // task reply as external chat, so recovery must check the same proof.
+    const f = await fixture(false, { disposition });
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, source } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    presentationAuthorization.override = CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON;
+    try {
+      await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(true);
+      await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
+    } finally { presentationAuthorization.override = null; }
+    expect(await comments(f.runId)).toEqual([expect.objectContaining({ body: f.reply, createdByRunId: f.runId,
+      metadata: expect.objectContaining({ authorizationReason: CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON }) })]);
+    const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(run.resultJson).toMatchObject({ presentationDecision: { reasonCodes: expect.arrayContaining(["committed_task_response_recovered"]) } });
+  });
+  it.each(["issue.monitor", "issue.interaction.respond"] as const)(
+    "keeps posting a %s task reply as an internal write without a chat binding", async source => {
+      const f = await fixture(false, { disposition: "done" });
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, source } })
+        .where(eq(heartbeatRuns.id, f.runId));
+      await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(true);
+      expect(await comments(f.runId)).toEqual([expect.objectContaining({ body: f.reply, createdByRunId: f.runId })]);
+      await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
+    });
   it.each([false, true])("reuses an external-chat task reply the live path saved without recording it (deleted=%s)", async deleted => {
     const f = await fixture(false);
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, wakeCommentId: f.wakeId, source: "chat:github" } })
