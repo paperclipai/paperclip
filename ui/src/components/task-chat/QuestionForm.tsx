@@ -461,7 +461,7 @@ function QuestionFormForRequest({
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === "AbortError") return;
       const rejectedIndex = questionSet.questions.findIndex((candidate) =>
-        cause instanceof Error && cause.message === `Question ${candidate.id} does not match the required format`);
+        cause instanceof Error && cause.message.startsWith(`Question ${candidate.id} does not match the required format`));
       if (rejectedIndex >= 0) setPage(rejectedIndex);
       setError({
         message: rejectedIndex >= 0

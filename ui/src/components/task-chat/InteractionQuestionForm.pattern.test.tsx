@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AskUserQuestionsInteraction } from "@paperclipai/shared";
+import { interactionResolutionErrorMessage } from "@/lib/interaction-resolution-error";
 import { InteractionQuestionForm } from "./InteractionQuestionForm";
 import { QuestionForm } from "./QuestionForm";
 
@@ -48,7 +49,7 @@ describe("a question with a pattern that the browser cannot evaluate", () => {
   it("shows a plain message when the server rejects the format", async () => {
     const submit = vi.fn().mockRejectedValue(new Error("Question product_name does not match the required format"));
     const text = await answerAndSubmit(<InteractionQuestionForm interaction={interaction} onSubmitInteractionAnswers={submit}
-      errorMessage={error => (error as Error).message} />);
+      errorMessage={interactionResolutionErrorMessage} />);
     expect(text).toContain("Use the requested format.");
     expect(text).not.toContain("product_name");
   });
