@@ -144,6 +144,68 @@ const now = new Date("2026-10-13T18:36:00Z");
     }
   });
 
+  it("batches direct Muse receiver waits only for exact queued agents and bindings", async () => {
+    const companyId = randomUUID(), foreignCompanyId = randomUUID();
+    await db.insert(companies).values([companyId, foreignCompanyId].map(id => ({
+      id, name: "Muse wait projection", issuePrefix: `W${id.slice(0, 8)}`,
+    })));
+    const stale = randomUUID(), fresh = randomUUID(), router = randomUUID(), foreign = randomUUID(), expired = randomUUID();
+    const staleContact = new Date(now.getTime() - 120_000);
+    const queued = async (input: {
+      companyId?: string; bindingId?: string; receiverContactAt?: Date; router?: boolean; expired?: boolean; resume?: boolean;
+    } = {}) => {
+      const tenant = input.companyId ?? companyId;
+      const agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+      await db.insert(agents).values({ id: agentId, companyId: tenant, name: "Queued agent", adapterType: "paperclip_runner",
+        adapterConfig: input.bindingId ? { provider: "muse", museBindingId: input.bindingId } : { provider: "grok_bot" },
+        runtimeConfig: input.router ? { aiConnection: { mode: "router", connectionId: randomUUID() } } : {},
+      });
+      if (input.bindingId && input.receiverContactAt) await db.insert(museAgentBindings).values({
+        id: input.bindingId, companyId: tenant, agentId, operatorId: "projection-operator", status: "ready",
+        receiverContactAt: input.receiverContactAt, qualificationExpiresAt: input.expired ? staleContact : null,
+      });
+      await db.insert(issues).values({ id: issueId, companyId: tenant, title: "Queued task", assigneeAgentId: agentId });
+      await db.insert(heartbeatRuns).values({ id: runId, companyId: tenant, agentId, issueId,
+        status: "queued", contextSnapshot: { issueId }, startedAt: input.resume ? staleContact : null,
+      });
+      return runId;
+    };
+    const staleRun = await queued({ bindingId: stale, receiverContactAt: staleContact });
+    const freshRun = await queued({ bindingId: fresh, receiverContactAt: now });
+    const routerRun = await queued({ bindingId: router, receiverContactAt: staleContact, router: true });
+    const foreignRun = await queued({ companyId: foreignCompanyId, bindingId: foreign, receiverContactAt: staleContact });
+    const wrongAgent = await queued({ bindingId: stale });
+    const wrongCompany = await queued({ bindingId: foreign });
+    const expiredRun = await queued({ bindingId: expired, receiverContactAt: staleContact, expired: true });
+    const resumedRun = await queued({ bindingId: randomUUID(), receiverContactAt: staleContact, resume: true });
+    const grokRun = await queued();
+    const reader = createDb(database.connectionString);
+    const meter = meterDatabaseStatements(reader, database.connectionString);
+    const museReceiverReads = () => meter.stopLog().filter(({ sql }) => /\bfrom\s+"?muse_agent_bindings"?(?:\s|$)/i.test(sql));
+    try {
+      meter.startLog();
+      await executionProjectionsForRuns(reader, companyId, [grokRun, routerRun, resumedRun], now);
+      expect(museReceiverReads()).toHaveLength(0);
+
+      meter.startLog();
+      const unchanged = [freshRun, routerRun, wrongAgent, wrongCompany, expiredRun, resumedRun, grokRun];
+      const projections = await executionProjectionsForRuns(reader, companyId, [staleRun, foreignRun, ...unchanged], now);
+      expect(museReceiverReads()).toHaveLength(1);
+      expect(projections.get(staleRun)).toMatchObject({
+        phase: "queued", cause: "muse_receiver_wait", label: "Waiting for Muse connection", canStop: true,
+      });
+      expect(projections.has(foreignRun)).toBe(false);
+      for (const id of unchanged) expect(projections.get(id)).toMatchObject({ phase: "queued", cause: null, canStop: true });
+
+      await db.update(heartbeatRuns).set({ errorCode: "test_existing_wait" }).where(eq(heartbeatRuns.id, staleRun));
+      expect((await executionProjectionsForRuns(reader, companyId, [staleRun], now)).get(staleRun))
+        .toMatchObject({ phase: "queued", cause: "test_existing_wait", canStop: true });
+    } finally {
+      meter.uninstall();
+      await reader.$client.end({ timeout: 1 });
+    }
+  });
+
   it.each(["muse", "openai_dot", "grok_bot"] as const)("uses the %s native acceptance timestamp, then respects terminal status", async provider => {
     const f = await fixture(provider, { claimed: true });
     expect((await f.project()).get(f.runId)?.phase).toBe("waiting_for_provider");

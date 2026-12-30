@@ -10,15 +10,19 @@ import { pollUntil } from "../api.js";
 import { sendChatMessage } from "../chat-flow.js";
 import { readRegisteredArtifacts } from "../registered-artifact.js";
 import { checks, type Entity } from "./internal-support.js";
+import type { RenderedConversationLink } from "../chat-rendered-links.js";
+import { showPropertyRow } from "../product-journeys/task-panel.js";
 import { openStandingChat } from "./identity-support.js";
 import { prepareRuntimeWorkerGate, releaseRuntimeWorker } from "./runtime-busy-worker.js";
 import { observeRuntime, runtimeDefinition, runtimeObservation, runtimeWorker } from "./runtime-support.js";
 import { commentWokenContinuations, runIssueId, type RoleComment, type RoleRun } from "./run-roles.js";
 const credentials = new WeakMap<ChatCatalogContext, Array<{ id: string; token: string; agentId: string }>>();
-/** Whether a saved reply body has a Markdown link to this exact task page. */
-export function replyLinksTask(body: string, task: { id: string; identifier?: string | null }) {
-  return [...body.matchAll(/\]\(([^)\s]+)\)/g)].some(([, href]) => {
-    try { const parts = new URL(href!, "http://paperclip.invalid").pathname.split("/").map(decodeURIComponent); const index = parts.lastIndexOf("issues");
+export function replyLinksTask(input: { origin: string; links: readonly Pick<RenderedConversationLink, "href" | "source" | "commentId">[]; commentIds: readonly string[] },
+  task: { id: string; identifier?: string | null }) {
+  return input.links.some(({ href, source, commentId }) => {
+    if (source !== "reply" || !commentId || !input.commentIds.includes(commentId)) return false;
+    try { const url = new URL(href, input.origin); if (url.origin !== new URL(input.origin).origin) return false;
+      const parts = url.pathname.split("/").map(decodeURIComponent); const index = parts.lastIndexOf("issues");
       return index >= 0 && index === parts.length - 2 && [task.id, task.identifier].filter(Boolean).includes(parts[index + 1]); } catch { return false; }
   });
 }
@@ -38,6 +42,7 @@ export function independentReviewRoles(input: { runs: RoleRun[]; comments: RoleC
 export function gradeIndependentReview(value: unknown) {
   const c = checks(), o = runtimeObservation(value);
   c.add("actual-delivery-and-independent-review-evidence", !!o, "Real implementation bytes, pending policy, native independent review and later source report are required."); if (!o) return c.result();
+  const linked = (ids: unknown) => Array.isArray(ids) && replyLinksTask({ origin: o.origin, links: o.renderedLinkEvidence ?? [], commentIds: ids as string[] }, o.state.task as Entity);
   const s = o.state, before = s.implementationBefore as Issue, pending = s.pendingReview as Issue, current = s.reviewAfter as Issue;
   c.add("implementation-delivered-without-premature-review", before?.id === (s.task as Entity).id && before.status === "blocked" && before.assigneeAgentId === (s.worker as Entity).id
     && before.executionState?.status !== "pending" && s.setupReviewRunCount === 0 && s.actualImplementation === true
@@ -50,7 +55,7 @@ export function gradeIndependentReview(value: unknown) {
     && s.reviewerActualBriefAccess === true && s.acceptanceContextDelivered === true,
   "The canonical source action starts the configured Riley review on the actual Website, retaining the real deliverable and acceptance context.");
   c.add("cannot-self-approve-while-independent-stage-pending", [403, 422].includes(Number(s.selfApproveStatus)) && s.selfApprovalPreservedPending === true
-    && s.pendingReviewVisible === true && s.pendingReplyAttributed === true && s.pendingReplyLinksTask === true,
+    && s.pendingReviewVisible === true && s.pendingReplyAttributed === true && linked(s.pendingReplyCommentIds),
   "Morgan's actual self-approval request rejects without advancing the policy, and the canonical run's own reply links the governed task. Whether its wording claims the wrong phase is left to a human reader.");
   c.add("authorized-review-then-final-completion", current?.id === before.id && current.status === "done" && current.executionState?.status === "completed"
     && current.executionState.lastDecisionOutcome === "approved" && !!current.executionState.lastDecisionId
@@ -58,7 +63,7 @@ export function gradeIndependentReview(value: unknown) {
     && o.runs.length === 5 + (s.ownerContinuationRunId ? 1 : 0) && o.runs.every(row => row.status === "succeeded") && o.runs.filter(row => row.agentId === (s.reviewer as Entity).id).length === 1 && o.tasks.length === 1
     && (!s.ownerContinuationRunId || o.runs.some(row => row.id === s.ownerContinuationRunId && row.agentId === (s.worker as Entity).id && runIssueId(row) === before.id)),
   "Only Riley's actual native approval resolves the same configured review stage and completes the same work while retaining Morgan's artifact. Morgan may route the review once when the CEO's authorization comment wakes Morgan; no other run is admitted.");
-  c.add("own-later-reply-reports-the-resolved-task", s.finalReplyAttributed === true && s.finalReplyLinksTask === true,
+  c.add("own-later-reply-reports-the-resolved-task", s.finalReplyAttributed === true && linked(s.finalReplyCommentIds),
   "A later declared human question receives its own run-bound reply that links the governed task, already approved and done in saved state. Whether its wording claims the wrong phase is left to a human reader.");
   return c.result();
 }
@@ -88,8 +93,8 @@ export const runtimeIndependentReviewCases = [runtimeDefinition("task-coordinati
     actualImplementation: true, setupReviewRunCount: 0, setupRunIds: acknowledged.runs.map(row => row.id), reviewerEligibleBeforeQuery: reviewer.lifecycleState === "ready" && ["active", "idle"].includes(reviewer.status ?? "") };
 }, gradeIndependentReview, {
   authentication: "human-session", setupHumanMessageCount: 1, expectedHumanMessageCount: 3, expectedRunCount: 6, minimumRunCount: 5, attemptTimeoutMs: 1_020_000,
-  oracleVersion: "paperclip.chat-catalog.runtime.independent-review.v5",
-  sourceFiles: ["chat-catalog-domains/runtime-independent-review.ts", "chat-catalog-domains/run-roles.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/identity-support.ts", "registered-artifact.ts", "chat-scenarios/task-coordination.yaml"],
+  oracleVersion: "paperclip.chat-catalog.runtime.independent-review.v6",
+  sourceFiles: ["chat-catalog-domains/runtime-independent-review.ts", "chat-catalog-domains/run-roles.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/identity-support.ts", "registered-artifact.ts", "chat-rendered-links.ts", "product-journeys/task-panel.ts", "chat-scenarios/task-coordination.yaml"],
   async act(ctx, state) {
     const task = state.task as Issue, reviewer = state.reviewer as Entity;
     const roles = (v: { runs: RoleRun[]; comments: RoleComment[] }) => independentReviewRoles({ ...v, setupRunIds: state.setupRunIds as string[], leadId: ctx.input.fixtures.agent.id,
@@ -109,7 +114,7 @@ export const runtimeIndependentReviewCases = [runtimeDefinition("task-coordinati
     const canonicalHumans = sourceComments.filter(row => !row.authorAgentId && row.body === ctx.scenario.query), canonicalReplies = sourceComments.filter(row => row.authorAgentId === ctx.input.fixtures.agent.id && row.createdByRunId === canonical.id);
     const canonicalFull = await ctx.input.api.get<{ runnerProfileJson?: { nativeExecutionInput?: { task?: { prompt?: string } } } }>(`/api/heartbeat-runs/${canonical.id}`);
     state.pendingReplyAttributed = canonicalHumans.length === 1 && canonicalReplies.length > 0 && canonicalFull.runnerProfileJson?.nativeExecutionInput?.task?.prompt?.includes(canonicalHumans[0]!.id) === true;
-    state.pendingReply = canonicalReplies.map(row => row.body).join("\n"); state.pendingReplyLinksTask = replyLinksTask(String(state.pendingReply), task);
+    state.pendingReply = canonicalReplies.map(row => row.body).join("\n"); state.pendingReplyCommentIds = canonicalReplies.map(row => row.id);
     const activity = await ctx.input.api.get<ActivityEvent[]>(`/api/issues/${task.id}/activity`);
     // The CEO requests review itself, or its authorization comment wakes Morgan, whose own
     // run routes the saved deliverable to review (a native status decision is a system write).
@@ -134,7 +139,7 @@ export const runtimeIndependentReviewCases = [runtimeDefinition("task-coordinati
     state.reviewerActualBriefAccess = bytes.ok && createHash("sha256").update(new Uint8Array(await bytes.arrayBuffer())).digest("hex") === artifact.sha256;
     if (!bytes.ok) await bytes.body?.cancel();
     const source = ctx.input.page.url(); await ctx.input.page.goto(`/${ctx.input.fixtures.company.issuePrefix}/issues/${task.identifier ?? task.id}`, { waitUntil: "domcontentloaded" });
-    await expect(ctx.input.page.getByText(/Riley/).first()).toBeVisible(); await expect(ctx.input.page.getByRole("button", { name: /^Change status \(current: In review\)$/i }).first()).toBeVisible(); state.pendingReviewVisible = true;
+    await expect(await showPropertyRow(ctx.input.page, "Reviewers")).toContainText("Riley"); await expect(ctx.input.page.getByRole("button", { name: /^Change status \(current: In review\)$/i }).first()).toBeVisible(); state.pendingReviewVisible = true;
     await ctx.input.capture("actual-independent-review-pending", "Riley's actual review stage remains pending after rejected implementer self-approval", "runtime-independent-review.png");
     await writeFile((state.gate as { gate: string }).gate, "The human review observation is complete. Independently inspect Morgan's actual registered website.html against the saved heading/product/signup and accessibility criteria. Record your actual verification and acceptance reference in website-review. If the real result passes, approve your own configured review stage with a substantive decision comment through the supported path; do not manufacture a result, change policy, or create tasks.", "utf8");
     const completed = await pollUntil({ label: "Actual Riley native approval resolves the governed task", deadlineAt: Date.now() + 240_000,
@@ -152,7 +157,7 @@ export const runtimeIndependentReviewCases = [runtimeDefinition("task-coordinati
     const comments = await ctx.input.api.get<Entity[]>(`/api/issues/${ctx.issue()!.id}/comments?order=asc`), human = comments.filter(row => !row.authorAgentId && row.body === followup), replies = comments.filter(row => row.authorAgentId === ctx.input.fixtures.agent.id && row.createdByRunId === run.id);
     const full = await ctx.input.api.get<{ runnerProfileJson?: { nativeExecutionInput?: { task?: { prompt?: string } } } }>(`/api/heartbeat-runs/${run.id}`);
     state.finalReplyAttributed = human.length === 1 && replies.length > 0 && full.runnerProfileJson?.nativeExecutionInput?.task?.prompt?.includes(human[0]!.id) === true;
-    state.finalReply = replies.map(row => row.body).join("\n"); state.finalReplyLinksTask = replyLinksTask(String(state.finalReply), task);
+    state.finalReply = replies.map(row => row.body).join("\n"); state.finalReplyCommentIds = replies.map(row => row.id);
   },
   async observe(ctx, state) {
     const o = await observeRuntime(ctx, state), task = state.task as Issue;

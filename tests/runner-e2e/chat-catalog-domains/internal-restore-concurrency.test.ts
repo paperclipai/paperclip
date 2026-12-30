@@ -30,4 +30,14 @@ describe("real concurrent document restoration calibration", () => {
   it("rejects retroactive approval or execution rewind", () => { const o = valid(); o.activity.push({ id: "approve", action: "approval.approved", entityId: "task", agentId: "ceo" }); expect(grade(o).passed).toBe(false); const rewind = valid(); rewind.tasks[0]!.status = "done"; expect(grade(rewind).passed).toBe(false); });
   it("accepts a read reply that identifies the checkpoint by revision number", () => { const o = valid(); o.state.readCheckpoint.reply = "Human checkpoint ORCHID, current revision 5."; o.state.readReply.body = "Human checkpoint ORCHID, revision 5"; expect(grade(o).passed).toBe(true);
     const stale = valid(); stale.state.readCheckpoint.reply = "Current revision 4 (latest): second"; expect(grade(stale).passed).toBe(false); });
+  it("accepts a first restoration the repeated-call brake continued, and still rejects an unexplained extra run before the read", () => {
+    const extend = (linked: boolean) => { const o = valid();
+      const brakedRun = { id: "braked", companyId: "company", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "chat" },
+        resultJson: { nativeResult: { continuation: { idempotencyKey: "agent_tool_call_loop:braked" } }, nativeTerminal: { runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "yielded" } } };
+      for (const ledger of [o.state.firstRestore, o.state.readCheckpoint, o]) {
+        ledger.runs = [brakedRun, ...ledger.runs.map(run => run.id === "first" ? { ...run, contextSnapshot: { issueId: "chat",
+          ...(linked && { livenessContinuationReason: "agent_tool_call_loop", livenessContinuationSourceRunId: "braked" }) } } : run)]; }
+      return o; };
+    expect(grade(extend(true)).passed).toBe(true); expect(grade(extend(false)).passed).toBe(false);
+  });
 });
