@@ -285,7 +285,7 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
         <p>Answered questions</p>
         <QuestionResponseSummary onAccent={ownMessage} questionSet={questions} response={response} />
       </div> : <MarkdownBody className={ownMessage ? "paperclip-markdown-on-accent" : undefined}
-        softBreaks linkIssueReferences resolveImageSrc={resolveInlineChatImageSrc} onImageClick={onImageClick}
+        softBreaks linkIssueReferences inlineImageLayout="thread" resolveImageSrc={resolveInlineChatImageSrc} onImageClick={onImageClick}
         replayContent={chatReplayContent({ sourceChannel: item.sourceChannel, partial: replayPartial || item.streaming })}>
         {text}
       </MarkdownBody>}
