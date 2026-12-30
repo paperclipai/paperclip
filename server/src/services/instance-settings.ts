@@ -285,7 +285,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableAgentChat: true,
       enableCombinedInboxTasks: parsed.data.enableCombinedInboxTasks ?? true,
       enableArtifactsV1: parsed.data.enableArtifactsV1 ?? true,
-      enableClassicTaskInterface: parsed.data.enableClassicTaskInterface ?? false,
+      // Classic Task Interface has been removed; ignore historical on values.
+      enableClassicTaskInterface: false,
       enableLegacyComposerSubmit: parsed.data.enableLegacyComposerSubmit ?? false,
       enableIssuePlanDecompositions: parsed.data.enableIssuePlanDecompositions ?? false,
       enableExperimentalFileViewer: parsed.data.enableExperimentalFileViewer ?? false,
@@ -441,6 +442,7 @@ export function applyManagedExperimentalOverlay(
       || key === "enableInteractiveDecisionViews"
       || key === "enableDottasRightTask"
       || key === "enableStatusCards"
+      || key === "enableClassicTaskInterface"
       || key === "enableStreamlinedUi"
     ) continue;
     next[key] = value;
@@ -812,6 +814,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           || key === "enableInteractiveDecisionViews"
           || key === "enableDottasRightTask"
           || key === "enableStatusCards"
+          || key === "enableClassicTaskInterface"
           || key === "enableStreamlinedUi"
         ) continue;
         if (enabled && patch[key as ManagedExperimentalFeatureKey] === false) {

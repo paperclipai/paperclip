@@ -81,6 +81,8 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableAgentChat: z.boolean().default(true),
   enableCombinedInboxTasks: z.boolean().default(true),
   enableArtifactsV1: z.boolean().default(true),
+  // Deprecated compatibility key. Classic Task Interface has been removed;
+  // older stored rows, managed configs, and clients may still reference it.
   enableClassicTaskInterface: z.boolean().default(false),
   enableLegacyComposerSubmit: z.boolean().default(false),
   enableIssuePlanDecompositions: z.boolean().default(false),

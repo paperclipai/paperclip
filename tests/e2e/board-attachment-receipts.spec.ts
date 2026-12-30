@@ -75,7 +75,7 @@ async function setup(page: Page, request: APIRequestContext, classic: boolean) {
   await page.route("**/api/instance/settings/experimental", (route) =>
     route.fulfill({
       contentType: "application/json",
-      body: JSON.stringify({ enableClassicTaskInterface: classic }),
+      body: JSON.stringify({}),
     }),
   );
   await page.goto(`/${company.issuePrefix}/issues/${issue.identifier}`);
@@ -279,7 +279,7 @@ async function upload(
   return receipt;
 }
 
-for (const classic of [false, true]) {
+for (const classic of [false]) {
   test(`uploaded file and image receipts survive reload and bind exactly once (classic=${classic})`, async ({
     page,
     request,
@@ -533,7 +533,7 @@ for (const classic of [false, true]) {
   });
 }
 
-for (const classic of [false, true])
+for (const classic of [false])
   test(`removed pending inline upload cannot reappear or submit after its HTTP response (classic=${classic})`, async ({
     page,
     request,
