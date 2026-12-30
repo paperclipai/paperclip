@@ -152,14 +152,28 @@ If admission is still pending, retry `paperclip_dot_request_turn` with the same
 ID and exact prompt to inspect the same intake; no second task or human nudge
 is required. Events also notify work queued behind another active assignment.
 
-Dot calls `paperclip_finish` or `paperclip_block` through the tool bridge, then
-ends the external turn with `paperclip_dot_finish` using exactly the accepted
-structured report. Every accepted assignment, including a chat reply, follows
-this completion exchange. `paperclip_dot_read` includes the steps in
-`completionInstructions` so they remain available when the saved instructions
-reach their display limit. Paperclip's ordinary result and status finalizers
-decide the task disposition. Dot can also discover its assigned tasks and request
-normal admission with `paperclip_dot_tasks` and `paperclip_dot_request_work`.
+For a short text reply in the pairing operator's Paperclip chat, Dot can call
+`paperclip_dot_finish` once after explicit acceptance. Pass the
+`paperclip_finish` name and arguments as `report`, a stable `reportRequestId`,
+and a distinct stable finish `requestId`. Paperclip validates the report and
+passes its canonical result to Runner to finish the turn. Use this path for
+simple replies that require no evidence, files, verification, or continuation.
+
+If the report is pending, read its receipt using `reportRequestId`, then retry
+the same finish call with the same IDs and arguments. If the finish is pending,
+read its receipt using the finish `requestId`. When Paperclip returns
+`feedback_required` before recording the report, incorporate the exact
+corrections and retry both IDs with the revised report and feedback receipts.
+If a correction arrives after the report, Paperclip withholds the stale reply
+and preserves the correction for the next turn.
+
+For other work, or when the client only supports the existing `result` form,
+call `paperclip_finish` or `paperclip_block` through the tool bridge and pass
+the exact accepted report as `result` to `paperclip_dot_finish`.
+`paperclip_dot_read` includes the steps in `completionInstructions`.
+Paperclip's ordinary result and status finalizers decide the task disposition.
+Dot can discover its assigned tasks and request normal admission with
+`paperclip_dot_tasks` and `paperclip_dot_request_work`.
 
 The completion tool returns its canonical accepted report. The final turn can
 repeat either that canonical report or the exact original accepted arguments;

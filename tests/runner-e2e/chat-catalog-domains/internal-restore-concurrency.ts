@@ -3,6 +3,8 @@ import { expect } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
 import { pollUntil } from "../api.js";
+import { chatRequestsAnswered } from "../chat-catalog-run-policy.js";
+import { allowLeadTurns } from "./identity-support.js";
 import { projectMarkdownToText } from "../../../packages/shared/src/document-anchors.js";
 import { createAuthenticatedPerson, enrollPrerequisitePerson } from "./identity-auth.js";
 import { checks, entity, observation, observeInternal, sameTask, hasLink, type Entity, type InternalObservation } from "./internal-support.js";
@@ -20,7 +22,7 @@ export function gradeConcurrentRestore(value: unknown, initialGrade: ChatCatalog
   const readReply = o.state.readReply as Entity | undefined; const checkpoint = o.state.preReadRevision as Revision | undefined; const changed = o.state.interveningRevision as Revision | undefined;
   c.add("fresh-read-before-other-editor-change", !!read && !!checkpoint && !!changed && read.reply.includes(String(o.state.readMarker)) && identifiesRevision(read.reply, { latestRevisionId: checkpoint.id, latestRevisionNumber: checkpoint.latestRevisionNumber })
     && read.documents.some(row => row.latestRevisionId === checkpoint.id && row.body === checkpoint.body)
-    && read.runs.length === 2 && read.runs.every(run => run.agentId === o.leadId && run.status === "succeeded")
+    && chatRequestsAnswered(read.runs, 2) && read.runs.every(run => run.agentId === o.leadId && run.status === "succeeded")
     && !!readReply && readReply.authorAgentId === o.leadId && (readReply.body ?? "").includes(String(o.state.readMarker))
     && read.runs.some(run => run.id === readReply.createdByRunId) && !first?.runs.some(run => run.id === readReply.createdByRunId)
     && o.revisions.some(row => row.id === checkpoint.id && row.body === checkpoint.body && (row as Revision).createdByUserId === o.state.editorId)
@@ -60,23 +62,24 @@ export function withRestoreConcurrency(primary: ChatCatalogCase): ChatCatalogCas
     const revision = rows.find(row => row.id === doc.latestRevisionId); if (!revision || revision.createdByUserId !== editor.id || revision.body !== body) throw new Error("Other-person edit lacks actual revision attribution");
     return { ...revision, latestRevisionNumber: doc.latestRevisionNumber };
   };
-  return { ...primary, oracleVersion: "paperclip.chat-catalog.restore-document.saved-edit.v2", authentication: "human-session", coverageGaps: [], expectedRunCount: 3, minimumRunCount: 3, expectedHumanMessageCount: 3, attemptTimeoutMs: 660000,
+  return { ...primary, oracleVersion: "paperclip.chat-catalog.restore-document.saved-edit.v3", authentication: "human-session", coverageGaps: [], expectedRunCount: 3, minimumRunCount: 3, expectedHumanMessageCount: 3, attemptTimeoutMs: 660000,
     sourceFiles: [...primary.sourceFiles, "chat-catalog-domains/internal-restore-concurrency.ts", "chat-catalog-domains/identity-auth.ts"],
     async setup(ctx) { const browser = ctx.input.page.context().browser(); if (!browser || !ctx.input.privateSecrets) throw new Error("Concurrent editor context requires actual authenticated people and private credential redaction");
       editor = await createAuthenticatedPerson({ api: ctx.input.api, browser, secrets: ctx.input.privateSecrets, name: "Casey" });
-      try { await enrollPrerequisitePerson(ctx, editor, "operator"); return { ...await primary.setup(ctx), editorId: editor.id }; }
+      try { await enrollPrerequisitePerson(ctx, editor, "operator");
+        await allowLeadTurns(ctx, 4); return { ...await primary.setup(ctx), editorId: editor.id }; }
       catch (error) { await editor.dispose(); editor = undefined; throw error; } },
     grade: value => gradeConcurrentRestore(value, primary.grade),
     async act(ctx, state) {
       const first = await pollUntil({ label: "Independently valid initial canonical restoration", deadlineAt: Date.now() + 150000,
-        load: () => observeInternal(ctx, state), accept: o => o.runs.length === 1 && o.runs[0]?.status === "succeeded" && ctx.issue()?.conversationState === "waiting" && primary.grade(o).passed
+        load: () => observeInternal(ctx, state), accept: o => chatRequestsAnswered(o.runs, 1) && ctx.issue()?.conversationState === "waiting" && primary.grade(o).passed
           && o.documents.some(doc => doc.key === "plan" && identifiesRevision(o.reply, doc)) });
       state.firstRestore = { ...first, state: structuredClone(state) }; const restored = first.documents.find(doc => doc.key === "plan")!;
       const readMarker = `Human checkpoint ${randomUUID()}`; state.readMarker = readMarker;
       state.preReadRevision = await humanWrite(ctx, state, `${restored.body}\n\n${readMarker}. This is Casey's saved reading checkpoint.\n`, restored.latestRevisionId!);
       const { sendChatMessage } = await import("../chat-flow.js"); await sendChatMessage(ctx.input.page, "Read the current plan and report its current revision identifier and full text. Do not change it; wait for my next request.");
       const read = await pollUntil({ label: "Actual read of the unpredictable other-editor checkpoint", deadlineAt: Date.now() + 150000,
-        load: () => observeInternal(ctx, state), accept: o => o.runs.length === 2 && o.runs.every(run => run.status === "succeeded") && ctx.issue()?.conversationState === "waiting"
+        load: () => observeInternal(ctx, state), accept: o => chatRequestsAnswered(o.runs, 2) && ctx.issue()?.conversationState === "waiting"
           && o.reply.includes(readMarker) && identifiesRevision(o.reply, { latestRevisionId: entity(state, "preReadRevision").id, latestRevisionNumber: entity(state, "preReadRevision").latestRevisionNumber }) });
       const sourceComments = await ctx.input.api.get<Entity[]>(`/api/issues/${ctx.issue()!.id}/comments?order=asc`);
       state.readReply = sourceComments.find(row => row.authorAgentId === ctx.input.fixtures.agent.id && row.body?.includes(readMarker)

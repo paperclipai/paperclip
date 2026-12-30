@@ -1883,10 +1883,10 @@ export function createToolGatewayService(
    * The implicit connector of a legacy plugin tool, when it is installed for
    * this agent: its connection and the catalog entry for this tool.
    */
-  async function legacyPluginToolBinding(companyId: string, agentId: string, toolName: string) {
+  async function legacyPluginToolBinding(companyId: string, agentId: string, toolName: string, database: Db = db) {
     const separator = toolName.indexOf(":");
     if (separator <= 0) return null;
-    const [row] = await db
+    const [row] = await database
       .select({ connectionId: toolConnections.id, applicationId: toolConnections.applicationId, catalogEntryId: toolCatalogEntries.id })
       .from(toolConnections)
       .innerJoin(toolConnectionInstalls, and(
@@ -1934,30 +1934,46 @@ export function createToolGatewayService(
     decisionOptions: Parameters<typeof decideGatewayPolicy>[1] = {},
   ): Promise<ToolAccessDecision> {
     const decision = await decideGatewayPolicy(input, decisionOptions);
+    const restricted = await decideLegacyPluginRestriction(input, decision, decisionOptions);
+    return !restricted || restricted.allowed || restricted.decision === decision.decision ? decision : restricted;
+  }
+
+  async function decideLegacyPluginRestriction(
+    input: ToolAccessDecisionInput,
+    decision: ToolAccessDecision,
+    decisionOptions: Parameters<typeof decideGatewayPolicy>[1],
+    policy?: Parameters<typeof decideGatewayPolicy>[2],
+    database: Db = db,
+  ): Promise<ToolAccessDecision | null> {
     const agentId = input.actor.agentId;
-    if (decision.decision !== "allow" || input.request.providerType !== "paperclip_plugin" || !agentId) return decision;
-    const binding = await legacyPluginToolBinding(input.companyId, agentId, input.request.toolName);
-    if (!binding) return decision;
-    const restricted = await decideGatewayPolicy({
+    if (!decision.allowed && decision.decision !== "require_approval") return null;
+    if (input.request.providerType !== "paperclip_plugin" || !agentId) return null;
+    const binding = await legacyPluginToolBinding(input.companyId, agentId, input.request.toolName, database);
+    if (!binding) return null;
+    return decideGatewayPolicy({
       ...input,
       consumeRateLimit: false,
       request: {
         ...input.request,
         toolName: `legacy-plugin-tool:${binding.catalogEntryId}`,
+        upstreamToolName: `legacy-plugin-tool:${binding.catalogEntryId}`,
         applicationId: binding.applicationId,
         connectionId: binding.connectionId,
         catalogEntryId: binding.catalogEntryId,
       },
-    }, { ...decisionOptions, cache: undefined });
-    return restricted.decision === "allow" ? decision : restricted;
+    }, { ...decisionOptions, cache: undefined, connectionRulesOnly: true }, policy, database);
   }
 
   const policyService = {
     ...basePolicyService,
     decide: decideWithLegacyPluginRules,
     admitInvocation(input: ToolAccessDecisionInput, invocationId: string, claim?: ToolApprovalClaim) {
-      return basePolicyService.admitInvocation(input, invocationId, claim, (policy, admissionInput, transaction) =>
-        decideGatewayPolicy(admissionInput, { admittedInvocationId: invocationId, requiredGatewayAction: "tools/call" }, policy, transaction));
+      return basePolicyService.admitInvocation(input, invocationId, claim, async (policy, admissionInput, transaction) => {
+        const requiredGatewayAction = "tools/call" as const;
+        const admitted = await decideGatewayPolicy(admissionInput, { admittedInvocationId: invocationId, requiredGatewayAction }, policy, transaction);
+        const restricted = await decideLegacyPluginRestriction(admissionInput, admitted, { requiredGatewayAction }, policy, transaction);
+        return restricted && !restricted.allowed && restricted.decision !== "require_approval" ? restricted : admitted;
+      });
     },
   };
 
@@ -4143,6 +4159,7 @@ export function createToolGatewayService(
     const actorType = input.actorType ?? (input.agentId ? "agent" : "system");
     const actorId =
       input.actorId ?? input.agentId ?? input.gatewayId ?? input.companyId;
+    const legacyPluginTool = input.tool.providerType === "paperclip_plugin";
     return {
       companyId: input.companyId,
       actor: {
@@ -4161,10 +4178,10 @@ export function createToolGatewayService(
       },
       request: {
         toolName: input.tool.name,
-        applicationId: input.tool.applicationId ?? null,
+        applicationId: legacyPluginTool ? null : input.tool.applicationId ?? null,
         applicationKey: input.tool.applicationKey ?? null,
-        connectionId: input.tool.connectionId ?? null,
-        catalogEntryId: input.tool.catalogEntryId ?? null,
+        connectionId: legacyPluginTool ? null : input.tool.connectionId ?? null,
+        catalogEntryId: legacyPluginTool ? null : input.tool.catalogEntryId ?? null,
         providerType: input.tool.providerType,
         upstreamToolName: input.tool.upstreamToolName ?? input.tool.name,
         riskLevel: input.tool.risk,
@@ -5051,6 +5068,7 @@ export function createToolGatewayService(
     return db.select({
       id: toolCatalogEntries.id, connectionId: toolCatalogEntries.connectionId, toolName: toolCatalogEntries.toolName,
       versionHash: toolCatalogEntries.versionHash, schemaHash: toolCatalogEntries.schemaHash, transport: toolConnections.transport,
+      applicationId: toolConnections.applicationId, connectionConfig: toolConnections.config,
     }).from(toolCatalogEntries)
       .innerJoin(toolConnections, and(
         eq(toolConnections.companyId, toolCatalogEntries.companyId),
@@ -5060,6 +5078,22 @@ export function createToolGatewayService(
         eq(toolCatalogEntries.entryKind, "tool"), eq(toolCatalogEntries.status, "active"), isNull(toolCatalogEntries.quarantinedAt),
         eq(toolConnections.status, "active"), eq(toolConnections.enabled, true), runInstallFilter(binding),
       ));
+  }
+
+  async function legacyPluginRunTools(
+    binding: RunToolBinding, rows: Awaited<ReturnType<typeof readRunCandidateRows>>,
+  ): Promise<ToolGatewayDescriptor[]> {
+    const byName = new Map(pluginTools().map(tool => [tool.name, tool]));
+    if (!byName.size) return [];
+    const allowed = await legacyPluginToolKeys(binding.companyId, binding.agentId);
+    return rows.flatMap(row => {
+      const pluginKey = pluginConnectionIdentity({ transport: row.transport, config: row.connectionConfig })!.pluginKey;
+      const tool = allowed.has(pluginKey) ? byName.get(`${pluginKey}:${row.toolName}`) : undefined;
+      return tool ? [{
+        ...tool, connectionId: row.connectionId, applicationId: row.applicationId, catalogEntryId: row.id,
+        versionHash: row.versionHash, schemaHash: row.schemaHash,
+      }] : [];
+    });
   }
 
   async function resolveRunCandidates(
@@ -5104,18 +5138,21 @@ export function createToolGatewayService(
     const voiceChannelIds = new Set(
       channels.filter(row => row.transport === "voice").map(row => row.connectionId),
     );
-    const ordinary = rows.filter(row => !channelIds.has(row.connectionId));
+    const legacyRows = rows.filter(row => pluginConnectionIdentity({ transport: row.transport, config: row.connectionConfig })?.legacyTools);
+    const legacyConnectionIds = new Set(legacyRows.map(row => row.connectionId));
+    const ordinary = rows.filter(row => !channelIds.has(row.connectionId) && !legacyConnectionIds.has(row.connectionId));
     const policyCatalog: PreloadedPolicyCatalog = { connections: [], applications: [], catalogEntries: [] };
     const prewarmedDecisionCache = purpose === "discovery" ? createToolAccessDecisionCache() : undefined;
     const allRowConnectionIds = prewarmedDecisionCache ? [...new Set(rows.map(row => row.connectionId))] : [];
     const candidates = await measureToolDiscovery(work => toolDiscoveryScheduler.run(work, signal), async () => {
-      const guestBotPromise = (ordinary.length || channelIds.size)
+      const guestBotPromise = (ordinary.length || channelIds.size || legacyRows.length)
         ? measureRunPhase("connectors.discovery.github", () => githubGuestBotConnectionForSession(db, session))
         : Promise.resolve(null);
-      const [tools, github, slack, microsoftTeams, voice, guestBot] = await Promise.all([
+      const [tools, legacyTools, github, slack, microsoftTeams, voice, guestBot] = await Promise.all([
         ordinary.length
           ? connectionToolsForContext(session, undefined, undefined, ordinary, guestBotPromise, verified.run, policyCatalog)
           : Array<ToolGatewayDescriptor>(),
+        legacyRows.length ? legacyPluginRunTools(binding, legacyRows) : Array<ToolGatewayDescriptor>(),
         chatChannelIds.size ? githubBotToolsForSession(db, session, chatChannelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
         chatChannelIds.size ? slackToolsForSession(db, session, chatChannelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
         chatChannelIds.size ? microsoftTeamsToolsForSession(db, session, chatChannelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
@@ -5144,7 +5181,7 @@ export function createToolGatewayService(
         if (guestBot && (guestBot !== tool.connectionId || tool.providerType !== "paperclip_github_chat")) continue;
         tools.push({ ...tool, versionHash: entry.versionHash, schemaHash: entry.schemaHash });
       }
-      return tools;
+      return guestBot ? tools : [...tools, ...legacyTools];
     });
     const visible = candidates.filter(tool => mode === "standard" || tool.risk === "read");
     if (purpose === "invocation") return visible;
@@ -6952,6 +6989,23 @@ export function createToolGatewayService(
    * and credential for this one call. The run context comes only from the
    * session, never from tool arguments.
    */
+  async function executeLegacyPluginTool(
+    session: ToolGatewaySession,
+    tool: ToolGatewayDescriptor,
+    parameters: unknown,
+    executionTimeoutMs: number,
+  ) {
+    if (!session.agentId || !session.runId) {
+      throw new ToolGatewayHttpError(403, "Plugin tools require an agent run context", "agent_context_required");
+    }
+    return runWithTimeout(
+      pluginToolDispatcher!.executeTool(tool.name, parameters, {
+        agentId: session.agentId, runId: session.runId, companyId: session.companyId, projectId: session.projectId ?? "",
+      }),
+      executionTimeoutMs,
+    );
+  }
+
   async function executePluginConnectionTool(
     session: ToolGatewaySession,
     tool: ToolGatewayDescriptor,
@@ -12924,7 +12978,8 @@ export function createToolGatewayService(
   async function findApprovedTool(session: ToolGatewaySession, invocation: typeof toolInvocations.$inferSelect) {
     const digest = invocation.policyExplanation?.runOperationDigest;
     if (digest === undefined) return findToolForSession(session, invocation.toolName);
-    const { companyId, agentId, runId, issueId, catalogEntryId } = invocation;
+    const { companyId, agentId, runId, issueId } = invocation;
+    const catalogEntryId = invocation.catalogEntryId ?? stringValue(invocation.policyExplanation?.runCatalogEntryId);
     if (!agentId || !runId || !catalogEntryId) {
       throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
     }
@@ -13221,13 +13276,7 @@ export function createToolGatewayService(
               executeBuiltinTool(session, tool, parameters, invocation.id),
               executionTimeoutMs,
             )
-          : (() => {
-              throw new ToolGatewayHttpError(
-                409,
-                "Plugin actions cannot execute outside their originating run",
-                "approved_execution_unsupported",
-              );
-            })();
+          : await executeLegacyPluginTool(session, tool, parameters, executionTimeoutMs);
       const resultValidation = await validateToolContent({
         value: result,
         direction: "result",
@@ -13235,7 +13284,8 @@ export function createToolGatewayService(
         promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocation.id, { approvedAction: true }),
         preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
       });
-      const resultRecord = asRecord(resultValidation.value);
+      const outerRecord = asRecord(resultValidation.value);
+      const resultRecord = tool.providerType === "paperclip_plugin" ? asRecord(outerRecord?.result) : outerRecord;
       if (resultRecord?.error) {
         const githubCode = isGitHubAccessErrorCode(resultRecord.errorCode) ? resultRecord.errorCode : null;
         throw new ToolGatewayHttpError(
@@ -16196,7 +16246,8 @@ export function createToolGatewayService(
         prior.agentId === session.agentId && prior.runId === session.runId && prior.issueId === session.issueId &&
         prior.actorType === decisionInput.actor.actorType && prior.actorId === decisionInput.actor.actorId &&
         prior.gatewayId === null && sessionOpenerFromInvocation(prior) === null &&
-        prior.connectionId === tool.connectionId && prior.catalogEntryId === tool.catalogEntryId &&
+        prior.connectionId === (decisionInput.request.connectionId ?? null) &&
+        prior.catalogEntryId === (decisionInput.request.catalogEntryId ?? null) &&
         prior.policyExplanation?.runOperationDigest === runDigest &&
         prior.toolName === tool.name && (readHash
           ? prior.policyExplanation?.runReadRequestHash === readHash
@@ -16683,6 +16734,7 @@ export function createToolGatewayService(
         }
         if (runDigest) {
           accessDecision.policyExplanation = { ...accessDecision.policyExplanation, runOperationDigest: runDigest,
+            ...(tool.providerType === "paperclip_plugin" && { runCatalogEntryId: tool.catalogEntryId }),
             ...(tool.requiredInstructions && { runGuidanceDigest: hashToolValue(tool.requiredInstructions) }),
           };
         }
@@ -16983,16 +17035,6 @@ export function createToolGatewayService(
       try {
         await assertCurrentGatewayIssuer(session, tool, effectiveParameters, invocationId, !!input.approvedActionRequestId);
         const executionTimeoutMs = timeoutMs(input.timeoutMs, tool);
-        if (
-          tool.providerType === "paperclip_plugin" &&
-          (!session.agentId || !session.runId)
-        ) {
-          throw new ToolGatewayHttpError(
-            403,
-            "Plugin tools require an agent run context",
-            "agent_context_required",
-          );
-        }
         const connectedMcpExecution =
           (tool.providerType === "mcp_remote_http" || tool.providerType === "provider_rest")
             ? await executeRemoteHttpTool(
@@ -17026,19 +17068,7 @@ export function createToolGatewayService(
           : tool.providerType === "paperclip_plugin_connection"
             ? await executePluginConnectionTool(session, tool, effectiveParameters, input.timeoutMs)
           : tool.providerType === "paperclip_plugin"
-            ? await runWithTimeout(
-                pluginToolDispatcher!.executeTool(
-                  tool.name,
-                  effectiveParameters,
-                  {
-                    agentId: session.agentId!,
-                    runId: session.runId!,
-                    companyId: session.companyId,
-                    projectId: session.projectId ?? "",
-                  },
-                ),
-                executionTimeoutMs,
-              )
+            ? await executeLegacyPluginTool(session, tool, effectiveParameters, executionTimeoutMs)
             : await runWithTimeout(
                 executeBuiltinTool(session, tool, effectiveParameters, invocationId),
                 executionTimeoutMs,

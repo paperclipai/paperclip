@@ -262,7 +262,8 @@ function shareProject(): ChatCatalogCase {
         await expect(accessSection).toBeVisible();
       } else {
         // Without an access-settings link the grade fails; still complete the owner step so later phases keep their evidence.
-        await ctx.input.page.getByText("Configuration", { exact: true }).last().click();
+        await ctx.input.page.getByTestId("project-settings-link").click();
+        await expect(accessSection).toBeVisible();
       }
       state.ownerAccessLink = { href: accessHref, opened: !!accessHref };
       await ctx.input.evidence("chat-catalog-owner-project-access-link.json", { ...(state.ownerAccessLink as object), url: ctx.input.page.url() });
