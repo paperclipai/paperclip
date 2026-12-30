@@ -6839,6 +6839,12 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       await deps.cleanupHarnessIssue?.(issueId).catch(() => {});
     };
     const row = await db.transaction(async (tx) => {
+      const [lockedSkill] = await tx
+        .select({ id: companySkills.id })
+        .from(companySkills)
+        .where(and(eq(companySkills.companyId, companyId), eq(companySkills.id, skillId)))
+        .for("update");
+      if (!lockedSkill) throw notFound(input.skillVersionId ? "Skill version not found" : "Skill not found");
       await tx
         .update(companySkillTestRuns)
         .set({
@@ -7297,7 +7303,18 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       const pins = await protectedVersions(database as Db, companyId, { createdAt: skill.createdAt });
       const versions = await database.select({ id: companySkillVersions.id }).from(companySkillVersions).where(and(
         eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.companySkillId, skill.id)));
-      if (pins === null || versions.some(version => pins.has(version.id))) {
+      const [activeTestRun] = await database
+        .select({ id: companySkillTestRuns.id })
+        .from(companySkillTestRuns)
+        .where(and(
+          eq(companySkillTestRuns.companyId, companyId),
+          eq(companySkillTestRuns.skillId, skill.id),
+          inArray(companySkillTestRuns.status, ["queued", "running"]),
+          isNull(companySkillTestRuns.deletedAt),
+          isNull(companySkillTestRuns.supersededAt),
+        ))
+        .limit(1);
+      if (activeTestRun || pins === null || versions.some(version => pins.has(version.id))) {
         throw unprocessable(`Cannot delete skill "${skill.name}" while an active or recovering run may still need it.`,
           { skillId: skill.id, skillKey: skill.key });
       }
@@ -7342,6 +7359,12 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
             if (!unchanged) continue;
           } else {
             await tx.execute(sql`select pg_advisory_xact_lock(${slugKey})`);
+            const [locked] = await tx
+              .select({ id: companySkills.id })
+              .from(companySkills)
+              .where(and(eq(companySkills.companyId, companyId), eq(companySkills.id, before.id)))
+              .for("update");
+            if (!locked) continue;
           }
           const skill = await getById(companyId, before.id, tx);
           if (!skill) continue;

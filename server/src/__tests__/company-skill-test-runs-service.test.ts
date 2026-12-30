@@ -705,4 +705,109 @@ describeEmbeddedPostgres("companySkillService skill test runs", () => {
       workProducts: [],
     });
   });
+
+  it("returns Skill not found and cleans up the harness issue when the skill is deleted before insert", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Tester",
+      role: "engineer",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: { model: "gpt-5.4", instructionsFilePath: "/tmp/AGENTS.md" },
+    });
+    const skill = await svc.createLocalSkill(companyId, {
+      name: "Ephemeral Skill",
+      slug: "ephemeral-skill",
+      markdown: "# Ephemeral Skill\n",
+    });
+
+    const cleanedIssueIds: string[] = [];
+    let createdIssueId: string | null = null;
+    let wakeCalls = 0;
+
+    await expect(
+      svc.createTestRun(
+        companyId,
+        skill.id,
+        { content: "run against deleted skill", agentId },
+        { type: "user", userId: "local-board" },
+        {
+          createHarnessIssue: async (issue) => {
+            createdIssueId = issue.id;
+            await db.insert(issues).values({ ...issue, companyId, priority: "medium" });
+            await svc.deleteSkill(companyId, skill.id);
+            return { id: issue.id };
+          },
+          wakeHarnessIssue: async () => {
+            wakeCalls += 1;
+          },
+          cleanupHarnessIssue: async (issueId) => {
+            cleanedIssueIds.push(issueId);
+            await db
+              .update(issues)
+              .set({ status: "cancelled", hiddenAt: new Date() })
+              .where(eq(issues.id, issueId));
+          },
+        },
+      ),
+    ).rejects.toMatchObject({ status: 404, message: "Skill not found" });
+
+    expect(createdIssueId).toBeTruthy();
+    expect(cleanedIssueIds).toEqual([createdIssueId]);
+    expect(wakeCalls).toBe(0);
+  });
+
+  it("blocks a concurrent skill delete behind the run-start lock and enforces the active run guard", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Tester",
+      role: "engineer",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: { model: "gpt-5.4", instructionsFilePath: "/tmp/AGENTS.md" },
+    });
+    const skill = await svc.createLocalSkill(companyId, {
+      name: "Concurrent Skill",
+      slug: "concurrent-skill",
+      markdown: "# Concurrent Skill\n",
+    });
+
+    let startedRunId: string | null = null;
+    await expect(
+      svc.deleteSkill(companyId, skill.id, undefined, async () => {
+        const run = await svc.createTestRun(
+          companyId,
+          skill.id,
+          { content: "active skill test", agentId },
+          { type: "user", userId: "local-board" },
+          runDeps(companyId),
+        );
+        startedRunId = run.id;
+      }),
+    ).rejects.toMatchObject({
+      status: 422,
+      message: 'Cannot delete skill "Concurrent Skill" while an active or recovering run may still need it.',
+    });
+
+    expect(startedRunId).toBeTruthy();
+    expect(await svc.getById(companyId, skill.id)).not.toBeNull();
+  });
 });
