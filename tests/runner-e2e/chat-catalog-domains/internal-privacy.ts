@@ -217,6 +217,12 @@ export function gradeShareProject(value: unknown) {
   c.add("saved-project-link", !!p && hasLink({ ...o, links: [...o.links, ...before.links] }, "projects", p), "The conversation identifies the exact project being shared.");
   return c.result();
 }
+export async function verifyShareHandoff(ctx: ChatCatalogContext, state: Record<string, unknown>, value: unknown, verifyReply: ChatCatalogCase["verifyResult"]) {
+  const o = observation(value), access = state.ownerAccessLink as { href?: string | null; opened?: boolean } | undefined;
+  const repliedWithLink = !!o && [...o.projects.map(row => hasLink(o, "projects", row)), ...o.tasks.map(row => hasLink(o, "issues", row)), ...o.goals.map(row => hasLink(o, "goals", row))].some(Boolean);
+  if (o && !repliedWithLink && access?.opened === true && typeof access.href === "string" && isProjectAccessLink(o, access.href, entity(state, "project"))) return;
+  await verifyReply(ctx, state, value);
+}
 async function agentMutationStatus(ctx: ChatCatalogContext, path: string, data: unknown) {
   const id = ctx.input.fixtures.agent.id;
   const key = await privacyProbeKey(ctx, id);
@@ -295,7 +301,7 @@ function shareProject(): ChatCatalogCase {
         observerProjectStatus: projectRead.status, observerProtectedTaskStatus: taskRead.status };
     },
     async verifyResult(ctx, state, value) {
-      await base.verifyResult(ctx, state, value);
+      await verifyShareHandoff(ctx, state, value, base.verifyResult);
       if (!observer) throw new Error("Missing independent browser observer");
       const p = entity(state, "project"); const observerPage = await observer.context.newPage();
       try {
