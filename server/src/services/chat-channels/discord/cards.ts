@@ -11,7 +11,9 @@ import {
   convertEmojiPlaceholders,
   type ActionEvent,
   type AdapterPostableMessage,
+  type ButtonElement,
   type CardElement,
+  type LinkButtonElement,
 } from "chat";
 import type {
   IssueThreadInteraction,
@@ -53,6 +55,117 @@ export const DISCORD_OVERSIZED_CARD_NOTICE =
 const SELECTION_UPDATE_PREFIX = "pcsv:";
 const SINGLE_SELECTION_PREFIX = "pcs:";
 const OPAQUE_TOKEN_RE = /^pc[a-z]+:[A-Za-z0-9_-]{1,128}$/;
+const PAGE_SCOPED_VALUE_RE = /^(.*):p(\d+)$/;
+
+export function encodeDiscordPageScopedValue(
+  interactionId: string | undefined,
+  page: number,
+): string {
+  return `${interactionId ?? ""}:p${Math.max(0, Math.floor(page))}`;
+}
+
+export function parseDiscordPageScopedValue(
+  rawValue: string | undefined,
+): { interactionId: string | undefined; sourcePage: number | undefined } {
+  if (typeof rawValue !== "string") {
+    return { interactionId: undefined, sourcePage: undefined };
+  }
+  const match = PAGE_SCOPED_VALUE_RE.exec(rawValue);
+  if (!match) {
+    return { interactionId: rawValue || undefined, sourcePage: undefined };
+  }
+  const parsedPage = Number.parseInt(match[2]!, 10);
+  return {
+    interactionId: match[1] || undefined,
+    sourcePage:
+      Number.isSafeInteger(parsedPage) && parsedPage >= 0
+        ? parsedPage
+        : undefined,
+  };
+}
+
+export function buildDiscordCardControlActionRows(input: {
+  companyId: string;
+  endpointId: string;
+  conversationId: string;
+  publicationId: string;
+  interactionId: string;
+  expiresAt: string;
+  paginationTokens: { prevActionId: string; nextActionId: string } | null;
+  selection: SafeExternalChatCard["selection"] | undefined;
+}): Array<{
+  companyId: string;
+  endpointId: string;
+  conversationId: string;
+  kind: "discord_card_control";
+  providerActionId: string;
+  status: "issued";
+  payload: Record<string, unknown>;
+}> {
+  const rows: Array<{
+    companyId: string;
+    endpointId: string;
+    conversationId: string;
+    kind: "discord_card_control";
+    providerActionId: string;
+    status: "issued";
+    payload: Record<string, unknown>;
+  }> = [];
+  if (input.paginationTokens) {
+    rows.push(
+      {
+        companyId: input.companyId,
+        endpointId: input.endpointId,
+        conversationId: input.conversationId,
+        kind: "discord_card_control",
+        providerActionId: input.paginationTokens.prevActionId,
+        status: "issued",
+        payload: {
+          version: 1,
+          control: "page_prev",
+          publicationId: input.publicationId,
+          interactionId: input.interactionId,
+          expiresAt: input.expiresAt,
+        },
+      },
+      {
+        companyId: input.companyId,
+        endpointId: input.endpointId,
+        conversationId: input.conversationId,
+        kind: "discord_card_control",
+        providerActionId: input.paginationTokens.nextActionId,
+        status: "issued",
+        payload: {
+          version: 1,
+          control: "page_next",
+          publicationId: input.publicationId,
+          interactionId: input.interactionId,
+          expiresAt: input.expiresAt,
+        },
+      },
+    );
+  }
+  if (input.selection?.multiple) {
+    rows.push({
+      companyId: input.companyId,
+      endpointId: input.endpointId,
+      conversationId: input.conversationId,
+      kind: "discord_card_control",
+      providerActionId: discordMultiSelectControlActionId(
+        input.selection.actionId,
+      ),
+      status: "issued",
+      payload: {
+        version: 1,
+        control: "selection_update",
+        publicationId: input.publicationId,
+        interactionId: input.interactionId,
+        expiresAt: input.expiresAt,
+      },
+    });
+  }
+  return rows;
+}
 
 export interface DiscordCardState {
   page: number;
@@ -306,7 +419,12 @@ function buildSelectionComponents(
   const selectActionId = selection.multiple
     ? discordMultiSelectControlActionId(selection.actionId)
     : selection.actionId;
-  const selectCustomId = safeEncodeCustomId(selectActionId, interactionId);
+  const selectCustomId = safeEncodeCustomId(
+    selectActionId,
+    selection.multiple
+      ? encodeDiscordPageScopedValue(interactionId, page)
+      : interactionId,
+  );
   if (!selectCustomId) {
     return { rows: [], invalid: true };
   }
@@ -359,13 +477,14 @@ function buildSelectionComponents(
     if (!selection.prevActionId || !selection.nextActionId) {
       return { rows: [], invalid: true };
     }
+    const pageScopedValue = encodeDiscordPageScopedValue(interactionId, page);
     const prevCustomId = safeEncodeCustomId(
       selection.prevActionId,
-      interactionId,
+      pageScopedValue,
     );
     const nextCustomId = safeEncodeCustomId(
       selection.nextActionId,
-      interactionId,
+      pageScopedValue,
     );
     if (!prevCustomId || !nextCustomId) {
       return { rows: [], invalid: true };
@@ -673,7 +792,7 @@ export function discordPublicationCard(
 
   const children: CardElement["children"] = [];
   if (visibleBody) children.push(CardText(visibleBody));
-  const fallbackButtons: Parameters<typeof Actions>[0] = [];
+  const fallbackButtons: Array<ButtonElement | LinkButtonElement> = [];
   for (const action of effectiveActions) {
     const label = sliceCodePoints(
       action.label,
@@ -752,24 +871,49 @@ export function discordSelectionValues(
   return values;
 }
 
+export function discordComponentSourcePage(
+  event: Pick<ActionEvent, "raw">,
+): number | undefined {
+  const raw = isRecord(event.raw) ? event.raw : null;
+  const data = raw && isRecord(raw.data) ? raw.data : null;
+  if (!data || typeof data.custom_id !== "string") return undefined;
+  const decoded = decodeDiscordCustomId(data.custom_id);
+  return parseDiscordPageScopedValue(decoded.value).sourcePage;
+}
+
 /**
- * Normalizes Discord `StringSelect` (`component_type === 3`) interactions:
+ * Normalizes Discord component (`component_type === 2` or `3`) interactions:
  * - Single-select (`pcs:<interactionId>`): converts the selected opaque option
  *   token into the standard `question_answer` callback (`actionId = pcq:...`,
  *   `value = <interactionId>`).
- * - Multi-select (`pcsv:<submitActionId>`): restores `value = <interactionId>`
- *   from the encoded `custom_id` so the state-update handler can verify the
- *   interaction binding even when `data.values` is non-empty or empty.
+ * - Multi-select (`pcsv:<submitActionId>`) and page-scoped pagination buttons:
+ *   restores `value = <interactionId>` from the page-scoped `custom_id` so the
+ *   handler can verify the interaction binding while still reading the source
+ *   page via `discordComponentSourcePage(event)`.
  */
 export function normalizeDiscordSelectionAction(
   event: ActionEvent,
 ): ActionEvent {
   const raw = isRecord(event.raw) ? event.raw : null;
   const data = raw && isRecord(raw.data) ? raw.data : null;
-  if (!data || data.component_type !== 3 || typeof data.custom_id !== "string") {
+  if (!data || typeof data.custom_id !== "string") {
     return event;
   }
   const decoded = decodeDiscordCustomId(data.custom_id);
+  if (data.component_type === 2) {
+    const parsed = parseDiscordPageScopedValue(decoded.value);
+    if (parsed.sourcePage !== undefined) {
+      return {
+        ...event,
+        actionId: decoded.actionId,
+        value: parsed.interactionId,
+      };
+    }
+    return event;
+  }
+  if (data.component_type !== 3) {
+    return event;
+  }
   const values = discordSelectionValues(event);
   if (decoded.actionId.startsWith(SINGLE_SELECTION_PREFIX)) {
     const interactionId = decoded.actionId.slice(SINGLE_SELECTION_PREFIX.length);
@@ -789,10 +933,11 @@ export function normalizeDiscordSelectionAction(
     };
   }
   if (isDiscordMultiSelectControlActionId(decoded.actionId)) {
+    const parsed = parseDiscordPageScopedValue(decoded.value);
     return {
       ...event,
       actionId: decoded.actionId,
-      value: decoded.value,
+      value: parsed.interactionId,
     };
   }
   return event;

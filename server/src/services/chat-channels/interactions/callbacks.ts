@@ -23,9 +23,8 @@ import {
 import { chatInteractionForm, chatItemVerdicts } from "../../chat-interaction-forms.js";
 import {
   discordMultiSelectControlActionId,
-  discordPublicationCard,
 } from "../discord/cards.js";
-import { createDiscordCardState } from "../discord/card-state.js";
+import { createDiscordInteractions } from "../discord/interactions.js";
 import {
   createDiscordQuestionForms,
   discordQuestionFormValidationError,
@@ -177,7 +176,11 @@ type InteractionCallbacksOptions = {
 export function createChatInteractionCallbacks(db: Db, options: InteractionCallbacksOptions) {
   const { CAPABILITIES, MAX_ERROR_TEXT, actionThreadMatchesConversation, nonDirectDestinationAllowed, sameTeamsThreadIdentity, ensurePrincipal, endpointRecord, runtimeCallbackRecord, runtimeCallbackEndpoint, requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, recordCurrentMicrosoftTeamsRoute, lockTelegramCallbackNoticeAuthority, stageProviderEffect, scheduleProviderEffect, invalidateRuntime, redactError, persistence, questionResponses, scheduleMessageProcessing, processPendingPublications } = options;
   const { handleDiscordFormCorrection, acceptDiscordQuestionForm } = createDiscordQuestionForms(db, { requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, persistence });
-  const discordCardState = createDiscordCardState(persistence);
+  const discordInteractions = createDiscordInteractions(db, {
+    statePersistence: persistence,
+    requireCurrentExternalActionAuthorization,
+    isExternalActionAuthorizationChange,
+  });
   const { reconcileTerminalConfirmationActions, handleChatConfirmation, registerTerminalConfirmationWork } = createChatConfirmationActions(db, {
     heartbeat: options.heartbeat, requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, scheduleMessageProcessing, processPendingPublications,
     sendTelegramCallbackAlert: options.telegramInteractions?.sendTelegramCallbackAlert,
@@ -1065,74 +1068,20 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
       event.provider === "discord" &&
       actionBinding.kind === "discord_card_control"
     ) {
-      const controlPayload = actionBinding.payload;
-      const controlExpiresAt =
-        typeof controlPayload.expiresAt === "string"
-          ? Date.parse(controlPayload.expiresAt)
-          : Number.NaN;
-      if (
-        actionBinding.status !== "issued" ||
-        !Number.isFinite(controlExpiresAt) ||
-        controlExpiresAt <= Date.now() ||
-        controlPayload.version !== 1 ||
-        controlPayload.publicationId !== issued.publication.id ||
-        controlPayload.interactionId !== interaction.id ||
-        (interaction.addresseeUserId &&
-          interaction.addresseeUserId !== principal.userId)
-      ) {
-        return deny(safelyKnown);
-      }
-      try {
-        await db.transaction(async (tx) => {
-          await requireCurrentExternalActionAuthorization(tx, {
-            conversationId: conversation.id,
-            endpointId: record.endpoint.id,
-            expectedUserId: principal.userId!,
-            principalId: principal.principal.id,
-            runtimeContext,
-          });
-        });
-      } catch (error) {
-        if (isExternalActionAuthorizationChange(error)) {
-          return deny(safelyKnown);
-        }
-        throw error;
-      }
-      let nextState;
-      if (
-        controlPayload.control === "page_prev" ||
-        controlPayload.control === "page_next"
-      ) {
-        nextState = await discordCardState.applyPageTurn({
-          companyId: record.endpoint.companyId,
-          endpointId: record.endpoint.id,
-          publicationId: issued.publication.id,
-          payload,
-          direction: controlPayload.control === "page_next" ? "next" : "prev",
-        });
-      } else if (controlPayload.control === "selection_update") {
-        if (!Array.isArray(event.selectionValues)) {
-          return deny(safelyKnown);
-        }
-        nextState = await discordCardState.applyPageSelectionUpdate({
-          companyId: record.endpoint.companyId,
-          endpointId: record.endpoint.id,
-          publicationId: issued.publication.id,
-          payload,
-          pageSelectedTokens: event.selectionValues,
-        });
-      } else {
-        return deny(safelyKnown);
-      }
-      const updatedCard = discordPublicationCard(payload, nextState);
-      if (updatedCard && sourceMessageId) {
-        await event.event.thread?.adapter.editMessage(
-          event.event.threadId,
-          sourceMessageId,
-          { card: updatedCard, fallbackText: payload.text },
-        );
-      }
-      return;
+      return discordInteractions.handleDiscordCardControl({
+        record,
+        event,
+        runtimeContext,
+        actionBinding,
+        conversation,
+        principal: { ...principal, userId: principal.userId },
+        publication: issued.publication,
+        payload,
+        interaction,
+        sourceMessageId,
+        deny,
+        safelyKnown,
+      });
     }
     if (
       event.provider === "telegram" &&
@@ -1158,7 +1107,8 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
       payload.card?.selection?.multiple &&
       payload.card.selection.actionId === sourceActionId
     ) {
-      const selectionValues = await discordCardState.resolveSelectionValues({
+      const selectionValues =
+        await discordInteractions.cardState.resolveSelectionValues({
         companyId: record.endpoint.companyId,
         endpointId: record.endpoint.id,
         publicationId: issued.publication.id,

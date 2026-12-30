@@ -263,7 +263,7 @@ describe("discord/cards", () => {
     expect(select.custom_id).toBe(
       encodeDiscordCustomId(
         discordMultiSelectControlActionId(submitId),
-        interactionId,
+        `${interactionId}:p0`,
       ),
     );
     expect(select.options[0]!.default).toBe(true);
@@ -527,17 +527,19 @@ describe("discord/cards", () => {
       publicationId: "p1",
       payload,
       pageSelectedTokens: [options30[0]!.actionId, options30[1]!.actionId],
+      sourcePage: 0,
     });
 
     // Turn to page 1 and select option 26
-    const page1State = await state.applyPageTurn({
+    const page1Mutation = await state.applyPageTurn({
       companyId: "c1",
       endpointId: "e1",
       publicationId: "p1",
       payload,
       direction: "next",
+      sourcePage: 0,
     });
-    expect(page1State.page).toBe(1);
+    expect(page1Mutation.state.page).toBe(1);
 
     await state.applyPageSelectionUpdate({
       companyId: "c1",
@@ -545,6 +547,7 @@ describe("discord/cards", () => {
       publicationId: "p1",
       payload,
       pageSelectedTokens: [options30[25]!.actionId],
+      sourcePage: 1,
     });
 
     expect(
@@ -559,5 +562,46 @@ describe("discord/cards", () => {
       options30[1]!.actionId,
       options30[25]!.actionId,
     ]);
+
+    // A delayed empty selection from page 0 arriving while viewing page 1
+    // clears only page 0 choices and preserves both page 1 and page 1 choices.
+    const delayedEmptyPage0 = await state.applyPageSelectionUpdate({
+      companyId: "c1",
+      endpointId: "e1",
+      publicationId: "p1",
+      payload,
+      pageSelectedTokens: [],
+      sourcePage: 0,
+    });
+    expect(delayedEmptyPage0.state.page).toBe(1);
+    expect(
+      await state.resolveSelectionValues({
+        companyId: "c1",
+        endpointId: "e1",
+        publicationId: "p1",
+        payload,
+      }),
+    ).toEqual([options30[25]!.actionId]);
+
+    // Rolling back a failed page turn restores the prior page so a retry
+    // does not skip ahead.
+    const failedPrev = await state.applyPageTurn({
+      companyId: "c1",
+      endpointId: "e1",
+      publicationId: "p1",
+      payload,
+      direction: "prev",
+      sourcePage: 1,
+    });
+    expect(failedPrev.state.page).toBe(0);
+    const rolledBack = await state.rollbackState({
+      companyId: "c1",
+      endpointId: "e1",
+      publicationId: "p1",
+      writtenVersion: failedPrev.version,
+      previousState: failedPrev.previousState,
+    });
+    expect(rolledBack).toBe(true);
+    expect((await state.loadState("c1", "e1", "p1"))?.page).toBe(1);
   });
 });
