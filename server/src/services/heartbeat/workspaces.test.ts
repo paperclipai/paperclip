@@ -187,6 +187,21 @@ describe("heartbeat workspace module", () => {
     expect(await fs.stat(savedCwd).catch(() => null)).toBeNull();
   });
 
+  it("does not replace a saved relative folder that it cannot read", async () => {
+    const savedCwd = "acorn-field-notes";
+    const stat = fs.stat.bind(fs);
+    const denied = vi.spyOn(fs, "stat").mockImplementation(((target: string, ...rest: []) => target === savedCwd
+      ? Promise.reject(Object.assign(new Error("permission denied"), { code: "EACCES" })) : stat(target, ...rest)) as typeof fs.stat);
+    try {
+      const database = databaseWithResults([workspace("selected", "project-one", savedCwd)]);
+      const result = await createHeartbeatWorkspaceResolver(database.db).resolveWorkspaceForRun(
+        agent(), { projectId: "project-one" }, null,
+      ).catch((error: unknown) => error);
+      expect(result).not.toHaveProperty("unusedSavedFolder");
+      expect(result).not.toHaveProperty("cwd", resolveManagedProjectWorkspaceDir({ companyId: "company-one", projectId: "project-one" }));
+    } finally { denied.mockRestore(); }
+  });
+
   it("keeps using a saved relative folder that already works", async () => {
     const savedCwd = path.relative(process.cwd(), await fs.mkdtemp(path.join(testRoot, "existing-")));
     expect(path.isAbsolute(savedCwd)).toBe(false);

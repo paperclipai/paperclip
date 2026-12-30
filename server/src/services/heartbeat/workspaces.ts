@@ -595,9 +595,11 @@ export async function prepareProjectRepositoryWorkspaces(input: {
   return results;
 }
 
-async function namesLocatableFolder(folder: string): Promise<boolean> {
-  return path.isAbsolute(folder)
-    || await fs.stat(folder).then((entry) => entry.isDirectory(), () => false);
+export async function namesLocatableFolder(folder: string): Promise<boolean> {
+  return path.isAbsolute(folder) || await fs.stat(folder).then(
+    (entry) => entry.isDirectory(),
+    (error: NodeJS.ErrnoException) => error.code !== "ENOENT" && error.code !== "ENOTDIR",
+  );
 }
 
 /**

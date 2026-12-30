@@ -742,6 +742,7 @@ async function prepareHeartbeatWorkspaceLocked(
             workspaceHints: [], warnings: remoteSourceState.value.warnings ?? [], baseCwdFallback: false,
             materializationFailures: [], additionalWorkspaces: [],
             referencedProjectFailures: remoteSourceState.value.referencedProjectFailures ?? [],
+            ...(sourceState.unusedSavedFolder ? { unusedSavedFolder: sourceState.unusedSavedFolder } : {}),
           };
         }
       }
