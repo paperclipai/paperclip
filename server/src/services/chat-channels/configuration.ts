@@ -1134,36 +1134,5 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       },
     };
   }
-  async function refreshDiscordChannels(
-    endpointId: string,
-    managementContext?: ConnectionManagementContext,
-  ) {
-    await managementContext?.reauthorize();
-    const initial = await endpointRecord(endpointId);
-    if (!initial || initial.endpoint.provider !== "discord") {
-      throw notFound("Discord bot not found");
-    }
-    await withCredentialMutationLease(initial.endpoint, async (credentialLease) => {
-      const record = await endpointRecord(endpointId);
-      if (!record || record.endpoint.provider !== "discord") {
-        throw notFound("Discord bot not found");
-      }
-      if (["archived", "revoked"].includes(record.endpoint.status)) {
-        throw conflict("Reconnect this Discord bot before refreshing channels");
-      }
-      const credentials = await resolveCredentials(record.endpoint);
-      const prepared = await prepareProviderInventory(record.endpoint, credentials);
-      await managementContext?.reauthorize();
-      await credentialLease.assertOwned();
-      if (prepared.inventory) {
-        await reconcileProviderResourceRows(
-          record.endpoint,
-          prepared.inventory,
-          credentialLease,
-        );
-      }
-    });
-  }
-
-  return { configure, configureWithCredentialLease, refreshDiscordChannels, runtimeConfig };
+  return { configure, configureWithCredentialLease, runtimeConfig };
 }

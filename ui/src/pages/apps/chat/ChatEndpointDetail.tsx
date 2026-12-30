@@ -85,6 +85,7 @@ import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useToast } from "@/context/ToastContext";
 import { formatDateTime } from "@/lib/utils";
+import { chatEndpointResourcesQuery } from "@/lib/chat-endpoint-setup-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { Link, Navigate, useLocation, useNavigate, useParams } from "@/lib/router";
@@ -561,17 +562,16 @@ function Settings({
 }) {
   const queryClient = useQueryClient();
   const { pushToast } = useToast();
-  const resourcesQuery = useQuery({
-    queryKey: queryKeys.chatEndpoints.resources(endpointId),
-    queryFn: () => chatEndpointsApi.listResources(endpointId),
-    enabled: endpoint.provider !== "speko",
-    ...(endpoint.provider === "slack" ||
-    endpoint.provider === "telegram" ||
-    endpoint.provider === "microsoft-teams" ||
-    endpoint.provider === "discord"
-      ? liveChatQueryOptions
-      : {}),
-  });
+  const resourcesQuery = useQuery(
+    chatEndpointResourcesQuery(endpointId, {
+      enabled: endpoint.provider !== "speko",
+      live:
+        endpoint.provider === "slack" ||
+        endpoint.provider === "telegram" ||
+        endpoint.provider === "microsoft-teams" ||
+        endpoint.provider === "discord",
+    }),
+  );
   const resourcesView = useQueryView(resourcesQuery);
   const saveResources = useMutation({
     mutationFn: (resource: Pick<ChatEndpointResource, "id" | "enabled">) =>
@@ -728,7 +728,7 @@ function Settings({
               updateEndpoint.mutate({ allowDirectMessages })
             }
           />
-          {endpoint.provider === "slack" && (
+          {(endpoint.provider === "slack" || endpoint.provider === "discord") && (
             <SettingToggle
               label="Require at-mention in channels"
               detail="In channels, require an @mention to start a conversation with this bot. Replies in existing threads and direct messages do not require an @mention. Direct messages must be allowed above."

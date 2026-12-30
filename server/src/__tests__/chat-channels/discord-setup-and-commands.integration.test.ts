@@ -2974,7 +2974,7 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
 
       // Refreshing Discord channels re-queries Discord and discovers newly accessible channels (disabled by default).
       includeSecondChannel = true;
-      const refreshedResources = await service.refreshDiscordChannels(created.id);
+      const refreshedResources = await service.refreshDiscordChannels(created.id, "owner-user");
       const newlyDiscovered = refreshedResources.find(
         (r) => r.providerResourceId === "333333333333333334",
       );
@@ -2983,6 +2983,15 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
         enabled: false,
         availability: "available",
       });
+
+      // requireAtMention can be toggled for Discord endpoints.
+      const relaxedMention = await service.update(
+        created.id,
+        { requireAtMention: false },
+        "owner-user",
+      );
+      expect(relaxedMention.requireAtMention).toBe(false);
+      await service.update(created.id, { requireAtMention: true }, "owner-user");
 
       // Render 512x512 PNG avatar for download.
       const rendered = await service.renderDiscordAvatarForEndpoint(created.id);

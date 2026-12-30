@@ -641,6 +641,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
       res.json(
         await service.refreshDiscordChannels(
           endpointId(req),
+          actorUserId(req),
           connectionRequestContext(req),
         ),
       );

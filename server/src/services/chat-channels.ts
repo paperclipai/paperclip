@@ -145,6 +145,7 @@ import type { EndpointRow, DbTransaction, DbOrTransaction, RuntimeContext, Lifec
 import { createChatFailedRunRetry } from "./chat-channels/failed-run-retry.js";
 import { createChatPublicationReplacement } from "./chat-channels/publication-replacement.js";
 import { createChatIdentityLinks } from "./chat-channels/identity-links.js";
+import { refreshDiscordChannels as refreshDiscordEndpointChannels } from "./chat-channels/discord/identity-links.js";
 import { createChatResourceReconciliation } from "./chat-channels/resource-reconciliation.js";
 
 import { scheduleSlackLifecycleResourceHydration } from "./chat-channels/slack/resources.js";
@@ -4013,7 +4014,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     if (!record) throw new Error("Slack enrollment endpoint is absent");
     await withCredentialMutationLease(record.endpoint, lease => slackCloudEnrollment(endpointId, undefined, lease));
   });
-  const { configure, configureWithCredentialLease, refreshDiscordChannels: refreshDiscordChannelsInventory, runtimeConfig } = createChatConfiguration(db, {
+  const { configure, configureWithCredentialLease, runtimeConfig } = createChatConfiguration(db, {
     stageConfigurationEffects: async (tx, endpointId, actorUserId) => {
       const workerManager = getRegisteredPluginWorkerManager(db);
       await stageSlackCloudEnrollmentIntent(tx, endpointId, actorUserId, { workerManager });
@@ -4265,10 +4266,25 @@ return {
     },
     finishSlackSetup: (endpointId: string, userId: string, managementContext?: ConnectionManagementContext) => test(endpointId, { optionalSlackTestForUser: userId }, managementContext),
     buildMicrosoftTeamsAppPackage: microsoftTeamsAppPackage.buildMicrosoftTeamsAppPackage,
-    refreshDiscordChannels: async (endpointId: string, managementContext?: ConnectionManagementContext) => {
-      await refreshDiscordChannelsInventory(endpointId, managementContext);
-      return listResources(endpointId);
-    },
+    refreshDiscordChannels: (
+      endpointId: string,
+      actorUserId?: string | null,
+      managementContext?: ConnectionManagementContext,
+    ) =>
+      refreshDiscordEndpointChannels(
+        db,
+        {
+          endpointRecord,
+          withCredentialMutationLease,
+          resolveCredentials,
+          prepareProviderInventory,
+          reconcileProviderResourceRows,
+          listResources,
+        },
+        endpointId,
+        actorUserId,
+        managementContext,
+      ),
     renderDiscordAvatarForEndpoint: discordAvatarService.renderDiscordAvatarForEndpoint,
     syncDiscordBotAvatar: discordAvatarService.syncDiscordBotAvatar,
     setupTestStatus,

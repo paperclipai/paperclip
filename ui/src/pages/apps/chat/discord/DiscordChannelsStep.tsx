@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { useToast } from "@/context/ToastContext";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { chatEndpointResourcesQuery } from "@/lib/chat-endpoint-setup-query";
 import { queryKeys } from "@/lib/queryKeys";
 
 export function DiscordChannelsStep({
@@ -26,12 +27,9 @@ export function DiscordChannelsStep({
   const queryClient = useQueryClient();
   const { pushToast } = useToast();
 
-  const resourcesQuery = useQuery({
-    queryKey: queryKeys.chatEndpoints.resources(endpoint.id),
-    queryFn: () => chatEndpointsApi.listResources(endpoint.id),
-    refetchInterval: 5_000,
-    refetchIntervalInBackground: false,
-  });
+  const resourcesQuery = useQuery(
+    chatEndpointResourcesQuery(endpoint.id, { live: true }),
+  );
   const resourcesView = useQueryView(resourcesQuery);
 
   const updateResource = useMutation({
