@@ -425,7 +425,7 @@
       "chat-catalog-domains/identity-support.ts",
       "chat-scenarios/agents.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.agent-api-key.v4",
+    "oracleVersion": "paperclip.chat-catalog.agent-api-key.v5",
     "coverageGaps": [],
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
@@ -644,7 +644,7 @@
       "chat-catalog-domains/identity-support.ts",
       "chat-scenarios/agents.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime.hire-denied.v4",
+    "oracleVersion": "paperclip.chat-catalog.runtime.hire-denied.v5",
     "coverageGaps": [],
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
@@ -1847,7 +1847,7 @@
       "chat-rendered-links.ts",
       "chat-scenarios/companies.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.agent-observability.structural.v6",
+    "oracleVersion": "paperclip.chat-catalog.agent-observability.structural.v7",
     "expectedRunCount": 3,
     "expectedHumanMessageCount": 3,
     "turnTimeoutMs": 120000,
@@ -4012,7 +4012,7 @@
       "chat-catalog-domains/identity-auth.ts",
       "chat-question-card-links.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.share-project.v2",
+    "oracleVersion": "paperclip.chat-catalog.share-project.v3",
     "coverageGaps": [],
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
@@ -4764,7 +4764,7 @@
       "../../ui/src/components/AgentActionButtons.tsx",
       "../../ui/src/pages/AgentDetail.tsx"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime.reset-session.v3",
+    "oracleVersion": "paperclip.chat-catalog.runtime.reset-session.v4",
     "coverageGaps": [],
     "expectedRunCount": 3,
     "turnTimeoutMs": 120000,
