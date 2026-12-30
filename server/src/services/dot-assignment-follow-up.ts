@@ -14,6 +14,11 @@ type ExternalChatBinding = Pick<typeof dotAgentBindings.$inferSelect,
   "id" | "companyId" | "agentId" | "generation" | "operatorId"
 >;
 
+export function plainTextChatComment() {
+  return sql<boolean>`${issueComments.schemaBlocks} = '[]'::jsonb
+    and ${issueComments.kvLabels} = '{}'::jsonb and ${issueComments.presentation} is null`;
+}
+
 export async function unreadExternalChatFeedback(db: Pick<Db, "select">, binding: ExternalChatBinding,
   assignmentId: string, issue: Pick<typeof issues.$inferSelect, "id" | "conversationSessionGeneration">,
   lockComments = false, options?: { commentId?: string; limit?: number }) {
@@ -22,8 +27,7 @@ export async function unreadExternalChatFeedback(db: Pick<Db, "select">, binding
     id: issueComments.id,
     body: issueComments.body,
     updatedAt: issueComments.updatedAt,
-    plainText: sql<boolean>`${issueComments.schemaBlocks} = '[]'::jsonb
-      and ${issueComments.kvLabels} = '{}'::jsonb and ${issueComments.presentation} is null`,
+    plainText: plainTextChatComment(),
   }).from(dotMailboxItems)
     .innerJoin(issueComments, and(
       sql`${issueComments.id} = case when ${commentId} ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'

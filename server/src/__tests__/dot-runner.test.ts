@@ -372,13 +372,19 @@ describe("durable Dot Runner integration", () => {
       companyId: f.company.id, issueId: chat!.id, authorType: "user", authorUserId: f.userId,
       body: "Can you summarize the handoff?",
     }).returning();
+    const context = {
+      conversationMode: true, conversationSessionGeneration: chat!.conversationSessionGeneration, source: "issue.comment",
+      wakeCommentId: message!.id, wakeCommentIds: [message!.id],
+      paperclipWake: { commentIds: [message!.id], latestCommentId: message!.id, fallbackFetchNeeded: false, truncated: false },
+    };
     await db.update(heartbeatRuns).set({
       status: "running", invocationSource: "on_demand", runtimeMode: "native", nativeIssueId: chat!.id,
-      nativeSessionId: assignment.normalizedSessionId, contextSnapshot: {
-        conversationMode: true, conversationSessionGeneration: chat!.conversationSessionGeneration,
-        wakeCommentId: message!.id, wakeCommentIds: [message!.id],
-      },
+      nativeSessionId: assignment.normalizedSessionId, driverKind: `${provider}_mcp`, contextSnapshot: context,
     }).where(eq(heartbeatRuns.id, run.id));
+    const core = ["get_task_context", "get_task_history", "paperclip_block", "paperclip_finish", "report_progress"]
+      .map(operationId => ({ operationId, inputSchema: { type: "object" } }));
+    const tools = [...core, { operationId: "call_api" }, { operationId: "save_api_response" }];
+    await db.update(dotRunnerAssignments).set({ projection: { tools } }).where(eq(dotRunnerAssignments.id, assignment.id));
     await db.insert(nativeRunFinalizations).values({
       runId: run.id, companyId: f.company.id, issueId: chat!.id, phase: "observed",
       controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000),
@@ -395,10 +401,24 @@ describe("durable Dot Runner integration", () => {
         expect(direct.assignmentInstructions).toContain("Do not post a separate reply");
       } else {
         expect(direct.assignmentInstructions).not.toMatch(/read_current_wake_comments|get_task_history/);
+        expect(direct).toMatchObject({ tools: core, deferredToolIds: ["call_api", "save_api_response"] });
+        for (const extra of [{ fallbackFetchNeeded: true }, { recovery: { attemptCount: 1 } }, { commentIds: [randomUUID()] }]) {
+          await db.update(heartbeatRuns).set({ contextSnapshot: { ...context, paperclipWake: { ...context.paperclipWake, ...extra } } })
+            .where(eq(heartbeatRuns.id, run.id));
+          expect((await read()).tools).toEqual(tools);
+        }
+        await db.update(heartbeatRuns).set({ contextSnapshot: context }).where(eq(heartbeatRuns.id, run.id));
+        await db.update(issues).set({ reviewPolicy: "human_only" }).where(eq(issues.id, chat!.id));
+        expect((await read()).tools).toEqual(tools);
+        await db.update(issues).set({ reviewPolicy: chat!.reviewPolicy }).where(eq(issues.id, chat!.id));
+        await db.update(issueComments).set({ kvLabels: { mode: "structured" } }).where(eq(issueComments.id, message!.id));
+        expect((await read()).tools).toEqual(tools);
+        await db.update(issueComments).set({ kvLabels: {} }).where(eq(issueComments.id, message!.id));
       }
       await db.update(issueComments).set({ authorUserId: randomUUID() }).where(eq(issueComments.id, message!.id));
       const otherSender = await read();
       expect(otherSender).not.toHaveProperty("directChatReply");
+      expect(otherSender.tools).toEqual(tools);
       expect(otherSender.assignmentInstructions).not.toMatch(/read_current_wake_comments|get_task_history/);
       await db.update(issueComments).set({ authorUserId: f.userId, deletedAt: new Date() }).where(eq(issueComments.id, message!.id));
       expect(await read()).not.toHaveProperty("directChatReply");
@@ -2320,7 +2340,20 @@ describe("durable Dot Runner integration", () => {
         expect(await status(id)).toMatchObject(expected);
       }, { timeout: 8_000 });
       try {
-        if (scenario === "one call") {
+        const offered = scenario === "one call" ? await call.send("paperclip_dot_read", { assignmentId }) : undefined;
+        if (offered) {
+          expect(JSON.parse(offered.body.result.content[0].text)).toEqual(offered.body.result.structuredContent);
+          expect(offered.body.result.structuredContent.result).toEqual(work);
+          expect(work.deferredToolIds).toEqual(expect.arrayContaining(["write_document", "list_agents"]));
+          expect(work.toolUsageInstructions).toContain("paperclip_dot_read");
+          expect(work.toolUsageInstructions).toContain("same assignmentId");
+          expect(work.tools.map((tool: { operationId: string }) => tool.operationId).sort()).toEqual([
+            "paperclip_finish", "paperclip_block", "report_progress", "get_task_context", "get_task_history",
+            "request_human_input", "list_assigned_skills", "read_assigned_skill", "read_current_wake_comments",
+            "get_identity", "read_tool_result", "get_approval", "get_approval_context", "list_approvals",
+            "read_agent_instructions", "load_skill", "search_skills",
+          ].sort());
+          expect(JSON.stringify(f.received)).not.toMatch(/deferredToolIds|paperclip_finish|inputSchema/);
           expect((await call.send("paperclip_dot_finish", input("Eleven."))).body.result).toMatchObject({ isError: true });
           expect(await outcomes()).toEqual([]);
         }
@@ -2328,23 +2361,41 @@ describe("durable Dot Runner integration", () => {
         const accepted = await call("paperclip_dot_accept", { assignmentId, requestId: acceptRequestId });
         if (accepted.status !== "accepted") await receipt(acceptRequestId, { status: "accepted" });
         if (scenario === "managed task") {
+          expect(work.tools).toEqual(assignment.projection.tools);
+          expect(work).not.toHaveProperty("deferredToolIds");
           expect(work.instructions).toBe(assignment.projection.instructions);
           expect(work.completionInstructions).toContain("Use paperclip_dot_tool");
           expect(work.completionInstructions).not.toContain("reportRequestId");
         }
-        if (scenario === "one call") {
-          const { instructions, ...context } = assignment.projection;
+        if (offered) {
+          const { instructions, tools, ...context } = assignment.projection;
+          const catalog = tools as Array<{ operationId: string }>;
+          const deferred = new Set(work.deferredToolIds);
+          expect(work.tools).toEqual(catalog.filter(tool => !deferred.has(tool.operationId)));
+          expect(work.deferredToolIds).toEqual(catalog.filter(tool => deferred.has(tool.operationId)).map(tool => tool.operationId));
           const legacy = "Invoke paperclip_finish or paperclip_block, then submit the same structured result with paperclip_dot_finish.";
           expect(instructions).toContain(legacy);
           expect(work).toMatchObject(context);
           expect(work.instructions).toBe(String(instructions).replace(legacy, "Follow this assignment's completionInstructions."));
           expect(work.completionInstructions).toContain("after explicit acceptance use one paperclip_dot_finish call");
           expect(work.completionInstructions).toContain("clients without report support");
-          const read = (await call.send("paperclip_dot_read", { assignmentId })).body.result;
+          const full = await call.send("paperclip_dot_read", { assignmentId });
+          const read = full.body.result;
           expect(JSON.parse(read.content[0].text)).toEqual(read.structuredContent);
           expect(read.structuredContent.result).toMatchObject({
             status: "accepted", instructions: work.instructions, completionInstructions: work.completionInstructions,
           });
+          expect(read.structuredContent.result.tools).toEqual(catalog);
+          expect(read.structuredContent.result).not.toHaveProperty("deferredToolIds");
+          const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+          expect(bytes(work.tools)).toBeLessThan(bytes(catalog) * 0.5);
+          expect(bytes(work)).toBeLessThan(bytes(read.structuredContent.result) * 0.65);
+          expect(Buffer.byteLength(offered.text)).toBeLessThan(Buffer.byteLength(full.text) * 0.65);
+          const lookupId = randomUUID();
+          const lookup = await call("paperclip_dot_tool", { assignmentId, requestId: lookupId, name: "list_agents", arguments: {} });
+          const completed = { status: "completed", isError: false };
+          if (lookup.status === "pending") await receipt(lookupId, completed);
+          else expect(lookup).toMatchObject(completed);
           const withFile = input("Eleven.");
           const response = await call.send("paperclip_dot_finish", {
             ...withFile, report: { ...withFile.report, arguments: { ...withFile.report.arguments, evidence: [{ path: "report.pdf" }] } },

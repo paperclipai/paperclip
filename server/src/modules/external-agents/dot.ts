@@ -30,7 +30,6 @@ import {
   grokShortReplyArguments,
   maybeIncludeGrokIntakeOffer,
   maybeIncludeGrokWakeOffer,
-  previewGrokDirectChatTools,
   reconstructGrokShortReply,
 } from "./grok-wake-offer.js";
 import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled, grokGrantAccessIsCurrent, requireGrokRefreshScope } from "../../services/external-bot-authority.js";
@@ -68,8 +67,8 @@ import { logActivity, publishActivity, type ActivityPublication } from "../../se
 import { authorizationService } from "../../services/authorization.js";
 import { canConfigureAgentConnection, requestAgentLifecycleRecheckInTransaction } from "../agent-lifecycle/index.js";
 import { issueService } from "../../services/issues.js";
-import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage, isOperatorChatTurn } from "./direct-chat.js";
-import { directChatReplyReportSchema, matchesDirectChatReplyContract } from "./direct-chat-reply.js";
+import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage, isOperatorChatTurn, readDirectOperatorChatMessage } from "./direct-chat.js";
+import { DIRECT_CHAT_TOOLS, directChatReplyReportSchema, matchesDirectChatReplyContract, previewDirectChatTools } from "./direct-chat-reply.js";
 import { READ_CURRENT_WAKE_COMMENTS_TOOL_NAME } from "../../services/native-runtime/current-wake-comments.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
 import { resolveNativeCompletionPolicy } from "../../services/native-runtime/completion-contracts.js";
@@ -136,6 +135,24 @@ const DOT_INLINE_FINISH_INSTRUCTIONS =
 const DOT_LEGACY_FINISH_INSTRUCTIONS =
   "For other work or clients without report support, call paperclip_finish or paperclip_block through paperclip_dot_tool, then pass the exact accepted report as result to paperclip_dot_finish.";
 const DOT_COMPLETION_POINTER = "Follow this assignment's completionInstructions.";
+const DOT_CHAT_OFFER_TOOLS = new Set([
+  ...DIRECT_CHAT_TOOLS, READ_CURRENT_WAKE_COMMENTS_TOOL_NAME, "get_identity", "read_tool_result",
+  "request_human_input", "get_approval", "get_approval_context", "list_approvals",
+  "list_assigned_skills", "read_assigned_skill", "load_skill", "search_skills", "read_agent_instructions",
+]);
+const DOT_DEFERRED_TOOL_INSTRUCTIONS =
+  "Accept explicitly with paperclip_dot_accept before using tools. For a self-contained reply, use the supplied schemas and follow completionInstructions without reading again. " +
+  "For any operation in deferredToolIds, after acceptance call paperclip_dot_read once with the same assignmentId to load the full catalog before using it. Do not accept again.";
+
+function previewDotChatTools(tools: unknown, wake: Record<string, unknown> | undefined, messageId: string) {
+  if (wake?.fallbackFetchNeeded !== false || wake.truncated !== false || wake.externalChatProvider || wake.recovery ||
+    wake.interactionId || wake.dispositionRepair || wake.livenessContinuation ||
+    !Array.isArray(wake.commentIds) || wake.commentIds.length !== 1 ||
+    wake.commentIds[0] !== messageId || wake.latestCommentId !== messageId) return;
+  if (!Array.isArray(tools) || !tools.every(tool => typeof tool?.operationId === "string" && tool.operationId.trim() &&
+    (!DOT_CHAT_OFFER_TOOLS.has(tool.operationId) || tool.inputSchema))) return;
+  return previewDirectChatTools(tools, DOT_CHAT_OFFER_TOOLS);
+}
 
 function inlineDotInstructions(instructions: unknown) {
   const runnerFooter = (finish: string) =>
@@ -731,10 +748,16 @@ function createBroker(db: Db) {
       const fromBotConversation = grok
         ? isGrokProactiveRequest(run?.contextSnapshot, binding)
         : issue?.originId?.startsWith(dotIntakeOriginPrefix(binding)) === true;
-      const directChatReply = !fromBotConversation && await isDirectOperatorChatMessage(db, binding, issue, run);
+      const dotOffer = !fromBotConversation && binding.providerKind === "openai_dot" && assignment.status === "offered";
+      const message = dotOffer ? await readDirectOperatorChatMessage(db, binding, issue, run) : undefined;
+      const directChatReply = dotOffer ? Boolean(message) : !fromBotConversation && await isDirectOperatorChatMessage(db, binding, issue, run);
       const inlineDotReply = binding.providerKind === "openai_dot" && directChatReply && isStandardLowRiskAssignment(issue, run);
-      const wake = run?.contextSnapshot?.paperclipWake as { externalChatProvider?: string; fallbackFetchNeeded?: boolean } | undefined;
+      const wake = run?.contextSnapshot?.paperclipWake as Record<string, unknown> | undefined;
       const tools = assignment.projection.tools;
+      const dotPreview = inlineDotReply && message?.plainText && run?.driverKind === "openai_dot_mcp" &&
+        run.contextSnapshot?.source === "issue.comment" && !run.contextSnapshot.executionPolicy
+        ? previewDotChatTools(tools, wake, message.id)
+        : undefined;
       const canLookUpPostedComments = grok && fromBotConversation && Array.isArray(tools) &&
         ["search_api", "call_api"].every(operationId => tools.some(tool => tool?.operationId === operationId));
       const mayNeedWakeReader = Boolean(wake?.externalChatProvider) && wake?.fallbackFetchNeeded === true;
@@ -744,7 +767,7 @@ function createBroker(db: Db) {
       const standardLowRiskGrok = grok && isStandardLowRiskAssignment(issue, run);
       const toolPreview = standardLowRiskGrok && grokTools &&
         (assignment.status === "offered" || (options.compactReply && assignment.status === "accepted")) && directChatReply
-        ? previewGrokDirectChatTools(grokTools)
+        ? previewDirectChatTools(grokTools)
         : undefined;
       const ordinaryGrokTask = standardLowRiskGrok && run?.invocationSource === "assignment" &&
         !isConversation(issue) && issue.originKind !== "chat_channel" && run.contextSnapshot?.skipIssueComment !== true;
@@ -778,6 +801,7 @@ function createBroker(db: Db) {
       return { assignmentId, revision: assignment.revision, status: assignment.status,
         expiresAt: assignment.expiresAt, ...assignment.projection, ...(grokTools ? { tools: grokTools } : {}), ...toolPreview,
         ...(inlineDotReply ? inlineDotInstructions(assignment.projection.instructions) : {}),
+        ...(dotPreview ? { ...dotPreview, toolUsageInstructions: DOT_DEFERRED_TOOL_INSTRUCTIONS } : {}),
         ...(assignmentInboxAfter !== undefined ? { assignmentInboxAfter } : {}),
         requestOrigin: fromBotConversation ? (duet ? "duet_conversation" : grok ? "grok_conversation" : "dot_conversation") : "paperclip",
         assignmentInstructions: (fromBotConversation
