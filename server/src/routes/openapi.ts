@@ -24,7 +24,7 @@ import { createDuetInvitationSchema, pairDuetBindingSchema, revokeDuetBindingSch
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
 import { pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
-import { LINK_PREVIEW_BATCH_LIMIT, ATTENTION_SOURCE_KINDS } from "@paperclipai/shared";
+import { AGENT_LIFECYCLE_STATES, LINK_PREVIEW_BATCH_LIMIT, ATTENTION_SOURCE_KINDS } from "@paperclipai/shared";
 import {
   experimentalApiDocs,
   experimentalApiPaths,
@@ -15322,6 +15322,8 @@ const dotInvitationResponseSchema = z.object({
   binding: z.object({
     id: z.string().uuid(), status: z.string(), connected: z.boolean(),
     subscriptionVerified: z.boolean(), subscriptionExpired: z.boolean().optional(), hasPendingChallenge: z.boolean(),
+    subscriptionExpiresInMs: z.number().int().positive().nullable().optional(),
+    assignment: z.object({ status: z.string(), attentionRequired: z.boolean() }).nullable().optional(),
     pairingExpiresAt: z.string().datetime().nullable(), challengeExpiresAt: z.string().datetime().nullable(),
   }).nullable(),
 });
@@ -15340,7 +15342,11 @@ registerCurrentRoute({
 registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/agents/{agentId}/dot-binding", tags: ["agents"],
   summary: "Read the experimental Dot agent connection and event readiness",
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+  responses: { 200: r.ok(z.object({
+    enabled: z.boolean(), resourceUrl: z.string().nullable(), agentStatus: z.string(),
+    agentLifecycleState: z.enum(AGENT_LIFECYCLE_STATES), canConfigureConnection: z.boolean(),
+    binding: dotInvitationResponseSchema.shape.binding,
+  })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 registerCurrentRoute({
   method: "post", path: "/api/companies/{companyId}/agents/{agentId}/dot-binding", tags: ["agents"],

@@ -36,7 +36,7 @@ import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotE
 import { updateAgentConfigurationInTransaction } from "../../services/agent-configuration-transaction.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, asc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { DOT_AGENT_TOOL_GUIDANCE, GROK_BOT_AGENT_TOOL_GUIDANCE, setAgentAvatarSchema, type SetAgentAvatarInput } from "@paperclipai/shared";
 import { setAgentProfileAvatar } from "../../services/agent-profile-avatar.js";
@@ -99,13 +99,14 @@ const dotActiveBindingStatement = preparedStatement((db) =>
 );
 
 const dotActiveSubscriptionStatement = preparedStatement((db) =>
-  db.select({ id: mcpEventSubscriptions.id }).from(mcpEventSubscriptions)
+  db.select({ expiresAt: mcpEventSubscriptions.expiresAt }).from(mcpEventSubscriptions)
     .where(and(
       eq(mcpEventSubscriptions.grantId, sql.placeholder("grantId")),
       eq(mcpEventSubscriptions.bindingId, sql.placeholder("bindingId")),
       isNull(mcpEventSubscriptions.stoppedAt),
       gt(mcpEventSubscriptions.expiresAt, columnPlaceholder("now", mcpEventSubscriptions.expiresAt)),
     ))
+    .orderBy(desc(mcpEventSubscriptions.expiresAt))
     .limit(1)
     .prepare("dot_active_subscription_for_binding"),
 );
@@ -570,12 +571,15 @@ function createBroker(db: Db) {
       ]);
       const routine = routineState && !connected ? { ...routineState, verified: false } : routineState;
       const nowMs = Date.now();
+      const expiresAt = activeSubscriptions[0]?.expiresAt.getTime();
+      const subscriptionVerified = expiresAt !== undefined && expiresAt > nowMs;
       return { id: b.id, companyId: b.companyId, agentId: b.agentId, generation: b.generation, status: b.status, providerKind: b.providerKind, dotUrl: b.dotUrl,
-        readyAt: b.readyAt, pairingExpiresAt: b.pairingExpiresAt, challengeExpiresAt: b.challengeExpiresAt, connected, subscriptionVerified: b.providerKind === "openai_dot" && activeSubscriptions.length > 0,
+        readyAt: b.readyAt, pairingExpiresAt: b.pairingExpiresAt, challengeExpiresAt: b.challengeExpiresAt, connected, subscriptionVerified,
+        ...(b.providerKind === "openai_dot" && { subscriptionExpiresInMs: subscriptionVerified ? expiresAt - nowMs : null }),
         // Event subscriptions last at most 24 hours. A ready binding keeps its
         // pairing; the Dot only needs to subscribe again.
-        subscriptionExpired: b.providerKind === "openai_dot" && b.status === "ready" && !!b.readyAt && !!b.grantId && activeSubscriptions.length === 0,
-        wakeVerified: b.providerKind === "grok_bot" ? connected && routine?.verified === true && !routine.recoveryNeeded : b.providerKind === "openai_dot" && activeSubscriptions.length > 0 && !!b.readyAt, routine,
+        subscriptionExpired: b.providerKind === "openai_dot" && b.status === "ready" && !!b.readyAt && !!b.grantId && !subscriptionVerified,
+        wakeVerified: b.providerKind === "grok_bot" ? connected && routine?.verified === true && !routine.recoveryNeeded : subscriptionVerified && !!b.readyAt, routine,
         hasPendingChallenge: !!b.challengeHash && !!b.challengeExpiresAt && b.challengeExpiresAt.getTime() > nowMs,
         assignment: active ? { ...active, attentionRequired: active.status === "accepted" && active.lastActivityAt.getTime() < nowMs - 15 * 60_000 } : null };
     },

@@ -2,7 +2,7 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DotRunnerConnection } from "./DotRunnerConnection";
 import { buildDotSetupPrompt } from "../lib/dot-setup-prompt";
@@ -30,6 +30,8 @@ describe("DotRunnerConnection", () => {
     }
     container?.remove();
     container = null;
+    focusManager.setFocused(undefined);
+    vi.useRealTimers();
     apiMock.get.mockReset();
     apiMock.post.mockReset();
     apiMock.delete.mockReset();
@@ -59,6 +61,65 @@ describe("DotRunnerConnection", () => {
     }
     return container;
   }
+
+  it("rechecks an idle subscription at each server deadline and notices renewal without pairing", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval"] });
+    vi.setSystemTime(new Date("2040-01-01T00:00:00Z"));
+    const ready = { status: "ready", connected: true, subscriptionVerified: true };
+    let finishRenewal!: () => void;
+    apiMock.get.mockResolvedValueOnce({ binding: { ...ready, subscriptionExpiresInMs: 60_000 } })
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finishRenewal = () => resolve({ binding: { ...ready, subscriptionExpiresInMs: 90_000 } });
+      }))
+      .mockResolvedValueOnce({ binding: { ...ready, subscriptionVerified: false, subscriptionExpired: true } })
+      .mockResolvedValue({ binding: { ...ready, subscriptionExpiresInMs: 60_000 } });
+    const el = await renderConnection();
+    const advance = (ms: number) => act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    await advance(59_999);
+    expect(apiMock.get).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(apiMock.get).toHaveBeenCalledTimes(2);
+    await advance(10_000);
+    await act(async () => finishRenewal());
+    expect(el.textContent).toContain("Event subscription: verified");
+    await advance(79_999);
+    expect(apiMock.get).toHaveBeenCalledTimes(2);
+    await advance(1);
+    expect(el.textContent).toContain("Event subscription: expired");
+    expect(el.textContent).not.toContain("Test event delivery");
+    await advance(5_000);
+    expect(el.textContent).toContain("Event subscription: verified");
+    expect(apiMock.post).not.toHaveBeenCalled();
+  });
+
+  it("rechecks on tab return and pauses after a failed read until refreshed", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval"] });
+    const binding = { status: "ready", connected: true };
+    apiMock.get.mockResolvedValueOnce({ binding: { ...binding, subscriptionVerified: true, subscriptionExpiresInMs: 10_000 } })
+      .mockRejectedValueOnce(new Error("Unavailable"))
+      .mockResolvedValue({ binding: { ...binding, subscriptionVerified: false, subscriptionExpired: true } });
+    const el = await renderConnection();
+    focusManager.setFocused(false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
+    expect(apiMock.get).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      focusManager.setFocused(true);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(el.textContent).toContain("Connection updates paused");
+    expect(el.textContent).not.toContain("Event subscription: verified");
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(apiMock.get).toHaveBeenCalledTimes(2);
+    const refresh = Array.from(el.querySelectorAll("button")).find(button => button.textContent === "Refresh connection")!;
+    await act(async () => {
+      refresh.click();
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(el.textContent).toContain("Event subscription: expired");
+  });
 
   it("tells the operator to resubscribe, not pair again, when a ready Dot's subscription expired", async () => {
     apiMock.get.mockResolvedValue({
