@@ -546,6 +546,8 @@ The server snapshots immutable canonical `requestedResolverPolicy` and `effectiv
 
 `addresseeAgentId` optionally targets a same-company agent. The addressee is woken with `interaction_pending`, and only that agent or a user may resolve the card; the creator cannot address itself, tool-action confirmations with an addressee return `400`, and all low-trust, issue-access, and governance restrictions remain. Addressed pending cards are excluded from the company attention feed but remain available in the issue thread.
 
+A pending question can still need attention. If Paperclip cancels every delivery to the named agent before startup with `issue_assignee_changed`, the question alone no longer counts as progress on a review or its blocked parent. The question stays open for an authorized reply. A replacement delivery restores coverage.
+
 For `request_confirmation`, `continuationPolicy: "wake_assignee"` wakes the assignee only after acceptance. Rejection records the reason and leaves follow-up to a normal comment unless the user chooses to add one.
 
 ### Resolve Interaction

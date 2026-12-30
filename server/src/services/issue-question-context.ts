@@ -137,6 +137,33 @@ export function inactiveIssueInteractionSql(alias: string): string {
   return `(${historicalQuestionExpr(a)} or ${historicalDeferrableInteractionExpr(a)} or ${deferredInteractionExpr(a)} or ${a}.kind in (${sqlStringList(OPTIONAL_INTERACTION_KINDS)}))`;
 }
 
+// A pending question is still answerable if delivery failed. It only stops
+// covering a review when every matching recipient run proves non-delivery.
+// No run history, a started run or a replacement in flight keeps coverage.
+function undeliveredAgentQuestionCondition() {
+  return sql<boolean>`case
+    when ${ordinaryQuestionCondition()}
+      and ${issueThreadInteractions.addresseeAgentId} is not null
+      and ${issueThreadInteractions.effectiveResolverPolicy} <> 'human_only'
+      and ${issueThreadInteractions.effectiveResolverPolicySource} = 'requested'
+    then (
+      select bool_and(
+        delivery.status = 'cancelled'
+        and delivery.started_at is null
+        and delivery.error_code is not distinct from 'issue_assignee_changed'
+      )
+      from ${heartbeatRuns} delivery
+      where delivery.company_id = ${issueThreadInteractions.companyId}
+        and delivery.context_snapshot ->> 'issueId' = ${issueThreadInteractions.issueId}::text
+        and delivery.agent_id = ${issueThreadInteractions.addresseeAgentId}
+        and delivery.context_snapshot ->> 'interactionId' = ${issueThreadInteractions.id}::text
+        and delivery.context_snapshot ->> 'wakeReason' = 'interaction_pending'
+        and delivery.context_snapshot ->> 'source' = 'issue.interaction.created'
+        and delivery.context_snapshot ->> 'interactionKind' = 'ask_user_questions'
+    )
+  end is true`;
+}
+
 /**
  * Pending interactions that remain actionable for review-liveness coverage
  * (excluding dismissed deferrable cards and historical questions or deferrable
@@ -146,7 +173,7 @@ export function inactiveIssueInteractionSql(alias: string): string {
 export function reviewCoverageInteractionCondition() {
   return sql<boolean>`(${sql.raw(
     `(${historicalQuestionExpr("issue_thread_interactions")} or ${historicalDeferrableInteractionExpr("issue_thread_interactions")} or ${deferredInteractionExpr("issue_thread_interactions")})`,
-  )}) is not true`;
+  )}) is not true and not (${undeliveredAgentQuestionCondition()})`;
 }
 
 export function hasGovernedPayload(payload: unknown, keys: readonly string[] = GOVERNED_REVIEW_PAYLOAD_KEYS): boolean {

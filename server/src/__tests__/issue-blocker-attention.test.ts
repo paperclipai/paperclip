@@ -386,6 +386,72 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
   });
 
+  it("reports a stalled child when the addressed question was cancelled before delivery", async () => {
+    const { companyId, agentId } = await createCompany("PBD");
+    const recipient = randomUUID();
+    await db.insert(agents).values({ id: recipient, companyId, name: "Recipient", role: "pm", status: "idle" });
+    const parentId = await insertIssue({ companyId, identifier: "PBD-1", title: "Parent", status: "blocked" });
+    const issueId = await insertIssue({
+      companyId, parentId, identifier: "PBD-2", title: "Question", status: "in_review", assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: issueId, blockedIssueId: parentId });
+    const interactionId = randomUUID();
+    await db.insert(issueThreadInteractions).values({
+      id: interactionId, companyId, issueId, createdByAgentId: agentId, addresseeAgentId: recipient,
+      kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee",
+      payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1",
+        questions: [{ id: "q", prompt: "Which label?", answerMode: "text", required: true }] } },
+    });
+    const attention = async () => (await svc.list(companyId, { status: "blocked" }))
+      .find((issue) => issue.id === parentId)?.blockerAttention;
+    const review = async () => ((await svc.list(companyId, { issueIds: [issueId] })) as Issue[])[0]?.reviewAttention;
+    const contextSnapshot = {
+      issueId, interactionId, interactionKind: "ask_user_questions",
+      source: "issue.interaction.created", wakeReason: "interaction_pending",
+    };
+    const cancelled = {
+      companyId, agentId: recipient, contextSnapshot, status: "cancelled",
+      errorCode: "issue_assignee_changed", finishedAt: new Date(),
+    };
+    const covered = { state: "covered", reason: "active_child", blockingTreeLive: true };
+    expect(await attention()).toMatchObject(covered);
+    await db.insert(heartbeatRuns).values([
+      { ...cancelled, agentId },
+      { ...cancelled, contextSnapshot: { ...contextSnapshot, interactionId: randomUUID() } },
+    ]);
+    expect(await attention()).toMatchObject(covered);
+
+    expect((await review())?.state).toBe("covered");
+    const [cancelledRun] = await db.insert(heartbeatRuns).values(cancelled).returning({ id: heartbeatRuns.id });
+    expect(await attention()).toMatchObject({
+      state: "stalled", reason: "stalled_review", stalledBlockerCount: 1, blockingTreeLive: false,
+    });
+    expect((await review())?.state).toBe("stalled");
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId));
+    expect(card?.status).toBe("pending");
+
+    // A human-only request and a run that did start both need different evidence.
+    const question = eq(issueThreadInteractions.id, interactionId);
+    await db.update(issueThreadInteractions).set({ effectiveResolverPolicy: "human_only" }).where(question);
+    expect(await attention()).toMatchObject(covered);
+    await db.update(issueThreadInteractions).set({ effectiveResolverPolicy: "anyone" }).where(question);
+    const attempt = eq(heartbeatRuns.id, cancelledRun!.id);
+    await db.update(heartbeatRuns).set({ startedAt: new Date() }).where(attempt);
+    expect(await attention()).toMatchObject(covered);
+    await db.update(heartbeatRuns).set({ startedAt: null, errorCode: "provider_limit_wait" }).where(attempt);
+    expect(await attention()).toMatchObject(covered);
+    await db.update(heartbeatRuns).set({ errorCode: "issue_assignee_changed" }).where(attempt);
+    expect((await review())?.state).toBe("stalled");
+
+    // A later delivery supersedes the cancellation, even after the recipient's run ends.
+    await db.insert(heartbeatRuns).values({
+      companyId, agentId: recipient, contextSnapshot, status: "succeeded",
+      startedAt: new Date(), finishedAt: new Date(), createdAt: new Date(Date.now() + 1000),
+    });
+    expect(await attention()).toMatchObject(covered);
+    expect((await review())?.state).toBe("covered");
+  });
+
   it("does not treat a pending interaction as a covered path when its host has no assignee", async () => {
     const { companyId } = await createCompany("PBI");
     const parentId = await insertIssue({ companyId, identifier: "PBI-1", title: "Parent", status: "blocked" });
