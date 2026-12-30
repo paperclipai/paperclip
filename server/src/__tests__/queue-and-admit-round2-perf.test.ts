@@ -26,6 +26,7 @@ import {
   heartbeatRuns,
   issueApprovals,
   issueComments,
+  issueThreadInteractions,
   issueTreeHolds,
   issues,
   projects,
@@ -112,6 +113,7 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
         );
         await db.delete(approvals).where(inArray(approvals.companyId, createdCompanyIds));
         await db.delete(budgetPolicies).where(inArray(budgetPolicies.companyId, createdCompanyIds));
+        await db.delete(issueThreadInteractions).where(inArray(issueThreadInteractions.companyId, createdCompanyIds));
         await db.delete(issueTreeHolds).where(inArray(issueTreeHolds.companyId, createdCompanyIds));
         await db.delete(heartbeatRunEvents).where(inArray(heartbeatRunEvents.companyId, createdCompanyIds));
         await db.delete(activityLog).where(inArray(activityLog.companyId, createdCompanyIds));
@@ -1653,6 +1655,191 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
       }
     } finally {
       await holderDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("refreshes stale runStartHandover before warm board-chat admission and handles malformed rejected interaction commentId values safely", async () => {
+    const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
+    const agentId = randomUUID();
+    const chatIssueId = randomUUID();
+    const userId = `handover-user-${randomUUID()}`;
+    createdUserIds.push(userId);
+
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Handover Refresh User",
+      email: `${userId}@example.com`,
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Handover Refresh Co",
+      issuePrefix: `HRC${companyId.slice(0, 4).toUpperCase()}`,
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "owner",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Handover Refresh Agent",
+      role: "engineer",
+      status: "idle",
+      lifecycleState: "ready",
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "antigravity" },
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+    });
+    await db.insert(issues).values({
+      id: chatIssueId,
+      companyId,
+      identifier: "HRC-1",
+      title: "Handover refresh warm chat",
+      status: "in_review",
+      assigneeAgentId: agentId,
+      conversationAgentId: agentId,
+      conversationUserId: userId,
+      conversationState: "waiting",
+      visibility: "private",
+      createdByUserId: userId,
+      responsibleUserId: userId,
+    });
+    const seedCommentId = randomUUID();
+    await db.insert(issueComments).values({
+      id: seedCommentId,
+      companyId,
+      issueId: chatIssueId,
+      authorUserId: userId,
+      authorType: "user",
+      origin: "comment",
+      clientRequestId: `seed-${seedCommentId}`,
+      body: "prior turn",
+    });
+    await db.insert(agentWakeupRequests).values({
+      id: randomUUID(),
+      companyId,
+      agentId,
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "issue_commented",
+      status: "completed",
+      idempotencyKey: `conversation-comment:${seedCommentId}`,
+      requestedByActorType: "user",
+      requestedByActorId: userId,
+      payload: { issueId: chatIssueId, commentId: seedCommentId },
+    });
+    // Seed a rejected ask_user_questions row with a malformed non-UUID commentId
+    // to verify textAsUuid(skipped.result->>'commentId') = prior_c.id never errors.
+    await db.insert(issueThreadInteractions).values({
+      companyId,
+      issueId: chatIssueId,
+      kind: "ask_user_questions",
+      status: "rejected",
+      payload: {
+        version: 1,
+        questions: [
+          {
+            id: "q1",
+            prompt: "Test?",
+            selectionMode: "single",
+            required: true,
+            options: [{ id: "a", label: "A" }],
+          },
+        ],
+      },
+      result: { commentId: "not-a-valid-uuid" } as never,
+    });
+
+    let yielding = false;
+    let refreshOnNextCheck = true;
+    let refreshCalls = 0;
+    let startedAttempts = 0;
+    const hbOpts: NonNullable<Parameters<typeof heartbeatService>[1]> = {
+      runtimeEnv: { PAPERCLIP_IN_WORKTREE: "false" },
+      runStartHandover: {
+        isYielding: () => yielding,
+        refreshIfStale: () => {
+          if (!refreshOnNextCheck) return null;
+          refreshOnNextCheck = false;
+          refreshCalls += 1;
+          yielding = true;
+          return Promise.resolve();
+        },
+      },
+      onExecuteRunAttemptStart: async () => {
+        startedAttempts += 1;
+        return "stop_before_prepare" as const;
+      },
+    };
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        source: "session",
+        userId,
+        companyIds: [companyId],
+        isInstanceAdmin: false,
+      };
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as never, { heartbeatOptions: hbOpts }));
+    app.use(errorHandler);
+
+    try {
+      // 1. Stale handover refreshes to yielding=true, preventing this departing server
+      // from claiming a running run while leaving the run queued for the replacement server.
+      const res1 = await request(app)
+        .post(`/api/issues/${chatIssueId}/comments`)
+        .send({ body: "Turn during handover yield", clientRequestId: randomUUID() })
+        .expect(201);
+      expect(res1.body.body).toBe("Turn during handover yield");
+      expect(refreshCalls).toBeGreaterThanOrEqual(1);
+      expect(startedAttempts).toBe(0);
+
+      const runsAfterYield = await db
+        .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+      expect(runsAfterYield).toHaveLength(1);
+      expect(runsAfterYield[0]?.status).toBe("queued");
+
+      // Clean up the queued run so we can verify malformed rejected commentId on the warm CTE path too
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "cancelled", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, runsAfterYield[0]!.id));
+      await db
+        .update(agentWakeupRequests)
+        .set({ status: "completed", finishedAt: new Date() })
+        .where(
+          and(
+            eq(agentWakeupRequests.companyId, companyId),
+            eq(agentWakeupRequests.runId, runsAfterYield[0]!.id),
+          ),
+        );
+
+      // 2. With handover open (yielding=false, refreshIfStale()===null), the warm CTE fastpath
+      // succeeds in <= 2 DB waits even with the malformed rejected commentId row present.
+      yielding = false;
+      const beforeWarm = readCombinedMeter();
+      await request(app)
+        .post(`/api/issues/${chatIssueId}/comments`)
+        .send({ body: "Warm turn with malformed rejected interaction", clientRequestId: randomUUID() })
+        .expect(201);
+      await heartbeatService(db, hbOpts).drainActiveRunExecutions();
+      const afterWarm = readCombinedMeter();
+      expect(startedAttempts).toBe(1);
+      expect(afterWarm.transactions - beforeWarm.transactions).toBe(0);
+    } finally {
+      await heartbeatService(db, hbOpts).drainActiveRunExecutions();
     }
   });
 });

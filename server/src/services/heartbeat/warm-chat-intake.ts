@@ -44,6 +44,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { type AnyPgTable, PgTransaction } from "drizzle-orm/pg-core";
+import { textAsUuid } from "../../database-id-filter.js";
 import { forbidden } from "../../errors.js";
 import {
   agentReportingChainJsonbSubquery,
@@ -307,6 +308,7 @@ export type WarmBoardChatPreflightResult = NonNullable<
 >;
 
 export interface WarmChatIntakeDependencies {
+  refreshRunAdmission?: () => Promise<void> | null;
   isRunAdmissionClosed: () => boolean;
   activeRunExecutions: ReadonlySet<string>;
   requiresManualPickup: (
@@ -366,6 +368,7 @@ export async function tryDirectClaimWarmBoardChatComment(
 
   const { preflight, issue, userId } = input;
   const agent = preflight.agent;
+  await deps.refreshRunAdmission?.();
   const hasDisallowedOriginKind =
     typeof issue.originKind === "string" &&
     (issue.originKind.startsWith("routine") ||
@@ -821,7 +824,7 @@ export async function tryDirectClaimWarmBoardChatComment(
                         AND skipped.issue_id = i.id
                         AND skipped.kind = 'ask_user_questions'
                         AND skipped.status = 'rejected'
-                        AND skipped.result->>'commentId' = prior_c.id::text
+                        AND ${textAsUuid(sql`skipped.result->>'commentId'`)} = prior_c.id
                     )
                 )
                 OR EXISTS (

@@ -8236,13 +8236,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       issueId: string;
       userId: string;
       checkInstanceAdmin: boolean;
-    }) => readWarmBoardChatPreflightImpl(db, input),
+    }) =>
+      Promise.all([
+        readWarmBoardChatPreflightImpl(db, input),
+        refreshRunAdmission?.() ?? null,
+      ]).then(([result]) => result),
     tryDirectClaimWarmBoardChatComment: (
       input: Parameters<typeof tryDirectClaimWarmBoardChatCommentImpl>[2],
     ) =>
       tryDirectClaimWarmBoardChatCommentImpl(
         db,
         {
+          refreshRunAdmission,
           isRunAdmissionClosed,
           activeRunExecutions,
           requiresManualPickup,
