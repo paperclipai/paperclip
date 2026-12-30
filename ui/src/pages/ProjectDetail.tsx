@@ -16,6 +16,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { canFetchProjectDetail, projectDetailQueryOptions } from "@/lib/project-detail-query";
 import { ProjectProperties, type ProjectConfigFieldKey, type ProjectFieldSaveState } from "../components/ProjectProperties";
 import { InlineEditor } from "../components/InlineEditor";
@@ -108,6 +109,13 @@ export function ProjectDetail() {
   const showProjectChat =
     (projectBasedChatsEnabled || hasProjectChatParam(location.search)) && agentChatEnabled && activeView === "tasks" && !filter;
 
+  // Subscribe to the shared company projects list so cold slug loads resolve
+  // project.id and mount CanonicalTasksView as soon as projects.list completes,
+  // without waiting for GET /api/projects/:slug.
+  useQuery({
+    ...companyProjectsQuery(lookupCompanyId ?? "__none__", { includeArchived: true }),
+    enabled: Boolean(lookupCompanyId),
+  });
   const projectQuery = useQuery(
     projectDetailQueryOptions(queryClient, routeProjectRef, lookupCompanyId),
   );

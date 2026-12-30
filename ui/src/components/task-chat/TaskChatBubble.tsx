@@ -102,6 +102,50 @@ function initialsForName(name: string) {
 
 export const SteeringReceiptLabels = createContext<ReadonlyMap<string, string> | null>(null);
 export const TaskTranscriptAgents = createContext<ReadonlyMap<string, Agent> | null>(null);
+export interface TailOpeningHeaderValue {
+  commentId: string;
+  header: ReactNode;
+}
+export const TailOpeningHeaderContext = createContext<TailOpeningHeaderValue | null>(null);
+
+function FastResponseIdentityHeader({
+  item,
+  sourceTask,
+  coordinator,
+}: {
+  item: TaskChatMessageItem;
+  sourceTask?: TaskChatLinkedTask;
+  coordinator: boolean;
+}) {
+  const tailOpeningHeader = useContext(TailOpeningHeaderContext);
+  if (tailOpeningHeader && tailOpeningHeader.commentId === item.id) {
+    return <div className="flex w-full min-w-0 flex-col">{tailOpeningHeader.header}</div>;
+  }
+  if (item.authorName) {
+    return (
+      <div className="flex w-full min-w-0 flex-col">
+        <AgentReplyReference
+          reportedTasks={item.reportedTasks}
+          replyTo={item.replyTo}
+          sourceTask={sourceTask}
+          reserveSpace={coordinator}
+        />
+        <TaskChatAgentIdentity
+          agentName={item.authorName}
+          agentIcon={item.agentIcon}
+          agent={item.agent}
+        />
+      </div>
+    );
+  }
+  return (
+    <AgentReplyReference
+      reportedTasks={item.reportedTasks}
+      replyTo={item.replyTo}
+      sourceTask={sourceTask}
+    />
+  );
+}
 
 export function AgentReplyReference({
   reportedTasks,
@@ -454,7 +498,9 @@ function TaskChatBubbleContent({
       {isHuman && item.replyTo ? (
         <MessageReplyLine target={item.replyTo} side={isOwnMessage ? "right" : "left"} />
       ) : null}
-      {!isHuman && item.authorName && !hideAgentIdentity ? (
+      {!isHuman && !hideAgentIdentity && item.isTailOpening ? (
+        <FastResponseIdentityHeader item={item} sourceTask={sourceTask} coordinator={coordinator} />
+      ) : !isHuman && item.authorName && !hideAgentIdentity ? (
         <div className="flex w-full min-w-0 flex-col">
           <AgentReplyReference
             reportedTasks={item.reportedTasks}

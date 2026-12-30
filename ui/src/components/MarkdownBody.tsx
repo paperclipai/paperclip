@@ -1058,16 +1058,30 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({
           : parsed.kind === "routine"
             ? `/routines/${parsed.routineId}`
             : "/company/settings/access";
+    const chipClassName = cn(
+      "paperclip-mention-chip",
+      `paperclip-mention-chip--${parsed.kind}`,
+      parsed.kind === "project" && "paperclip-project-mention-chip",
+    );
+    const chipStyle = { ...mergeWrapStyle(linkStyle as React.CSSProperties | undefined), ...mentionChipInlineStyle(parsed) };
+    if (parsed.kind === "issue") {
+      return (
+        <Link
+          to={targetHref}
+          className={chipClassName}
+          data-mention-kind={parsed.kind}
+          style={chipStyle}
+        >
+          {linkChildren}
+        </Link>
+      );
+    }
     return (
       <a
         href={targetHref}
-        className={cn(
-          "paperclip-mention-chip",
-          `paperclip-mention-chip--${parsed.kind}`,
-          parsed.kind === "project" && "paperclip-project-mention-chip",
-        )}
+        className={chipClassName}
         data-mention-kind={parsed.kind}
-        style={{ ...mergeWrapStyle(linkStyle as React.CSSProperties | undefined), ...mentionChipInlineStyle(parsed) }}
+        style={chipStyle}
       >
         {linkChildren}
       </a>

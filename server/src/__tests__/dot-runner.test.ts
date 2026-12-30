@@ -405,6 +405,13 @@ describe("durable Dot Runner integration", () => {
       } else {
         expect(direct.assignmentInstructions).not.toMatch(/read_current_wake_comments|get_task_history/);
         expect(direct).toMatchObject({ tools: core, deferredToolIds: ["call_api", "save_api_response"] });
+        expect(direct.toolUsageInstructions).not.toContain("search_tasks");
+        await db.update(dotRunnerAssignments).set({ projection: { tools: [...tools, { operationId: "search_tasks" }] } })
+          .where(eq(dotRunnerAssignments.id, assignment.id));
+        const withoutSchema = await read();
+        expect(withoutSchema).toMatchObject({ tools: core, deferredToolIds: ["call_api", "save_api_response", "search_tasks"] });
+        expect(withoutSchema.toolUsageInstructions).not.toContain("search_tasks");
+        await db.update(dotRunnerAssignments).set({ projection: { tools } }).where(eq(dotRunnerAssignments.id, assignment.id));
         for (const extra of [{ fallbackFetchNeeded: true }, { recovery: { attemptCount: 1 } }, { commentIds: [randomUUID()] }]) {
           await db.update(heartbeatRuns).set({ contextSnapshot: { ...context, paperclipWake: { ...context.paperclipWake, ...extra } } })
             .where(eq(heartbeatRuns.id, run.id));
@@ -2319,15 +2326,21 @@ describe("durable Dot Runner integration", () => {
       const reportRequestId = randomUUID();
       const held = holdDotRunnerOperation(reportRequestId);
       const holdReport = scenario === "pending with correction" || scenario === "late correction";
-      const taskId = randomUUID();
+      const ids = [randomUUID(), randomUUID()].sort();
+      const taskId = ids[1]!;
       const { f, heartbeat, issueId, assignment, assignmentId, call, status, work, close } =
         await startExternalChatAssignment("openai_dot", scenario === "one call" ? async ({ db, company, userId }, app) => {
           app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
-          await db.insert(issues).values({ id: taskId, companyId: company.id, title: "Arithmetic", createdByUserId: userId });
+          const identifier = `${company.issuePrefix}-42`;
+          const task = { companyId: company.id, title: "Arithmetic", createdByUserId: userId, status: "done" };
+          await db.insert(issues).values([
+            { ...task, id: ids[0]!, identifier: `${identifier}0` },
+            { ...task, id: taskId, identifier },
+          ]);
           await documentService(db).upsertIssueDocument({
             issueId: taskId, key: "report", format: "markdown", body: "Eleven.", createdByUserId: userId,
           });
-          return `Read the saved report on task ${taskId} and reply with its result.`;
+          return `Read the saved report on task ${identifier} and reply with its result.`;
         } : "Reply with ten plus one.", scenario === "managed task" ? "task" : "paperclip",
           undefined, false, false, 25_000, holdReport ? held.install : undefined);
       const requestId = randomUUID();
@@ -2348,7 +2361,9 @@ describe("durable Dot Runner integration", () => {
       const deliver = async () => deliverConversationComments(f.db, (await service.getById(issueId))!, heartbeat.wakeup);
       const correct = () => service.addComment(issueId, "Use ten plus two.", { userId: f.userId }, { clientRequestId: randomUUID() });
       const receipt = (id: string, expected: Record<string, unknown>) => vi.waitFor(async () => {
-        expect(await status(id)).toMatchObject(expected);
+        const saved = await status(id);
+        expect(saved).toMatchObject(expected);
+        return saved;
       }, { timeout: 8_000 });
       try {
         const offered = scenario === "one call" ? await call.send("paperclip_dot_read", { assignmentId }) : undefined;
@@ -2365,6 +2380,10 @@ describe("durable Dot Runner integration", () => {
           }
           expect(work.toolUsageInstructions).toContain("paperclip_dot_accept");
           expect(work.toolUsageInstructions).toContain("completionInstructions");
+          expect(work.text).not.toContain(taskId);
+          expect(work.deferredToolIds).not.toContain("search_tasks");
+          expect(work.toolUsageInstructions).toContain("search_tasks");
+          expect(work.toolUsageInstructions).toContain("exact identifier");
           expect(work.deferredToolIds).toEqual(expect.arrayContaining(["write_document", "list_agents"]));
           expect(work.toolUsageInstructions).toContain("paperclip_dot_read");
           expect(work.toolUsageInstructions).toContain("same assignmentId");
@@ -2373,7 +2392,7 @@ describe("durable Dot Runner integration", () => {
             "request_human_input", "list_assigned_skills", "read_assigned_skill", "read_current_wake_comments",
             "get_identity", "read_tool_result", "get_approval", "get_approval_context", "list_approvals",
             "read_agent_instructions", "load_skill", "search_skills",
-            "get_task", "list_task_documents", "read_task_document",
+            "search_tasks", "get_task", "list_task_documents", "read_task_document",
           ].sort());
           expect(JSON.stringify(f.received)).not.toMatch(/deferredToolIds|paperclip_finish|inputSchema/);
           expect((await call.send("paperclip_dot_finish", input("Eleven."))).body.result).toMatchObject({ isError: true });
@@ -2401,13 +2420,20 @@ describe("durable Dot Runner integration", () => {
           expect(work.instructions).toBe(String(instructions).replace(legacy, "Follow this assignment's completionInstructions."));
           expect(work.completionInstructions).toContain("after explicit acceptance use one paperclip_dot_finish call");
           expect(work.completionInstructions).toContain("clients without report support");
-          const readRequestId = randomUUID();
-          const report = await call("paperclip_dot_tool", {
-            assignmentId, requestId: readRequestId, name: "read_task_document", arguments: { taskId, key: "report" },
-          });
-          const expected = { status: "completed", isError: false, result: { ok: true, data: { key: "report", body: "Eleven." } } };
-          if (report.status === "pending") await receipt(readRequestId, expected);
-          else expect(report).toMatchObject(expected);
+          const invoke = async (name: string, args: Record<string, unknown>) => {
+            const requestId = randomUUID();
+            const initial = await call("paperclip_dot_tool", { assignmentId, requestId, name, arguments: args });
+            const completed = { status: "completed", isError: false };
+            const outcome = initial.status === "pending" ? await receipt(requestId, completed) : initial;
+            expect(outcome).toMatchObject(completed);
+            return outcome.result;
+          };
+          const identifier = `${f.company.issuePrefix}-42`;
+          const { tasks } = await invoke("search_tasks", { query: identifier });
+          expect(tasks).toMatchObject([{ identifier: `${identifier}0` }, { identifier, id: taskId }]);
+          const exact = tasks.find((task: { identifier: string }) => task.identifier === identifier);
+          expect(await invoke("read_task_document", { taskId: exact.id, key: "report" }))
+            .toMatchObject({ ok: true, data: { key: "report", body: "Eleven." } });
           const full = await call.send("paperclip_dot_read", { assignmentId });
           const read = full.body.result;
           expect(JSON.parse(read.content[0].text)).toEqual(read.structuredContent);
@@ -2420,11 +2446,7 @@ describe("durable Dot Runner integration", () => {
           expect(bytes(work.tools)).toBeLessThan(bytes(catalog) * 0.5);
           expect(bytes(work)).toBeLessThan(bytes(read.structuredContent.result) * 0.65);
           expect(Buffer.byteLength(offered.text)).toBeLessThan(Buffer.byteLength(full.text) * 0.65);
-          const lookupId = randomUUID();
-          const lookup = await call("paperclip_dot_tool", { assignmentId, requestId: lookupId, name: "list_agents", arguments: {} });
-          const completed = { status: "completed", isError: false };
-          if (lookup.status === "pending") await receipt(lookupId, completed);
-          else expect(lookup).toMatchObject(completed);
+          await invoke("list_agents", {});
           const withFile = input("Eleven.");
           const response = await call.send("paperclip_dot_finish", {
             ...withFile, report: { ...withFile.report, arguments: { ...withFile.report.arguments, evidence: [{ path: "report.pdf" }] } },

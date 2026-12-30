@@ -36,6 +36,7 @@ import {
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { usePanel } from "@/context/PanelContext";
 import { useSidebar } from "@/context/SidebarContext";
+import { TaskPanelPeekContext, type TaskPanelPeek, type TaskPanelPeekTarget } from "@/context/TaskPanelPeekContext";
 import { bindTaskViewport } from "@/hooks/task-viewport";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { resourceMembershipState, useResourceMemberships } from "@/hooks/useResourceMemberships";
@@ -529,6 +530,35 @@ export function ProjectChatView({
   const pageMayMove = !pageAgentOpen || (!panelVisible && !location.hash);
   if (activeAgent && pageMayMove && pageAgentId !== activeAgent.id) setPageAgentId(activeAgent.id);
 
+  const laneTaskOpeners = useRef(new Map<string, (target: TaskPanelPeekTarget) => void>());
+  const [taskPeekCount, setTaskPeekCount] = useState(0);
+  const registerLaneTaskPeek = useCallback((agentId: string, open: ((target: TaskPanelPeekTarget) => void) | null) => {
+    if (open) laneTaskOpeners.current.set(agentId, open);
+    else laneTaskOpeners.current.delete(agentId);
+    setTaskPeekCount(laneTaskOpeners.current.size);
+  }, []);
+  const pageAgentIdRef = useRef(pageAgentId);
+  pageAgentIdRef.current = pageAgentId;
+  const activeAgentIdRef = useRef(activeAgent?.id ?? null);
+  activeAgentIdRef.current = activeAgent?.id ?? null;
+  const openProjectTaskInPanel = useCallback((target: TaskPanelPeekTarget) => {
+    const preferredAgentId = pageAgentIdRef.current ?? activeAgentIdRef.current;
+    const opener = (preferredAgentId ? laneTaskOpeners.current.get(preferredAgentId) : undefined)
+      ?? (activeAgentIdRef.current ? laneTaskOpeners.current.get(activeAgentIdRef.current) : undefined)
+      ?? laneTaskOpeners.current.values().next().value;
+    opener?.(target);
+  }, []);
+  const projectTaskPeek = useMemo<TaskPanelPeek | null>(() => (
+    taskPeekCount > 0
+      ? {
+          open: openProjectTaskInPanel,
+          isOpen: () => false,
+          opensOnClick: true,
+          currentTaskRefs: [...new Set([...lanes.map((lane) => lane.issueId), ...Object.values(laneIssueIds)])],
+        }
+      : null
+  ), [taskPeekCount, openProjectTaskInPanel, lanes, laneIssueIds]);
+
   const laneUses = useRef(new Map<string, number>());
   useEffect(() => {
     if (activeAgent) laneUses.current.set(activeAgent.id, Date.now());
@@ -608,47 +638,50 @@ export function ProjectChatView({
                   onTakePage={setPageAgentId}
                   onFocusComposer={focusComposer}
                   onIssue={handleLaneIssue}
+                  onRegisterTaskPeek={registerLaneTaskPeek}
                   select={select}
                   registerComposer={registerComposer}
                   flush={flushRecipient}
                 />
               ) : null;
             })}
-            <ProjectChatFeed
-              feed={feed}
-              revealed={revealed}
-              mobile={isMobile}
-              coordinator={coordinatorWorkspaceEnabled}
-              focusBlocked={!revealed}
-              shellRef={setShell}
-              notice={activeAgent ? null : (
-                <>
-                  <p className="text-sm font-medium text-foreground">No active agents available for this project.</p>
-                  <p className="text-sm text-muted-foreground">
-                    You can still write to the people here. Create or resume an agent to work in {project.name}.
-                  </p>
-                  <div className="flex items-center gap-2">
-                    <Button variant="outline" size="sm" asChild>
-                      <Link to="/agents/all">Browse agents</Link>
-                    </Button>
-                    <Button variant="ghost" size="sm" asChild>
-                      <Link to={projectDetailHref(canonicalProjectRef, "general")}>Project settings</Link>
-                    </Button>
-                  </div>
-                </>
-              )}
-            >
-              {dockedValue === PROJECT_CHAT_PEOPLE ? (
-                <ProjectChatRecipientContext.Provider value={peopleRecipient}>
-                  <TaskChatComposerDock mobile={isMobile} streamlined concealed={!revealed} waiting={recipientValue !== PROJECT_CHAT_PEOPLE}>
-                    <div className="relative isolate flex flex-col" data-testid="task-chat-composer-stack">
-                      <ProjectChatActivity />
-                      <ProjectChatPeopleComposer mobile={isMobile} />
+            <TaskPanelPeekContext.Provider value={projectTaskPeek}>
+              <ProjectChatFeed
+                feed={feed}
+                revealed={revealed}
+                mobile={isMobile}
+                coordinator={coordinatorWorkspaceEnabled}
+                focusBlocked={!revealed}
+                shellRef={setShell}
+                notice={activeAgent ? null : (
+                  <>
+                    <p className="text-sm font-medium text-foreground">No active agents available for this project.</p>
+                    <p className="text-sm text-muted-foreground">
+                      You can still write to the people here. Create or resume an agent to work in {project.name}.
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <Button variant="outline" size="sm" asChild>
+                        <Link to="/agents/all">Browse agents</Link>
+                      </Button>
+                      <Button variant="ghost" size="sm" asChild>
+                        <Link to={projectDetailHref(canonicalProjectRef, "general")}>Project settings</Link>
+                      </Button>
                     </div>
-                  </TaskChatComposerDock>
-                </ProjectChatRecipientContext.Provider>
-              ) : null}
-            </ProjectChatFeed>
+                  </>
+                )}
+              >
+                {dockedValue === PROJECT_CHAT_PEOPLE ? (
+                  <ProjectChatRecipientContext.Provider value={peopleRecipient}>
+                    <TaskChatComposerDock mobile={isMobile} streamlined concealed={!revealed} waiting={recipientValue !== PROJECT_CHAT_PEOPLE}>
+                      <div className="relative isolate flex flex-col" data-testid="task-chat-composer-stack">
+                        <ProjectChatActivity />
+                        <ProjectChatPeopleComposer mobile={isMobile} />
+                      </div>
+                    </TaskChatComposerDock>
+                  </ProjectChatRecipientContext.Provider>
+                ) : null}
+              </ProjectChatFeed>
+            </TaskPanelPeekContext.Provider>
           </div>
         </ProjectChatTimelineContext.Provider>
       </ProjectChatRecipientContext.Provider>

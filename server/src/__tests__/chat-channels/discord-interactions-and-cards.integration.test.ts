@@ -70,7 +70,7 @@ describeEmbeddedPostgres("chat channels: discord Q01-Q11 interactions and cards"
       });
 
     const guildId = "1457808928258658549";
-    const channelId = "333333333333333340";
+    const channelId = "333333333333333333";
     const rootMessageId = `5555555555555${Math.floor(10000 + Math.random() * 89999)}`;
     const externalUserId = `4444444444444${Math.floor(10000 + Math.random() * 89999)}`;
     const threadId = `discord:${guildId}:${channelId}:${rootMessageId}`;

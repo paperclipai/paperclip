@@ -14,6 +14,7 @@ import { createProjectChatFeedNode, useProjectChatLaneSlot } from "@/components/
 import { ProjectChatRecipientPicker } from "@/components/project-chat/ProjectChatRecipientPicker";
 import { PrimaryAgentPresentationProvider } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { projectChatDraftKey, useProjectChatRecipient, useProjectChatTimeline, type ProjectChatComposerHandle, type ProjectChatRecipientValue, type ProjectChatTimeline } from "@/components/project-chat/project-chat-room";
+import { useTaskPanelPeek, type TaskPanelPeek, type TaskPanelPeekTarget } from "@/context/TaskPanelPeekContext";
 import { buildMessageDeepLink } from "@/components/task-chat/MessageThreadControls";
 import { loadDraft, saveDraft } from "@/lib/composer-draft";
 import { activeProjectChatLane } from "@/lib/project-chat-active-lane";
@@ -97,6 +98,8 @@ const mockPanelState = vi.hoisted(() => ({
 }));
 
 const surfaceSpy = vi.hoisted(() => vi.fn());
+const lanePeekOpenSpy = vi.hoisted(() => vi.fn());
+const latestEntryTaskPeek: { current: TaskPanelPeek | null } = { current: null };
 const composer = {
   text: "",
   blocked: null as string | null,
@@ -268,7 +271,12 @@ vi.mock("@/components/coordinator/CoordinatorPresentation", () => ({
   useCoordinatorPresentation: () => true,
 }));
 
-vi.mock("@/components/MarkdownBody", () => ({ MarkdownBody: ({ children }: { children: ReactNode }) => <p>{children}</p> }));
+vi.mock("@/components/MarkdownBody", () => ({
+  MarkdownBody: ({ children }: { children: ReactNode }) => {
+    latestEntryTaskPeek.current = useTaskPanelPeek();
+    return <p>{children}</p>;
+  },
+}));
 
 vi.mock("@/components/project-chat/ProjectChatPeopleComposer", () => ({
   ProjectChatPeopleComposer: () => <div data-testid="mock-people-composer"><ComposerStandIn /></div>,
@@ -283,9 +291,17 @@ vi.mock("@/pages/IssueDetail", () => ({
       projectId?: string | null;
       pageContext?: MinichatPageContextPayload | null;
       suppressBreadcrumbs?: boolean;
+      onRegisterTaskPeek?: (open: ((target: TaskPanelPeekTarget) => void) | null) => void;
     };
   }) => {
     surfaceSpy(props);
+    const registerTaskPeek = props.conversation?.onRegisterTaskPeek;
+    const agentId = props.conversation?.agent.id ?? "";
+    useEffect(() => {
+      if (!registerTaskPeek) return;
+      registerTaskPeek((target) => lanePeekOpenSpy(agentId, target));
+      return () => registerTaskPeek(null);
+    }, [registerTaskPeek, agentId]);
     return (
       <div
         data-testid="mock-task-detail-surface"
@@ -807,5 +823,31 @@ describe("ProjectChatView", () => {
       .filter(([, owns]) => owns)
       .map(([id]) => id);
     expect(pageOwners).toEqual(["agent-alpha"]);
+  });
+
+  it("provides TaskPanelPeekContext with opensOnClick to project chat feed entries so task links open in the right-hand task drawer", async () => {
+    latestEntryTaskPeek.current = null;
+    lanePeekOpenSpy.mockClear();
+    const mayerLane = lane("agent-mayer");
+    vi.mocked(projectsApi.listChatTimeline).mockResolvedValue({
+      lanes: [mayerLane],
+      nextCursor: null,
+      entries: [entry("people-msg-1", null, 1)],
+    });
+    renderProject(PROJECT_A, "agent-mayer");
+
+    await vi.waitFor(() => {
+      expect(latestEntryTaskPeek.current?.opensOnClick).toBe(true);
+    });
+    const entryPeek = latestEntryTaskPeek.current as TaskPanelPeek | null;
+    expect(entryPeek?.currentTaskRefs).toContain(mayerLane.issueId);
+
+    act(() => {
+      entryPeek!.open({ taskRef: "PAP-15871", title: "Confirm card" });
+    });
+    expect(lanePeekOpenSpy).toHaveBeenCalledWith("agent-mayer", {
+      taskRef: "PAP-15871",
+      title: "Confirm card",
+    });
   });
 });
