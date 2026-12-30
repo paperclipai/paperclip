@@ -715,14 +715,33 @@ describe.skipIf(!supported)("Round 16 and Round 2 queue, budget reservation, and
       await companyShareLockHeld;
     });
 
+    const pendingOps: Promise<unknown>[] = [];
+    const raceBounded = async <T>(label: string, op: Promise<T>): Promise<T> => {
+      pendingOps.push(op);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          op,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`${label} blocked behind companies FOR SHARE`)), 5_000);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
     await lockAcquired;
     try {
       const attemptBefore = readCombinedMeter();
-      const attemptResult = await budgets.recordRunAttempt(fixture.companyId, {
-        agentId: fixture.agentId,
-        heartbeatRunId: fixture.runId,
-        triggerKind: "manual",
-      });
+      const attemptResult = await raceBounded(
+        "recordRunAttempt",
+        budgets.recordRunAttempt(fixture.companyId, {
+          agentId: fixture.agentId,
+          heartbeatRunId: fixture.runId,
+          triggerKind: "manual",
+        }),
+      );
       const attemptAfter = readCombinedMeter();
       expect(attemptResult).toEqual({ allowed: true, block: null });
       expect(attemptAfter.statements - attemptBefore.statements).toBe(1);
@@ -730,18 +749,21 @@ describe.skipIf(!supported)("Round 16 and Round 2 queue, budget reservation, and
       expect(attemptAfter.transactions - attemptBefore.transactions).toBe(0);
 
       const preLeaseBefore = readCombinedMeter();
-      await budgets.markRunAttemptPreLeaseFailed(fixture.companyId, {
-        agentId: fixture.agentId,
-        heartbeatRunId: fixture.runId,
-        triggerKind: "manual",
-      });
+      await raceBounded(
+        "markRunAttemptPreLeaseFailed",
+        budgets.markRunAttemptPreLeaseFailed(fixture.companyId, {
+          agentId: fixture.agentId,
+          heartbeatRunId: fixture.runId,
+          triggerKind: "manual",
+        }),
+      );
       const preLeaseAfter = readCombinedMeter();
       expect(preLeaseAfter.statements - preLeaseBefore.statements).toBe(1);
       expect(preLeaseAfter.waits - preLeaseBefore.waits).toBe(1);
       expect(preLeaseAfter.transactions - preLeaseBefore.transactions).toBe(0);
     } finally {
       releaseCompanyShareLock();
-      await lockHolder;
+      await Promise.allSettled([lockHolder, ...pendingOps]);
     }
 
     await expect(
