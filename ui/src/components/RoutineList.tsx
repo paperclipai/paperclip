@@ -75,6 +75,8 @@ type RoutineRowProps<TRoutine extends RoutineListRowItem> = {
   hideArchiveAction?: boolean;
   /** Render a bottom divider between consecutive rows. Off when the group is its own card. */
   divider?: boolean;
+  /** Indent the title cell to align vertically with a collapsible group header title. */
+  indented?: boolean;
   selected?: boolean;
   selectMode?: boolean;
   extraMenuItems?: ReactNode;
@@ -227,9 +229,13 @@ export function RoutineTableRow<TRoutine extends RoutineListRowItem>(props: Rout
   const { title, selection, actions, cellByColumn } = routineRowParts(props);
   return <div role="row" onClick={openRoutineFromRow} style={{ gridTemplateColumns: routineColumnGrid(props.columns, props.selectMode) }} className={`routine-table-grid group cursor-pointer px-3 py-3 transition-colors hover:bg-accent/50${props.divider !== false ? " border-b border-border last:border-b-0" : ""}`}>
     {props.selectMode ? <div role="cell">{selection}</div> : null}
-    <div role="cell" className="min-w-0">{title}</div>
+    <div role="cell" className={props.indented ? "min-w-0 pl-6" : "min-w-0"}>{title}</div>
     {props.columns.map(column => <div role="cell" key={column} className="min-w-0 truncate text-xs text-muted-foreground">{cellByColumn[column]}</div>)}
-    <div role="cell">{actions}</div>
+    <div role="cell" className="sticky right-0 z-10 -my-3 -mr-3 bg-background">
+      <div className="flex h-full items-center justify-end py-3 pr-3 pl-2 transition-colors group-hover:bg-accent/50">
+        {actions}
+      </div>
+    </div>
   </div>;
 }
 

@@ -135,7 +135,7 @@ const TEMPLATES: RoutineTemplateDetail[] = [
     requiredConnections: ["github"],
     optionalConnections: [],
     recommendedSkills: [],
-    setupFieldsCount: 1,
+    setupFieldsCount: 0,
     alreadyInstalled: false,
     installedRoutines: [],
     installedBy: [],
@@ -162,18 +162,11 @@ const TEMPLATES: RoutineTemplateDetail[] = [
     },
     hasSampleOutput: true,
     contentHash: "hash-pr",
-    instructions: "Track PRs by `{{github_author}}`.",
-    rawMarkdown: "---\nname: Hourly PR follow-up\n---\n\nTrack PRs by `{{github_author}}`.",
+    instructions: "Follow open GitHub PRs authored by the connected GitHub account.",
+    rawMarkdown:
+      "---\nname: Hourly PR follow-up\n---\n\nFollow open GitHub PRs authored by the connected GitHub account.",
     sampleOutput: "**PR follow-up**\n- #4182 merged",
-    setupFields: [
-      {
-        key: "github_author",
-        label: "GitHub username",
-        type: "text",
-        default: "cryppadotta",
-        required: true,
-      },
-    ],
+    setupFields: [],
     defaultPolicies: DEFAULT_POLICIES,
   },
   {
@@ -366,9 +359,13 @@ describe("RoutineTemplateDirectory", () => {
       tileBtn!.click();
     });
 
-    // Dialog renders in document.body portal
+    // Dialog renders in document.body portal with wider two-column layout
     const dialog = document.body.querySelector('[role="dialog"]');
     expect(dialog).not.toBeNull();
+    expect(dialog!.className).toContain("sm:max-w-4xl");
+    expect(dialog!.className).toContain("lg:max-w-5xl");
+    const layout = dialog!.querySelector('[data-testid="template-inspector-layout"]');
+    expect(layout?.className).toContain("md:grid-cols-5");
 
     // No Sample output, Raw Markdown, Rename toggle, or slop text
     expect(dialog!.textContent).not.toContain("Sample output");
@@ -376,16 +373,25 @@ describe("RoutineTemplateDirectory", () => {
     expect(dialog!.textContent).not.toContain("Starting template");
     expect(dialog!.textContent).not.toContain("Rename or pick project");
 
-    // Project field is always visible
+    // Only Agent, Schedule, and Project controls (no extra setup field inputs)
+    expect(dialog!.textContent).toContain("Agent");
+    expect(dialog!.textContent).toContain("Schedule");
     expect(dialog!.textContent).toContain("Project");
     expect(dialog!.textContent).toContain("No project");
+    expect(dialog!.querySelectorAll('input[id^="inspector-field-"]')).toHaveLength(0);
 
-    // Normal markdown editor is rendered with rendered template instructions
+    // Required connection row renders with GitHub account info
+    const githubConnection = dialog!.querySelector('[data-testid="required-connection-github"]');
+    expect(githubConnection).not.toBeNull();
+    expect(githubConnection!.textContent).toContain("GitHub");
+    expect(githubConnection!.textContent).toContain("cryppadotta");
+
+    // Normal markdown editor is rendered with variable-free template instructions
     const editor = dialog!.querySelector<HTMLTextAreaElement>(
       '[data-testid="template-instructions-editor"]',
     );
     expect(editor).not.toBeNull();
-    expect(editor!.value).toContain("Track PRs by `cryppadotta`");
+    expect(editor!.value).toContain("Follow open GitHub PRs authored by the connected GitHub account.");
 
     // Click Install routine — defaults Runs as to primaryAgentId (Mayer)
     const installBtn = Array.from(dialog!.querySelectorAll("button")).find((btn) =>
@@ -613,29 +619,13 @@ describe("RoutineTemplateDirectory", () => {
     const companyATemplates: RoutineTemplateDetail[] = [
       {
         ...TEMPLATES[1]!,
-        setupFields: [
-          {
-            key: "github_author",
-            label: "GitHub username",
-            type: "text",
-            autoFillValue: "company-a-login",
-            required: true,
-          },
-        ],
+        instructions: "Company A PR follow-up instructions.",
       },
     ];
     const companyBTemplates: RoutineTemplateDetail[] = [
       {
         ...TEMPLATES[1]!,
-        setupFields: [
-          {
-            key: "github_author",
-            label: "GitHub username",
-            type: "text",
-            autoFillValue: "company-b-login",
-            required: true,
-          },
-        ],
+        instructions: "Company B PR follow-up instructions.",
       },
     ];
 
@@ -652,17 +642,17 @@ describe("RoutineTemplateDirectory", () => {
       );
     });
 
-    const inputA = document.body.querySelector<HTMLInputElement>(
-      'input[id$="field-github_author"]',
+    const editorA = document.body.querySelector<HTMLTextAreaElement>(
+      '[data-testid="template-instructions-editor"]',
     );
-    expect(inputA?.value).toBe("company-a-login");
+    expect(editorA?.value).toBe("Company A PR follow-up instructions.");
 
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
     await act(async () => {
-      setter?.call(inputA, "edited-in-company-a");
-      inputA?.dispatchEvent(new Event("input", { bubbles: true }));
+      setter?.call(editorA, "Edited in company A");
+      editorA?.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    expect(inputA?.value).toBe("edited-in-company-a");
+    expect(editorA?.value).toBe("Edited in company A");
 
     await act(async () => {
       root.render(
@@ -677,19 +667,33 @@ describe("RoutineTemplateDirectory", () => {
       );
     });
 
-    const inputB = document.body.querySelector<HTMLInputElement>(
-      'input[id$="field-github_author"]',
+    const editorB = document.body.querySelector<HTMLTextAreaElement>(
+      '[data-testid="template-instructions-editor"]',
     );
-    expect(inputB?.value).toBe("company-b-login");
+    expect(editorB?.value).toBe("Company B PR follow-up instructions.");
   });
 
-  it("disables setup fields while instructions are customized, allows resetting, and rejects empty instructions", async () => {
+  it("omits legacy setupFields, allows customizing and resetting instructions, and rejects empty instructions", async () => {
     const onInstall = vi.fn();
+    const templateWithLegacySetupFields: RoutineTemplateDetail[] = [
+      {
+        ...TEMPLATES[1]!,
+        setupFields: [
+          {
+            key: "github_author",
+            label: "GitHub username",
+            type: "text",
+            default: "cryppadotta",
+            required: true,
+          },
+        ],
+      },
+    ];
 
     await act(async () => {
       root.render(
         <RoutineTemplateDirectory
-          templates={TEMPLATES}
+          templates={templateWithLegacySetupFields}
           agents={AGENTS}
           projects={PROJECTS}
           initialSelectedSlug="hourly-pr-followup"
@@ -699,17 +703,16 @@ describe("RoutineTemplateDirectory", () => {
     });
 
     const dialog = document.body.querySelector('[role="dialog"]')!;
-    const setupInput = dialog.querySelector<HTMLInputElement>('input[id$="field-github_author"]')!;
-    const editor = dialog.querySelector<HTMLTextAreaElement>('[data-testid="template-instructions-editor"]')!;
-    expect(setupInput.disabled).toBe(false);
+    expect(dialog.querySelector('input[id$="field-github_author"]')).toBeNull();
+    expect(dialog.textContent).not.toContain("GitHub username");
 
-    // Edit instructions directly -> setup fields disable to prevent stale/ignored values
+    const editor = dialog.querySelector<HTMLTextAreaElement>('[data-testid="template-instructions-editor"]')!;
+
     const textAreaSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
     await act(async () => {
       textAreaSetter?.call(editor, "Custom PR instructions.");
       editor.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    expect(setupInput.disabled).toBe(true);
     expect(dialog.textContent).toContain("Reset instructions");
 
     // Clear instructions -> shows inline error and blocks install
@@ -727,14 +730,13 @@ describe("RoutineTemplateDirectory", () => {
     });
     expect(onInstall).not.toHaveBeenCalled();
 
-    // Clicking Reset instructions restores rendered template and re-enables setup fields
+    // Clicking Reset instructions restores original template instructions
     const resetBtn = Array.from(dialog.querySelectorAll("button")).find((btn) =>
       btn.textContent?.includes("Reset instructions"),
     )!;
     await act(async () => {
       resetBtn.click();
     });
-    expect(setupInput.disabled).toBe(false);
-    expect(editor.value).toContain("Track PRs by `cryppadotta`");
+    expect(editor.value).toContain("Follow open GitHub PRs authored by the connected GitHub account.");
   });
 });
