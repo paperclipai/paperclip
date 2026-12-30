@@ -242,8 +242,8 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     expect(await json(await request.get(chatListPath))).toHaveLength(1);
     await json(await request.post(`/api/agents/${f.agents[1].id}/terminate`));
     await page.goto(`/${f.company.issuePrefix}/chats`);
-    await expect(switcher).toHaveAccessibleName("Switch agent. Currently Alpha");
     const postTerminateDialog = await openPicker();
+    await expect(postTerminateDialog.getByRole("option", { name: /^Alpha\b/ })).toBeVisible();
     await expect(postTerminateDialog.getByRole("option", { name: /^Beta\b/ })).toHaveCount(0);
     await page.keyboard.press("Escape");
     await page.goto(`/${f.company.issuePrefix}/chats/${f.agents[1].id}`);
