@@ -2636,7 +2636,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/imports/apply",
   tags: ["companies"],
   summary: "Apply company import",
-  description: "Safe import into this company only: target must be { mode: \"existing_company\", companyId } for the route company or a new company, and collisionStrategy may be \"rename\" or \"skip\" (\"replace\" is rejected, so an existing agent is never overwritten). nameOverrides maps an incoming agent, project or issue slug to the name it should get. Preview never changes the company; apply creates or reuses resources and returns them.",
+  description: "Safe import into this company only: target must be { mode: \"existing_company\", companyId } for the route company or a new company, and collisionStrategy may be \"rename\" or \"skip\" (\"replace\" is rejected, so an existing agent is never overwritten). nameOverrides maps an incoming agent, project or issue slug to the name it should get. Preview never changes the company; apply creates or reuses resources and returns them. When you report the import, link each new agent at /<prefix>/agents/<agentId> and each new project at /<prefix>/projects/<projectId>.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(companyPortabilityImportSchema),
@@ -4066,6 +4066,7 @@ registry.registerPath({
   path: "/api/agents/me/secrets",
   tags: ["secrets"],
   summary: "List secrets accessible to the current agent run",
+  description: "Metadata only. Never post a secret value in a chat, task or document. When a person asks for a stored value or wants to replace it, explain that saved values cannot be shown and link the Secrets page at /<prefix>/company/settings/secrets, where they manage it.",
   responses: {
     200: {
       description: "Accessible secret metadata",
@@ -5998,11 +5999,13 @@ registry.registerPath({
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
+const PROJECT_ACCESS_PAGE = "The project's owner or an administrator changes who can see a private project on its Configuration page at /<prefix>/projects/<projectId>/configuration. When you cannot make the change, give the person that page as a Markdown link, in your reply or in the card you post.";
 registry.registerPath({
   method: "get",
   path: "/api/projects/{id}/access-members",
   tags: ["projects"],
   summary: "List project access members",
+  description: PROJECT_ACCESS_PAGE,
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
@@ -6012,6 +6015,7 @@ registry.registerPath({
   path: "/api/projects/{id}/access-members",
   tags: ["projects"],
   summary: "Add a project access member",
+  description: PROJECT_ACCESS_PAGE,
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(addProjectAccessMemberSchema),
@@ -6031,6 +6035,7 @@ registry.registerPath({
   path: "/api/projects/{id}/access-members/{memberId}",
   tags: ["projects"],
   summary: "Remove a project access member",
+  description: PROJECT_ACCESS_PAGE,
   request: { params: z.object({ id: z.string(), memberId: z.string() }) },
   responses: {
     200: r.ok(),
@@ -6308,7 +6313,7 @@ registry.registerPath({
   path: "/api/routines/{id}",
   tags: ["routines"],
   summary: "Update a routine",
-  description: `Agents can update only routines assigned to them and cannot reassign them. ${PLUGIN_MANAGED_ROUTINE_GUIDANCE}`,
+  description: `Agents can update routines assigned to them, routines the person they work for is responsible for, routines their shared team owns, and routines of agents that report directly to them when that person may assign tasks. Changing who runs a routine always needs that person to be allowed to assign tasks, also when you run it yourself. Turning on a routine that another agent runs, or changing its schedule, needs the same. After a change, link the routine at /<prefix>/routines/<routineId>. ${PLUGIN_MANAGED_ROUTINE_GUIDANCE}`,
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(updateRoutineSchema),

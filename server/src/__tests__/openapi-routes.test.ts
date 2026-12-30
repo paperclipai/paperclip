@@ -593,6 +593,22 @@ describe("openapi routes", () => {
     expect(paths["/api/routines/{id}/runs"].get.description).toContain("not an agent run id");
   });
 
+  it("tells agents which page to link for work they report or hand to a person", () => {
+    const spec = buildOpenApiSpec() as any;
+    for (const [path, method, page] of [
+      ["/api/projects/{id}/access-members", "get", "/<prefix>/projects/<projectId>/configuration"],
+      ["/api/projects/{id}/access-members", "post", "/<prefix>/projects/<projectId>/configuration"],
+      ["/api/projects/{id}/access-members/{memberId}", "delete", "/<prefix>/projects/<projectId>/configuration"],
+      ["/api/routines/{id}", "patch", "/<prefix>/routines/<routineId>"],
+      ["/api/companies/{companyId}/imports/apply", "post", "/<prefix>/agents/<agentId>"],
+      ["/api/agents/me/secrets", "get", "/<prefix>/company/settings/secrets"],
+    ] as const) {
+      expect(spec.paths[path][method].description, `${method} ${path}`).toContain(page);
+    }
+    expect(spec.paths["/api/routines/{id}"].patch.description).toContain("agents that report directly to them");
+    expect(spec.paths["/api/routines/{id}"].patch.description).toContain("Changing who runs a routine always needs that person to be allowed to assign tasks");
+  });
+
   it("documents owned conversation reads and exact revision access separately", () => {
     const spec = buildOpenApiSpec() as any;
     const boardSecurity = [{ BoardSessionAuth: [] }, { BoardApiKeyAuth: [] }];
