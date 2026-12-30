@@ -31,7 +31,7 @@ import {
   toolConnectionInstalls,
   type Db,
 } from "@paperclipai/db";
-import type { AiConnectionBinding } from "@paperclipai/shared";
+import type { AiConnectionBinding, Environment } from "@paperclipai/shared";
 import { resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
@@ -1156,7 +1156,7 @@ describePg("Round-2 warm prepare + environment + controller fastpaths (embedded 
 
     const lease1 = await runtime.acquireRunLease({
       companyId,
-      environment: environment!,
+      environment: environment as Environment,
       persistedExecutionWorkspace: { id: workspaceId, mode: "shared_workspace" },
       issueId,
       heartbeatRunId: run1Id,
@@ -1172,7 +1172,7 @@ describePg("Round-2 warm prepare + environment + controller fastpaths (embedded 
     try {
       const lease2 = await runtime.acquireRunLease({
         companyId,
-        environment: environment!,
+        environment: environment as Environment,
         persistedExecutionWorkspace: { id: workspaceId, mode: "shared_workspace" },
         issueId,
         heartbeatRunId: run2Id,
@@ -1333,7 +1333,7 @@ describePg("Round-2 warm prepare + environment + controller fastpaths (embedded 
 
     const lease1 = await runtime.acquireRunLease({
       companyId,
-      environment: environment!,
+      environment: environment as Environment,
       persistedExecutionWorkspace: { id: workspaceId, mode: "shared_workspace" },
       issueId,
       heartbeatRunId: run1Id,
@@ -1349,7 +1349,7 @@ describePg("Round-2 warm prepare + environment + controller fastpaths (embedded 
     try {
       const lease2 = await runtime.acquireRunLease({
         companyId,
-        environment: environment!,
+        environment: environment as Environment,
         persistedExecutionWorkspace: { id: workspaceId, mode: "shared_workspace" },
         issueId,
         heartbeatRunId: run2Id,

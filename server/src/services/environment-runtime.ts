@@ -4655,11 +4655,13 @@ function createPluginEnvironmentDriver(
 
       try {
         // After environmentResumeLease transfers claimant ownership in the plugin,
-        // commit the warm lease rotation in one atomic CTE when preconditions hold.
+        // commit the attached warm lease rotation in one atomic CTE when preconditions hold.
         if (
           resumed &&
           previous &&
+          previous.providerLeaseId &&
           resumed.providerLeaseId === previous.providerLeaseId &&
+          hasAttachedTaskRunner(previous.providerLeaseId) &&
           warm &&
           !handoffPrevious &&
           !input.replacementWorkspaceCreation &&
