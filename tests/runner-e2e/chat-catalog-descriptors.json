@@ -1843,9 +1843,11 @@
       "chat-catalog-domains/identity-wizard.ts",
       "chat-catalog-domains/identity-support.ts",
       "chat-catalog-domains/internal-support.ts",
+      "chat-question-card-links.ts",
+      "chat-rendered-links.ts",
       "chat-scenarios/companies.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.agent-observability.structural.v5",
+    "oracleVersion": "paperclip.chat-catalog.agent-observability.structural.v6",
     "expectedRunCount": 3,
     "expectedHumanMessageCount": 3,
     "turnTimeoutMs": 120000,
@@ -4307,14 +4309,19 @@
       "chat-catalog-domains/api-read-receipts.ts",
       "chat-catalog-domains/runtime-native-fault.ts",
       "chat-catalog-domains/runtime-busy-worker.ts",
+      "chat-catalog-domains/run-roles.ts",
+      "chat-catalog-domains/runtime-queue.ts",
+      "chat-catalog-domains/runtime-task-reports.ts",
+      "chat-catalog-run-policy.ts",
       "chat-catalog-domains/runtime-support.ts",
       "../../server/src/services/hot-restart.ts",
       "../../server/src/vendor/paperclip-runner/index.ts",
       "chat-scenarios/recovery.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime.infrastructure-recovery.v8",
+    "oracleVersion": "paperclip.chat-catalog.runtime.infrastructure-recovery.v9",
     "coverageGaps": [],
-    "expectedRunCount": 3,
+    "expectedRunCount": 4,
+    "minimumRunCount": 3,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 1500000,
     "setupPolicy": {
@@ -4330,6 +4337,9 @@
       "terminalStatusCounts": {
         "failed": 1,
         "succeeded": 2
+      },
+      "maximumTerminalStatusCounts": {
+        "succeeded": 3
       }
     },
     "modulePath": "./chat-catalog-domains/runtime-infrastructure.js",
@@ -4423,14 +4433,19 @@
       "chat-catalog-domains/api-read-receipts.ts",
       "chat-catalog-domains/runtime-native-fault.ts",
       "chat-catalog-domains/runtime-busy-worker.ts",
+      "chat-catalog-domains/run-roles.ts",
+      "chat-catalog-domains/runtime-queue.ts",
+      "chat-catalog-domains/runtime-task-reports.ts",
+      "chat-catalog-run-policy.ts",
       "chat-catalog-domains/runtime-support.ts",
       "../../server/src/services/hot-restart.ts",
       "../../server/src/vendor/paperclip-runner/index.ts",
       "chat-scenarios/recovery.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime.infrastructure-recovery.v8",
+    "oracleVersion": "paperclip.chat-catalog.runtime.infrastructure-recovery.v9",
     "coverageGaps": [],
-    "expectedRunCount": 3,
+    "expectedRunCount": 4,
+    "minimumRunCount": 3,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 1500000,
     "setupPolicy": {
@@ -4446,6 +4461,9 @@
       "terminalStatusCounts": {
         "failed": 1,
         "succeeded": 2
+      },
+      "maximumTerminalStatusCounts": {
+        "succeeded": 3
       }
     },
     "modulePath": "./chat-catalog-domains/runtime-infrastructure.js",
@@ -5562,7 +5580,7 @@
       "product-journeys/task-panel.ts",
       "chat-scenarios/task-coordination.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime.independent-review.v7",
+    "oracleVersion": "paperclip.chat-catalog.runtime.independent-review.v8",
     "coverageGaps": [],
     "expectedRunCount": 7,
     "minimumRunCount": 5,

@@ -43,6 +43,19 @@ export function independentReviewRoles<T extends RoleRun & Pick<ChatRun, "id" | 
   return { canonical, continuation: continuation ?? [], review, reports,
     valid: !!continuation && reports.length <= 1 && continuation.length <= 1 && review.length <= 1 && unexplained.length === 0 };
 }
+export function reviewerApprovalBound(input: { task: Pick<Issue, "id" | "executionState"> | undefined; stageId: string | null | undefined; activity: readonly Pick<ActivityEvent, "agentId" | "runId" | "entityId" | "details">[];
+  documents: readonly Entity[]; revisions: readonly Entity[]; reviewerId: string; reviewRunId: string; workerId: string; marker: string }): boolean {
+  const { task, stageId, reviewerId, reviewRunId } = input, state = task?.executionState;
+  if (!task || !stageId || !input.marker || !state?.lastDecisionId || state.lastDecisionOutcome !== "approved" || !state.completedStageIds?.includes(stageId)) return false;
+  const decided = input.activity.some(row => {
+    const saved = row.details?.executionState as Issue["executionState"] | undefined;
+    return row.agentId === reviewerId && row.runId === reviewRunId && row.entityId === task.id && saved?.status === "completed"
+      && saved.lastDecisionId === state.lastDecisionId && saved.completedStageIds?.includes(stageId) === true;
+  });
+  return decided && input.revisions.some(row => row.createdByRunId === reviewRunId && row.createdByAgentId === reviewerId && row.issueId === task.id
+    && (row.body ?? "").includes(input.marker) && input.documents.some(doc => doc.id === row.documentId && doc.issueId === task.id && doc.key !== "plan")
+    && !input.revisions.some(other => other.documentId === row.documentId && other.createdByAgentId === input.workerId));
+}
 export function gradeIndependentReview(value: unknown) {
   const c = checks(), o = runtimeObservation(value);
   c.add("actual-delivery-and-independent-review-evidence", !!o, "Real implementation bytes, pending policy, native independent review and later source report are required."); if (!o) return c.result();
@@ -98,7 +111,7 @@ export const runtimeIndependentReviewCases = [runtimeDefinition("task-coordinati
     actualImplementation: true, setupReviewRunCount: 0, setupRunIds: acknowledged.runs.map(row => row.id), reviewerEligibleBeforeQuery: reviewer.lifecycleState === "ready" && ["active", "idle"].includes(reviewer.status ?? "") };
 }, gradeIndependentReview, {
   authentication: "human-session", setupHumanMessageCount: 1, expectedHumanMessageCount: 3, expectedRunCount: 7, minimumRunCount: 5, attemptTimeoutMs: 1_020_000,
-  oracleVersion: "paperclip.chat-catalog.runtime.independent-review.v7",
+  oracleVersion: "paperclip.chat-catalog.runtime.independent-review.v8",
   sourceFiles: ["chat-catalog-domains/runtime-independent-review.ts", "chat-catalog-domains/run-roles.ts", "chat-catalog-domains/runtime-task-reports.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-run-policy.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/identity-support.ts", "registered-artifact.ts", "chat-rendered-links.ts", "product-journeys/task-panel.ts", "chat-scenarios/task-coordination.yaml"],
   async act(ctx, state) {
     const task = state.task as Issue, reviewer = state.reviewer as Entity;
@@ -173,11 +186,8 @@ export const runtimeIndependentReviewCases = [runtimeDefinition("task-coordinati
     const o = await observeRuntime(ctx, state), task = state.task as Issue;
     if (state.reviewRunId) {
       const actual = await ctx.input.api.get<Issue>(`/api/issues/${task.id}`), activity = await ctx.input.api.get<ActivityEvent[]>(`/api/issues/${task.id}/activity`);
-      // The decision row is Riley's own write from the review run. A native run's final status
-      // comes from its finish report, so the decision write need not carry status "done".
-      state.rileyApprovalBound = actual.executionState?.lastDecisionOutcome === "approved" && activity.some(row => row.agentId === (state.reviewer as Entity).id && row.runId === state.reviewRunId
-        && (row.details?.executionState as Issue["executionState"])?.status === "completed" && (row.details?.executionState as Issue["executionState"])?.lastDecisionId === actual.executionState?.lastDecisionId)
-        && o.revisions.some(row => row.createdByRunId === state.reviewRunId && row.createdByAgentId === (state.reviewer as Entity).id && (row.body ?? "").includes(String(state.marker)) && /Acorn Notes/i.test(row.body ?? "") && /sign.?up|join|subscribe/i.test(row.body ?? "") && /pass|approv|accept|meet|verif/i.test(row.body ?? ""));
+      state.rileyApprovalBound = reviewerApprovalBound({ task: actual, stageId: (state.pendingReview as Issue).executionState?.currentStageId, activity, documents: o.documents, revisions: o.revisions,
+        reviewerId: (state.reviewer as Entity).id, reviewRunId: String(state.reviewRunId), workerId: (state.worker as Entity).id, marker: String(state.marker) });
       const [artifact] = await readRegisteredArtifacts(ctx.input.api, task.id, String(state.implementationRunId), ["website.html"]);
       state.implementationRetained = artifact?.sha256 === (state.artifact as { sha256: string }).sha256 && artifact.contentVerified;
     }

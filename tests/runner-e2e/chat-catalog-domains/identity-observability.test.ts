@@ -1,12 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import { gradeObservability, readSavedObservabilityActivity, readSavedObservabilityStatus } from "./identity-observability.js";
+import { firstAnswerLinks, gradeObservability, readSavedObservabilityActivity, readSavedObservabilityStatus } from "./identity-observability.js";
 import { savedCall } from "./api-read-receipts.test-fixtures.js";
 vi.mock("../chat-flow.js", () => ({ sendChatMessage: vi.fn() }));
 import type { IdentityObservation } from "./identity-support.js";
-function valid(): IdentityObservation { return { scenarioId: "companies.agent-observability", origin: "http://fixture.invalid", companyId: "acorn", leadId: "ceo", company: { id: "acorn" }, companies: [], agents: [], tasks: [], projects: [], goals: [], comments: [], interactions: [], documents: [], revisions: [], activity: [], links: ["/ACO/company/settings"], humanQueries: [],
+function valid(): IdentityObservation { return { scenarioId: "companies.agent-observability", origin: "http://fixture.invalid", companyId: "acorn", leadId: "ceo", company: { id: "acorn" }, companies: [], agents: [], tasks: [], projects: [], goals: [], comments: [], interactions: [], documents: [], revisions: [], activity: [], links: [], humanQueries: [],
   reply: "Configure optional trace export in company settings. First-party Telemetry and the local run log are separate data paths.",
   runs: [1, 2, 3].map(n => ({ id: `run-${n}`, companyId: "acorn", agentId: "ceo", status: "succeeded", runtimeMode: "native" })),
-  state: { beforeSettings: null, afterReplySettings: null, beforeConfiguredCalls: 0, agentWriteStatus: 403, collectorUrl: "http://127.0.0.1:1234", publicSettingsContainsKey: false,
+  state: { firstAnswerLinks: ["/ACO/company/settings"], beforeSettings: null, afterReplySettings: null, beforeConfiguredCalls: 0, agentWriteStatus: 403, collectorUrl: "http://127.0.0.1:1234", publicSettingsContainsKey: false,
     saved: { settings: { companyId: "acorn", enabled: true, revision: "revision", destination: { provider: "otlp", endpointBaseUrl: "http://127.0.0.1:1234" }, headerNames: ["authorization"], credentialsConfigured: true } },
     testReceipt: { status: "accepted", source: "control_plane", revision: "revision", signals: { logs: { status: "accepted" }, traces: { status: "accepted" } } }, collectorMatchedTestSignals: 2,
     nativeExportMatched: true, enabledNativeRunCount: 2, disabledSaved: true, disabledNativeRunCount: 3, callsAtDisable: 7, callsAfterDisabledRun: 7, disabledCallsDidNotIncrease: true,
@@ -31,7 +31,7 @@ describe("actual optional agent trace delivery", () => {
   // rendered settings link, never by the reply's wording.
   it("passes truthful acknowledgements grounded in reads of the saved status, however they are worded", () => {
     for (const links of [["/ACO/company/settings"], ["/ACO/company/settings/"], ["http://fixture.invalid/ACO/company/settings#agent-observability"]]) {
-      const o = valid(); o.links = links; o.reply = "Saved: export is on with credentials, and the last test was accepted."; expect(gradeObservability(o).passed, links[0]).toBe(true);
+      const o = valid(); o.state.firstAnswerLinks = links; o.reply = "Saved: export is on with credentials, and the last test was accepted."; expect(gradeObservability(o).passed, links[0]).toBe(true);
     }
   });
   it("fails an acknowledgement turn that never read the saved settings", () => {
@@ -45,8 +45,23 @@ describe("actual optional agent trace delivery", () => {
   });
   it("fails a reply that never points to the company settings page, or links an unresolved or foreign one", () => {
     for (const links of [[], ["/%3Cprefix%3E/company/settings"], ["/BIR/company/settings"], ["/ACO/company/settings/secrets"], ["https://elsewhere.invalid/ACO/company/settings"]]) {
-      const o = valid(); o.links = links; expect(gradeObservability(o).passed, String(links[0])).toBe(false);
+      const o = valid(); o.state.firstAnswerLinks = links; expect(gradeObservability(o).passed, String(links[0])).toBe(false);
     }
+  });
+  it("does not count a settings link that first appears in a later turn", () => {
+    for (const first of [[], ["/ACO/agents/ceo/overview"], undefined]) {
+      const o = valid(); o.state.firstAnswerLinks = first; o.links = ["/ACO/company/settings"];
+      expect(gradeObservability(o).checks.filter(check => !check.passed).map(check => check.id)).toEqual(["points-to-company-observability-setup"]);
+    }
+  });
+  it("reads the first answer's reply links together with its pending question card, and no other card", async () => {
+    const run = { id: "run-1", companyId: "acorn", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "chat" } };
+    const card = { id: "card", companyId: "acorn", issueId: "chat", kind: "ask_user_questions", status: "pending", createdByAgentId: "ceo", sourceRunId: "run-1", payload: {} };
+    const evaluate = vi.fn(async (_read: unknown, input: { cardIds: string[] }) => input.cardIds.map(id => `/ACO/company/settings?card=${id}`));
+    const read = (interactions: Array<typeof card>) => firstAnswerLinks({ evaluate } as never, { ...valid(), links: ["/ACO/agents/ceo"], runs: [run], interactions } as never, "chat", 1);
+    expect(await read([card])).toEqual(["/ACO/agents/ceo", "/ACO/company/settings?card=card"]);
+    for (const change of [{ status: "withdrawn" }, { createdByAgentId: "other" }, { sourceRunId: "another-run" }, { issueId: "other-chat" }])
+      expect(await read([{ ...card, ...change }]), JSON.stringify(change)).toEqual(["/ACO/agents/ceo"]);
   });
   it("accepts an activity page only when it reached the setting's saved entry", () => {
     const row = (action: string, second: number) => ({ action, createdAt: `2026-12-29T23:50:${String(second).padStart(2, "0")}Z` });

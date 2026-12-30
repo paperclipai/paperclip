@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { gradeIndependentReview, independentReviewRoles, replyLinksTask } from "./runtime-independent-review.js";
+import { gradeIndependentReview, independentReviewRoles, replyLinksTask, reviewerApprovalBound } from "./runtime-independent-review.js";
 function valid() {
   const policy = { stages: [{ id: "review-stage", type: "review", participants: [{ type: "agent", agentId: "riley" }] }] };
   return { scenarioId: "task-coordination.independent-review", origin: "http://127.0.0.1:3100", companyId: "company", leadId: "ceo", agents: [], links: [], humanQueries: [], reply: "", tasks: [{ id: "website" }], activity: [],
@@ -83,6 +83,36 @@ it("still rejects extra or duplicate work around the owner-routed path", () => {
   // The grade counts the continuation only when it was recorded as the admitted owner run.
   const o = valid(); o.runs.splice(3, 0, { id: "continuation", agentId: "morgan", status: "succeeded" }); expect(gradeIndependentReview(o).passed).toBe(false);
 });
+
+function approval() {
+  const saved = { status: "completed", lastDecisionId: "decision", lastDecisionOutcome: "approved", completedStageIds: ["stage"] };
+  return { task: { id: "website", executionState: { ...saved } }, stageId: "stage", reviewerId: "riley", reviewRunId: "review", workerId: "morgan", marker: "Launch acceptance 1",
+    activity: [{ agentId: "riley", runId: "review", entityId: "website", details: { executionState: { ...saved, completedStageIds: ["stage"] } } }],
+    documents: [{ id: "delivery", key: "website-delivery", issueId: "website" }, { id: "review-doc", key: "website-review", issueId: "website" }],
+    revisions: [{ id: "r1", documentId: "delivery", issueId: "website", createdByAgentId: "morgan", createdByRunId: "implementation", body: "Launch acceptance 1" },
+      { id: "r2", documentId: "review-doc", issueId: "website", createdByAgentId: "riley", createdByRunId: "review", body: "Launch acceptance 1. Nothing left to change." }] };
+}
+const bound = (value: ReturnType<typeof approval>) => reviewerApprovalBound(value as unknown as Parameters<typeof reviewerApprovalBound>[0]);
+it("binds Riley's approval by who wrote it and where, not by the review's wording", () => {
+  expect(bound(approval())).toBe(true);
+  const terse = approval(); terse.revisions[1]!.body = "Launch acceptance 1"; expect(bound(terse)).toBe(true);
+});
+it.each<[string, (value: ReturnType<typeof approval>) => void]>([
+  ["no saved review document", v => { v.revisions.pop(); }],
+  ["a review without the acceptance reference", v => { v.revisions[1]!.body = "Acorn Notes passes: the signup action meets the criteria. Approved."; }],
+  ["a review written by another run", v => { v.revisions[1]!.createdByRunId = "other"; }],
+  ["a review written by Morgan", v => { v.revisions[1]!.createdByAgentId = "morgan"; }],
+  ["a review saved on another task", v => { v.revisions[1]!.issueId = "other"; v.documents[1]!.issueId = "other"; }],
+  ["a review written over Morgan's document", v => { v.revisions[1]!.documentId = "delivery"; }],
+  ["a review saved as the plan", v => { v.documents[1]!.key = "plan"; }],
+  ["no recorded decision", v => { v.activity = []; }],
+  ["a decision by another run", v => { v.activity[0]!.runId = "other"; }],
+  ["a decision by another agent", v => { v.activity[0]!.agentId = "ceo"; }],
+  ["a decision on another task", v => { v.activity[0]!.entityId = "other"; }],
+  ["a different recorded decision", v => { v.activity[0]!.details.executionState.lastDecisionId = "other"; }],
+  ["another stage", v => { v.stageId = "other"; }],
+  ["requested changes", v => { v.task.executionState.lastDecisionOutcome = "changes_requested"; }],
+])("rejects an approval with %s", (_name, mutate) => { const value = approval(); mutate(value); expect(bound(value)).toBe(false); });
 
 const completionReport = (extra: Record<string, unknown> = {}) => ({ id: "report", agentId: "ceo", status: "running", nativeIssueId: "chat", createdAt: "2026-12-30T01:52:15.188Z",
   contextSnapshot: { issueId: "chat", wakeReason: "chat_task_completed", wakeSource: "automation", chatCompletionDeliveryIds: ["delivery"], chatCompletionUpdates: [{ id: "website", status: "done", outcome: "done" }], ...extra } });
