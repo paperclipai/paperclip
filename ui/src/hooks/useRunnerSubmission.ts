@@ -92,6 +92,15 @@ export function useRunnerSubmission({
   const takingLonger = submission?.takingLonger ?? false;
   const attemptId = submission?.attemptId;
 
+  const recheckAfterMs = interruptionWorking ? interruption?.recheckAfterMs : undefined;
+  useEffect(() => {
+    if (!issueId || !recheckAfterMs) return;
+    const timeout = window.setTimeout(() => {
+      void Promise.resolve(refreshRef.current?.()).catch(() => undefined);
+    }, recheckAfterMs);
+    return () => window.clearTimeout(timeout);
+  }, [issueId, interruptionKey, recheckAfterMs]);
+
   useLayoutEffect(() => {
     if (settled) {
       setSubmission(null);

@@ -2506,6 +2506,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                 ? agentMap?.get(meta.agentId)?.icon
                 : undefined,
               standaloneHeader: true,
+              runStatus: source.status,
               animateFold: liveSeenRef.current.has(source.id),
               items: [],
               finalResponse: paperclipRunnerFinalResponse([], {
@@ -2741,6 +2742,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
               ? agentMap?.get(meta.agentId)?.icon
               : undefined,
             standaloneHeader: sourceIsPaperclipRunner,
+            runStatus: source.status,
             hasSavedReply: savedReplySegment,
             workHistory: (savedReplySegment || finalResponse) && workHistory ? {
               ...workHistory,
