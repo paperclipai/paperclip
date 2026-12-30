@@ -106,6 +106,37 @@ function fileOf(file: string, source: string): string {
   return place.replace(/\.js$/, "").replace(/(\.ts)?$/, ".ts");
 }
 
+function identifiers(syntax: Syntax): string[] {
+  return everyPart(syntax).filter((part) => part.type === "Identifier").map((part) => part.name!);
+}
+
+function uncheckedHandlers(parts: Syntax[], text: string) {
+  const handlers: { uses: string[]; shown: string }[] = [];
+  for (const part of parts) {
+    const isTry = part.type === "TryStatement";
+    const method = part.type === "CallExpression" ? part.callee?.property?.name : undefined;
+    if (!isTry && method !== "catch" && method !== "then") continue;
+
+    const work = isTry ? part.block : part.callee?.object;
+    const handler = isTry ? part.handler : part.arguments?.[method === "then" ? 1 : 0];
+    if (!work || !handler) continue;
+
+    const shown = text.slice(handler.start, handler.end);
+    const caught = isTry ? handler.param?.name : handler.params?.[0]?.name;
+    const body = everyPart(handler);
+    const passesOn = caught !== undefined && body.some(
+      (inner) => inner.type === "ThrowStatement" && inner.argument?.type === "Identifier" && inner.argument.name === caught,
+    );
+    const isCause = body.some(
+      (inner) => inner.type === "Property" && inner.key?.name === "cause" && isSyntax(inner.value) && inner.value.name === caught,
+    );
+    if (passesOn || isCause || /\b(throwIfRepositoryUnavailable|ifGitFails|ifGitGivesNoResult|restorationFailureAt)\b/.test(shown)) continue;
+
+    handlers.push({ uses: identifiers(work), shown: shown.trim().replace(/\s+/g, " ") });
+  }
+  return handlers;
+}
+
 function findHiddenErrors(files: readonly string[], readText: (file: string) => string = read): string[] {
   const started = ["withServerGit", "withServerGitNetwork", "serverGit", "serverGitBytes", "withServerRepositoriesHeld", "cleanServerRepositories", "prepareServerRepository"];
   const entries = files.map((file) => {
@@ -116,12 +147,13 @@ function findHiddenErrors(files: readonly string[], readText: (file: string) => 
     const functions = parts.flatMap((part) => /^(Function|Class)Declaration$/.test(part.type) && part.id && part.body ? [{ name: part.id.name!, body: part.body }]
       : part.type === "VariableDeclarator" && part.id?.name && part.init?.body && /Function/.test(part.init.type) ? [{ name: part.id.name, body: part.init.body }]
         : shared.has(part) && part.id?.name && part.init ? [{ name: part.id.name, body: part.init }] : [])
-      .map(({ name, body }) => ({ name, uses: new Set(everyPart(body).flatMap((part) => part.type === "Identifier" ? [part.name!] : [])) }));
+      .map(({ name, body }) => ({ name, uses: new Set(identifiers(body)) }));
     const imported = parts.flatMap((part) => part.type === "ImportDeclaration" ? part.specifiers!.filter(({ type }) => type === "ImportSpecifier")
       .map((entry) => ({ name: entry.local!.name!, original: entry.imported!.name!, from: fileOf(file, String(part.source!.value)) }))
       : part.type === "VariableDeclarator" && part.init ? everyPart(part.init).filter(({ type }) => type === "ImportExpression").flatMap(({ source }) =>
         everyPart(part.id!).filter(({ type, value }) => type === "Property" && isSyntax(value)).map((entry) => ({ name: (entry.value as Syntax).name!, original: entry.key!.name!, from: fileOf(file, String(source!.value)) }))) : []);
-    return { file, text, parts, functions, imported, startsGit: new Set(started) };
+    // Resolve names across files without keeping every source tree alive.
+    return { file, handlers: uncheckedHandlers(parts, text), functions, imported, startsGit: new Set(started) };
   });
   const byFile = new Map(entries.map((entry) => [entry.file, entry]));
   for (let isChanged = true; isChanged;) {
@@ -134,17 +166,9 @@ function findHiddenErrors(files: readonly string[], readText: (file: string) => 
       }
     }
   }
-  return entries.flatMap(({ file, text, parts, startsGit }) => parts.flatMap((part) => {
-    const method = part.type === "CallExpression" ? part.callee?.property?.name : null;
-    const [work, handler] = part.type === "TryStatement" ? [part.block, part.handler]
-      : method === "catch" ? [part.callee!.object, part.arguments![0]] : method === "then" ? [part.callee!.object, part.arguments![1]] : [];
-    if (!work || !handler || !everyPart(work).some(({ type, name }) => type === "Identifier" && startsGit.has(name!))) return [];
-    const shown = text.slice(handler.start, handler.end);
-    const caught = part.type === "TryStatement" ? part.handler!.param?.name : handler.params?.[0]?.name;
-    const passesOn = caught !== undefined && everyPart(handler).some((inner) => inner.type === "ThrowStatement" && inner.argument?.type === "Identifier" && inner.argument.name === caught);
-    const isCause = everyPart(handler).some((inner) => inner.type === "Property" && inner.key?.name === "cause" && isSyntax(inner.value) && inner.value.name === caught);
-    return passesOn || isCause || /\b(throwIfRepositoryUnavailable|ifGitFails|ifGitGivesNoResult|restorationFailureAt)\b/.test(shown) ? [] : [`${file}: ${shown.trim().replace(/\s+/g, " ")}`];
-  }));
+  return entries.flatMap(({ file, handlers, startsGit }) =>
+    handlers.filter(({ uses }) => uses.some((name) => startsGit.has(name))).map(({ shown }) => `${file}: ${shown}`),
+  );
 }
 
 describe("starts of Git by the server", () => {
@@ -178,12 +202,21 @@ describe("starts of Git by the server", () => {
     expect(findHiddenErrors(["example.ts"], () => text.replace(/=> (null|\[\])\)/, "=> { throwIfRepositoryUnavailable(error); })").replace("() => { throw new Error('not a checkout'); }", "(error) => { throw error; }").replace("{ count", "{ throwIfRepositoryUnavailable(error); count").replace("catch {", "catch (error) { throwIfRepositoryUnavailable(error);"))).toEqual([]);
   });
 
-  it("are followed through a module that is loaded later", () => {
+  it("are followed across imports before checking error handlers", () => {
     const files: Record<string, string> = {
-      "src/a.ts": "export async function look() { return await serverGit([]); }",
-      "src/b.ts": "const [{ look: read }] = await Promise.all([import('./a.js')]);\nconst x = await read().catch(() => null);",
+      "src/view.ts": `
+        import { load as read } from "./data.js";
+        read().then((result) => result.stdout, () => null);
+        read().catch((error) => { throw new Error("busy", { cause: error }); });
+        fetch("/status").catch(() => false);
+      `,
+      "src/data.ts": `
+        const [{ look: query }] = await Promise.all([import("./git.js")]);
+        export function load() { return query(); }
+      `,
+      "src/git.ts": "export function look() { return serverGit([]); }",
     };
-    expect(findHiddenErrors(Object.keys(files), (file) => files[file]!)).toEqual(["src/b.ts: () => null"]);
+    expect(findHiddenErrors(Object.keys(files), (file) => files[file]!)).toEqual(["src/view.ts: () => null"]);
   });
 
   it("use the helper in every file that is listed as moved", () => {
