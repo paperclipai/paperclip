@@ -37,6 +37,8 @@ import {
   parseLabelFilterExpr,
   parseSchemaRef,
   SCHEMA_REF_REGEX,
+  type AskUserQuestionsPayload,
+  type AskUserQuestionsResult,
   type BoardEventView,
   type DeploymentMode,
   type InteractionView,
@@ -103,6 +105,7 @@ import {
   tryResolveFastBoardReadActor,
 } from "../services/headless-common.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
+import { firstQuestionAnswerText } from "../services/headless-interaction-answer.js";
 import { emitChatStartedIfFirstOwnerTurn } from "../services/product-telemetry.js";
 import {
   createBatchIssuesPlan,
@@ -187,7 +190,12 @@ function mapInteractionRowToView(
         ? result.summaryMarkdown
         : typeof result.answer === "string"
           ? result.answer
-          : null,
+          : kind === "ask_user_questions"
+            ? firstQuestionAnswerText(
+                row.payload as AskUserQuestionsPayload | null,
+                row.result as AskUserQuestionsResult | null,
+              )
+            : null,
     note:
       typeof result.reason === "string"
         ? result.reason

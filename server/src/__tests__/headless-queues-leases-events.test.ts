@@ -41,6 +41,7 @@ import {
   type BoardEventView,
   type HeadlessIssueView,
   type InteractionView,
+  type ThreadDetailView,
   type ScheduleView,
   type TaskClaimView,
 } from "@paperclipai/shared";
@@ -1486,6 +1487,7 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
           question: "Approve rollout?",
           choices: ["yes", "no"],
           claimToken: qrClaim.claimToken,
+          idempotencyKey: "approve-rollout",
         }),
       },
     );
@@ -1505,6 +1507,26 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
     const resolvedEv = (await waitEvRes.json()) as BoardEventView;
     expect(resolvedEv.type).toBe("interaction.resolved");
     expect(resolvedEv.payload.interactionId).toBe(askView.id);
+
+    const repeatedAskRes = await fetch(`${baseUrl}/api/issues/${qrTask.id}/ask`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        question: "Approve rollout?",
+        choices: ["yes", "no"],
+        idempotencyKey: "approve-rollout",
+      }),
+    });
+    expect(repeatedAskRes.status).toBe(200);
+    expect(await repeatedAskRes.json()).toMatchObject({
+      id: askView.id,
+      status: "answered",
+      answer: "yes",
+    });
+    const threadRes = await fetch(`${baseUrl}/api/issues/${qrTask.id}?view=thread`);
+    expect(threadRes.status).toBe(200);
+    const thread = (await threadRes.json()) as ThreadDetailView;
+    expect(thread.interactions.find((entry) => entry.id === askView.id)?.answer).toBe("yes");
 
     // 5. Completing a blocker with an unfinalized workspace withholds task.ready, then workspace_finalize backstop wakes waiting pool workers
     const [finalizeChannel] = await db

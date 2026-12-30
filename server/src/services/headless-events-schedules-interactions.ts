@@ -41,6 +41,7 @@ import { logActivity, publishActivity, type ActivityPublication } from "./activi
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { ensureChannel } from "./headless-channels.js";
+import { firstQuestionAnswerText } from "./headless-interaction-answer.js";
 import { heartbeatService } from "./heartbeat.js";
 import { listIssueDependencyReadinessMap } from "./issues.js";
 import { logger } from "../middleware/logger.js";
@@ -128,7 +129,11 @@ function serializeInteractionRow(
   if (row.result) {
     if (kind === "ask_user_questions") {
       const res = row.result as AskUserQuestionsResult;
-      answer = res.summaryMarkdown ?? res.answers?.[0]?.otherText ?? res.reason ?? null;
+      answer =
+        res.summaryMarkdown ??
+        firstQuestionAnswerText(row.payload as AskUserQuestionsPayload, res) ??
+        res.reason ??
+        null;
       note = res.reason ?? null;
     } else {
       const res = row.result as RequestConfirmationResult;
