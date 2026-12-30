@@ -257,6 +257,7 @@ export function resolveCoordinatorDecisionKeyAction({
 
   // Cmd+Enter (Mac) / Ctrl+Enter triggers the selected card's primary action,
   // including when focus is inside a field within that selected card.
+  // composer-submit-ok: list shortcut, always needs the modifier.
   if ((metaKey || ctrlKey) && !shiftKey && key === "Enter") {
     return hasSelection && !repeat ? "primary_action" : "ignore";
   }

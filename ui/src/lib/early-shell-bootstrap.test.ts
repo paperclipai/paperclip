@@ -81,7 +81,7 @@ describe("early shell bootstrap adoption", () => {
         userId: "u1",
         companies: [],
         boardAccess: { userId: "u1", isInstanceAdmin: false, companyIds: ["c1"] },
-        workspacePreference: { userId: "u1", coordinatorWorkspaceEnabled: true, timeZone: null, updatedAt: null },
+        workspacePreference: { userId: "u1", coordinatorWorkspaceEnabled: true, timeZone: null, submitWithModEnter: null, updatedAt: null },
       },
     };
     setEarlyGlobal(EARLY_SESSION_BOOTSTRAP_GLOBAL, {

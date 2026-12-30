@@ -268,7 +268,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableLegacyComposerSubmit: {
     title: "Command/Ctrl+Enter to Submit",
     description:
-      "Require Command/Ctrl+Enter to submit task replies and new tasks. Enter inserts a new line.",
+      "Default send shortcut for people who have not chosen their own in Settings → Profile. When on, Command/Ctrl+Enter sends and Enter adds a new line.",
     tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,
