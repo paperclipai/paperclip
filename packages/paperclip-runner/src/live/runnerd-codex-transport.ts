@@ -8,13 +8,13 @@ import { resolveGrokDisableWebSearch, admittedGrokWebSearchPolicy } from "../dri
 import { PRP_COMPLETION_TOOL_NAME, PRP_COMPLETION_RESULT_BRIDGE_INPUT_SCHEMA } from "../contracts/completion-result.js";
 import { RunnerLaunchPreparationStore } from "./runner-launch-preparation-store.js";
 import type { PreparedRunnerProviderLaunch, RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
-import { preparedRunnerLaunchWorkingDirectory, validatePreparedRunnerLaunch, runnerLaunchRequirementsDigest, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, preparedLaunchPolicy, recoveredRunnerLaunchParams, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, codexRuntimeContextReadOnlyRoots, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
+import { preparedRunnerLaunchWorkingDirectory, retargetPreparedRunnerProviderLaunch, validatePreparedRunnerLaunch, runnerLaunchPreparationDigest, runnerLaunchRequirementsDigest, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, preparedLaunchPolicy, recoveredRunnerLaunchParams, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, codexRuntimeContextReadOnlyRoots, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
 export { createRunnerdCodexAppServerArgs, resolveRunnerdAcpxPermissionMode, trustedRuntimeReadOnlyRoots, withCodexCollaborationRuntimeInstructions } from "./runner-provider-launch.js";
 import { applyProviderObservabilityEnvironment, redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
 import { redactProviderDiagnostic } from "../drivers/diagnostic-redaction.js";
 import type { RunnerExecutionDriver } from "../control-plane/runner-execution-driver.js";
 import { resolvePinnedOpenCodeCommand } from "../drivers/opencode/opencode-server-driver.js";
-import { OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS } from "../drivers/opencode/provider-proxy.js";
+import { OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS, OPENROUTER_IGNORED_HOSTS_ENV } from "../drivers/opencode/provider-proxy.js";
 import { bindAcpxCandidateAdmission, isAntigravityNativeTarget, parseAcpxCandidateAdmission, type AcpxCandidateAdmission, type AcpxCandidateStartupAdmission } from "../drivers/acpx/candidate-admission.js";
 import { ACPX_CAPABILITY_PROFILES } from "../drivers/acpx/capability-profiles.js";
 import { resolveClaudeEffort, admittedClaudeEffort } from "../drivers/acpx/claude-effort.js";
@@ -33,7 +33,7 @@ import { resolveCodexCommand } from "../drivers/codex/codex-command.js";
 import { isCanonicalProviderEventType } from "../provider-events.js";
 import { execFileSync } from "node:child_process";
 import { readLinuxProcessStartedAt } from "./linux-process-start.js";
-import { reapExitedRunnerLineage } from "./runner-lineage-reap.js";
+import { exitedRunnerLineageStopped, reapExitedRunnerLineage } from "./runner-lineage-reap.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync,
@@ -4576,6 +4576,7 @@ export const OPEN_CODE_RUNNER_ENVIRONMENT_KEYS = new Set([
   "PAPERCLIP_AI_PROXY_TOKEN",
   "PAPERCLIP_OPENROUTER_PROXY_URL",
   "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
+  OPENROUTER_IGNORED_HOSTS_ENV,
 ]);
 
 export function createSanitizedOpenCodeRunnerEnvironment(
@@ -4729,8 +4730,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #attachmentDownloadTail = Promise.resolve();
 
   downloadAttachment(grant: (turnId: string) => RunnerAttachmentDownloadGrant) {
-    const turnId = this.#durableTurnId;
-    const download = this.#attachmentDownloadTail.then(() => this.#downloadAttachment(turnId, grant));
+    const pendingAttach = this.#attachmentOperation;
+    const download = this.#attachmentDownloadTail.then(async () => {
+      if (pendingAttach) await pendingAttach.catch(() => undefined);
+      const turnId = this.#durableTurnId;
+      return this.#downloadAttachment(turnId, grant);
+    });
     this.#attachmentDownloadTail = download.then(() => undefined, () => undefined);
     return download;
   }
@@ -4833,6 +4838,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #durableTurnId = "";
   #authorizedTools: Record<string, unknown> | null = null;
   #runAttachTemplate: Record<string, unknown> | null = null;
+  #observedCredentialsRevision = 0;
+  #cachedLivePreparedLaunch: {
+    cacheKey: string;
+    requirements: RunnerProviderLaunchRequirements;
+    prepared: PreparedRunnerProviderLaunch;
+  } | null = null;
+  #lastPreparedRequirements: {
+    identity: DurableRecoveryIdentity;
+    requirements: RunnerProviderLaunchRequirements;
+  } | null = null;
   #preparedWorkingDirectory: string | null = null;
   #closed = false;
   readonly #closedSignal: Promise<void>;
@@ -5437,6 +5452,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     await waitForWarmAttachmentReadiness({
       graceMs: Math.max(reconnectGraceMs, Math.min(WARM_PROVIDER_PREPARATION_GRACE_MS,
         this.#sourceAttachmentDeadline === null ? Infinity : Math.max(0, this.#sourceAttachmentDeadline - Date.now()))),
+      confirmationGraceMs: this.#sourceAttachmentDeadline === null ? reconnectGraceMs : 0,
       waitForConnection: (deadline) => this.#awaitWarmRunnerConnection(Math.min(deadline, Date.now() + reconnectGraceMs)),
       snapshot: (deadline) => this.#commandResult(
         "session.snapshot",
@@ -5571,6 +5587,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (core.store.state.commands.some(command => command.status === "pending")) return false;
       await core.flushCheckpoint();
       this.#assertStartupOpen();
+      this.#cachedLivePreparedLaunch = null;
       this.#releaseEpisode = { source: structuredClone(core.store.state.identity), confirmed: false };
     }
     const episode = this.#releaseEpisode;
@@ -5779,6 +5796,124 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return { core, retainingSource };
   }
 
+  #hasSettledCompletedTurnOnCurrentRun(core: DurablePrpControlPlane): boolean {
+    const currentRunId = core.store.state.identity.runId;
+    const events = core.store.state.committedEvents;
+    const hasCompletedTurnForCurrentRun = events.some(
+      (event) =>
+        event.envelope.runId === currentRunId &&
+        (event.eventType === "turn.completed" || event.eventType === "run.terminal"),
+    );
+    if (!hasCompletedTurnForCurrentRun) return false;
+    const goalEvent = events.findLast(
+      (event) =>
+        event.eventType === "session.goal.updated" ||
+        event.eventType === "session.goal.cleared" ||
+        event.eventType === "session.goal.snapshot",
+    );
+    const goalPayload = record(record(goalEvent?.envelope.payload).payload);
+    const goal = record(goalPayload.goal);
+    const goalActive =
+      goalPayload.workingNow === true ||
+      (goalEvent?.eventType !== "session.goal.cleared" &&
+        (goal.status === "active" || goal.workingNow === true));
+    return (
+      !this.#turnStartResponsePending &&
+      this.#bridgedRuntimeInputs.size === 0 &&
+      !providerTurnIsActiveFromCommittedEvents(events) &&
+      !goalActive
+    );
+  }
+
+  #isSourceRecoveryReconciliation(targetRunId?: string): boolean {
+    if (
+      this.#sourceRecoveryIdentity !== null ||
+      this.#retainedSourceIdentity !== null ||
+      this.#sourceAttachmentDeadline !== null
+    ) {
+      return true;
+    }
+    const authorityRunId = this.#authorityRunId();
+    if (targetRunId !== undefined && authorityRunId !== undefined && authorityRunId !== targetRunId) {
+      return true;
+    }
+    return false;
+  }
+
+  #isLiveWarmStreamVerifiedQuiescent(core: DurablePrpControlPlane, targetRunId?: string): boolean {
+    if (
+      this.#closed ||
+      this.#failure !== null ||
+      this.#isSourceRecoveryReconciliation(targetRunId) ||
+      this.#releaseEpisode !== null ||
+      this.#sourceAttachmentDeadline !== null ||
+      this.#pendingWarmRecoveryCompletion !== null
+    ) {
+      return false;
+    }
+    return (
+      core.isLiveConnectionVerifiedQuiescentForWarmAttach() &&
+      this.#hasSettledCompletedTurnOnCurrentRun(core)
+    );
+  }
+
+  #transportLaunchEnvironmentDigest(): string {
+    return controllerCommandDigest({
+      runnerArtifact: this.#relaunchedRunnerArtifact ?? this.options.runnerArtifact ?? null,
+      runnerBinary: this.options.runnerBinary ?? null,
+      homeMode: this.options.homeMode ?? null,
+      runnerFilesystemRoot: this.options.runnerFilesystemRoot ?? null,
+      externallySandboxed: this.options.externallySandboxed === true,
+      acpxRuntimeDirectory: this.options.acpxRuntimeDirectory ?? null,
+      harnessStateDirectory: this.options.harnessStateDirectory ?? null,
+      codexCommand: this.options.codexCommand ?? null,
+      codexArgs: this.options.codexArgs ?? null,
+      providerNodeCommand: this.options.providerNodeCommand ?? null,
+      providerNodeCommandSha256: this.options.providerNodeCommandSha256 ?? null,
+      opencodeCommand: this.options.opencodeCommand ?? null,
+      opencodeCommandSha256: this.options.opencodeCommandSha256 ?? null,
+      opencodeProxyPath: this.options.opencodeProxyPath ?? null,
+      opencodeProxySha256: this.options.opencodeProxySha256 ?? null,
+      acpxSidecarPath: this.options.acpxSidecarPath ?? null,
+      acpxCandidateAdmission: this.options.acpxCandidateAdmission ?? null,
+      environment: this.options.environment ?? null,
+      observedCredentialsRevision: this.#observedCredentialsRevision,
+    });
+  }
+
+  #livePreparedLaunchCacheKey(requirements: RunnerProviderLaunchRequirements): string {
+    return `${runnerLaunchPreparationDigest(requirements)}:${this.#transportLaunchEnvironmentDigest()}`;
+  }
+
+  #cacheLivePreparedLaunch(
+    requirements: RunnerProviderLaunchRequirements,
+    prepared: PreparedRunnerProviderLaunch,
+  ): void {
+    this.#cachedLivePreparedLaunch = {
+      cacheKey: this.#livePreparedLaunchCacheKey(requirements),
+      requirements: structuredClone(requirements),
+      prepared: structuredClone(prepared),
+    };
+    this.#lastPreparedRequirements = {
+      identity: structuredClone(requirements.identity),
+      requirements: structuredClone(requirements),
+    };
+  }
+
+  #retargetCachedPreparedLaunch(
+    requirements: RunnerProviderLaunchRequirements,
+  ): PreparedRunnerProviderLaunch | null {
+    const cached = this.#cachedLivePreparedLaunch;
+    if (!cached || cached.cacheKey !== this.#livePreparedLaunchCacheKey(requirements)) {
+      return null;
+    }
+    try {
+      return retargetPreparedRunnerProviderLaunch(cached.prepared, requirements);
+    } catch {
+      return null;
+    }
+  }
+
   async #attachRunWork(input: {
     runId: string;
     turnId: string;
@@ -5795,12 +5930,19 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     const measureAttachStep = <T>(name: string, fn: () => Promise<T>): Promise<T> =>
       this.options.measureOperation ? this.options.measureOperation(name, fn) : fn();
+    const isSourceReconciliation = this.#isSourceRecoveryReconciliation(input.runId);
+    const usedQuiescentReadinessFastPath =
+      !isSourceReconciliation && !this.#releaseEpisode && this.#isLiveWarmStreamVerifiedQuiescent(core, input.runId);
+    const runReadinessCheck = () =>
+      usedQuiescentReadinessFastPath
+        ? Promise.resolve()
+        : this.#awaitWarmRunAttachmentReady();
     const canOverlapReadinessWithRegistration =
-      !retainingSource && !this.#releaseEpisode && !this.options.prepareLaunch && Boolean(this.options.controlPlaneRegistration);
+      !retainingSource && !this.#releaseEpisode && !this.options.prepareLaunch && !usedQuiescentReadinessFastPath && Boolean(this.options.controlPlaneRegistration);
     let overlappedRegistration: ControlPlaneRegistration | null = null;
     if (!canOverlapReadinessWithRegistration) {
       if (this.#releaseEpisode) await this.#resumeReleasedRunner(input.runId);
-      await measureAttachStep("runner.attach.readiness", () => this.#awaitWarmRunAttachmentReady());
+      await measureAttachStep("runner.attach.readiness", runReadinessCheck);
       if (retainingSource && !core.semanticToolResultsSettled()) await this.#settleOrphanedSourceToolInputs(core);
       if (retainingSource && !core.semanticToolResultsSettled()) {
         throw new NativeRunnerSourceReconciliationRequiredError("semantic");
@@ -5821,8 +5963,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       itemId: input.itemId,
     };
     if (canOverlapReadinessWithRegistration) {
-      const readinessPromise = measureAttachStep("runner.attach.readiness", () => this.#awaitWarmRunAttachmentReady());
-      const registrationPromise = measureAttachStep("runner.attach.registration", () => this.#registerControlPlane(core, desired));
+      const readinessPromise = measureAttachStep("runner.attach.readiness", runReadinessCheck);
+      const registrationPromise = measureAttachStep("runner.attach.registration", () => this.#registerControlPlane(core, desired)).then(
+        (acquired) => {
+          acquired.prefetchEndpoint?.();
+          return acquired;
+        },
+      );
       try {
         [, overlappedRegistration] = await Promise.all([readinessPromise, registrationPromise]);
       } catch (error) {
@@ -5859,7 +6006,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (this.options.prepareLaunch && !staged) {
       const priorProvider = record(runAttachTemplate.provider);
       const sourceRequirements = this.options.recoveryLaunch?.requirements;
-      const priorRequirements = new RunnerLaunchPreparationStore(this.#root).load(prior)?.requirements
+      const inMemoryPriorRequirements =
+        this.#lastPreparedRequirements && recoveryIdentityMatches(this.#lastPreparedRequirements.identity, prior)
+          ? this.#lastPreparedRequirements.requirements
+          : undefined;
+      const priorRequirements = inMemoryPriorRequirements
+        ?? new RunnerLaunchPreparationStore(this.#root).load(prior, core.preparedLaunchConfigurationId?.(prior))?.requirements
         ?? (sourceRequirements && recoveryIdentityMatches(sourceRequirements.identity, prior) ? sourceRequirements : undefined);
       const runtimeContext = currentRunGrant ? currentRunGrant.runtimeContext : priorRequirements?.runtimeContext
         ?? priorProvider.runtimeContext as NativeRuntimeContextSnapshot | null;
@@ -5885,11 +6037,88 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         runAttachTemplate, desired, runtimeContext, instructions, recordedRequirements,
       );
     }
+    const canReuseLivePreparedLaunch =
+      Boolean(attachLaunchRequirements) &&
+      !staged &&
+      !isSourceReconciliation &&
+      this.#releaseEpisode === null &&
+      this.#hasSettledCompletedTurnOnCurrentRun(core) &&
+      core.activeRunnerConnectionCount() === 1;
+    const cachedPreparedLaunch = canReuseLivePreparedLaunch && attachLaunchRequirements
+      ? this.#retargetCachedPreparedLaunch(attachLaunchRequirements)
+      : null;
+    // Host task-adoption owners (`authorizeRunnerAdoption !== undefined`) rely
+    // on `prepareLaunch` to advance host task identity before close/file RPCs
+    // and must durably commit `desired`'s configurationId before `run.attach`
+    // completes. When an external warm owner negotiates in-place socket rotation
+    // and its launch/host inputs match `cachedPreparedLaunch`, pre-bind the
+    // cached configurationId for crash safety and overlap registration + host
+    // `prepareLaunch` concurrently with `run.attach`.
+    const needsHostIdentityPrepare = Boolean(this.options.authorizeRunnerAdoption);
+    const overlapHostPrepareWithAttach =
+      cachedPreparedLaunch !== null &&
+      needsHostIdentityPrepare &&
+      usedQuiescentReadinessFastPath &&
+      Boolean(this.options.controlPlaneRegistration) &&
+      this.options.canOverlapWarmHostPrepareWithAttach?.(core) === true;
+    const skipRemotePrepareLaunch =
+      cachedPreparedLaunch !== null && !needsHostIdentityPrepare && !retainingSource;
+
+    let prefetchedEndpointStarted = overlappedRegistration !== null;
+    const registerAndPrefetch = async (): Promise<ControlPlaneRegistration> => {
+      const acquired = await measureAttachStep("runner.attach.registration", () => this.#registerControlPlane(core, desired));
+      if (!prefetchedEndpointStarted) {
+        prefetchedEndpointStarted = true;
+        acquired.prefetchEndpoint?.();
+      }
+      return acquired;
+    };
+
     let registration: ControlPlaneRegistration | null = overlappedRegistration;
+    let overlappedRegistrationPromise: Promise<ControlPlaneRegistration> | null = null;
+    let overlappedPreparePromise: Promise<PreparedRunnerProviderLaunch> | null = null;
     let preparedLaunchResult: PromiseSettledResult<PreparedRunnerProviderLaunch> | undefined;
-    if (registration === null && this.options.controlPlaneRegistration && attachLaunchRequirements) {
+    let cachedStoreSavePromise: Promise<void> | undefined;
+    let usedCachedStoreBinding = false;
+
+    if (overlapHostPrepareWithAttach && attachLaunchRequirements && cachedPreparedLaunch) {
+      preparedLaunchResult = { status: "fulfilled", value: cachedPreparedLaunch };
+      usedCachedStoreBinding = true;
+      if (registration === null && this.options.controlPlaneRegistration) {
+        overlappedRegistrationPromise = registerAndPrefetch();
+        void overlappedRegistrationPromise.catch(() => undefined);
+      }
+      overlappedPreparePromise = measureAttachStep("runner.attach.prepare_provider", () =>
+        this.#prepareOwnedProviderLaunch(attachLaunchRequirements!),
+      );
+      void overlappedPreparePromise.catch(() => undefined);
+    } else if (skipRemotePrepareLaunch && attachLaunchRequirements && cachedPreparedLaunch) {
+      preparedLaunchResult = { status: "fulfilled", value: cachedPreparedLaunch };
+      const cachedRuntimeContextChanged =
+        durableRecoveryInternals.canonicalJson(this.#cachedLivePreparedLaunch?.requirements.runtimeContext ?? null) !==
+        durableRecoveryInternals.canonicalJson(attachLaunchRequirements.runtimeContext);
+      usedCachedStoreBinding = !cachedRuntimeContextChanged;
+      if (cachedRuntimeContextChanged) {
+        const sourceLaunch =
+          this.options.recoveryLaunch &&
+          recoveryIdentityMatches(desired, this.options.recoveryLaunch.requirements.identity);
+        if (!sourceLaunch) {
+          const currentActiveIdentity = core.store.state.identity;
+          cachedStoreSavePromise = new RunnerLaunchPreparationStore(this.#root).saveAsync(
+            attachLaunchRequirements,
+            cachedPreparedLaunch,
+            currentActiveIdentity,
+            { activeConfigurationId: core.preparedLaunchConfigurationId?.(currentActiveIdentity) },
+          );
+          void cachedStoreSavePromise.catch(() => undefined);
+        }
+      }
+      if (registration === null && this.options.controlPlaneRegistration) {
+        registration = await registerAndPrefetch();
+      }
+    } else if (registration === null && this.options.controlPlaneRegistration && attachLaunchRequirements) {
       const [registrationResult, prepareResult] = await Promise.allSettled([
-        measureAttachStep("runner.attach.registration", () => this.#registerControlPlane(core, desired)),
+        registerAndPrefetch(),
         measureAttachStep("runner.attach.prepare_provider", () => this.#prepareOwnedProviderLaunch(attachLaunchRequirements!)),
       ]);
       if (registrationResult.status === "rejected") {
@@ -5898,7 +6127,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       registration = registrationResult.value;
       preparedLaunchResult = prepareResult;
     } else if (registration === null && this.options.controlPlaneRegistration) {
-      registration = await measureAttachStep("runner.attach.registration", () => this.#registerControlPlane(core, desired));
+      registration = await registerAndPrefetch();
     } else if (attachLaunchRequirements) {
       const prepared = await measureAttachStep("runner.attach.prepare_provider", () => this.#prepareOwnedProviderLaunch(attachLaunchRequirements!));
       preparedLaunchResult = { status: "fulfilled", value: prepared };
@@ -5917,21 +6146,50 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           throw preparedLaunchResult.reason;
         }
         if (preparedLaunchResult?.status === "fulfilled") {
-          await this.#commitPreparedOwnedProvider(runAttachTemplate, desired, attachLaunchRequirements, preparedLaunchResult.value);
+          if (usedCachedStoreBinding) {
+            this.#recordPreparedWorkingDirectory(preparedLaunchResult.value);
+            runAttachTemplate.provider = preparedLaunchResult.value.provider;
+            const sourceLaunch = this.options.recoveryLaunch
+              && recoveryIdentityMatches(desired, this.options.recoveryLaunch.requirements.identity);
+            if (!sourceLaunch) {
+              core.persistPreparedLaunchConfiguration(
+                desired,
+                preparedLaunchResult.value.configurationId,
+                preparedLaunchPolicy(attachLaunchRequirements),
+              );
+            }
+            this.#cacheLivePreparedLaunch(attachLaunchRequirements, preparedLaunchResult.value);
+          } else {
+            await this.#commitPreparedOwnedProvider(
+              runAttachTemplate,
+              desired,
+              attachLaunchRequirements,
+              preparedLaunchResult.value,
+              cachedStoreSavePromise,
+            );
+          }
         }
       }
       const connection: RunnerProcessConnection =
-        registration?.connection ??
-        (registration?.connectUrl
-          ? { mode: "connect", connectUrl: registration.connectUrl }
-          : { mode: "connect", connectUrl: core.connectUrl });
-      const commandId = `command_attach_${createHash("sha256")
+        overlapHostPrepareWithAttach && registration === null
+          ? { mode: "external" }
+          : registration?.connection ??
+            (registration?.connectUrl
+              ? { mode: "connect", connectUrl: registration.connectUrl }
+              : { mode: "connect", connectUrl: core.connectUrl });
+      const baseCommandId = `command_attach_${createHash("sha256")
         .update(`${prior.runId}:${desired.runId}:${desired.turnId}`)
         .digest("hex")
         .slice(0, 32)}`;
+      let commandId = baseCommandId;
       this.#assertStartupOpen();
       this.#runAttachTemplate = structuredClone(runAttachTemplate);
-      if (!staged && (this.options.provider ?? "codex") === "codex" && !this.options.prepareLaunch && this.options.onStagedRunAttachment) {
+      const isStagedRunAttachment =
+        Boolean(staged) ||
+        ((this.options.provider ?? "codex") === "codex" &&
+          !this.options.prepareLaunch &&
+          Boolean(this.options.onStagedRunAttachment));
+      if (!staged && isStagedRunAttachment) {
         // Registration already installed the target writer. Stage and queue
         // share the existing attachment checkpoint; no duplicate owner reads.
         core.stageRunAttachment(desired, runAttachTemplate);
@@ -5939,28 +6197,76 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const payload = {
         ...runAttachTemplate,
         paperclipNextAuthority: { identity: desired, connection,
+          ...(isStagedRunAttachment ? { staged: true as const } : {}),
           ...(this.options.acpxCandidateAdmission?.agent === "kimi"
             ? { candidateAdmission: bindAcpxCandidateAdmission(this.options.acpxCandidateAdmission, desired) } : {}),
         },
       };
+      const attachDeadline = () =>
+        this.#sourceAttachmentDeadline === null ? this.#coldAdmissionDeadline()
+          : Math.min(Date.now() + 30_000, this.#sourceAttachmentDeadline);
       core.queueCommand("run.attach", payload, commandId, true);
-      // Prefetch the read-only ingress endpoint in parallel with run.attach and
-      // physical_proof so activate() does not pay a serial Launcher connection RPC.
-      registration?.prefetchEndpoint?.();
+      if (!prefetchedEndpointStarted) {
+        prefetchedEndpointStarted = true;
+        registration?.prefetchEndpoint?.();
+      }
       // ACPX run attachment checkpoints the old sidecar and starts a fresh
       // provider process. Pi must use the same absolute cold-admission budget
       // as startup/recovery even though its Runner authority remains warm.
       // Other providers retain the ordinary command bound.
-      await measureAttachStep("runner.attach.command", () => this.#waitCommand(
-        "run.attach",
-        commandId,
-        this.#sourceAttachmentDeadline === null ? this.#coldAdmissionDeadline()
-          : Math.min(Date.now() + 30_000, this.#sourceAttachmentDeadline),
-        true,
-      ));
+      try {
+        await measureAttachStep("runner.attach.command", () => this.#waitCommand(
+          "run.attach",
+          commandId,
+          attachDeadline(),
+          true,
+        ));
+      } catch (attachCommandError) {
+        if (
+          usedQuiescentReadinessFastPath &&
+          !this.#closed &&
+          this.#failure === null &&
+          core.store.state.warmTransition === undefined &&
+          core.getCommand(commandId)?.status !== "completed"
+        ) {
+          // Fall back to explicit warm readiness probing if the live provider
+          // reported a transient post-turn settlement blocker on fast attach.
+          await measureAttachStep("runner.attach.readiness", () => this.#awaitWarmRunAttachmentReady());
+          commandId = `${baseCommandId}_retry`;
+          core.queueCommand("run.attach", payload, commandId, true);
+          await measureAttachStep("runner.attach.command", () => this.#waitCommand(
+            "run.attach",
+            commandId,
+            attachDeadline(),
+            true,
+          ));
+        } else {
+          throw attachCommandError;
+        }
+      }
       const attached = core.getCommand(commandId);
       if (attached?.status !== "completed") {
         throw new Error("native_runner_prp_run_rotation_failed");
+      }
+
+      let freshOverlappedPrepared: PreparedRunnerProviderLaunch | null = null;
+      if (overlappedRegistrationPromise || overlappedPreparePromise) {
+        const [regSettled, prepSettled] = await Promise.allSettled([
+          overlappedRegistrationPromise ?? Promise.resolve(registration!),
+          overlappedPreparePromise,
+        ]);
+        if (regSettled.status === "fulfilled") {
+          registration = regSettled.value;
+        }
+        if (regSettled.status === "rejected") {
+          throw regSettled.reason;
+        }
+        if (prepSettled.status === "rejected") {
+          throw prepSettled.reason;
+        }
+        if (prepSettled.status === "fulfilled" && prepSettled.value) {
+          freshOverlappedPrepared = prepSettled.value;
+        }
       }
 
       activationStarted = true;
@@ -6063,8 +6369,47 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           await this.#waitForStateChange(activationPoll.nextDelayMs(activationDeadline - Date.now()));
         }
         this.#assertStartupOpen();
-        if (retainingSource) await core.flushCheckpoint();
+        if (isSourceReconciliation) await core.flushCheckpoint();
       });
+      if (freshOverlappedPrepared && attachLaunchRequirements) {
+        if (
+          controllerCommandDigest(freshOverlappedPrepared.provider) !==
+          controllerCommandDigest(runAttachTemplate.provider)
+        ) {
+          this.#recordPreparedWorkingDirectory(freshOverlappedPrepared);
+          runAttachTemplate.provider = freshOverlappedPrepared.provider;
+          this.#runAttachTemplate = structuredClone(runAttachTemplate);
+          const syncCommandId = `${baseCommandId}_provider_sync`;
+          core.queueCommand("run.attach", runAttachTemplate, syncCommandId, true);
+          await measureAttachStep("runner.attach.command", () =>
+            this.#waitCommand("run.attach", syncCommandId, attachDeadline(), true),
+          );
+          if (core.getCommand(syncCommandId)?.status !== "completed") {
+            throw new Error("native_runner_prp_run_rotation_failed");
+          }
+        }
+        const sourceLaunch =
+          this.options.recoveryLaunch &&
+          recoveryIdentityMatches(desired, this.options.recoveryLaunch.requirements.identity);
+        if (!sourceLaunch) {
+          core.persistPreparedLaunchConfiguration(
+            desired,
+            freshOverlappedPrepared.configurationId,
+            preparedLaunchPolicy(attachLaunchRequirements),
+            { allowReplaceMatchingPolicy: true },
+          );
+          await new RunnerLaunchPreparationStore(this.#root).saveAsync(
+            attachLaunchRequirements,
+            freshOverlappedPrepared,
+            desired,
+            {
+              activeConfigurationId: freshOverlappedPrepared.configurationId,
+              replaceExisting: true,
+            },
+          );
+        }
+        this.#cacheLivePreparedLaunch(attachLaunchRequirements, freshOverlappedPrepared);
+      }
       this.#eventIdentity = structuredClone(desired);
       this.#retainedSourceIdentity = null;
       this.#eventSourceSeq = 0;
@@ -6088,6 +6433,21 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
     } catch (error) {
       const failure = error instanceof Error ? error : new Error(String(error));
+      if (overlappedRegistrationPromise || overlappedPreparePromise) {
+        const [settledRegistration] = await Promise.allSettled([
+          overlappedRegistrationPromise,
+          overlappedPreparePromise,
+        ]);
+        overlappedRegistrationPromise = null;
+        overlappedPreparePromise = null;
+        if (
+          registration === null &&
+          settledRegistration.status === "fulfilled" &&
+          settledRegistration.value
+        ) {
+          registration = settledRegistration.value;
+        }
+      }
       // The future route is ours from registration onward, including failures
       // in template construction, capability admission, and result waiting.
       // Keep the prior release owned by close until its handoff is confirmed.
@@ -6322,7 +6682,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   // Release shares the warm admission budget: a turn-end restart can delay the drain receipt.
   async #drainSettledProviderEventsBeforeSuspend(
-    timeoutMs = coldAdmissionTimeoutMs(this.options.provider, this.options.acpxAgent, false),
+    timeoutMs = coldAdmissionTimeoutMs(this.options.provider ?? "codex", this.options.acpxAgent, false),
     providerStopConfirmed = false,
   ): Promise<boolean> {
     const core = this.#core;
@@ -6362,6 +6722,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   }
 
   close(reason?: string, options?: { retainUnsettledRemoteRunner?: boolean }): Promise<void> {
+    this.#cachedLivePreparedLaunch = null;
     // Detachment relinquishes process ownership. A late execution finalizer
     // must not suspend or signal the runner now owned by the next controller.
     if (this.#controllerDetachedForRestart)
@@ -6458,6 +6819,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   }
 
   detachControllerForRestart(): Promise<void> {
+    this.#cachedLivePreparedLaunch = null;
     this.#detachPromise ??= this.#detachControllerOnce();
     return this.#detachPromise;
   }
@@ -6719,6 +7081,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // runnerd exited on its own, unsuspended, while the session was open: it
     // was lost (killed or crashed), not stopped or broken by this close.
     let runnerLost = false;
+    let runnerForceStopped = false;
+    let localRunnerReaped = false;
     let runnerRetained = false;
     const remoteRunnerRetainable = this.#retainUnsettledRemoteRunner
       && this.options.recoveryPurpose !== "stop_cleanup"
@@ -6929,6 +7293,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#evidence.runnerExited = !(await adoptedAlive());
         }
       } catch (error) {
+        runnerForceStopped = this.#handle !== null;
         this.#diagnostic(`runner shutdown failed: ${String(error)}`);
       }
     }
@@ -7009,6 +7374,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         const settlement = {
           runnerSuspended,
           runnerRetained,
+          localRunnerReaped,
           providerDrained,
           suspensionState,
           semanticTools: this.#core?.semanticToolSettlementDiagnostics(),
@@ -7025,6 +7391,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // that barrier cannot rule out one last admitted tool callback.
         throw new NativeSessionCloseUnrecoverableError(
           settlement, this.#core?.semanticToolResultsSettled() === true,
+          await this.#localRunnerStopRecheck(closeStartedAt),
         );
       }
       if (!preparationConfirmed) {
@@ -7064,7 +7431,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         }),
         forceKill: async () => {
           const handle = this.#handle;
-          if (!handle || this.#evidence.runnerExited || runnerRetained) return;
+          if (!handle || runnerRetained) return;
+          if (this.#evidence.runnerExited) {
+            if (runnerForceStopped) localRunnerReaped = await this.#reapLostLocalRunnerLineage(closeDeadline);
+            return;
+          }
           handle.child.kill("SIGKILL");
           // A remote kill dispatches an asynchronous, ownership-fenced RPC.
           // Do not release the session for reuse until its process monitor has
@@ -7080,6 +7451,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#evidence.runnerExited = true;
           this.#evidence.runnerExitCode = result.code;
           this.#evidence.runnerSignal = result.signal as NodeJS.Signals | null;
+          localRunnerReaped = await this.#reapLostLocalRunnerLineage(closeDeadline);
         },
         release: release && (async () => {
           const releaseStartedAt = Date.now();
@@ -7151,8 +7523,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     runtimeContext: NativeRuntimeContextSnapshot | null, instructions: string,
     recordedRequirements?: RunnerProviderLaunchRequirements,
   ): RunnerProviderLaunchRequirements {
+    const policy =
+      this.#core?.preparedLaunchPolicy(identity) ??
+      (this.#core ? this.#core.preparedLaunchPolicy(this.#core.store.state.identity) : undefined);
     const requirements = recordedRequirements ?? runnerProviderLaunchRequirements(this.options, identity,
-      recoveredRunnerLaunchParams(record(template.provider), this.#core?.preparedLaunchPolicy(identity)),
+      recoveredRunnerLaunchParams(record(template.provider), policy),
       runtimeContext, instructions);
     if (requirements.schema !== "paperclip.runner.launch-requirements.v1"
       || commandDigest(requirements.identity) !== commandDigest(identity)) {
@@ -7176,15 +7551,23 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     template: Record<string, unknown>, identity: DurableRecoveryIdentity,
     requirements: RunnerProviderLaunchRequirements,
     prepared: PreparedRunnerProviderLaunch,
+    existingStoreSave?: Promise<void>,
   ): Promise<PreparedRunnerProviderLaunch> {
     this.#recordPreparedWorkingDirectory(prepared);
     template.provider = prepared.provider;
     const sourceLaunch = this.options.recoveryLaunch
       && recoveryIdentityMatches(identity, this.options.recoveryLaunch.requirements.identity);
     if (!sourceLaunch) {
-      await new RunnerLaunchPreparationStore(this.#root).saveAsync(requirements, prepared, this.#core!.store.state.identity);
+      const currentActiveIdentity = this.#core!.store.state.identity;
+      await (existingStoreSave ?? new RunnerLaunchPreparationStore(this.#root).saveAsync(
+        requirements,
+        prepared,
+        currentActiveIdentity,
+        { activeConfigurationId: this.#core!.preparedLaunchConfigurationId?.(currentActiveIdentity) },
+      ));
       this.#core!.persistPreparedLaunchConfiguration(identity, prepared.configurationId, preparedLaunchPolicy(requirements));
     }
+    this.#cacheLivePreparedLaunch(requirements, prepared);
     return prepared;
   }
 
@@ -7246,6 +7629,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const prepared = await this.options.prepareLaunch(requirements);
       validatePreparedRunnerLaunch(requirements, prepared);
       this.#recordPreparedWorkingDirectory(prepared);
+      this.#cacheLivePreparedLaunch(requirements, prepared);
       this.#assertStartupOpen();
       const completionContract = record(params.completionContract);
       return {
@@ -7553,6 +7937,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           await this.options.onRecoveryAccountingEvent?.(event, source);
         } else await this.options.onAccountingEvent?.(event);
         if (event.eventType === "auth.credentials.updated") {
+          this.#observedCredentialsRevision += 1;
+          this.#cachedLivePreparedLaunch = null;
           await this.options.onCredentialsUpdated?.(event);
         }
       },
@@ -7603,6 +7989,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           preparedLaunch.requirements,
           preparedLaunch.prepared,
           core.store.state.identity,
+          { activeConfigurationId: core.preparedLaunchConfigurationId?.(core.store.state.identity) },
         );
         core.persistPreparedLaunchConfiguration(
           identity,
@@ -8090,7 +8477,20 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (canPrefetchPrepareDuringRotation) {
         const preparations = new RunnerLaunchPreparationStore(this.#root);
         if (!preparations.load(desiredIdentity)) {
-          const previous = preparations.load(priorRotationIdentity);
+          const priorConfigId = Array.isArray(rotationSource.preparedLaunchConfigurations)
+            ? (rotationSource.preparedLaunchConfigurations as Array<Record<string, unknown>>)
+                .find((entry) => recoveryIdentityMatches(record(entry.identity), priorRotationIdentity))
+                ?.configurationId
+            : undefined;
+          const priorTemplateProvider = record(record(rotationSource.runAttachTemplate).provider);
+          const priorRecordedContext = "runtimeContext" in priorTemplateProvider
+            ? ((priorTemplateProvider.runtimeContext as NativeRuntimeContextSnapshot | null) ?? null)
+            : undefined;
+          const previous = preparations.load(
+            priorRotationIdentity,
+            typeof priorConfigId === "string" ? priorConfigId : undefined,
+            priorRecordedContext,
+          );
           const template = rotatedRunAttachPayload(
             rotationSource,
             desiredIdentity,
@@ -8236,6 +8636,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           await this.options.onRecoveryAccountingEvent?.(event, source);
         } else await this.options.onAccountingEvent?.(event);
         if (event.eventType === "auth.credentials.updated") {
+          this.#observedCredentialsRevision += 1;
+          this.#cachedLivePreparedLaunch = null;
           await this.options.onCredentialsUpdated?.(event);
         }
       },
@@ -8346,8 +8748,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#runAttachTemplate = structuredClone(prefetched.template);
       } else {
       const preparations = new RunnerLaunchPreparationStore(this.#root);
-      const saved = preparations.load(desiredIdentity);
-      const previous = preparations.load(controlPlaneIdentity(controlPlaneState!));
       const { paperclipNextAuthority: _authority, ...savedAttachment } =
         warmRecovery ? core.getCommand(warmRecovery.commandId)!.payload : {};
       const template = warmRecovery ? structuredClone(savedAttachment)
@@ -8356,6 +8756,27 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const recordedProvider = warmRecovery
         ? core.getCommand(warmRecovery.commandId)?.payload.provider
         : exactAuthority ? record(controlPlaneState!.runAttachTemplate).provider : undefined;
+      const recordedRuntimeContext =
+        recordedProvider && typeof recordedProvider === "object" && "runtimeContext" in recordedProvider
+          ? ((record(recordedProvider).runtimeContext as NativeRuntimeContextSnapshot | null) ?? null)
+          : undefined;
+      const saved = preparations.load(
+        desiredIdentity,
+        core.preparedLaunchConfigurationId(desiredIdentity),
+        recordedRuntimeContext,
+      );
+      const previousControlPlaneIdentity = controlPlaneIdentity(controlPlaneState!);
+      const previousTemplateProvider = controlPlaneState
+        ? record(record(controlPlaneState.runAttachTemplate).provider)
+        : {};
+      const previousRecordedContext = "runtimeContext" in previousTemplateProvider
+        ? ((previousTemplateProvider.runtimeContext as NativeRuntimeContextSnapshot | null) ?? null)
+        : undefined;
+      const previous = preparations.load(
+        previousControlPlaneIdentity,
+        core.preparedLaunchConfigurationId(previousControlPlaneIdentity),
+        previousRecordedContext,
+      );
       const preparedContext = this.options.runtimeContext === undefined
         ? previous?.requirements.runtimeContext
           ?? ((exactAuthority || warmRecovery !== null)
@@ -9557,7 +9978,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   }
 
   #coldAdmissionDeadline(coldProcess = true): number | undefined {
-    const timeout = coldAdmissionTimeoutMs(this.options.provider, this.options.acpxAgent, coldProcess);
+    const timeout = coldAdmissionTimeoutMs(this.options.provider ?? "codex", this.options.acpxAgent, coldProcess);
     // Preserve the existing independent waits for other providers and live adoption.
     return timeout === 60_000 ? this.#waitNow() + timeout : undefined;
   }
@@ -9820,10 +10241,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           diagnostic.role === "acp_agent" &&
           typeof diagnostic.pid === "number"
         ) {
+          const startedAt =
+            this.#evidence.agentPid === diagnostic.pid &&
+            this.#evidence.agentProcessStartedAt !== null
+              ? this.#evidence.agentProcessStartedAt
+              : readLocalProcessStartedAt(diagnostic.pid);
           this.#evidence.agentPid = diagnostic.pid;
-          this.#evidence.agentProcessStartedAt = readLocalProcessStartedAt(
-            diagnostic.pid,
-          );
+          this.#evidence.agentProcessStartedAt = startedAt;
           this.#publish();
         }
       }
@@ -10159,16 +10583,19 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#turnControls = parseAcpxTurnControlCapabilities(descriptor.turnControls, descriptor.agent);
     }
     if (pid !== null) {
+      const startedAt =
+        this.#evidence.providerPid === pid &&
+        this.#evidence.providerProcessStartedAt !== null
+          ? this.#evidence.providerProcessStartedAt
+          : readLocalProcessStartedAt(pid);
       this.#evidence.providerPid = pid;
-      this.#evidence.providerProcessStartedAt = readLocalProcessStartedAt(pid);
+      this.#evidence.providerProcessStartedAt = startedAt;
       if (descriptor.driver === "acpx_runtime") {
         this.#evidence.sidecarPid = pid;
-        this.#evidence.sidecarProcessStartedAt =
-          this.#evidence.providerProcessStartedAt;
+        this.#evidence.sidecarProcessStartedAt = startedAt;
       } else {
         this.#evidence.codexPid = pid;
-        this.#evidence.codexProcessStartedAt =
-          this.#evidence.providerProcessStartedAt;
+        this.#evidence.codexProcessStartedAt = startedAt;
       }
     }
     if (typeof descriptor.driver === "string")
@@ -10192,10 +10619,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (typeof descriptor.acpProtocolVersion === "number")
       this.#evidence.acpProtocolVersion = descriptor.acpProtocolVersion;
     if (typeof descriptor.agentProcessId === "number") {
+      const startedAt =
+        this.#evidence.agentPid === descriptor.agentProcessId &&
+        this.#evidence.agentProcessStartedAt !== null
+          ? this.#evidence.agentProcessStartedAt
+          : readLocalProcessStartedAt(descriptor.agentProcessId);
       this.#evidence.agentPid = descriptor.agentProcessId;
-      this.#evidence.agentProcessStartedAt = readLocalProcessStartedAt(
-        descriptor.agentProcessId,
-      );
+      this.#evidence.agentProcessStartedAt = startedAt;
     }
     if (
       runtimeIdentity.executionKind === "local_process" ||
@@ -10355,23 +10785,38 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   /** True only when a runnerd this transport spawned on this host has exited
    * and its journalled provider and tool processes are proven stopped. */
   async #reapLostLocalRunnerLineage(closeDeadline: number): Promise<boolean> {
+    const lineage = await this.#exitedLocalRunnerLineage();
+    if (!lineage) return false;
+    const report = await reapExitedRunnerLineage({
+      ...lineage,
+      // A small floor keeps the proof possible when close already used its budget.
+      timeoutMs: Math.max(5_000, closeDeadline - Date.now()),
+    });
+    this.#diagnostic(`native_session_runner_loss_lineage ${JSON.stringify(report ?? { verified: false, reason: "report_unavailable" })}`);
+    return report?.verified === true;
+  }
+
+  async #localRunnerStopRecheck(closeStartedAt: number): Promise<(() => Promise<boolean>) | undefined> {
+    const lineage = await this.#exitedLocalRunnerLineage();
+    return lineage
+      ? () => exitedRunnerLineageStopped({ ...lineage, runnerStartedAt: new Date(closeStartedAt), timeoutMs: 5_000 })
+      : undefined;
+  }
+
+  async #exitedLocalRunnerLineage(): Promise<{ runnerBinaryPath: string; stateDirectory: string; runnerPid: number } | null> {
     const handle = this.#handle;
     const runnerPid = handle?.child.pid;
     // A launcher-owned runnerd may run elsewhere (a remote sandbox), and an
     // adopted runnerd is not this process's child, so its exit is not ours to
     // confirm. Only a direct local spawn is reaped here.
     if (!handle || runnerPid === undefined || this.options.runnerProcessLauncher
-      || this.options.adoptExistingRunner || !(await this.#runnerHasExited())) return false;
-    const report = await reapExitedRunnerLineage({
+      || this.options.adoptExistingRunner || !(await this.#runnerHasExited())) return null;
+    return {
       runnerBinaryPath: this.options.runnerBinary
         ?? (this.options.prepareLaunch ? "paperclip-runnerd" : defaultCapabilityRunnerdBinary()),
       stateDirectory: this.options.runnerStateDirectory ?? resolve(this.#root, "runner"),
       runnerPid,
-      // A small floor keeps the proof possible when close already used its budget.
-      timeoutMs: Math.max(5_000, closeDeadline - Date.now()),
-    });
-    this.#diagnostic(`native_session_runner_loss_lineage ${JSON.stringify(report ?? { verified: false, reason: "report_unavailable" })}`);
-    return report?.verified === true;
+    };
   }
 
   async #runnerHasExitedDuringWait(
@@ -11460,11 +11905,13 @@ export function resolveRunnerdCodexSkillInputs(
 /**
  * Controller admission budget; ordinary command and turn deadlines are independent.
  * Cold ACPX Claude and Antigravity session.open handshakes exceeded the old 30 s
- * bound on loaded hosts, so they share Pi's and OpenCode's 60 s cold budget.
+ * bound on loaded hosts, so they share Pi's, OpenCode's, and Codex's 60 s budget
+ * (matching Codex's separate 30 s initialize and 30 s thread/start or thread/resume
+ * bounds in runnerd).
  * The runner's sidecar session.open bound matches.
  */
 export function coldAdmissionTimeoutMs(provider: string | undefined, agent: string | undefined, _coldProcess: boolean): number {
-  return (provider === "acpx" && (agent === "pi" || agent === "claude" || agent === "antigravity")) || provider === "opencode" ? 60_000 : 30_000;
+  return (provider === "acpx" && (agent === "pi" || agent === "claude" || agent === "antigravity")) || provider === "opencode" || provider === "codex" ? 60_000 : 30_000;
 }
 
 /**

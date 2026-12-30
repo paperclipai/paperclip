@@ -1,4 +1,4 @@
-import { index, integer, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { index, integer, pgTable, primaryKey, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import type { ChatTaskOutcome } from "@paperclipai/shared";
 import { companies } from "./companies.js";
 import { issues } from "./issues.js";
@@ -13,10 +13,22 @@ export const chatTaskHandoffs = pgTable("chat_task_handoffs", {
   conversationId: uuid("conversation_id").notNull().references(() => issues.id, { onDelete: "cascade" }),
   agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
   sessionGeneration: integer("session_generation").notNull(),
+  origin: text("origin").$type<"created" | "followed">().notNull().default("created"),
   sourceCommentId: uuid("source_comment_id").references(() => issueComments.id, { onDelete: "set null" }),
+  latestSourceCommentId: uuid("latest_source_comment_id").references(() => issueComments.id, { onDelete: "set null" }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, t => ({ sourceIdx: index("chat_task_handoffs_source_idx").on(t.companyId, t.conversationId),
   createdIdx: index("chat_task_handoffs_created_idx").on(t.createdAt).concurrently() }));
+
+export const chatTaskFollows = pgTable("chat_task_follows", {
+  taskId: uuid("task_id").notNull().references(() => issues.id, { onDelete: "cascade" }),
+  conversationId: uuid("conversation_id").notNull().references(() => issues.id, { onDelete: "cascade" }),
+  companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+  agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+  sourceCommentId: uuid("source_comment_id").references(() => issueComments.id, { onDelete: "set null" }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, t => ({ pk: primaryKey({ columns: [t.taskId, t.conversationId] }),
+  sourceIdx: index("chat_task_follows_source_idx").on(t.companyId, t.conversationId) }));
 
 /** Content-free outbox; results remain on the source task and its documents. */
 export const chatCompletionDeliveries = pgTable("chat_completion_deliveries", {

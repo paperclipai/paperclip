@@ -1,3 +1,4 @@
+import type { IssueAttachment } from "@paperclipai/shared";
 import { TaskChatRunnerTimeline } from "./TaskChatRunnerTimeline";
 import { groupImageResources } from "./image-resources";
 import { useState, type ReactNode } from "react";
@@ -32,6 +33,7 @@ interface TaskChatTurnProps {
    * stable right edge, outside the expandable fold.
    */
   leading?: ReactNode;
+  attachments?: IssueAttachment[];
 }
 
 /** Metric segments after the label: "38s · 3 tools · +34 −3 · 12.3k tokens". */
@@ -84,6 +86,7 @@ export function TaskChatTurn({
   reportedTasks,
   replyTo,
   leading,
+  attachments,
 }: TaskChatTurnProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const parentRow = !item.settled && item.liveStatus != null;
@@ -121,7 +124,7 @@ export function TaskChatTurn({
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
         {!continuation && timeline}
-        {item.finalResponse && <TaskChatRunnerReply item={item.finalResponse} afterBody={continuation ? timeline : undefined} />}
+        {item.finalResponse && <TaskChatRunnerReply item={item.finalResponse} attachments={attachments} afterBody={continuation ? timeline : undefined} />}
       </div>
     );
   }

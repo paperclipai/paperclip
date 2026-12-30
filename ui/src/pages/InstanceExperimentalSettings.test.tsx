@@ -102,7 +102,9 @@ describe("InstanceExperimentalSettings", () => {
     await vi.waitFor(() => expect(container.querySelector("#experimental-enableCodeMode")).not.toBeNull());
     expect(container.querySelector('[role="alert"]')).toBe(warning);
     expect(container.querySelector('#experimental-legacy-ui')).toBe(first);
-    expect(container.querySelector('#experimental-dec-chat-layout')).not.toBeNull();
+    expect(container.querySelector('#experimental-dec-chat-layout')).toBeNull();
+    expect(container.querySelector('#experimental-pinned-agent-grid')).toBeNull();
+    expect(container.querySelector('#experimental-project-based-chats')).not.toBeNull();
     expect(container.querySelectorAll("h1")).toHaveLength(1);
     expect(container.querySelector("#experimental-enableStreamlinedUi")).toBeNull();
     expect(container.querySelector("#experimental-enableEnvironments")).toBeNull();
@@ -263,6 +265,61 @@ describe("InstanceExperimentalSettings", () => {
       'button[role="switch"][aria-label="Toggle Microsoft Teams Bot experimental setting"]',
     );
     expect(toggle?.disabled).toBe(true);
+    expect(toggle?.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("renders Separate Inbox + Task List in Legacy off by default and toggles enableCombinedInboxTasks", async () => {
+    let current = instanceExperimentalSettingsSchema.parse({});
+    expect(current.enableCombinedInboxTasks).toBe(true);
+    getExperimentalMock.mockImplementation(async () => current);
+    updateExperimentalMock.mockImplementation(async (patch: Partial<typeof current>) => {
+      current = { ...current, ...patch };
+      return current;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <InstanceExperimentalSettings />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    const legacySection = container.querySelector('section[aria-labelledby="legacy-heading"]');
+    expect(legacySection).not.toBeNull();
+    const card = legacySection?.querySelector("#experimental-enableCombinedInboxTasks");
+    expect(card).not.toBeNull();
+    expect(card?.textContent).toContain("Separate Inbox + Task List");
+
+    const toggle = legacySection?.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Toggle separate inbox and task list legacy setting"]',
+    );
+    expect(toggle).not.toBeNull();
+    expect(toggle?.getAttribute("aria-checked")).toBe("false");
+    expect(toggle?.disabled).toBe(false);
+
+    await act(async () => {
+      toggle!.click();
+    });
+    await flushReact();
+
+    expect(updateExperimentalMock).toHaveBeenCalledTimes(1);
+    expect(updateExperimentalMock).toHaveBeenCalledWith({ enableCombinedInboxTasks: false });
+    expect(toggle?.getAttribute("aria-checked")).toBe("true");
+
+    await act(async () => {
+      toggle!.click();
+    });
+    await flushReact();
+
+    expect(updateExperimentalMock).toHaveBeenCalledTimes(2);
+    expect(updateExperimentalMock).toHaveBeenLastCalledWith({ enableCombinedInboxTasks: true });
     expect(toggle?.getAttribute("aria-checked")).toBe("false");
   });
 });

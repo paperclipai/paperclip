@@ -30,7 +30,10 @@ export function transcript(trace: Trace): string {
     lines.push({ at: message.at, text: `${message.actor === "person" ? "PERSON" : "COORDINATOR"} ${short.get(message.id)}${reply}: ${message.body}` });
     for (const reaction of message.reactions) lines.push({ at: reaction.at, text: `${reaction.actor === "agent" ? "COORDINATOR" : "PERSON"} reacted ${reaction.emoji} to ${short.get(message.id)}` });
   }
-  for (const card of trace.cards) lines.push({ at: card.at, text: `CARD shown ${card.issueId === trace.chatId || card.inChat ? "in the chat" : "on a task"} (${card.kind}, now ${card.status}): ${card.prompt}` });
+  for (const card of trace.cards) {
+    if (card.answer) lines.push({ at: card.answer.at, text: `PERSON answered that card in the chat: ${card.answer.text}` });
+    lines.push({ at: card.at, text: `CARD shown ${card.issueId === trace.chatId || card.inChat ? "in the chat" : "on a task"} (${card.kind}, now ${card.status}): ${card.prompt}` });
+  }
   for (const task of trace.tasks) {
     lines.push({ at: task.createdAt, text: `TASK ${task.identifier} created${task.parentId ? " as a subtask" : ""}: ${task.title}` });
     for (const entry of task.statuses.slice(1)) lines.push({ at: entry.at, text: `TASK ${task.identifier} is now ${entry.status}` });
@@ -51,7 +54,7 @@ const text = { type: "string" } as const;
 const object = (properties: Record<string, unknown>) => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
 const score = { type: "integer", enum: [1, 2, 3, 4, 5] };
 
-async function ask<T>(prompt: string, schema: object): Promise<T> {
+export async function ask<T>(prompt: string, schema: object, role = ROLE): Promise<T> {
   const key = process.env.ANTHROPIC_API_KEY?.trim();
   if (!key) throw new Error("The judge needs ANTHROPIC_API_KEY");
   let problem = "";
@@ -61,7 +64,7 @@ async function ask<T>(prompt: string, schema: object): Promise<T> {
       method: "POST", signal: AbortSignal.timeout(240_000),
       headers: { "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01" },
       body: JSON.stringify({
-        model: JUDGE_MODEL, max_tokens: 16_000, system: ROLE, messages: [{ role: "user", content: prompt }],
+        model: JUDGE_MODEL, max_tokens: 16_000, system: role, messages: [{ role: "user", content: prompt }],
         output_config: { effort: "medium", format: { type: "json_schema", schema } },
       }),
     });

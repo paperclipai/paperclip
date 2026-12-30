@@ -3,10 +3,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { agentRouteRef } from "@/lib/utils";
 import { recordAgentChatVisit } from "@/lib/recent-agent-chats";
-import {
-  readExperimentalDecChatLayout,
-  saveExperimentalDecChatLayout,
-} from "@/lib/experimental-dec-chat-layout";
 import { getRecentTasksStorageKey } from "@/lib/recent-tasks";
 import { AgentDetail } from "@/pages/AgentDetail";
 import { AgentChat } from "@/pages/AgentChat";
@@ -221,7 +217,6 @@ export interface AgentChatPrototypeProps {
   sidebarScenario?: SidebarScenario;
   coordinator?: boolean;
   unreadMessageCounts?: Record<string, number>;
-  experimentalDecChatLayout?: boolean;
 }
 
 /** Production pages with an in-memory API. No alternate chat controller. */
@@ -233,7 +228,6 @@ export function AgentChatPrototype({
   sidebarScenario,
   coordinator = false,
   unreadMessageCounts,
-  experimentalDecChatLayout,
 }: AgentChatPrototypeProps) {
   const [ready, setReady] = useState(false);
   const navigate = useNavigate();
@@ -244,14 +238,6 @@ export function AgentChatPrototype({
   useLayoutEffect(() => {
     setPanelVisible(contextInitiallyOpen);
   }, [contextInitiallyOpen, setPanelVisible]);
-  useLayoutEffect(() => {
-    if (experimentalDecChatLayout === undefined) return;
-    const previous = readExperimentalDecChatLayout();
-    saveExperimentalDecChatLayout(experimentalDecChatLayout);
-    return () => {
-      saveExperimentalDecChatLayout(previous);
-    };
-  }, [experimentalDecChatLayout]);
   useLayoutEffect(() => {
     const originalFetch = window.fetch;
     const recentKey = `paperclip.recentAgentChats:${issue.companyId}:user-board`;

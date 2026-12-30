@@ -639,8 +639,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     // external work. Keep refusing all other outcomes and unconfirmed stops.
     const executionRecovery = parseObject(run.resultJson?.executionRecovery);
     const externalExecutionProvider =
-      ["openai_dot", "muse"].includes(String(parseObject(agent.adapterConfig).provider)) ||
-      ["openai_dot", "muse"].includes(
+      ["openai_dot", "claude_duet", "muse"].includes(String(parseObject(agent.adapterConfig).provider)) ||
+      ["openai_dot", "claude_duet", "muse"].includes(
         String(parseObject(parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput).provider).kind),
       );
     const preTurnRunnerRevisionWait =

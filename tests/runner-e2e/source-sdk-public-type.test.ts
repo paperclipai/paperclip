@@ -4,12 +4,12 @@ import path from "node:path";
 import os from "node:os";
 import { beforeAll, afterAll, expect, it } from "vitest";
 import { prepareReviewedSdkReference } from "./source-sdk-reviewed-fixture.js";
-import pins from "./source-sdk-public-inputs.json" with { type: "json" };
-import { createSdkArtifactScanner, sdkPublicTypeSyntax, verifySdkPublicSource } from "./source-sdk-public-type.js";
+import { committedSdkInputs, createSdkArtifactScanner, sdkPublicTypeSyntax, verifySdkPublicSource } from "./source-sdk-public-type.js";
 import { findSecretLeakMatch, normalizedSecrets } from "./redaction.js";
 import { diagnosticSecrets } from "./private-diagnostics.js";
 const hash = (v: string | Buffer) => createHash("sha256").update(v).digest("hex");
 const blob = (v: string | Buffer) => createHash("sha1").update(`blob ${Buffer.byteLength(v)}\0`).update(v).digest("hex");
+const pins = committedSdkInputs();
 const originalRoot = path.resolve(import.meta.dirname, "../.."), file = "packages/shared/dist/validators/synthetic-unit.d.ts", inputFile = file.replace("/dist/", "/src/").replace(/\.d\.ts$/, ".ts");
 const source = 'import {z} from "zod";export const schema=z.object({daytona_api_key:z.string().min(1)});';
 const declaration = 'import {z} from "zod";export declare const schema:{daytona_api_key:z.ZodOptional<z.ZodString>};';
@@ -41,6 +41,23 @@ it("default public proof accepts the reviewed build lock and still rejects a cha
     expect(proof.identity.lockSha256).toBe(hash(lock));
     await writeFile(path.join(directory, "pnpm-lock.yaml"), Buffer.concat([lock, Buffer.from("\n# changed owning runtime input\n")]));
     await expect(verifySdkPublicSource(directory)).rejects.toThrow("SDK public source proof unavailable");
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+it("rejects a shared or SDK source that differs from its commit, is missing, or is not committed", async () => {
+  const directory = await realpath(await mkdtemp(path.join(os.tmpdir(), "sdk-committed-source-")));
+  const refused = () => expect(verifySdkPublicSource(directory)).rejects.toThrow();
+  try {
+    await prepareReviewedSdkReference(originalRoot, directory);
+    for (const relative of ["packages/shared/src/constants.ts", "packages/plugins/sdk/src/types.ts"]) {
+      const target = path.join(directory, relative), committed = await readFile(target);
+      await writeFile(target, Buffer.concat([committed, Buffer.from("\n")])); await refused();
+      await rm(target); await refused();
+      await writeFile(target, committed);
+    }
+    const extra = path.join(directory, "packages/shared/src/uncommitted-synthetic.ts");
+    await writeFile(extra, "export {};\n"); await refused();
+    await rm(extra);
+    await expect(verifySdkPublicSource(directory)).resolves.toBeTruthy();
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 it("classifies varied genuinely public schema types while retaining the raw observation", async () => {

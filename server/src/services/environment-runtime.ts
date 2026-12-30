@@ -2579,6 +2579,9 @@ function createSandboxEnvironmentDriver(
             reusableLease?.heartbeatRunId !== input.heartbeatRunId
               ? reusableLease?.id
               : null,
+          ...(providerLease && reusableLease && reusableLease.heartbeatRunId !== input.heartbeatRunId
+            ? { replacesReusableLeasePreviousRunId: reusableLease.heartbeatRunId }
+            : {}),
         }));
         // Retire the unresumable sandbox only once its replacement, which
         // carries the harness backup, is recorded. A failed creation or a
@@ -2779,6 +2782,11 @@ function createSandboxEnvironmentDriver(
           reusableLease.heartbeatRunId !== input.heartbeatRunId
             ? reusableLease.id
             : null,
+        ...(reusableLease &&
+        providerLease.providerLeaseId === reusableLease.providerLeaseId &&
+        reusableLease.heartbeatRunId !== input.heartbeatRunId
+          ? { replacesReusableLeasePreviousRunId: reusableLease.heartbeatRunId }
+          : {}),
       });
     },
 
@@ -4208,6 +4216,63 @@ async function settlePendingCleanupLease(input: {
   }
 }
 
+type CachedPluginDriverRecord = NonNullable<
+  Awaited<ReturnType<ReturnType<typeof pluginRegistryService>["getByKey"]>>
+>;
+
+interface DbPluginDriverCacheState {
+  generation: number;
+  entries: Map<string, { plugin: CachedPluginDriverRecord; cachedAtMs: number }>;
+}
+
+const cachedPluginsByDb = new WeakMap<object, DbPluginDriverCacheState>();
+const pluginDriverCacheHookedDbs = new WeakSet<object>();
+let pluginDriverCacheGeneration = 0;
+
+cacheInvalidationBus.subscribe("plugins", () => {
+  pluginDriverCacheGeneration += 1;
+});
+
+function getDbPluginDriverCache(
+  db: Db,
+): Map<string, { plugin: CachedPluginDriverRecord; cachedAtMs: number }> | null {
+  if (
+    !db ||
+    typeof db !== "object" ||
+    typeof (db as { select?: unknown }).select !== "function" ||
+    typeof (db as { transaction?: unknown }).transaction !== "function"
+  ) {
+    return null;
+  }
+  let state = cachedPluginsByDb.get(db);
+  if (!state) {
+    state = {
+      generation: pluginDriverCacheGeneration,
+      entries: new Map(),
+    };
+    cachedPluginsByDb.set(db, state);
+    installDrizzleTableSettlementHooks(db, {
+      hookedDbs: pluginDriverCacheHookedDbs,
+      watchedTables: new Set([plugins]),
+      onSettled: ({ companyId, reason }) => {
+        pluginDriverCacheGeneration += 1;
+        publishCacheInvalidation(
+          {
+            scope: "plugins",
+            ...(companyId ? { companyId } : {}),
+            ...(reason ? { reason } : {}),
+          },
+          { skipLocalSubscribers: true },
+        );
+      },
+    });
+  } else if (state.generation !== pluginDriverCacheGeneration) {
+    state.entries.clear();
+    state.generation = pluginDriverCacheGeneration;
+  }
+  return state.entries;
+}
+
 function createPluginEnvironmentDriver(
   db: Db,
   workerManager: PluginWorkerManager,
@@ -4215,10 +4280,26 @@ function createPluginEnvironmentDriver(
   const environmentsSvc = environmentService(db);
   const pluginRegistry = pluginRegistryService(db);
 
+  function pluginDriverCacheIfReal() {
+    return !(
+      "mock" in (pluginRegistry.getByKey as unknown as Record<string, unknown>)
+    )
+      ? getDbPluginDriverCache(db)
+      : null;
+  }
+
   async function resolvePluginDriver(config: PluginEnvironmentConfig) {
+    const cachedPluginsByKey = pluginDriverCacheIfReal();
     const plugin = await pluginRegistry.getByKey(config.pluginKey);
     if (!plugin || plugin.status !== "ready") {
+      cachedPluginsByKey?.delete(config.pluginKey);
       throw new Error(`Plugin environment driver "${pluginDriverProviderKey(config)}" is not ready.`);
+    }
+    if (cachedPluginsByKey) {
+      cachedPluginsByKey.set(config.pluginKey, {
+        plugin,
+        cachedAtMs: Date.now(),
+      });
     }
     const driver = plugin.manifestJson.environmentDrivers?.find(
       (candidate) => candidate.driverKey === config.driverKey,
@@ -4573,7 +4654,71 @@ function createPluginEnvironmentDriver(
       } as PluginEnvironmentAcquireLeaseParams, ...timeoutOverride)));
 
       try {
-        return await measureRunPhase("environment.acquire.db_record", () => environmentsSvc.acquireLease({
+        // After environmentResumeLease transfers claimant ownership in the plugin,
+        // commit the attached warm lease rotation in one atomic CTE when preconditions hold.
+        if (
+          resumed &&
+          previous &&
+          previous.providerLeaseId &&
+          resumed.providerLeaseId === previous.providerLeaseId &&
+          hasAttachedTaskRunner(previous.providerLeaseId) &&
+          warm &&
+          !handoffPrevious &&
+          !input.replacementWorkspaceCreation &&
+          !input.executionWorkspaceSettings?.networkEgress &&
+          input.purpose !== "login" &&
+          input.issueId &&
+          input.agentId &&
+          input.heartbeatRunId &&
+          typeof environmentsSvc.tryFastRotateAttachedPluginTaskLease === "function"
+        ) {
+          const fastAcquired = await measureRunPhase("environment.acquire.db_record", () =>
+            environmentsSvc.tryFastRotateAttachedPluginTaskLease({
+              companyId: input.companyId,
+              environmentId: input.environment.id,
+              executionWorkspaceId: input.executionWorkspaceId ?? null,
+              issueId: input.issueId!,
+              heartbeatRunId: input.heartbeatRunId!,
+              agentId: input.agentId!,
+              pluginId: plugin.id,
+              driverKey: parsed.config.driverKey,
+              provider: `plugin:${parsed.config.pluginKey}:${parsed.config.driverKey}`,
+              expectedProviderLeaseId: previous.providerLeaseId!,
+              expectedFingerprint: fingerprint,
+              checkSessionHandoff: driver.sessionHandoffVersion === 1,
+              assertCompanyBinding: input.assertCompanyBinding === true,
+              runnerTaskResumeSessionId: input.runnerTaskResumeSessionId,
+              providerMetadata: resumed.metadata ?? {},
+              expiresAt: providerAttestedLeaseExpiry(input.requestedExpiresAt, parseExpiresAt(resumed.expiresAt)),
+              overlayMetadata: {
+                runnerTaskLifecyclePolicy: lifecyclePolicy,
+                runnerTaskFingerprint: fingerprint,
+                runnerTaskRequestedExpiresAt: requestedExpiresAtParam(input.requestedExpiresAt) ?? null,
+                runnerTaskProjectIds: [...(input.runnerTaskProjectIds ?? [])],
+                remoteCwd: ".",
+                agentId: input.agentId!,
+                environmentId: input.environment.id,
+                ...(driver.supportsTasks === true ? { runnerTaskLease: true } : {}),
+                driver: input.environment.driver,
+                executionWorkspaceMode: input.executionWorkspaceMode,
+                pluginId: plugin.id,
+                pluginKey: parsed.config.pluginKey,
+                driverKey: parsed.config.driverKey,
+              },
+            }),
+          );
+          if (fastAcquired) {
+            if (
+              driver.supportsTasks === true &&
+              plugin.status === "ready" &&
+              plugin.manifestJson.capabilities.includes("environment.drivers.register")
+            ) {
+              rememberVerifiedTaskSupportLease(db, fastAcquired.id);
+            }
+            return fastAcquired;
+          }
+        }
+        const acquired = await measureRunPhase("environment.acquire.db_record", () => environmentsSvc.acquireLease({
           creationOperationId: resumed || claimedStandby ? undefined : providerLease.metadata?.creationOperationId as string | undefined,
           assertCompanyBinding: claimedStandby ? true : input.assertCompanyBinding,
           companyId: input.companyId,
@@ -4582,7 +4727,12 @@ function createPluginEnvironmentDriver(
           issueId: input.issueId,
           heartbeatRunId: input.heartbeatRunId,
           leasePolicy: warm ? "reuse_by_environment" : "ephemeral",
-          ...(resumed && previous ? { replacesReusableLeaseId: previous.id } : {}),
+          ...(resumed && previous
+            ? {
+                replacesReusableLeaseId: previous.id,
+                replacesReusableLeasePreviousRunId: previous.heartbeatRunId,
+              }
+            : {}),
           provider: `plugin:${parsed.config.pluginKey}:${parsed.config.driverKey}`,
           providerLeaseId: providerLease.providerLeaseId,
           expiresAt: providerAttestedLeaseExpiry(input.requestedExpiresAt, parseExpiresAt(providerLease.expiresAt)),
@@ -4607,6 +4757,14 @@ function createPluginEnvironmentDriver(
             driverKey: parsed.config.driverKey,
           },
         }));
+        if (
+          driver.supportsTasks === true &&
+          plugin.status === "ready" &&
+          plugin.manifestJson.capabilities.includes("environment.drivers.register")
+        ) {
+          rememberVerifiedTaskSupportLease(db, acquired.id);
+        }
+        return acquired;
       } catch (err) {
         if (claimedStandby?.providerLease.providerLeaseId) {
           defaultPrewarmStandbyLeaseRegistry.recordPersistFailed(claimedStandby);
@@ -4809,6 +4967,57 @@ function createPluginEnvironmentDriver(
   return driverApi;
 }
 
+const MAX_VERIFIED_TASK_SUPPORT_LEASES = 512;
+const verifiedTaskSupportLeasesByDb = new WeakMap<object, Set<string>>();
+const allVerifiedTaskSupportLeaseSets = new Set<Set<string>>();
+const verifiedTaskSupportHookedDbs = new WeakSet<object>();
+const VERIFIED_TASK_SUPPORT_WATCHED_TABLES: ReadonlySet<unknown> = new Set([plugins]);
+
+cacheInvalidationBus.subscribe("plugins", () => {
+  for (const set of allVerifiedTaskSupportLeaseSets) {
+    set.clear();
+  }
+});
+
+function ensureVerifiedTaskSupportInvalidationHooks(db: Db): void {
+  if (!db || typeof db !== "object") return;
+  installDrizzleTableSettlementHooks(db, {
+    hookedDbs: verifiedTaskSupportHookedDbs,
+    watchedTables: VERIFIED_TASK_SUPPORT_WATCHED_TABLES,
+    onSettled: ({ companyId, reason }) => {
+      verifiedTaskSupportLeasesByDb.get(db)?.clear();
+      publishCacheInvalidation(
+        {
+          scope: "plugins",
+          ...(companyId ? { companyId } : {}),
+          ...(reason ? { reason } : {}),
+        },
+        { skipLocalSubscribers: true },
+      );
+    },
+  });
+}
+
+function rememberVerifiedTaskSupportLease(db: Db, leaseId: string): void {
+  if (!db || typeof db !== "object" || !leaseId) return;
+  ensureVerifiedTaskSupportInvalidationHooks(db);
+  let set = verifiedTaskSupportLeasesByDb.get(db);
+  if (!set) {
+    set = new Set();
+    verifiedTaskSupportLeasesByDb.set(db, set);
+    allVerifiedTaskSupportLeaseSets.add(set);
+  }
+  set.delete(leaseId);
+  while (set.size >= MAX_VERIFIED_TASK_SUPPORT_LEASES) {
+    set.delete(set.values().next().value!);
+  }
+  set.add(leaseId);
+}
+
+function hasVerifiedTaskSupportLease(db: Db, leaseId: string): boolean {
+  return Boolean(db && typeof db === "object" && verifiedTaskSupportLeasesByDb.get(db)?.has(leaseId));
+}
+
 export function environmentRuntimeService(
   db: Db,
   options: {
@@ -4988,8 +5197,19 @@ export function environmentRuntimeService(
     },
 
     async supportsTasks(input: { lease: EnvironmentLease }) {
-      return pluginWorkerManager
-        ? pluginEnvironmentSupportsTasks(db, pluginWorkerManager, input.lease) : false;
+      if (!pluginWorkerManager) return false;
+      const meta = input.lease.metadata ?? {};
+      if (
+        input.lease.id &&
+        hasVerifiedTaskSupportLease(db, input.lease.id) &&
+        meta.driver === "plugin" &&
+        typeof meta.pluginId === "string" &&
+        typeof meta.driverKey === "string"
+      ) {
+        const methods = pluginWorkerManager.getWorker(meta.pluginId)?.supportedMethods ?? [];
+        return methods.includes("environmentTask");
+      }
+      return pluginEnvironmentSupportsTasks(db, pluginWorkerManager, input.lease);
     },
 
     /** Dispatch plugin-provided Runner execution, including resource preparation and task lifecycle. */
