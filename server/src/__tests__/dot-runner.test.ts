@@ -10,6 +10,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createPublicMcpTransfers } from "../services/public-mcp/file-transfers.js";
 import { issueService } from "../services/issues.js";
 import { documentService } from "../services/documents.js";
+import { issueRoutes } from "../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -39,7 +42,7 @@ import { classifyAdapterFailureForRecovery, classifyContinuationFailure } from "
 import { continuesAutomatically } from "../services/continuation-cause.js";
 import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
 import { meterDatabaseStatements, type MeteredStatement } from "./helpers/database-statement-meter.js";
-import { db, externalUrl, fixture, gateway, grokTestClient, holdGrokOperation as holdDotRunnerOperation, offeredWork, startExternalChatAssignment, startRunnerTestServer, temporary, uploadGrantUrl, useDotRunnerHarness } from "./helpers/dot-runner-harness.js";
+import { db, externalUrl, fixture, gateway, grokTestClient, holdGrokOperation as holdDotRunnerOperation, offeredWork, root, startExternalChatAssignment, startRunnerTestServer, temporary, uploadGrantUrl, useDotRunnerHarness } from "./helpers/dot-runner-harness.js";
 
 describe("durable Dot Runner integration", () => {
   useDotRunnerHarness();
@@ -2316,8 +2319,16 @@ describe("durable Dot Runner integration", () => {
       const reportRequestId = randomUUID();
       const held = holdDotRunnerOperation(reportRequestId);
       const holdReport = scenario === "pending with correction" || scenario === "late correction";
+      const taskId = randomUUID();
       const { f, heartbeat, issueId, assignment, assignmentId, call, status, work, close } =
-        await startExternalChatAssignment("openai_dot", "Reply with ten plus one.", scenario === "managed task" ? "task" : "paperclip",
+        await startExternalChatAssignment("openai_dot", scenario === "one call" ? async ({ db, company, userId }, app) => {
+          app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
+          await db.insert(issues).values({ id: taskId, companyId: company.id, title: "Arithmetic", createdByUserId: userId });
+          await documentService(db).upsertIssueDocument({
+            issueId: taskId, key: "report", format: "markdown", body: "Eleven.", createdByUserId: userId,
+          });
+          return `Read the saved report on task ${taskId} and reply with its result.`;
+        } : "Reply with ten plus one.", scenario === "managed task" ? "task" : "paperclip",
           undefined, false, false, 25_000, holdReport ? held.install : undefined);
       const requestId = randomUUID();
       const input = (summary: string, feedbackReceipts?: string[]) => ({
@@ -2344,6 +2355,16 @@ describe("durable Dot Runner integration", () => {
         if (offered) {
           expect(JSON.parse(offered.body.result.content[0].text)).toEqual(offered.body.result.structuredContent);
           expect(offered.body.result.structuredContent.result).toEqual(work);
+          for (const wire of [offered.body.result.content[0].text, JSON.stringify(offered.body.result.structuredContent)]) {
+            const instructions = JSON.stringify(work.toolUsageInstructions);
+            const offset = wire.indexOf(instructions);
+            expect(offset).toBeGreaterThan(0);
+            expect(offset).toBe(wire.lastIndexOf(instructions));
+            expect(offset).toBeLessThan(wire.indexOf('"text":'));
+            expect(offset).toBeLessThan(wire.indexOf('"tools":'));
+          }
+          expect(work.toolUsageInstructions).toContain("paperclip_dot_accept");
+          expect(work.toolUsageInstructions).toContain("completionInstructions");
           expect(work.deferredToolIds).toEqual(expect.arrayContaining(["write_document", "list_agents"]));
           expect(work.toolUsageInstructions).toContain("paperclip_dot_read");
           expect(work.toolUsageInstructions).toContain("same assignmentId");
@@ -2352,6 +2373,7 @@ describe("durable Dot Runner integration", () => {
             "request_human_input", "list_assigned_skills", "read_assigned_skill", "read_current_wake_comments",
             "get_identity", "read_tool_result", "get_approval", "get_approval_context", "list_approvals",
             "read_agent_instructions", "load_skill", "search_skills",
+            "get_task", "list_task_documents", "read_task_document",
           ].sort());
           expect(JSON.stringify(f.received)).not.toMatch(/deferredToolIds|paperclip_finish|inputSchema/);
           expect((await call.send("paperclip_dot_finish", input("Eleven."))).body.result).toMatchObject({ isError: true });
@@ -2379,6 +2401,13 @@ describe("durable Dot Runner integration", () => {
           expect(work.instructions).toBe(String(instructions).replace(legacy, "Follow this assignment's completionInstructions."));
           expect(work.completionInstructions).toContain("after explicit acceptance use one paperclip_dot_finish call");
           expect(work.completionInstructions).toContain("clients without report support");
+          const readRequestId = randomUUID();
+          const report = await call("paperclip_dot_tool", {
+            assignmentId, requestId: readRequestId, name: "read_task_document", arguments: { taskId, key: "report" },
+          });
+          const expected = { status: "completed", isError: false, result: { ok: true, data: { key: "report", body: "Eleven." } } };
+          if (report.status === "pending") await receipt(readRequestId, expected);
+          else expect(report).toMatchObject(expected);
           const full = await call.send("paperclip_dot_read", { assignmentId });
           const read = full.body.result;
           expect(JSON.parse(read.content[0].text)).toEqual(read.structuredContent);
