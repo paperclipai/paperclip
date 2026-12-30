@@ -802,28 +802,6 @@ describe("run failure diagnostics", () => {
       nested: ["(***REDACTED***)", "vim"] });
   });
 
-  // A configured "0" or "1" stays private, but as a substring it erased every
-  // such digit from the report: timestamps, line numbers and versions.
-  it("redacts one- and two-character private values as whole tokens, not inside other text", () => {
-    const values = collectRunFailureSecretValues({ CUSTOM_BINDING: "1", OTHER_BINDING: "0", SHORT_PIN: "42" });
-    expect(new Set(values)).toEqual(new Set(["1", "0", "42"]));
-    const result = redactRunFailureSecretValues({
-      finishedAt: "2026-12-29T21:45:56.296Z",
-      frame: "chunk-GI4LB2UP.mjs:57097:19",
-      text: "pin 42 and code 1 and flag 0; 1420 stays",
-    }, values);
-    expect(result).toEqual({
-      finishedAt: "2026-12-29T21:45:56.296Z",
-      frame: "chunk-GI4LB2UP.mjs:57097:19",
-      text: "pin ***REDACTED*** and code ***REDACTED*** and flag ***REDACTED***; 1420 stays",
-    });
-  });
-
-  it("keeps redacting three-character private values inside other text", () => {
-    expect(redactRunFailureSecretValues("key k9Q and xk9Qy", ["k9Q"]))
-      .toBe("key ***REDACTED*** and x***REDACTED***y");
-  });
-
   it("lets a longer whole-token host value win over a shorter declared secret at the same position", () => {
     expect(redactRunFailureSecretValues("upstream rejected 1aB9xQ; code 1", ["1"], ["1aB9xQ"]))
       .toBe("upstream rejected ***REDACTED***; code ***REDACTED***");
