@@ -255,6 +255,35 @@ describe("openclaw_gateway execute dispatch boundary", () => {
     });
     expect(websocketState.connectionAttempts).toBe(1);
     expect(onDispatch).toHaveBeenCalledTimes(1);
+    // A post-dispatch failure writes no remote-work receipt: the request may
+    // already have crossed the wire, so the server must keep the hold.
+    expect(result.resultJson?.gatewayExecution).toBeUndefined();
+  });
+
+  it("stamps a settled remote-work receipt into a successful settlement", async () => {
+    const result = await execute(createContext());
+
+    expect(result.exitCode).toBe(0);
+    expect(result.resultJson?.gatewayExecution).toMatchObject({
+      boundary: "settled",
+      status: "ok",
+    });
+    expect(typeof (result.resultJson?.gatewayExecution as Record<string, unknown> | undefined)?.settledAt).toBe("string");
+  });
+
+  it("stamps a pre-dispatch receipt when every connection attempt fails before dispatch", async () => {
+    vi.useFakeTimers();
+    websocketState.failConnectAttempts = 3;
+    const resultPromise = execute(createContext());
+
+    await vi.advanceTimersByTimeAsync(6_000);
+    const result = await resultPromise;
+
+    expect(result).toMatchObject({
+      exitCode: 1,
+      errorCode: "openclaw_gateway_request_failed",
+    });
+    expect(result.resultJson?.gatewayExecution).toEqual({ boundary: "pre_dispatch" });
   });
 
   it("queues simultaneous 1006 closes so their failures do not run in one turn", async () => {

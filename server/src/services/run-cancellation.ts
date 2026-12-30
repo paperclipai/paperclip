@@ -154,13 +154,45 @@ function hasCompletedEmptyToolInventory(run: Run): boolean {
   return run.resultJson?.acpToolInventoryComplete === true && run.resultJson?.acpPendingToolCount === 0;
 }
 
-/** The OpenClaw gateway adapter does not record ACP tool inventory. For a
- * same-boot lease loss its own close-triggered settlement (no outstanding
- * ACP tool state) is the recovery evidence; other adapters still require a
- * complete, empty inventory. */
+/** Explicit inventory evidence of outstanding provider work. When the record
+ * says tools are pending or the inventory never closed, no retry path may
+ * override it. */
+function hasPendingToolInventory(run: Run): boolean {
+  if (run.resultJson?.acpToolInventoryComplete === false) return true;
+  return typeof run.resultJson?.acpPendingToolCount === "number" && run.resultJson.acpPendingToolCount > 0;
+}
+
+const GATEWAY_EXECUTION_BOUNDARIES = ["pre_dispatch", "settled"] as const;
+const GATEWAY_TERMINAL_STATUSES = ["ok", "error", "failed", "cancelled"] as const;
+
+/** Read-side view of the adapter-written gateway remote-work receipt. Unknown
+ * boundaries, non-terminal statuses and malformed shapes are dropped, so only
+ * provable receipts pass. A "timeout" settlement is deliberately not terminal:
+ * the gateway may still be running the attempt. */
+function readGatewayExecutionReceipt(result: Run["resultJson"]): {
+  boundary: (typeof GATEWAY_EXECUTION_BOUNDARIES)[number];
+} | null {
+  const value = result?.gatewayExecution;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const boundary = GATEWAY_EXECUTION_BOUNDARIES.find(label => label === record.boundary);
+  if (!boundary) return null;
+  if (boundary === "settled" && !(GATEWAY_TERMINAL_STATUSES as readonly unknown[]).includes(record.status)) return null;
+  return { boundary };
+}
+
+/** The OpenClaw gateway adapter does not record ACP tool inventory, so the
+ * adapter-written remote-work receipt is the termination evidence: "settled"
+ * carries a terminal gateway status, "pre_dispatch" attests the agent request
+ * never crossed the wire. Adapter type plus same-boot alone proves nothing:
+ * a mid-flight kill leaves no receipt, so the reconciliation hold stays
+ * (fail-closed for historical rows too). Explicit pending inventory holds
+ * every adapter; other adapters still require a complete, empty inventory. */
 function hasGatewaySafeRecovery(run: Run, cancellation: RunCancellation): boolean {
   const dispatch = run.runnerProfileJson?.adapterDispatch as Record<string, unknown> | undefined;
-  return dispatch?.adapterType === "openclaw_gateway" && isSameBootControllerLeaseLoss(run, cancellation);
+  if (dispatch?.adapterType !== "openclaw_gateway" || !isSameBootControllerLeaseLoss(run, cancellation)) return false;
+  if (hasPendingToolInventory(run)) return false;
+  return readGatewayExecutionReceipt(run.resultJson) !== null;
 }
 
 /** Eligibility only; admission still verifies process/lease shutdown and gates.

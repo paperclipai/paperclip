@@ -80,26 +80,61 @@ describe("cancellation provenance", () => {
       acpToolInventoryComplete: true, acpPendingToolCount: 0 });
     expect(canContinueCancelledRun({ ...run, controllerBootId: currentControllerBootId(), resultJson: rejected })).toBe(false);
   });
-  it("continues a same-boot lease loss for OpenClaw gateway runs without ACP inventory fields", () => {
+  it("continues a same-boot gateway lease loss only with positive termination evidence", () => {
     const resultJson = cancellationResultJson(run, "cancelled", {
       cancellation: controllerLeaseLossCancellation("renewal_deadline"),
       errorCode: "openclaw_gateway_request_failed" });
     const gatewayRun = { ...run, errorCode: "openclaw_gateway_request_failed",
       controllerBootId: currentControllerBootId(),
       runnerProfileJson: { adapterDispatch: { adapterType: "openclaw_gateway" } } };
-    // The gateway adapter never writes ACP tool inventory fields, so the
-    // same-boot lease-loss path must remain usable for gateway-shaped rows.
-    expect(canContinueCancelledRun({ ...gatewayRun, resultJson })).toBe(true);
+    // Adapter type plus same-boot proves nothing: a mid-flight kill leaves no
+    // termination receipt, so the reconciliation hold stays (also for rows
+    // written before receipts existed).
+    expect(canContinueCancelledRun({ ...gatewayRun, resultJson })).toBe(false);
+    // Explicit pending inventory is authoritative even for gateway rows.
+    expect(canContinueCancelledRun({ ...gatewayRun,
+      resultJson: { ...resultJson, acpPendingToolCount: 1,
+        acpToolInventoryComplete: false } })).toBe(false);
+    // A settled receipt with a terminal gateway status is positive evidence.
+    const settled = cancellationResultJson(run, "cancelled", {
+      cancellation: controllerLeaseLossCancellation("renewal_deadline"),
+      errorCode: "openclaw_gateway_request_failed",
+      gatewayExecution: { boundary: "settled", status: "ok", settledAt: new Date().toISOString() } });
+    expect(canContinueCancelledRun({ ...gatewayRun, resultJson: settled })).toBe(true);
+    // A pre-dispatch receipt attests the agent request never crossed the wire.
+    const preDispatch = cancellationResultJson(run, "cancelled", {
+      cancellation: controllerLeaseLossCancellation("renewal_deadline"),
+      errorCode: "openclaw_gateway_request_failed",
+      gatewayExecution: { boundary: "pre_dispatch" } });
+    expect(canContinueCancelledRun({ ...gatewayRun, resultJson: preDispatch })).toBe(true);
+    // Non-terminal or malformed receipts fail closed.
+    expect(canContinueCancelledRun({ ...gatewayRun, resultJson: { ...resultJson,
+      gatewayExecution: { boundary: "settled", status: "timeout" } } })).toBe(false);
+    expect(canContinueCancelledRun({ ...gatewayRun, resultJson: { ...resultJson,
+      gatewayExecution: { boundary: "request_sent" } } })).toBe(false);
+    expect(canContinueCancelledRun({ ...gatewayRun, resultJson: { ...resultJson,
+      gatewayExecution: "settled" } })).toBe(false);
+    // Pending inventory holds even alongside a settled receipt.
+    expect(canContinueCancelledRun({ ...gatewayRun, resultJson: { ...settled,
+      acpPendingToolCount: 2, acpToolInventoryComplete: false } })).toBe(false);
+    // A rejected renewal remains non-retryable for gateway runs too.
+    const rejected = cancellationResultJson(run, "cancelled", {
+      cancellation: controllerLeaseLossCancellation("renewal_rejected"),
+      gatewayExecution: { boundary: "settled", status: "ok", settledAt: new Date().toISOString() } });
+    expect(canContinueCancelledRun({ ...gatewayRun, resultJson: rejected })).toBe(false);
     // Other adapters without positive tool inventory evidence stay held.
     expect(canContinueCancelledRun({ ...run, controllerBootId: currentControllerBootId(), resultJson })).toBe(false);
     expect(canContinueCancelledRun({ ...gatewayRun,
-      runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } }, resultJson })).toBe(false);
-    expect(canContinueCancelledRun({ ...gatewayRun,
-      resultJson: { ...resultJson, acpPendingToolCount: 1,
-        acpToolInventoryComplete: false } })).toBe(true);
-    // A rejected renewal remains non-retryable for gateway runs too.
-    const rejected = cancellationResultJson(run, "cancelled", {
-      cancellation: controllerLeaseLossCancellation("renewal_rejected") });
-    expect(canContinueCancelledRun({ ...gatewayRun, resultJson: rejected })).toBe(false);
+      runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } },
+      resultJson: settled })).toBe(false);
+  });
+
+  it("still continues a gateway same-boot lease loss with a complete empty inventory", () => {
+    const resultJson = cancellationResultJson(run, "cancelled", {
+      cancellation: controllerLeaseLossCancellation("renewal_deadline"),
+      acpToolInventoryComplete: true, acpPendingToolCount: 0 });
+    expect(canContinueCancelledRun({ ...run, controllerBootId: currentControllerBootId(),
+      runnerProfileJson: { adapterDispatch: { adapterType: "openclaw_gateway" } },
+      resultJson })).toBe(true);
   });
 });

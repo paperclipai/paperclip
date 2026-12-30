@@ -1262,6 +1262,15 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
     ctx.onDispatch?.();
   };
 
+  // Adapter-attested remote-work receipt merged into the settlement resultJson.
+  // The server's retry gate treats a settled receipt (terminal gateway status)
+  // or a pre-dispatch receipt (agent request never sent) as positive
+  // termination evidence for a same-boot lease-loss retry; a mid-flight kill
+  // writes no receipt and the run stays held.
+  const settledReceipt = (status: "ok" | "error" | "failed") => ({
+    gatewayExecution: { boundary: "settled" as const, status, settledAt: new Date().toISOString() },
+  });
+
   while (true) {
     const trackedRunIds = new Set<string>([ctx.runId]);
     const assistantChunks: string[] = [];
@@ -1414,7 +1423,7 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
           timedOut: false,
           errorMessage,
           errorCode: "openclaw_gateway_agent_error",
-          resultJson: acceptedPayload,
+          resultJson: { ...asRecord(acceptedPayload), ...settledReceipt("error") },
         };
       }
 
@@ -1449,7 +1458,7 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
               lifecycleError ??
               "OpenClaw gateway run failed",
             errorCode: "openclaw_gateway_wait_error",
-            resultJson: waitPayload,
+            resultJson: { ...asRecord(waitPayload), ...settledReceipt("failed") },
           };
         }
 
@@ -1505,7 +1514,7 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
         ...(model ? { model } : {}),
         ...(usage ? { usage } : {}),
         ...(costUsd > 0 ? { costUsd } : {}),
-        resultJson: asRecord(latestResultPayload),
+        resultJson: { ...asRecord(latestResultPayload), ...settledReceipt("ok") },
         ...(runtimeServices.length > 0 ? { runtimeServices } : {}),
         ...(summary ? { summary } : {}),
       };
@@ -1587,7 +1596,12 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
           : pairingRequired
             ? "openclaw_gateway_pairing_required"
             : "openclaw_gateway_request_failed",
-        resultJson: asRecord(latestResultPayload),
+        // Once dispatch was reported the agent request may already have crossed
+        // the wire, so only a pre-dispatch failure is positive termination
+        // evidence; a post-dispatch failure writes no receipt and stays held.
+        resultJson: dispatchReported
+          ? asRecord(latestResultPayload)
+          : { gatewayExecution: { boundary: "pre_dispatch" as const } },
       };
     } finally {
       client.close();
