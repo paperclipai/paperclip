@@ -31,6 +31,7 @@ import {
   maybeIncludeGrokIntakeOffer,
   maybeIncludeGrokWakeOffer,
   previewGrokDirectChatTools,
+  reconstructGrokShortReply,
 } from "./grok-wake-offer.js";
 import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled, grokGrantAccessIsCurrent, requireGrokRefreshScope } from "../../services/external-bot-authority.js";
 import { updateAgentConfigurationInTransaction } from "../../services/agent-configuration-transaction.js";
@@ -59,6 +60,7 @@ import {
 import { redactSensitiveText } from "../../redaction.js";
 import { createRunSecretRedactionRegistry } from "../../services/run-secret-redaction.js";
 import { McpOAuthError, type McpPrincipal } from "../../services/public-mcp/oauth.js";
+import { HttpError } from "../../errors.js";
 import type { PublicMcpToolExtension } from "../../services/public-mcp/dot-runner.js";
 import { timeGrokPhase, withAgentMcpSpan } from "../../services/public-mcp/agent-mcp-timing.js";
 import { boardAuthService } from "../../services/board-auth.js";
@@ -379,6 +381,33 @@ function createBroker(db: Db) {
       throw fail("Expected an accepted Grok assignment.");
     }
     return authority;
+  }
+
+  async function readSettledGrokShortReply(principal: McpPrincipal, assignmentId: string, finishRequestId: string,
+    input: z.infer<typeof grokShortReplyArguments>) {
+    const { binding, assignment } = await authorizeAssignment(principal, assignmentId, true);
+    if (binding.providerKind !== "grok_bot" || assignment.status !== "settled") return;
+    const report = reconstructGrokShortReply(input, assignment.projection.completionContract);
+    if (!report) return;
+    const scope = `${assignmentId}:${finishRequestId}`;
+    const acceptRequestId = grokOperationRequestId(scope, "accept");
+    const reportRequestId = grokOperationRequestId(scope, "report");
+    if (new Set([acceptRequestId, reportRequestId, finishRequestId]).size !== 3) return;
+    const saved = await db.select({ requestId: operations.requestId, command: operations.command,
+      digest: operations.digest, outcome: operations.outcome }).from(operations).where(and(
+      eq(operations.companyId, binding.companyId), eq(operations.assignmentId, assignmentId), eq(operations.status, "completed"),
+      inArray(operations.requestId, [acceptRequestId, reportRequestId, finishRequestId]),
+    ));
+    const accept = saved.find(row => row.requestId === acceptRequestId);
+    const reported = saved.find(row => row.requestId === reportRequestId);
+    const finish = saved.find(row => row.requestId === finishRequestId);
+    const accepted = acceptedCompletionReportReceipt.safeParse(reported?.outcome);
+    if (!accepted.success || accept?.command.action !== "accept" || accept.outcome?.status !== "accepted" ||
+      accept.digest !== externalOperationDigest("accept", {}) || reported?.command.action !== "tool" ||
+      reported.digest !== externalOperationDigest("tool", report) || finish?.command.action !== "finish" ||
+      finish.outcome?.status !== "completed" ||
+      finish.digest !== externalOperationDigest("finish", { result: accepted.data.result.completionReport })) return;
+    return { ...finish.outcome, phase: "finish" };
   }
 
   function hasHistoryTool(assignment: typeof assignments.$inferSelect) {
@@ -979,36 +1008,45 @@ function createBroker(db: Db) {
     },
     async grokAcceptAndReply(principal: McpPrincipal, assignmentId: string, finishRequestId: string,
       input: z.infer<typeof grokAcceptAndReplyArguments>) {
-      const offer = await this.read(principal, assignmentId, { compactReply: true });
-      const scope = `${assignmentId}:${finishRequestId}`;
-      const { acceptRequestId, reportRequestId, report } = "summary" in input ? {
-        acceptRequestId: grokOperationRequestId(scope, "accept"),
-        reportRequestId: grokOperationRequestId(scope, "report"),
-        report: offer.replyReport && expandGrokShortReply(input, offer.replyReport),
-      } : input;
-      if (!report || !matchesDirectChatReplyContract(report, offer.completionContract)) {
-        throw fail("The shortcut accepts only the completed plain-text reply report from this compact offer.");
-      }
-      if (new Set([acceptRequestId, reportRequestId, finishRequestId]).size !== 3) {
-        throw fail("Use distinct accept, report, and finish request IDs.");
-      }
-      if (offer.status === "accepted") {
-        const [priorAcceptance] = await db.select({ command: operations.command })
-          .from(operations).where(and(eq(operations.companyId, principal.grant.companyId),
-            eq(operations.assignmentId, assignmentId), eq(operations.requestId, acceptRequestId)));
-        if (priorAcceptance?.command?.action !== "accept") {
-          throw fail("Retry the compact chat reply with the original acceptance request ID.");
+      try {
+        const offer = await this.read(principal, assignmentId, { compactReply: true });
+        const scope = `${assignmentId}:${finishRequestId}`;
+        const { acceptRequestId, reportRequestId, report } = "summary" in input ? {
+          acceptRequestId: grokOperationRequestId(scope, "accept"),
+          reportRequestId: grokOperationRequestId(scope, "report"),
+          report: offer.replyReport && expandGrokShortReply(input, offer.replyReport),
+        } : input;
+        if (!report || !matchesDirectChatReplyContract(report, offer.completionContract)) {
+          throw fail("The shortcut accepts only the completed plain-text reply report from this compact offer.");
         }
+        if (new Set([acceptRequestId, reportRequestId, finishRequestId]).size !== 3) {
+          throw fail("Use distinct accept, report, and finish request IDs.");
+        }
+        if (offer.status === "accepted") {
+          const [priorAcceptance] = await db.select({ command: operations.command })
+            .from(operations).where(and(eq(operations.companyId, principal.grant.companyId),
+              eq(operations.assignmentId, assignmentId), eq(operations.requestId, acceptRequestId)));
+          if (priorAcceptance?.command?.action !== "accept") {
+            throw fail("Retry the compact chat reply with the original acceptance request ID.");
+          }
+        }
+        const acceptance = await timeGrokPhase("accept", () =>
+          nativeBroker.operation(principal, assignmentId, acceptRequestId, "accept", {}));
+        if (acceptance.status !== "accepted") return { ...acceptance, phase: "accept", requestId: acceptRequestId };
+        const outcome = await this.grokReportAndFinish(principal, assignmentId, finishRequestId,
+          { reportRequestId, report, feedbackReceipt: input.feedbackReceipt, feedbackCursor: input.feedbackCursor });
+        if ("summary" in input && outcome.phase === "report" && outcome.status === "rejected") {
+          return { ...outcome, message: "The report was rejected. This assignment is already accepted. Read it once and correct the report using paperclip_grok_report_and_finish with a new report ID. Do not accept again." };
+        }
+        return outcome;
+      } catch (error) {
+        if (!("summary" in input) || input.feedbackReceipt || input.feedbackCursor ||
+          !(error instanceof HttpError && error.status === 409 ||
+            error instanceof McpOAuthError && error.status === 409 && error.code === "access_denied")) throw error;
+        const receipt = await readSettledGrokShortReply(principal, assignmentId, finishRequestId, input);
+        if (!receipt) throw error;
+        return receipt;
       }
-      const acceptance = await timeGrokPhase("accept", () =>
-        nativeBroker.operation(principal, assignmentId, acceptRequestId, "accept", {}));
-      if (acceptance.status !== "accepted") return { ...acceptance, phase: "accept", requestId: acceptRequestId };
-      const outcome = await this.grokReportAndFinish(principal, assignmentId, finishRequestId,
-        { reportRequestId, report, feedbackReceipt: input.feedbackReceipt, feedbackCursor: input.feedbackCursor });
-      if ("summary" in input && outcome.phase === "report" && outcome.status === "rejected") {
-        return { ...outcome, message: "The report was rejected. This assignment is already accepted. Read it once and correct the report using paperclip_grok_report_and_finish with a new report ID. Do not accept again." };
-      }
-      return outcome;
     },
     operation: nativeBroker.operation,
     async dotFinishInline(

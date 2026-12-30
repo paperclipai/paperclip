@@ -104,9 +104,34 @@ export const grokShortReplyArguments = z.object({
   feedbackCursor: z.uuid().optional(),
 }).strict();
 
+const grokReplyContractSchema = z.object({ revision: z.string(), criterionIds: z.array(z.string()).min(1) });
+
+function grokReplyReportTemplate(revision: string, criterionIds: string[]) {
+  return {
+    name: "paperclip_finish" as const,
+    arguments: {
+      reportedWorkDisposition: null,
+      summary: "",
+      completionClaim: {
+        contractRevision: revision,
+        objectiveSatisfied: false,
+        criteria: criterionIds.map(criterionId => ({ criterionId, status: "unknown", evidenceRefs: [] })),
+        remainingWork: [],
+      },
+      evidence: [],
+      verification: [],
+    },
+  };
+}
+
+export function reconstructGrokShortReply(input: z.infer<typeof grokShortReplyArguments>, completionContract: unknown) {
+  const contract = grokReplyContractSchema.safeParse(completionContract);
+  if (contract.success) return expandGrokShortReply(input, grokReplyReportTemplate(contract.data.revision, contract.data.criterionIds));
+}
+
 export function expandGrokShortReply(
   input: z.infer<typeof grokShortReplyArguments>,
-  template: NonNullable<ReturnType<typeof compactGrokChatOffer>>["replyReport"],
+  template: ReturnType<typeof grokReplyReportTemplate>,
 ) {
   const { completionClaim } = template.arguments;
   if (input.satisfiedContract !== completionClaim.contractRevision) return undefined;
@@ -179,21 +204,7 @@ export function compactGrokChatOffer<T extends { operationId: string }>(input: {
       "Only for pending or lost calls, check paperclip_grok_operation_status with replyCall.requestId. Repeat unchanged only if no finish exists. Keep IDs. Stop on completion.",
     toolUsageInstructions: GROK_DECLINE_INSTRUCTIONS +
       " For other work, use paperclip_grok_accept then paperclip_grok_read once. Honor permissions and approvals.",
-    replyReport: {
-      name: "paperclip_finish",
-      arguments: {
-        reportedWorkDisposition: null,
-        summary: "",
-        completionClaim: {
-          contractRevision: revision,
-          objectiveSatisfied: false,
-          criteria: criterionIds.map(criterionId => ({ criterionId, status: "unknown", evidenceRefs: [] })),
-          remainingWork: [],
-        },
-        evidence: [],
-        verification: [],
-      },
-    },
+    replyReport: grokReplyReportTemplate(revision, criterionIds),
   };
 }
 
