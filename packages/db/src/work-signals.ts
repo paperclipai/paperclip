@@ -179,17 +179,31 @@ export function databaseWorkCommitNotification(owner: object, topic: string, hin
 }
 
 function isConfirmedAbortedPostgresStatementError(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const candidate = error as { name?: unknown; code?: unknown; severity?: unknown };
-  // PostgreSQL sends an ERROR-severity ErrorResponse only after rolling back
-  // the statement's implicit transaction. Socket drops, timeouts, and FATAL
-  // errors leave the backend outcome uncertain until reconciled.
-  return (
-    candidate.name === "PostgresError" &&
-    candidate.severity === "ERROR" &&
-    typeof candidate.code === "string" &&
-    /^[0-9A-Z]{5}$/.test(candidate.code)
-  );
+  const seen = new Set<object>();
+  let current: unknown = error;
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    const candidate = current as {
+      name?: unknown;
+      code?: unknown;
+      severity?: unknown;
+      cause?: unknown;
+    };
+    // PostgreSQL sends an ERROR-severity ErrorResponse only after rolling back
+    // the statement's implicit transaction. Drizzle wraps driver errors in
+    // DrizzleQueryError.cause, so walk the cause chain. Socket drops, timeouts,
+    // and FATAL errors leave the backend outcome uncertain until reconciled.
+    if (
+      candidate.name === "PostgresError" &&
+      candidate.severity === "ERROR" &&
+      typeof candidate.code === "string" &&
+      /^[0-9A-Z]{5}$/.test(candidate.code)
+    ) {
+      return true;
+    }
+    current = candidate.cause;
+  }
+  return false;
 }
 
 /**

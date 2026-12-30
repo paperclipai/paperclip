@@ -85,7 +85,15 @@ export function peekBudgetReservationScopeHint(
 }
 
 function isLockNotAvailableError(error: unknown): boolean {
-  return Boolean(error && typeof error === "object") && (error as { code?: unknown }).code === "55P03";
+  const seen = new Set<object>();
+  let current: unknown = error;
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    const candidate = current as { code?: unknown; cause?: unknown };
+    if (candidate.code === "55P03") return true;
+    current = candidate.cause;
+  }
+  return false;
 }
 
 function canUseSingleStatementAccountingFastPath(db: Db): boolean {

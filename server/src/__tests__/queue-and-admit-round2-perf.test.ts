@@ -1338,21 +1338,31 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
       });
 
       await locksHeldPromise;
-      const reservePromise = reserveRunBudget(
-        db,
-        fixture.companyId,
-        fixture.runId,
-        null,
-        {},
-        undefined,
-        fixture.agentId,
-      );
-      // Let reserveRunBudget hit NOWAIT contention and queue onto the post-lock fresh-snapshot transaction
-      await Promise.resolve();
-      releasePolicyTx();
+      const acctConn = accountingDb(db);
+      const prevAcctTx = acctConn.transaction;
+      let fallbackTxEntered = 0;
+      acctConn.transaction = (async function (this: unknown, ...args: Parameters<typeof prevAcctTx>) {
+        fallbackTxEntered += 1;
+        releasePolicyTx();
+        return prevAcctTx.apply(this, args);
+      }) as typeof prevAcctTx;
 
-      const [, reservation] = await Promise.all([policyPublishPromise, reservePromise]);
-      expect(Number(reservation.amountCents)).toBe(400);
+      try {
+        const reservePromise = reserveRunBudget(
+          db,
+          fixture.companyId,
+          fixture.runId,
+          null,
+          {},
+          undefined,
+          fixture.agentId,
+        );
+        const [, reservation] = await Promise.all([policyPublishPromise, reservePromise]);
+        expect(fallbackTxEntered).toBe(1);
+        expect(Number(reservation.amountCents)).toBe(400);
+      } finally {
+        acctConn.transaction = prevAcctTx;
+      }
     } finally {
       releasePolicyTx();
       await writerDb.$client.end({ timeout: 1 });
@@ -1415,9 +1425,233 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
       await reconcileDatabaseWork(accountingDb(db), topic);
       expect(databaseWorkPending(accountingDb(db), topic)).toBe(false);
       expect(events).toEqual(["intent", "settled"]);
+
+      // A DrizzleQueryError wrapping a confirmed PostgresError settles immediately without remaining uncertain
+      events.length = 0;
+      await expect(
+        withSingleStatementDatabaseWork(accountingDb(db), async (workConn) => {
+          await signalDatabaseWork(workConn, topic, "aborted-hint");
+          await accountingDb(db).execute(sql`select 1 from "nonexistent_table_for_work_signal_abort_test"`);
+        }),
+      ).rejects.toThrow();
+      expect(databaseWorkPending(accountingDb(db), topic)).toBe(false);
+      expect(events).toEqual(["intent", "settled"]);
     } finally {
       releaseBackendLock();
       unsub();
+      await holderDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("falls back cleanly across Drizzle error.cause 55P03 on actual held-row NOWAIT conflicts in dispatchResolvedInteractionIfCurrent and warm board-chat intake", async () => {
+    // 1. dispatchResolvedInteractionIfCurrent hitting FOR SHARE NOWAIT conflict on companies/agents
+    const fixture = await seedFixture({ runStatus: "running" });
+    await db.update(issues).set({ executionRunId: fixture.runId }).where(eq(issues.id, fixture.issueId));
+    const reservation = await reserveRunBudget(
+      db,
+      fixture.companyId,
+      fixture.runId,
+      null,
+      { issueId: fixture.issueId },
+      undefined,
+      fixture.agentId,
+    );
+
+    const holderDb = createDb(databaseUrl, { maxConnections: 1 });
+    const adapter = createPostgresRunDispatchAdapter(db);
+    try {
+      let releaseDispatchHold!: () => void;
+      const dispatchHoldGate = new Promise<void>((resolve) => {
+        releaseDispatchHold = resolve;
+      });
+      let resolveDispatchHeld!: () => void;
+      const dispatchHeldPromise = new Promise<void>((resolve) => {
+        resolveDispatchHeld = resolve;
+      });
+
+      const holdTxPromise = holderDb.transaction(async (tx) => {
+        await tx
+          .select({ id: companies.id })
+          .from(companies)
+          .where(eq(companies.id, fixture.companyId))
+          .for("update");
+        resolveDispatchHeld();
+        await dispatchHoldGate;
+      });
+      await dispatchHeldPromise;
+
+      const acctConn = accountingDb(db);
+      const prevAcctTx = acctConn.transaction;
+      let dispatchFallbackEntered = 0;
+      acctConn.transaction = (async function (this: unknown, ...args: Parameters<typeof prevAcctTx>) {
+        dispatchFallbackEntered += 1;
+        releaseDispatchHold();
+        return prevAcctTx.apply(this, args);
+      }) as typeof prevAcctTx;
+
+      try {
+        const [, outcome] = await Promise.all([
+          holdTxPromise,
+          adapter.dispatchResolvedInteractionIfCurrent({
+            companyId: fixture.companyId,
+            runId: fixture.runId,
+            expectedStatus: "running",
+            reservationId: reservation.id,
+            enforceContinuationOwnership: false,
+            now: new Date(),
+            dispatch: async () => "dispatched-after-55p03-fallback",
+          }),
+        ]);
+        expect(dispatchFallbackEntered).toBeGreaterThanOrEqual(1);
+        expect(outcome.dispatched).toBe(true);
+        if (outcome.dispatched) {
+          expect(await outcome.resultPromise).toBe("dispatched-after-55p03-fallback");
+        }
+      } finally {
+        releaseDispatchHold();
+        acctConn.transaction = prevAcctTx;
+      }
+
+      // 2. Warm board-chat POST /api/issues/:id/comments hitting FOR NO KEY UPDATE NOWAIT conflict on agents
+      const chatCompanyId = randomUUID();
+      createdCompanyIds.push(chatCompanyId);
+      const chatAgentId = randomUUID();
+      const chatIssueId = randomUUID();
+      const chatUserId = `lock-conflict-user-${randomUUID()}`;
+      createdUserIds.push(chatUserId);
+
+      await db.insert(authUsers).values({
+        id: chatUserId,
+        name: "Lock Conflict User",
+        email: `${chatUserId}@example.com`,
+        emailVerified: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      await db.insert(companies).values({
+        id: chatCompanyId,
+        name: "Lock Conflict Co",
+        issuePrefix: `LCC${chatCompanyId.slice(0, 4).toUpperCase()}`,
+      });
+      await db.insert(companyMemberships).values({
+        companyId: chatCompanyId,
+        principalType: "user",
+        principalId: chatUserId,
+        status: "active",
+        membershipRole: "owner",
+      });
+      await db.insert(agents).values({
+        id: chatAgentId,
+        companyId: chatCompanyId,
+        name: "Lock Conflict Agent",
+        role: "engineer",
+        status: "idle",
+        lifecycleState: "ready",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "antigravity" },
+        runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+      });
+      await db.insert(issues).values({
+        id: chatIssueId,
+        companyId: chatCompanyId,
+        identifier: "LCC-1",
+        title: "Lock conflict warm chat",
+        status: "in_review",
+        assigneeAgentId: chatAgentId,
+        conversationAgentId: chatAgentId,
+        conversationUserId: chatUserId,
+        conversationState: "waiting",
+        visibility: "private",
+        createdByUserId: chatUserId,
+        responsibleUserId: chatUserId,
+      });
+      const seedCommentId = randomUUID();
+      await db.insert(issueComments).values({
+        id: seedCommentId,
+        companyId: chatCompanyId,
+        issueId: chatIssueId,
+        authorUserId: chatUserId,
+        authorType: "user",
+        origin: "comment",
+        clientRequestId: `seed-${seedCommentId}`,
+        body: "prior turn",
+      });
+      await db.insert(agentWakeupRequests).values({
+        id: randomUUID(),
+        companyId: chatCompanyId,
+        agentId: chatAgentId,
+        source: "on_demand",
+        triggerDetail: "manual",
+        reason: "issue_commented",
+        status: "completed",
+        idempotencyKey: `conversation-comment:${seedCommentId}`,
+        requestedByActorType: "user",
+        requestedByActorId: chatUserId,
+        payload: { issueId: chatIssueId, commentId: seedCommentId },
+      });
+
+      const hbOpts: NonNullable<Parameters<typeof heartbeatService>[1]> = {
+        runtimeEnv: { PAPERCLIP_IN_WORKTREE: "false" },
+        onExecuteRunAttemptStart: async () => "stop_before_prepare" as const,
+      };
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = {
+          type: "board",
+          source: "session",
+          userId: chatUserId,
+          companyIds: [chatCompanyId],
+          isInstanceAdmin: false,
+        };
+        next();
+      });
+      app.use("/api", issueRoutes(db, {} as never, { heartbeatOptions: hbOpts }));
+      app.use(errorHandler);
+
+      let releaseAgentHold!: () => void;
+      const agentHoldGate = new Promise<void>((resolve) => {
+        releaseAgentHold = resolve;
+      });
+      let resolveAgentHeld!: () => void;
+      const agentHeldPromise = new Promise<void>((resolve) => {
+        resolveAgentHeld = resolve;
+      });
+
+      const agentHoldPromise = holderDb.transaction(async (tx) => {
+        await tx
+          .select({ id: agents.id })
+          .from(agents)
+          .where(and(eq(agents.companyId, chatCompanyId), eq(agents.id, chatAgentId)))
+          .for("no key update");
+        resolveAgentHeld();
+        await agentHoldGate;
+      });
+      await agentHeldPromise;
+
+      const prevChatTx = db.transaction;
+      let chatFallbackEntered = 0;
+      db.transaction = (async function (this: unknown, ...args: Parameters<typeof prevChatTx>) {
+        chatFallbackEntered += 1;
+        releaseAgentHold();
+        return prevChatTx.apply(this, args);
+      }) as typeof prevChatTx;
+
+      try {
+        const [, chatRes] = await Promise.all([
+          agentHoldPromise,
+          request(app)
+            .post(`/api/issues/${chatIssueId}/comments`)
+            .send({ body: "Warm turn during held agent row", clientRequestId: randomUUID() }),
+        ]);
+        expect(chatRes.status).toBe(201);
+        expect(chatFallbackEntered).toBeGreaterThanOrEqual(1);
+      } finally {
+        releaseAgentHold();
+        db.transaction = prevChatTx;
+        await heartbeatService(db, hbOpts).drainActiveRunExecutions();
+      }
+    } finally {
       await holderDb.$client.end({ timeout: 1 });
     }
   });

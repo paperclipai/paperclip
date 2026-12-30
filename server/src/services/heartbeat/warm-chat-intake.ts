@@ -98,10 +98,15 @@ const issueCommentColumnEntries = Object.entries(getTableColumns(issueComments))
 const heartbeatRunColumnEntries = Object.entries(getTableColumns(heartbeatRuns));
 
 function isLockNotAvailableError(error: unknown): boolean {
-  return (
-    Boolean(error && typeof error === "object") &&
-    (error as { code?: unknown }).code === "55P03"
-  );
+  const seen = new Set<object>();
+  let current: unknown = error;
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    const candidate = current as { code?: unknown; cause?: unknown };
+    if (candidate.code === "55P03") return true;
+    current = candidate.cause;
+  }
+  return false;
 }
 
 export function canUseSingleStatementWarmChatIntake(db: Db): boolean {
