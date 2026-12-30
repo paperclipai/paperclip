@@ -1,4 +1,4 @@
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { ActionEvent } from "chat";
 import {
   chatActions,
@@ -12,6 +12,7 @@ import type {
   IssueThreadInteraction,
   SafeChatPublicationPayload,
 } from "@paperclipai/shared";
+import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 import type { ChatSdkCallbackEvent } from "../../chat-sdk-runtime.js";
 import type { ChatSdkStatePersistence } from "../../chat-sdk-state.js";
 import type {
@@ -91,12 +92,12 @@ export function createDiscordInteractions(
     return row?.status === "pending";
   }
 
-  async function latestTerminalPublicationPayload(input: {
+  async function latestTerminalPublication(input: {
     companyId: string;
     endpointId: string;
     interactionId: string;
     initialPublicationId: string;
-  }): Promise<SafeChatPublicationPayload | null> {
+  }): Promise<{ id: string; payload: SafeChatPublicationPayload } | null> {
     const rows = await db
       .select({
         id: chatPublications.id,
@@ -115,8 +116,31 @@ export function createDiscordInteractions(
       )
       .orderBy(desc(chatPublications.createdAt))
       .limit(5);
-    const terminal = rows.find((row) => row.id !== input.initialPublicationId);
-    return terminal?.payload ?? null;
+    return rows.find((row) => row.id !== input.initialPublicationId) ?? null;
+  }
+
+  async function requeueTerminalPublication(
+    companyId: string,
+    publicationId: string,
+  ): Promise<void> {
+    const now = new Date();
+    await db.transaction(async (tx) => {
+      await notifyChatPublicationWork(tx);
+      await tx
+        .update(chatPublications)
+        .set({
+          state: "pending",
+          nextAttemptAt: now,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(chatPublications.companyId, companyId),
+            eq(chatPublications.id, publicationId),
+            inArray(chatPublications.state, ["published", "retry", "failed"]),
+          ),
+        );
+    });
   }
 
   async function sendEphemeralNotice(
@@ -308,28 +332,39 @@ export function createDiscordInteractions(
 
         // Guard against a terminal settlement that completed while editMessage
         // was in flight: re-apply the terminal card so an unanswered card never
-        // overwrites a settled interaction.
+        // overwrites a settled interaction. If restoring the settled card fails
+        // transiently, durably requeue the terminal publication so the outbox
+        // worker retries until Discord reflects the settled state.
         const stillPendingAfter = await isInteractionStillPending(
           record.endpoint.companyId,
           interaction.id,
         );
         if (!stillPendingAfter) {
-          const terminalPayload = await latestTerminalPublicationPayload({
+          const terminal = await latestTerminalPublication({
             companyId: record.endpoint.companyId,
             endpointId: record.endpoint.id,
             interactionId: interaction.id,
             initialPublicationId: publication.id,
           });
-          const terminalCard = terminalPayload
-            ? discordPublicationCard(terminalPayload)
+          const terminalCard = terminal
+            ? discordPublicationCard(terminal.payload)
             : null;
-          if (terminalCard && terminalPayload) {
-            await event.event.thread?.adapter
-              .editMessage(event.event.threadId, sourceMessageId, {
-                card: terminalCard,
-                fallbackText: terminalPayload.text,
-              })
-              .catch(() => undefined);
+          if (terminal && terminalCard) {
+            try {
+              await event.event.thread?.adapter.editMessage(
+                event.event.threadId,
+                sourceMessageId,
+                {
+                  card: terminalCard,
+                  fallbackText: terminal.payload.text,
+                },
+              );
+            } catch {
+              await requeueTerminalPublication(
+                record.endpoint.companyId,
+                terminal.id,
+              );
+            }
           }
           return;
         }

@@ -117,7 +117,7 @@ describe("discord/cards", () => {
       text: "Choose deployment target",
       interactionId: "11111111-1111-4111-8111-111111111111",
       card: {
-        schema: "paperclip.chat_card.v1",
+        schema: "paperclip.chat.card.v1",
         kind: "question",
         title: "Choose deployment target",
         body: "Choose deployment target\n\nStaging (recommended): Safe preview\nProduction: Live traffic",
@@ -165,7 +165,7 @@ describe("discord/cards", () => {
       text: "Choose region",
       interactionId,
       card: {
-        schema: "paperclip.chat_card.v1",
+        schema: "paperclip.chat.card.v1",
         kind: "question",
         title: "Choose region",
         body: "Select the target region.",
@@ -219,7 +219,7 @@ describe("discord/cards", () => {
       text: "Release checklist",
       interactionId,
       card: {
-        schema: "paperclip.chat_card.v1",
+        schema: "paperclip.chat.card.v1",
         kind: "confirmation",
         title: "Release checklist",
         body: "Select 1-2 checks.",
@@ -283,7 +283,7 @@ describe("discord/cards", () => {
       text: "Connect Notion",
       interactionId: "11111111-1111-4111-8111-111111111111",
       card: {
-        schema: "paperclip.chat_card.v1",
+        schema: "paperclip.chat.card.v1",
         kind: "status",
         title: "Connection request: Notion",
         body: "Agent requested read access to Notion.",
@@ -324,7 +324,7 @@ describe("discord/cards", () => {
       text: "Emoji test",
       interactionId: "11111111-1111-4111-8111-111111111111",
       card: {
-        schema: "paperclip.chat_card.v1",
+        schema: "paperclip.chat.card.v1",
         kind: "question",
         title: "✨".repeat(300),
         body: "Pick one",
@@ -404,7 +404,7 @@ describe("discord/cards", () => {
       text: plan.body,
       interactionId: interaction.id,
       card: {
-        schema: "paperclip.chat_card.v1",
+        schema: "paperclip.chat.card.v1",
         kind: "question",
         title: "Choose deployment target",
         body: plan.body,
@@ -493,7 +493,7 @@ describe("discord/cards", () => {
       text: "Multi",
       interactionId: "11111111-1111-4111-8111-111111111111",
       card: {
-        schema: "paperclip.chat_card.v1",
+        schema: "paperclip.chat.card.v1",
         kind: "question",
         title: "Multi",
         body: "Pick options",
