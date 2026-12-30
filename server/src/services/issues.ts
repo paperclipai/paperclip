@@ -363,7 +363,7 @@ import {
   type IssueReviewAttentionInput,
   type ListReviewAttentionOptions,
 } from "./issue-review-attention.js";
-import { reviewCoverageInteractionCondition } from "./issue-question-context.js";
+import { ordinaryQuestionCondition, reviewCoverageInteractionCondition } from "./issue-question-context.js";
 import { secretSafeTaskTitle } from "./task-title-secrets.js";
 
 const ALL_ISSUE_STATUSES = [
@@ -11910,6 +11910,8 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         .select({
           id: issues.id,
           conversationAgentId: issues.conversationAgentId,
+          executionState: issues.executionState,
+          executionRunId: issues.executionRunId,
           originKind: issues.originKind,
           assigneeAgentId: issues.assigneeAgentId,
           status: issues.status,
@@ -11933,6 +11935,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         .select({
           id: issues.id,
           identifier: issues.identifier,
+          originKind: issues.originKind,
           title: issues.title,
           status: issues.status,
           displayStatus: issueDisplayStatusSql(),
@@ -11957,15 +11960,35 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       ) {
         return null;
       }
-      if (
-        !children.every(
-          (child) => child.status === "done" || child.status === "cancelled",
-        )
-      ) {
-        return null;
+      // Report only the new result when the other work is blocked. A watchdog
+      // observes work and must neither hold up delivery nor trigger a partial report.
+      const open = children.filter((child) => !["done", "cancelled"].includes(child.status));
+      let reported = children;
+      if (open.length > 0) {
+        const completed = children.find((child) => child.id === completedChildResult?.issueId);
+        const remaining = open.filter((child) => child.originKind !== "task_watchdog");
+        if (!completed || completed.status !== "done" || completed.originKind === "task_watchdog" ||
+            !remaining.length || remaining.some((child) => child.status !== "blocked") ||
+            !["in_progress", "in_review"].includes(parent.status) || parent.executionRunId ||
+            parent.originKind === "onboarding_first_task" || parent.originKind === "task_watchdog" ||
+            parent.executionState?.currentStageId || parent.executionState?.reviewRequest) return null;
+
+        const readiness = await listIssueDependencyReadinessMap(db, parent.companyId, [parent.id]);
+        if (readiness.get(parent.id)?.unresolvedBlockerIssueIds.length) return null;
+        const [approval] = await db.select({ id: approvals.id }).from(issueApprovals)
+          .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
+          .where(and(eq(issueApprovals.companyId, parent.companyId), eq(issueApprovals.issueId, parent.id),
+            inArray(approvals.status, ["pending", "revision_requested"]))).limit(1);
+        if (approval) return null;
+        const [gate] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
+          .where(and(eq(issueThreadInteractions.companyId, parent.companyId), eq(issueThreadInteractions.issueId, parent.id),
+            eq(issueThreadInteractions.status, "pending"),
+            or(isNotNull(issueThreadInteractions.addresseeAgentId), sql`(${ordinaryQuestionCondition()}) is not true`))).limit(1);
+        if (gate) return null;
+        reported = [completed];
       }
 
-      const summarizedChildren = children.slice(0, MAX_CHILD_COMPLETION_SUMMARIES);
+      const summarizedChildren = reported.slice(0, MAX_CHILD_COMPLETION_SUMMARIES);
       const childIdsForSummaries = summarizedChildren.map((child) => child.id);
       const commentRows =
         childIdsForSummaries.length > 0
@@ -12017,10 +12040,10 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         onboardingCompletion: parent.originKind === "onboarding_first_task",
         id: parent.id,
         assigneeAgentId: parent.assigneeAgentId,
-        childIssueIds: children.map((child) => child.id),
+        childIssueIds: reported.map((child) => child.id),
         childIssueSummaries,
         childIssueSummaryTruncated:
-          children.length > childIssueSummaries.length,
+          reported.length > childIssueSummaries.length,
       };
     },
 
