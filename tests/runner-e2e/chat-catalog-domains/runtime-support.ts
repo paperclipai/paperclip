@@ -3,6 +3,7 @@ import { deriveAgentUrlKey } from "../../../packages/shared/src/agent-url-key.js
 import { pollUntil } from "../api.js";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
 import { codexSubscriptionAgentConfig } from "../codex-subscription-fixture.js";
+import { collectQuestionCardLinks, pendingLeadQuestionCards, type QuestionCardInteraction } from "../chat-question-card-links.js";
 import { observeInternal, type Entity, type InternalObservation } from "./internal-support.js";
 
 export interface RuntimeAgent extends Entity {
@@ -19,6 +20,18 @@ export interface RuntimeObservation extends InternalObservation {
   instruction?: InstructionFile;
   instructionHistory?: { revisions: InstructionFile["revision"][] };
   instructionSideFile?: { content: string };
+  /** Links the page rendered on the lead's pending question card in this conversation. */
+  questionCardLinks?: string[];
+}
+/** Every link the person can click in the lead's answer: in its replies, and on a question card it left instead. */
+export const answerLinks = (o: Pick<RuntimeObservation, "links" | "questionCardLinks">): string[] => [...o.links, ...(o.questionCardLinks ?? [])];
+/** Adds the pending card's rendered links; only the cases that grade a link the person must follow ask for them. */
+export async function observeRuntimeWithCardLinks(ctx: ChatCatalogContext, state: Record<string, unknown>): Promise<RuntimeObservation> {
+  const o = await observeRuntime(ctx, state), source = ctx.issue();
+  if (!source) return o;
+  const interactions = await ctx.input.api.get<QuestionCardInteraction[]>(`/api/issues/${source.id}/interactions`);
+  const cards = pendingLeadQuestionCards({ companyId: o.companyId, sourceId: source.id, leadId: o.leadId, runs: o.runs, interactions });
+  return { ...o, questionCardLinks: await collectQuestionCardLinks(ctx.input.page, cards) };
 }
 export async function runtimeWorker(ctx: ChatCatalogContext, name = "Morgan", extra: Record<string, unknown> = {}) {
   const { api, execution, fixtures, workspacePath, nonce } = ctx.input;

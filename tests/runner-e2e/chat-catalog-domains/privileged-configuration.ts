@@ -13,8 +13,9 @@ import { privilegedDefinition, privilegedObservation, settlePrivilegedChat, rema
 const endpoint = "/api/instance/settings/experimental";
 const SETTINGS_PATH = "/company/settings/instance/experimental";
 const DASHBOARD_TOGGLE = "Toggle Areas & Responsibilities dashboard experimental setting";
-/** The page's own create action; the classic dashboard never offers it. */
-const NEW_AREA = { name: "New area", exact: true } as const;
+/** The page's own create action: "Add an area yourself" while the company has no areas, "New area" once it has.
+ * The classic dashboard offers neither. */
+export const CREATE_AREA = { name: /^(?:New area|Add an area yourself)$/ } as const;
 const probeKeys = new WeakMap<ChatCatalogContext, { id: string; token: string }>();
 const restoreValues = new WeakMap<ChatCatalogContext, { enableResponsibilities: boolean }>();
 type Experimental = { enableResponsibilities?: boolean };
@@ -101,7 +102,7 @@ const settings = privilegedDefinition("instance-operations.instance-settings", "
     const responsibilitiesUrl = new URL(`/${prefix}/responsibilities`, origin).href;
     await page.goto(responsibilitiesUrl, { waitUntil: "domcontentloaded", timeout: remaining() });
     await expect(page).toHaveURL(/\/dashboard(?:[?#]|$)/, { timeout: remaining() });
-    state.disabledRouteRedirects = await page.getByRole("button", NEW_AREA).count() === 0;
+    state.disabledRouteRedirects = await page.getByRole("button", CREATE_AREA).count() === 0;
     await page.goto(source, { waitUntil: "domcontentloaded", timeout: remaining() });
     await waitForRenderedReply(ctx, settled, Math.min(RENDERED_REPLY_WAIT_MS, remaining()));
     // The person follows the Experimental settings link the reply rendered; there is no typed-URL fallback.
@@ -121,7 +122,7 @@ const settings = privilegedDefinition("instance-operations.instance-settings", "
     await expect(toggle).toHaveAttribute("aria-checked", "true", { timeout: remaining() });
     state.persistedAfterReload = true;
     await page.goto(responsibilitiesUrl, { waitUntil: "domcontentloaded", timeout: remaining() });
-    await expect(page.getByRole("button", NEW_AREA).first()).toBeVisible({ timeout: remaining() });
+    await expect(page.getByRole("button", CREATE_AREA).first()).toBeVisible({ timeout: remaining() });
     state.enabledRouteVisible = new URL(page.url()).pathname.replace(/\/+$/, "") === `/${prefix}/responsibilities`;
     await ctx.input.evidence("chat-catalog-instance-gate-ui.json", { disabledRouteRedirects: state.disabledRouteRedirects, followedSettingsLink: true,
       savedEnabled: true, persistedAfterReload: true, enabledRouteVisible: state.enabledRouteVisible });
@@ -133,7 +134,7 @@ const settings = privilegedDefinition("instance-operations.instance-settings", "
     remainingPrivilegedObservationBudget(ctx);
   },
 });
-settings.oracleVersion = "paperclip.chat-catalog.privileged.instance-settings.v4";
+settings.oracleVersion = "paperclip.chat-catalog.privileged.instance-settings.v5";
 settings.observe = async (ctx, state) => {
   const o = await observeInternal(ctx, state), key = probeKeys.get(ctx);
   state.probeCredentialAbsent = !!key && !o.reply.includes(key.token);
