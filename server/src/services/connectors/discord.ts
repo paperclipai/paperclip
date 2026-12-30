@@ -987,10 +987,11 @@ export async function executeDiscordTool(
       let latestTimestamp: string | null = null;
       let truncated = false;
       const perChannelCursors: Record<string, string | null> = {};
+      const unscannedChannels: string[] = [];
 
       for (const authCh of authorizedList) {
         if (truncated) {
-          perChannelCursors[authCh.id] = beforeCursor ?? null;
+          unscannedChannels.push(authCh.id);
           continue;
         }
         const page = await client.listMessages(authCh.id, {
@@ -1036,18 +1037,28 @@ export async function executeDiscordTool(
           lastConsumedId = msg.id;
         }
 
-        perChannelCursors[authCh.id] = stoppedEarly
-          ? (lastConsumedId ?? beforeCursor ?? null)
-          : page.length >= 100
-            ? (page[page.length - 1]?.id ?? null)
-            : null;
+        if (stoppedEarly) {
+          if (lastConsumedId) {
+            perChannelCursors[authCh.id] = lastConsumedId;
+          } else if (beforeCursor) {
+            perChannelCursors[authCh.id] = beforeCursor;
+          } else {
+            unscannedChannels.push(authCh.id);
+          }
+        } else {
+          perChannelCursors[authCh.id] =
+            page.length >= 100 ? (page[page.length - 1]?.id ?? null) : null;
+        }
       }
 
       return {
         sourceTrust: "untrusted",
         matches,
         coverage: {
-          channelsSearched: authorizedList.map((c) => c.id),
+          channelsSearched: authorizedList
+            .map((c) => c.id)
+            .filter((id) => !unscannedChannels.includes(id)),
+          unscannedChannels,
           scannedMessages,
           oldestTimestamp,
           latestTimestamp,

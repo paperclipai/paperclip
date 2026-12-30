@@ -374,11 +374,13 @@ export async function executeDiscordWrite(
   }
 
   const action = claim.action;
+  let transportStarted = false;
 
   try {
     // Recheck live authority right before transport I/O inside settlement try
     // so any pre-send failure/revocation settles the claimed processing receipt
-    // as a definite failed receipt instead of stranding it in processing.
+    // as a definite failed receipt instead of stranding it in processing or
+    // marking it uncertain.
     const liveAuthority = await resolveDiscordTaskAuthority(db, binding);
     if (liveAuthority.revision !== authority.revision) {
       throw forbidden("Discord authority changed before execution", {
@@ -386,6 +388,7 @@ export async function executeDiscordWrite(
       });
     }
 
+    transportStarted = true;
     let receipt: DiscordObject;
 
     switch (tool.name) {
@@ -623,7 +626,7 @@ export async function executeDiscordWrite(
       receipt,
     };
   } catch (error) {
-    const isDefinite = isDefiniteDiscordWriteError(error);
+    const isDefinite = !transportStarted || isDefiniteDiscordWriteError(error);
     const details =
       error instanceof HttpError &&
       error.details &&
@@ -634,9 +637,11 @@ export async function executeDiscordWrite(
     const code =
       typeof details.code === "string"
         ? details.code
-        : isDefinite
-          ? "discord_operation_rejected"
-          : "discord_transport_uncertain";
+        : !transportStarted
+          ? "discord_preflight_failed"
+          : isDefinite
+            ? "discord_operation_rejected"
+            : "discord_transport_uncertain";
     const isRateLimited =
       error instanceof HttpError &&
       error.status === 429 &&

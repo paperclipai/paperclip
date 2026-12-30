@@ -39,6 +39,7 @@ export const DISCORD_DEFINITE_PREFLIGHT_REJECTION_CODES = new Set([
   "discord_credentials_rejected",
   "discord_rate_limited",
   "discord_attachment_invalid",
+  "discord_preflight_failed",
 ]);
 
 export function isDefiniteDiscordPreflightRejectionCode(
