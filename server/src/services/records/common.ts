@@ -500,6 +500,33 @@ export function mapColumnRow(
   };
 }
 
+export function hasImageFilesColumn(
+  columns: readonly Pick<RecordColumnRow, "kind" | "config" | "archivedAt">[],
+): boolean {
+  return columns.some(
+    (col) =>
+      col.archivedAt == null &&
+      col.kind === "files" &&
+      (col.config as RecordColumnConfig | null | undefined)?.accept === "images",
+  );
+}
+
+export function resolveInitialRecordViewSettings(options: {
+  layout: RecordView["layout"];
+  columns: readonly Pick<RecordColumnRow, "kind" | "config" | "archivedAt">[];
+  settings?: RecordView["settings"] | Record<string, unknown> | null;
+}): Record<string, unknown> {
+  const base: Record<string, unknown> = options.settings ? { ...options.settings } : {};
+  if (
+    options.layout === "board" &&
+    base.cardPreview === undefined &&
+    hasImageFilesColumn(options.columns)
+  ) {
+    base.cardPreview = "files";
+  }
+  return base;
+}
+
 export function mapViewRow(
   row: RecordViewRow,
   activeColumns?: readonly RecordSchemaColumnLike[],
