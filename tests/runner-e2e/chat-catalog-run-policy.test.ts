@@ -209,6 +209,39 @@ describe("queued run retired by reassignment before it started (full cohort 3)",
   });
 });
 
+describe("completion report skipped because an earlier reply already gave the news", () => {
+  const skipped: ChatRun = { id: "skipped", companyId: "company", agentId: "ceo", status: "succeeded", runtimeMode: "legacy", logStore: null, logRef: null,
+    contextSnapshot: { issueId: "source", wakeReason: "chat_task_completed", wakeSource: "automation", chatCompletionDeliveryIds: [], chatCompletionAlreadyReported: ["delivery"] },
+    resultJson: { chatCompletionAlreadyReported: true } };
+  const finished: ChatRun = { ...worker, id: "finished", status: "succeeded" };
+  const implementation = { expectedRunCount: 2, runPolicy: { kind: "source-settled-with-active-work" as const, maximumActiveWorkerRuns: 1 } };
+  const grade = (runs: ChatRun[]) => gradeChatCatalogRuns({ ...scope, implementation, runs }).passed;
+  it("does not count as provider work after the answer and the finished task", () => {
+    expect(chatCatalogProviderRuns([succeeded, finished, skipped], scope.source).map(run => run.id)).toEqual([succeeded.id, "finished"]);
+    expect(grade([succeeded, finished, skipped])).toBe(true);
+  });
+  it.each([
+    ["has no saved skip result", { resultJson: {} }],
+    ["still carries a delivery", { contextSnapshot: { ...skipped.contextSnapshot, chatCompletionDeliveryIds: ["delivery"] } }],
+    ["names no reported delivery", { contextSnapshot: { ...skipped.contextSnapshot, chatCompletionAlreadyReported: [] } }],
+    ["was given news to report", { contextSnapshot: { ...skipped.contextSnapshot, chatCompletionUpdates: [{ id: "task" }] } }],
+    ["was woken by a comment", { contextSnapshot: { ...skipped.contextSnapshot, wakeReason: "issue_commented" } }],
+    ["ran on another task", { contextSnapshot: { ...skipped.contextSnapshot, issueId: "elsewhere" } }],
+    ["belongs to another agent", { agentId: "morgan" }],
+    ["did not succeed", { status: "failed" }],
+  ])("counts a run that %s", (_label, patch) => {
+    const run = { ...skipped, ...patch } as ChatRun;
+    expect(chatCatalogProviderRuns([succeeded, finished, run], scope.source)).toContain(run);
+    expect(grade([succeeded, finished, run])).toBe(false);
+  });
+  it("counts it when nothing finished, no answer preceded it, or the same delivery repeats", () => {
+    expect(chatCatalogProviderRuns([succeeded, skipped], scope.source)).toContain(skipped);
+    expect(chatCatalogProviderRuns([finished, skipped], scope.source)).toContain(skipped);
+    const again = { ...skipped, id: "again" }, second = { ...finished, id: "second" };
+    expect(chatCatalogProviderRuns([succeeded, finished, second, skipped, again], scope.source).map(run => run.id)).toEqual([succeeded.id, "finished", "second", "again"]);
+  });
+});
+
 describe("lead-owned tasks under the settled-source policy", () => {
   const run = (id: string, issueId: string, extra: Record<string, unknown> = {}) => ({ id, companyId: "company", agentId: "ceo", status: "succeeded", runtimeMode: "native", contextSnapshot: { issueId, ...extra } }) as never;
   const grade = (runs: never[], leadOwnedTasks?: true) => gradeChatCatalogRuns({ ...scope, source: scope.source as never, runs,
