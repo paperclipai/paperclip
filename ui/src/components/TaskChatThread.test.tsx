@@ -8591,27 +8591,54 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
     expect(text.indexOf(receipt.body)).toBeLessThan(text.indexOf(replyAnswer.body));
   });
 
-  it("aligns the runner status header with the fast-reply text when the agent identity is omitted", () => {
-    const { run, prompt, receipt, props } = exchange();
-    render(<TaskChatThread {...props} comments={[prompt, receipt]} activeRun={run} />);
-    const identityRow = container.querySelector('[data-testid="task-chat-runner-identity-row"]');
-    const statusHeader = container.querySelector('[data-testid="task-chat-turn-status-header"]');
+  it("renders the Working for status indicator above fast responses and preserves alignment with and without a fast response", () => {
+    const { run, prompt, receipt, answer, props } = exchange();
+    const restoringRun = { ...run, startupStage: "restoring_session" as const };
+    render(<TaskChatThread {...props} comments={[prompt, receipt]} activeRun={restoringRun} />);
+    const identityRows = container.querySelectorAll('[data-testid="task-chat-runner-identity-row"]');
+    expect(identityRows).toHaveLength(1);
+    const identityRow = identityRows[0]!;
+    const agentIdentityInFast = identityRow.querySelector('[data-testid="task-chat-agent-identity"]');
+    const statusHeader = identityRow.querySelector('[data-testid="task-chat-turn-status-header"]');
     const receiptBody = container.querySelector('#comment-receipt [data-testid="task-chat-agent-bubble"]');
     const activityTail = container.querySelector('[data-testid="task-chat-current-activity"]');
 
-    expect(statusHeader?.textContent).toContain("Working");
+    expect(container.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
+    expect(agentIdentityInFast).not.toBeNull();
+    expect(statusHeader?.textContent).toMatch(/^Working for /);
+    expect(activityTail?.textContent).toContain("Restoring session");
+    // Order: agent identity + "Working for ..." above fast response, above live status ("Restoring session").
+    expect(Boolean(statusHeader && receiptBody && (statusHeader.compareDocumentPosition(receiptBody) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
+    expect(Boolean(receiptBody && activityTail && (receiptBody.compareDocumentPosition(activityTail) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
+    expect(identityRow.className).not.toContain("px-1");
+    expect(identityRow.className).not.toContain("pb-1");
     expect(receiptBody?.className).toContain("px-1");
     expect(activityTail?.className).toContain("px-1");
-    expect(identityRow?.className).toContain("px-1");
 
-    render(<TaskChatThread {...props} comments={[prompt]} activeRun={run} />);
+    // Once the final response arrives, "Working for ..." hides while keeping one identity above the fast reply.
+    nativeTranscriptState.transcriptByRun.set(run.id, [
+      assistantEntry(run.startedAt, answer.body, "final"),
+    ]);
+    render(<TaskChatThread {...props} comments={[prompt, receipt]} activeRun={restoringRun} />);
+    expect(container.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+
+    // Without a fast response, the runner identity row renders above the live status with pb-1 and no px-1.
+    nativeTranscriptState.transcriptByRun.delete(run.id);
+    render(<TaskChatThread key="without-fast" {...props} comments={[prompt]} activeRun={restoringRun} />);
     const identityRowWithAgent = container.querySelector('[data-testid="task-chat-runner-identity-row"]');
     const agentIdentity = identityRowWithAgent?.querySelector('[data-testid="task-chat-agent-identity"]');
     const agentAvatarSlot = identityRowWithAgent?.querySelector('[data-testid="task-chat-agent-avatar"]');
+    const statusWithoutFast = identityRowWithAgent?.querySelector('[data-testid="task-chat-turn-status-header"]');
+    const tailWithoutFast = container.querySelector('[data-testid="task-chat-current-activity"]');
+    expect(statusWithoutFast?.textContent).toMatch(/^Working for /);
+    expect(tailWithoutFast?.textContent).toContain("Restoring session");
+    expect(Boolean(statusWithoutFast && tailWithoutFast && (statusWithoutFast.compareDocumentPosition(tailWithoutFast) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
     expect(agentIdentity?.className).not.toContain("px-1");
     expect(agentAvatarSlot?.className).toContain("size-5");
     expect(agentAvatarSlot?.className).toContain("justify-center");
     expect(identityRowWithAgent?.className).not.toContain("px-1");
+    expect(identityRowWithAgent?.className).toContain("pb-1");
   });
 
   it("keeps progress and final comments together with the work below the last answer", async () => {
