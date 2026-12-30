@@ -109,7 +109,19 @@ it("exports an unsampled Grok call failure without attaching error details", asy
   expect(exporter.getFinishedSpans()[0]?.parentSpanContext).toBeUndefined();
 });
 
-it.each(["paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_accept"])(
+it.each([
+  "paperclip_dot_inbox",
+  "paperclip_dot_read",
+  "paperclip_dot_accept",
+  "paperclip_dot_tool",
+  "paperclip_dot_finish",
+  "paperclip_dot_get_task",
+  "paperclip_dot_search_tasks",
+  "paperclip_dot_read_document",
+  "paperclip_dot_renew",
+  "paperclip_dot_read_feedback",
+  "paperclip_dot_tasks",
+])(
   "retains the start and duration of %s after unsampled ingress",
   async (tool) => {
     const exporter = setupTracing();
@@ -138,6 +150,27 @@ it.each(["paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_accept"])(
   },
 );
 
+it("exports an unsampled Dot call failure without attaching error details", async () => {
+  const exporter = setupTracing();
+  const parent = requestParent(TraceFlags.NONE);
+  const denial = new Error("private dot error details");
+  const work = vi.fn(async () => { throw denial; });
+
+  await context.with(trace.setSpanContext(ROOT_CONTEXT, parent), async () => {
+    await expect(withAgentMcpSpan("call", work, "private-agent", "paperclip_dot_tool")).rejects.toBe(denial);
+    expect(trace.getActiveSpan()?.spanContext()).toEqual(parent);
+  });
+
+  expect(work).toHaveBeenCalledOnce();
+  expect(exporter.getFinishedSpans()).toMatchObject([{
+    name: "mcp.agent.call",
+    attributes: { "paperclip.mcp.tool": "paperclip_dot_tool" },
+    status: { code: 2 },
+    events: [],
+  }]);
+  expect(exporter.getFinishedSpans()[0]?.parentSpanContext).toBeUndefined();
+});
+
 it("keeps concurrent Grok phase durations scoped to their own calls", async () => {
   const exporter = setupTracing();
   const invoke = (parent: ReturnType<typeof requestParent>, tool: string, phase: "connection" | "dispatch") =>
@@ -164,7 +197,8 @@ it("leaves unknown tools, missing agent identity and other protocols under ingre
     await withAgentMcpSpan("authenticate", async () => true);
     await withAgentMcpSpan("resolve", async () => true, "agent");
     await withAgentMcpSpan("call", async () => true, "agent", "paperclip_grok_unknown");
-    await withAgentMcpSpan("call", async () => true, "agent", "paperclip_dot_finish");
+    await withAgentMcpSpan("call", async () => true, "agent", "paperclip_dot_unknown");
+    await withAgentMcpSpan("call", async () => true, "agent", "paperclip_duet_read");
     await withAgentMcpSpan("call", async () => true, null, "paperclip_dot_accept");
     await withAgentMcpSpan("call", async () => true, null, "paperclip_grok_finish");
   });
