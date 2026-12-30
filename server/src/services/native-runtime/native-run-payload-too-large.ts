@@ -1,5 +1,8 @@
 export const NATIVE_RUN_PAYLOAD_TOO_LARGE = "native_run_payload_too_large" as const;
 
+/** A submitted command exceeded the durable journal size bound; only shrinking the input fixes it. */
+export const NATIVE_COMMAND_PAYLOAD_TOO_LARGE = "native_command_payload_too_large" as const;
+
 /**
  * PostgreSQL POSIX case-insensitive regex (`~*`) matching historical failed runs
  * whose `errorCode` predates `native_run_payload_too_large` classification.
