@@ -30,7 +30,7 @@
   },
   "devDependencies": {
     "@rollup/plugin-node-resolve": "^16.0.1",
-    "@rollup/plugin-typescript": "^12.1.2",
+    "@rollup/plugin-typescript": "^12.4.0",
     "@types/node": "^24.0.0",
     "@types/react": "^19.2.18",
     "esbuild": "^0.28.2",

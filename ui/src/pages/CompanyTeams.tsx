@@ -8,13 +8,11 @@ import { teamsApi } from "@/api/teams";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import {
   CreateEditTeamDialog,
-  TeamBreakGlassDialog,
   TeamDetailPanel,
   TeamsSettingsPage,
   type AddablePrincipal,
   type AddTeamMemberInput,
   type CreateTeamInput,
-  type TeamBreakGlassContext,
   type TeamDetail,
   type TeamMember,
   type TeamMemberRole,
@@ -69,11 +67,6 @@ export function CompanyTeams() {
   const companyId = selectedCompanyId ?? "";
   const [createOpen, setCreateOpen] = useState(false);
   const [archiveConfirmOpen, setArchiveConfirmOpen] = useState(false);
-  const [breakGlassDialogOpen, setBreakGlassDialogOpen] = useState(false);
-  const [breakGlassTeamId, setBreakGlassTeamId] = useState<string | null>(null);
-  const [breakGlassReason, setBreakGlassReason] = useState<string | undefined>(undefined);
-
-  const isBreakGlassActive = Boolean(teamId && breakGlassTeamId === teamId);
 
   const boardAccessQuery = useQuery(
     currentBoardAccessQueryOptions({ enabled: Boolean(companyId) }),
@@ -83,9 +76,7 @@ export function CompanyTeams() {
     enabled: Boolean(companyId),
   });
   const selectedTeamQuery = useQuery({
-    ...teamDetailQueryOptions(companyId, teamId ?? "", {
-      breakGlass: isBreakGlassActive,
-    }),
+    ...teamDetailQueryOptions(companyId, teamId ?? ""),
     enabled: Boolean(companyId && teamId),
   });
   const directoryQuery = useQuery({
@@ -180,11 +171,22 @@ export function CompanyTeams() {
     const lowTrustAgentCount = members.filter(
       (m) => m.principalType === "agent" && m.trustLevel === "low_trust_review",
     ).length;
+    const standardTrustAgentCount = agentCount - lowTrustAgentCount;
+    const agentTrustPosture =
+      standardTrustAgentCount === 0 && lowTrustAgentCount === 0
+        ? "empty"
+        : standardTrustAgentCount > 0 && lowTrustAgentCount > 0
+          ? "mixed"
+          : lowTrustAgentCount > 0
+            ? "low_trust"
+            : "standard";
     return {
       ...raw,
       humanCount,
       agentCount,
+      standardTrustAgentCount,
       lowTrustAgentCount,
+      agentTrustPosture,
       isLowTrustPod: lowTrustAgentCount > 0,
       members,
     };
@@ -324,16 +326,16 @@ export function CompanyTeams() {
 
     if (selectedTeamView.kind === "loading") {
       return (
-        <div className="mx-auto max-w-3xl space-y-4 py-4">
+        <div className="min-w-0 max-w-6xl space-y-4 py-4">
           <BackToTeamsLink />
           <p className="text-sm text-muted-foreground">Loading team…</p>
         </div>
       );
     }
 
-    if (isForbidden && isCompanyAdmin && !isBreakGlassActive) {
+    if (isForbidden) {
       return (
-        <div className="mx-auto max-w-3xl space-y-4 py-4">
+        <div className="min-w-0 max-w-6xl space-y-4 py-4">
           <BackToTeamsLink />
           <div className="flex items-start justify-between gap-4 rounded-lg border border-border bg-card p-5">
             <div className="space-y-1">
@@ -342,41 +344,17 @@ export function CompanyTeams() {
                 Private team
               </div>
               <p className="text-xs text-muted-foreground">
-                You are not a member of this team. As a company admin, you can inspect it with
-                audited break-glass access.
+                You are not a member of this team. Ask a team lead to add you if you need access.
               </p>
             </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setBreakGlassDialogOpen(true)}
-            >
-              Inspect with break-glass
-            </Button>
           </div>
-          <TeamBreakGlassDialog
-            open={breakGlassDialogOpen}
-            onOpenChange={setBreakGlassDialogOpen}
-            context={{
-              resourceKind: "Team",
-              resourceName: "Private team",
-              ownerTeamName: "Private team",
-              teamLeadsNotified: [],
-            }}
-            onConfirm={(reason) => {
-              setBreakGlassReason(reason);
-              setBreakGlassTeamId(teamId);
-              setBreakGlassDialogOpen(false);
-            }}
-          />
         </div>
       );
     }
 
     if (selectedTeamView.kind === "error" || !enrichedTeamDetail) {
       return (
-        <div className="mx-auto max-w-3xl space-y-4 py-4">
+        <div className="min-w-0 max-w-6xl space-y-4 py-4">
           <BackToTeamsLink />
           <QueryErrorState
             size="page"
@@ -400,20 +378,9 @@ export function CompanyTeams() {
           : "Couldn't load the agent directory. Some names or addable agents may be missing.";
 
     const canManageTeam = isCompanyAdmin || enrichedTeamDetail.currentActorRole === "lead";
-    const breakGlassContext: TeamBreakGlassContext | null = isBreakGlassActive
-      ? {
-          resourceKind: "Team",
-          resourceName: enrichedTeamDetail.name,
-          ownerTeamName: enrichedTeamDetail.name,
-          teamLeadsNotified: enrichedTeamDetail.members
-            .filter((m) => m.principalType === "user" && m.role === "lead")
-            .map((m) => m.displayName),
-          reason: breakGlassReason,
-        }
-      : null;
 
     return (
-      <div className="mx-auto max-w-3xl space-y-4">
+      <div className="min-w-0 max-w-6xl space-y-4">
         <div>
           <BackToTeamsLink />
         </div>
@@ -447,7 +414,6 @@ export function CompanyTeams() {
           canEditSettings={canManageTeam}
           canArchiveTeam={isCompanyAdmin}
           showResourcesTab={false}
-          breakGlassContext={breakGlassContext}
           onAddMember={(input) => addMemberMutation.mutateAsync(input)}
           onChangeMemberRole={async (memberId, role) => {
             await updateMemberMutation.mutateAsync({ memberId, role });
@@ -459,15 +425,6 @@ export function CompanyTeams() {
             await updateMutation.mutateAsync(input);
           }}
           onArchiveTeam={isCompanyAdmin ? () => setArchiveConfirmOpen(true) : undefined}
-          onExitBreakGlass={
-            isBreakGlassActive
-              ? () => {
-                  setBreakGlassTeamId(null);
-                  setBreakGlassReason(undefined);
-                  navigate("/company/settings/teams");
-                }
-              : undefined
-          }
         />
 
         <AlertDialog open={archiveConfirmOpen} onOpenChange={setArchiveConfirmOpen}>
@@ -477,6 +434,9 @@ export function CompanyTeams() {
               <AlertDialogDescription>
                 This hides the team from pickers while preserving audit history and existing
                 security boundaries.
+                {enrichedTeamDetail.lowTrustAgentCount > 0
+                  ? " Archiving pauses team-scoped access for low-trust agents on this team until they are moved to another active team or given an explicit boundary."
+                  : ""}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter className="sm:justify-between">
@@ -500,7 +460,7 @@ export function CompanyTeams() {
 
   if (teamsView.kind === "loading") {
     return (
-      <div className="mx-auto max-w-3xl py-6 text-sm text-muted-foreground">
+      <div className="min-w-0 max-w-6xl py-6 text-sm text-muted-foreground">
         Loading teams…
       </div>
     );
@@ -508,7 +468,7 @@ export function CompanyTeams() {
 
   if (teamsView.kind === "error") {
     return (
-      <div className="mx-auto max-w-3xl py-6">
+      <div className="min-w-0 max-w-6xl py-6">
         <QueryErrorState
           size="page"
           error={teamsQuery.error}

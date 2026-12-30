@@ -383,6 +383,11 @@ impl NativeProviderCommandExecutor {
                 &self.state_dir,
                 &self.config,
             )),
+            "claude_duet" => SelectedExecutor::Dot(ExternalCommandExecutor::with_codec(
+                &self.state_dir,
+                &self.config,
+                ExternalProviderCodec::Duet,
+            )),
             "grok_bot" => SelectedExecutor::Dot(ExternalCommandExecutor::with_codec(
                 &self.state_dir,
                 &self.config,
@@ -426,6 +431,26 @@ impl CommandExecutor for NativeProviderCommandExecutor {
         match self.selected.as_mut() {
             Some(SelectedExecutor::Acpx(executor)) => executor.prepare_for_park(deadline),
             _ => Ok(false),
+        }
+    }
+
+    fn prepare_idle_provider(&mut self, deadline: Instant) -> Result<bool, DurableRunnerError> {
+        if self.config.turn_scoped {
+            return Ok(true);
+        }
+        match self.selected.as_mut() {
+            Some(SelectedExecutor::Acpx(executor)) => {
+                if !executor.prepares_idle_provider() {
+                    return Ok(true);
+                }
+                self.credentials.poll(true)?;
+                if self.credentials.pending().is_some() || !executor.idle_provider_ready()? {
+                    return Ok(false);
+                }
+                executor.prepare_idle_session(deadline)?;
+                Ok(true)
+            }
+            _ => Ok(true),
         }
     }
 
@@ -608,6 +633,13 @@ impl CommandExecutor for NativeProviderCommandExecutor {
         self.selected
             .as_ref()
             .is_some_and(CommandExecutor::provider_poll_is_live)
+    }
+
+    fn retained_output_command_seq(&self) -> Option<u64> {
+        match &self.selected {
+            Some(SelectedExecutor::Dot(executor)) => executor.retained_output_command_seq(),
+            _ => None,
+        }
     }
 
     fn maintain_backpressured_provider(&mut self) -> Result<(), DurableRunnerError> {

@@ -93,6 +93,7 @@ import {
   type InviteRateLimiter,
 } from "../services/invite-rate-limit.js";
 import { logger } from "../middleware/logger.js";
+import { holdAgentCreatedByAgent } from "../services/budgets.js";
 import { validate } from "../middleware/validate.js";
 import { collectReachableInterfaceHosts } from "../runtime-api.js";
 import {
@@ -4480,6 +4481,7 @@ export function accessRoutes(
           metadata: null
         });
         createdAgentId = created.id;
+        if (req.actor.type === "agent" && req.actor.agentId) await holdAgentCreatedByAgent(db, req.actor.agentId, created);
         await access.ensureMembership(
           companyId,
           "agent",

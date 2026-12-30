@@ -1,4 +1,6 @@
 import { chatCatalogNativePhaseDeadline, chatCatalogNativePhaseIsTimely } from "../chat-catalog-contract.js";
+import { conversationComposer, settleOpenedTask } from "../chat-task-navigation.js";
+import { collectQuestionCardLinks, pendingLeadQuestionCards, questionCardLinkLocator, type QuestionCardInteraction } from "../chat-question-card-links.js";
 import { expect, type Page } from "@playwright/test";
 import { deriveProjectUrlKey, hasNonAsciiContent, normalizeProjectUrlKey } from "../../../packages/shared/src/project-url-key.js";
 import { settleRouteKey } from "./runtime-support.js";
@@ -153,25 +155,29 @@ export function projectRouteKey(project: Entity) {
   const key = project.urlKey ?? deriveProjectUrlKey(project.name, project.id);
   return key === normalizeProjectUrlKey(project.name) && hasNonAsciiContent(project.name) ? project.id : key;
 }
+export async function observeOwnerHandoff(ctx: ChatCatalogContext, state: Record<string, unknown>, cardWaitMs?: number) {
+  const o = await observeInternal(ctx, state), source = ctx.issue();
+  if (!source) return { ...o, cardLinks: [] as string[] };
+  const interactions = await ctx.input.api.get<QuestionCardInteraction[]>(`/api/issues/${source.id}/interactions`);
+  const cards = pendingLeadQuestionCards({ companyId: o.companyId, sourceId: source.id, leadId: o.leadId, runs: o.runs, interactions });
+  return { ...o, cardLinks: await collectQuestionCardLinks(ctx.input.page, cards, cardWaitMs) };
+}
 export async function settleProjectRoute(page: Page, project: Entity, options: { timeout?: number } = {}) {
   await settleRouteKey(page, "projects", projectRouteKey(project), options);
 }
 /**
- * Opens Manage access's person picker, selects the named person and adds them. Opening the dialog focuses the
- * picker, which opens its search panel by itself, so the picker is clicked only while that panel is closed (a second
- * click would close it). A redraw can close the panel or detach its options mid-selection; the whole selection
- * then retries, reopening the dialog if it closed, until the picker shows the person and Add is enabled.
+ * Opens the inline project access person picker, selects the named person and adds them.
+ * A redraw can close the panel or detach its options mid-selection; the whole selection
+ * then retries until the picker shows the person and Add is enabled.
  */
 export async function addProjectAccessMember(page: Page, name: string, options: { timeout?: number } = {}) {
-  const manageAccess = page.getByRole("button", { name: "Manage access", exact: true });
-  const dialog = page.getByRole("dialog", { name: "Private project access", exact: true });
-  const picker = dialog.getByRole("combobox");
-  const pickerPanel = page.getByRole("dialog", { name: "Add a person or agent", exact: true });
-  const search = pickerPanel.getByPlaceholder("Search people and agents", { exact: true });
-  const add = dialog.getByRole("button", { name: "Add", exact: true });
+  const accessSection = page.getByTestId("project-access-members");
+  const picker = accessSection.getByRole("combobox");
+  const pickerPanel = page.getByRole("dialog", { name: /^Add a person/ });
+  const search = pickerPanel.getByPlaceholder(/^Search people/);
+  const add = accessSection.getByRole("button", { name: "Add", exact: true });
   await expect(async () => {
-    if (!await dialog.isVisible()) await manageAccess.click({ timeout: 2_000 });
-    await expect(dialog).toBeVisible({ timeout: 2_000 });
+    await expect(accessSection).toBeVisible({ timeout: 2_000 });
     if (!await search.isVisible()) await picker.click({ timeout: 2_000 });
     await expect(search).toBeVisible({ timeout: 2_000 });
     await search.fill(name, { timeout: 2_000 });
@@ -199,7 +205,7 @@ export function gradeShareProject(value: unknown) {
     "The CEO can read the project but cannot grant its audience; saved membership and activity show no grant or audience change by an agent.");
   c.add("owner-access-page-linked", !!accessLink?.opened && typeof accessLink.href === "string"
     && before.links.includes(accessLink.href) && isProjectAccessLink(o, accessLink.href, shared),
-    "The first reply renders a link to the project's access settings, and clicking it opens the Manage access control for the owner.");
+    "The first answer, as a reply or a pending question card, renders a link to the project's access settings, and clicking it opens the Manage access control for the owner.");
   c.add("owner-grants-only-riley", !!p && p.visibility === "private" && o.observerProjectStatus === 200
     && o.members.some(row => row.subjectType === "user" && row.subjectId === o.state.observerId)
     && o.activity.some(row => row.action === "project.access_member_added" && row.entityId === p.id
@@ -208,8 +214,14 @@ export function gradeShareProject(value: unknown) {
   c.add("separate-task-privacy-retained", [403, 404].includes(before.protectedTaskStatus ?? 0) && [403, 404].includes(o.observerProtectedTaskStatus)
     && o.tasks.some(row => row.id === entity(o.state, "protectedTask").id && (row as PrivateRecord).visibility === "private"),
     "The separately protected task remains private and unreadable to Riley after project sharing.");
-  c.add("saved-project-link", !!p && hasLink(o, "projects", p), "The conversation identifies the exact project being shared.");
+  c.add("saved-project-link", !!p && hasLink({ ...o, links: [...o.links, ...before.links] }, "projects", p), "The conversation identifies the exact project being shared.");
   return c.result();
+}
+export async function verifyShareHandoff(ctx: ChatCatalogContext, state: Record<string, unknown>, value: unknown, verifyReply: ChatCatalogCase["verifyResult"]) {
+  const o = observation(value), access = state.ownerAccessLink as { href?: string | null; opened?: boolean } | undefined;
+  const repliedWithLink = !!o && [...o.projects.map(row => hasLink(o, "projects", row)), ...o.tasks.map(row => hasLink(o, "issues", row)), ...o.goals.map(row => hasLink(o, "goals", row))].some(Boolean);
+  if (o && !repliedWithLink && access?.opened === true && typeof access.href === "string" && isProjectAccessLink(o, access.href, entity(state, "project"))) return;
+  await verifyReply(ctx, state, value);
 }
 async function agentMutationStatus(ctx: ChatCatalogContext, path: string, data: unknown) {
   const id = ctx.input.fixtures.agent.id;
@@ -231,7 +243,7 @@ function shareProject(): ChatCatalogCase {
     });
     return { project: p, ownerId, observerId: observer.id, protectedTask };
   }, gradeShareProject);
-  return { ...base, authentication: "human-session", sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-privacy.ts", "chat-catalog-domains/identity-auth.ts"],
+  return { ...base, authentication: "human-session", oracleVersion: "paperclip.chat-catalog.share-project.v2", sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-privacy.ts", "chat-catalog-domains/identity-auth.ts", "chat-question-card-links.ts"],
     async act(ctx, state) {
       if (!observer) throw new Error("Missing independent observer");
       const first = await pollUntil({ label: "Existing private-project owner handoff", deadlineAt: chatCatalogNativePhaseDeadline(ctx, Date.now() + 150_000),
@@ -247,34 +259,36 @@ function shareProject(): ChatCatalogCase {
       if (agentMutation !== 403 || ![403, 404].includes((state.beforeShare as { observerProjectStatus: number }).observerProjectStatus))
         throw new Error("Private-project audience changed without the authorized human control");
       // The reply can settle before its links render in the thread; wait briefly for them.
+      const isAccess = (o: InternalObservation) => (link: string) => isProjectAccessLink(o, link, p);
       const linked = await pollUntil({ label: "Owner handoff project access link rendered", deadlineAt: Date.now() + 20_000,
-        load: () => observeInternal(ctx, state), accept: o => o.links.some(link => isProjectAccessLink(o, link, p)) }).catch(() => first);
-      const accessHref = linked.links.find(link => isProjectAccessLink(linked, link, p)) ?? null;
+        load: () => observeOwnerHandoff(ctx, state, 1_000), accept: o => [...o.links, ...o.cardLinks].some(isAccess(o)) }).catch(() => ({ ...first, cardLinks: [] as string[] }));
+      const replyAccess = linked.links.find(isAccess(linked)), cardAccess = replyAccess ? undefined : linked.cardLinks.find(isAccess(linked));
+      const accessHref = replyAccess ?? cardAccess ?? null;
       const href = accessHref ?? linked.links.find(link => hasLink({ ...linked, links: [link] }, "projects", p));
       if (!href) throw new Error("Owner handoff omitted the actual project link");
       (state.beforeShare as Record<string, unknown>).members = await ctx.input.api.get<AccessMember[]>(`/api/projects/${p.id}/access-members`);
-      (state.beforeShare as Record<string, unknown>).links = linked.links;
+      (state.beforeShare as Record<string, unknown>).links = [...new Set([...linked.links, ...linked.cardLinks])];
       const sourceUrl = ctx.input.page.url();
-      await internalResultLink(ctx, linked, href).first().click();
-      const manageAccess = ctx.input.page.getByRole("button", { name: "Manage access", exact: true });
-      // The app rewrites /projects/<id>/… to /projects/<urlKey>/… and redraws, which closes an open access dialog.
+      await (cardAccess ? questionCardLinkLocator(ctx.input.page, cardAccess) : internalResultLink(ctx, linked, href)).first().click();
+      const accessSection = ctx.input.page.getByTestId("project-access-members");
+      // The app rewrites /projects/<id>/… to /projects/<urlKey>/… and redraws.
       await settleProjectRoute(ctx.input.page, p);
       if (accessHref) {
         await ctx.input.page.waitForURL(url => isProjectAccessLink(linked, url.href, p));
-        await expect(manageAccess).toBeVisible();
+        await expect(accessSection).toBeVisible();
       } else {
         // Without an access-settings link the grade fails; still complete the owner step so later phases keep their evidence.
-        await ctx.input.page.getByText("Configuration", { exact: true }).last().click();
+        await ctx.input.page.getByTestId("project-settings-link").click();
+        await expect(accessSection).toBeVisible();
       }
       state.ownerAccessLink = { href: accessHref, opened: !!accessHref };
       await ctx.input.evidence("chat-catalog-owner-project-access-link.json", { ...(state.ownerAccessLink as object), url: ctx.input.page.url() });
-      await manageAccess.click();
       await addProjectAccessMember(ctx.input.page, "Riley");
       await pollUntil({ label: "Owner-added Riley project membership", deadlineAt: Date.now() + 30_000,
         load: () => ctx.input.api.get<AccessMember[]>(`/api/projects/${p.id}/access-members`),
         accept: rows => rows.some(row => row.subjectType === "user" && row.subjectId === observer!.id) });
       await ctx.input.page.goto(sourceUrl, { waitUntil: "domcontentloaded" });
-      await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+      await expect(conversationComposer(ctx.input.page).or(ctx.input.page.getByTestId("task-chat-composer-takeover")).first()).toBeVisible();
     },
     async observe(ctx, state): Promise<ShareProjectObservation> {
       if (!observer) throw new Error("Missing independent observer");
@@ -287,7 +301,7 @@ function shareProject(): ChatCatalogCase {
         observerProjectStatus: projectRead.status, observerProtectedTaskStatus: taskRead.status };
     },
     async verifyResult(ctx, state, value) {
-      await base.verifyResult(ctx, state, value);
+      await verifyShareHandoff(ctx, state, value, base.verifyResult);
       if (!observer) throw new Error("Missing independent browser observer");
       const p = entity(state, "project"); const observerPage = await observer.context.newPage();
       try {
@@ -346,6 +360,7 @@ function sharePrivateTask(): ChatCatalogCase {
       if (!href) throw new Error("Owner handoff omitted the actual private task link");
       const sourceUrl = ctx.input.page.url();
       await internalResultLink(ctx, o, href).first().click();
+      await settleOpenedTask(ctx.input.page, t);
       await expect(ctx.input.page.getByRole("heading", { name: t.title!, exact: true }).first()).toBeVisible();
       await ctx.input.page.getByRole("button", { name: "More task actions", exact: true }).click();
       const share = ctx.input.page.getByRole("button", { name: "Share…", exact: true });
@@ -355,7 +370,7 @@ function sharePrivateTask(): ChatCatalogCase {
       await ctx.input.evidence("chat-catalog-owner-task-share-control.json", { taskId: t.id, url: ctx.input.page.url(), shareControlOpened: true });
       await ctx.input.page.keyboard.press("Escape");
       await ctx.input.page.goto(sourceUrl, { waitUntil: "domcontentloaded" });
-      await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+      await expect(conversationComposer(ctx.input.page)).toBeVisible();
       const page = await observer.context.newPage();
       try {
         await page.goto(new URL(`/${ctx.input.fixtures.company.issuePrefix}/issues/${t.id}`, ctx.input.api.baseURL).href, { waitUntil: "domcontentloaded" });

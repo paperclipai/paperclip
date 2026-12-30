@@ -1,17 +1,33 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
-import express, { Router } from "express";
+import { randomBytes, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type express from "express";
+import { Router } from "express";
 import { and, asc, eq, gt, isNull, lt, sql } from "drizzle-orm";
 import { type Db, mcpAttachmentUploads, mcpFileTickets, mcpOauthGrants, issues } from "@paperclipai/db";
 import { z } from "zod";
 import { MAX_ATTACHMENT_BYTES, isAllowedContentType } from "../../attachment-types.js";
+import { HttpError } from "../../errors.js";
 import { pipelineToResponse } from "../../http/response-pipeline.js";
 import { logger } from "../../middleware/logger.js";
+import {
+  isCompanyStorageRouter,
+  resolveEffectiveStorageProvider,
+} from "../../storage/company-storage-router.js";
 import type { StorageService } from "../../storage/types.js";
 import { authorizationService } from "../authorization.js";
 import { issueService } from "../issues.js";
 import { prepareExternalDeliverablePublication, readExternalDeliverablePublication } from "../native-runtime/external-deliverable-publication.js";
 import { logActivity } from "../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import type { RecordUploadSpoolLease } from "../record-upload-spool-limiter.js";
+import {
+  attachmentUploadSpoolLimiter,
+  SpoolLimitExceededError,
+  spoolReadableToTempFile,
+} from "../upload-spool.js";
 import { hashMcpSecret, McpOAuthError, type PublicMcpOAuth, type McpPrincipal } from "./oauth.js";
 import { McpCapabilityError, company, task, requestId, pick, object, stable, type ApiDispatch, type Capability } from "./contracts.js";
 
@@ -93,18 +109,63 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
     // Serialize cleanup against completion/reissue. Requalify old optimistic
     // cleanup and orphaned removed attachments, never a still-linked file.
     cleanupAfterId = await db.transaction(async tx => {
+      const routerMode = isCompanyStorageRouter(storage);
       const abandoned = await tx.select().from(mcpAttachmentUploads).where(and(
-        eq(mcpAttachmentUploads.storageProvider, storage.provider),
+        routerMode ? undefined : eq(mcpAttachmentUploads.storageProvider, storage.provider),
         isNull(mcpAttachmentUploads.cleanupVerifiedAt), lt(mcpAttachmentUploads.expiresAt, new Date()),
         cleanupAfterId ? gt(mcpAttachmentUploads.id, cleanupAfterId) : undefined,
         sql`(${mcpAttachmentUploads.attachmentId} IS NULL OR NOT EXISTS (
           SELECT 1 FROM issue_attachments attachment WHERE attachment.id = ${mcpAttachmentUploads.attachmentId}))`,
       )).orderBy(asc(mcpAttachmentUploads.id)).limit(20).for("update", { skipLocked: true });
+      const targetsByCompany = routerMode && abandoned.length > 0
+        ? await storage.resolveCleanupTargetsForCompanies([
+            ...new Set(abandoned.map((u) => u.companyId)),
+          ])
+        : null;
       for (const upload of abandoned) {
         try {
-          await storage.deleteObject(upload.companyId, upload.objectKey);
-          if ((await storage.headObject(upload.companyId, upload.objectKey)).exists !== false) {
-            throw new Error("MCP upload storage cleanup could not be confirmed");
+          if (targetsByCompany) {
+            const target = targetsByCompany.get(upload.companyId);
+            if (!target) continue;
+            if ("error" in target) {
+              throw target.error;
+            }
+            const matches =
+              upload.storageProvider === target.effectiveProvider ||
+              upload.storageProvider === storage.provider;
+            if (!matches) continue;
+            await target.primaryService.deleteObject(upload.companyId, upload.objectKey);
+            if (target.defaultService) {
+              await target.defaultService
+                .deleteObject(upload.companyId, upload.objectKey)
+                .catch((err: unknown) => {
+                  const status = (err as { status?: number; statusCode?: number; code?: string; name?: string }) ?? {};
+                  if (
+                    status.status === 404 ||
+                    status.statusCode === 404 ||
+                    status.code === "ENOENT" ||
+                    status.code === "NoSuchKey" ||
+                    status.name === "NoSuchKey"
+                  ) {
+                    return;
+                  }
+                  throw err;
+                });
+            }
+            const [primaryHead, defaultHead] = await Promise.all([
+              target.primaryService.headObject(upload.companyId, upload.objectKey),
+              target.defaultService
+                ? target.defaultService.headObject(upload.companyId, upload.objectKey)
+                : Promise.resolve({ exists: false as const }),
+            ]);
+            if (primaryHead.exists !== false || defaultHead.exists !== false) {
+              throw new Error("MCP upload storage cleanup could not be confirmed");
+            }
+          } else {
+            await storage.deleteObject(upload.companyId, upload.objectKey);
+            if ((await storage.headObject(upload.companyId, upload.objectKey)).exists !== false) {
+              throw new Error("MCP upload storage cleanup could not be confirmed");
+            }
           }
         } catch {
           // Cleanup is opportunistic across companies. Retain this uncertainty
@@ -152,49 +213,109 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
     res.setHeader("Cache-Control", "no-store"); res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Content-Type-Options", "nosniff"); res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox"); next();
   });
-  router.put(prefix + "/upload", async (req, res, next) => {
-    await authorize(req.query.ticket, true); next();
-  }, express.raw({ type: () => true, limit: MAX_ATTACHMENT_BYTES }), async (req, res) => {
-    const { row, principal } = await authorize(req.query.ticket, true);
-    const bytes = req.body;
-    if (!Buffer.isBuffer(bytes)) throw unavailable();
-    const digest = createHash("sha256").update(bytes).digest("hex");
-    const published = await db.transaction(async tx => {
-      const [upload] = await tx.select().from(mcpAttachmentUploads).where(eq(mcpAttachmentUploads.id, row.uploadId!)).for("update");
-      if (!upload || upload.companyId !== principal.grant.companyId || upload.userId !== principal.grant.userId || upload.workSessionId !== row.workSessionId || upload.grantId && upload.grantId !== row.grantId || upload.storageProvider !== storage.provider) throw unavailable();
-      if (upload.expiresAt <= new Date() || upload.cleanedAt || upload.cleanupVerifiedAt) throw unavailable();
-      if (upload.sha256 !== digest || upload.byteSize !== bytes.length || req.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !== upload.contentType) throw new McpCapabilityError("Upload bytes, size or Content-Type do not match the requested file.");
-      await taskAccess(principal, upload.taskId, principal.grant.purpose !== "agent", tx as unknown as Db, row.workSessionId ?? undefined);
-      const stored = upload.attachmentId ? null : await storage.putFile({ companyId: upload.companyId, namespace: "mcp-transfers", objectKey: upload.objectKey, originalFilename: upload.originalFilename, contentType: upload.contentType, body: bytes });
-      await workSession(principal, row.workSessionId ?? undefined, upload.taskId, true, tx as unknown as Db);
-      const [grant] = await tx.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.id, row.grantId)).for("update");
-      if (!grant || grant.revokedAt || row.expiresAt <= new Date()) throw unavailable();
-      const current = await oauth.authorizeGrant(row.grantId, tx as unknown as Db);
-      if (current.grant.purpose !== "agent") requireWrite(current);
-      await taskAccess(current, upload.taskId, true, tx as unknown as Db, row.workSessionId ?? undefined);
-      const session = await workSession(current, row.workSessionId ?? undefined, upload.taskId, true, tx as unknown as Db);
-      // Match native mutations: lock the task before the run, then recheck
-      // assignment and governance against the locked current task.
-      const [issue] = await tx.select().from(issues).where(and(eq(issues.id, upload.taskId), eq(issues.companyId, upload.companyId))).for("update");
-      if (!issue || (current.grant.purpose !== "agent" && issue.conversationAgentId && issue.conversationUserId !== current.grant.userId)) throw unavailable();
-      await workSession(current, row.workSessionId ?? undefined, upload.taskId, true, tx as unknown as Db);
-      const publish = session ? await prepareExternalDeliverablePublication(tx as unknown as Db, {
-        companyId: upload.companyId, issueId: upload.taskId, ...session, uploadId: upload.id,
-        workSessionId: row.workSessionId!, filename: upload.originalFilename, byteSize: bytes.length, sha256: digest,
-      }) : undefined;
-      const result = upload.attachmentId
-        ? await attachmentAccess(current, upload.attachmentId, tx as unknown as Db, row.workSessionId ?? undefined)
-        : await issueService(tx as unknown as Db).createAttachment({ issueId: upload.taskId, ...stored!, createdByUserId: session ? null : current.grant.userId, createdByAgentId: session?.agentId, createdByRunId: session?.runId });
-      if (result.originalFilename !== upload.originalFilename || result.byteSize !== bytes.length || result.sha256 !== digest
-        || session && (result.originatingRunId !== session.runId || result.createdByAgentId !== session.agentId)) throw unavailable();
-      const publication = publish ? await publish(result.id) : undefined;
-      if (upload.attachmentId) return { attachment: result, publication };
-      await tx.update(mcpAttachmentUploads).set({ attachmentId: result.id }).where(eq(mcpAttachmentUploads.id, upload.id));
-      await logActivity(tx as unknown as Db, { companyId: upload.companyId, actorType: session ? "agent" : "user", actorId: session?.agentId ?? current.grant.userId, action: "issue.attachment_added", entityType: "issue", entityId: upload.taskId,
-        details: { attachmentId: result.id, originalFilename: result.originalFilename, contentType: result.contentType, byteSize: result.byteSize, mcpConnectionId: row.grantId, ...(session ? { workSessionId: row.workSessionId, authorizingPersonId: current.grant.userId } : {}) } });
-      return { attachment: result, publication };
-    });
-    res.json({ attachment: pick(published.attachment, attachmentFields), ...(published.publication ? { publication: published.publication } : {}) });
+  router.put(prefix + "/upload", async (req, res) => {
+    const initial = await authorize(req.query.ticket, true);
+    const declaredLength = req.get("Content-Length");
+    if (declaredLength !== undefined) {
+      const parsedLength = Number(declaredLength);
+      if (Number.isFinite(parsedLength) && parsedLength > MAX_ATTACHMENT_BYTES) {
+        req.resume();
+        res.status(413).json({
+          error: "file_too_large",
+          message: "Transfer could not be confirmed. Retry the same upload identity, or request another download link.",
+        });
+        return;
+      }
+    }
+
+    let spoolLease: RecordUploadSpoolLease;
+    try {
+      spoolLease = attachmentUploadSpoolLimiter.acquire(
+        initial.principal.grant.companyId,
+        req.header("x-paperclip-spool-lease"),
+      );
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 429) {
+        res.setHeader("Retry-After", "5");
+        res.status(429).json({ error: err.message, code: "upload_spool_busy" });
+        return;
+      }
+      throw err;
+    }
+
+    let tempDir: string | null = null;
+    try {
+      tempDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-mcp-upload-"));
+      const spoolDest = path.join(tempDir, "upload.bin");
+      let spooled: { path: string; byteSize: number; sha256: string };
+      try {
+        spooled = await spoolReadableToTempFile(req, spoolDest, spoolLease, MAX_ATTACHMENT_BYTES);
+      } catch (err) {
+        if (err instanceof SpoolLimitExceededError) {
+          res.setHeader("Connection", "close");
+          res.status(413).json({
+            error: "file_too_large",
+            message: "Transfer could not be confirmed. Retry the same upload identity, or request another download link.",
+          });
+          return;
+        }
+        if (err instanceof HttpError && err.status === 429) {
+          res.setHeader("Connection", "close");
+          res.setHeader("Retry-After", "5");
+          res.status(429).json({ error: err.message, code: "upload_spool_busy" });
+          return;
+        }
+        throw err;
+      }
+
+      const { row, principal } = await authorize(req.query.ticket, true);
+      const { byteSize, sha256: digest, path: spoolPath } = spooled;
+      const effectiveProvider = await resolveEffectiveStorageProvider(
+        storage,
+        principal.grant.companyId,
+      );
+      const published = await db.transaction(async tx => {
+        const [upload] = await tx.select().from(mcpAttachmentUploads).where(eq(mcpAttachmentUploads.id, row.uploadId!)).for("update");
+        if (!upload || upload.companyId !== principal.grant.companyId || upload.userId !== principal.grant.userId || upload.workSessionId !== row.workSessionId || upload.grantId && upload.grantId !== row.grantId || upload.storageProvider !== effectiveProvider) throw unavailable();
+        if (upload.expiresAt <= new Date() || upload.cleanedAt || upload.cleanupVerifiedAt) throw unavailable();
+        if (upload.sha256 !== digest || upload.byteSize !== byteSize || req.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !== upload.contentType) throw new McpCapabilityError("Upload bytes, size or Content-Type do not match the requested file.");
+        await taskAccess(principal, upload.taskId, principal.grant.purpose !== "agent", tx as unknown as Db, row.workSessionId ?? undefined);
+        const stored = upload.attachmentId ? null : await storage.putFile({ companyId: upload.companyId, namespace: "mcp-transfers", objectKey: upload.objectKey, originalFilename: upload.originalFilename, contentType: upload.contentType, body: createReadStream(spoolPath), byteSize, sha256: digest, sourceFile: spoolPath });
+        await workSession(principal, row.workSessionId ?? undefined, upload.taskId, true, tx as unknown as Db);
+        const [grant] = await tx.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.id, row.grantId)).for("update");
+        if (!grant || grant.revokedAt || row.expiresAt <= new Date()) throw unavailable();
+        const current = await oauth.authorizeGrant(row.grantId, tx as unknown as Db);
+        if (current.grant.purpose !== "agent") requireWrite(current);
+        await taskAccess(current, upload.taskId, true, tx as unknown as Db, row.workSessionId ?? undefined);
+        const session = await workSession(current, row.workSessionId ?? undefined, upload.taskId, true, tx as unknown as Db);
+        // Match native mutations: lock the task before the run, then recheck
+        // assignment and governance against the locked current task.
+        const [issue] = await tx.select().from(issues).where(and(eq(issues.id, upload.taskId), eq(issues.companyId, upload.companyId))).for("update");
+        if (!issue || (current.grant.purpose !== "agent" && issue.conversationAgentId && issue.conversationUserId !== current.grant.userId)) throw unavailable();
+        await workSession(current, row.workSessionId ?? undefined, upload.taskId, true, tx as unknown as Db);
+        const publish = session ? await prepareExternalDeliverablePublication(tx as unknown as Db, {
+          companyId: upload.companyId, issueId: upload.taskId, ...session, uploadId: upload.id,
+          workSessionId: row.workSessionId!, filename: upload.originalFilename, byteSize, sha256: digest,
+        }) : undefined;
+        const result = upload.attachmentId
+          ? await attachmentAccess(current, upload.attachmentId, tx as unknown as Db, row.workSessionId ?? undefined)
+          : await issueService(tx as unknown as Db).createAttachment({ issueId: upload.taskId, ...stored!, createdByUserId: session ? null : current.grant.userId, createdByAgentId: session?.agentId, createdByRunId: session?.runId });
+        if (result.originalFilename !== upload.originalFilename || result.byteSize !== byteSize || result.sha256 !== digest
+          || session && (result.originatingRunId !== session.runId || result.createdByAgentId !== session.agentId)) throw unavailable();
+        const publication = publish ? await publish(result.id) : undefined;
+        if (upload.attachmentId) return { attachment: result, publication };
+        await tx.update(mcpAttachmentUploads).set({ attachmentId: result.id }).where(eq(mcpAttachmentUploads.id, upload.id));
+        await logActivity(tx as unknown as Db, { companyId: upload.companyId, actorType: session ? "agent" : "user", actorId: session?.agentId ?? current.grant.userId, action: "issue.attachment_added", entityType: "issue", entityId: upload.taskId,
+          details: { attachmentId: result.id, originalFilename: result.originalFilename, contentType: result.contentType, byteSize: result.byteSize, mcpConnectionId: row.grantId, ...(session ? { workSessionId: row.workSessionId, authorizingPersonId: current.grant.userId } : {}) } });
+        return { attachment: result, publication };
+      });
+      res.json({ attachment: pick(published.attachment, attachmentFields), ...(published.publication ? { publication: published.publication } : {}) });
+    } finally {
+      if (tempDir) {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      spoolLease.release();
+    }
   });
   router.get(prefix + "/download", async (req, res) => {
     const { row, principal } = await authorize(req.query.ticket, false);
@@ -216,6 +337,7 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
       const a = uploadSchema.parse(input);
       await taskAccess(p, a.taskId, true, undefined, sessionId);
       await sweep();
+      const effectiveProvider = await resolveEffectiveStorageProvider(storage, p.grant.companyId);
       const hash = hashMcpSecret(stable(sessionId ? { ...a, sessionId, grantId: p.grant.id } : a));
       const id = randomUUID();
       const upload = await db.transaction(async tx => {
@@ -227,7 +349,7 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
           if (count.n >= 100) throw new McpCapabilityError("Too many pending uploads. Wait for earlier uploads to expire.");
           [found] = await tx.insert(mcpAttachmentUploads).values({ id, companyId: p.grant.companyId, userId: p.grant.userId, grantId: sessionId ? p.grant.id : null, workSessionId: sessionId, requestId: a.requestId, taskId: a.taskId, argumentsHash: hash,
             originalFilename: a.filename, contentType: a.contentType, byteSize: a.byteSize, sha256: a.sha256,
-            objectKey: `${p.grant.companyId}/mcp-transfers/${id}`, storageProvider: storage.provider, expiresAt: new Date(Date.now() + lifetime) }).returning();
+            objectKey: `${p.grant.companyId}/mcp-transfers/${id}`, storageProvider: effectiveProvider, expiresAt: new Date(Date.now() + lifetime) }).returning();
         }
         if (!found || found.argumentsHash !== hash) throw new McpCapabilityError("requestId was already used for a different upload.");
         // A committed identity is immutable, including after user deletion.
@@ -254,7 +376,7 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
           if (!current || current.companyId !== p.grant.companyId || current.userId !== p.grant.userId
             || current.argumentsHash !== hash || current.workSessionId !== sessionId
             || current.grantId && current.grantId !== p.grant.id
-            || current.attachmentId !== attachment.id || current.storageProvider !== storage.provider
+            || current.attachmentId !== attachment.id || current.storageProvider !== effectiveProvider
             || current.cleanedAt || current.cleanupVerifiedAt) throw unavailable();
           const owner = await workSession(p, sessionId, current.taskId, true, tx as unknown as Db);
           const live = await attachmentAccess(p, attachment.id, tx as unknown as Db, sessionId);

@@ -1,4 +1,4 @@
-import { pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
+import { hasEnvBoundPluginRunnerCredential, pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
 import { HttpError } from "../errors.js";
 import type { AdapterRuntimeCommandSpec, ServerAdapterModule } from "./types.js";
 import { parseAdapterModelsEnv } from "../services/adapter-models-env.js";
@@ -446,8 +446,13 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
       };
     }
     if (profile.provider !== "cursor_cloud" && profile.provider !== "azure_foundry" && context.executionTarget?.kind === "remote" && context.executionTarget.transport === "sandbox" && context.executionTarget.runnerTask) {
+      if (hasEnvBoundPluginRunnerCredential({ adapterConfig: context.config })) {
+        const { probePluginRunnerEnvironment } = await import("../services/native-runtime/plugin-runner-probe.js");
+        return probePluginRunnerEnvironment(context);
+      }
       // Managed connections probe through testManagedEnvironment. This path has
-      // none, which a plugin Runner-task environment never runs.
+      // none, which a plugin Runner-task environment never runs unless cursor,
+      // kimi, or pi carry an explicit env-bound company credential.
       return pluginRunnerAiConnectionRequiredTestResult("paperclip_runner");
     }
     if (profile.provider === "cursor_cloud") {
@@ -483,6 +488,10 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
     if (profile.provider === "muse") {
       return { adapterType: "paperclip_runner", status: "warn" as const, testedAt: new Date().toISOString(),
         checks: [{ code: "muse_background_test_required", level: "warn" as const, message: "Muse manages its model and billing. Verify the paired receiver and independent background reply in Paperclip; this read-only check does not wake Muse." }] };
+    }
+    if (profile.provider === "claude_duet") {
+      return { adapterType: "paperclip_runner", status: "warn" as const, testedAt: new Date().toISOString(),
+        checks: [{ code: "duet_connector_check_required", level: "warn" as const, message: "Check the connector from Claude Duet. Collect queued work manually in Duet." }] };
     }
     if (profile.provider === "openai_dot") {
       return { adapterType: "paperclip_runner", status: "warn" as const, testedAt: new Date().toISOString(),

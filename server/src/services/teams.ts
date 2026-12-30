@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, ne, sql } from "drizzle-orm";
 import { inUuidArray } from "../database-id-filter.js";
 import type { Db } from "@paperclipai/db";
 import {
@@ -14,6 +14,7 @@ import {
   type AddTeamMemberInput,
   type CreateTeamInput,
   type Team,
+  type TeamAgentTrustPosture,
   type TeamMember,
   type TeamMemberRole,
   type TeamMemberSubjectType,
@@ -22,11 +23,16 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { logActivity } from "./activity-log.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
-import { getEffectiveActorTeamIds, resolveActorResponsibleUserIds } from "./authorization-read-scope.js";
+import { getActorTeamIds, getEffectiveActorTeamIds, resolveActorResponsibleUserIds } from "./authorization-read-scope.js";
 import { reconcileAgentsBudgetHolds, reconcileProjectsBudgetHolds } from "./budgets.js";
-import { publishLiveEvent } from "./live-events.js";
+import {
+  areAgentsPositivelyLowTrust,
+  autoUnassignLowTrustAssignees,
+  findPrivateSubtreeIssueIdsForTeamExposure,
+  isActorLowTrustReview,
+  isAgentPositivelyLowTrust,
+} from "./low-trust-privacy.js";
 import {
   assertBatchedTeamGrantsAuthorized,
   DEFAULT_POLICY_HOOK_TIMEOUT_MS,
@@ -35,7 +41,7 @@ import {
   type TeamPolicyHookInput,
   type TeamServiceOptions,
 } from "./team-policy-hook.js";
-import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
+import { isAgentLowTrustPreset, resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 
 export {
   getRegisteredTeamPolicyHook,
@@ -204,6 +210,18 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
   }
 
   async function assertActionAuthorized(input: TeamPolicyHookInput): Promise<void> {
+    if (
+      input.actor.type === "agent" &&
+      input.actor.agentId &&
+      (await isActorLowTrustReview(db, input.companyId, input.actor))
+    ) {
+      throw forbidden("Low-trust agents cannot create or manage teams.", {
+        code: "low_trust_team_lead_forbidden",
+        agentId: input.actor.agentId,
+        action: input.action,
+      });
+    }
+
     const activePolicyHook = resolveActiveTeamPolicyHook(db, options.policyHook);
     const hookDecision = await evaluateTeamPolicyHook(activePolicyHook, input, policyHookTimeoutMs);
     if (hookDecision !== null && !hookDecision.allowed) {
@@ -277,87 +295,16 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
     throw forbidden("Team lead or company admin access is required");
   }
 
-  async function recordBreakGlassRead(
-    companyId: string,
-    team: typeof teams.$inferSelect,
-    actor: AuthorizationActor,
-    resourceType: "team" | "team_members",
-    resourceId: string,
-  ): Promise<void> {
-    if (!(await isCompanyAdmin(actor, companyId))) {
-      throw forbidden("Break-glass access requires company owner or admin role");
-    }
-
-    const leadRows = await db
-      .select({
-        subjectType: teamMembers.subjectType,
-        subjectId: teamMembers.subjectId,
-      })
-      .from(teamMembers)
-      .where(
-        and(
-          eq(teamMembers.companyId, companyId),
-          eq(teamMembers.teamId, team.id),
-          eq(teamMembers.role, "lead"),
-        ),
-      );
-    const teamLeadUserIds = leadRows
-      .filter((row) => row.subjectType === "user")
-      .map((row) => row.subjectId);
-
-    const actorType = actor.type === "agent" ? "agent" : "user";
-    const actorId =
-      actor.type === "agent"
-        ? actor.agentId ?? "unknown-agent"
-        : actor.userId ?? "board";
-
-    await logActivity(db, {
-      companyId,
-      actorType,
-      actorId,
-      agentId: actor.type === "agent" ? actor.agentId ?? null : null,
-      runId: actor.runId ?? null,
-      action: "team.break_glass_read",
-      entityType: "team",
-      entityId: team.id,
-      details: {
-        teamId: team.id,
-        teamSlug: team.slug,
-        teamName: team.name,
-        resourceType,
-        resourceId,
-        teamLeadUserIds,
-      },
-    });
-
-    publishLiveEvent({
-      companyId,
-      type: "team.break_glass_read",
-      payload: {
-        teamId: team.id,
-        teamSlug: team.slug,
-        teamName: team.name,
-        resourceType,
-        resourceId,
-        actorType,
-        actorId,
-        teamLeadUserIds,
-        occurredAt: new Date().toISOString(),
-      },
-    });
-  }
-
   async function enrichTeams(
     companyId: string,
     rows: Array<typeof teams.$inferSelect>,
     actor: AuthorizationActor,
-    breakGlassIds?: ReadonlySet<string>,
   ): Promise<Team[]> {
     if (rows.length === 0) return [];
     const teamIds = rows.map((row) => row.id);
     const principal = getActorPrincipal(actor);
 
-    const [countRows, actorMemberRows] = await Promise.all([
+    const [countRows, actorMemberRows, teamAgentRows] = await Promise.all([
       db
         .select({
           teamId: teamMembers.teamId,
@@ -383,6 +330,19 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
               ),
             )
         : Promise.resolve([]),
+      db
+        .select({
+          teamId: teamMembers.teamId,
+          subjectId: teamMembers.subjectId,
+        })
+        .from(teamMembers)
+        .where(
+          and(
+            eq(teamMembers.companyId, companyId),
+            inUuidArray(teamMembers.teamId, teamIds),
+            eq(teamMembers.subjectType, "agent"),
+          ),
+        ),
     ]);
 
     const countsByTeam = new Map<string, { humanCount: number; agentCount: number }>();
@@ -392,17 +352,40 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       else if (row.subjectType === "agent") entry.agentCount += row.count;
       countsByTeam.set(row.teamId, entry);
     }
+    const allTeamAgentIds = [...new Set(teamAgentRows.map((row) => row.subjectId))];
+    const lowTrustMap =
+      allTeamAgentIds.length > 0
+        ? await areAgentsPositivelyLowTrust(db, companyId, allTeamAgentIds)
+        : new Map<string, boolean>();
+    const trustCountsByTeam = new Map<string, { standard: number; lowTrust: number }>();
+    for (const row of teamAgentRows) {
+      const entry = trustCountsByTeam.get(row.teamId) ?? { standard: 0, lowTrust: 0 };
+      if (lowTrustMap.get(row.subjectId) === true) entry.lowTrust += 1;
+      else entry.standard += 1;
+      trustCountsByTeam.set(row.teamId, entry);
+    }
     const roleByTeam = new Map(actorMemberRows.map((row) => [row.teamId, row.role]));
 
     return rows.map((row) => {
       const counts = countsByTeam.get(row.id) ?? { humanCount: 0, agentCount: 0 };
+      const trustCounts = trustCountsByTeam.get(row.id) ?? { standard: 0, lowTrust: 0 };
+      const agentTrustPosture: TeamAgentTrustPosture =
+        trustCounts.standard === 0 && trustCounts.lowTrust === 0
+          ? "empty"
+          : trustCounts.standard > 0 && trustCounts.lowTrust > 0
+            ? "mixed"
+            : trustCounts.lowTrust > 0
+              ? "low_trust"
+              : "standard";
       return {
         ...row,
         memberCount: counts.humanCount + counts.agentCount,
         humanCount: counts.humanCount,
         agentCount: counts.agentCount,
+        agentTrustPosture,
+        standardTrustAgentCount: trustCounts.standard,
+        lowTrustAgentCount: trustCounts.lowTrust,
         currentActorRole: roleByTeam.get(row.id) ?? null,
-        ...(breakGlassIds?.has(row.id) ? { breakGlass: true } : {}),
       };
     });
   }
@@ -411,10 +394,13 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
     async listTeams(
       companyId: string,
       actor: AuthorizationActor,
-      opts?: { includeArchived?: boolean; breakGlass?: boolean },
+      opts?: {
+        includeArchived?: boolean;
+        subjectType?: TeamMemberSubjectType;
+        subjectId?: string;
+      },
     ): Promise<Team[]> {
       const includeArchived = opts?.includeArchived === true;
-      const breakGlass = opts?.breakGlass === true;
       const rows = await db
         .select()
         .from(teams)
@@ -428,6 +414,25 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       if (rows.length === 0) return [];
 
       const activeTeamIdSet = new Set(await getEffectiveActorTeamIds(db, companyId, actor));
+      if (actor.type === "agent" && actor.agentId) {
+        const responsibleUserIds = resolveActorResponsibleUserIds(actor);
+        if (
+          responsibleUserIds.length > 0 &&
+          !(await isActorLowTrustReview(db, companyId, actor))
+        ) {
+          const userTeamSets = await Promise.all(
+            responsibleUserIds.map(async (uid) => new Set(await getActorTeamIds(db, companyId, "user", uid))),
+          );
+          const [first, ...rest] = userTeamSets;
+          if (first) {
+            for (const teamId of first) {
+              if (rest.every((set) => set.has(teamId))) {
+                activeTeamIdSet.add(teamId);
+              }
+            }
+          }
+        }
+      }
       const archivedIds = includeArchived
         ? rows.filter((row) => row.archivedAt !== null).map((row) => row.id)
         : [];
@@ -437,7 +442,6 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
           : new Set<string>();
 
       const visibleRows: Array<typeof teams.$inferSelect> = [];
-      const breakGlassRows: Array<typeof teams.$inferSelect> = [];
 
       for (const row of rows) {
         const isMember = row.archivedAt
@@ -445,31 +449,45 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
           : activeTeamIdSet.has(row.id);
         if (row.defaultResourceVisibility === "company_open" || isMember) {
           visibleRows.push(row);
-        } else if (breakGlass) {
-          breakGlassRows.push(row);
         }
       }
 
-      const breakGlassIds = new Set<string>();
-      if (breakGlass) {
-        if (!(await isCompanyAdmin(actor, companyId))) {
-          throw forbidden("Break-glass access requires company owner or admin role");
-        }
-        for (const row of breakGlassRows) {
-          await recordBreakGlassRead(companyId, row, actor, "team", row.id);
-          visibleRows.push(row);
-          breakGlassIds.add(row.id);
-        }
+      let filteredRows = visibleRows;
+      let subjectRoleByTeam: Map<string, TeamMemberRole> | null = null;
+      if (opts?.subjectType && opts?.subjectId) {
+        if (filteredRows.length === 0) return [];
+        const visibleIds = filteredRows.map((row) => row.id);
+        const memberRows = await db
+          .select({
+            teamId: teamMembers.teamId,
+            role: teamMembers.role,
+          })
+          .from(teamMembers)
+          .where(
+            and(
+              eq(teamMembers.companyId, companyId),
+              inUuidArray(teamMembers.teamId, visibleIds),
+              eq(teamMembers.subjectType, opts.subjectType),
+              eq(teamMembers.subjectId, opts.subjectId),
+            ),
+          );
+        if (memberRows.length === 0) return [];
+        subjectRoleByTeam = new Map(memberRows.map((row) => [row.teamId, row.role]));
+        filteredRows = filteredRows.filter((row) => subjectRoleByTeam!.has(row.id));
       }
 
-      return enrichTeams(companyId, visibleRows, actor, breakGlassIds);
+      const enriched = await enrichTeams(companyId, filteredRows, actor);
+      if (!subjectRoleByTeam) return enriched;
+      return enriched.map((team) => ({
+        ...team,
+        subjectRole: subjectRoleByTeam!.get(team.id) ?? null,
+      }));
     },
 
     async getTeam(
       companyId: string,
       teamId: string,
       actor: AuthorizationActor,
-      opts?: { breakGlass?: boolean },
     ): Promise<Team> {
       const [team] = await db
         .select()
@@ -481,17 +499,11 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       }
 
       const isMember = await isActorTeamMember(companyId, team, actor);
-      const breakGlassIds = new Set<string>();
       if (team.defaultResourceVisibility === "team_private" && !isMember) {
-        if (opts?.breakGlass === true) {
-          await recordBreakGlassRead(companyId, team, actor, "team", team.id);
-          breakGlassIds.add(team.id);
-        } else {
-          throw forbidden("Team is private; membership or audited break-glass access is required");
-        }
+        throw forbidden("Team is private; membership is required");
       }
 
-      const [enriched] = await enrichTeams(companyId, [team], actor, breakGlassIds);
+      const [enriched] = await enrichTeams(companyId, [team], actor);
       return enriched!;
     },
 
@@ -550,11 +562,15 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
         throw err;
       }
 
+      const agentCount = principal?.subjectType === "agent" ? 1 : 0;
       return {
         ...created,
         memberCount: principal ? 1 : 0,
         humanCount: principal?.subjectType === "user" ? 1 : 0,
-        agentCount: principal?.subjectType === "agent" ? 1 : 0,
+        agentCount,
+        agentTrustPosture: agentCount > 0 ? "standard" : "empty",
+        standardTrustAgentCount: agentCount,
+        lowTrustAgentCount: 0,
         currentActorRole: principal ? "lead" : null,
       };
     },
@@ -673,11 +689,9 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       const affectedAgentIds = [
         ...new Set([...memberAgents.map((row) => row.subjectId), ...ownedAgents.map((row) => row.id)]),
       ];
-      if (affectedAgentIds.length > 0) {
-        await reconcileAgentsBudgetHolds(db, companyId, affectedAgentIds).catch((err) => {
-          logger.warn({ err, companyId, teamId }, "failed to reconcile agent budget holds after team archive");
-        });
-      }
+      await reconcileAgentsBudgetHolds(db, companyId, affectedAgentIds).catch((err) => {
+        logger.warn({ err, companyId, teamId }, "failed to reconcile agent budget holds after team archive");
+      });
       const affectedProjectIds = [...new Set(ownedProjects.map((row) => row.id))];
       if (affectedProjectIds.length > 0) {
         await reconcileProjectsBudgetHolds(db, companyId, affectedProjectIds).catch((err) => {
@@ -693,7 +707,6 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       companyId: string,
       teamId: string,
       actor: AuthorizationActor,
-      opts?: { breakGlass?: boolean },
     ): Promise<TeamMember[]> {
       const [team] = await db
         .select()
@@ -706,11 +719,7 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
 
       const isMember = await isActorTeamMember(companyId, team, actor);
       if (team.defaultResourceVisibility === "team_private" && !isMember) {
-        if (opts?.breakGlass === true) {
-          await recordBreakGlassRead(companyId, team, actor, "team_members", team.id);
-        } else {
-          throw forbidden("Team is private; membership or audited break-glass access is required");
-        }
+        throw forbidden("Team is private; membership is required");
       }
 
       return db
@@ -753,7 +762,10 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
 
       try {
         return await db.transaction(async (tx) => {
+          let addedStandardTrustAgent = false;
           if (input.subjectType === "agent") {
+            // Lock agent row first, then team row FOR UPDATE to match agents.ts
+            // lock ordering (deadlock-free) and serialize concurrent mixed-trust adds.
             const [agent] = await tx
               .select({
                 id: agents.id,
@@ -768,6 +780,18 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
               throw notFound("Agent not found");
             }
 
+            const [lockedTeam] = await tx
+              .select({ id: teams.id, archivedAt: teams.archivedAt })
+              .from(teams)
+              .where(and(eq(teams.companyId, companyId), eq(teams.id, teamId)))
+              .for("update");
+            if (!lockedTeam) {
+              throw notFound("Team not found");
+            }
+            if (lockedTeam.archivedAt) {
+              throw conflict("Cannot add members to an archived team");
+            }
+
             const trustPreset = resolveCoreTrustPreset({
               companyId,
               agent: { companyId, permissions: agent.permissions },
@@ -775,6 +799,51 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
             const isLowTrust =
               trustPreset.kind === "low_trust_review" ||
               trustPreset.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET;
+
+            if (isLowTrust && role === "lead") {
+              throw forbidden("Low-trust agents cannot be assigned the team lead role.", {
+                code: "low_trust_team_lead_forbidden",
+                agentId: input.subjectId,
+                teamId,
+              });
+            }
+
+            const existingTeamAgents = await tx
+              .select({ subjectId: teamMembers.subjectId })
+              .from(teamMembers)
+              .where(
+                and(
+                  eq(teamMembers.companyId, companyId),
+                  eq(teamMembers.teamId, teamId),
+                  eq(teamMembers.subjectType, "agent"),
+                  ne(teamMembers.subjectId, input.subjectId),
+                ),
+              );
+            if (existingTeamAgents.length > 0) {
+              const existingAgentIds = [...new Set(existingTeamAgents.map((row) => row.subjectId))];
+              const lowTrustMap = await areAgentsPositivelyLowTrust(tx, companyId, existingAgentIds);
+              if (isLowTrust && existingAgentIds.some((id) => !lowTrustMap.get(id))) {
+                throw conflict(
+                  "Low-trust agents cannot join a team that includes standard-trust agents. Create a separate team for low-trust agents.",
+                  {
+                    code: "low_trust_team_mixed_trust_conflict",
+                    teamId,
+                    agentId: input.subjectId,
+                  },
+                );
+              }
+              if (!isLowTrust && existingAgentIds.some((id) => lowTrustMap.get(id) === true)) {
+                throw conflict(
+                  "Standard-trust agents cannot join a team that includes low-trust agents, because doing so would block low-trust agents from writing to the team's projects and databases. Share specific reviewed tasks instead.",
+                  {
+                    code: "low_trust_team_mixed_trust_conflict",
+                    teamId,
+                    agentId: input.subjectId,
+                  },
+                );
+              }
+            }
+
             if (isLowTrust) {
               const activeTeams = await tx
                 .select({ teamId: teamMembers.teamId })
@@ -801,6 +870,8 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
                   },
                 );
               }
+            } else {
+              addedStandardTrustAgent = true;
             }
           } else {
             const [membership] = await tx
@@ -834,6 +905,29 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
           if (!inserted) {
             throw new Error("Failed to add team member");
           }
+
+          if (addedStandardTrustAgent) {
+            const affectedIssueIds = await findPrivateSubtreeIssueIdsForTeamExposure(
+              tx,
+              companyId,
+              teamId,
+            );
+            if (affectedIssueIds.length > 0) {
+              const actorType = actor.type === "agent" ? "agent" : "user";
+              const actorId =
+                actor.type === "agent"
+                  ? actor.agentId ?? "unknown-agent"
+                  : actor.userId ?? "board";
+              await autoUnassignLowTrustAssignees(tx, companyId, affectedIssueIds, {
+                actorType,
+                actorId,
+                agentId: actor.type === "agent" ? actor.agentId ?? null : null,
+                runId: actor.runId ?? null,
+                reason: "team_member_standard_agent_added",
+              });
+            }
+          }
+
           return inserted;
         });
       } catch (err) {
@@ -877,17 +971,56 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
         role: input.role,
       });
 
-      const [updated] = await db
-        .update(teamMembers)
-        .set({ role: input.role })
-        .where(
-          and(
-            eq(teamMembers.companyId, companyId),
-            eq(teamMembers.teamId, teamId),
-            eq(teamMembers.id, memberId),
-          ),
-        )
-        .returning();
+      const updated = await db.transaction(async (tx) => {
+        if (existing.subjectType === "agent") {
+          // Lock agent row first, then team row FOR UPDATE to match addTeamMember
+          // and agents.ts updatePermissions lock ordering and serialize against
+          // concurrent trust-preset switches to low_trust_review.
+          const [agent] = await tx
+            .select({
+              id: agents.id,
+              companyId: agents.companyId,
+              permissions: agents.permissions,
+            })
+            .from(agents)
+            .where(and(eq(agents.companyId, companyId), eq(agents.id, existing.subjectId)))
+            .for("update");
+          await tx
+            .select({ id: teams.id })
+            .from(teams)
+            .where(and(eq(teams.companyId, companyId), eq(teams.id, teamId)))
+            .for("update");
+          if (agent && input.role === "lead") {
+            const trustPreset = resolveCoreTrustPreset({
+              companyId,
+              agent: { companyId, permissions: agent.permissions },
+            });
+            const isLowTrust =
+              trustPreset.kind === "low_trust_review" ||
+              trustPreset.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET;
+            if (isLowTrust) {
+              throw forbidden("Low-trust agents cannot be assigned the team lead role.", {
+                code: "low_trust_team_lead_forbidden",
+                agentId: existing.subjectId,
+                teamId,
+              });
+            }
+          }
+        }
+
+        const [row] = await tx
+          .update(teamMembers)
+          .set({ role: input.role })
+          .where(
+            and(
+              eq(teamMembers.companyId, companyId),
+              eq(teamMembers.teamId, teamId),
+              eq(teamMembers.id, memberId),
+            ),
+          )
+          .returning();
+        return row;
+      });
       if (!updated) throw notFound("Team member not found");
       return updated;
     },

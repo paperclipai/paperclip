@@ -3,6 +3,7 @@ import type { DeadlineReconciliationSnapshot } from "./deadline-reconciliation.j
 import { idleDeadlineRowLimit, type IdleDeadlineSnapshot } from "./idle-deadline-types.js";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, exists, gt, inArray, isNotNull, isNull, lte, not, or, sql } from "drizzle-orm";
+import { inUuidArray } from "../database-id-filter.js";
 import type { Db } from "@paperclipai/db";
 import { companies, documents, externalObjectMentions, externalObjects, issueComments, issueDocuments, issues, plugins, pluginCompanySettings } from "@paperclipai/db";
 import {
@@ -814,6 +815,19 @@ export function externalObjectService(
     await tx.delete(externalObjectMentions).where(source);
   }
 
+  async function deleteCommentSources(companyId: string, commentIds: string[], tx: any) {
+    if (commentIds.length === 0 || !(await isEnabled())) return;
+    const sources = and(
+      eq(externalObjectMentions.companyId, companyId),
+      eq(externalObjectMentions.sourceKind, "comment"),
+      inUuidArray(externalObjectMentions.sourceRecordId, commentIds),
+    );
+    const [linked] = await tx.select({ objectId: externalObjectMentions.objectId }).from(externalObjectMentions)
+      .where(and(sources, isNotNull(externalObjectMentions.objectId))).limit(1);
+    if (linked) await notifyExternalObjectRefresh(tx, companyId);
+    await tx.delete(externalObjectMentions).where(sources);
+  }
+
   async function syncComment(commentId: string, dbOrTx: any = db) {
     const runSync = async (tx: any) => {
       if (!(await isEnabled())) return;
@@ -1585,6 +1599,7 @@ export function externalObjectService(
     syncDocument,
     syncIssueSafely,
     syncCommentSafely,
+    deleteCommentSources,
     syncDocumentSafely,
     listForIssue,
     getIssueSummary,

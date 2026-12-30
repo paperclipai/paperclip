@@ -46,9 +46,13 @@ export async function withWorkspaceRestore(
       const code = classifyWorkspaceRestoreFailure(error);
       const diagnostic = getWorkspaceRestoreDiagnostic(error);
       // Parse the archive member only. Never expose the unsafe link target.
-      const member = error instanceof Error
-        ? /Daytona syncOut refusing tarball link whose target escapes the extraction dir: (.+?) -> /.exec(error.message)?.[1]
-        : null;
+      const structuredMember =
+        error && typeof error === "object" && typeof (error as { workspaceRestorePath?: unknown }).workspaceRestorePath === "string"
+          ? (error as { workspaceRestorePath: string }).workspaceRestorePath
+          : null;
+      const member = structuredMember ?? (error instanceof Error
+        ? /\bsyncOut refusing tarball link whose target escapes the extraction dir: (.+?) -> /.exec(error.message)?.[1]
+        : null);
       const relativePath = safeWorkspaceRestorePath(member);
       return applyWorkspaceRestoreFailure({
         ...(result ?? {

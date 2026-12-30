@@ -10,6 +10,7 @@ import { beforeAll, afterAll, afterEach, describe, expect, it, vi } from "vitest
 import { agents, authUsers, companies, companyMemberships, createDb, dotAgentBindings, grokBotDispatches,
   grokBotRoutines, mcpOauthGrants, activityLog, issues, heartbeatRuns, dotRunnerAssignments, dotRunnerOperations, dotMailboxItems, nativeRunFinalizations, environmentLeases, environments, issueRecoveryActions, issueComments } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { accessService } from "../services/access.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { grokRoutineFixture } from "./helpers/grok-routine-fixture.js";
@@ -30,10 +31,12 @@ import { environmentRuntimeService } from "../services/environment-runtime.js";
 
 let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
 let db: ReturnType<typeof createDb>;
+let databaseUrl: string;
 beforeAll(async () => {
   const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_GROK_ROUTINE_TEST_DATABASE_URL");
   if (!externalUrl) temporary = await startEmbeddedPostgresTestDatabase("paperclip-grok-routine-");
-  db = createDb(externalUrl ?? temporary!.connectionString);
+  databaseUrl = externalUrl ?? temporary!.connectionString;
+  db = createDb(databaseUrl);
   vi.stubEnv("PAPERCLIP_ISSUE_PRIVACY_MODE", "enforce");
   vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("base64"));
   await instanceSettingsService(db).updateExperimental({ enablePublicMcp: true, enableNativeRunner: true, enableGrokBot: true, enableOpenAiDot: true });
@@ -65,6 +68,31 @@ async function acceptance(f: Awaited<ReturnType<typeof fixture>>, work: typeof d
 }
 
 describe("durable Grok routine qualification", () => {
+  it("checks routine, dispatch and workspace recovery in one wait and two statements", async () => {
+    const f = await fixture();
+    const row = await verification(f);
+    const meteredDb = createDb(databaseUrl);
+    const meter = meterDatabaseStatements(meteredDb, databaseUrl);
+    const service = grokRoutineService(meteredDb);
+    const check = async (expected: boolean) => {
+      const before = meter.read();
+      const recovery = await service.recoveryNeeded(f.company.id, f.agent.id);
+      const after = meter.read();
+      expect(recovery).toBe(expected);
+      expect(after.waits - before.waits).toBe(1);
+      expect(after.statements - before.statements).toBe(2);
+    };
+    try {
+      await check(false);
+      await db.update(grokBotDispatches).set({ status: "unknown" })
+        .where(and(eq(grokBotDispatches.companyId, f.company.id), eq(grokBotDispatches.id, row.id)));
+      await check(true);
+    } finally {
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 1 });
+    }
+  });
+
   it("refreshes task chat once an acceptance receipt commits", async () => {
     const f = await fixture();
     const { task, work } = await f.admitWork("offered");

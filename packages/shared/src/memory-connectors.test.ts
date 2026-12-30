@@ -2,15 +2,12 @@ import { describe, expect, it } from "vitest";
 import { MEMORY_CONNECTOR_IDS, isMemoryConnectorId } from "./memory-connectors.js";
 import { getConnectableAppDefinition, credentialConfigPath } from "./app-definitions.js";
 import { INSTANCE_FEATURE_CATALOG } from "./feature-catalog.js";
-import { instanceExperimentalSettingsSchema, patchInstanceExperimentalSettingsSchema } from "./validators/instance.js";
+import { patchInstanceExperimentalSettingsSchema } from "./validators/instance.js";
 
 describe("memory connectors", () => {
-  it("defaults the retired compatibility key on and preserves patch semantics", () => {
-    expect(instanceExperimentalSettingsSchema.parse({}).enableMemoryConnectors).toBe(true);
-    expect(patchInstanceExperimentalSettingsSchema.parse({})).not.toHaveProperty("enableMemoryConnectors");
-    expect(patchInstanceExperimentalSettingsSchema.parse({ enableMemoryConnectors: true })).toEqual({ enableMemoryConnectors: true });
-    expect(patchInstanceExperimentalSettingsSchema.parse({ enableMemoryConnectors: false })).toEqual({ enableMemoryConnectors: false });
-    expect(INSTANCE_FEATURE_CATALOG.enableMemoryConnectors).toMatchObject({ tier: "managed", selfHostedDefault: true, cloudDefault: true });
+  it("keeps memory connectors always enabled without a retired feature catalog entry", () => {
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableMemoryConnectors: false })).toEqual({});
+    expect("enableMemoryConnectors" in INSTANCE_FEATURE_CATALOG).toBe(false);
     expect(isMemoryConnectorId("notion")).toBe(false);
   });
   it.each(MEMORY_CONNECTOR_IDS)("has a supported, branded %s setup method", (slug) => {

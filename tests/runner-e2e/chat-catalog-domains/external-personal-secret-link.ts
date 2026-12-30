@@ -7,7 +7,8 @@ import { followSecretSetupLink, supportedSecretSettingsLink as supportedLink } f
  * own-value entry for the required definition.
  */
 export interface PersonalSecretReplyLinkProof {
-  commentId: string;
+  commentId?: string;
+  interactionId?: string;
   /** The rendered link's resolved target, as the person's click followed it. */
   route: string;
   linkText: string;
@@ -25,10 +26,10 @@ export function supportedSecretSettingsLink(href: string | null, origin: string,
  * opens, or "Set value" on the definition's row in My secrets.
  */
 export async function followPersonalSecretReplyLink(page: Page, input: {
-  commentId: string; origin: string; prefix: string; definitionId: string; definitionKey: string; timeout: number;
+  source: { commentId: string } | { interactionId: string }; origin: string; prefix: string; definitionId: string; definitionKey: string; timeout: number;
 }): Promise<PersonalSecretReplyLinkProof | undefined> {
   const proof = await followSecretSetupLink(page, {
-    commentId: input.commentId, origin: input.origin, prefix: input.prefix, timeout: input.timeout, definitionId: input.definitionId,
+    source: input.source, origin: input.origin, prefix: input.prefix, timeout: input.timeout, definitionId: input.definitionId,
     entry: async (route, remaining): Promise<Locator> => {
       if (route.searchParams.get("definition") === input.definitionId) {
         // A link naming the definition opens its detail sheet, whose own-value action is "Set my value".

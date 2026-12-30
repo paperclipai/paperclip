@@ -13,7 +13,6 @@ import { agentRouteRef } from "@/lib/utils";
 
 type AgentChatsPhase =
   | "config-loading"
-  | "disabled"
   | "no-company"
   | "reconnecting"
   | "redirecting"
@@ -62,35 +61,33 @@ function AgentChatsContent({ companyId, userId, enabled, loaded, agents, chats, 
     : undefined;
   const primaryAgent = agents.data?.find(agent => agent.id === primary?.primaryAgentId
     && agent.status !== "terminated" && agent.status !== "pending_approval");
+  const defaultAgent = primaryAgent ?? agents.data?.find(agent => agent.status !== "terminated" && agent.status !== "pending_approval");
   const entryPath = recentChatPath ?? (loaded && enabled && !blockingError && !resolvingRecent
-    && agents.isFetched && session.isFetched && !primary?.loading && primaryAgent
-    ? `/chats/${encodeURIComponent(agentRouteRef(primaryAgent))}` : undefined);
+    && agents.isFetched && session.isFetched && !primary?.loading && defaultAgent
+    ? `/chats/${encodeURIComponent(agentRouteRef(defaultAgent))}` : undefined);
   useEffect(() => {
     if (entryPath) navigate(entryPath, { replace: true });
   }, [navigate, entryPath]);
   const error = blockingError ?? (recentIds.length > 0 && chatsView.kind === "error" ? chats.error : null);
   const phase: AgentChatsPhase = !loaded
     ? "config-loading"
-    : !enabled
-      ? "disabled"
-      : !companyId
-        ? "no-company"
-        : reconnecting
-          ? "reconnecting"
-          : resolvingRecent || entryPath || primary?.loading
-            ? "redirecting"
-            : error
-              ? "error"
-              : agents.isPending || session.isPending || !isQueryViewSettled(agentsView.kind) || !isQueryViewSettled(sessionView.kind)
-                ? "agents-loading"
-                : "picker";
+    : !companyId
+      ? "no-company"
+      : reconnecting
+        ? "reconnecting"
+        : resolvingRecent || entryPath || primary?.loading
+          ? "redirecting"
+          : error
+            ? "error"
+            : agents.isPending || session.isPending || !isQueryViewSettled(agentsView.kind) || !isQueryViewSettled(sessionView.kind)
+              ? "agents-loading"
+              : "picker";
   usePageContentReady(
-    phase === "disabled" || phase === "no-company" || phase === "error" || phase === "picker",
+    phase === "no-company" || phase === "error" || phase === "picker",
     null,
     { enabled: phase !== "no-company" },
   );
   if (phase === "config-loading") return <p role="status" className="text-sm text-muted-foreground">Loading chat…</p>;
-  if (phase === "disabled") return <p className="text-sm text-muted-foreground">Agent Chat is off for this instance. An administrator can enable it in <Link className="underline underline-offset-4" to="/company/settings/instance/experimental#experimental-enableAgentChat">Experimental settings</Link>. Your workspace preference does not change Chat availability.</p>;
   if (phase === "no-company") return <p className="text-sm text-muted-foreground">Select a company to start a conversation.</p>;
   if (phase === "reconnecting") return <p role="status" className="text-sm text-muted-foreground">Loading chat…</p>;
   if (phase === "redirecting") return <p role="status" className="text-sm text-muted-foreground">Opening chat…</p>;

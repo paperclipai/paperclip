@@ -6,7 +6,6 @@ import type { Db } from "@paperclipai/db";
 import { documentRevisions, documents, heartbeatRuns, issueDocuments, issues, teams } from "@paperclipai/db";
 import type { AuthorizationActor } from "./authorization.js";
 import { getActorTeamIds } from "./authorization-read-scope.js";
-import { authorizeAndAuditTeamBreakGlass } from "./team-break-glass.js";
 import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, isUuidLike, issueDocumentKeySchema } from "@paperclipai/shared";
 import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
 import { isUniqueViolation } from "../db-errors.js";
@@ -30,6 +29,29 @@ async function resolveVerifiedRunId(
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)))
     .limit(1);
   return row ? row.id : null;
+}
+
+/**
+ * Locks a document row and returns its current revision head.
+ *
+ * Writers read the document before the agent-interaction gate, so that
+ * snapshot can be stale by the time they insert a revision. Re-reading the
+ * head under `FOR UPDATE` serializes writers on the document: a second writer
+ * sees the first writer's committed revision instead of reusing its number.
+ */
+async function lockDocumentRevisionHead(tx: Pick<Db, "select">, documentId: string) {
+  return tx
+    .select({
+      latestRevisionId: documents.latestRevisionId,
+      latestRevisionNumber: documents.latestRevisionNumber,
+      lockedAt: documents.lockedAt,
+      lockedByAgentId: documents.lockedByAgentId,
+      lockedByUserId: documents.lockedByUserId,
+    })
+    .from(documents)
+    .where(eq(documents.id, documentId))
+    .for("update")
+    .then((rows) => rows[0] ?? null);
 }
 
 function normalizeDocumentKey(key: string) {
@@ -397,7 +419,7 @@ export function documentService(db: Db) {
             await input.beforeLockedWrite(tx as unknown as Db);
           }
           const now = new Date();
-          const existing = await tx
+          const snapshot = await tx
             .select({
               id: documents.id,
               companyId: documents.companyId,
@@ -430,13 +452,22 @@ export function documentService(db: Db) {
 
           await assertAgentInteraction(tx, {
             companyId: issue.companyId, actorAgentId: input.createdByAgentId,
-            operation: options.initialTaskCreation && !existing ? "mention" : "edit", issueId: issue.id,
+            operation: options.initialTaskCreation && !snapshot ? "mention" : "edit", issueId: issue.id,
             texts: [
-              ...(!existing || input.body !== existing.latestBody ? [input.body] : []),
-              ...(input.title !== undefined && input.title !== existing?.title ? [input.title ?? ""] : []),
+              ...(!snapshot || input.body !== snapshot.latestBody ? [input.body] : []),
+              ...(input.title !== undefined && input.title !== snapshot?.title ? [input.title ?? ""] : []),
               input.changeSummary ?? "",
             ], lock: true,
           });
+
+          let existing = snapshot;
+          if (snapshot) {
+            const head = await lockDocumentRevisionHead(tx, snapshot.id);
+            if (!head) {
+              throw conflict("Document was updated by someone else", { currentRevisionId: null });
+            }
+            existing = { ...snapshot, ...head };
+          }
 
           const createdByRunId = await resolveVerifiedRunId(tx, issue.companyId, input.createdByRunId);
           const resolvedSourceTrust = null;
@@ -859,6 +890,16 @@ export function documentService(db: Db) {
           companyId: existing.companyId, actorAgentId: input.createdByAgentId,
           operation: "edit", issueId: input.issueId, texts: [revision.body, revision.title ?? ""], lock: true,
         });
+        const head = await lockDocumentRevisionHead(tx, existing.id);
+        if (!head) throw notFound("Document not found");
+        Object.assign(existing, head);
+        if (existing.lockedAt) {
+          throw conflict("Document is locked", {
+            key: existing.key,
+            documentId: existing.id,
+            lockedAt: existing.lockedAt,
+          });
+        }
         if (existing.latestRevisionId === revision.id) {
           throw conflict("Selected revision is already the latest revision", {
             currentRevisionId: existing.latestRevisionId,
@@ -1072,14 +1113,9 @@ export function documentService(db: Db) {
       companyId: string,
       doc: Pick<typeof documents.$inferSelect, "id" | "visibility" | "ownerTeamId">,
       actor?: AuthorizationActor,
-      opts?: { breakGlass?: boolean },
     ): Promise<boolean> => {
       if (!actor || doc.visibility !== "private") return true;
-      if (
-        actor.type === "board" &&
-        (actor.source === "local_implicit" ||
-          (!actor.ignoreInstanceAdmin && Boolean(actor.isInstanceAdmin)))
-      ) {
+      if (actor.type === "board" && actor.source === "local_implicit") {
         return true;
       }
       if (doc.ownerTeamId) {
@@ -1105,16 +1141,6 @@ export function documentService(db: Db) {
           const userTeams = await getActorTeamIds(db, companyId, "user", actor.userId);
           if (userTeams.includes(doc.ownerTeamId)) return true;
         }
-      }
-      if (opts?.breakGlass === true) {
-        await authorizeAndAuditTeamBreakGlass(db, {
-          companyId,
-          teamId: doc.ownerTeamId ?? null,
-          actor,
-          resourceType: "document",
-          resourceId: doc.id,
-        });
-        return true;
       }
       return false;
     },
@@ -1174,7 +1200,6 @@ export function documentService(db: Db) {
       companyId: string,
       documentId: string,
       actor?: AuthorizationActor,
-      opts?: { breakGlass?: boolean },
     ) => {
       const [doc] = await db
         .select()
@@ -1183,7 +1208,7 @@ export function documentService(db: Db) {
         .limit(1);
       if (!doc) return null;
       const svc = documentService(db);
-      if (!(await svc.canActorReadStandaloneDocument(companyId, doc, actor, opts))) {
+      if (!(await svc.canActorReadStandaloneDocument(companyId, doc, actor))) {
         return null;
       }
       return doc;
@@ -1192,7 +1217,6 @@ export function documentService(db: Db) {
     listStandaloneDocuments: async (
       companyId: string,
       actor?: AuthorizationActor,
-      opts?: { breakGlass?: boolean },
     ) => {
       const rows = await db
         .select()
@@ -1208,7 +1232,7 @@ export function documentService(db: Db) {
       const svc = documentService(db);
       const visible: Array<typeof documents.$inferSelect> = [];
       for (const row of rows) {
-        if (await svc.canActorReadStandaloneDocument(companyId, row, actor, opts)) {
+        if (await svc.canActorReadStandaloneDocument(companyId, row, actor)) {
           visible.push(row);
         }
       }

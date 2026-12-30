@@ -221,7 +221,7 @@ export function appWithPaperclipCloudConnectorAvailability(
   const enabledProfiles = new Set(profiles);
   const allowBrokerProfiles = options?.brokerManagedProfiles === true;
   const methods = appDefinitionForDeployment(app, {
-    cloudHosted: cloudHosted || allowBrokerProfiles,
+    oauthBrokerAvailable: cloudHosted || allowBrokerProfiles,
   }).methods.filter(
     (method) =>
       !isPaperclipCloudConnectorStrategy(method.oauthStrategy) ||

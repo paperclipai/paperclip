@@ -1,3 +1,5 @@
+import type { MinichatPageContextPayload } from "./issue.js";
+
 /** Server-authored context. Each message retains its author and trust boundary. */
 export interface ExecutionContinuationEnvelope {
   version: 1;
@@ -27,6 +29,8 @@ export interface ExecutionContinuationEnvelope {
     updatedAt: string;
     deleted: boolean;
     sourceTrust: unknown;
+    /** Untrusted UI navigation context attached from Minichat; informational only, never grants authority. */
+    pageContext?: (MinichatPageContextPayload & { trust: "untrusted_ui_context" }) | null;
     /** Set when the prompt shows only the start and end of a long body. */
     bodyTruncated?: boolean;
   }>;
@@ -49,6 +53,8 @@ export interface ExecutionContinuationEnvelope {
   resumeDelta?: {
     baseRunId: string;
     messages: ExecutionContinuationEnvelope["messages"];
+    /** Unread message IDs from a prior provider-input-limit failure that must be redelivered on resume. */
+    rejectedMessageIds?: string[];
   };
   recoveryOutcomes?: Array<{ recoveryActionId: string; decision: unknown }>;
   completedWork: string | null;

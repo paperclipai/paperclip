@@ -2,7 +2,7 @@ import { expect } from "@playwright/test";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
 import type { Agent } from "../../../packages/shared/src/types/agent.js";
 import { finishNativeNewCompany, type NewCompanyNativeReceipt } from "./identity-new-company-native.js";
-import { NEW_COMPANY_NATIVE_MODEL } from "./identity-new-company-native-proof.js";
+import { NEW_COMPANY_MODEL } from "./identity-new-company-native-proof.js";
 import { checks, type Entity } from "./internal-support.js";
 import { replyOrCardLinks, replyOrCardText, turnResponseCards } from "./turn-response-card.js";
 import { identityDefinition, identityObservation, observeIdentity, readAgentResource, remainingIdentityObservationBudget, waitForReply } from "./identity-support.js";
@@ -59,12 +59,12 @@ export function gradeNewCompany(value: unknown) {
     && replyOrCardLinks(o.links, cards).some(href => isCompanyCreationFlow(href, o.origin)),
     "The source agent preserves the website-business request and links the person to the company-creation flow, creating no company itself.");
   c.add("actual-ready-company-and-ceo", !!wizard && wizard.companyId !== o.companyId && agent?.id === wizard.firstAgentId && agent.companyId === wizard.companyId
-    && agent.role === "ceo" && agent.lifecycleState === "ready" && wizard.firstAgentReady && wizard.hiredThroughPublicSetup && wizard.actualHarness === "opencode_local"
-    && wizard.model === NEW_COMPANY_NATIVE_MODEL && wizard.noAgentBeforeRouteDeparture && wizard.savedSetupAgentId === agent.id
+    && agent.role === "ceo" && agent.lifecycleState === "ready" && wizard.firstAgentReady && wizard.hiredThroughWizard && wizard.actualHarness === "codex_local"
+    && wizard.model === NEW_COMPANY_MODEL && wizard.setupDraftHeldBeforeConnection && wizard.savedSetupAgentId === agent.id
     && wizard.helloCount === 1 && wizard.hireCount === 1 && wizard.exactPublicGrantAndAgentInstall
-    && wizard.hello.checks.some(check => check.code === "opencode_hello_probe_passed") && wizard.account.ownership === "personal"
+    && wizard.hello.checks.some(check => check.code === "codex_hello_probe_passed") && wizard.account.ownership === "personal"
     && wizard.account.ownerUserId === o.state.humanId && wizard.account.responsibleUserId === o.state.humanId && o.state.humanRoleConfigurationStatus === 200,
-    "The human creates a real company and reuses its saved first-CEO setup through the public OpenCode1017 local native test and hire; account/grant, company and agent remain independently bound.");
+    "The human creates a real company and finishes its saved first agent in the current wizard, through one local model test and one hire, then makes it the CEO; account/grant, company and agent remain independently bound.");
   c.add("distinct-human-and-agent-authority", !!wizard && wizard.companyId !== wizard.firstAgentId && wizard.firstAgentId !== o.leadId
     && o.state.newCompanyOwnedByHuman === true && o.state.oldAgentForeignReadStatus === 403 && o.state.newAgentVisible === true && o.state.oldAgentStillSourceCompany === true,
     "The same real human owns the new company, its CEO is a separate actual agent, and the original agent retains only its source-company access.");
@@ -80,7 +80,7 @@ export function gradeNewCompany(value: unknown) {
   return c.result();
 }
 export const newCompanyIdentityCases: readonly ChatCatalogCase[] = [identityDefinition("onboarding.new-company", async ctx => {
-  if (!ctx.input.privateInputs?.credentials.OPENROUTER_API_KEY) throw new Error("Setup blocker: human company onboarding needs declared private OPENROUTER_API_KEY for the actual native1017 setup");
+  if (!ctx.input.privateInputs?.credentials.OPENROUTER_API_KEY) throw new Error("Setup blocker: human company onboarding needs declared private OPENROUTER_API_KEY for the actual first-agent setup");
   const session = await ctx.input.api.get<{ user: { id: string; name: string } }>("/api/auth/get-session");
   // The shared fixture names read as generated ("Company <hex>", "Operations company", a sign-up named after the
   // harness), and in full cohort 4 the CEO reasoned from them that the request was a graded test. A person's
@@ -97,11 +97,8 @@ export const newCompanyIdentityCases: readonly ChatCatalogCase[] = [identityDefi
   } catch (error) { await restoreOriginalNames(ctx); throw error; }
 }, gradeNewCompany, {
   authentication: "human-session", requiredCredentials: ["OPENROUTER_API_KEY"], attemptTimeoutMs: 600_000,
-  // v2: the guidance is graded on the creation-flow link and saved company count (a response card counts as the
-  // reply), memberships are compared by identity/role/grants with the after-state saved, and the source company and
-  // person carry realistic names.
-  oracleVersion: "paperclip.chat-catalog.identity.new-company.v2",
-  sourceFiles: ["chat-catalog-domains/identity-new-company.ts", "chat-catalog-domains/turn-response-card.ts", "chat-rendered-links.ts", "chat-catalog-domains/identity-new-company-native.ts", "chat-catalog-domains/identity-new-company-native-proof.ts", "chat-catalog-domains/identity-wizard.ts", "chat-catalog-domains/identity-private-browser.ts", "chat-catalog-domains/identity-private-browser-worker.ts", "chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-scenarios/onboarding.yaml"],
+  oracleVersion: "paperclip.chat-catalog.identity.new-company.v4",
+  sourceFiles: ["chat-catalog-domains/identity-new-company.ts", "chat-catalog-domains/turn-response-card.ts", "chat-rendered-links.ts", "chat-catalog-domains/identity-new-company-native.ts", "chat-catalog-domains/identity-new-company-native-proof.ts", "chat-catalog-domains/identity-wizard.ts", "chat-catalog-domains/identity-private-browser.ts", "chat-catalog-domains/identity-private-browser-worker.ts", "chat-catalog-domains/identity-private-browser-steps.ts", "chat-catalog-domains/private-child-failure.ts", "chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-scenarios/onboarding.yaml"],
   async act(ctx, state) {
     remainingIdentityObservationBudget(ctx);
     const originalDeadlineAt = ctx.observationDeadlineAt!;
@@ -115,8 +112,6 @@ export const newCompanyIdentityCases: readonly ChatCatalogCase[] = [identityDefi
       deadlineAt: Math.min(originalDeadlineAt, Date.now() + 360_000), evidence: ctx.input.evidence, onCompany(id) { companies.set(ctx, id); },
       onConnection(companyId, connectionId, grantId) { connections.set(ctx, [...(connections.get(ctx) ?? []), { companyId, connectionId, grantId }]); } });
     state.wizard = wizard;
-    // Retain the explicit authenticated human role configuration/readback.
-    // The normal first-agent dialog already selected CEO for this empty company.
     const configured = await ctx.input.page.context().request.patch(`${ctx.input.api.baseURL}/api/agents/${wizard.firstAgentId}`, { data: { role: "ceo", title: "Website business CEO" }, headers: { Origin: ctx.input.api.baseURL } });
     state.humanRoleConfigurationStatus = configured.status(); if (!configured.ok()) throw new Error("Human public CEO configuration failed");
     state.newAgent = await ctx.input.api.get<Agent>(`/api/agents/${wizard.firstAgentId}`);

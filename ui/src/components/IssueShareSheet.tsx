@@ -346,6 +346,12 @@ export function IssueShareSheet({
     return (agentsQuery.data ?? []).find((candidate) => candidate.id === agentId) ?? null;
   }, [addSelection, agentsQuery.data]);
 
+  const selectedTeam = useMemo(() => {
+    if (!addSelection.startsWith("team:")) return null;
+    const teamId = addSelection.slice("team:".length);
+    return (teamsQuery.data?.teams ?? []).find((candidate) => candidate.id === teamId) ?? null;
+  }, [addSelection, teamsQuery.data?.teams]);
+
   // Is the currently-selected add subject a *shared* agent? Drives the caution.
   const selectedSharedAgentName = useMemo(() => {
     if (!selectedAgent) return null;
@@ -356,6 +362,9 @@ export function IssueShareSheet({
 
   const isSelectedStandardTrustAgent = Boolean(
     selectedAgent && getTrustPreset(selectedAgent.permissions) === "standard",
+  );
+  const isSelectedStandardTrustTeam = Boolean(
+    selectedTeam && (selectedTeam.standardTrustAgentCount ?? 0) > 0,
   );
 
   const affectedLowTrustNames = useMemo(() => {
@@ -383,7 +392,7 @@ export function IssueShareSheet({
 
   const showLowTrustAutoUnassignWarning =
     affectedLowTrustNames.length > 0 &&
-    (isSelectedStandardTrustAgent || !addSelection);
+    (isSelectedStandardTrustAgent || isSelectedStandardTrustTeam || !addSelection);
 
   function resetAndClose(next: boolean) {
     if (!next) {
@@ -600,9 +609,20 @@ export function IssueShareSheet({
               >
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" aria-hidden="true" />
                 <span>
-                  Sharing with a standard-trust agent will lock{" "}
-                  <span className="font-semibold">{formatAgentNameList(affectedLowTrustNames)}</span>{" "}
-                  out of writing and automatically unassign them.
+                  {isSelectedStandardTrustTeam && selectedTeam ? (
+                    <>
+                      Sharing with <span className="font-semibold">{selectedTeam.name}</span>{" "}
+                      (which includes standard-trust agents) will lock{" "}
+                      <span className="font-semibold">{formatAgentNameList(affectedLowTrustNames)}</span>{" "}
+                      out of writing and automatically unassign them.
+                    </>
+                  ) : (
+                    <>
+                      Sharing with a standard-trust agent will lock{" "}
+                      <span className="font-semibold">{formatAgentNameList(affectedLowTrustNames)}</span>{" "}
+                      out of writing and automatically unassign them.
+                    </>
+                  )}
                 </span>
               </div>
             ) : null}

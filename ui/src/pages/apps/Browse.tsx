@@ -62,7 +62,7 @@ import { PluginsHeader, type PluginsAddOption } from "./PluginsHeader";
 import { PluginConnector, PluginInformation, PluginPageHeader, pluginHost, pluginSignIn } from "./PluginPageSections";
 import { useChatConnectorsEnabled, chatProviderVisible } from "@/hooks/useChatConnectorsEnabled";
 import { useConnectorAvailability } from "@/hooks/useConnectorAvailability";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useDeploymentHealth } from "@/hooks/useDeploymentHealth";
 import { appCopyFor } from "@/lib/app-gallery-copy";
 import { RequestPluginDialog } from "./RequestPluginDialog";
 import { useCompany } from "@/context/CompanyContext";
@@ -549,9 +549,9 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const { enabled: chatConnectorsEnabled, microsoftTeamsBotEnabled } = useChatConnectorsEnabled();
   const connectorAvailability = useConnectorAvailability();
   const googleWorkspaceConnectorEnabled = connectorAvailability.enabled(getConnectableAppDefinition("google-workspace"));
-  const cloudInstance = useCloudInstance();
-  const cloudManaged = cloudInstance?.managed === true;
-  const nativeConnectorYieldOverrides = cloudInstance?.nativeConnectorYieldOverrides;
+  const health = useDeploymentHealth();
+  const yieldCustomerOAuthToAggregators = health?.connectorPolicy?.yieldCustomerOAuthToAggregators === true;
+  const nativeConnectorYieldOverrides = health?.connectorPolicy?.yieldOverrides;
   const { setBreadcrumbs } = useBreadcrumbs();
   const { status: connectivityStatus } = useConnectivity();
   const [query, setQuery] = useState("");
@@ -954,7 +954,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         // whose broker profile is unavailable, and that must not change setup routes.
         const declared = getAppStoreDefinition(slug);
         const declaredMethods = declared?.methods ?? row?.entry?.methods;
-        yields = cloudManaged && Boolean(row?.entry)
+        yields = yieldCustomerOAuthToAggregators && Boolean(row?.entry)
           && (managedCatalogIdentities.has(aggregatorAppIdentity(row!.slug)) || managedCatalogIdentities.has(aggregatorAppIdentity(row!.name)))
           && nativeConnectorYieldsToAggregators(
             {
@@ -1042,7 +1042,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     gallery,
     galleryQuery.data,
     googleWorkspaceConnectorEnabled,
-    cloudManaged,
+    yieldCustomerOAuthToAggregators,
     nativeConnectorYieldOverrides,
     managedCatalog,
     managedCatalogIdentities,
@@ -1318,7 +1318,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
               </section>
             ) : null}
             {openRow.networkConnections ? null : <PluginConnector name={openRow.name} host={pluginHost(openRow.entry?.methods)} signIn={pluginSignIn(openRow.entry?.methods)} />}
-            <PluginSkills companyId={selectedCompanyId} slug={openRow.slug} name={openRow.name} connectionIds={openRow.connections.map((connection) => connection.id)} onNavigate={navigate} />
+            <PluginSkills companyId={selectedCompanyId} slug={openRow.slug} name={openRow.name} connectionIds={openRow.connections.map((connection) => connection.id)} />
             <PluginPermissions
               companyId={selectedCompanyId}
               connections={openRow.connections}

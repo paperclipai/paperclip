@@ -263,6 +263,22 @@ export const ISSUE_COMMENT_METADATA_ROW_TYPES = [
 ] as const;
 export type IssueCommentMetadataRowType = (typeof ISSUE_COMMENT_METADATA_ROW_TYPES)[number];
 
+export const MINICHAT_CONTEXT_KINDS = [
+  "record",
+  "database",
+  "agent_config",
+  "routine",
+  "skill",
+  "task",
+  "responsibility",
+  "project",
+  "approval",
+  "costs",
+  "run",
+  "connection",
+] as const;
+export type MinichatContextKind = (typeof MINICHAT_CONTEXT_KINDS)[number];
+
 export function clampIssueRequestDepth(value: number | null | undefined): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return 0;
   return Math.min(MAX_ISSUE_REQUEST_DEPTH, Math.max(0, Math.floor(value)));
@@ -280,6 +296,11 @@ export const ISSUE_THREAD_INTERACTION_KINDS = [
   // (experimental `enableResponsibilities`). Not creatable through the generic
   // interactions endpoint; see server/src/services/routine-suggestions.ts.
   "suggest_routine",
+  // Server-authored offer recommending a ready-made routine template from the
+  // bundled catalog (experimental `enableInstallableRoutines`). Not creatable
+  // through the generic interactions endpoint; created via the dedicated
+  // routine-template-offers endpoint.
+  "recommend_routine_template",
   // Server-authored bar an agent proposes in a responsibility's bar
   // conversation (experimental `enableResponsibilities`). Not creatable through
   // the generic interactions endpoint; see
@@ -849,7 +870,7 @@ export type RoutineRunSource = (typeof ROUTINE_RUN_SOURCES)[number];
 // "import" marks agents parked by a company import (safety default) so the UI
 // can explain the pause and offer a scoped bulk-resume; "system" remains the
 // reason for platform-managed pauses (plugins, built-ins).
-export const PAUSE_REASONS = ["manual", "budget", "emergency_stop", "system", "company_archived", "import", "setup"] as const;
+export const PAUSE_REASONS = ["manual", "budget", "budget_unpriced", "emergency_stop", "system", "company_archived", "import", "setup"] as const;
 export type PauseReason = (typeof PAUSE_REASONS)[number];
 
 export const AI_BILLING_POLICIES = ["allow_paid", "subscription_only"] as const;
@@ -1003,8 +1024,20 @@ export const CLASS3_STATIC_LEASE_ALLOWLIST = [
 ] as const;
 export type Class3StaticLeaseAllowlistKey = (typeof CLASS3_STATIC_LEASE_ALLOWLIST)[number]["key"];
 
-export const STORAGE_PROVIDERS = ["local_disk", "s3"] as const;
+export const INSTANCE_STORAGE_PROVIDERS = ["local_disk", "s3"] as const;
+export type InstanceStorageProvider = (typeof INSTANCE_STORAGE_PROVIDERS)[number];
+
+export const COMPANY_STORAGE_PROVIDERS = ["s3", "azure_blob"] as const;
+export type CompanyStorageProvider = (typeof COMPANY_STORAGE_PROVIDERS)[number];
+
+export const STORAGE_PROVIDERS = ["local_disk", "s3", "azure_blob"] as const;
 export type StorageProvider = (typeof STORAGE_PROVIDERS)[number];
+
+export const COMPANY_STORAGE_BACKEND_STATUSES = ["active", "disabled"] as const;
+export type CompanyStorageBackendStatus = (typeof COMPANY_STORAGE_BACKEND_STATUSES)[number];
+
+export const COMPANY_STORAGE_AZURE_AUTH_MODES = ["shared_key", "entra_service_principal"] as const;
+export type CompanyStorageAzureAuthMode = (typeof COMPANY_STORAGE_AZURE_AUTH_MODES)[number];
 
 export const BILLING_TYPES = [
   "metered_api",
@@ -1663,6 +1696,7 @@ export const PLUGIN_CAPABILITIES = [
   "api.routes.register",
   "http.outbound",
   "secrets.read-ref",
+  "storage.backends.provide",
   "environment.drivers.register",
   "local.folders",
   "plugin.availability.notify",
@@ -1679,6 +1713,14 @@ export const PLUGIN_CAPABILITIES = [
    * to operator-trusted plugins.
    */
   "mcp.broker.provide",
+  /**
+   * Provide external authorization, replay fencing, and optional response
+   * formatting for read-only operator inspection requests and run-liveness
+   * checks. Core always owns query parsing, read-only database execution,
+   * secret/credential redaction, company-scope enforcement, and response size
+   * bounds, and restricts selection strictly to operator-trusted plugins.
+   */
+  "inspection.authority.provide",
   // UI
   "instance.settings.register",
   "ui.sidebar.register",

@@ -98,8 +98,15 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
   async function verify(snapshot: LifecycleAgent): Promise<"complete" | "pending" | "waiting"> {
     const [agent] = await db.select().from(agents).where(and(eq(agents.id, snapshot.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion)));
     if (!agent) return "pending";
-    if (agent.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot"].includes(String(agent.adapterConfig.provider))) {
-      const binding = await dotRunnerBroker(db).bindingForAgent(agent.companyId, agent.id);
+    if (agent.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot", "claude_duet"].includes(String(agent.adapterConfig.provider))) {
+      const broker = dotRunnerBroker(db);
+      if (agent.adapterConfig.provider === "claude_duet" && !await broker.enabled("claude_duet")) return "waiting";
+      const binding = await broker.bindingForAgent(agent.companyId, agent.id);
+      if (agent.adapterConfig.provider === "claude_duet") {
+        // A connector check requests verification in the same transaction that records readiness.
+        return binding?.providerKind === "claude_duet" && binding.connected && binding.status === "ready" && binding.readyAt &&
+          binding.id === agent.adapterConfig.externalBindingId ? "complete" : "waiting";
+      }
       return binding?.status === "ready" && binding.wakeVerified && binding.id === agent.adapterConfig[agent.adapterConfig.provider === "grok_bot" ? "externalBindingId" : "dotBindingId"] ? "complete" : "pending";
     }
     if (agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "muse") {
@@ -148,6 +155,8 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
         preconfiguredHome,
         hasAiBinding: Boolean(binding),
         runtimeConfig: agent.runtimeConfig,
+        adapterConfig: config,
+        environmentEnvVars: environment.envVars,
       }) && await pluginEnvironmentRunnerTaskDriver(db, environment)) throw pluginRunnerAiConnectionRequiredFailure(preconfiguredHome);
       const env = Object.fromEntries(Object.entries(binding || usesCloudTrial ? stripAiAuthBindings(environment?.envVars) : parseObject(environment?.envVars))
         .filter(([key]) => !isForbiddenConfigEnvKey(key)));

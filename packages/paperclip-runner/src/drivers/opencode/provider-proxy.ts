@@ -9,6 +9,7 @@ import {
 } from "node:http";
 import { Agent as HttpsAgent, request as requestHttps } from "node:https";
 import { join } from "node:path";
+import type { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { getCACertificates } from "node:tls";
 
@@ -18,6 +19,12 @@ import {
   createOpenCodeProviderTrafficMeter,
   type OpenCodeProviderTrafficMeter,
 } from "./provider-traffic.js";
+import {
+  createOpenCodeResponseWatch,
+  type OpenCodeProviderResponseDiagnostic,
+  type OpenCodeResponsePolicy,
+  type OpenCodeResponseWatch,
+} from "./response-watch.js";
 import { attributeUnsupportedToolMedia } from "./tool-media-attribution.js";
 import { createUpstreamServedTap, type UpstreamServed } from "./upstream-served.js";
 
@@ -38,6 +45,19 @@ export interface OpenCodeProviderRoute {
   overrideOpenAiCompatible?: {
     name: string;
   };
+  /** OpenRouter host slugs this route never uses. */
+  ignoredHosts?: readonly string[];
+}
+
+/**
+ * Operator setting: comma-separated OpenRouter host slugs to leave out of
+ * routing. The reserved PAPERCLIP_RUNNER_ prefix keeps it out of the agent's
+ * task environment. Unset leaves OpenRouter's own routing unchanged.
+ */
+export const OPENROUTER_IGNORED_HOSTS_ENV = "PAPERCLIP_RUNNER_OPENROUTER_IGNORED_HOSTS";
+
+function openRouterIgnoredHosts(value: string | undefined): string[] {
+  return [...new Set((value ?? "").split(",").map((slug) => slug.trim()).filter((slug) => /^[a-z0-9][a-z0-9/-]*$/.test(slug)))];
 }
 
 export interface OpenCodeProviderProxy {
@@ -100,21 +120,32 @@ export function resolveOpenCodeProviderRoute(
 ): OpenCodeProviderRoute | null {
   if (!modelProvider) return null;
   if (modelProvider === "openrouter") {
-    if (providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL) {
+    const aiProxyBaseUrl =
+      providerEnvironment.PAPERCLIP_AI_PROXY_BASE_URL?.trim()
+      || providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL?.trim();
+    if (aiProxyBaseUrl) {
+      const aiProxyToken =
+        providerEnvironment.PAPERCLIP_AI_PROXY_TOKEN?.trim()
+          ? providerEnvironment.PAPERCLIP_AI_PROXY_TOKEN
+          : providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN
+            ?? providerEnvironment.PAPERCLIP_AI_PROXY_TOKEN
+            ?? "";
       return {
         protocol: "openai_compatible_gateway",
-        baseUrl: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL,
-        key: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN ?? "",
+        baseUrl: aiProxyBaseUrl,
+        key: aiProxyToken,
         localBasePath: "/v1",
         overrideOpenAiCompatible: { name: "OpenRouter" },
       };
     }
+    const ignoredHosts = openRouterIgnoredHosts(providerEnvironment[OPENROUTER_IGNORED_HOSTS_ENV]);
     return {
       protocol: "openai_compatible_gateway",
       baseUrl: "https://openrouter.ai/api/v1",
       key: providerEnvironment.OPENROUTER_API_KEY ?? "",
       localBasePath: "/v1",
       overrideOpenAiCompatible: { name: "OpenRouter" },
+      ...(ignoredHosts.length > 0 ? { ignoredHosts } : {}),
     };
   }
   if (modelProvider === "paperclip" && explicitEnvironment?.PAPERCLIP_AI_PROVIDER_URL) {
@@ -385,6 +416,10 @@ export async function startOpenCodeProviderProxy(
   environment: NodeJS.ProcessEnv,
   onServed?: (served: UpstreamServed | null) => void,
   secretValues: readonly string[] = [],
+  responses: {
+    policy?: Partial<OpenCodeResponsePolicy>;
+    onDiagnostic?: (diagnostic: OpenCodeProviderResponseDiagnostic) => void;
+  } = {},
 ): Promise<OpenCodeProviderProxy> {
   const normalizedBaseUrl = route.baseUrl.replace(/\/+$/, "");
   const baseOriginUrl = new URL(normalizedBaseUrl);
@@ -473,6 +508,12 @@ export async function startOpenCodeProviderProxy(
         response.writeHead(400).end();
         return;
       }
+      if (route.ignoredHosts?.length) {
+        const preferences = payload.provider && typeof payload.provider === "object" && !Array.isArray(payload.provider)
+          ? payload.provider : {};
+        payload.provider = { ...preferences, ignore: [...route.ignoredHosts] };
+        body = Buffer.from(JSON.stringify(payload), "utf8");
+      }
       // Keep OpenCode's unreadable-media notice attributed to the tool result
       // instead of a synthetic user message the model mistakes for the person.
       if (matched.rewriteUnsupportedToolMedia && attributeUnsupportedToolMedia(payload)) {
@@ -487,6 +528,7 @@ export async function startOpenCodeProviderProxy(
       const metered = traffic.startRequest(body.length);
       // A response OpenCode stops reading (for example, because it was killed) stays visible as interrupted.
       let responseCompleted = false;
+      let watch: OpenCodeResponseWatch | null = null;
       try {
         const upstream = await new Promise<IncomingMessage>((resolve, reject) => {
           const outgoing = (upstreamUrl.protocol === "https:" ? requestHttps : requestHttp)(
@@ -520,25 +562,39 @@ export async function startOpenCodeProviderProxy(
           if (typeof value === "string") headers[name] = value;
         }
         response.writeHead(status, headers);
-        if (onServed && status >= 200 && status < 300) {
-          await pipeline(
-            upstream,
-            metered.counter(),
-            createUpstreamServedTap({
-              contentType: headers["content-type"],
-              contentEncoding: headers["content-encoding"],
-              onServed: (value) => {
-                served = value;
-              },
-            }),
-            response,
-          );
-        } else {
-          await pipeline(upstream, metered.counter(), response);
+        const succeeded = status >= 200 && status < 300;
+        const stages: Transform[] = [metered.counter()];
+        if (onServed && succeeded) {
+          stages.push(createUpstreamServedTap({
+            contentType: headers["content-type"],
+            contentEncoding: headers["content-encoding"],
+            onServed: (value) => {
+              served = value;
+            },
+          }));
+        }
+        if (succeeded && matched.upstreamSuffix === "/chat/completions") {
+          watch = createOpenCodeResponseWatch({
+            contentType: headers["content-type"],
+            contentEncoding: headers["content-encoding"],
+            policy: responses.policy,
+            onDiagnostic: responses.onDiagnostic,
+          });
+          stages.push(watch.stream);
+          const { endedEarly } = watch;
+          response.once("finish", () => {
+            if (endedEarly()) upstream.destroy();
+          });
+        }
+        try {
+          await pipeline([upstream, ...stages, response]);
+        } catch (error) {
+          if (!watch?.endedEarly() || !response.writableFinished) throw error;
         }
         responseCompleted = true;
       } finally {
         metered.end(responseCompleted);
+        watch?.settle(responseCompleted);
         try {
           onServed?.(served);
         } catch {

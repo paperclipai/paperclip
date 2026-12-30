@@ -27,6 +27,7 @@ function databaseWithResults(...results: unknown[][]) {
     const rows = results.shift() ?? [];
     const query = {
       from: () => query,
+      innerJoin: () => query,
       leftJoin: (_table: unknown, condition: SQL) => {
         joinScopes.push(dialect.sqlToQuery(condition).params);
         return query;
@@ -143,7 +144,8 @@ describe("heartbeat run preparation module", () => {
       .toEqual([{ id: "comment-one", body: "selected wake" }]);
     expect(database.scopes[0]).toEqual(expect.arrayContaining(["company-one", "issue-one", "comment-one"]));
     expect(await readHeartbeatWakeComments(database.db, "company-one", "issue-one", [])).toEqual([]);
-    expect(database.select).toHaveBeenCalledOnce();
+    expect(database.scopes[1]).toEqual(expect.arrayContaining(["company-one", "comment-one"]));
+    expect(database.select).toHaveBeenCalledTimes(2);
   });
 
   it("settles independent binding checks before surfacing a failure or resolving values", async () => {

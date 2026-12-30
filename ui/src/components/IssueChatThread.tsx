@@ -8,6 +8,7 @@ import { WorkspaceBaseRefRecoveryNotice } from "./WorkspaceBaseRefRecoveryNotice
 import { DispositionRecoveryNotice, useDispositionRecoverySnapshot } from "./DispositionRecoveryNotice";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { TaskChatRunnerTurn } from "./task-chat/TaskChatRunnerTurn";
+import { DuetRunPickup } from "./DuetRunPickup";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
 import type { ComposerRunSettings } from "./task-chat/composer-run-settings";
 import { ComposerRunSettingsPicker } from "./task-chat/ComposerRunSettingsPicker";
@@ -289,6 +290,12 @@ import {
 } from "./CommentStructuredMeta";
 import { StandaloneSchemaBlockList } from "./SchemaBlockCard";
 import type { SchemaBlock } from "@paperclipai/shared";
+import type {
+  AcceptRoutineTemplateOfferInput,
+  DeclineRoutineTemplateOfferInput,
+  RecommendRoutineTemplateInteraction,
+} from "@paperclipai/shared";
+import type { RoutineTemplateOfferAcceptedSummary } from "./routines/RoutineTemplateOfferCard";
 import { resolveCommentAttribution } from "../lib/comment-attribution";
 import { safeExternalHttpUrl } from "../lib/safe-url";
 
@@ -351,6 +358,17 @@ interface IssueChatMessageContext {
   onSubmitInteractionDecision?: (
     interaction: RequestDecisionViewInteraction,
     decision: { value: unknown; summary: string },
+  ) => Promise<void> | void;
+  onAcceptRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body: AcceptRoutineTemplateOfferInput,
+  ) => Promise<RoutineTemplateOfferAcceptedSummary | void> | void;
+  onDeclineRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body?: DeclineRoutineTemplateOfferInput,
+  ) => Promise<void> | void;
+  onUndoDeclineRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
   ) => Promise<void> | void;
   onUploadImage?: (file: File) => Promise<string>;
   issueStatus?: string;
@@ -577,6 +595,12 @@ interface IssueChatThreadProps {
   /** Browser sessions are placed chronologically by the default task thread. */
   browsers?: import("@paperclipai/shared").TaskBrowser[];
   onOpenBrowser?: (browserId: string) => void;
+  /** Scheduled/completed task & chat timers interleaved chronologically in the thread. */
+  issueTimers?: import("@paperclipai/shared").IssueTimer[];
+  issueTimersBusy?: boolean;
+  issueTimerErrors?: Record<string, string>;
+  onCancelTimer?: (timerId: string) => void | Promise<unknown>;
+  onRescheduleTimer?: (timerId: string, fireAt: string) => void | Promise<unknown>;
   hasOlderComments?: boolean;
   comments: IssueChatComment[];
   interactions?: IssueThreadInteraction[];
@@ -718,8 +742,8 @@ interface IssueChatThreadProps {
     revision: string,
   ) => Promise<void>;
   onSteerQueuedComment?: (commentId: string, revision: string) => Promise<void>;
-  /** Delay before an eligible queued message is steered automatically; null keeps every message queued. */
-  queuedMessageAutoSteerDelayMs?: number | null;
+  /** Reports the queued message open in the editor, or null. */
+  onQueuedCommentEditingChange?: (commentId: string | null) => void;
   onDiscardQueuedComment?: (
     commentId: string,
     revision: string,
@@ -766,6 +790,17 @@ interface IssueChatThreadProps {
   onSubmitInteractionDecision?: (
     interaction: RequestDecisionViewInteraction,
     decision: { value: unknown; summary: string },
+  ) => Promise<void> | void;
+  onAcceptRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body: AcceptRoutineTemplateOfferInput,
+  ) => Promise<RoutineTemplateOfferAcceptedSummary | void> | void;
+  onDeclineRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body?: DeclineRoutineTemplateOfferInput,
+  ) => Promise<void> | void;
+  onUndoDeclineRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
   ) => Promise<void> | void;
   composerRef?: Ref<IssueChatComposerHandle>;
   /** Optional node rendered inline directly above the sticky composer dock (e.g. the monitor strip). */
@@ -2605,7 +2640,6 @@ function IssueChatAssistantMessage({
               </Badge>
             ) : null}
           </div>
-          {/* Canonical conference-room agent bubble (BoardChat.tsx:712). */}
           <div
             className={cn(
               "min-w-0 break-words px-3 py-2 text-sm overflow-x-auto overflow-y-visible [border-radius:14px_14px_14px_4px]",
@@ -3005,6 +3039,7 @@ function ExpiredRequestConfirmationActivity({
     agentMap,
     currentUserId,
     userLabelMap,
+    userProfileMap,
     onAcceptInteraction,
     onRejectInteraction,
     onCancelInteraction,
@@ -3107,6 +3142,7 @@ function ExpiredRequestConfirmationActivity({
             agentMap={agentMap}
             currentUserId={currentUserId}
             userLabelMap={userLabelMap}
+            userProfileMap={userProfileMap}
             onAcceptInteraction={onAcceptInteraction}
             onRejectInteraction={onRejectInteraction}
             onCancelInteraction={onCancelInteraction}
@@ -3731,12 +3767,16 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
     agentMap,
     currentUserId,
     userLabelMap,
+    userProfileMap,
     onAcceptInteraction,
     onRejectInteraction,
     onSubmitInteractionAnswers,
     onCancelInteraction,
     onSubmitInteractionVerdicts,
     onSubmitInteractionDecision,
+    onAcceptRoutineTemplateOffer,
+    onDeclineRoutineTemplateOffer,
+    onUndoDeclineRoutineTemplateOffer,
     onUploadImage,
     externalReferences,
   } = useContext(IssueChatCtx);
@@ -3800,12 +3840,16 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
             agentMap={agentMap}
             currentUserId={currentUserId}
             userLabelMap={userLabelMap}
+            userProfileMap={userProfileMap}
             onAcceptInteraction={onAcceptInteraction}
             onRejectInteraction={onRejectInteraction}
             onSubmitInteractionAnswers={onSubmitInteractionAnswers}
             onCancelInteraction={onCancelInteraction}
             onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
             onSubmitInteractionDecision={onSubmitInteractionDecision}
+            onAcceptRoutineTemplateOffer={onAcceptRoutineTemplateOffer}
+            onDeclineRoutineTemplateOffer={onDeclineRoutineTemplateOffer}
+            onUndoDeclineRoutineTemplateOffer={onUndoDeclineRoutineTemplateOffer}
             onUploadImage={onUploadImage}
             externalReferences={externalReferences}
           />
@@ -5902,6 +5946,9 @@ export function IssueChatThread({
   onCancelInteraction,
   onSubmitInteractionVerdicts,
   onSubmitInteractionDecision,
+  onAcceptRoutineTemplateOffer,
+  onDeclineRoutineTemplateOffer,
+  onUndoDeclineRoutineTemplateOffer,
   composerRef,
   composerAccessory,
   issueWorkMode,
@@ -5946,6 +5993,7 @@ export function IssueChatThread({
     if (activeRun && isLiveIssueRun(activeRun, issueStatus)) {
       deduped.set(activeRun.id, {
         id: activeRun.id,
+        execution: activeRun.execution,
         status: activeRun.status,
         invocationSource: activeRun.invocationSource,
         triggerDetail: activeRun.triggerDetail,
@@ -6583,6 +6631,15 @@ export function IssueChatThread({
   const stableOnSubmitInteractionDecision = useStableEvent(
     onSubmitInteractionDecision,
   );
+  const stableOnAcceptRoutineTemplateOffer = useStableEvent(
+    onAcceptRoutineTemplateOffer,
+  );
+  const stableOnDeclineRoutineTemplateOffer = useStableEvent(
+    onDeclineRoutineTemplateOffer,
+  );
+  const stableOnUndoDeclineRoutineTemplateOffer = useStableEvent(
+    onUndoDeclineRoutineTemplateOffer,
+  );
   const stableOnUploadImage = useStableEvent(imageUploadHandler);
 
   const chatCtx = useMemo<IssueChatMessageContext>(
@@ -6609,6 +6666,9 @@ export function IssueChatThread({
       onCancelInteraction: stableOnCancelInteraction,
       onSubmitInteractionVerdicts: stableOnSubmitInteractionVerdicts,
       onSubmitInteractionDecision: stableOnSubmitInteractionDecision,
+      onAcceptRoutineTemplateOffer: stableOnAcceptRoutineTemplateOffer,
+      onDeclineRoutineTemplateOffer: stableOnDeclineRoutineTemplateOffer,
+      onUndoDeclineRoutineTemplateOffer: stableOnUndoDeclineRoutineTemplateOffer,
       onUploadImage: stableOnUploadImage,
       issueStatus,
       issueAssigneeAgentId,
@@ -6726,6 +6786,7 @@ export function IssueChatThread({
                     />
                   ))
                 )}
+                {isRunning && <DuetRunPickup liveRuns={displayLiveRuns} agentMap={agentMap} />}
                 {!isRunning && !startupBlocked && issueAssigneeAgentId && (runnerPreparing || retryPreparing) ? (
                   <TaskChatRunnerTurn items={[]} status="queued" startedAtMs={null}
                     agent={agentMap?.get(issueAssigneeAgentId)}

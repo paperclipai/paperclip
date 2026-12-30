@@ -11,7 +11,7 @@ import {
 } from "@paperclipai/db";
 import { MICROSOFT_TEAMS_TOOLS } from "@paperclipai/shared";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import {
   conflict,
   forbidden,
@@ -607,7 +607,7 @@ export async function executeMicrosoftTeamsWrite(
             { code: "teams_upload_requires_personal_dm" },
           );
         }
-        const maxBytes = Math.min(MAX_ATTACHMENT_BYTES, 20 * 1024 * 1024);
+        const maxBytes = Math.min(MAX_BUFFERED_ATTACHMENT_BYTES, 20 * 1024 * 1024);
         const [attachment] = await db
           .select({ asset: assets })
           .from(issueAttachments)

@@ -151,12 +151,12 @@ function OwnedInlineEditor({
 
   const runInlineAutosave = useCallback((next: string) => {
     const restored = restoredBaseRef.current;
-    const readCurrent = readCurrentValueRef.current;
-    if (!restored || restored.draft.trim() !== next || !readCurrent) return runAutosave(next);
+    if (!restored || restored.draft.trim() !== next) return runAutosave(next);
     let alreadySaved = false;
     return runAutosave(next, {
       beforeSave: async () => {
-        const current = await readCurrent();
+        const readCurrent = readCurrentValueRef.current;
+        const current = readCurrent ? await readCurrent() : lastPropValueRef.current;
         alreadySaved = current.trim() === next;
         if (!alreadySaved && current !== restored.base) {
           throw new ApiError("This changed since you loaded it. Your draft is kept for review.", 409, {});
@@ -203,7 +203,7 @@ function OwnedInlineEditor({
 
   // An edit that never saved (reload, crash, outage) comes back. It saves on
   // its own only when the server value is still the one it was based on;
-  // otherwise it waits in the editor for the user.
+  // otherwise it waits in the editor for the user and shows the conflict.
   const restoredDraftRef = useRef<string | null>(null);
   useEffect(() => {
     if (!storageKey || restoredDraftRef.current === storageKey) return;
@@ -229,7 +229,7 @@ function OwnedInlineEditor({
     } else {
       setEditing(true);
     }
-    if (stored.base === value) void runInlineAutosave(stored.draft.trim());
+    void runInlineAutosave(stored.draft.trim());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storageKey]);
 

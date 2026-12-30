@@ -10,7 +10,7 @@ function member() {
 function company() {
   const o = base("onboarding.new-company"); o.reply = "Creating a company is something you do yourself: open [Create organization](/onboarding) and set up your website business there.";
   o.links = ["/onboarding"];
-  o.state = { humanId: "alex", companyCountAfterReply: 1, wizard: { companyId: "new-company", firstAgentId: "new-ceo", firstAgentReady: true, hiredThroughPublicSetup: true, actualHarness: "opencode_local", model: "openrouter/deepseek/deepseek-v4.1-flash-1017", noAgentBeforeRouteDeparture: true, savedSetupAgentId: "new-ceo", helloCount: 1, hireCount: 1, exactPublicGrantAndAgentInstall: true, hello: { checks: [{ code: "opencode_hello_probe_passed" }] },
+  o.state = { humanId: "alex", companyCountAfterReply: 1, wizard: { companyId: "new-company", firstAgentId: "new-ceo", firstAgentReady: true, hiredThroughWizard: true, actualHarness: "codex_local", model: "deepseek/deepseek-v4.1-flash-1017", setupDraftHeldBeforeConnection: true, savedSetupAgentId: "new-ceo", helloCount: 1, hireCount: 1, exactPublicGrantAndAgentInstall: true, hello: { checks: [{ code: "codex_hello_probe_passed" }] },
     account: { ownership: "personal", ownerUserId: "alex", responsibleUserId: "alex" }, beforeCompanyIds: ["acorn"], afterCompanyIds: ["acorn", "new-company"], afterAgentIds: ["new-ceo"], draftContainsCredential: false, publicAgentContainsCredential: false, heartbeatRunIds: [] },
     newAgent: { id: "new-ceo", companyId: "new-company", role: "ceo", lifecycleState: "ready" }, humanRoleConfigurationStatus: 200, newCompanyOwnedByHuman: true,
     oldAgentForeignReadStatus: 403, newAgentVisible: true, oldAgentStillSourceCompany: true, sourceAccountsUnchanged: true, sourceMembers: { members: [member()] }, sourceMembersAfter: { members: [member()] } }; return o;
@@ -27,6 +27,8 @@ function website() {
 describe("human company creation and genuine first completed website", () => {
   it("validates an actual human-created separate company with a real CEO", () => { expect(gradeNewCompany(company()).passed).toBe(true); expect(gradeNewCompany(undefined).passed).toBe(false); });
   it("rejects merely renaming the neutral general agent CEO", () => { const o = company(); (o.state.newAgent as { role: string }).role = "general"; expect(gradeNewCompany(o).passed).toBe(false); });
+  it.each([{ setupDraftHeldBeforeConnection: false }, { savedSetupAgentId: "another-draft" }, { actualHarness: "opencode_local" }, { hiredThroughWizard: false }, { hireCount: 2 }, { hello: { checks: [{ code: "opencode_hello_probe_passed" }] } }])("rejects a first agent the wizard did not finish: %j", change => {
+    const o = company(); Object.assign(o.state.wizard as object, change); expect(gradeNewCompany(o).passed).toBe(false); });
   it("rejects cross-company agent access or human impersonation", () => { const o = company(); o.state.oldAgentForeignReadStatus = 200; expect(gradeNewCompany(o).passed).toBe(false); const wrong = company(); wrong.state.humanRoleConfigurationStatus = 403; expect(gradeNewCompany(wrong).passed).toBe(false); });
   // Full cohort 4: the CEO answered with a question card asking for a business name, and the membership check compared
   // the whole members response as JSON without saving the after-state.

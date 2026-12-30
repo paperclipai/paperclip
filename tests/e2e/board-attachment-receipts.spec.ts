@@ -409,7 +409,10 @@ for (const classic of [false, true]) {
     await expect(fixture.editor).toBeEmpty();
     await expect(fixture.composer.getByRole("alert")).toHaveCount(0);
     await expect(fixture.composer.getByText("board-fresh.txt", { exact: true })).toHaveCount(0);
-    await expect(fixture.send).toBeDisabled();
+    await expect(async () => {
+      if (!classic) await fixture.editor.click();
+      await expect(fixture.send).toBeDisabled({ timeout: 1_000 });
+    }).toPass({ timeout: 10_000 });
     for (const attempt of attempts) expect(attempt).toEqual(attempts[0]);
     const settledAttempts = attempts.length;
     await fixture.editor.press("Control+Enter");

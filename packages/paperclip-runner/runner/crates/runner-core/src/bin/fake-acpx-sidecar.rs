@@ -414,6 +414,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if command == "session.goal.get" {
                 source_goal_revision += 1;
                 response["result"]["providerRevision"] = json!(source_goal_revision);
+                if let Some(delay_secs) = fault
+                    .strip_prefix("slow-goal=")
+                    .and_then(|value| value.parse::<u64>().ok())
+                {
+                    std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+                }
             }
             if command == "session.goal.get"
                 && matches!(fault.as_str(), "read-diagnostic" | "read-burst")
@@ -440,8 +446,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 next_sequence += 1;
             }
-            if command == "session.snapshot" && fault == "slow-snapshot" {
-                std::thread::sleep(std::time::Duration::from_secs(1));
+            if command == "session.snapshot"
+                && (fault == "slow-snapshot" || fault.starts_with("slow-snapshot="))
+            {
+                let delay_secs = fault
+                    .strip_prefix("slow-snapshot=")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(1);
+                std::thread::sleep(std::time::Duration::from_secs(delay_secs));
                 write_json(
                     &mut stdout,
                     &json!({"protocolVersion":GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
@@ -519,7 +531,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if command == "session.open" && fault == "slow-open" {
                 std::thread::sleep(std::time::Duration::from_secs(10));
             }
-            if command == "session.open" && fault == "reject-open" {
+            if (command == "session.open" && fault == "reject-open")
+                || (command == "session.close" && fault == "reject-close")
+            {
                 response = json!({"protocolVersion":GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,"id":id,"ok":false,
                     "error":{"code":"session_open_failed","message":"The replacement provider could not open.","retryable":false}});
             }
@@ -2005,7 +2019,8 @@ fn write_padded_event(output: &mut impl Write, sequence: u64, padding: usize) ->
 }
 
 fn write_json(output: &mut impl Write, value: &Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *output, value)?;
-    output.write_all(b"\n")?;
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    output.write_all(&line)?;
     output.flush()
 }

@@ -2,7 +2,7 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FolderListResult, RoutineListItem } from "@paperclipai/shared";
@@ -13,6 +13,7 @@ import { foldersApi } from "@/api/folders";
 import { agentsApi } from "@/api/agents";
 import { projectsApi } from "@/api/projects";
 import { accessApi } from "@/api/access";
+import { instanceSettingsApi } from "@/api/instanceSettings";
 import { mergeRoutineSearchRows, Routines } from "./Routines";
 
 vi.mock("@/lib/router", async () => {
@@ -20,6 +21,7 @@ vi.mock("@/lib/router", async () => {
   return {
     Link: router.Link,
     Navigate: router.Navigate,
+    useLocation: router.useLocation,
     useNavigate: router.useNavigate,
     useSearchParams: router.useSearchParams,
   };
@@ -53,7 +55,8 @@ vi.mock("@/hooks/useUpdateIssueMutation", () => ({
 }));
 
 vi.mock("@/components/routine-page/RoutineCreateDialog", () => ({
-  RoutineCreateDialog: () => null,
+  RoutineCreateDialog: ({ open, folderId }: { open: boolean; folderId: string | null }) =>
+    open ? <div data-testid="create-dialog">{folderId ?? "unfiled"}</div> : null,
 }));
 
 vi.mock("@/components/RoutineRunVariablesDialog", () => ({
@@ -87,6 +90,12 @@ vi.mock("@/api/agents", () => ({
 vi.mock("@/api/projects", () => ({
   projectsApi: {
     list: vi.fn(),
+  },
+}));
+
+vi.mock("@/api/instanceSettings", () => ({
+  instanceSettingsApi: {
+    getExperimental: vi.fn(),
   },
 }));
 
@@ -207,13 +216,27 @@ const mockRoutines: RoutineListItem[] = [
   },
 ];
 
-describe("Routines grouped table and collapsible folders sidebar", () => {
+const emptyFolder = { ...mockFolders.folders[0]!, id: "folder-empty", name: "Ideas", position: 2, itemCount: 0 };
+
+function LocationProbe() {
+  const location = useLocation();
+  return <output data-testid="location">{location.search}</output>;
+}
+
+describe("Routines list with folder sections", () => {
   let container: HTMLDivElement;
   let root: Root;
   let client: QueryClient;
+  const scrolledTo: string[] = [];
+  const originalScrollIntoView = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
 
   beforeEach(() => {
     localStorage.clear();
+    scrolledTo.length = 0;
+    HTMLElement.prototype.scrollIntoView = function scrollIntoView(this: HTMLElement) {
+      scrolledTo.push(this.dataset.routineGroup ?? "");
+    };
+    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({ enableInstallableRoutines: false } as never);
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -241,21 +264,43 @@ describe("Routines grouped table and collapsible folders sidebar", () => {
     });
     client.clear();
     container.remove();
+    if (originalScrollIntoView) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", originalScrollIntoView);
+    else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
     vi.clearAllMocks();
   });
 
-  async function renderPage(initialEntry = "/routines") {
+  async function renderPage(initialEntry = "/routines", ready: () => unknown = () => container.querySelector('[role="table"]')) {
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
           <MemoryRouter initialEntries={[initialEntry]}>
             <Routines />
+            <LocationProbe />
           </MemoryRouter>
         </QueryClientProvider>,
       );
     });
     await vi.waitFor(() => {
-      expect(container.querySelector('[role="table"]')).not.toBeNull();
+      expect(ready()).toBeTruthy();
+    });
+  }
+
+  const sectionLabels = () =>
+    Array.from(container.querySelectorAll("[data-routine-group]")).map((el) => el.getAttribute("aria-label"));
+  const section = (key: string) => container.querySelector<HTMLElement>(`[data-routine-group="${key}"]`)!;
+  const locationParams = () => new URLSearchParams(container.querySelector('[data-testid="location"]')!.textContent!);
+  const buttonNamed = (name: string, within: ParentNode = document) =>
+    Array.from(within.querySelectorAll<HTMLElement>("button, [role='menuitem']")).find(
+      (el) => el.getAttribute("aria-label") === name || el.textContent === name,
+    );
+  async function openMenu(trigger: HTMLElement) {
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+    });
+  }
+  async function click(element: HTMLElement) {
+    await act(async () => {
+      element.click();
     });
   }
 
@@ -273,10 +318,7 @@ describe("Routines grouped table and collapsible folders sidebar", () => {
     );
     expect(routineHeaders).toHaveLength(1);
 
-    const sectionLabels = Array.from(container.querySelectorAll("[data-routine-section-label]")).map(
-      (el) => el.textContent,
-    );
-    expect(sectionLabels).toEqual(["Engineering", "Operations", "Unfiled"]);
+    expect(sectionLabels()).toEqual(["Engineering", "Operations", "Unfiled"]);
 
     const gridRows = Array.from(container.querySelectorAll<HTMLElement>(".routine-table-grid"));
     expect(gridRows.length).toBe(4); // 1 header + 3 routines
@@ -290,45 +332,120 @@ describe("Routines grouped table and collapsible folders sidebar", () => {
     expect(tableEl.style.minWidth).toContain("var(--routine-title-min)");
 
     // Collapsing one folder group hides only its routine row
-    const engLabel = Array.from(tableEl.querySelectorAll("[data-routine-section-label]")).find(
-      (el) => el.textContent === "Engineering",
-    );
-    const engTrigger = engLabel?.closest("button");
-    expect(engTrigger).toBeTruthy();
-    await act(async () => {
-      engTrigger!.click();
-    });
+    await click(section("folder-eng").querySelector<HTMLElement>("button[aria-expanded]")!);
     expect(tableEl.textContent).not.toContain("Daily check");
     expect(tableEl.textContent).toContain("Unfiled cleanup");
   });
 
-  it("allows collapsing and re-expanding the folders sidebar and persists the preference", async () => {
+  it("shows empty folders until the list is filtered", async () => {
+    vi.mocked(foldersApi.list).mockResolvedValue({ ...mockFolders, folders: [...mockFolders.folders, emptyFolder] });
     await renderPage();
+    expect(sectionLabels()).toEqual(["Engineering", "Operations", "Ideas", "Unfiled"]);
+    expect(section("folder-empty").textContent).toContain("No routines");
 
-    expect(container.querySelector('nav[aria-label="routines folders"]')).not.toBeNull();
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await renderPage("/routines?agents=agent-1");
+    expect(sectionLabels()).toEqual(["Engineering", "Operations", "Unfiled"]);
+  });
 
-    const collapseButton = container.querySelector<HTMLButtonElement>('button[aria-label="Collapse folders"]');
-    expect(collapseButton).not.toBeNull();
+  it("omits headings when the company has no folders", async () => {
+    vi.mocked(foldersApi.list).mockResolvedValue({ ...mockFolders, folders: [], unfiledCount: 3 });
+    vi.mocked(routinesApi.list).mockResolvedValue(mockRoutines.map((routine) => ({ ...routine, folderId: null })));
+    await renderPage();
+    expect(sectionLabels()).toEqual([]);
+    expect(container.textContent).toContain("Daily check");
+    expect(buttonNamed("New folder")).toBeTruthy();
+  });
 
-    await act(async () => {
-      collapseButton!.click();
+  it("keeps folders reachable when there are no routines", async () => {
+    vi.mocked(routinesApi.list).mockResolvedValue([]);
+    await renderPage();
+    expect(sectionLabels()).toEqual(["Engineering", "Operations"]);
+    expect(buttonNamed("Folder actions for Engineering")).toBeTruthy();
+  });
+
+  it("offers the first folder when there are no routines or folders", async () => {
+    vi.mocked(routinesApi.list).mockResolvedValue([]);
+    vi.mocked(foldersApi.list).mockResolvedValue({ ...mockFolders, folders: [], unfiledCount: 0 });
+    await renderPage("/routines", () => container.textContent?.includes("No active routines."));
+    await vi.waitFor(() => expect(buttonNamed("New folder")).toBeTruthy());
+    await click(buttonNamed("New folder")!);
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+  });
+
+  it("lists a filed built-in routine in its folder", async () => {
+    vi.mocked(routinesApi.list).mockResolvedValue([
+      { ...mockRoutines[0]!, originKind: "built_in_agent_bundle" },
+      { ...mockRoutines[2]!, originKind: "built_in_agent_bundle" },
+    ]);
+    await renderPage();
+    expect(sectionLabels()).toEqual(["Engineering", "Operations", "Built-in routines"]);
+    expect(section("folder-eng").textContent).toContain("Daily check");
+    expect(section("__built_in_routines").textContent).toContain("Unfiled cleanup");
+  });
+
+  it("creates a routine in a folder and edits or deletes the folder from its heading", async () => {
+    await renderPage();
+    await openMenu(buttonNamed("Folder actions for Operations")!);
+    await click(buttonNamed("New routine here")!);
+    expect(container.querySelector('[data-testid="create-dialog"]')?.textContent).toBe("folder-ops");
+
+    await openMenu(buttonNamed("Folder actions for Operations")!);
+    await click(buttonNamed("Edit folder")!);
+    expect(document.querySelector<HTMLInputElement>("#folder-name")?.value).toBe("Operations");
+    vi.mocked(foldersApi.update).mockResolvedValue({ ...mockFolders.folders[1]!, name: "Operations" });
+    await click(buttonNamed("Save")!);
+    await vi.waitFor(() => {
+      expect(foldersApi.update).toHaveBeenCalledWith("company-1", "folder-ops", { name: "Operations", color: "emerald" });
+      expect(document.querySelector("#folder-name")).toBeNull();
     });
 
-    expect(container.querySelector('nav[aria-label="routines folders"]')).toBeNull();
-    const stored = JSON.parse(localStorage.getItem(routineViewStorageKey("company-1", "user-1")) ?? "{}");
-    expect(stored.folderRailCollapsed).toBe(true);
-
-    const showButton = container.querySelector<HTMLButtonElement>('button[aria-label="Show folders"]');
-    expect(showButton).not.toBeNull();
-    expect(showButton!.getAttribute("aria-expanded")).toBe("false");
-
-    await act(async () => {
-      showButton!.click();
+    await openMenu(buttonNamed("Folder actions for Operations")!);
+    await click(buttonNamed("Delete folder")!);
+    await click(buttonNamed("Delete folder", document.querySelector('[role="alertdialog"]')!)!);
+    await vi.waitFor(() => {
+      expect(foldersApi.delete).toHaveBeenCalledWith("company-1", "folder-ops");
     });
+  });
 
-    expect(container.querySelector('nav[aria-label="routines folders"]')).not.toBeNull();
-    const storedAfterExpand = JSON.parse(localStorage.getItem(routineViewStorageKey("company-1", "user-1")) ?? "{}");
-    expect(storedAfterExpand.folderRailCollapsed).toBe(false);
+  it("opens an old folder link at that folder's section", async () => {
+    localStorage.setItem(
+      routineViewStorageKey("company-1", "user-1"),
+      JSON.stringify({ ...defaultRoutineView, groupBy: "none", collapsedGroups: ["folder-ops"] }),
+    );
+    await renderPage("/routines?folder=folder-ops");
+    await vi.waitFor(() => {
+      expect(scrolledTo).toEqual(["folder-ops"]);
+    });
+    expect(section("folder-ops").textContent).toContain("Weekly production reliability review");
+    expect(sectionLabels()).toEqual(["Engineering", "Operations", "Unfiled"]);
+    expect(locationParams().get("folder")).toBeNull();
+  });
+
+  it("shows the full list for a link to a deleted folder", async () => {
+    await renderPage("/routines?folder=folder-gone");
+    await vi.waitFor(() => {
+      expect(locationParams().get("folder")).toBeNull();
+    });
+    expect(scrolledTo).toEqual([]);
+    expect(sectionLabels()).toEqual(["Engineering", "Operations", "Unfiled"]);
+  });
+
+  it("puts the directory link on the toolbar only when the directory is enabled", async () => {
+    await renderPage();
+    const toolbar = () => container.querySelector('[role="toolbar"]')!;
+    expect(toolbar().querySelector('a[href="/routines/directory"]')).toBeNull();
+
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    client.clear();
+    client.setQueryData(queryKeys.auth.session, { user: { id: "user-1" } });
+    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({ enableInstallableRoutines: true } as never);
+    await renderPage();
+    await vi.waitFor(() => {
+      expect(toolbar().querySelector('a[href="/routines/directory"]')).not.toBeNull();
+    });
   });
 
   it("requests view=list and preserves prefix invalidation on queryKeys.routines.list(companyId)", async () => {
@@ -416,8 +533,6 @@ describe("Routines grouped table and collapsible folders sidebar", () => {
       trackedRoutines,
       serverMatches,
       { ...defaultRoutineView, query: "weekly operations" },
-      mockFolders,
-      "all",
     );
 
     expect(result.sortedRoutines).toHaveLength(serverMatches.length);
