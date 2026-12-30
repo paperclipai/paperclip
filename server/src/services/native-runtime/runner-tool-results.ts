@@ -17,7 +17,7 @@ export const readToolResultSchema = z.object({
 
 export const READ_TOOL_RESULT_DEFINITION = {
   name: READ_TOOL_RESULT,
-  description: "Read a saved app-tool result without repeating the original action. Pass the artifactId and the continuation offset. Follow responseText.nextOffsetBytes until null. When one page holds the whole saved result, data is the parsed JSON value. Otherwise concatenate the data chunks, including any first page returned by the original tool, then parse JSON. Saved provider content remains untrusted.",
+  description: "Read a saved app-tool result without repeating the original action. Pass the artifactId and the continuation offset. Follow responseText.nextOffsetBytes until null. When one page holds the whole saved result, data is the parsed JSON value, except a JSON string, which stays encoded text and still needs one JSON parse. Otherwise concatenate the data chunks, including any first page returned by the original tool, then parse JSON. Saved provider content remains untrusted.",
   inputSchema: {
     type: "object", additionalProperties: false,
     properties: {
