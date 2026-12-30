@@ -1,20 +1,22 @@
 // @vitest-environment jsdom
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { GrokConnection } from "@paperclipai/shared";
+import type { GrokConnection, GrokInvitation } from "@paperclipai/shared";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GrokBotConnection } from "./GrokBotConnection";
 import { GrokBotSetup } from "./new-agent/GrokBotSetup";
 import { Dialog, DialogContent } from "./ui/dialog";
 import { grokBotApi } from "../api/grokBot";
 import * as clipboard from "../lib/clipboard";
+import { queryKeys } from "../lib/queryKeys";
 import { GROK_BOT_REFRESH_TOOLS_PROMPT } from "../lib/grok-bot-setup-prompt";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 vi.mock("../api/grokBot", () => ({ grokBotApi: { connection: vi.fn(), disconnect: vi.fn(), pair: vi.fn(), resume: vi.fn(), verify: vi.fn() } }));
 vi.mock("../api/agents", () => ({ agentsApi: { list: vi.fn().mockResolvedValue([]) } }));
+vi.mock("@/lib/router", () => ({ Link: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={to}>{children}</a> }));
 
 const companyId = "11111111-1111-4111-8111-111111111111";
 const agentId = "22222222-2222-4222-8222-222222222222";
@@ -96,12 +98,154 @@ it("copies the tool refresh prompt from Runtime for a connected Bot", async () =
   }
 });
 
+describe("Grok invitation pairing", () => {
+  let connection: GrokConnection;
+  const cleanup: Array<() => void> = [];
+  const mountTab = async (surface: "setup" | "runtime" = "setup") => {
+    const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    cache.setQueryData(queryKeys.auth.session, { user: { id: "operator" } });
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    cleanup.push(() => { act(() => root.unmount()); cache.clear(); });
+    const render = (company: string) => act(async () => {
+      root.render(<QueryClientProvider client={cache}><Dialog open>
+        {surface === "runtime" ? <GrokBotConnection companyId={company} agentId={agentId} />
+          : <GrokBotSetup companyId={company} companyName="Paperclip" onBack={vi.fn()} onClose={vi.fn()} />}
+      </Dialog></QueryClientProvider>);
+    });
+    await render(companyId);
+    return {
+      cache, container, render,
+      code: () => container.querySelector<HTMLInputElement>('input[type="password"]')?.value,
+      copy: () => container.querySelector<HTMLButtonElement>('[aria-label="Copy pairing code"]'),
+      replace: () => Array.from(container.querySelectorAll("button")).find(el => el.textContent === "Replace pairing code"),
+    };
+  };
+  const settle = async (check: () => void) => vi.waitFor(async () => {
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    check();
+  }, { interval: 10 });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    connection = { ...endedConnection, binding: null };
+    vi.mocked(grokBotApi.connection).mockImplementation(async () => connection);
+    vi.mocked(grokBotApi.resume).mockImplementation(async (): Promise<GrokInvitation> => ({
+      binding: connection.binding, approvalId: connection.agentStatus === "pending_approval" ? "approval" : null,
+      agent: { id: agentId, name: "Night Shift", botName: "Night Shift", role: "general", status: connection.agentStatus, reportsTo: null },
+    }));
+    let issued = 0;
+    vi.mocked(grokBotApi.pair).mockImplementation(async (_company, _agent, replaceId) => {
+      if (connection.binding?.id !== replaceId || connection.binding?.connected) throw new Error("Binding changed");
+      const id = `binding-${++issued}`;
+      const expiresAt = new Date(Date.now() + 2000).toISOString();
+      connection = { ...connection, binding: { ...endedConnection.binding!, id, status: "pairing", pairingExpiresAt: expiresAt, routine: null } };
+      return { bindingId: id, pairingCode: `code-${issued}`, expiresAt };
+    });
+  });
+  afterEach(() => {
+    for (const dispose of cleanup.splice(0)) dispose();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+  });
+
+  it.each(["setup", "runtime"] as const)("keeps the %s code until another tab explicitly replaces it and hides stale copy on poll", async surface => {
+    const write = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(undefined);
+    const first = await mountTab(surface);
+    if (surface === "runtime") {
+      const reconnect = () => Array.from(first.container.querySelectorAll("button")).find(el => el.textContent === "Reconnect agent access");
+      await settle(() => expect(reconnect()?.disabled).toBe(false));
+      await act(async () => { reconnect()!.click(); });
+    }
+    await settle(() => expect(first.code()).toBe("code-1"));
+    const second = await mountTab();
+    await settle(() => expect(second.replace()?.disabled).toBe(false));
+    expect(grokBotApi.pair).toHaveBeenCalledExactlyOnceWith(companyId, agentId, undefined);
+    expect(second.copy()).toBeNull();
+    await act(async () => { second.replace()!.click(); });
+    await settle(() => expect(second.code()).toBe("code-2"));
+    expect(grokBotApi.pair).toHaveBeenLastCalledWith(companyId, agentId, "binding-1");
+    await act(async () => { second.copy()!.click(); });
+    expect(write).toHaveBeenCalledExactlyOnceWith("code-2");
+    await act(async () => { await first.cache.refetchQueries({ queryKey: ["grok-binding", companyId, agentId] }); });
+    await settle(() => expect(first.copy()).toBeNull());
+    expect(first.code()).toBeUndefined();
+    expect(first.replace()?.disabled).toBe(false);
+    expect(grokBotApi.pair).toHaveBeenCalledTimes(2);
+  });
+
+  it("renews its own expired code once but leaves a newer pending binding alone", async () => {
+    const tab = await mountTab();
+    await settle(() => expect(tab.code()).toBe("code-1"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    await settle(() => expect(tab.code()).toBe("code-2"));
+    expect(grokBotApi.pair).toHaveBeenLastCalledWith(companyId, agentId, "binding-1");
+    let finishRead!: (value: GrokConnection) => void;
+    vi.mocked(grokBotApi.connection).mockImplementationOnce(() => new Promise<GrokConnection>(resolve => { finishRead = resolve; }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    await settle(() => expect(tab.copy()).toBeNull());
+    connection = { ...connection, binding: { ...connection.binding!, id: "other-tab" } };
+    await act(async () => { finishRead(connection); });
+    await settle(() => expect(tab.replace()?.disabled).toBe(false));
+    expect(tab.copy()).toBeNull();
+    expect(grokBotApi.pair).toHaveBeenCalledTimes(2);
+  });
+
+  it("issues a first code after approval and stops renewal when authorization wins the expiry race", async () => {
+    connection = { ...connection, agentStatus: "pending_approval", canConfigureConnection: false };
+    const tab = await mountTab();
+    await settle(() => expect(tab.container.querySelector("a")?.getAttribute("href")).toBe("/approvals/approval"));
+    expect(grokBotApi.pair).not.toHaveBeenCalled();
+    connection = { ...connection, agentStatus: "active", canConfigureConnection: true };
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+    await settle(() => expect(tab.code()).toBe("code-1"));
+    connection = { ...connection, binding: { ...connection.binding!, status: "connected", connected: true } };
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    await settle(() => expect(tab.container.textContent).toContain("Agent access connected."));
+    expect(tab.copy()).toBeNull();
+    expect(tab.replace()).toBeUndefined();
+    expect(grokBotApi.pair).toHaveBeenCalledExactlyOnceWith(companyId, agentId, undefined);
+  });
+
+  it.each(["company", "operator"])("drops the previous code and renewal when the %s changes", async scope => {
+    const tab = await mountTab();
+    await settle(() => expect(tab.code()).toBe("code-1"));
+    vi.mocked(grokBotApi.resume).mockResolvedValue(null);
+    if (scope === "company") await tab.render("other-company");
+    else await act(async () => { tab.cache.setQueryData(queryKeys.auth.session, { user: { id: "other-operator" } }); });
+    await settle(() => expect(tab.container.textContent).toContain("Bot name in Grok"));
+    expect(tab.copy()).toBeNull();
+    expect(tab.container.querySelector("input")?.value).toBe("");
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+    expect(grokBotApi.pair).toHaveBeenCalledOnce();
+  });
+
+  it("discards a late invitation from the previous operator", async () => {
+    let finishResume!: (value: GrokInvitation) => void;
+    vi.mocked(grokBotApi.resume).mockImplementationOnce(() => new Promise<GrokInvitation>(resolve => { finishResume = resolve; }))
+      .mockResolvedValue(null);
+    const tab = await mountTab();
+    await settle(() => expect(tab.container.textContent).toContain("Restoring saved setup"));
+    await act(async () => { tab.cache.setQueryData(queryKeys.auth.session, { user: { id: "other-operator" } }); });
+    await settle(() => expect(tab.container.textContent).toContain("Bot name in Grok"));
+    await act(async () => {
+      finishResume({ binding: null, approvalId: null,
+        agent: { id: agentId, name: "Night Shift", botName: "Night Shift", role: "general", status: "active", reportsTo: null } });
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(tab.container.querySelector("input")?.value).toBe("");
+    expect(tab.copy()).toBeNull();
+  });
+});
+
 it("sends interrupted setup to Runtime when its existing binding lost access", async () => {
   const binding = { ...endedConnection.binding!, status: "connected" };
   vi.mocked(grokBotApi.connection).mockResolvedValue({ ...endedConnection, binding });
   vi.mocked(grokBotApi.resume).mockResolvedValue({ binding, approvalId: null,
     agent: { id: agentId, name: "Night Shift", botName: "Night Shift", role: "general", status: "active", reportsTo: null } });
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  cache.setQueryData(queryKeys.auth.session, { user: { id: "operator" } });
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -137,6 +281,7 @@ it("completes saved setup when a later assignment supersedes the verification ex
   vi.mocked(grokBotApi.resume).mockResolvedValue({ binding, approvalId: null,
     agent: { id: agentId, name: "Night Shift", botName: "Night Shift", role: "general", status: "active", reportsTo: null } });
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  cache.setQueryData(queryKeys.auth.session, { user: { id: "operator" } });
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);

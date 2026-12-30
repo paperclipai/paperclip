@@ -25,6 +25,8 @@ export function GrokBotConnection({ companyId, agentId }: { companyId?: string; 
   const [webhookKey, setWebhookKey] = useState("");
   const [inspected, setInspected] = useState(false);
   const binding = state.data?.binding, routine = binding?.routine, exchange = routine?.lastExchange;
+  const pairingPending = binding?.status === "pairing" && !binding.connected;
+  const canPair = state.isSuccess && state.data.enabled && state.data.canConfigureConnection && state.data.agentStatus !== "pending_approval";
   const accessEnded = binding && !binding.connected && binding.status !== "pairing";
   const refresh = async () => {
     await cache.invalidateQueries({ queryKey: key });
@@ -77,14 +79,15 @@ export function GrokBotConnection({ companyId, agentId }: { companyId?: string; 
         <CopyText text={GROK_BOT_REFRESH_TOOLS_PROMPT} className={buttonVariants({ variant: "outline", size: "sm" })}>Copy tool refresh prompt</CopyText>
       </div>
     </> : accessEnded ? <p role="status">Agent access ended. Disconnect the old connection here, then reconnect agent access and verify the routine.</p> : <>
-      <Button disabled={busy || !state.data?.enabled || !state.data.canConfigureConnection} onClick={() => pair.mutate()}>Reconnect agent access</Button>
-      {pairing && state.data?.resourceUrl && <>
+      {pairingPending && <p>Replacing the pairing code invalidates the code in any other tab.</p>}
+      <Button disabled={busy || !canPair} onClick={() => pair.mutate()}>{pairingPending ? "Replace pairing code" : "Reconnect agent access"}</Button>
+      {canPair && pairingPending && pairing && pairing.bindingId === binding.id && state.data?.resourceUrl && <>
         <AgentSetupPrompt prompt={buildGrokAccessPrompt(state.data.resourceUrl, botName || "your Bot")} label="Copy connection instructions" title="Reconnect Grok Bot" description="Complete OAuth in the browser. Keep this code out of Bot chat." />
         <div className="space-y-2">
           <label htmlFor={pairingCodeId}>One-use pairing code</label>
           <div className="flex items-center gap-2">
             <Input id={pairingCodeId} type="password" autoComplete="off" readOnly value={pairing.pairingCode} onFocus={e => e.target.select()} />
-            <CopyText text={pairing.pairingCode} ariaLabel="Copy pairing code" className={buttonVariants({ variant: "outline", size: "sm" })}>Copy code</CopyText>
+            <CopyText key={pairing.bindingId} text={pairing.pairingCode} ariaLabel="Copy pairing code" className={buttonVariants({ variant: "outline", size: "sm" })}>Copy code</CopyText>
           </div>
           <p className="text-xs text-muted-foreground">Copy this code into Paperclip’s authorization page. Keep it out of Bot chat.</p>
         </div>
