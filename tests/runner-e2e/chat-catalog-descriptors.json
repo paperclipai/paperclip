@@ -4017,7 +4017,7 @@
       "chat-catalog-domains/identity-auth.ts",
       "chat-question-card-links.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.share-project.v3",
+    "oracleVersion": "paperclip.chat-catalog.share-project.v4",
     "coverageGaps": [],
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
@@ -5300,7 +5300,7 @@
       "chat-catalog-domains/identity-support.ts",
       "chat-scenarios/steering.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime-discard.v9",
+    "oracleVersion": "paperclip.chat-catalog.runtime-discard.v10",
     "coverageGaps": [],
     "expectedRunCount": 8,
     "minimumRunCount": 4,

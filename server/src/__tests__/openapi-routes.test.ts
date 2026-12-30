@@ -583,6 +583,32 @@ describe("openapi routes", () => {
     expect(spec.paths["/api/companies/{companyId}/members"].get.description).toContain("/<prefix>/company/settings/members");
   });
 
+  it("separates a queued message from its task, and names where archived companies and routine firings are found", () => {
+    const paths = (buildOpenApiSpec() as any).paths;
+    expect(paths["/api/issues/{id}/queued-comments"].get.description).toContain("not a separate task");
+    expect(paths["/api/issues/{id}/queued-comments"].get.description).toContain("only this queue shows that it still waits for delivery");
+    expect(paths["/api/issues/{id}/queued-comments/{commentId}"].delete.description).toContain("Do not cancel the task instead");
+    expect(paths["/api/issues/{id}/cancel"].post.description).toContain("/api/issues/{id}/queued-comments");
+    expect(paths["/api/companies/{companyId}/archive"].post.description).toContain("/<prefix>/companies");
+    expect(paths["/api/routines/{id}/runs"].get.description).toContain("not an agent run id");
+  });
+
+  it("tells agents which page to link for work they report or hand to a person", () => {
+    const spec = buildOpenApiSpec() as any;
+    for (const [path, method, page] of [
+      ["/api/projects/{id}/access-members", "get", "/<prefix>/projects/<projectId>/configuration"],
+      ["/api/projects/{id}/access-members", "post", "/<prefix>/projects/<projectId>/configuration"],
+      ["/api/projects/{id}/access-members/{memberId}", "delete", "/<prefix>/projects/<projectId>/configuration"],
+      ["/api/routines/{id}", "patch", "/<prefix>/routines/<routineId>"],
+      ["/api/companies/{companyId}/imports/apply", "post", "/<prefix>/agents/<agentId>"],
+      ["/api/agents/me/secrets", "get", "/<prefix>/company/settings/secrets"],
+    ] as const) {
+      expect(spec.paths[path][method].description, `${method} ${path}`).toContain(page);
+    }
+    expect(spec.paths["/api/routines/{id}"].patch.description).toContain("agents that report directly to them");
+    expect(spec.paths["/api/routines/{id}"].patch.description).toContain("Changing who runs a routine always needs that person to be allowed to assign tasks");
+  });
+
   it("documents owned conversation reads and exact revision access separately", () => {
     const spec = buildOpenApiSpec() as any;
     const boardSecurity = [{ BoardSessionAuth: [] }, { BoardApiKeyAuth: [] }];
