@@ -10,6 +10,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
+  isChatProviderEnabled,
   telegramTestMessageSchema,
   type TelegramTestMessageInput,
   type TelegramTestMessageResult,
@@ -51,10 +52,12 @@ export function telegramTestMessageService(
   ): Promise<TelegramTestMessageResult> => {
     const input = telegramTestMessageSchema.parse(rawInput);
     if (
-      !(await instanceSettingsService(db).getExperimental())
-        .enableChatConnectors
+      !isChatProviderEnabled(
+        "telegram",
+        await instanceSettingsService(db).getExperimental(),
+      )
     ) {
-      throw forbidden("Chat connectors are disabled");
+      throw forbidden("Telegram bot connector is disabled");
     }
 
     return options.withLock(endpointId, async (lease) => {
