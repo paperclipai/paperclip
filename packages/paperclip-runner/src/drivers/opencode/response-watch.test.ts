@@ -20,7 +20,6 @@ const DONE = "data: [DONE]\n\n";
 type Write = (text: string) => Promise<boolean>;
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
-/** Runs one provider response through the real proxy and returns what OpenCode receives. */
 async function forward(provider: (write: Write) => Promise<void>, policy: Partial<OpenCodeResponsePolicy> = {}) {
   let providerClosedEarly = false;
   const upstream = createHttpServer((request, response) => {

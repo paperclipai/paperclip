@@ -581,7 +581,6 @@ export async function startOpenCodeProviderProxy(
             onDiagnostic: responses.onDiagnostic,
           });
           stages.push(watch.stream);
-          // Once OpenCode has the whole ended response, stop the provider too.
           const { endedEarly } = watch;
           response.once("finish", () => {
             if (endedEarly()) upstream.destroy();

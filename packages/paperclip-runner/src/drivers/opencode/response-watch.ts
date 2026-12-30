@@ -1,32 +1,10 @@
 import { Transform, type TransformCallback } from "node:stream";
 
-/**
- * Watches one streamed chat-completions response on its way to OpenCode.
- *
- * OpenCode runs a tool call as soon as its arguments are complete JSON and then
- * ignores every further argument character for that call, but it does not start
- * the next step until the response ends. Some hosts keep generating after the
- * last complete call, up to the output limit, so the person waits minutes for
- * output that nothing reads. When every tool call is complete and nothing
- * OpenCode can use has arrived for a grace period, the watch ends the response
- * the way the provider would have. The calls already reached OpenCode and are
- * never sent again, so ending the response cannot repeat a tool.
- *
- * A response without a complete tool call, or with one still being written, is
- * never ended here, however long or repetitive it is.
- */
 export interface OpenCodeResponsePolicy {
-  /** Time without usable output, after every tool call is complete, before the response is ended. */
   trailingOutputGraceMs: number;
-  /** Age at which a response that is still streaming is reported once. */
   slowResponseMs: number;
 }
 
-/**
- * The grace also bounds the pause a host may take between two parallel calls.
- * A call that would have come later is not lost: the model asks again once it
- * has the first results.
- */
 export const DEFAULT_OPENCODE_RESPONSE_POLICY: OpenCodeResponsePolicy = {
   trailingOutputGraceMs: 15_000,
   slowResponseMs: 60_000,
@@ -36,29 +14,23 @@ export const PROVIDER_RESPONSE_DIAGNOSTIC_SCHEMA = "paperclip.opencode.provider-
 export const PROVIDER_RESPONSE_OUTCOMES = ["streaming", "completed", "interrupted", "trailing_output_ended"] as const;
 const FINISH_REASONS = ["stop", "length", "tool_calls", "content_filter", "error"] as const;
 
-/** Sizes, counts and timings of one response. Never any of its content. */
 export interface OpenCodeProviderResponseDiagnostic {
   schema: typeof PROVIDER_RESPONSE_DIAGNOSTIC_SCHEMA;
   outcome: (typeof PROVIDER_RESPONSE_OUTCOMES)[number];
   providerRequestId: string | null;
   elapsedMs: number;
-  /** Time since the last output OpenCode can use, or null before any. */
   usableIdleMs: number | null;
-  /** Time since the last data frame of any kind, or null before any. */
   frameIdleMs: number | null;
   frames: number;
-  /** Data frames that carried no output characters. */
   emptyFrames: number;
   keepAlives: number;
   reasoningChars: number;
   textChars: number;
   toolArgumentChars: number;
-  /** Argument characters after a call was complete, which OpenCode ignores. */
   ignoredArgumentChars: number;
   whitespaceChars: number;
   toolCalls: number;
   incompleteToolCalls: number;
-  /** How much of the latest output repeats at one fixed distance, 0 to 100. */
   tailRepeatPercent: number;
   finishReason: (typeof FINISH_REASONS)[number] | "other" | null;
   completionTokens: number | null;
@@ -78,7 +50,6 @@ function whitespaceCount(value: string): number {
   return value.length - value.replace(/\s+/g, "").length;
 }
 
-/** Collects one call's arguments and says when they are the complete JSON object OpenCode runs. */
 class ToolArguments {
   complete = false;
   #text = "";
@@ -108,13 +79,12 @@ class ToolArguments {
       this.#text = "";
       return;
     }
-    // Like OpenCode, look at the arguments only at the end of each delta.
     if (!closed || this.#depth !== 0 || this.#inString) return;
     try {
       JSON.parse(this.#text);
       this.complete = true;
       this.#text = "";
-    } catch { /* Not a complete call: OpenCode is still waiting too. */ }
+    } catch { }
   }
 }
 
@@ -132,9 +102,7 @@ function tailRepeatPercent(tail: string): number {
 
 export interface OpenCodeResponseWatch {
   stream: Transform;
-  /** True once the watch ended the response itself. */
   endedEarly(): boolean;
-  /** Stops the timers and reports a response worth looking at. */
   settle(completed: boolean): void;
 }
 
@@ -184,7 +152,7 @@ export function createOpenCodeResponseWatch(input: {
         incompleteToolCalls: incomplete(),
         tailRepeatPercent: tailRepeatPercent(tail),
       });
-    } catch { /* Reporting never affects the response. */ }
+    } catch { }
   };
 
   const slowTimer = watching ? setTimeout(() => report("streaming"), policy.slowResponseMs) : undefined;
@@ -254,7 +222,6 @@ export function createOpenCodeResponseWatch(input: {
     if (!line.startsWith("data:")) return;
     const data = line.slice(5).trim();
     if (!data) return;
-    // The provider is closing the response itself, or OpenCode must see its error.
     if (data === "[DONE]") return stopWatching();
     const frame = record(JSON.parse(data));
     if (frame.error !== undefined && frame.error !== null) return stopWatching();
@@ -285,8 +252,6 @@ export function createOpenCodeResponseWatch(input: {
     transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback) {
       if (ended) return callback();
       if (!watching) return callback(null, chunk);
-      // Forward whole lines at once and hold only an unfinished one, which
-      // OpenCode could not read yet, so the response can always end cleanly.
       const pending = held.length > 0 ? Buffer.concat([held, chunk]) : chunk;
       const boundary = pending.lastIndexOf(0x0a) + 1;
       held = pending.subarray(boundary);
@@ -319,7 +284,6 @@ export function createOpenCodeResponseWatch(input: {
       object: "chat.completion.chunk",
       choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
     })}\n\n`;
-    // The first line break closes an event whose blank line has not arrived.
     stream.push(`\n${finish}data: [DONE]\n\n`);
     stream.push(null);
   };

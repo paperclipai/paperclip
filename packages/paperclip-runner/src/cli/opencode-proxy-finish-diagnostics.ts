@@ -105,8 +105,6 @@ const PROVIDER_RESPONSE_FIELDS: Record<keyof OpenCodeProviderResponseDiagnostic,
   finishReason: entry => entry === null || (typeof entry === "string" && /^[a-z_]{1,16}$/.test(entry)),
   completionTokens: countOrNull,
 };
-// Response records carry only sizes, counts and timings. Reject anything else
-// so this channel cannot forward model output.
 function validProviderResponse(value: Record<string, unknown>): boolean {
   const keys = Object.keys(PROVIDER_RESPONSE_FIELDS) as (keyof OpenCodeProviderResponseDiagnostic)[];
   return Object.keys(value).length === keys.length

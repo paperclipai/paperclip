@@ -23,7 +23,6 @@ export async function collectTurnEvents(
 export type MockOpenCodeChatStep =
   | {
     kind: "tool_call"; id: string; name: string; arguments: Record<string, unknown>;
-    /** Keep streaming this after the complete call, for at most `forMs`, before finishing. */
     trailing?: { argumentsDelta: string; forMs: number; onClosedEarly: () => void };
   }
   | { kind: "text"; content: string | ((requestBody: string) => string) };
