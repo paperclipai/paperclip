@@ -2333,12 +2333,13 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const older = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
       idempotencyKey: "confirmation:first:older",
+      continuationPolicy: "none" as const,
       payload: { version: 1, prompt: "Approve the older draft?" },
     }, { agentId: firstAgentId });
-    await db.update(issues).set({ assigneeAgentId: firstAgentId }).where(eq(issues.id, issueId));
     const otherKind = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_checkbox_confirmation",
       idempotencyKey: "checkbox:first",
+      continuationPolicy: "none" as const,
       payload: {
         version: 1,
         prompt: "Select regions",
@@ -2348,11 +2349,13 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const otherAgent = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
       idempotencyKey: "confirmation:second",
+      continuationPolicy: "none" as const,
       payload: { version: 1, prompt: "Approve the second agent's draft?" },
     }, { agentId: secondAgentId });
     const replacement = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
       idempotencyKey: "confirmation:first:newer",
+      continuationPolicy: "none" as const,
       payload: { version: 1, prompt: "Approve the newer draft?" },
     }, { agentId: firstAgentId });
 
@@ -2471,6 +2474,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
 
     const question = (prompt: string) => ({
       kind: "ask_user_questions" as const,
+      continuationPolicy: "none" as const,
       payload: {
         version: 1 as const,
         questions: [{
@@ -2482,13 +2486,12 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       },
     });
 
-    await db.update(issues).set({ assigneeAgentId: probingAgentId }).where(eq(issues.id, issueId));
-    await db.update(issues).set({ assigneeAgentId: probingAgentId }).where(eq(issues.id, otherIssueId));
     const older = await interactionsSvc.create(
       { id: issueId, companyId }, question("Older question"), { agentId: probingAgentId },
     );
     const otherKind = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
+      continuationPolicy: "none" as const,
       payload: { version: 1, prompt: "Approve the draft?" },
     }, { agentId: probingAgentId });
     const otherAgentQuestion = await interactionsSvc.create(
