@@ -93,6 +93,7 @@ export type VerifiedProviderIdentity = {
   botExternalId?: string | null;
   botUsername?: string | null;
   botLabel?: string | null;
+  canReadAllGroupMessages?: boolean;
 };
 
 export type PreparedProviderInventory = {

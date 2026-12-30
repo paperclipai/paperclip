@@ -357,7 +357,7 @@ function startSimulatedRemoteRunnerd(
         return "continue";
       }
 
-      if (commandType === "session.open") {
+      if (commandType === "session.open" || (options.external && commandType === "run.attach")) {
         if (!options.external) {
           sourceSeq += 1;
           sendSecure(
@@ -2231,6 +2231,7 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
       turnId: "turn-ext-1",
       itemId: "item-ext-1",
     };
+    const commands: string[] = [];
     const driver = new RunnerdExternalDriver(
       {
         stateDirectory: root,
@@ -2299,7 +2300,7 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
             harness: "codex",
             commandDelayMs: 2,
             external: true,
-            onRemoteCommandRpc: async () => undefined,
+            onRemoteCommandRpc: async type => { commands.push(type); },
           }),
       },
       DOT_EXTERNAL_CODEC,
@@ -2312,6 +2313,7 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
         normalizedSessionId: identity.normalizedSessionId,
         workingDirectory: root,
       });
+      expect(commands).toEqual(["run.attach"]);
       const turnStartedAt = performance.now();
       await session.startTurn({ message: { role: "user", text: "Hello Dot" } });
       const turnStartElapsedMs = performance.now() - turnStartedAt;

@@ -1214,9 +1214,9 @@ export interface IssueComment {
   replyToCommentId?: string | null;
   reactions?: CommentReaction[];
   /**
-   * Server-resolved metadata for `/api/attachments/<id>/content` links inside
-   * `body` that the requesting actor is authorized to read (including
-   * attachments owned by handed-off or linked tasks).
+   * Server-resolved metadata for `/api/attachments/<id>/content` and
+   * `/api/assets/<id>/content` links inside `body` that the requesting actor
+   * is authorized to read (including cross-task and record attachments).
    */
   referencedAttachments?: IssueCommentReferencedAttachment[];
   conversationSessionGeneration?: number | null;

@@ -3441,7 +3441,15 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const inputSelectionVersionRef = useRef(0);
   const knownPendingKeysRef = useRef<Set<string>>(new Set());
   const lastInputUserCommentRef = useRef(latestUserComment);
+  const inputSelectionSignatureRef = useRef<string | null>(null);
   useEffect(() => {
+    const signature = JSON.stringify([
+      pendingComposerInputs.map((input) => input.key),
+      currentPendingInputs.map((input) => input.key),
+      latestUserComment?.id ?? null,
+    ]);
+    if (signature === inputSelectionSignatureRef.current) return;
+    inputSelectionSignatureRef.current = signature;
     const currentKeys = new Set(
       pendingComposerInputs.map((input) => input.key),
     );

@@ -89,6 +89,7 @@ export function DotConnectionChecks({ state }: { state: DotConnectionState }) {
 
 export type MuseConnectionState = {
   paired: boolean;
+  previousChecksReason?: "disconnected" | "connection_expired";
   waitingFor?: "authorization" | "client";
   receiverDetected: boolean;
   backgroundReplyVerified: boolean;
@@ -127,6 +128,9 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
     : !state.receiverDetected ? "Waiting for the first detector check. If setup has stopped, check the detector in Muse."
     : "Receiver detected. Waiting for Muse to reply to the background test.";
   return <section aria-label="Muse connection checks" className="space-y-4">
+    {state.previousChecksReason && <p className="text-sm font-medium">
+      {state.previousChecksReason === "disconnected" ? "Muse is disconnected." : "This Muse connection expired."} These checks show the last recorded setup results.
+    </p>}
     <ol className="space-y-4">
       {milestones.map(item => <li key={item.title} className="flex items-start gap-3">
         <span className={cn("flex size-6 shrink-0 items-center justify-center rounded-full", item.done ? "bg-accent text-foreground" : "text-muted-foreground")}>

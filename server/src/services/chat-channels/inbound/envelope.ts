@@ -7,6 +7,7 @@ import {
   stableExternalPrincipalId,
 } from "../message-lifecycle.js";
 import {
+  telegramMessageMentionedBot,
   telegramMessageSequence,
   telegramMessageSentAt,
 } from "../telegram/messages.js";
@@ -111,11 +112,18 @@ export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
       endpoint.provider === "microsoft-teams"
         ? teamsMessageMentionedBot(endpoint, trigger, message)
         : null;
-    const providerMentionedBot = slackMentionedBot ?? teamsMentionedBot;
+    const telegramMentionedBot =
+      endpoint.provider === "telegram"
+        ? telegramMessageMentionedBot(endpoint, trigger, message)
+        : null;
+    const providerMentionedBot =
+      slackMentionedBot ?? teamsMentionedBot ?? telegramMentionedBot;
     const effectiveTrigger: ChatSdkMessageCallbackEvent["trigger"] =
       providerMentionedBot === false && trigger === "mention"
         ? "unaddressed_message"
-        : trigger;
+        : telegramMentionedBot === true && trigger !== "direct_message"
+          ? "mention"
+          : trigger;
     const addressed =
       endpoint.provider === "imessage-photon" ||
       effectiveTrigger === "mention" ||

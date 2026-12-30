@@ -3387,3 +3387,4 @@ export {
 export { connectionGrantMemberSubjectTypeSchema } from "./validators/tool-access.js";
 
 export * from "./chat-coordination.js";
+export * from "./discord-tools.js";

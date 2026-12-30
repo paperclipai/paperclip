@@ -20,6 +20,7 @@ export const ATTENTION_NEUTRAL_LIVE_EVENT_TYPES: ReadonlySet<LiveEventType> = ne
 ]);
 
 const ATTENTION_NEUTRAL_ACTIVITY_ACTIONS: ReadonlySet<unknown> = new Set([
+  "asset.created",
   "tool_gateway.call_allowed",
   "tool_gateway.call_completed",
   "tool_gateway.discovery",

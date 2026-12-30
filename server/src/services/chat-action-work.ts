@@ -20,7 +20,7 @@ export function chatActionDeadline(kind: ScheduledChatAction) {
   if (kind === "failed_run_retry") return sql<number>`case
     when ${chatActions.status} = 'issued' then ${retry}
     when ${chatActions.status} = 'processing' then greatest(${updated} + ${FAILED_RUN_RETRY_STALE_MS}, ${retry}) end`;
-  if (kind === "slack_board_message" || kind === "teams_board_message") return sql<number>`case
+  if (kind === "slack_board_message" || kind === "teams_board_message" || kind === "telegram_board_message") return sql<number>`case
     when ${chatActions.status} = 'received' and ${chatEndpoints.status} not in ('paused', 'attention') then 0::numeric end`;
   if (kind === "slash_task_start") return sql<number>`case
     when ${chatActions.status} = 'queued' and (${chatEndpoints.id} is null or ${chatEndpoints.status} in ('verifying', 'active', 'archived')) then ${retry}
@@ -46,6 +46,7 @@ const SCHEDULED_CHAT_ACTION_KIND_SQL: Record<ScheduledChatAction, ReturnType<typ
   slack_session_sync: sql.raw("'slack_session_sync'"),
   slack_board_message: sql.raw("'slack_board_message'"),
   teams_board_message: sql.raw("'teams_board_message'"),
+  telegram_board_message: sql.raw("'telegram_board_message'"),
   slash_task_start: sql.raw("'slash_task_start'"),
   receipt_reaction: sql.raw("'receipt_reaction'"),
   slack_session_stop: sql.raw("'slack_session_stop'"),
@@ -55,7 +56,7 @@ function pendingChatAction(kind: ScheduledChatAction) {
   const kindLiteral = SCHEDULED_CHAT_ACTION_KIND_SQL[kind];
   const status = kind === "failed_run_retry"
     ? sql`${chatActions.status} in ('issued', 'processing')`
-    : kind === "slack_board_message" || kind === "teams_board_message"
+    : kind === "slack_board_message" || kind === "teams_board_message" || kind === "telegram_board_message"
       ? sql`${chatActions.status} = 'received'`
       : kind === "slash_task_start"
         ? sql`${chatActions.status} in ('queued', 'provider_confirmed', 'admitting', 'resolving', 'validating')`
@@ -80,6 +81,7 @@ export function dueChatAction(kind: ScheduledChatAction, now = Date.now()) {
 const CHAT_ACTION_DEADLINE_NEEDS_ENDPOINT = new Set<ScheduledChatAction>([
   "slack_board_message",
   "teams_board_message",
+  "telegram_board_message",
   "slash_task_start",
   "slack_session_sync",
 ]);
@@ -115,6 +117,7 @@ type ChatActionService = {
   processPendingSlackSessionSyncs(): Promise<unknown>;
   processPendingSlackBoardMessages(): Promise<unknown>;
   processPendingTeamsBoardMessages?(): Promise<unknown>;
+  processPendingTelegramBoardMessages?(): Promise<unknown>;
   processPendingSlackTaskStarts(): Promise<unknown>;
   processPendingReceiptReactions(): Promise<unknown>;
   processPendingSlackSessionStops(): Promise<unknown>;
@@ -146,15 +149,17 @@ export function registerChatActionWork(
     run: async () => {
       await service.processPendingSlackBoardMessages();
       await service.processPendingTeamsBoardMessages?.();
+      await service.processPendingTelegramBoardMessages?.();
     },
     next: async () => {
-      const [slackAt, teamsAt] = await Promise.all([
-        service.nextChatActionAt("slack_board_message"),
-        service.nextChatActionAt("teams_board_message"),
-      ]);
-      if (slackAt === null) return teamsAt;
-      if (teamsAt === null) return slackAt;
-      return Math.min(slackAt, teamsAt);
+      const dueTimes = (
+        await Promise.all([
+          service.nextChatActionAt("slack_board_message"),
+          service.nextChatActionAt("teams_board_message"),
+          service.nextChatActionAt("telegram_board_message"),
+        ])
+      ).filter((at): at is number => at !== null);
+      return dueTimes.length ? Math.min(...dueTimes) : null;
     },
   }, canRun));
   workers.push(registerChatQueueWork(coordinator, {

@@ -6106,7 +6106,7 @@ html[data-design-proposal] .design-navigation-group-label {
   z-index: var(--z-20);
   pointer-events: none;
 }
-.design-sidebar-scroll-frame[data-overflow-top="true"]::before {
+.design-sidebar-scroll-frame[data-overflow-top="true"]:not([data-unified="true"])::before {
   content: "";
   inset-block-start: 0;
   height: var(--task-list-edge-fade-width);

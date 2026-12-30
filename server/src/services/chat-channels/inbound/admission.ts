@@ -9,6 +9,7 @@ import {
 import { createTeamsDestinationAdmission } from "../microsoft-teams/destination-admission.js";
 import { isLeasedChatEndpoint } from "../runtime/receiver-policy.js";
 import { createTelegramDestinationAdmission } from "../telegram/destination-admission.js";
+import { telegramMessageMentionedBot } from "../telegram/messages.js";
 import { createPhotonDestinationAdmission } from "../imessage-photon/destination-admission.js";
 
 import { deliveryContentWasRedacted } from "./delivery-ledger.js";
@@ -188,7 +189,12 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         endpoint.provider === "microsoft-teams"
           ? teamsMessageMentionedBot(currentEndpoint, trigger, message)
           : null;
-      const providerMentionedBot = slackMentionedBot ?? teamsMentionedBot;
+      const telegramMentionedBot =
+        endpoint.provider === "telegram"
+          ? telegramMessageMentionedBot(currentEndpoint, trigger, message)
+          : null;
+      const providerMentionedBot =
+        slackMentionedBot ?? teamsMentionedBot ?? telegramMentionedBot;
       const mentionRequired =
         (endpoint.provider === "slack" &&
           !slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message)) ||
