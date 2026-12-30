@@ -801,19 +801,15 @@ discovery remains under its existing UUID-filtered authorized catalog. This
 identity correction does not release or rerun the exhausted SDK canary, change
 SDK/compiler/scanner behavior, or authorize the other five cases.
 
-The isolated `onboarding.new-company` native1017 candidate keeps its original
-source-company chat and ordinary human company creation. Only its credential
-setup runs in the existing standalone private child. It uses the real saved
-company's public `agents/new` route, same first-agent setup ID, personal
-OpenRouter account grant, exact local environment, native hello and public hire.
-No draft/localStorage write, legacy CLI fallback or source-company account
+The `onboarding.new-company` case keeps its original source-company chat and
+ordinary human company creation. Only its credential setup runs in the existing
+standalone private child. It finishes the onboarding wizard with the setup draft
+that the wizard saved, a personal OpenRouter account granted to that one agent,
+the exact local environment, one Codex hello and one hire. The person then makes
+that agent the CEO. No draft/localStorage write or source-company account
 substitution is allowed. Partial created connection IDs are retained privately
 for public cleanup before the new company is removed. Native probe usage stays
-unknown outside heartbeat accounting, never zero. This candidate includes only
-the focused local native-probe prerequisite from core PR18103; all candidate
-outcomes are separate from frozen39e qualification. Source acceptance is not
-permission to run the unused initial.
-
+unknown outside heartbeat accounting, never zero.
 
 The hiring journey retains `hire-user-message-checks.json` before grading each
 submitted message. Its private receipt contains comment IDs, exact byte counts,
