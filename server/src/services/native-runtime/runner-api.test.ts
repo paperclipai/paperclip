@@ -231,6 +231,29 @@ describe("runner API catalog", () => {
     expect(searchRunnerApi({ query: "for an the" }).results).toEqual([]);
   });
 
+  it("leads from a connection access summary to the call that runs an action as the other agent", () => {
+    const access = "GET /api/tool-connections/{connectionId}/test-agents/{agentId}/access";
+    const testCall = "POST /api/tool-connections/{connectionId}/test-calls";
+    expect(searchRunnerApi({ query: access }).results[0]?.description).toContain(testCall);
+    for (const query of [
+      "test connection as another agent",
+      "check whether an agent can read through a tool connection",
+    ]) expect(searchRunnerApi({ query, limit: 10 }).results.map(row => row.operationId), query).toContain(testCall);
+    expect(searchRunnerApi({ query: testCall }).results[0]?.description).toContain("agentId");
+  });
+
+  it("finds the one read that lists every decision waiting on a person", () => {
+    const feed = "GET /api/companies/{companyId}/attention";
+    for (const query of [
+      "decisions waiting on a person",
+      "pending approvals and questions for the user",
+      "pending interactions approvals inbox",
+    ]) expect(searchRunnerApi({ query }).results.map(row => row.operationId), query).toContain(feed);
+    expect(searchRunnerApi({ query: "list pending interactions for issue" }).results[0]?.operationId)
+      .toBe("GET /api/issues/{id}/interactions");
+    expect(searchRunnerApi({ query: feed }).results[0]?.description).toContain("list_approvals");
+  });
+
   it("ranks natural language, explains dedicated alternatives, and supports exact lookup", () => {
     expect(
       searchRunnerApi({ query: "create project" }).results.map(

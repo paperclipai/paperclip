@@ -34,6 +34,14 @@ export function isAssigneeChangedUnstartedRun(run: {
     && recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
 }
 
+export function chatCompletionReportSkipped(run: { status?: unknown; contextSnapshot?: unknown; resultJson?: unknown }) {
+  const context = object(run.contextSnapshot), reported = context?.chatCompletionAlreadyReported, pending = context?.chatCompletionDeliveryIds;
+  return run.status === "succeeded" && object(run.resultJson)?.chatCompletionAlreadyReported === true
+    && context?.wakeReason === "chat_task_completed" && context.wakeSource === "automation" && context.chatCompletionUpdates == null
+    && Array.isArray(pending) && pending.length === 0
+    && Array.isArray(reported) && reported.length > 0 && reported.every(id => typeof id === "string" && id.length > 0);
+}
+
 /** A terminal issue may make a queued wake obsolete before provider admission. */
 export function isTerminalUnstartedWake(
   run: Record<string, unknown>,

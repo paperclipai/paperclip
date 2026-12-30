@@ -356,16 +356,15 @@ export async function loadWarmAttemptWave1Sidecar(
                 SELECT 1
                 FROM ${issues} i
                 INNER JOIN ${executionWorkspaces} ew
-                  ON ew.id = i.execution_workspace_id
-                 AND ew.company_id = i.company_id
+                  ON ew.company_id = i.company_id
+                 AND (
+                   ew.id = i.execution_workspace_id
+                   OR (i.execution_workspace_id IS NULL AND ew.source_issue_id = i.id)
+                 )
                 WHERE i.id = ${params.issueId}::uuid
                   AND i.company_id = ${params.companyId}::uuid
-                  AND i.project_id IS NULL
-                  AND i.project_workspace_id IS NULL
                   AND i.workspace_pending_selection IS NULL
-                  AND ew.source_issue_id = i.id
-                  AND ew.project_id IS NULL
-                  AND ew.project_workspace_id IS NULL
+                  AND (ew.source_issue_id = i.id OR ew.source_issue_id IS NULL)
                   AND ew.status = 'active'
                   AND (ew.metadata -> 'taskDirectoryRetention') IS NULL
                   AND (ew.metadata -> 'reopenPending') IS NULL
