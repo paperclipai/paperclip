@@ -17,6 +17,7 @@
     "server/src/__tests__/chat-channels/discord-gateway-shutdown-lease.integration.test.ts": 1200,
     "server/src/__tests__/chat-channels/discord-interactions-and-cards.integration.test.ts": 15000,
     "server/src/__tests__/chat-channels/discord-modals-and-publications.integration.test.ts": 36248,
+    "server/src/__tests__/chat-channels/discord-runtime-and-board.integration.test.ts": 21000,
     "server/src/__tests__/chat-channels/discord-setup-and-commands.integration.test.ts": 72200,
     "server/src/__tests__/chat-channels/github-lifecycle-and-revocation.integration.test.ts": 17500,
     "server/src/__tests__/chat-channels/github-retry-and-recovery.integration.test.ts": 67500,

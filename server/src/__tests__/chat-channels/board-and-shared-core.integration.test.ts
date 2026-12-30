@@ -34,7 +34,7 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
   beforeAll(() => { db = h.db; });
   const gh = createGitHubHarness(h);
   const rf = createRetryFixtures(h, gh);
-  const { companyPrefixAttempts, freshCompanyPrefix, seedCompany, readChatDeliveriesByEndpointId, readChatDeliveriesById, readChatPublicationsByEndpointId, readChatPublicationsById, readChatConversationsById, readChatPublicationsByCommentId, readHeartbeatRunsByCompanyId, readAgentWakeupRequestsById, createService, retirePublicationFixture, chatWakeContext, qualifySetupRoundTrip, configuredSlackEndpoint, configuredTeamsEndpoint, configuredTelegramEndpoint, deliverMessage } = h;
+  const { companyPrefixAttempts, freshCompanyPrefix, seedCompany, readChatDeliveriesByEndpointId, readChatDeliveriesById, readChatPublicationsByEndpointId, readChatPublicationsById, readChatConversationsById, readChatPublicationsByCommentId, readHeartbeatRunsByCompanyId, readAgentWakeupRequestsById, createService, retirePublicationFixture, chatWakeContext, qualifySetupRoundTrip, configuredSlackEndpoint, configuredTeamsEndpoint, configuredTelegramEndpoint, deliverMessage, linkLifecycleFixtureActor } = h;
   const { configuredGitHubEndpoint } = gh;
   const { busyChatRetryHttpFixture, safeNativeProgressFixture, committedChatResponseRecoveryFixture, deferredChatQueueFixture } = rf;
 
@@ -1169,7 +1169,6 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
               : "U-SAFE-PROGRESS",
           );
           await context.service.test(context.endpoint.id);
-          let expectedBody = "";
           if (provider === "telegram") {
             const [principal] = await db
               .select()
@@ -1191,6 +1190,12 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
             const token = new URL(intent.confirmationUrl).searchParams.get("token");
             if (!token) throw new Error("Missing Telegram link token");
             await context.service.confirmIdentityLink(token, "owner-user", null);
+          } else if (provider === "discord") {
+            await linkLifecycleFixtureActor({
+              companyId: context.endpoint.companyId,
+              endpointId: context.endpoint.id,
+              externalId: "U-SAFE-PROGRESS",
+            });
           }
           context.providerRuntime.posts.length = 0;
           const marker = "\n```\nEND-OF-COMPLETE-DOCUMENT";
@@ -1208,10 +1213,12 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
             .replace(/[\r\n*_`<>\[\]()\\]/g, " ")
             .trim()
             .slice(0, 160);
-          expectedBody =
+          const expectedBody =
             provider === "telegram"
               ? `**${telegramAuthor} (via Paperclip)**\n\n${body}`
-              : body;
+              : provider === "discord"
+                ? `**Owner User (via Paperclip)**\n\n${body}`
+                : body;
           const publication = await context.service.publishBoardMessage(
             context.endpoint.id,
             context.conversation.id,

@@ -10,6 +10,7 @@ import { type CredentialMutationLeaseGuard } from "../../chat-credential-mutatio
 import { authorizeSlackBoardPublication } from "../../slack-board-authority.js";
 import { authorizeTeamsBoardPublication } from "../microsoft-teams/board-authority.js";
 import { authorizeTelegramBoardPublication } from "../telegram/board-authority.js";
+import { authorizeDiscordBoardPublication } from "../discord/board-authority.js";
 
 import { slackPublicationAllowed } from "../../connectors/slack-access.js";
 import { teamsPublicationAllowed } from "../../connectors/microsoft-teams-access.js";
@@ -246,6 +247,19 @@ export function createChatPublicationAuthorization(db: Db, options: PublicationA
       if (endpoint.provider === "telegram") {
         if (
           !(await authorizeTelegramBoardPublication(
+            tx,
+            endpoint,
+            conversation,
+            input.publication,
+            { endpointAlreadyLocked: true, skipDestinationReachCheck: true },
+          ))
+        ) {
+          return null;
+        }
+      }
+      if (endpoint.provider === "discord") {
+        if (
+          !(await authorizeDiscordBoardPublication(
             tx,
             endpoint,
             conversation,

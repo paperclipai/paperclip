@@ -835,7 +835,7 @@ function installDiscordNativeCommands(
       channel?.id === interaction.channelId &&
       (!thread || snowflake(channel?.parentId)) &&
       option?.type === 1 &&
-      ["status", "new", "close"].includes(option.name) &&
+      ["status", "new", "close", "stop"].includes(option.name) &&
       option.value === undefined &&
       (option.options === undefined ||
         (Array.isArray(option.options) && option.options.length === 0));
