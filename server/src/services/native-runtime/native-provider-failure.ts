@@ -420,6 +420,8 @@ function buildAcpxStalledToolClassification(
 }
 
 export const ACPX_TOOL_CALL_RETIRED_ERROR_CODE = "provider_tool_call_retired";
+/** Runnerd's own code for an ACPX turn it failed after a sidecar command was rejected. */
+const ACPX_PROVIDER_TRANSPORT_FAILED_CODE = "acpx_provider_transport_failed";
 export const ACPX_TOOL_CALL_RETIRED_FALLBACK_MESSAGE =
   "A pending tool call was retired after turn completion.";
 const ACPX_TOOL_CALL_RETIRED_MESSAGE_PATTERN =
@@ -560,10 +562,15 @@ export function createNativeProviderFailureObservation(
         }
         if (provider.kind === "acpx") {
           const payload = record(event.payload);
-          // A retired tool call failure is only valid when runner synthesized the failure event
-          // (providerTerminalObserved === false). An error object from a provider-observed terminal
-          // cannot authenticate command rejection or retired tool classification.
-          const isRunnerSynthesized = payload.providerTerminalObserved === false;
+          // A retired tool call failure is only valid when runner synthesized the failure event.
+          // An error object from a provider-observed terminal cannot authenticate command
+          // rejection or retired tool classification. Runnerd marks its own failure with
+          // providerTerminalObserved === false, but the Codex notification facade that carries
+          // runnerd ACPX events forwards only { status, error }. Its runner-owned transport code
+          // survives that facade; ACPX provider terminals never carry it.
+          const isRunnerSynthesized = payload.providerTerminalObserved === false ||
+            (payload.providerTerminalObserved === undefined &&
+              errorRecord.code === ACPX_PROVIDER_TRANSPORT_FAILED_CODE && errorRecord.recoverable === false);
           if (isRunnerSynthesized) {
             const sidecarRejection = record(errorRecord.sidecarRejection ?? payload.sidecarRejection);
             const commandRejection = record(errorRecord.commandRejection ?? payload.commandRejection);
