@@ -197,6 +197,8 @@ import {
   resolveCacheAdjustedCostUsd,
   resolveLedgerCostStatus,
   createHeartbeatRunState,
+  isCanonicalSessionIdForAdapter,
+  requiresCanonicalSessionIds,
 } from "./heartbeat/run-state.js";
 export {
   summarizeHeartbeatRunContextSnapshot,
@@ -647,7 +649,11 @@ import {
 
 import { resolveAndRetainRunTrustPreset } from "./run-trust-preset.js";
 
-import { effectiveProjectWorkspacePolicy, sourcelessProjectWorkspacePolicy } from "./project-workspace-provider.js";
+import {
+  effectiveProjectWorkspacePolicy,
+  resolveProjectWorkspaceProvider,
+  sourcelessProjectWorkspacePolicy,
+} from "./project-workspace-provider.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 import { computeTaskDrain, applyTaskDrain, startTaskDrain, stopTaskDrain, readTaskDrain, subscribeTaskDrainChanges,
@@ -2896,6 +2902,9 @@ export function heartbeatService(
         if (wave2?.projectContextLoaded && wave2.projectContextValue?.id === projectId) {
           return wave2.projectContextValue;
         }
+        if (wave2?.workspaceProjectContextValue?.id === projectId) {
+          return wave2.workspaceProjectContextValue;
+        }
         return timePreparation("project_context", () => retryIdempotentDatabaseOperation(() => db
             .select({
               id: projects.id,
@@ -3280,14 +3289,24 @@ export function heartbeatService(
           const [parsedProjectExecutionWorkspacePolicy, retainedTrust] = await Promise.all([
             workspacePolicyContext?.hasWorkspace
               ? parsedRawWorkspacePolicy?.storageProviderPluginId !== undefined
-                ? retryIdempotentDatabaseOperation(() =>
-                    effectiveProjectWorkspacePolicy(
-                      db,
-                      agent.companyId,
-                      workspacePolicyContext.executionWorkspacePolicy,
-                      workspacePolicyContext.hasGitSource,
-                    ),
-                  )
+                ? wave2?.projectWorkspaceProviders !== undefined
+                  ? Promise.resolve().then(() => {
+                      const cfg = resolveProjectWorkspaceProvider(
+                        workspacePolicyContext.executionWorkspacePolicy,
+                        wave2.projectWorkspaceProviders!,
+                        workspacePolicyContext.hasGitSource,
+                      );
+                      if (cfg.error) throw conflict(cfg.error);
+                      return cfg.effectivePolicy;
+                    })
+                  : retryIdempotentDatabaseOperation(() =>
+                      effectiveProjectWorkspacePolicy(
+                        db,
+                        agent.companyId,
+                        workspacePolicyContext.executionWorkspacePolicy,
+                        workspacePolicyContext.hasGitSource,
+                      ),
+                    )
                 : Promise.resolve(parsedRawWorkspacePolicy)
               : Promise.resolve(sourcelessProjectWorkspacePolicy(workspacePolicyContext?.executionWorkspacePolicy)),
             timePreparation("trust_preset", () =>
@@ -3432,6 +3451,7 @@ export function heartbeatService(
         resumingAdmittedRun: !!runOptions.nativeLeaseOwner,
         conversation: isConversation(conversationIdentity),
         sshAuthentication,
+        preloadedHasLimitEvidence: wave1?.sidecar.hasProviderLimitEvidence,
       })) return;
       if (agent.adapterType === "paperclip_runner" && sshAuthentication) {
         config = { ...config, homeMode: sshAuthentication === "host" ? "preconfigured" : "isolated" };
@@ -3886,12 +3906,52 @@ export function heartbeatService(
           },
         );
       };
+      const earlyCompactionRuntimeFallback =
+        taskKey || preparedSession.resetTaskSession
+          ? null
+          : isCanonicalSessionIdForAdapter(agent.adapterType, runtime.sessionId)
+            ? runtime.sessionId
+            : null;
+      const earlyCompactionDisplayId = truncateDisplayId(
+        explicitResumeSessionDisplayId ??
+          preparedSession.taskSessionForRun?.sessionDisplayId ??
+          (sessionCodec.getDisplayId
+            ? sessionCodec.getDisplayId(preparedSession.previousSessionParams)
+            : null) ??
+          readNonEmptyString(preparedSession.previousSessionParams?.sessionId) ??
+          earlyCompactionRuntimeFallback,
+      );
+      const earlyCompactionSessionId =
+        (requiresCanonicalSessionIds(agent.adapterType)
+          ? truncateDisplayId(
+              readNonEmptyString(preparedSession.previousSessionParams?.sessionId) ??
+                (isCanonicalSessionIdForAdapter(agent.adapterType, earlyCompactionDisplayId)
+                  ? earlyCompactionDisplayId
+                  : null) ??
+                earlyCompactionRuntimeFallback,
+            )
+          : earlyCompactionDisplayId) ??
+        readNonEmptyString(preparedSession.previousSessionParams?.sessionId) ??
+        earlyCompactionRuntimeFallback;
+      const earlyCompactionBody = continuationSummary?.body ?? null;
+      const prestartedCompactionPromise = earlyCompactionSessionId
+        ? evaluateSessionCompaction({
+            agent,
+            sessionId: earlyCompactionSessionId,
+            issueId,
+            continuationSummaryBody: earlyCompactionBody,
+          })
+        : null;
+      prestartedCompactionPromise?.catch(() => {});
       let preparedWorkspace;
       try {
         executionControl.controller.signal.throwIfAborted();
         preparedWorkspace = await prepareWorkspace();
       } catch (error) {
-        if (!(error instanceof RetryWorkspaceRefused) || !freshRetryFallback) throw error;
+        if (!(error instanceof RetryWorkspaceRefused) || !freshRetryFallback) {
+          await prestartedCompactionPromise?.catch(() => {});
+          throw error;
+        }
         retryWorkspaceCandidate = undefined;
         freshWorkspace = freshRetryFallback;
         ({ requestedExecutionWorkspaceMode, issueRef } = workspaceInputs());
@@ -4388,7 +4448,14 @@ export function heartbeatService(
           latestWorkspaceConfigMetadata, workspaceConfigFreshness, reusedExecutionWorkspace, resolvedWorkspaceReusePolicy,
           persistedExecutionWorkspace, runtimeWorkspaceWarnings, requestedShouldReuseExisting, workspaceReuseRequest,
         },
-        evaluateSessionCompaction,
+        evaluateSessionCompaction: (req) =>
+          prestartedCompactionPromise &&
+          req.agent.id === agent.id &&
+          req.sessionId === earlyCompactionSessionId &&
+          req.issueId === issueId &&
+          (req.continuationSummaryBody ?? null) === earlyCompactionBody
+            ? prestartedCompactionPromise
+            : evaluateSessionCompaction(req),
       });
       setRunStartupSessionResumed(
         run.id,
@@ -4780,7 +4847,14 @@ export function heartbeatService(
         const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onAdapterEventBatch } =
           settledRunStartOutput!;
         if (!runtimeSelection.selected) return;
-        const { nativeExecution, nativeRunnerInstanceId, brandNewNativeSession, getNativeFreshSessionHandoff } = runtimeSelection;
+        const {
+          nativeExecution,
+          nativeRunnerInstanceId,
+          brandNewNativeSession,
+          getNativeFreshSessionHandoff,
+          pluginTaskDescription: selectedPluginTaskDescription,
+          toolRefreshOnResume: selectedToolRefreshOnResume,
+        } = runtimeSelection;
         if (
           nativeExecution &&
           usesLiveApps(nativeExecution) &&
@@ -4791,6 +4865,14 @@ export function heartbeatService(
           prefetchLiveAppsForRun(run.id, db, nativeExecution);
         }
         nativeWorkspaceSync = runtimeSelection.nativeWorkspaceSync;
+        const knownZeroWakeAndIssueAttachments = Boolean(
+          wave1 &&
+            issueId &&
+            issueId === wave1.hintedIssueId &&
+            wave1.sidecar.wakeAttachments.length === 0 &&
+            wave1.sidecar.hasIssueLevelAttachments === false &&
+            !Array.isArray(parseObject(context.paperclipWake).attachments),
+        );
         const execution = await measureRunPhase("execution.runtime", () => executeHeartbeatRuntime(db, {
           run, agent, options,
           task: {
@@ -4806,11 +4888,12 @@ export function heartbeatService(
             nativeExecution,
             nativeRunnerInstanceId,
             brandNewNativeSession,
+            knownZeroWakeAndIssueAttachments,
             adapter,
             runtimeForAdapter,
             getNativeFreshSessionHandoff,
-            pluginTaskDescription: runtimeSelection.pluginTaskDescription,
-            toolRefreshOnResume: runtimeSelection.toolRefreshOnResume,
+            pluginTaskDescription: selectedPluginTaskDescription,
+            toolRefreshOnResume: selectedToolRefreshOnResume,
             getFreshSessionHandoff,
             runOptions,
           },

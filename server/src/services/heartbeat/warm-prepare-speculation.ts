@@ -99,7 +99,7 @@ export function startEarlyWarmAiAndAccessPrefetch<TAccessProof>(
 ): EarlyWarmAiAndAccessPrefetch<TAccessProof> | null {
   const { earlyFingerprintPrefetch, issueContext, candidateEnvironment } = params;
   if (
-    !earlyFingerprintPrefetch?.peekedResolvedConfig ||
+    !earlyFingerprintPrefetch ||
     !issueContext ||
     issueContext.workMode === "skill_test" ||
     issueContext.originKind === "routine_execution" ||
@@ -114,12 +114,40 @@ export function startEarlyWarmAiAndAccessPrefetch<TAccessProof>(
   );
   const isAcceptedPlanWake =
     !isConversationIssue &&
-    (typeof params.contextSnapshot.workspaceRefreshReason === "string" &&
-      params.contextSnapshot.workspaceRefreshReason.trim() === "accepted_plan_confirmation" ||
+    ((typeof params.contextSnapshot.workspaceRefreshReason === "string" &&
+      params.contextSnapshot.workspaceRefreshReason.trim() === "accepted_plan_confirmation") ||
       (issueContext.workMode === "planning" &&
         params.contextSnapshot.interactionKind === "request_confirmation" &&
         params.contextSnapshot.interactionStatus === "accepted"));
-  if (isAcceptedPlanWake) return null;
+  const storedVersions = parseObject(params.contextSnapshot.skillVersions);
+  const hasStoredVersions = Object.prototype.hasOwnProperty.call(
+    params.contextSnapshot,
+    "skillVersions",
+  );
+  const storedVersionsInvalid =
+    hasStoredVersions &&
+    (!params.contextSnapshot.skillVersions ||
+      typeof params.contextSnapshot.skillVersions !== "object" ||
+      Array.isArray(params.contextSnapshot.skillVersions) ||
+      Object.values(storedVersions).some(
+        (value) =>
+          typeof value !== "string" ||
+          !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value),
+      ));
+  const warmCacheIneligible =
+    !earlyFingerprintPrefetch.peekedResolvedConfig ||
+    params.contextSnapshot.workspaceSelectionChanged === true ||
+    getWarmTurnPrepareCacheIneligibilityReason({
+      issueId: earlyFingerprintPrefetch.key.issueId,
+      context: params.contextSnapshot,
+      hasStoredSkillVersions: hasStoredVersions,
+      storedSkillVersionsInvalid: storedVersionsInvalid,
+      agentStatus: params.agent.status,
+      pinnedSkillTest: null,
+      adoptingLiveRunner: params.adoptingLiveRunner,
+      acceptedPlanContinuationWake: isAcceptedPlanWake,
+      usesCloudTrialInference: false,
+    }) !== null;
 
   let disposed = false;
   let aiOwnershipAdopted = false;
@@ -153,7 +181,7 @@ export function startEarlyWarmAiAndAccessPrefetch<TAccessProof>(
       : null;
 
   const adapterCfg = parseObject(params.agent.adapterConfig);
-  const rawAiConn = params.agent.runtimeConfig?.aiConnection;
+  const rawAiConn = !warmCacheIneligible ? params.agent.runtimeConfig?.aiConnection : undefined;
   const parsedBinding =
     rawAiConn && adapterCfg.homeMode !== "preconfigured" && candidateEnvironment?.driver !== "ssh"
       ? aiRuntimeConnectionBindingSchema.safeParse(rawAiConn)
@@ -162,6 +190,9 @@ export function startEarlyWarmAiAndAccessPrefetch<TAccessProof>(
     parsedBinding?.success && parsedBinding.data.mode !== "router"
       ? parsedBinding.data
       : null;
+  if (!envAccessSettledPromise && !earlyBinding) {
+    return null;
+  }
   const earlyBindingKey = earlyBinding ? JSON.stringify(earlyBinding) : "";
   const earlyIsRemoteTarget = Boolean(
     candidateEnvironment
@@ -171,7 +202,7 @@ export function startEarlyWarmAiAndAccessPrefetch<TAccessProof>(
           params.selectedEnvironmentId !== params.localEnvironmentId,
   );
   const earlyEntryVersion = earlyFingerprintPrefetch.entryVersion;
-  const peekedResolvedConfig = earlyFingerprintPrefetch.peekedResolvedConfig;
+  const peekedResolvedConfig = earlyFingerprintPrefetch.peekedResolvedConfig ?? {};
 
   type EarlyAiOutcome =
     | { kind: "skipped" }

@@ -2518,20 +2518,6 @@ export function environmentService(db: Db) {
               AND date_trunc('milliseconds', p.updated_at) = date_trunc('milliseconds', ${input.expectedPluginUpdatedAtIso}::timestamptz)
           )`
         : sql`true`;
-      const runOwnedSql = sql`EXISTS (
-        SELECT 1 FROM ${heartbeatRuns} hr
-        WHERE hr.id = ${input.heartbeatRunId}::uuid
-          AND hr.company_id = ${input.companyId}::uuid
-          AND hr.status = 'running'
-          AND (
-            hr.runtime_mode = 'native'
-            OR hr.controller_boot_id IS NULL
-            OR (
-              hr.controller_boot_id = ${legacyControllerBootId}::uuid
-              AND hr.controller_lease_expires_at > clock_timestamp()
-            )
-          )
-      )`;
       return withSingleStatementDatabaseWork(
         db,
         async (workConnection, { statementFenceToken, getCommitNotifications }) => {
@@ -2545,15 +2531,32 @@ export function environmentService(db: Db) {
             WITH statement_fence AS MATERIALIZED (
               SELECT pg_advisory_xact_lock(hashtextextended(${statementFenceToken}, 0)) AS fenced
             ),
+            run_lock AS MATERIALIZED (
+              SELECT hr.id
+              FROM ${heartbeatRuns} hr
+              WHERE EXISTS (SELECT 1 FROM statement_fence)
+                AND hr.id = ${input.heartbeatRunId}::uuid
+                AND hr.company_id = ${input.companyId}::uuid
+                AND hr.status = 'running'
+                AND (hr.result_json -> 'startupCancellation') IS NULL
+                AND (
+                  hr.runtime_mode = 'native'
+                  OR hr.controller_boot_id IS NULL
+                  OR (
+                    hr.controller_boot_id = ${legacyControllerBootId}::uuid
+                    AND hr.controller_lease_expires_at > clock_timestamp()
+                  )
+                )
+              FOR NO KEY UPDATE
+            ),
             env_guard AS (
               ${
                 input.assertCompanyBinding
                   ? sql`SELECT e.id
                     FROM ${environments} e
-                    WHERE EXISTS (SELECT 1 FROM statement_fence)
+                    WHERE EXISTS (SELECT 1 FROM run_lock)
                       AND e.id = ${input.environmentId}::uuid
                       AND ${pluginCurrentSql}
-                      AND ${runOwnedSql}
                       AND (
                         NOT EXISTS (
                           SELECT 1 FROM ${builtInManagedResources} bmr
@@ -2569,9 +2572,8 @@ export function environmentService(db: Db) {
                       )
                     FOR KEY SHARE`
                   : sql`SELECT 1 AS id
-                    WHERE EXISTS (SELECT 1 FROM statement_fence)
-                      AND ${pluginCurrentSql}
-                      AND ${runOwnedSql}`
+                    WHERE EXISTS (SELECT 1 FROM run_lock)
+                      AND ${pluginCurrentSql}`
               }
             ),
             candidates AS (

@@ -14821,6 +14821,8 @@ export async function executePaperclipNativeSession(input: {
   billingIdentity?: Pick<AdapterExecutionResult, "provider" | "biller" | "billingType">;
   onTaskDispatched?: () => Promise<void> | void;
   pluginTaskDescription?: PluginTaskDescription;
+  /** True when Wave 1 verified the issue and current wake comments have zero attachments. */
+  knownZeroWakeAndIssueAttachments?: boolean;
   activeEnvironmentLease?: EnvironmentLease | null;
   runContextSnapshot?: Record<string, unknown>;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
@@ -15008,6 +15010,15 @@ export async function executePaperclipNativeSession(input: {
       const steeredStaging = new AbortController();
       const stageAttachmentPrompt = async (steered?: { commentId: string; attachmentIds: string[] }) => {
         if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
+        if (
+          !steered &&
+          target?.kind === "remote" &&
+          target.transport === "sandbox" &&
+          Boolean(target.runnerTask) &&
+          input.knownZeroWakeAndIssueAttachments === true
+        ) {
+          return "";
+        }
         const wakeStage = stageNativeRunnerWakeAttachments({
           db: input.db,
           ...steered && {

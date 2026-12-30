@@ -31,6 +31,7 @@ import { getIssueContinuationSummaryDocument } from "../issue-continuation-summa
 import { queuedCommentIdsFromRunContext } from "../issue-queued-comment-queue.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
+import { listProjectWorkspaceProviders } from "../project-workspace-provider.js";
 import { initializeRunIdentity } from "../run-identity.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
@@ -95,6 +96,8 @@ export interface WarmAttemptWave2Result<THolderResult = unknown> {
   hasBoundWorkspace: boolean;
   projectContextLoaded: boolean;
   projectContextValue: WarmAttemptProjectContextRow | null;
+  workspaceProjectContextValue?: WarmAttemptProjectContextRow | null;
+  projectWorkspaceProviders?: Awaited<ReturnType<typeof listProjectWorkspaceProviders>>;
   resolvedInstanceSettings: Awaited<ReturnType<InstanceSettingsSvc["get"]>>;
   taskSessionContentDeleted: boolean;
   sessionContainsUndoneTurn: boolean;
@@ -247,6 +250,8 @@ export async function executeWarmAttemptWave2<
   const earlyProjectId = w1Issue
     ? w1Issue.projectId
     : readNonEmptyString(initialRunContext.projectId);
+  const earlyEffectiveWorkspaceProjectId =
+    !earlyExternalProvider ? wave1.sidecar.effectiveWorkspaceProjectId : null;
 
   if (wave1.sidecar.runtimeContentDeleted && wave1.runtimeState.sessionId) {
     wave1.runtimeState.sessionId = null;
@@ -349,7 +354,13 @@ export async function executeWarmAttemptWave2<
       onBehalfOfUserId: earlyOnBehalfOfUserId,
       ...(verifiedRespMembership ? { onBehalfOfMemberships: verifiedRespMembership } : {}),
     };
-    const earlyProjectIds = earlyProjectId ? [earlyProjectId] : [];
+    const earlyProjectIds = [
+      ...new Set(
+        [earlyProjectId, earlyEffectiveWorkspaceProjectId].filter(
+          (id): id is string => Boolean(id),
+        ),
+      ),
+    ];
     let decidePromise: Promise<
       Awaited<ReturnType<ReturnType<typeof authorizationService>["decideReads"]>>
     >;
@@ -500,6 +511,47 @@ export async function executeWarmAttemptWave2<
       : Promise.resolve(null);
   prewarmedLockPromise.catch(() => {});
 
+  const queryWave2ProjectContext = (projectId: string) =>
+    timePreparation("project_context", () =>
+      retryIdempotentDatabaseOperation(() =>
+        db
+          .select({
+            id: projects.id,
+            executionWorkspacePolicy: projects.executionWorkspacePolicy,
+            hasWorkspace: exists(
+              db
+                .select({ id: projectWorkspaces.id })
+                .from(projectWorkspaces)
+                .where(
+                  and(
+                    eq(projectWorkspaces.projectId, projects.id),
+                    eq(projectWorkspaces.companyId, agent.companyId),
+                    sql`(nullif(btrim(${projectWorkspaces.cwd}), '') is not null
+                      or nullif(btrim(${projectWorkspaces.repoUrl}), '') is not null)`,
+                  ),
+                ),
+            ).mapWith(Boolean),
+            hasGitSource: exists(
+              db
+                .select({ id: projectWorkspaces.id })
+                .from(projectWorkspaces)
+                .where(
+                  and(
+                    eq(projectWorkspaces.projectId, projects.id),
+                    eq(projectWorkspaces.companyId, agent.companyId),
+                    sql`nullif(btrim(${projectWorkspaces.repoUrl}), '') is not null`,
+                  ),
+                ),
+            ).mapWith(Boolean),
+            env: projects.env,
+            updatedAt: projects.updatedAt,
+          })
+          .from(projects)
+          .where(and(eq(projects.id, projectId), eq(projects.companyId, agent.companyId)))
+          .then((rows) => rows[0] ?? null),
+      ),
+    );
+
   const [
     convRes,
     taskCheckoutRes,
@@ -507,6 +559,8 @@ export async function executeWarmAttemptWave2<
     lockRes,
     boundWorkspaceRes,
     projectContextRes,
+    workspaceProjectContextRes,
+    providersRes,
     settingsRes,
   ] = await Promise.allSettled([
     skipNonConversationPrepare
@@ -572,49 +626,14 @@ export async function executeWarmAttemptWave2<
           ),
         )
       : Promise.resolve(null),
-    earlyProjectId
-      ? timePreparation("project_context", () =>
-          retryIdempotentDatabaseOperation(() =>
-            db
-              .select({
-                id: projects.id,
-                executionWorkspacePolicy: projects.executionWorkspacePolicy,
-                hasWorkspace: exists(
-                  db
-                    .select({ id: projectWorkspaces.id })
-                    .from(projectWorkspaces)
-                    .where(
-                      and(
-                        eq(projectWorkspaces.projectId, projects.id),
-                        eq(projectWorkspaces.companyId, agent.companyId),
-                        sql`(nullif(btrim(${projectWorkspaces.cwd}), '') is not null
-                          or nullif(btrim(${projectWorkspaces.repoUrl}), '') is not null)`,
-                      ),
-                    ),
-                ).mapWith(Boolean),
-                hasGitSource: exists(
-                  db
-                    .select({ id: projectWorkspaces.id })
-                    .from(projectWorkspaces)
-                    .where(
-                      and(
-                        eq(projectWorkspaces.projectId, projects.id),
-                        eq(projectWorkspaces.companyId, agent.companyId),
-                        sql`nullif(btrim(${projectWorkspaces.repoUrl}), '') is not null`,
-                      ),
-                    ),
-                ).mapWith(Boolean),
-                env: projects.env,
-                updatedAt: projects.updatedAt,
-              })
-              .from(projects)
-              .where(
-                and(eq(projects.id, earlyProjectId), eq(projects.companyId, agent.companyId)),
-              )
-              .then((rows) => rows[0] ?? null),
-          ),
-        )
+    earlyProjectId ? queryWave2ProjectContext(earlyProjectId) : Promise.resolve(null),
+    earlyEffectiveWorkspaceProjectId && earlyEffectiveWorkspaceProjectId !== earlyProjectId
+      ? queryWave2ProjectContext(earlyEffectiveWorkspaceProjectId)
       : Promise.resolve(null),
+    !earlyExternalProvider &&
+    (earlyProjectId || earlyEffectiveWorkspaceProjectId || earlyWorkspaceId || w1Issue?.projectWorkspaceId)
+      ? retryIdempotentDatabaseOperation(() => listProjectWorkspaceProviders(db, agent.companyId))
+      : Promise.resolve(undefined),
     wave1InstanceSettingsPromise ?? instanceSettings.get(),
   ]);
 
@@ -628,6 +647,8 @@ export async function executeWarmAttemptWave2<
     lockRes,
     boundWorkspaceRes,
     projectContextRes,
+    workspaceProjectContextRes,
+    providersRes,
     settingsRes,
   ].find((res) => res.status === "rejected");
   if (rejected && rejected.status === "rejected") {
@@ -641,6 +662,8 @@ export async function executeWarmAttemptWave2<
     identityRes.status !== "fulfilled" ||
     boundWorkspaceRes.status !== "fulfilled" ||
     projectContextRes.status !== "fulfilled" ||
+    workspaceProjectContextRes.status !== "fulfilled" ||
+    providersRes.status !== "fulfilled" ||
     settingsRes.status !== "fulfilled"
   ) {
     await prewarmedWorkspaceSourceLock?.release().catch(() => {});
@@ -674,6 +697,8 @@ export async function executeWarmAttemptWave2<
     hasBoundWorkspace: activeReusableBoundWorkspace,
     projectContextLoaded: true,
     projectContextValue: projectContextRes.value,
+    workspaceProjectContextValue: workspaceProjectContextRes.value,
+    projectWorkspaceProviders: providersRes.value,
     resolvedInstanceSettings: settingsRes.value,
     taskSessionContentDeleted,
     sessionContainsUndoneTurn,

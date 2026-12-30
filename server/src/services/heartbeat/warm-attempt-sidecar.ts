@@ -19,6 +19,7 @@ import {
   issueRequirementLinks,
   issueTreeHolds,
   issues,
+  projectWorkspaces,
   type Db,
 } from "@paperclipai/db";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
@@ -70,6 +71,13 @@ export interface WarmAttemptWave1SidecarResult {
     userId: string;
     membershipRole: string;
   } | null;
+  effectiveWorkspaceProjectId: string | null;
+  selectedSourceWorkspace: {
+    id: string;
+    companyId: string;
+    projectId: string;
+  } | null;
+  hasIssueLevelAttachments: boolean;
 }
 
 /**
@@ -132,6 +140,10 @@ export async function loadWarmAttemptWave1Sidecar(
       company_issue_prefix: string | null;
       verified_resp_user_id: string | null;
       verified_resp_membership_role: string | null;
+      effective_workspace_project_id: string | null;
+      selected_source_workspace_id: string | null;
+      selected_source_project_id: string | null;
+      has_issue_level_attachments: boolean;
     }>(sql`
       WITH RECURSIVE wakeup_req AS (
         SELECT
@@ -280,6 +292,32 @@ export async function loadWarmAttemptWave1Sidecar(
          AND cm.status = 'active'
         ORDER BY cm.created_at ASC, cm.id ASC
         LIMIT 1
+      ),
+      ws_scope AS (
+        SELECT
+          coalesce(i.project_id, ew.project_id, pw.project_id)::text AS effective_project_id,
+          pw.id::text AS source_id,
+          pw.project_id::text AS source_project_id,
+          EXISTS (
+            SELECT 1
+            FROM ${issueAttachments} ia_top
+            WHERE ia_top.company_id = ${params.companyId}::uuid
+              AND ia_top.issue_id = i.id
+              AND ia_top.issue_comment_id IS NULL
+          ) AS has_issue_level_attachments
+        FROM ${issues} i
+        LEFT JOIN ${executionWorkspaces} ew
+          ON ew.company_id = i.company_id
+         AND ew.id = i.execution_workspace_id
+        LEFT JOIN ${projectWorkspaces} pw
+          ON pw.company_id = i.company_id
+         AND pw.id = coalesce(ew.project_workspace_id, i.project_workspace_id)
+        WHERE ${
+          params.issueId
+            ? sql`i.id = ${params.issueId}::uuid AND i.company_id = ${params.companyId}::uuid`
+            : sql`false`
+        }
+        LIMIT 1
       )
       SELECT
         EXISTS (SELECT 1 FROM wakeup_req) AS wakeup_found,
@@ -423,7 +461,11 @@ export async function loadWarmAttemptWave1Sidecar(
         (SELECT items FROM att) AS wake_attachments,
         (SELECT c.issue_prefix FROM ${companies} c WHERE c.id = ${params.companyId}::uuid LIMIT 1) AS company_issue_prefix,
         (SELECT user_id FROM verified_resp_membership) AS verified_resp_user_id,
-        (SELECT membership_role FROM verified_resp_membership) AS verified_resp_membership_role
+        (SELECT membership_role FROM verified_resp_membership) AS verified_resp_membership_role,
+        (SELECT effective_project_id FROM ws_scope) AS effective_workspace_project_id,
+        (SELECT source_id FROM ws_scope) AS selected_source_workspace_id,
+        (SELECT source_project_id FROM ws_scope) AS selected_source_project_id,
+        coalesce((SELECT has_issue_level_attachments FROM ws_scope), false) AS has_issue_level_attachments
     `);
 
     const row = rows[0];
@@ -485,6 +527,16 @@ export async function loadWarmAttemptWave1Sidecar(
               membershipRole: row.verified_resp_membership_role,
             }
           : null,
+      effectiveWorkspaceProjectId: row?.effective_workspace_project_id ?? null,
+      selectedSourceWorkspace:
+        row?.selected_source_workspace_id && row?.selected_source_project_id
+          ? {
+              id: row.selected_source_workspace_id,
+              companyId: params.companyId,
+              projectId: row.selected_source_project_id,
+            }
+          : null,
+      hasIssueLevelAttachments: Boolean(row?.has_issue_level_attachments),
     };
   });
 }

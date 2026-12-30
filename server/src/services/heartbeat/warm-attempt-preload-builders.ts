@@ -214,6 +214,11 @@ export function buildWarmEnvironmentSelectionPreload<
         candidateEnvironment: TEnvironment | null;
         sidecar: {
           verifiedResponsibleUserMembership: { userId: string; membershipRole: string } | null;
+          selectedSourceWorkspace?: {
+            id: string;
+            companyId: string;
+            projectId: string;
+          } | null;
         };
       }
     | undefined;
@@ -299,6 +304,9 @@ export function buildWarmEnvironmentSelectionPreload<
         }
       : {}),
     selectedProjects,
+    ...(wave1?.sidecar.selectedSourceWorkspace
+      ? { selectedSources: [wave1.sidecar.selectedSourceWorkspace] }
+      : {}),
     ...(wave2?.readDecisions ? { readDecisions: wave2.readDecisions } : {}),
     ...(wave1 &&
     responsibleUserId &&
@@ -336,6 +344,9 @@ export function buildWarmEnvironmentSelectionPreload<
         }
       : {}),
     workspaceAccess,
+    ...(wave2?.projectWorkspaceProviders !== undefined
+      ? { projectWorkspaceProviders: wave2.projectWorkspaceProviders }
+      : {}),
     ...(wave2?.executionWorkspaceHolder
       ? {
           executionWorkspaceHolder: wave2.executionWorkspaceHolder as NonNullable<

@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import type { AiConnectionBinding } from "@paperclipai/shared";
-import { startWarmPrepareSpeculation } from "./warm-prepare-speculation.js";
+import {
+  startEarlyWarmAiAndAccessPrefetch,
+  startWarmPrepareSpeculation,
+} from "./warm-prepare-speculation.js";
 import {
   WarmTurnPrepareCache,
   type WarmTurnExecutionConfigurationSnapshot,
@@ -322,5 +325,71 @@ describe("startWarmPrepareSpeculation", () => {
 
     await expect(rejectingSpec!.consume()).rejects.toThrow("db_down");
     expect(rejectCleanup).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips early AI runtime preparation on forceFreshSession / refreshTools while keeping independent environment access preverification", async () => {
+    for (const contextSnapshot of [{ forceFreshSession: true }, { refreshTools: true }]) {
+      const timeSpy = vi.fn(async (_phase: "configuration_ai_runtime", work: () => Promise<unknown>) => work());
+      const preverifySpy = vi.fn(async ({ environmentId, actingUserId }: { environmentId: string; actingUserId: string | null }) => ({
+        environmentId,
+        actingUserId,
+      }));
+      const early = startEarlyWarmAiAndAccessPrefetch(dummyDb, {
+        run: { id: "run-fresh" } as never,
+        agent: {
+          id: "ag-1",
+          companyId: "co-1",
+          status: "idle",
+          adapterType: "paperclip_runner",
+          adapterConfig: {},
+          runtimeConfig: { aiConnection: dummyAiBinding },
+        } as never,
+        issueContext: {
+          workMode: "default",
+          originKind: null,
+          conversationAgentId: "ag-1",
+          conversationUserId: "user-1",
+        },
+        contextSnapshot,
+        earlyFingerprintPrefetch: {
+          key: { companyId: "co-1", agentId: "ag-1", issueId: "is-1" },
+          selectedEnvironmentId: "env-remote",
+          wakeCommentIdsKey: "",
+          entryVersion: 1,
+          scope: "issue",
+          startedAtMs: Date.now(),
+          peekedResolvedConfig: { env: {} },
+          validationPromise: Promise.resolve({ ok: false, reason: "sql_error" }) as never,
+          availablePromise: Promise.resolve([]),
+          drain: async () => {},
+        },
+        selectedEnvironmentId: "env-remote",
+        candidateEnvironment: { id: "env-remote", status: "active", driver: "plugin" } as never,
+        localEnvironmentId: "env-local",
+        adoptingLiveRunner: false,
+        routerHasPersistedInput: false,
+        persistedRouterPoolId: null,
+        pluginWorkerManager: undefined,
+        resolveResponsibleUserId: async () => "user-1",
+        preverifyEnvironmentAccess: preverifySpy,
+        time: timeSpy as never,
+      });
+
+      expect(early).not.toBeNull();
+      const accessProof = await early!.consumeEnvironmentAccessIfMatching("user-1");
+      expect(accessProof).toEqual({ environmentId: "env-remote", actingUserId: "user-1" });
+      expect(preverifySpy).toHaveBeenCalledOnce();
+      expect(timeSpy).not.toHaveBeenCalled();
+      expect(
+        early!.adoptAiRuntimeIfMatching({
+          entryVersion: 1,
+          responsibleUserId: "user-1",
+          binding: dummyAiBinding,
+          isRemoteTarget: true,
+          fallback: async () => ({ cleanup: async () => {} }) as never,
+        }),
+      ).toBeNull();
+      await early!.dispose();
+    }
   });
 });
