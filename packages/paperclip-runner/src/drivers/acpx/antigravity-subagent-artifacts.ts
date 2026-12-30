@@ -1,16 +1,14 @@
-import { constants as fsConstants } from "node:fs";
-import { lstat, open, readdir, realpath } from "node:fs/promises";
+import { type BigIntStats, constants as fsConstants } from "node:fs";
+import { type FileHandle, lstat, open, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 
 const MAX_JSON_BYTES = 256 * 1024;
 const MAX_JSONL_CHUNK_BYTES = 128 * 1024;
 const MAX_OVERSIZED_LINE_SKIP_BYTES = 8 * 1024 * 1024;
 const MAX_JSONL_LINES_PER_READ = 256;
-const MAX_SQLITE_ROWS = 128;
 const MAX_SUBAGENT_FILES = 64;
 const MAX_TEXT_CHARS = 4_000;
-const SQLITE_BUSY_TIMEOUT_MS = 50;
+const CONFINED_READ_CHUNK_BYTES = 64 * 1024;
 
 const TERMINAL_ENTRY_TYPE_PATTERN =
   /^(?:(?:turn|run|conversation|session|subagent)_(?:complete|completed|end|ended|failed|error|cancelled|canceled|interrupted)|completed|failed|error|cancelled|canceled|interrupted|end_turn)$/;
@@ -18,7 +16,6 @@ const TERMINAL_ENTRY_TYPE_PATTERN =
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const CHILD_TOOL_CALL_ID = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const SAFE_SQL_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const SECRET_PATTERNS = [
   /ya29\.[A-Za-z0-9._-]+/g,
   /AIza[0-9A-Za-z_-]{20,}/g,
@@ -170,20 +167,37 @@ export async function resolveAntigravityCliSandboxRoot(
   }
 }
 
-export async function resolveConfinedArtifactPath(
-  sandboxRoot: string,
+export interface ConfinedArtifactFile {
+  handle: FileHandle;
+  path: string;
+  dev: bigint;
+  ino: bigint;
+  size: number;
+  mtimeMs: number;
+  mtimeNs: bigint;
+}
+
+function isWithinSandboxRoot(sandboxRootReal: string, candidate: string): boolean {
+  const rel = relative(sandboxRootReal, candidate);
+  return Boolean(rel) && !rel.startsWith("..") && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+async function walkConfinedSegments(
+  sandboxRootReal: string,
   segments: readonly string[],
-  expectDirectory = false,
-): Promise<string | null> {
-  if (!sandboxRoot || !isAbsolute(sandboxRoot) || segments.length === 0) return null;
-  let current = sandboxRoot;
+  expectDirectory: boolean,
+): Promise<{ targetPath: string; parentPath: string; targetStat: BigIntStats } | null> {
+  let current = sandboxRootReal;
+  let parentPath = sandboxRootReal;
+  let lastStat: BigIntStats | null = null;
   for (let index = 0; index < segments.length; index += 1) {
     const segment = segments[index]!;
     if (!isSafeAntigravitySegment(segment)) return null;
+    parentPath = current;
     current = join(current, segment);
-    let stat;
+    let stat: BigIntStats;
     try {
-      stat = await lstat(current);
+      stat = await lstat(current, { bigint: true });
     } catch {
       return null;
     }
@@ -191,48 +205,183 @@ export async function resolveConfinedArtifactPath(
     const isLast = index === segments.length - 1;
     if (!isLast || expectDirectory) {
       if (!stat.isDirectory()) return null;
-    } else if (!stat.isFile()) {
+    } else if (!stat.isFile() || stat.nlink !== 1n) {
       return null;
     }
+    lastStat = stat;
   }
+  if (!lastStat) return null;
+  return { targetPath: current, parentPath, targetStat: lastStat };
+}
+
+export async function resolveConfinedArtifactPath(
+  sandboxRoot: string,
+  segments: readonly string[],
+  expectDirectory = false,
+): Promise<string | null> {
+  if (!sandboxRoot || !isAbsolute(sandboxRoot) || segments.length === 0) return null;
+  let sandboxRootReal: string;
   try {
-    const resolved = await realpath(current);
-    const rel = relative(sandboxRoot, resolved);
-    if (!rel || rel.startsWith("..") || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-      return null;
-    }
+    sandboxRootReal = await realpath(sandboxRoot);
+    const rootStat = await lstat(sandboxRootReal, { bigint: true });
+    if (!rootStat.isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  const walked = await walkConfinedSegments(sandboxRootReal, segments, expectDirectory);
+  if (!walked) return null;
+  try {
+    const resolved = await realpath(walked.targetPath);
+    if (!isWithinSandboxRoot(sandboxRootReal, resolved)) return null;
     return resolved;
   } catch {
     return null;
   }
 }
 
-async function readConfinedFileBytes(
-  filePath: string,
-  offset: number,
-  maxBytes: number,
+export async function openConfinedArtifactFile(
+  sandboxRoot: string,
+  segments: readonly string[],
+  maxBytes?: number,
   signal?: AbortSignal,
-): Promise<{ buffer: Buffer; size: number } | null> {
+): Promise<ConfinedArtifactFile | null> {
   if (signal?.aborted) return null;
-  const flags =
-    fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
-  let handle;
+  if (!sandboxRoot || !isAbsolute(sandboxRoot) || segments.length === 0) return null;
+  if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 0)) return null;
+  let sandboxRootReal: string;
   try {
-    handle = await open(filePath, flags);
-    if (signal?.aborted) return null;
-    const stat = await handle.stat();
-    if (!stat.isFile()) return null;
-    const effectiveOffset = offset > stat.size ? 0 : Math.max(0, offset);
-    const remaining = stat.size - effectiveOffset;
-    if (remaining <= 0) return { buffer: Buffer.alloc(0), size: stat.size };
-    const toRead = Math.min(remaining, maxBytes);
-    const buffer = Buffer.allocUnsafe(toRead);
-    const { bytesRead } = await handle.read(buffer, 0, toRead, effectiveOffset);
-    return { buffer: buffer.subarray(0, bytesRead), size: stat.size };
+    sandboxRootReal = await realpath(sandboxRoot);
+    const rootStat = await lstat(sandboxRootReal, { bigint: true });
+    if (!rootStat.isDirectory()) return null;
   } catch {
     return null;
-  } finally {
-    await handle?.close().catch(() => undefined);
+  }
+  const walked = await walkConfinedSegments(sandboxRootReal, segments, false);
+  if (!walked || signal?.aborted) return null;
+  const preStat = walked.targetStat;
+  const preSize = Number(preStat.size);
+  if (!Number.isSafeInteger(preSize) || preSize < 0) return null;
+  if (maxBytes !== undefined && preSize > maxBytes) return null;
+
+  let resolvedPre: string;
+  try {
+    resolvedPre = await realpath(walked.targetPath);
+  } catch {
+    return null;
+  }
+  if (!isWithinSandboxRoot(sandboxRootReal, resolvedPre) || signal?.aborted) return null;
+
+  const flags =
+    fsConstants.O_RDONLY |
+    (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0) |
+    (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
+  let handle: FileHandle;
+  try {
+    handle = await open(resolvedPre, flags);
+  } catch {
+    return null;
+  }
+
+  try {
+    if (signal?.aborted) {
+      await handle.close().catch(() => undefined);
+      return null;
+    }
+    const fdStat = await handle.stat({ bigint: true });
+    const size = Number(fdStat.size);
+    if (
+      !fdStat.isFile() ||
+      fdStat.nlink !== 1n ||
+      fdStat.dev !== preStat.dev ||
+      fdStat.ino !== preStat.ino ||
+      !Number.isSafeInteger(size) ||
+      size < 0 ||
+      (maxBytes !== undefined && size > maxBytes)
+    ) {
+      await handle.close().catch(() => undefined);
+      return null;
+    }
+    if (process.platform === "linux") {
+      const fdRealPath = await realpath(`/proc/self/fd/${handle.fd}`);
+      if (!isWithinSandboxRoot(sandboxRootReal, fdRealPath) || fdRealPath !== resolvedPre) {
+        await handle.close().catch(() => undefined);
+        return null;
+      }
+    }
+    const rootAfter = await realpath(sandboxRoot);
+    if (rootAfter !== sandboxRootReal) {
+      await handle.close().catch(() => undefined);
+      return null;
+    }
+    const reWalked = await walkConfinedSegments(sandboxRootReal, segments, false);
+    if (!reWalked) {
+      await handle.close().catch(() => undefined);
+      return null;
+    }
+    const parentAfter = await realpath(reWalked.parentPath);
+    if (
+      parentAfter !== sandboxRootReal &&
+      !isWithinSandboxRoot(sandboxRootReal, parentAfter)
+    ) {
+      await handle.close().catch(() => undefined);
+      return null;
+    }
+    const targetAfter = await lstat(resolvedPre, { bigint: true });
+    if (
+      targetAfter.isSymbolicLink() ||
+      !targetAfter.isFile() ||
+      targetAfter.nlink !== 1n ||
+      targetAfter.dev !== fdStat.dev ||
+      targetAfter.ino !== fdStat.ino ||
+      reWalked.targetStat.dev !== fdStat.dev ||
+      reWalked.targetStat.ino !== fdStat.ino ||
+      signal?.aborted
+    ) {
+      await handle.close().catch(() => undefined);
+      return null;
+    }
+    return {
+      handle,
+      path: resolvedPre,
+      dev: fdStat.dev,
+      ino: fdStat.ino,
+      size,
+      mtimeMs: Number(fdStat.mtimeMs),
+      mtimeNs: fdStat.mtimeNs,
+    };
+  } catch {
+    await handle.close().catch(() => undefined);
+    return null;
+  }
+}
+
+export async function readConfinedHandleBytes(
+  handle: FileHandle,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Buffer | null> {
+  if (signal?.aborted || !Number.isSafeInteger(maxBytes) || maxBytes < 0) return null;
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let offset = 0;
+  const chunkSize = Math.min(CONFINED_READ_CHUNK_BYTES, Math.max(1, maxBytes + 1));
+  try {
+    while (true) {
+      if (signal?.aborted) return null;
+      const remainingBudget = maxBytes + 1 - total;
+      if (remainingBudget <= 0) return null;
+      const toRead = Math.min(chunkSize, remainingBudget);
+      const buf = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await handle.read(buf, 0, toRead, offset);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+      if (total > maxBytes) return null;
+      chunks.push(buf.subarray(0, bytesRead));
+      offset += bytesRead;
+    }
+    return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+  } catch {
+    return null;
   }
 }
 
@@ -241,16 +390,17 @@ async function readConfinedJson(
   segments: readonly string[],
   signal?: AbortSignal,
 ): Promise<Record<string, unknown> | null> {
-  if (signal?.aborted) return null;
-  const target = await resolveConfinedArtifactPath(sandboxRoot, segments);
-  if (!target || signal?.aborted) return null;
-  const read = await readConfinedFileBytes(target, 0, MAX_JSON_BYTES, signal);
-  if (!read || read.size > MAX_JSON_BYTES || read.buffer.length === 0) return null;
+  const opened = await openConfinedArtifactFile(sandboxRoot, segments, MAX_JSON_BYTES, signal);
+  if (!opened) return null;
   try {
-    const parsed = JSON.parse(read.buffer.toString("utf8"));
+    const buffer = await readConfinedHandleBytes(opened.handle, MAX_JSON_BYTES, signal);
+    if (!buffer || buffer.length === 0) return null;
+    const parsed = JSON.parse(buffer.toString("utf8"));
     return record(parsed);
   } catch {
     return null;
+  } finally {
+    await opened.handle.close().catch(() => undefined);
   }
 }
 
@@ -260,24 +410,18 @@ export async function readConfinedJsonlIncremental(
   offset: number,
   signal?: AbortSignal,
 ): Promise<{ nextOffset: number; lines: Record<string, unknown>[]; hasMore: boolean } | null> {
-  if (signal?.aborted) return null;
-  const target = await resolveConfinedArtifactPath(sandboxRoot, segments);
-  if (!target || signal?.aborted) return null;
-  const flags =
-    fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
-  let handle;
+  const opened = await openConfinedArtifactFile(sandboxRoot, segments, undefined, signal);
+  if (!opened) return null;
+  const { handle, size } = opened;
   try {
-    handle = await open(target, flags);
     if (signal?.aborted) return null;
-    const stat = await handle.stat();
-    if (!stat.isFile()) return null;
     const safeOffset = Math.max(0, offset);
-    const baseOffset = safeOffset > stat.size ? 0 : safeOffset;
-    if (stat.size <= baseOffset) {
+    const baseOffset = safeOffset > size ? 0 : safeOffset;
+    if (size <= baseOffset) {
       return { nextOffset: baseOffset, lines: [], hasMore: false };
     }
 
-    const firstLength = Math.min(stat.size - baseOffset, MAX_JSONL_CHUNK_BYTES);
+    const firstLength = Math.min(size - baseOffset, MAX_JSONL_CHUNK_BYTES);
     const firstBuf = Buffer.allocUnsafe(firstLength);
     const firstRead = await handle.read(firstBuf, 0, firstLength, baseOffset);
     if (signal?.aborted) return null;
@@ -286,16 +430,16 @@ export async function readConfinedJsonlIncremental(
     let reachedChunkLimit = firstRead.bytesRead >= MAX_JSONL_CHUNK_BYTES;
 
     if (parseBuffer.indexOf(0x0a) < 0) {
-      if (!reachedChunkLimit || baseOffset + firstRead.bytesRead >= stat.size) {
+      if (!reachedChunkLimit || baseOffset + firstRead.bytesRead >= size) {
         return { nextOffset: baseOffset, lines: [], hasMore: false };
       }
       let scanOffset = baseOffset + firstRead.bytesRead;
       let scanned = firstRead.bytesRead;
       let foundTail = false;
       const scanBuf = Buffer.allocUnsafe(MAX_JSONL_CHUNK_BYTES);
-      while (scanOffset < stat.size && scanned < MAX_OVERSIZED_LINE_SKIP_BYTES) {
+      while (scanOffset < size && scanned < MAX_OVERSIZED_LINE_SKIP_BYTES) {
         if (signal?.aborted) return null;
-        const stepSize = Math.min(stat.size - scanOffset, MAX_JSONL_CHUNK_BYTES);
+        const stepSize = Math.min(size - scanOffset, MAX_JSONL_CHUNK_BYTES);
         const stepRead = await handle.read(scanBuf, 0, stepSize, scanOffset);
         if (stepRead.bytesRead <= 0) break;
         const slice = scanBuf.subarray(0, stepRead.bytesRead);
@@ -303,7 +447,7 @@ export async function readConfinedJsonlIncremental(
         if (nl >= 0) {
           chunkBaseOffset = scanOffset + nl + 1;
           parseBuffer = Buffer.from(slice.subarray(nl + 1));
-          reachedChunkLimit = chunkBaseOffset + parseBuffer.length < stat.size;
+          reachedChunkLimit = chunkBaseOffset + parseBuffer.length < size;
           foundTail = true;
           break;
         }
@@ -311,7 +455,7 @@ export async function readConfinedJsonlIncremental(
         scanned += stepRead.bytesRead;
       }
       if (!foundTail) {
-        if (scanOffset < stat.size) {
+        if (scanOffset < size) {
           return { nextOffset: scanOffset, lines: [], hasMore: true };
         }
         return { nextOffset: baseOffset, lines: [], hasMore: false };
@@ -337,14 +481,14 @@ export async function readConfinedJsonlIncremental(
     }
     const nextOffset = chunkBaseOffset + cursor;
     const hasMore =
-      nextOffset < stat.size &&
+      nextOffset < size &&
       (lines.length >= MAX_JSONL_LINES_PER_READ ||
         (nextOffset > baseOffset && reachedChunkLimit));
     return { nextOffset, lines, hasMore };
   } catch {
     return null;
   } finally {
-    await handle?.close().catch(() => undefined);
+    await handle.close().catch(() => undefined);
   }
 }
 
@@ -535,7 +679,7 @@ function normalizeTranscriptStatus(value: unknown): "running" | "completed" | "f
   return "completed";
 }
 
-function isToolRow(entry: Record<string, unknown>): boolean {
+export function isToolRow(entry: Record<string, unknown>): boolean {
   if (
     trimmedString(entry.tool_name ?? entry.toolName ?? entry.tool, 160) !== null ||
     trimmedString(entry.tool_call_id ?? entry.toolCallId ?? entry.call_id, 160) !== null
@@ -585,7 +729,7 @@ function mapTerminalToken(
   return null;
 }
 
-function extractTerminalStatusFromEntry(
+export function extractTerminalStatusFromEntry(
   entry: Record<string, unknown>,
   allowBareStatus = false,
 ): "completed" | "failed" | "interrupted" | null {
@@ -751,166 +895,11 @@ export async function readConversationTranscriptIncremental(
   return { nextOffset: read.nextOffset, hasMore: read.hasMore, ...parsed };
 }
 
-function quoteSqlIdent(identifier: string): string | null {
-  return SAFE_SQL_IDENTIFIER.test(identifier) ? `"${identifier}"` : null;
-}
-
-function inspectSqliteRows(
-  db: DatabaseSync,
-  workspaceVariants: readonly string[],
-): {
-  model: string | null;
-  status: "running" | "completed" | "failed" | "interrupted" | null;
-  latestSummary: string | null;
-  latestAction: string | null;
-  toolCalls: AntigravityTranscriptToolCall[];
-} {
-  const tables = db
-    .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-    .all() as Array<{ name?: unknown }>;
-  const entries: Record<string, unknown>[] = [];
-  let latestSummary: string | null = null;
-  let model: string | null = null;
-  let status: "running" | "completed" | "failed" | "interrupted" | null = null;
-
-  for (const row of tables.slice(0, 16)) {
-    const tableName = typeof row.name === "string" ? row.name : "";
-    if (!tableName || tableName.startsWith("sqlite_")) continue;
-    const quotedTable = quoteSqlIdent(tableName);
-    if (!quotedTable) continue;
-    let rows: Array<Record<string, unknown>>;
-    try {
-      rows = db
-        .prepare(`SELECT * FROM ${quotedTable} ORDER BY rowid DESC LIMIT ${MAX_SQLITE_ROWS}`)
-        .all() as Array<Record<string, unknown>>;
-    } catch {
-      continue;
-    }
-    for (const item of rows.reverse()) {
-      for (const field of ["payload", "data", "json", "content", "step_json", "metadata"]) {
-        const raw = item[field];
-        if (typeof raw === "string" && raw.trim().startsWith("{")) {
-          try {
-            const parsed = JSON.parse(raw);
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-              entries.push(parsed as Record<string, unknown>);
-            }
-          } catch {
-            continue;
-          }
-        }
-      }
-      const itemModel = trimmedString(item.model ?? item.applied_model, 240);
-      if (itemModel) model = itemModel;
-      const itemSummary = trimmedString(item.summary ?? item.title ?? item.last_message, 400);
-      if (itemSummary) {
-        latestSummary = sanitizeAntigravityArtifactText(itemSummary, workspaceVariants, 400);
-      }
-      if (!isToolRow(item)) {
-        const rawStatus = trimmedString(item.status ?? item.state, 80)?.toLowerCase() ?? "";
-        if (rawStatus === "running" || rawStatus === "in_progress" || rawStatus === "pending") {
-          status = "running";
-        } else {
-          const itemStatus = extractTerminalStatusFromEntry(item, true);
-          if (itemStatus) status = itemStatus;
-        }
-      }
-      if (typeof item.tool_name === "string" || typeof item.tool === "string") {
-        entries.push(item);
-      }
-    }
-  }
-
-  const parsed = parseAntigravityTranscriptEntries(entries, workspaceVariants);
-  const lastTool = parsed.toolCalls.at(-1);
-  const latestAction = lastTool
-    ? lastTool.summary ?? (lastTool.target ? `${lastTool.name} ${lastTool.target}` : lastTool.name)
-    : null;
-  return {
-    model: parsed.model ?? model,
-    status: parsed.terminalState ?? status,
-    latestSummary: parsed.latestText ?? latestSummary,
-    latestAction,
-    toolCalls: parsed.toolCalls,
-  };
-}
-
-export async function readConversationSqliteSnapshot(
-  sandboxRoot: string,
-  conversationId: string,
-  workspaceVariants: readonly string[] = [],
-  signal?: AbortSignal,
-): Promise<AntigravitySqliteConversationSnapshot | null> {
-  if (signal?.aborted) return null;
-  if (!isSafeAntigravitySegment(conversationId)) return null;
-  const dbPath = await resolveConfinedArtifactPath(sandboxRoot, [
-    "conversations",
-    `${conversationId}.db`,
-  ]);
-  if (!dbPath || signal?.aborted) return null;
-  let db: DatabaseSync | null = null;
-  try {
-    db = new DatabaseSync(dbPath, { readOnly: true, timeout: SQLITE_BUSY_TIMEOUT_MS });
-    const inspected = inspectSqliteRows(db, workspaceVariants);
-    return { conversationId, ...inspected };
-  } catch {
-    return null;
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      undefined;
-    }
-  }
-}
-
-export async function readConversationSummaryIndex(
-  sandboxRoot: string,
-  workspaceVariants: readonly string[] = [],
-  signal?: AbortSignal,
-): Promise<Map<string, { title: string | null; status: string | null; model: string | null }>> {
-  const result = new Map<string, { title: string | null; status: string | null; model: string | null }>();
-  if (signal?.aborted) return result;
-  const dbPath = await resolveConfinedArtifactPath(sandboxRoot, ["conversation_summaries.db"]);
-  if (!dbPath || signal?.aborted) return result;
-  let db: DatabaseSync | null = null;
-  try {
-    db = new DatabaseSync(dbPath, { readOnly: true, timeout: SQLITE_BUSY_TIMEOUT_MS });
-    const tables = db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-      .all() as Array<{ name?: unknown }>;
-    for (const row of tables.slice(0, 8)) {
-      const tableName = typeof row.name === "string" ? row.name : "";
-      if (!tableName || tableName.startsWith("sqlite_")) continue;
-      const quoted = quoteSqlIdent(tableName);
-      if (!quoted) continue;
-      let rows: Array<Record<string, unknown>>;
-      try {
-        rows = db
-          .prepare(`SELECT * FROM ${quoted} ORDER BY rowid DESC LIMIT ${MAX_SQLITE_ROWS}`)
-          .all() as Array<Record<string, unknown>>;
-      } catch {
-        continue;
-      }
-      for (const item of rows) {
-        const id = trimmedString(item.conversation_id ?? item.conversationId ?? item.id, 160);
-        if (!id || !UUID_PATTERN.test(id)) continue;
-        const rawTitle = trimmedString(item.title ?? item.summary ?? item.role, 240);
-        result.set(id.toLowerCase(), {
-          title: rawTitle ? sanitizeAntigravityArtifactText(rawTitle, workspaceVariants, 240) : null,
-          status: trimmedString(item.status ?? item.state, 80),
-          model: trimmedString(item.model ?? item.applied_model, 240),
-        });
-      }
-    }
-  } catch {
-    return result;
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      undefined;
-    }
-  }
-  return result;
-}
+export {
+  MAX_SQLITE_DB_BYTES,
+  MAX_SQLITE_ENTRIES,
+  MAX_SQLITE_JSON_FIELD_CHARS,
+  MAX_SQLITE_SNAPSHOT_PARSE_BYTES,
+  readConversationSqliteSnapshot,
+  readConversationSummaryIndex,
+} from "./antigravity-subagent-sqlite.js";
