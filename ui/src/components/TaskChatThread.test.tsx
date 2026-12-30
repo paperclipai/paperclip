@@ -37,6 +37,8 @@ import type {
   TaskBrowser,
 } from "@paperclipai/shared";
 import { heartbeatsApi } from "@/api/heartbeats";
+import { dotInvitationsApi } from "@/api/dotInvitations";
+import * as companiesQuery from "@/api/companies-query";
 import * as nativeTranscripts from "./transcript/useNativeRunTranscripts";
 import { nativeRunEventsToTranscript } from "./transcript/native-run-events";
 import { genericPendingRequestConfirmationInteraction, pendingConnectionIntentInteraction } from "@/fixtures/issueThreadInteractionFixtures";
@@ -2315,6 +2317,85 @@ describe("TaskChatThread runtime transcript selection", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("copies an optional pickup for only the current delayed Dot chat offer", async () => {
+    const clipboard = await import("@/lib/clipboard");
+    const write = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(undefined);
+    const session = vi.spyOn(companiesQuery, "useAccountIdentity").mockReturnValue({
+      userId: "operator", current: true, settled: true, failed: false, updatedAt: 0, bootstrap: undefined,
+    });
+    const run = { ...nativeRunningRun(), id: "7ee377c6-e110-4b1f-ba10-41efca5da9c6" };
+    const agent = { ...grokRunnerAgent(run.agentId), name: "Dot", urlKey: "dot", adapterConfig: { provider: "openai_dot" } };
+    const execution: ExecutionProjection = {
+      phase: "waiting_for_provider", label: "Waiting for Dot", cause: null, canStop: true,
+      lastConfirmedActivityAt: new Date(Date.now() - QUEUED_START_GRACE_MS - 1_000).toISOString(),
+      retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null,
+      permittedActions: [], predecessorRunId: null, successorRunId: null,
+    };
+    const props = { comments: [], onAdd: async () => {}, onCancelRun: vi.fn(), issueStatus: "in_progress",
+      conversationMode: true, companyId: agent.companyId, issueId: "dot-chat", currentUserId: "operator",
+      agentMap: new Map([[agent.id, agent]]) };
+    const bindingId = "e253d16a-07e9-4af0-b595-c7184ec00403";
+    const assignmentId = "29723c13-b9fe-4c73-a844-334f57b7e223";
+    const binding = {
+      id: bindingId, generation: 2, status: "ready", connected: true, subscriptionVerified: true,
+      hasPendingChallenge: false, pairingExpiresAt: null, challengeExpiresAt: null,
+      pickupOffer: { assignmentId, runId: run.id, operatorId: "operator", expiresInMs: 60_000 },
+    };
+    const connection = {
+      enabled: true, resourceUrl: "https://paperclip.example/mcp/runner", canConfigureConnection: true,
+      agentLifecycleState: "ready" as const, agentStatus: "running", binding,
+    };
+    const readConnection = vi.spyOn(dotInvitationsApi, "connection").mockResolvedValue(connection);
+    const runDetails = {
+      id: run.id, agentId: agent.id, companyId: agent.companyId, issueId: props.issueId,
+      driverKind: "openai_dot_mcp", status: "running", execution,
+    } satisfies Pick<HeartbeatRun, "id" | "agentId" | "companyId" | "issueId" | "driverKind" | "status" | "execution">;
+    const readRun = vi.spyOn(heartbeatsApi, "get").mockResolvedValue(runDetails as HeartbeatRun);
+    const copy = () => container.querySelector<HTMLButtonElement>('button[aria-label="Copy Dot pickup prompt"]');
+    const refreshPickup = () => act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["dot-chat-pickup"] });
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+
+    const activeRun = { ...run, execution };
+    renderThread({ ...props, activeRun, conversationMode: false });
+    expect(copy()).toBeNull();
+    expect(readConnection).not.toHaveBeenCalled();
+    renderThread({ ...props, activeRun });
+    await vi.waitFor(() => expect(copy()).not.toBeNull());
+    await act(async () => { copy()!.click(); });
+    const prompt = write.mock.calls.at(-1)?.[0];
+    for (const value of [agent.companyId, agent.id, run.id, bindingId, assignmentId]) expect(prompt).toContain(value);
+    expect(prompt).toMatch(/paperclip_dot_capabilities[\s\S]+paperclip_dot_inbox[\s\S]+pendingOffer[\s\S]+paperclip_dot_read[\s\S]+paperclip_dot_accept/);
+    expect(prompt).not.toContain(connection.resourceUrl);
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')?.disabled).toBe(false);
+
+    readConnection.mockRejectedValueOnce(new Error("connection interrupted"));
+    await refreshPickup();
+    expect(copy()).toBeNull();
+    readConnection.mockResolvedValueOnce({ ...connection, binding: { ...binding, pickupOffer: { ...binding.pickupOffer, runId: "different-run" } } });
+    await refreshPickup();
+    expect(copy()).toBeNull();
+    readConnection.mockResolvedValueOnce({ ...connection, binding: { ...binding, pickupOffer: { ...binding.pickupOffer, expiresInMs: 0 } } });
+    await refreshPickup();
+    expect(copy()).toBeNull();
+    readRun.mockResolvedValueOnce({ ...runDetails, status: "cancelled" } as HeartbeatRun);
+    await refreshPickup();
+    expect(copy()).toBeNull();
+    await refreshPickup();
+    expect(copy()).not.toBeNull();
+
+    session.mockReturnValue({ userId: "other-person", current: true, settled: true, failed: false, updatedAt: 0, bootstrap: undefined });
+    renderThread({ ...props, activeRun });
+    expect(copy()).toBeNull();
+    session.mockReturnValue({ userId: "operator", current: true, settled: true, failed: false, updatedAt: 0, bootstrap: undefined });
+    renderThread({ ...props, activeRun });
+    await vi.waitFor(() => expect(copy()).not.toBeNull());
+    renderThread({ ...props, activeRun: { ...run, execution: { ...execution, phase: "working", label: "Working" } } });
+    expect(copy()).toBeNull();
+    expect(write).toHaveBeenCalledTimes(1);
   });
 
   it("copies only the current Duet run for queued and offered work and removes the link on acceptance", async () => {

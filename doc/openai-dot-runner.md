@@ -102,6 +102,20 @@ Dot can be saved after the external billing acknowledgement; pair it before
 assigning work. The dev launcher also prepares the shared Runner binary when
 Dot is enabled, even when the general Runner option is off.
 
+## Pick up a delayed Paperclip chat
+
+If your Paperclip chat is still waiting for Dot after 30 seconds, the pairing
+operator can choose **Copy Dot pickup prompt** while the offer remains active.
+Paste it into the Dot conversation that already has your Paperclip connection.
+Dot checks that connection, drains the mailbox and explicitly accepts only the
+matching live offer. The original chat gets the reply. You can still use
+**Stop** in Paperclip.
+
+Copying puts the prompt on your clipboard. Paperclip keeps the same run and
+event delivery. Continue to wait if Dot is already working. If the offer
+expires or changes, discard the old prompt. **Test event delivery** in Runtime
+checks the connection.
+
 ## Troubleshoot plugin OAuth discovery
 
 Use the exact server URL `<origin>/mcp/runner` with OAuth authentication. The

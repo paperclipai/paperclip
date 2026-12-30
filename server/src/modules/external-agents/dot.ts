@@ -356,19 +356,22 @@ function assertAssignmentReadDeadline(assignment: typeof assignments.$inferSelec
   }
 }
 
-function pendingDotOfferId(db: Pick<Db, "select">, b: typeof bindings.$inferSelect) {
-  if (b.providerKind !== "openai_dot" || b.status !== "ready") return sql<null>`null`;
+function pendingDotOfferCondition(db: Pick<Db, "select">, b: typeof bindings.$inferSelect, now: Date) {
   const pendingAccept = db.select({ id: operations.id }).from(operations).where(and(
     eq(operations.companyId, b.companyId), eq(operations.assignmentId, assignments.id),
     inArray(operations.status, ["reserved", "admitted", "unknown"]), sql`${operations.command}->>'action' = 'accept'`,
   ));
-  const now = new Date();
-  const offer = db.select({ id: assignments.id }).from(assignments).where(and(
+  return and(
     eq(assignments.companyId, b.companyId), eq(assignments.agentId, b.agentId),
     eq(assignments.bindingId, b.id), eq(assignments.bindingGeneration, b.generation),
     sql`${assignments.status} = 'offered'`, gt(assignments.acceptBy, now), gt(assignments.expiresAt, now),
     notExists(pendingAccept),
-  ));
+  );
+}
+
+function pendingDotOfferId(db: Pick<Db, "select">, b: typeof bindings.$inferSelect) {
+  if (b.providerKind !== "openai_dot" || b.status !== "ready") return sql<null>`null`;
+  const offer = db.select({ id: assignments.id }).from(assignments).where(pendingDotOfferCondition(db, b, new Date()));
   return sql<string | null>`(${offer})`;
 }
 
@@ -601,7 +604,7 @@ function createBroker(db: Db) {
           limitations: [b.providerKind === "grok_bot" ? "Model and persistent context managed by Grok Bot" : "Model managed by Dot", "External interruption unconfirmed", "Provider spend unmetered"] };
       }));
     },
-    async bindingForAgent(companyId: string, agentId: string) {
+    async bindingForAgent(companyId: string, agentId: string, pickupViewer?: { operatorId: string; bindingId: string }) {
       const [row] = await dotActiveBindingStatement(db).execute({ companyId, agentId });
       if (!row) return null;
       const { binding: b } = row;
@@ -629,8 +632,30 @@ function createBroker(db: Db) {
       const nowMs = Date.now();
       const expiresAt = activeSubscriptions[0]?.expiresAt.getTime();
       const subscriptionVerified = expiresAt !== undefined && expiresAt > nowMs;
+      const [offered] = pickupViewer?.operatorId === b.operatorId && pickupViewer.bindingId === b.id
+        && b.providerKind === "openai_dot" && b.status === "ready" && b.readyAt && b.grantId && connected && subscriptionVerified
+        && active?.status === "offered"
+        ? await db.select({ assignmentId: assignments.id, runId: assignments.runId,
+          acceptBy: assignments.acceptBy, expiresAt: assignments.expiresAt })
+          .from(assignments)
+          .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, assignments.runId),
+            eq(heartbeatRuns.companyId, assignments.companyId), eq(heartbeatRuns.agentId, assignments.agentId),
+            eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.driverKind, "openai_dot_mcp")))
+          .innerJoin(issues, and(eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, b.companyId),
+            eq(issues.conversationAgentId, b.agentId), eq(issues.conversationUserId, b.operatorId)))
+          .innerJoin(mcpOauthGrants, and(eq(mcpOauthGrants.id, b.grantId), isNull(mcpOauthGrants.revokedAt),
+            eq(mcpOauthGrants.purpose, "agent"),
+            eq(mcpOauthGrants.companyId, b.companyId), eq(mcpOauthGrants.agentId, b.agentId),
+            eq(mcpOauthGrants.userId, b.operatorId)))
+          .where(and(eq(assignments.id, active.id), pendingDotOfferCondition(db, b, new Date()))).limit(1)
+        : [];
+      const pickupExpiresInMs = offered && expiresAt !== undefined
+        ? Math.min(offered.acceptBy.getTime(), offered.expiresAt.getTime(), expiresAt) - Date.now() : 0;
       return { id: b.id, companyId: b.companyId, agentId: b.agentId, generation: b.generation, status: b.status, providerKind: b.providerKind, dotUrl: b.dotUrl,
         readyAt: b.readyAt, pairingExpiresAt: b.pairingExpiresAt, challengeExpiresAt: b.challengeExpiresAt, connected, subscriptionVerified,
+        ...(offered && pickupExpiresInMs > 0 ? { pickupOffer: {
+          assignmentId: offered.assignmentId, runId: offered.runId, operatorId: b.operatorId, expiresInMs: pickupExpiresInMs,
+        } } : {}),
         ...(b.providerKind === "openai_dot" && { subscriptionExpiresInMs: subscriptionVerified ? expiresAt - nowMs : null }),
         // Event subscriptions last at most 24 hours. A ready binding keeps its
         // pairing; the Dot only needs to subscribe again.

@@ -12,7 +12,7 @@ import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { inUuidArray } from "../database-id-filter.js";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { createDb, agents, approvals, principalPermissionGrants, authUsers, companies, companyMemberships, dotAgentBindings, dotRunnerAssignments, dotMailboxItems, activityLog, environments, heartbeatRuns, issues, nativeRunFinalizations, mcpOauthClients, mcpOauthGrants, plugins, builtInManagedResources } from "@paperclipai/db";
+import { createDb, agents, approvals, principalPermissionGrants, authUsers, companies, companyMemberships, dotAgentBindings, dotRunnerAssignments, dotRunnerOperations, dotMailboxItems, activityLog, environments, heartbeatRuns, issues, nativeRunFinalizations, mcpEventSubscriptions, mcpOauthClients, mcpOauthGrants, plugins, builtInManagedResources } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { dotInvitationService } from "../services/dot-invitations.js";
@@ -316,6 +316,62 @@ it("keeps invite routes company-scoped and denies viewers and agent actors", asy
   expect(result.body.agent.id).toBeTruthy();
   expect((await request(app).get(path)).body.agent.id).toBe(result.body.agent.id);
   expect(await db.select().from(agents).where(and(eq(agents.companyId, f.companyId), eq(agents.lifecycleState, "preparing")))).toHaveLength(1);
+});
+
+it("exposes the live Dot chat pickup offer only to its authenticated pairing operator", async () => {
+  const { companyId, userId } = await fixture();
+  const { userId: otherUserId } = await fixture();
+  const bindingId = randomUUID();
+  const clientId = randomUUID();
+  const now = new Date();
+  const deadline = new Date(now.getTime() + 60_000);
+  const [agent] = await db.insert(agents).values({ companyId, name: "Dot", adapterType: "paperclip_runner",
+    status: "running", lifecycleState: "ready", adapterConfig: { provider: "openai_dot", dotBindingId: bindingId } }).returning();
+  const resource = "https://paperclip.example/mcp/runner";
+  await db.insert(mcpOauthClients).values({ id: clientId, name: "Dot QA", redirectUris: ["https://example.test/callback"] });
+  const [grant] = await db.insert(mcpOauthGrants).values({ companyId, userId, clientId, resource,
+    purpose: "agent", agentId: agent.id, scopes: ["paperclip:agent"] }).returning();
+  const [binding] = await db.insert(dotAgentBindings).values({ id: bindingId, companyId, agentId: agent.id, operatorId: userId,
+    providerKind: "openai_dot", status: "ready", grantId: grant.id, readyAt: now }).returning();
+  await db.insert(mcpEventSubscriptions).values({ id: randomUUID(), companyId, grantId: grant.id, bindingId,
+    name: "paperclip.dot.mailbox_updated", arguments: {}, deliveryMaterial: {}, verifiedAt: now, expiresAt: deadline });
+  const [issue] = await db.insert(issues).values({ companyId, title: "Dot chat", conversationUserId: userId,
+    conversationAgentId: agent.id, conversationState: "active", assigneeAgentId: agent.id, status: "in_progress" }).returning();
+  const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, issueId: issue.id, nativeIssueId: issue.id,
+    status: "running", runtimeMode: "native", driverKind: "openai_dot_mcp" }).returning();
+  const [assignment] = await db.insert(dotRunnerAssignments).values({ companyId, agentId: agent.id, bindingId,
+    bindingGeneration: binding.generation, runId: run.id, normalizedSessionId: randomUUID(), turnId: randomUUID(),
+    controllerGeneration: 1, catalogDigest: "synthetic", status: "offered", projection: {},
+    acceptBy: deadline, expiresAt: deadline }).returning();
+
+  const app = express();
+  app.use((req, _res, next) => {
+    const actor = req.headers["x-test-actor"];
+    req.actor = { type: "board", source: actor === "local" ? "local_implicit" : actor === "support" ? "cloud_tenant" : "session",
+      supportSession: actor === "support",
+      userId: actor === "other" ? otherUserId : userId, companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: actor === "viewer" ? "viewer" : "owner", status: "active" }] };
+    next();
+  });
+  app.use(dotRunnerRoutes(db, resource));
+  const read = async (actor = "operator") => (await request(app)
+    .get(`/companies/${companyId}/agents/${agent.id}/dot-binding`).set("x-test-actor", actor).expect(200)).body.binding;
+  const live = await read();
+  expect(live.pickupOffer).toMatchObject({ assignmentId: assignment.id, runId: run.id, operatorId: userId });
+  expect(live.pickupOffer.expiresInMs).toBeGreaterThan(0);
+  expect(live.pickupOffer.expiresInMs).toBeLessThanOrEqual(60_000);
+  for (const actor of ["other", "viewer", "local", "support"]) expect((await read(actor)).pickupOffer).toBeUndefined();
+
+  await db.update(dotRunnerAssignments).set({ acceptBy: new Date(0) }).where(eq(dotRunnerAssignments.id, assignment.id));
+  expect((await read()).pickupOffer).toBeUndefined();
+  await db.update(dotRunnerAssignments).set({ acceptBy: deadline }).where(eq(dotRunnerAssignments.id, assignment.id));
+  const [operation] = await db.insert(dotRunnerOperations).values({ companyId, assignmentId: assignment.id, requestId: randomUUID(),
+    digest: "synthetic", command: { action: "accept" }, status: "admitted" }).returning();
+  expect((await read()).pickupOffer).toBeUndefined();
+  await db.update(dotRunnerOperations).set({ status: "rejected" }).where(eq(dotRunnerOperations.id, operation.id));
+  expect((await read()).pickupOffer?.assignmentId).toBe(assignment.id);
+  await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, run.id));
+  expect((await read()).pickupOffer).toBeUndefined();
 });
 
 it("keeps Duet opt-in, resumes one named invitation and fences stale and cross-provider disconnects", async () => {
