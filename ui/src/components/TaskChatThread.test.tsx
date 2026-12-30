@@ -2167,6 +2167,48 @@ describe("TaskChatThread runtime transcript selection", () => {
     }
   });
 
+  it("keeps the Working clock through a queued Runner claim and reload without advancing connection guidance", () => {
+    vi.useFakeTimers();
+    try {
+      const run = nativeRunningRun();
+      const grok = grokRunnerAgent(run.agentId);
+      const props = { comments: [], onAdd: async () => {}, issueStatus: "in_progress", conversationMode: true,
+        agentMap: new Map([[grok.id, grok]]) };
+      const status = () => container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent;
+      const createdAt = new Date(Date.now() - 21_000).toISOString();
+      renderThread({ ...props, activeRun: { ...run, createdAt, status: "queued", startedAt: null } });
+      expect(status()).toBe("Working for 21s");
+
+      const startedAt = new Date().toISOString();
+      const execution: ExecutionProjection = {
+        phase: "working", label: "Working", cause: null, canStop: true,
+        lastConfirmedActivityAt: startedAt, retryAt: null, attempt: 1, maxAttempts: 3,
+        recoveryOwner: null, nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+      };
+      const activeRun = { ...run, createdAt, startedAt, execution };
+      vi.setSystemTime(Date.now() + 1_000);
+      renderThread({ ...props, activeRun });
+      expect(status()).toBe("Working for 22s");
+
+      vi.setSystemTime(Date.now() + 39_000);
+      render(<TaskChatThread key="reopened" {...props} activeRun={activeRun} />);
+      expect(status()).toBe("Working for 1m 1s");
+      expect(container.querySelector('a[href="/agents/my-grok/runtime"]')).toBeNull();
+
+      const correction = { ...createLongThreadComments()[0]!, body: "Use the second number.",
+        consumedByRunId: run.id, steeredIntoRunId: run.id, conversationAnchorAt: new Date(Date.now() - 3_000) };
+      render(<TaskChatThread key="reopened" {...props} comments={[correction]} activeRun={activeRun} />);
+      expect(status()).toBe("Working for 3s");
+
+      const retry = { ...run, id: "retry", createdAt: new Date(Date.now() - 5_000).toISOString(),
+        startedAt: new Date(Date.now() - 1_000).toISOString() };
+      render(<TaskChatThread key="reopened" {...props} comments={[correction]} activeRun={retry} />);
+      expect(status()).toBe("Working for 5s");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("offers to check the Grok Bot connection after a personal chat waits to start", async () => {
     const run = { ...nativeRunningRun(), status: "queued" as const, startedAt: null };
     const grok = grokRunnerAgent(run.agentId);
@@ -3467,7 +3509,7 @@ describe("TaskChatThread runtime transcript selection", () => {
           agentId: "agent-1",
           agentName: "Runner",
           adapterType: "paperclip_runner",
-          createdAt: "2026-08-25T18:00:00.000Z",
+          createdAt: "2026-08-25T17:59:39.000Z",
           startedAt: "2026-08-25T18:00:00.000Z",
           finishedAt: "2026-08-25T18:00:02.000Z",
         },
@@ -3475,6 +3517,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     });
 
     expect(container.textContent).toContain("Work was in progress.");
+    expect(container.querySelector('[data-testid="task-chat-turn-summary"]')?.textContent).toContain("Stopped after 2s");
     expect(container.querySelector('[data-testid="task-chat-collapsible-marker"] button')?.classList).toContain("text-muted-foreground");
     expect(container.querySelector('[data-testid="task-chat-collapsible-marker"] .text-destructive')).toBeNull();
     expect(
@@ -8591,6 +8634,26 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
     expect(text.indexOf(prompt.body, text.indexOf(prompt.body) + 1)).toBeLessThan(text.indexOf(run.agentName));
     expect(text.indexOf(run.agentName)).toBeLessThan(text.indexOf(receipt.body));
     expect(text.indexOf(receipt.body)).toBeLessThan(text.indexOf(replyAnswer.body));
+  });
+
+  it("counts admission above a fast response and removes the clock once the answer settles", () => {
+    const { run, linked, prompt, receipt, answer, props } = exchange();
+    const createdAt = new Date(Date.parse(run.startedAt) - 21_000).toISOString();
+    const status = () => container.querySelector('[data-testid="task-chat-turn-status-header"]');
+    vi.useFakeTimers({ now: Date.parse(run.startedAt) + 2_000 });
+    try {
+      renderThread({ ...props, comments: [prompt, receipt], activeRun: { ...run, createdAt } });
+      expect(status()?.textContent).toBe("Working for 23s");
+      vi.setSystemTime(Date.parse(linked.finishedAt));
+      nativeTranscriptState.transcriptByRun.set(run.id, [assistantEntry(linked.finishedAt, answer.body, "final")]);
+      for (const key of [undefined, "reload"]) {
+        render(<TaskChatThread key={key} {...props} comments={[prompt, receipt, answer]} linkedRuns={[{ ...linked, createdAt }]} />);
+        expect(container.textContent?.split(answer.body)).toHaveLength(2);
+        expect(status()).toBeNull();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("renders the Working for status indicator above fast responses and preserves alignment with and without a fast response", () => {

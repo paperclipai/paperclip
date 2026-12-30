@@ -309,6 +309,11 @@ specific server holds, such as `Waiting for maintenance`, agent setup, or anothe
 open task of the same routine, visible during admission. Admission normally starts a run within seconds,
 so this startup feedback lasts at most 30 seconds: a turn still queued after that
 with no named hold says `Waiting to start`, without spinner or shimmer.
+For a native Runner turn, keep the live `Working` clock counting from the
+run's creation when the worker claims it. Start a new clock at the latest
+steering message's conversation anchor or at the next run's creation.
+Keep provider pickup, connection guidance and reported run durations on
+their own clocks.
 A queued turn's hold is named once, in the turn header; the turn body adds no
 second line for it. This also applies to `Taking longer than usual…` while
 the submitted message is still waiting for a run.
