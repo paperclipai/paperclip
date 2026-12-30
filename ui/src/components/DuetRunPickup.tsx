@@ -1,11 +1,11 @@
 import type { Agent } from "@paperclipai/shared";
 import type { ActiveRunForIssue } from "@/api/heartbeats";
-import { duetPickupPrompt, DUET_URL } from "@/lib/duet-setup-prompt";
+import { duetPickupPrompt, DUET_ADDRESS, DUET_PICKUP_DESCRIPTION, DUET_PROMPT_AGENT, DUET_URL } from "@/lib/duet-setup-prompt";
 import { issueRunQueueOrder } from "@/lib/issueActiveRun";
 import { Link } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
 import { agentDetailHref } from "@/pages/agent-detail-navigation";
-import { CopyText } from "./CopyText";
+import { AgentSetupPrompt } from "./AgentSetupPrompt";
 
 type PickupRun = Pick<ActiveRunForIssue, "id" | "agentId" | "status" | "startedAt" | "execution">;
 
@@ -31,10 +31,9 @@ export function DuetRunPickup({ activeRun, liveRuns = [], agentMap }: {
         <p>{run.execution?.nextAction ?? (needsAccess ? "Check task access for Claude Duet." : "Ask Claude Duet to collect this work.")}</p>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           {!needsAccess && <>
-            <CopyText text={duetPickupPrompt(run.agentId, run.id)} className="underline underline-offset-2 hover:text-foreground">
-              Copy pickup prompt
-            </CopyText>
-            <a href={DUET_URL} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">Open Claude Duet</a>
+            <AgentSetupPrompt agent={DUET_PROMPT_AGENT} prompt={duetPickupPrompt(run.agentId, run.id)}
+              label="Copy pickup prompt" title={`Collect run ${run.id.slice(0, 8)}`} description={DUET_PICKUP_DESCRIPTION} />
+            <a href={DUET_URL} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">Open {DUET_ADDRESS}</a>
             <Link to={agentDetailHref(ref, "runtime")} className="underline underline-offset-2 hover:text-foreground">View Claude Duet connection</Link>
           </>}
           {(needsAccess || waiting.length > 1) && <Link to={`/agents/${ref}/runs/${run.id}`} className="underline underline-offset-2 hover:text-foreground">

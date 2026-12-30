@@ -7,7 +7,7 @@ import type { ApiDispatch } from "../../services/public-mcp/contracts.js";
 import { directTaskTools } from "./direct-task-tools.js";
 import { pendingDuetPickup, pickUpDuetRun } from "./duet-pickup.js";
 import { duetCanReadRun, duetRunFields, duetTaskCondition, readableDuetTaskIds } from "./duet-authority.js";
-import { connectDuet, duetDirectTaskPolicy, duetInstructions, duetQuestionGuidance, duetToolDefinitions } from "./duet.js";
+import { connectDuet, duetDirectTaskPolicy, duetInstructions, duetPickupInstruction, duetQuestionGuidance, duetToolDefinitions } from "./duet.js";
 import { dotDirectTaskPolicy } from "./dot-direct.js";
 import { grokDirectTaskPolicy } from "./grok-direct.js";
 import { grokChatDecline } from "./grok-chat-decline.js";
@@ -1917,10 +1917,7 @@ export function createDotRunnerMcpTools(
       }) };
       if (name === "paperclip_duet_pick_up") {
         const receipt = await broker.collectDuetWork(principal, String(input.runId));
-        return { outcome: "completed", result: { ...receipt,
-          instruction: receipt.assignment ? "Read this assignment and accept it if offered."
-            : ["running", "queued"].includes(receipt.status) ? "Check this same runId again for the offer. Do not start another turn."
-            : "The run is terminal. Check the saved task result." } };
+        return { outcome: "completed", result: { ...receipt, instruction: duetPickupInstruction(receipt) } };
       }
       name = name.replace(/^paperclip_(grok|duet)_/, "paperclip_dot_");
       let result: unknown;

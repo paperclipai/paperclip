@@ -2329,7 +2329,7 @@ describe("TaskChatThread runtime transcript selection", () => {
       permittedActions: [], predecessorRunId: null, successorRunId: null };
     const link = () => container.querySelector<HTMLAnchorElement>('a[href="https://claude.ai/duet"]');
     const copyPickup = async () => {
-      const copy = [...container.querySelectorAll("button")].find(button => button.textContent === "Copy pickup prompt");
+      const copy = container.querySelector<HTMLButtonElement>('button[aria-label="Copy pickup prompt"]');
       await act(async () => { copy!.click(); });
       return write.mock.calls.at(-1)?.[0];
     };
@@ -2381,7 +2381,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     // The agent list may still be loading. Only the projection identifies pickup work.
     const props = { comments: [], onAdd: async () => {}, issueStatus: "in_progress", issueId: "task-one",
       conversationMode: surface === "chat", liveRuns: [queued(2), queued(1), activeRun], activeRun };
-    const buttons = () => [...container.querySelectorAll("button")].filter(b => b.textContent === "Copy pickup prompt");
+    const buttons = () => [...container.querySelectorAll<HTMLButtonElement>('button[aria-label="Copy pickup prompt"]')];
     render(<Thread {...props} />);
     expect(buttons()).toHaveLength(2);
     render(<Thread key="reload" {...props} />);
