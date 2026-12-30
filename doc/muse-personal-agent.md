@@ -76,6 +76,8 @@ The first eligible check after a gap saves contact immediately and asks the queu
 
 ### When a previous Stop blocks pickup
 
+If setup shows **Review previous Muse work**, choose **Review in Runtime settings**. The invitation waits while a previous worker or its changes remain unconfirmed. Reconnecting the same agent cannot clear either condition. Setup can resume after the review is complete.
+
 If you see **Confirm earlier Muse worker stopped**, choose **View Muse connection**. The previous worker can report that it stopped. Paperclip still needs an operator to verify the exact assignment and run in Muse. Check for any review notice before proceeding. Cancel any queued request you no longer want. After independent verification, choose **Attest this worker stopped**, compare the assignment and run, then confirm. Leave the hold in place if you cannot verify the stop.
 
 If you see **Review unresolved Muse effects**, check the earlier run and the saved changes before taking any further action. Confirming that the worker stopped leaves unresolved operations blocked. Once the stop hold clears, Paperclip rechecks the original queued message under the usual admission rules. Do not send it again.
