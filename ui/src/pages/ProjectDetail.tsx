@@ -28,7 +28,6 @@ import { ProjectWorkspacesContent } from "../components/ProjectWorkspacesContent
 import { MembershipAction } from "../components/MembershipAction";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { useAgentChatEnabled } from "../hooks/useAgentChatEnabled";
-import { useExperimentalProjectBasedChats } from "../lib/experimental-project-based-chats";
 import { StarToggle } from "../components/StarToggle";
 import { persistCoordinatorProjectVisit } from "@/lib/coordinator-recents";
 import { projectRouteRef } from "../lib/utils";
@@ -45,7 +44,6 @@ import {
 import { useProjectWorkspacesVisibility } from "./project-detail/useProjectWorkspacesVisibility";
 import { useProjectPageHeader } from "./project-detail/ProjectPageHeader";
 import { Button } from "@/components/ui/button";
-import { hasProjectChatParam } from "@/lib/shell-navigation";
 import { cn } from "@/lib/utils";
 import { PluginLauncherOutlet } from "@/plugins/launchers";
 import { PluginSlotMount, PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
@@ -80,7 +78,6 @@ export function ProjectDetail() {
   const workspace = useCoordinatorWorkspaceEnabled();
   const classicWorkspace = workspace.loaded && !workspace.enabled;
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
-  const projectBasedChatsEnabled = useExperimentalProjectBasedChats();
   const { closePanel } = usePanel();
   const { pushToast } = useToastActions();
   const queryClient = useQueryClient();
@@ -104,9 +101,8 @@ export function ProjectDetail() {
   const activeView = resolvedView ?? "tasks";
   const pluginTabFromSearch = isProjectPluginTab(activeView) ? activeView : null;
   const isSettingsView = isProjectSettingsView(activeView);
-  const projectChatAvailable = projectBasedChatsEnabled && agentChatEnabled;
-  const showProjectChat =
-    (projectChatAvailable || (hasProjectChatParam(location.search) && agentChatEnabled)) && activeView === "tasks" && !filter;
+  const projectChatAvailable = agentChatEnabled;
+  const showProjectChat = projectChatAvailable && activeView === "tasks" && !filter;
 
   // Subscribe to the shared company projects list so cold slug loads resolve
   // project.id and mount CanonicalTasksView as soon as projects.list completes,

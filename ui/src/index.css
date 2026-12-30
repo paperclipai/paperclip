@@ -3941,6 +3941,9 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   --question-markdown-image-margin-y: calc(var(--spacing) * 1.5);
   --question-markdown-inline-image-max-h: calc(var(--spacing) * 16);
   --question-markdown-inline-image-margin-y: calc(var(--spacing) * 0.5);
+  --thread-inline-image-max-h: min(33vh, 22.5rem);
+  --thread-inline-image-row-max-h: min(26vh, 15rem);
+  --thread-inline-image-row-gap: calc(var(--spacing) * 2);
 }
 :root:where([data-ui-refresh]) {
   --link-preview-conflicts: var(--priority-high);
@@ -4017,6 +4020,44 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
 .paperclip-markdown img {
   border-radius: calc(var(--radius) + 2px);
   box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--foreground) 10%, transparent);
+}
+
+.paperclip-markdown-thread-images img {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: var(--thread-inline-image-max-h);
+  object-fit: contain;
+  margin-block: calc(var(--spacing) * 2);
+}
+
+.paperclip-markdown-thread-images img[role="button"]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.paperclip-markdown-image-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--thread-inline-image-row-gap);
+  margin-block: calc(var(--spacing) * 2.5);
+}
+
+.paperclip-markdown-image-row > a {
+  display: inline-flex;
+  max-width: 100%;
+}
+
+.paperclip-markdown-thread-images .paperclip-markdown-image-row img,
+.paperclip-markdown-image-row img {
+  display: block;
+  margin: 0;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: var(--thread-inline-image-row-max-h);
+  object-fit: contain;
 }
 
 .paperclip-markdown-table-scroll {

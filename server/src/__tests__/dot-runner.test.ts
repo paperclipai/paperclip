@@ -217,15 +217,24 @@ describe("durable Dot Runner integration", () => {
     await f.events.stop();
   }, 30000);
 
-  it("does not add an assignment inbox anchor to Dot reads", async () => {
-    const f = await fixture();
+  async function liveDotOffer(now: () => number = Date.now) {
+    const f = await fixture({ now });
     const { run, assignment } = await offeredWork(f);
-    const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Dot task",
-      assigneeAgentId: f.agent.id, executionRunId: run.id, status: "in_progress" }).returning({ id: issues.id });
-    await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issue!.id,
+    const companyId = f.company.id;
+    const [task] = await db.insert(issues).values({
+      companyId, title: "Recover the existing offer", status: "in_progress",
+      assigneeAgentId: f.agent.id, executionRunId: run.id,
+    }).returning({ id: issues.id });
+    const issueId = task!.id;
+    await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId,
       nativeSessionId: assignment.normalizedSessionId }).where(eq(heartbeatRuns.id, run.id));
-    await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: f.company.id, issueId: issue!.id,
-      phase: "observed", controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000) });
+    await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId, issueId, phase: "observed",
+      controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000) });
+    return { f, run, assignment, issueId };
+  }
+
+  it("does not add an assignment inbox anchor to Dot reads", async () => {
+    const { f, assignment } = await liveDotOffer();
     const work = await f.broker.read(f.principal, assignment.id);
     expect(work).not.toHaveProperty("assignmentInboxAfter");
     await f.events.stop();
@@ -1100,6 +1109,110 @@ describe("durable Dot Runner integration", () => {
     }
   }, 30000);
 
+  it("rediscovers an unaccepted Dot offer after draining the reminder during controller handoff", async () => {
+    let now = Date.now();
+    const { f, run, assignment, issueId } = await liveDotOffer(() => now);
+    const call = grokTestClient(f);
+    const drain = (after = 0) => call("paperclip_dot_inbox", { after });
+    const assignmentId = assignment.id;
+    await f.tickDotEvents();
+    const first = await drain();
+    const original = first.items.find((item: typeof dotMailboxItems.$inferSelect) => item.assignmentId === assignmentId);
+    expect(original).toMatchObject({ kind: "assignment", references: { assignmentId } });
+    await expect(call("paperclip_dot_read", { assignmentId })).resolves.toMatchObject({ status: "offered" });
+
+    await db.update(nativeRunFinalizations).set({ recoveryState: "awaiting_runner_reattach",
+      controllerGeneration: assignment.controllerGeneration + 1, leaseExpiresAt: new Date(Date.now() + 60_000),
+      recoveryHistory: [{ disposition: "reattach_remote_runner", at: new Date().toISOString() }],
+    }).where(eq(nativeRunFinalizations.runId, run.id));
+    now += 60_000;
+    await f.events.tick(null);
+    await f.tickDotEvents();
+    const reminder = await drain(first.nextCursor);
+    expect(reminder.items).toMatchObject([{ kind: "assignment", assignmentId, references: original.references }]);
+    expect(reminder).not.toHaveProperty("pendingOffer");
+    await expect(f.broker.read(f.principal, assignmentId)).rejects.toThrow("execution authority");
+
+    const port = f.broker.port({ binding: { companyId: f.company.id, agentId: f.agent.id, runId: run.id, issueId },
+      provider: { kind: "openai_dot", binding: f.snapshot } });
+    const detach = await port.attach(vi.fn(), undefined, true);
+    onTestFinished(detach);
+    const retry = await drain(reminder.nextCursor);
+    expect(retry).toMatchObject({ items: [], nextCursor: reminder.nextCursor });
+    expect(retry.pendingOffer).toEqual({ assignmentId, revision: assignment.revision,
+      acceptByUnixMs: assignment.acceptBy.getTime(), nextAction: expect.stringContaining("paperclip_dot_read") });
+    expect(retry.pendingOffer.nextAction).toContain("paperclip_dot_accept");
+    expect(first.pendingOffer).toEqual(retry.pendingOffer);
+    expect(await drain(retry.nextCursor)).toEqual(retry);
+    await expect(call("paperclip_dot_read", { assignmentId })).resolves.toMatchObject({ status: "offered" });
+    const receipts = () => db.select({ requestId: dotRunnerOperations.requestId })
+      .from(dotRunnerOperations).where(eq(dotRunnerOperations.assignmentId, assignmentId));
+    expect(await receipts()).toEqual([]);
+    await detach();
+    const requestId = randomUUID();
+    await expect(f.broker.operation(f.principal, assignmentId, requestId, "accept", {}, undefined, { deadline: performance.now() }))
+      .resolves.toMatchObject({ status: "pending", requestId });
+    expect(await drain(retry.nextCursor)).not.toHaveProperty("pendingOffer");
+    expect(await receipts()).toEqual([{ requestId }]);
+    now += 60_000;
+    await f.tickDotEvents();
+    expect(f.received.filter(event => event.data?.kind === "assignment")).toHaveLength(2);
+  });
+
+  it("drains Dot correction pages before surfacing the current offer and preserves the cursor on pause", async () => {
+    const { f, assignment } = await liveDotOffer();
+    const first = await f.broker.mailbox(f.principal);
+    const drain = (after: number) => f.broker.mailbox(f.principal, after);
+    const corrections = await db.insert(dotMailboxItems).values(Array.from({ length: 51 }, () => ({
+      companyId: f.company.id, bindingId: f.snapshot.bindingId, bindingGeneration: f.snapshot.bindingGeneration,
+      assignmentId: assignment.id, kind: "follow_up" as const, sourceEventId: randomUUID(), references: { commentId: randomUUID() },
+    }))).returning();
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agent.id));
+    const paused = await drain(first.nextCursor);
+    expect(paused).toMatchObject({ items: [], nextCursor: first.nextCursor });
+    expect(paused).not.toHaveProperty("pendingOffer");
+    await db.update(agents).set({ status: "active" }).where(eq(agents.id, f.agent.id));
+    const page = await drain(paused.nextCursor);
+    expect(page.items).toEqual(corrections.slice(0, 50));
+    expect(page).not.toHaveProperty("pendingOffer");
+    const last = await drain(page.nextCursor);
+    expect(last.items).toEqual(corrections.slice(50));
+    expect(last).toMatchObject({ pendingOffer: { assignmentId: assignment.id } });
+  });
+
+  it("hides a Dot offer when task, run, grant, generation or deadline authority changes", async () => {
+    const { f, assignment, run, issueId } = await liveDotOffer();
+    const { nextCursor } = await f.broker.mailbox(f.principal);
+    const drain = () => f.broker.mailbox(f.principal, nextCursor);
+    const hidden = async () => expect(await drain()).not.toHaveProperty("pendingOffer");
+    const target = eq(dotRunnerAssignments.id, assignment.id);
+    expect(await drain()).toMatchObject({ pendingOffer: { assignmentId: assignment.id } });
+    await db.update(companies).set({ status: "paused" }).where(eq(companies.id, f.company.id));
+    await hidden();
+    await db.update(companies).set({ status: "active" }).where(eq(companies.id, f.company.id));
+    await db.update(agents).set({ adapterConfig: { provider: "openai_dot", dotBindingId: randomUUID() } }).where(eq(agents.id, f.agent.id));
+    await hidden();
+    await db.update(agents).set({ adapterConfig: { provider: "openai_dot", dotBindingId: f.snapshot.bindingId } }).where(eq(agents.id, f.agent.id));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    await hidden();
+    await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, issueId));
+    await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, run.id));
+    await hidden();
+    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, run.id));
+    for (const change of [
+      { acceptBy: new Date(0) }, { expiresAt: new Date(0) }, { bindingGeneration: assignment.bindingGeneration + 1 },
+      { status: "accepted" as const }, { status: "settled" as const }, { status: "fenced" as const },
+    ]) {
+      await db.update(dotRunnerAssignments).set({ status: "offered", acceptBy: assignment.acceptBy,
+        expiresAt: assignment.expiresAt, bindingGeneration: assignment.bindingGeneration, ...change }).where(target);
+      await hidden();
+    }
+    await db.update(dotRunnerAssignments).set({ status: "offered" }).where(target);
+    expect(await drain()).toMatchObject({ pendingOffer: { assignmentId: assignment.id } });
+    await db.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, f.principal.grant.id));
+    await expect(drain()).rejects.toThrow("authority");
+  });
+
   it.each(["offered", "accepted", "fenced", "expired"] as const)("sends one pickup reminder only for a current unaccepted Dot offer (%s)", async state => {
     let now = Date.now();
     const f = await fixture({ now: () => now });
@@ -1679,11 +1792,15 @@ describe("durable Dot Runner integration", () => {
       await port.dispatch(offer);
       expect.soft(updates).toHaveLength(1);
       const [assignment] = await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.runId, runId));
+      const inbox = await f.broker.mailbox(f.principal);
+      if (provider === "openai_dot") expect(inbox).toMatchObject({ pendingOffer: { assignmentId: assignment!.id } });
+      else expect(inbox).not.toHaveProperty("pendingOffer");
       const requestId = randomUUID();
       await f.broker.operation(f.principal, assignment!.id, requestId, "accept", {});
       const acceptance = { sourceEventId: randomUUID(), payload: { binding, requestId, outcome: { status: "accepted" } } };
       await port.settle(acceptance);
       expect(await Promise.all(updates)).toEqual(["waiting_for_provider", "working"]);
+      expect(await f.broker.mailbox(f.principal, inbox.nextCursor)).not.toHaveProperty("pendingOffer");
       await port.settle(acceptance);
       expect(updates).toHaveLength(2);
     } finally {
@@ -1716,6 +1833,7 @@ describe("durable Dot Runner integration", () => {
     const send = vi.fn(async () => {});
     let detach: (() => Promise<void>) | undefined;
     try {
+      expect(await f.broker.mailbox(f.principal)).not.toHaveProperty("pendingOffer");
       await expect(f.broker.operation(f.principal, assignmentId, requestId, "accept", {}))
         .resolves.toMatchObject({ status: "pending", requestId });
       await port.settle({ sourceEventId: randomUUID(), payload: { requestId, binding: { ...f.snapshot, runId: run.id,

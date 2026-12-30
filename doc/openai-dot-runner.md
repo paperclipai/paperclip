@@ -138,10 +138,19 @@ missing discovery document. See [OpenAI's authentication guidance](https://devel
 Events contain mailbox references. A successful webhook only records delivery.
 If an assignment still awaits acceptance 45 seconds after delivery, Paperclip
 sends one reminder with a fresh mailbox cursor for the same assignment.
-Dot drains the inbox after its saved cursor,
-reads the assignment, and explicitly accepts it before executing tools. A
-webhook `2xx` does not mean Dot accepted or started the task. Duplicate or
-out-of-order events must not create another assignment.
+Dot drains `paperclip_dot_inbox` after its saved cursor. Process the mailbox
+references in order, including corrections and fences. Continue with
+`nextCursor` while a page contains 50 items and the cursor advances.
+
+Check `pendingOffer` on the final page, even when `items` is empty. This
+reference identifies an offer that still needs acceptance. If a controller
+handoff interrupted pickup, drain again after recovery with the saved cursor.
+The same assignment can reappear without a new event or a cursor change.
+Use `paperclip_dot_read` with its `assignmentId` to check the current revision
+and status. If still offered, explicitly call `paperclip_dot_accept` before
+`acceptByUnixMs`. Reuse the same request ID for retries. Check a pending
+acceptance with `paperclip_dot_operation_status` before executing tools.
+Neither a delivered webhook nor an inbox read starts work.
 
 For a low-risk direct text message from the pairing operator, the offered
 `paperclip_dot_read` response can start with `toolUsageInstructions` before

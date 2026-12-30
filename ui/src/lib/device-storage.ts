@@ -17,7 +17,6 @@ export const DEVICE_STORAGE_KEYS = {
   sharedPollPrefix: "paperclip:shared-poll:",
   legacyUi: "paperclip.legacy-ui",
   experimentalMinichat: "paperclip.experimental-minichat",
-  experimentalProjectBasedChats: "paperclip.experimental-project-based-chats",
   theme: "paperclip.theme",
   analyticsConsent: "paperclip.analyticsConsent",
   // This browser's sign-in to a local board as the operator of this computer.
