@@ -512,7 +512,11 @@ export function taskBridgeApiRequest(tool: string, input: Record<string, any>, c
     ? { title: input.title, format: "markdown", body: input.body, baseRevisionId: input.baseRevisionId }
     : tool === "react_to_message" ? { emoji: input.emoji, ...(input.commentId ? { commentId: input.commentId } : {}), ...(input.remove === true ? { remove: true } : {}) }
     : tool === "set_chat_updates" ? { updateLevel: input.level, ...(input.note === undefined ? {} : { updateNote: input.note }) } : undefined;
-  return { operationId: operation.operationId, pathParams: { id: input.taskId ?? currentTaskId, ...(input.key ? { key: input.key } : {}) }, ...(body ? { body } : {}) };
+  // The route returns open review threads without their text unless asked. An agent that sees only the
+  // highlighted passage edits the document and resolves the thread without knowing what the reviewer wrote.
+  const query = tool === "read_task_document" ? { includeAnnotationComments: "true" } : undefined;
+  return { operationId: operation.operationId, pathParams: { id: input.taskId ?? currentTaskId, ...(input.key ? { key: input.key } : {}) },
+    ...(query ? { query } : {}), ...(body ? { body } : {}) };
 }
 
 function hireAgentApiRequest(input: Record<string, unknown>, binding: Pick<Binding, "companyId" | "agentId" | "issueId">): RunnerApiCall {
