@@ -16,6 +16,26 @@ function fixture() {
 }
 
 describe("wake recovery deferral", () => {
+  it.each(["execution_review_requested", "execution_approval_requested", "execution_changes_requested"])(
+    "persists %s without a comment while the previous owner releases the issue", async reason => {
+      const f = fixture();
+      const contextSnapshot = { source: "issue.execution_stage", wakeReason: reason, interruptedRunId: "previous" };
+      const wait = { ...condition, recoveryActionId: null };
+      await f.defer({ ...input, request: { ...request, reason }, condition: wait, contextSnapshot });
+      expect(f.insertDeferred).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        reason, payload: { issueId: "issue", _paperclipWakeContext: contextSnapshot, executionWait: wait },
+      }));
+      expect(f.recordWait).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps the diagnostic for a stage waiting on an explicit recovery action", async () => {
+    const f = fixture();
+    await f.defer({ ...input, contextSnapshot: { source: "issue.execution_stage" } });
+    expect(f.recordWait).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ condition }));
+    expect(f.insertDeferred).not.toHaveBeenCalled();
+  });
+
   it("saves a scoped comment receipt before confirming admission", async () => {
     const f = fixture();
     f.insertDeferred.mockRejectedValueOnce(new Error("save failed"));

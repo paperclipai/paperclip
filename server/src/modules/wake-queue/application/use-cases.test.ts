@@ -151,6 +151,32 @@ function createFakeRecovery(): RecoveryEscalationPort {
 }
 
 describe("releaseIssueExecution", () => {
+  it.each(["current", "new attempt", "new decision", "reassigned", "completed"])(
+    "checks the stage under the issue lock before promotion (%s)", async scenario => {
+      const changes = scenario === "new decision";
+      const reason = changes ? "execution_changes_requested" : "execution_review_requested";
+      const queue = [wakeCandidate({ source: "assignment", reason, deferredContextSeed: {
+        source: "issue.execution_stage", wakeReason: reason, executionStage: { stageId: "review" },
+        ...(changes ? { stageDecisionId: "old" } : { stageAttemptId: "attempt" }),
+      } })];
+      const transaction = createFakeTransaction({ findNextDeferredWake: vi.fn(async () => queue.shift() ?? null) });
+      const issue = { ...ISSUE, assigneeAgentId: scenario === "reassigned" ? "other" : AGENT.id,
+        executionState: {
+          status: changes ? "changes_requested" : scenario === "completed" ? "completed" : "pending",
+          currentStageId: "review", currentStageAttemptId: scenario === "new attempt" ? "next" : "attempt",
+          currentParticipant: { type: "agent", agentId: AGENT.id }, lastDecisionId: "new",
+        },
+      };
+      const release = createReleaseIssueExecution({
+        issueLock: createFakeIssueLock(createFakeHost(), transaction, issue), recovery: createFakeRecovery(),
+      });
+      const result = await release({ companyId: RUN.companyId, runId: RUN.id, now: new Date(), suppressImmediateRecovery: true });
+      expect(result.outcome.kind).toBe(scenario === "current" ? "promoted" : "released");
+      expect(transaction.cancelDeferredWake).toHaveBeenCalledTimes(scenario === "current" ? 0 : 1);
+      expect(transaction.finalizePromotedWake).toHaveBeenCalledTimes(scenario === "current" ? 1 : 0);
+    },
+  );
+
   const original = "original-comment";
   const earlier = "earlier-correction";
   const correction = "target-correction";
