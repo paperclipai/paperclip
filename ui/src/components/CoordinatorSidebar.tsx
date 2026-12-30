@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Inbox, Boxes, CircleCheck, Compass, Database, Folder, History, LayoutDashboard, MessageCircle, MoreHorizontal, Network, Plus, Repeat, Search, Settings, SquarePen, Unplug, type LucideIcon } from "lucide-react";
 import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
@@ -15,7 +15,10 @@ import { useDialogActions } from "@/context/DialogContext";
 import { useSidebar } from "@/context/SidebarContext";
 import {
   buildCoordinatorRecents,
-  recordProjectRecentVisit,
+  getCoordinatorProjectVisitsScope,
+  persistCoordinatorProjectVisit,
+  readCoordinatorProjectVisits,
+  subscribeCoordinatorProjectVisits,
   type CoordinatorProjectVisits,
 } from "@/lib/coordinator-recents";
 import type { RecentTaskEntry } from "@/lib/recent-tasks";
@@ -50,6 +53,7 @@ const NO_AGENTS: readonly Agent[] = [];
 const NO_CHATS: readonly Issue[] = [];
 const NO_PROJECTS: readonly Project[] = [];
 const NO_RECENT_TASKS: never[] = [];
+const EMPTY_PROJECT_VISITS: CoordinatorProjectVisits = { scope: "", entries: {} };
 const TASK_PIN_ID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 const moreDestinations = [
@@ -198,6 +202,16 @@ function SidebarNavigationScrollRegion({
 
 function parseActiveChatAgentRef(pathname: string): string | null {
   const match = pathname.match(/^(?:\/[^/]+)?\/chats\/([^/]+)\/?$/);
+  if (!match?.[1]) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+function parseActiveProjectRef(pathname: string): string | null {
+  const match = pathname.match(/\/projects\/([^/]+)/);
   if (!match?.[1]) return null;
   try {
     return decodeURIComponent(match[1]);
@@ -366,16 +380,31 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       ?? primaryNavRef.current?.querySelector<HTMLAnchorElement>("a");
     pinnedLink?.focus();
   }, [unpinnedDestinations, orderedPins]);
-  // Only project IDs and activity timestamps are kept in memory. Labels and task lists
-  // always come from the authorized API, scoped to the current person/company.
-  const scope = `${companyId}:${userId}`;
-  const [projectVisits, setProjectVisits] = useState<CoordinatorProjectVisits>({ scope, entries: {} });
+  // Only project IDs and visit timestamps are persisted locally per company/user.
+  // Labels, icons, and authorization always come from the company projects API.
+  const scope = companyId ? getCoordinatorProjectVisitsScope(companyId, userId) : "";
+  const subscribeProjectVisits = useCallback(
+    (onStoreChange: () => void) =>
+      scope && session.isSuccess ? subscribeCoordinatorProjectVisits(scope, onStoreChange) : () => {},
+    [scope, session.isSuccess],
+  );
+  const getProjectVisitsSnapshot = useCallback(
+    () => (scope && session.isSuccess ? readCoordinatorProjectVisits(scope) : EMPTY_PROJECT_VISITS),
+    [scope, session.isSuccess],
+  );
+  const projectVisits = useSyncExternalStore(
+    subscribeProjectVisits,
+    getProjectVisitsSnapshot,
+    () => EMPTY_PROJECT_VISITS,
+  );
   useEffect(() => {
-    const ref = location.pathname.match(/\/projects\/([^/]+)/)?.[1];
-    const project = projectList.find(item => item.id === ref || projectRouteRef(item) === ref);
+    if (!companyId || !session.isSuccess) return;
+    const ref = parseActiveProjectRef(location.pathname);
+    if (!ref) return;
+    const project = projectList.find(item => item.companyId === companyId && (item.id === ref || projectRouteRef(item) === ref));
     if (!project) return;
-    setProjectVisits(previous => recordProjectRecentVisit(previous, scope, project));
-  }, [location.pathname, projectList, scope]);
+    persistCoordinatorProjectVisit(companyId, userId, project);
+  }, [companyId, location.pathname, projectList, session.isSuccess, userId]);
   const recents = useMemo(() => buildCoordinatorRecents({
     agents: agentList,
     chats: chatList,
