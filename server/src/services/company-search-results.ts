@@ -76,7 +76,7 @@ export function selectPrimarySnippets(row: IssueSearchRow, normalizedQuery: stri
     },
   ].filter((source) => matchedFields.has(source.field));
   const coverage = (source: { text: string | null; tokenCoverage?: number | null }) =>
-    source.tokenCoverage ?? tokens.filter((term) => (source.text ?? "").toLowerCase().includes(term)).length;
+    source.tokenCoverage ?? tokens.filter((term) => (source.text ?? "").toLowerCase().includes(term.toLowerCase())).length;
   context.sort((left, right) => coverage(right) - coverage(left));
   const contextSnippets = context.map((source) =>
     createSnippet(source.field, source.label, source.text, terms, { preNormalized: source.preNormalized }),
@@ -137,11 +137,12 @@ export function issueResult(
 
 export function scoreSimpleRow(row: SimpleSearchRow, normalizedQuery: string, tokens: string[]) {
   const haystack = [row.title, row.description, row.role].filter(Boolean).join(" ").toLowerCase();
-  let score = haystack.includes(normalizedQuery) ? 90 : 0;
+  const foldedQuery = normalizedQuery.toLowerCase();
+  let score = haystack.includes(foldedQuery) ? 90 : 0;
   for (const token of tokens) {
-    if (haystack.includes(token)) score += 20;
+    if (haystack.includes(token.toLowerCase())) score += 20;
   }
-  if (row.title.toLowerCase().startsWith(normalizedQuery)) score += 80;
+  if (row.title.toLowerCase().startsWith(foldedQuery)) score += 80;
   return score * 10;
 }
 
