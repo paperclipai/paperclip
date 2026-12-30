@@ -155,15 +155,23 @@ export async function prepareRemoteManagedRuntime(input: {
     : baseWorkspaceRemoteDir;
   let runtimeRootDir = path.posix.join(workspaceRemoteDir, ".paperclip-runtime", input.adapterKey);
   let privateRuntimeDir: string | null = null;
-  const cleanupPrivateRuntime = async () => {
-    if (!privateRuntimeDir) return;
+  let privateRuntimeCleanupPromise: Promise<void> | null = null;
+  const cleanupPrivateRuntime = () => {
+    if (!privateRuntimeDir) return Promise.resolve();
+    if (privateRuntimeCleanupPromise) return privateRuntimeCleanupPromise;
     const target = privateRuntimeDir;
-    privateRuntimeDir = null;
-    await runSshCommand(
-      input.spec,
-      `chmod -R u+w -- ${shellQuote(target)} 2>/dev/null || true; rm -rf -- ${shellQuote(target)}`,
-      { timeoutMs: 15_000 },
-    );
+    return (privateRuntimeCleanupPromise = (async () => {
+      try {
+        await runSshCommand(
+          input.spec,
+          `chmod -R u+w -- ${shellQuote(target)} 2>/dev/null || true; rm -rf -- ${shellQuote(target)}`,
+          { timeoutMs: 15_000 },
+        );
+        privateRuntimeDir = null;
+      } finally {
+        privateRuntimeCleanupPromise = null;
+      }
+    })());
   };
 
   const preparedWorkspace = syncWorkspace

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -83,6 +83,58 @@ describe("remote managed runtime", () => {
     const cleanupCall = runSshCommand.mock.calls.find(call => typeof call[1] === "string" && call[1].includes("/tmp/paperclip-ssh-runtime.readonly"));
     expect(cleanupCall).toBeDefined();
     expect(cleanupCall![1]).toBe("chmod -R u+w -- '/tmp/paperclip-ssh-runtime.readonly' 2>/dev/null || true; rm -rf -- '/tmp/paperclip-ssh-runtime.readonly'");
+  });
+
+  it("removes real filesystem trees containing read-only 0444 files and 0555 directories", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-readonly-removal-"));
+    cleanupDirs.push(root);
+    const sub = path.join(root, "readonly-dir");
+    await mkdir(sub, { recursive: true });
+    const file = path.join(sub, "LICENSE");
+    await writeFile(file, "read-only content\n", { mode: 0o444 });
+    await chmod(sub, 0o555);
+
+    // Verify standard rm -rf fails without write permissions on directory
+    const exec = promisify(execFile);
+    await expect(exec("sh", ["-c", `rm -rf -- '${root}'`])).rejects.toThrow();
+
+    // Verify cleanup command with chmod -R u+w successfully removes the tree
+    const command = `chmod -R u+w -- '${root}' 2>/dev/null || true; rm -rf -- '${root}'`;
+    await exec("sh", ["-c", command]);
+    await expect(stat(root)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("preserves privateRuntimeDir for retry when cleanup fails", async () => {
+    runSshCommand.mockResolvedValueOnce({ stdout: "/tmp/paperclip-ssh-runtime.retryfail\n", stderr: "" });
+    const restore = vi.fn(async () => {});
+    const runtime = await prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "retry-fail-test", adapterKey: "codex", workspaceLocalDir: "/unused", syncWorkspace: false,
+      privateRuntime: true, assets: [{ key: "home", localDir: "/fixture", restore }],
+    });
+    runSshCommand.mockRejectedValueOnce(new Error("temporary network glitch"));
+    await expect(runtime.disposeRuntime()).rejects.toThrow("temporary network glitch");
+
+    // Second attempt succeeds when connection restores
+    runSshCommand.mockResolvedValueOnce({ stdout: "", stderr: "" });
+    await expect(runtime.disposeRuntime()).resolves.toBeUndefined();
+    expect(runSshCommand).toHaveBeenCalledTimes(3);
+  });
+
+  it("shares in-flight cleanup promise across concurrent calls", async () => {
+    runSshCommand.mockResolvedValueOnce({ stdout: "/tmp/paperclip-ssh-runtime.concurrent\n", stderr: "" });
+    const restore = vi.fn(async () => {});
+    const runtime = await prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "concurrent-cleanup-test", adapterKey: "codex", workspaceLocalDir: "/unused", syncWorkspace: false,
+      privateRuntime: true, assets: [{ key: "home", localDir: "/fixture", restore }],
+    });
+    runSshCommand.mockImplementation(async () => {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      return { stdout: "", stderr: "" };
+    });
+    await Promise.all([runtime.disposeRuntime(), runtime.disposeRuntime()]);
+    expect(runSshCommand).toHaveBeenCalledTimes(2);
   });
 
   it("does not fail workspace restore when disposable private runtime cleanup fails after successful restore", async () => {
