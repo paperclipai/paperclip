@@ -16,7 +16,7 @@ export function DuetRunPickup({ activeRun, liveRuns = [], agentMap }: {
 }) {
   const runs = liveRuns.filter(run => run.id !== activeRun?.id);
   if (activeRun) runs.push(activeRun);
-  const waiting = runs.filter(run => run.execution?.manualPickup === "claude_duet" &&
+  const waiting = runs.filter(run => (run.execution?.manualPickup === "claude_duet" || run.execution?.cause === "duet_task_access") &&
     ((run.status === "queued" && !run.startedAt && run.execution.phase === "queued") ||
       (run.status === "running" && run.execution.phase === "waiting_for_provider")));
   if (!waiting.length) return null;
@@ -25,15 +25,18 @@ export function DuetRunPickup({ activeRun, liveRuns = [], agentMap }: {
     {waiting.map(run => {
       const agent = agentMap?.get(run.agentId);
       const ref = agent ? agentRouteRef(agent) : run.agentId;
+      const needsAccess = run.execution?.cause === "duet_task_access";
       return <div key={run.id} className="space-y-1">
-        <p>{run.execution?.nextAction ?? "Ask Claude Duet to collect this work."}</p>
+        <p>{run.execution?.nextAction ?? (needsAccess ? "Check task access for Claude Duet." : "Ask Claude Duet to collect this work.")}</p>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <CopyText text={duetPickupPrompt(run.agentId, run.id)} className="underline underline-offset-2 hover:text-foreground">
-            Copy pickup prompt
-          </CopyText>
-          <a href={DUET_URL} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">Open Claude Duet</a>
-          <Link to={agentDetailHref(ref, "runtime")} className="underline underline-offset-2 hover:text-foreground">View Claude Duet connection</Link>
-          {waiting.length > 1 && <Link to={`/agents/${ref}/runs/${run.id}`} className="underline underline-offset-2 hover:text-foreground">
+          {!needsAccess && <>
+            <CopyText text={duetPickupPrompt(run.agentId, run.id)} className="underline underline-offset-2 hover:text-foreground">
+              Copy pickup prompt
+            </CopyText>
+            <a href={DUET_URL} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">Open Claude Duet</a>
+            <Link to={agentDetailHref(ref, "runtime")} className="underline underline-offset-2 hover:text-foreground">View Claude Duet connection</Link>
+          </>}
+          {(needsAccess || waiting.length > 1) && <Link to={`/agents/${ref}/runs/${run.id}`} className="underline underline-offset-2 hover:text-foreground">
             View run {run.id.slice(0, 8)}
           </Link>}
         </div>
