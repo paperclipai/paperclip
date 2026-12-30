@@ -310,17 +310,23 @@ function stripLeadingTeamsBotMentions(
   return working;
 }
 
-export function stripTeamsTitleMentions(
-  endpoint: Partial<
-    Pick<EndpointRow, "botExternalId" | "botDisplayName" | "botUsername">
-  >,
-  message: Pick<Message, "text" | "isMention"> & { raw?: unknown },
-): string {
+export function teamsBotMentionNames(
+  endpoint: Partial<Pick<EndpointRow, "botExternalId" | "botUsername">>,
+  message: Pick<Message, "isMention"> & { raw?: unknown },
+): string[] {
   const names = new Set<string>();
   const raw =
     message.raw && typeof message.raw === "object" && !Array.isArray(message.raw)
       ? (message.raw as Record<string, unknown>)
       : null;
+  const persisted = Array.isArray(raw?.paperclipBotMentionNames)
+    ? raw.paperclipBotMentionNames
+    : [];
+  for (const item of persisted) {
+    if (typeof item === "string" && item.trim()) {
+      names.add(item.trim());
+    }
+  }
   const entities = Array.isArray(raw?.entities) ? raw.entities : [];
   const mentionEntities = entities.filter(
     (item): item is Record<string, unknown> =>
@@ -354,6 +360,16 @@ export function stripTeamsTitleMentions(
       if (stripped) names.add(stripped);
     }
   }
+  return [...names];
+}
+
+export function stripTeamsTitleMentions(
+  endpoint: Partial<
+    Pick<EndpointRow, "botExternalId" | "botDisplayName" | "botUsername">
+  >,
+  message: Pick<Message, "text" | "isMention"> & { raw?: unknown },
+): string {
+  const names = new Set<string>(teamsBotMentionNames(endpoint, message));
   for (const candidate of [endpoint.botDisplayName, endpoint.botUsername]) {
     const cleaned = candidate?.replace(/^@/, "").trim();
     if (cleaned) names.add(cleaned);

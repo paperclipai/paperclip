@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   stripTeamsTitleMentions,
+  teamsBotMentionNames,
   teamsInboundControls,
   teamsMessageIsSlashCommand,
   teamsMessageMeetsMentionRequirement,
@@ -290,5 +291,38 @@ describe("Microsoft Teams inbound controls and mention rules", () => {
         isMention: false,
       }),
     ).toBe("Update Paperclip Staging QA docs");
+
+    // Recovered Teams deliveries lose raw.entities and may use normal endpoint defaults
+    // where botUsername is null and botDisplayName is the assigned agent name ("Paperclip")
+    // rather than the Teams bot display name ("Paperclip Staging QA").
+    const defaultEndpoint = {
+      botExternalId: "a42feaba-9895-4e69-b528-c9208456e193",
+      botDisplayName: "Paperclip",
+      botUsername: null,
+    };
+    const extractedNames = teamsBotMentionNames(defaultEndpoint, {
+      isMention: true,
+      raw: {
+        text: "<at>Paperclip Staging QA</at> Hello from channel!",
+        entities: [
+          {
+            type: "mention",
+            text: "<at>Paperclip Staging QA</at>",
+            mentioned: {
+              id: `28:${defaultEndpoint.botExternalId}`,
+              name: "Paperclip Staging QA",
+            },
+          },
+        ],
+      },
+    });
+    expect(extractedNames).toEqual(["Paperclip Staging QA"]);
+    expect(
+      stripTeamsTitleMentions(defaultEndpoint, {
+        text: "@Paperclip Staging QA Hello from channel!",
+        isMention: true,
+        raw: { paperclipBotMentionNames: extractedNames },
+      }),
+    ).toBe("Hello from channel!");
   });
 });
