@@ -1,4 +1,13 @@
+import { finishedIdleWake } from "../../idle-work-proof.js";
+
 export function completedTelegramAction(a: string): string {
+  const uuidField = (field: string) =>
+    `CASE WHEN (${a}.payload->>'${field}') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (${a}.payload->>'${field}')::uuid END`;
+  const issue = `EXISTS (SELECT 1 FROM issues issue WHERE issue.id = ${uuidField("issueId")}
+    AND issue.company_id = ${a}.company_id AND (${a}.conversation_id IS NULL OR EXISTS (
+      SELECT 1 FROM chat_conversations conversation WHERE conversation.id = ${a}.conversation_id
+        AND conversation.company_id = issue.company_id AND conversation.issue_id = issue.id
+        AND conversation.endpoint_id = ${a}.endpoint_id)))`;
   return `(${a}.kind = 'telegram_stop_subscription' AND ${a}.status = 'processed'
       AND ${a}.result->>'code' = 'telegram_stop_subscription_confirmed' AND ${a}.payload->>'version' = '1'
       AND ${a}.payload->>'botUserId' ~ '^[1-9][0-9]{0,15}$'
@@ -22,5 +31,18 @@ export function completedTelegramAction(a: string): string {
     OR (${a}.kind = 'telegram_publication_draft' AND (
       (${a}.status = 'processed' AND ${a}.result->>'phase' = 'published' AND length(${a}.result->>'providerMessageId') > 0)
       OR (${a}.status = 'cancelled' AND (${a}.result->>'phase' IN ('stopped', 'aborted')
-        OR ${a}.result->>'code' IN ('telegram_draft_presentation_stopped', 'telegram_draft_attempt_aborted')))))`;
+        OR ${a}.result->>'code' IN ('telegram_draft_presentation_stopped', 'telegram_draft_attempt_aborted')))))
+    OR (${a}.kind = 'telegram_board_message' AND ${issue} AND EXISTS (
+      SELECT 1 FROM issue_comments comment JOIN chat_publications publication
+        ON publication.comment_id = comment.id AND publication.company_id = comment.company_id
+      WHERE comment.id = ${uuidField("commentId")} AND comment.company_id = ${a}.company_id
+        AND comment.issue_id = ${uuidField("issueId")} AND comment.author_user_id = ${a}.payload->>'userId'
+        AND publication.endpoint_id = ${a}.endpoint_id AND publication.conversation_id = ${a}.conversation_id
+        AND ((publication.state = 'published' AND publication.published_at IS NOT NULL)
+          OR (publication.state IN ('failed', 'cancelled') AND publication.next_attempt_at IS NULL)))
+      AND ((${a}.status = 'cancelled' AND ${a}.result->>'code' = 'telegram_board_work_not_authorized')
+        OR (${a}.status = 'processed' AND (${a}.result IS NULL OR (${a}.result->>'resumeApplied' = 'true'
+          AND EXISTS (SELECT 1 FROM agent_wakeup_requests wake WHERE wake.company_id = ${a}.company_id
+            AND wake.idempotency_key = 'telegram-board-comment:' || ${a}.id::text
+            AND ${finishedIdleWake("wake")}))))))`;
 }
