@@ -1,5 +1,6 @@
 import { changeCommentReactionSchema, updateChatSettingsSchema } from "@paperclipai/shared";
 import { changeCommentReaction, withCommentReactions } from "../services/comment-reactions.js";
+import { filterActorReadableAssetIds } from "../services/asset-content-access.js";
 import { loadReferencedAttachmentsForComments } from "../services/comment-referenced-attachments.js";
 import { readChatSettings, saveChatSettings } from "../services/chat-settings.js";
 import { steerChatFollowUp } from "../services/chat-follow-up-steering.js";
@@ -5722,6 +5723,10 @@ export function issueRoutes(
           if (decisions[i]?.allowed) allowed.add(owningIssues[i]!.id);
         }
         return allowed;
+      },
+      filterReadableAssets: async (candidateAssets) => {
+        if (!req || candidateAssets.length === 0) return new Set<string>();
+        return filterActorReadableAssetIds(db, req.actor, companyId, candidateAssets);
       },
     });
   }
@@ -21922,8 +21927,13 @@ export function issueRoutes(
       res.status(404).json({ error: "Comment not found" });
       return;
     }
-    const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [comment]);
-    res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, marked));
+    const [[marked], referencedAttachments] = await Promise.all([
+      withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [comment]),
+      loadReferencedAttachmentsForRequest(req, issue.companyId, [comment], new Set([issue.id])),
+    ]);
+    const referenced = referencedAttachments.get(comment.id);
+    const enriched = referenced ? { ...marked, referencedAttachments: referenced } : marked;
+    res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, enriched));
   });
 
   async function cleanUpAfterCommentTombstone(

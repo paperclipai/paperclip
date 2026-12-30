@@ -389,8 +389,11 @@ function TaskChatBubbleContent({
     ...imageRefs,
     ...attachmentRefs.filter((ref) => isVideoLikeOutput(ref.contentType, ref.name)),
   ]);
+  const matchesLightboxSrc = (ref: AttachmentRef, targetSrc: string) =>
+    stripArtifactThumbnailSize(ref.url) === targetSrc ||
+    (ref.openPath ? stripArtifactThumbnailSize(ref.openPath) === targetSrc : false);
   const galleryItems: GalleryMediaItem[] =
-    lightboxSrc !== null && !mediaRefs.some((ref) => ref.url === lightboxSrc)
+    lightboxSrc !== null && !mediaRefs.some((ref) => matchesLightboxSrc(ref, lightboxSrc))
       ? // A clicked image the extractor missed (e.g. inline HTML) still gets a
         // single-item lightbox rather than nothing.
         [galleryItemForMedia(lightboxSrc)]
@@ -398,7 +401,7 @@ function TaskChatBubbleContent({
   const lightboxIndex =
     lightboxSrc === null
       ? -1
-      : Math.max(0, mediaRefs.findIndex((ref) => ref.url === lightboxSrc));
+      : Math.max(0, mediaRefs.findIndex((ref) => matchesLightboxSrc(ref, lightboxSrc)));
   const startedTasks = item.startedTasks?.length || item.messagedTasks?.length
     ? <StartedTaskRows tasks={item.startedTasks ?? []} messaged={item.messagedTasks} /> : null;
   const overlapsOwnBubble =

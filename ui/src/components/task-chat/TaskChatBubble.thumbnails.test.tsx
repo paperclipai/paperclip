@@ -16,8 +16,10 @@ vi.mock("@/lib/router", () => ({
   useLocation: () => ({ pathname: "/issues/ISS-1", search: "", hash: "", state: null }),
 }));
 
+let mockArtifactsV1Enabled = false;
+
 vi.mock("@/hooks/useArtifactsV1Enabled", () => ({
-  useArtifactsV1Enabled: () => ({ enabled: false }),
+  useArtifactsV1Enabled: () => ({ enabled: mockArtifactsV1Enabled }),
 }));
 
 vi.mock("@/hooks/useAgentChatRead", () => ({
@@ -37,6 +39,7 @@ describe("TaskChatBubble media preview thumbnails", () => {
   let root: Root | null = null;
 
   beforeEach(() => {
+    mockArtifactsV1Enabled = false;
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -306,5 +309,112 @@ describe("TaskChatBubble media preview thumbnails", () => {
     const img = mediaGrid!.querySelector("img");
     expect(img?.getAttribute("src")).toBe(`/api/attachments/${imgId}/content?size=512`);
     expect(container.querySelector('[data-testid="task-chat-bubble-attachments"]')).toBeNull();
+  });
+
+  it("renders extensionless linked record videos and images as typed Artifacts V1 thumbnails and opens the multi-item gallery on click", async () => {
+    mockArtifactsV1Enabled = true;
+    const v1Id = "11111111-1111-4111-8111-111111111111";
+    const v2Id = "22222222-2222-4222-8222-222222222222";
+    const v3Id = "33333333-3333-4333-8333-333333333333";
+    const pngId = "44444444-4444-4444-8444-444444444444";
+
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={new QueryClient()}>
+          <ThemeProvider>
+            <TaskChatBubble
+              item={{
+                kind: "message",
+                id: "msg-record-media",
+                author: "agent",
+                authorName: "Mayer",
+                text: [
+                  "Here are the social clips and keyframe sheet:",
+                  `- [Variation 1 — Mental-Model First (MP4)](/api/assets/${v1Id.toUpperCase()}/content)`,
+                  `- [Variation 2 — Workflow Engine (MP4)](/api/assets/${v2Id}/content)`,
+                  `- [Variation 3 — Problem -> Superpower Contrast (MP4)](/api/assets/${v3Id}/content)`,
+                  `- [Keyframe comparison sheet (PNG)](/api/assets/${pngId}/content?size=512)`,
+                ].join("\n"),
+                timestamp: "12:15 PM",
+                referencedAttachments: [
+                  {
+                    id: v1Id,
+                    contentType: "video/mp4",
+                    byteSize: 4_200_000,
+                    originalFilename: "variation-1.mp4",
+                    contentPath: `/api/assets/${v1Id}/content`,
+                    openPath: `/api/assets/${v1Id}/content`,
+                    downloadPath: `/api/assets/${v1Id}/content?download=1`,
+                  },
+                  {
+                    id: v2Id,
+                    contentType: "video/mp4",
+                    byteSize: 4_300_000,
+                    originalFilename: "variation-2.mp4",
+                    contentPath: `/api/assets/${v2Id}/content`,
+                    openPath: `/api/assets/${v2Id}/content`,
+                    downloadPath: `/api/assets/${v2Id}/content?download=1`,
+                  },
+                  {
+                    id: v3Id,
+                    contentType: "video/mp4",
+                    byteSize: 4_400_000,
+                    originalFilename: "variation-3.mp4",
+                    contentPath: `/api/assets/${v3Id}/content`,
+                    openPath: `/api/assets/${v3Id}/content`,
+                    downloadPath: `/api/assets/${v3Id}/content?download=1`,
+                  },
+                  {
+                    id: pngId,
+                    contentType: "image/png",
+                    byteSize: 320_000,
+                    originalFilename: "keyframe-sheet.png",
+                    contentPath: `/api/assets/${pngId}/content`,
+                    openPath: `/api/assets/${pngId}/content`,
+                    downloadPath: `/api/assets/${pngId}/content?download=1`,
+                  },
+                ],
+              }}
+              attachments={[]}
+            />
+          </ThemeProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    const v1Strip = container.querySelector('[data-testid="task-chat-bubble-artifacts-v1"]');
+    expect(v1Strip).not.toBeNull();
+
+    // All 4 cards render as buttons (gallery triggers), never bare external file links.
+    const rowButtons = Array.from(v1Strip!.querySelectorAll<HTMLButtonElement>('button[data-testid="artifact-v1-row-open"]'));
+    expect(rowButtons).toHaveLength(4);
+    expect(v1Strip!.querySelectorAll('a[data-testid="artifact-v1-row-open"]')).toHaveLength(0);
+
+    // 1 image thumbnail (?size=96) and 3 video thumbnails.
+    const thumbImg = v1Strip!.querySelector<HTMLImageElement>('img[src*="/api/assets/"]');
+    expect(thumbImg?.getAttribute("src")).toBe(`/api/assets/${pngId}/content?size=96`);
+    const thumbVideos = Array.from(v1Strip!.querySelectorAll("video"));
+    expect(thumbVideos).toHaveLength(3);
+
+    // Clicking the PNG (whose markdown link had ?size=512) opens the full 4-item gallery, not a 1-item fallback.
+    await act(async () => {
+      rowButtons[0]!.click();
+    });
+
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.querySelector<HTMLImageElement>('img[alt="keyframe-sheet.png"]')?.getAttribute("src")).toBe(
+      `/api/assets/${pngId}/content?size=1600`,
+    );
+
+    // Navigating next reaches the first MP4 video with playback controls.
+    const nextButton = dialog!.querySelector<HTMLButtonElement>('button[aria-label="Next"]');
+    expect(nextButton).not.toBeNull();
+    await act(async () => {
+      nextButton!.click();
+    });
+    const galleryVideo = dialog!.querySelector<HTMLVideoElement>("video");
+    expect(galleryVideo).not.toBeNull();
+    expect(galleryVideo?.getAttribute("src")).toBe(`/api/assets/${v1Id}/content`);
   });
 });
