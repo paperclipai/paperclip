@@ -1735,6 +1735,10 @@ export function createPostgresRunDispatchAdapter(
     );
   }
 
+  function isLockNotAvailableError(error: unknown): boolean {
+    return Boolean(error && typeof error === "object") && (error as { code?: unknown }).code === "55P03";
+  }
+
   function canUseSingleStatementDispatchFastPath(): boolean {
     const txFn = (db as { transaction?: unknown }).transaction;
     const hasMockTx = typeof txFn === "function" && "mock" in txFn;
@@ -1749,14 +1753,24 @@ export function createPostgresRunDispatchAdapter(
   async function trySingleCteDispatchResolvedInteraction<T>(
     input: DispatchResolvedInteractionInput<T>,
   ): Promise<DispatchResolvedInteractionOutcome<T> | null> {
-    if (input.recoveryLeaseOwner || !canUseSingleStatementDispatchFastPath()) return null;
+    // Only take the single-statement dispatch CTE when continuation ownership /
+    // staleness gating is not requested (`enforceContinuationOwnership === false`,
+    // which is the steady-state warm chat and ordinary run path). Any run that
+    // requests continuation ownership / staleness verification (`enforceContinuationOwnership !== false`)
+    // or carries a recoveryLeaseOwner falls back to the full transactional path so
+    // `decideCurrentRunStaleness()` and `getExecutionBlocker()` evaluate pause holds,
+    // pending thread interactions, dependency blockers, review participants, and
+    // execution blockers without duplicating or drifting from those invariants.
+    if (
+      input.recoveryLeaseOwner ||
+      input.enforceContinuationOwnership !== false ||
+      !canUseSingleStatementDispatchFastPath()
+    ) {
+      return null;
+    }
     const scopeHint = peekBudgetReservationScopeHint(input.companyId, input.runId);
     if (!scopeHint) return null;
 
-    const enforceOwnership = input.enforceContinuationOwnership !== false;
-    const rawHintIssueId = enforceOwnership ? scopeHint.issueId : null;
-    if (rawHintIssueId !== null && !isUuidLike(rawHintIssueId)) return null;
-    const hintedIssueId = rawHintIssueId;
     const projectId = scopeHint.projectId;
     const agentId = scopeHint.agentId;
     const nowIso = new Date().toISOString();
@@ -1769,194 +1783,116 @@ export function createPostgresRunDispatchAdapter(
       },
     });
 
-    const rawRows = await db.execute<{ id: string }>(sql`
-      WITH locked_company AS MATERIALIZED (
-        SELECT c.id, c.status, c.paused_at
-        FROM ${companies} AS c
-        WHERE c.id = ${input.companyId}::uuid
-        FOR SHARE
-      ),
-      locked_project AS MATERIALIZED (
-        SELECT p.id, p.paused_at
-        FROM ${projects} AS p
-        WHERE ${projectId !== null}
-          AND EXISTS (SELECT 1 FROM locked_company)
-          AND p.id = ${projectId}::uuid
-          AND p.company_id = ${input.companyId}::uuid
-        FOR SHARE
-      ),
-      locked_agent AS MATERIALIZED (
-        SELECT a.id, a.status, a.lifecycle_state, a.lifecycle_holds
-        FROM ${agents} AS a
-        WHERE EXISTS (SELECT 1 FROM locked_company)
-          AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project))
-          AND a.company_id = ${input.companyId}::uuid
-          AND a.id = ${agentId}::uuid
-        FOR SHARE
-      ),
-      locked_issue AS MATERIALIZED (
-        SELECT i.id, i.status, i.assignee_agent_id, i.execution_run_id, i.checkout_run_id
-        FROM ${issues} AS i
-        WHERE ${hintedIssueId !== null}
-          AND EXISTS (SELECT 1 FROM locked_company)
-          AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project))
-          AND EXISTS (SELECT 1 FROM locked_agent)
-          AND i.id = ${hintedIssueId}::uuid
-          AND i.company_id = ${input.companyId}::uuid
-        FOR UPDATE
-      ),
-      locked_run AS MATERIALIZED (
-        SELECT
-          ${heartbeatRuns.id} AS id,
-          ${heartbeatRuns.companyId} AS company_id,
-          ${heartbeatRuns.agentId} AS agent_id,
-          ${heartbeatRuns.status} AS status,
-          ${heartbeatRuns.runtimeMode} AS runtime_mode,
-          ${heartbeatRuns.costAccountedAt} AS cost_accounted_at,
-          ${heartbeatRuns.scheduledRetryReason} AS scheduled_retry_reason,
-          ${heartbeatRuns.contextSnapshot} AS context_snapshot,
-          ${heartbeatRuns.resultJson} AS result_json,
-          ${heartbeatRuns.usageJson} AS usage_json
-        FROM ${heartbeatRuns}
-        LEFT JOIN ${budgetReservations}
-          ON ${budgetReservations.runId} = ${heartbeatRuns.id}
-         AND ${budgetReservations.companyId} = ${heartbeatRuns.companyId}
-         AND ${budgetReservations.id} = ${input.reservationId}::uuid
-        WHERE EXISTS (SELECT 1 FROM locked_company)
-          AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project))
-          AND EXISTS (SELECT 1 FROM locked_agent)
-          AND (${hintedIssueId === null} OR EXISTS (SELECT 1 FROM locked_issue))
-          AND ${heartbeatRuns.id} = ${input.runId}::uuid
-          AND ${heartbeatRuns.companyId} = ${input.companyId}::uuid
-        FOR UPDATE OF ${heartbeatRuns}
-      ),
-      locked_reservation AS MATERIALIZED (
-        SELECT br.id, br.project_id
-        FROM ${budgetReservations} AS br
-        WHERE EXISTS (SELECT 1 FROM locked_run)
-          AND br.id = ${input.reservationId}::uuid
-          AND br.company_id = ${input.companyId}::uuid
-          AND br.run_id = ${input.runId}::uuid
-          AND br.agent_id = ${agentId}::uuid
-          AND br.state = 'held'
-        FOR UPDATE
-      ),
-      admitted AS MATERIALIZED (
-        SELECT lr.id, lr.company_id
-        FROM locked_run AS lr
-        INNER JOIN locked_company AS lc ON lc.id = lr.company_id
-        INNER JOIN locked_agent AS la ON la.id = lr.agent_id
-        INNER JOIN locked_reservation AS lres ON lres.id = ${input.reservationId}::uuid
-        WHERE lc.status = 'active'
-          AND lc.paused_at IS NULL
-          AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project AS lp WHERE lp.paused_at IS NULL))
-          AND lres.project_id IS NOT DISTINCT FROM ${projectId}::uuid
-          AND lr.agent_id = ${agentId}::uuid
-          AND la.lifecycle_state = 'ready'
-          AND la.status NOT IN ('paused', 'terminated', 'pending_approval')
-          AND coalesce(jsonb_array_length(la.lifecycle_holds), 0) = 0
-          AND lr.status = ${input.expectedStatus}
-          AND lr.cost_accounted_at IS NULL
-          AND lr.result_json->'cancellation' IS NULL
-          AND lr.result_json->'startupCancellation' IS NULL
-          AND NOT (
-            coalesce(lr.usage_json->'budgetDispatch'->>'reservationId', '') = ${input.reservationId}
-            AND lr.usage_json->'budgetDispatch'->>'recoveryLeaseOwner' IS NULL
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM ${budgetPolicies} AS bp
-            WHERE bp.company_id = ${input.companyId}::uuid
-              AND bp.is_active = true
-              AND bp.hard_stop_enabled = true
-              AND bp.amount > 0
-              AND (
-                (bp.scope_type = 'company' AND bp.scope_id = ${input.companyId}::uuid)
-                OR (bp.scope_type = 'agent' AND bp.scope_id = ${agentId}::uuid)
-                OR (${projectId !== null} AND bp.scope_type = 'project' AND bp.scope_id = ${projectId}::uuid)
-                OR bp.scope_type = 'team'
-              )
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM ${budgetIncidents} AS bi
-            WHERE bi.company_id = ${input.companyId}::uuid
-              AND bi.scope_type = 'team'
-              AND bi.threshold_type = 'hard'
-              AND bi.status = 'open'
-          )
-          AND (
-            NOT ${enforceOwnership}
-            OR (
-              ${hintedIssueId === null}
-              AND nullif(btrim(lr.context_snapshot->>'issueId'), '') IS NULL
+    let rawRows: unknown;
+    try {
+      rawRows = await db.execute<{ id: string }>(sql`
+        WITH snap_company AS MATERIALIZED (
+          SELECT c.id, c.xmin AS snap_xmin
+          FROM ${companies} AS c
+          WHERE c.id = ${input.companyId}::uuid
+        ),
+        locked_company AS MATERIALIZED (
+          SELECT c.id, c.status, c.paused_at
+          FROM ${companies} AS c
+          INNER JOIN snap_company AS sc ON sc.id = c.id
+          WHERE c.id = ${input.companyId}::uuid
+            AND c.xmin = sc.snap_xmin
+          FOR SHARE NOWAIT
+        ),
+        locked_project AS MATERIALIZED (
+          SELECT p.id, p.paused_at
+          FROM ${projects} AS p
+          WHERE ${projectId !== null}
+            AND EXISTS (SELECT 1 FROM locked_company)
+            AND p.id = ${projectId}::uuid
+            AND p.company_id = ${input.companyId}::uuid
+          FOR SHARE NOWAIT
+        ),
+        locked_agent AS MATERIALIZED (
+          SELECT a.id, a.status, a.lifecycle_state, a.lifecycle_holds
+          FROM ${agents} AS a
+          WHERE EXISTS (SELECT 1 FROM locked_company)
+            AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project))
+            AND a.company_id = ${input.companyId}::uuid
+            AND a.id = ${agentId}::uuid
+          FOR SHARE NOWAIT
+        ),
+        locked_run AS MATERIALIZED (
+          SELECT
+            ${heartbeatRuns.id} AS id,
+            ${heartbeatRuns.companyId} AS company_id,
+            ${heartbeatRuns.agentId} AS agent_id,
+            ${heartbeatRuns.status} AS status,
+            ${heartbeatRuns.costAccountedAt} AS cost_accounted_at,
+            ${heartbeatRuns.resultJson} AS result_json,
+            ${heartbeatRuns.usageJson} AS usage_json
+          FROM ${heartbeatRuns}
+          LEFT JOIN ${budgetReservations}
+            ON ${budgetReservations.runId} = ${heartbeatRuns.id}
+           AND ${budgetReservations.companyId} = ${heartbeatRuns.companyId}
+           AND ${budgetReservations.id} = ${input.reservationId}::uuid
+          WHERE EXISTS (SELECT 1 FROM locked_company)
+            AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project))
+            AND EXISTS (SELECT 1 FROM locked_agent)
+            AND ${heartbeatRuns.id} = ${input.runId}::uuid
+            AND ${heartbeatRuns.companyId} = ${input.companyId}::uuid
+          FOR UPDATE OF ${heartbeatRuns} NOWAIT
+        ),
+        locked_reservation AS MATERIALIZED (
+          SELECT br.id, br.project_id
+          FROM ${budgetReservations} AS br
+          WHERE EXISTS (SELECT 1 FROM locked_run)
+            AND br.id = ${input.reservationId}::uuid
+            AND br.company_id = ${input.companyId}::uuid
+            AND br.run_id = ${input.runId}::uuid
+            AND br.agent_id = ${agentId}::uuid
+            AND br.state = 'held'
+          FOR UPDATE NOWAIT
+        ),
+        admitted AS MATERIALIZED (
+          SELECT lr.id, lr.company_id
+          FROM locked_run AS lr
+          INNER JOIN locked_company AS lc ON lc.id = lr.company_id
+          INNER JOIN locked_agent AS la ON la.id = lr.agent_id
+          INNER JOIN locked_reservation AS lres ON lres.id = ${input.reservationId}::uuid
+          WHERE lc.status = 'active'
+            AND lc.paused_at IS NULL
+            AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project AS lp WHERE lp.paused_at IS NULL))
+            AND lres.project_id IS NOT DISTINCT FROM ${projectId}::uuid
+            AND lr.agent_id = ${agentId}::uuid
+            AND la.lifecycle_state = 'ready'
+            AND la.status NOT IN ('paused', 'terminated', 'pending_approval')
+            AND coalesce(jsonb_array_length(la.lifecycle_holds), 0) = 0
+            AND lr.status = ${input.expectedStatus}
+            AND lr.cost_accounted_at IS NULL
+            AND lr.result_json->'cancellation' IS NULL
+            AND lr.result_json->'startupCancellation' IS NULL
+            AND NOT (
+              coalesce(lr.usage_json->'budgetDispatch'->>'reservationId', '') = ${input.reservationId}
+              AND lr.usage_json->'budgetDispatch'->>'recoveryLeaseOwner' IS NULL
             )
-            OR (
-              ${hintedIssueId !== null}
-              AND nullif(btrim(lr.context_snapshot->>'issueId'), '') = ${hintedIssueId}
-              AND lr.context_snapshot->>'workspaceReconstructionActionId' IS NULL
-              AND lr.runtime_mode = 'native'
-              AND coalesce(lr.context_snapshot->>'connectionIntentResolution', '') <> 'existing_connection'
-              AND coalesce(lr.context_snapshot->>'retryReason', lr.scheduled_retry_reason, '') = ''
-              AND coalesce(lr.context_snapshot->>'wakeReason', '') NOT IN (
-                'issue_continuation_needed',
-                'source_scoped_recovery_action',
-                'issue_children_completed',
-                'issue_timer_due'
-              )
-              AND EXISTS (
-                SELECT 1 FROM locked_issue AS li
-                WHERE li.id = ${hintedIssueId}::uuid
-                  AND li.assignee_agent_id = lr.agent_id
-                  AND li.execution_run_id = lr.id
-                  AND (li.checkout_run_id IS NULL OR li.checkout_run_id = lr.id)
-                  AND (
-                    li.status = 'in_progress'
-                    OR (
-                      li.status = 'todo'
-                      AND lr.context_snapshot->>'interactionId' IS NULL
-                      AND coalesce(lr.context_snapshot->>'source', '') NOT IN (
-                        'connection_tools.refreshed',
-                        'connection_intent.resolved',
-                        'issue.thread_interaction.resolved'
-                      )
-                    )
-                  )
-              )
-              AND NOT EXISTS (
-                SELECT 1 FROM ${issueRecoveryActions} AS ira
-                WHERE ira.company_id = lr.company_id
-                  AND ira.source_issue_id = ${hintedIssueId}::uuid
-              )
-              AND NOT EXISTS (
-                SELECT 1 FROM ${heartbeatRuns} AS prev
-                WHERE prev.company_id = lr.company_id
-                  AND prev.runtime_mode = 'legacy'
-                  AND prev.status IN ('failed', 'timed_out', 'interrupted', 'cancelled')
-                  AND (
-                    prev.native_issue_id = ${hintedIssueId}::uuid
-                    OR (prev.native_issue_id IS NULL AND prev.context_snapshot->>'issueId' = ${hintedIssueId})
-                  )
-                  AND (
-                    prev.process_pid IS NOT NULL
-                    OR prev.process_group_id IS NOT NULL
-                    OR prev.result_json->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'
-                    OR EXISTS (
-                      SELECT 1 FROM ${environmentLeases} AS el
-                      WHERE el.company_id = prev.company_id
-                        AND el.heartbeat_run_id = prev.id
-                        AND (el.released_at IS NULL OR el.status = 'pending_cleanup' OR el.cleanup_status = 'failed')
-                    )
-                  )
-              )
+            AND NOT EXISTS (
+              SELECT 1 FROM ${budgetPolicies} AS bp
+              WHERE bp.company_id = ${input.companyId}::uuid
+                AND bp.is_active = true
             )
-          )
-      )
-      UPDATE ${heartbeatRuns} AS hr
-      SET usage_json = coalesce(hr.usage_json, '{}'::jsonb) || ${claimPatchJson}::jsonb
-      FROM admitted
-      WHERE hr.id = admitted.id
-        AND hr.company_id = admitted.company_id
-      RETURNING hr.id
-    `);
+            AND NOT EXISTS (
+              SELECT 1 FROM ${budgetIncidents} AS bi
+              WHERE bi.company_id = ${input.companyId}::uuid
+                AND bi.status = 'open'
+            )
+        )
+        UPDATE ${heartbeatRuns} AS hr
+        SET usage_json = coalesce(hr.usage_json, '{}'::jsonb) || ${claimPatchJson}::jsonb
+        FROM admitted
+        WHERE hr.id = admitted.id
+          AND hr.company_id = admitted.company_id
+        RETURNING hr.id
+      `);
+    } catch (error) {
+      if (isLockNotAvailableError(error)) return null;
+      throw error;
+    }
 
     const rows = Array.isArray(rawRows)
       ? rawRows

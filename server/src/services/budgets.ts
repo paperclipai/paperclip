@@ -3474,10 +3474,15 @@ async function fenceBudgetPolicies(tx: Db, companyId: string, extra?: { scopeTyp
   const scopes = [...policies, ...(extra ? [extra] : [])];
   await withoutWaitingForBudgetControl(async () => {
     for (const [table, scopeType] of [[companies, "company"], [agents, "agent"], [projects, "project"], [teams, "team"]] as const) {
-      const ids = [...new Set(scopes.filter(scope => scope.scopeType === scopeType).map(scope => scope.scopeId))].sort();
+      const scopedIds = scopes.filter(scope => scope.scopeType === scopeType).map(scope => scope.scopeId);
+      const ids = [...new Set(scopeType === "company" ? [companyId, ...scopedIds] : scopedIds)].sort();
       if (ids.length) await tx.select({ id: table.id }).from(table).where(inArray(table.id, ids))
         .orderBy(table.id).for("no key update", { noWait: true });
     }
+    await tx
+      .update(companies)
+      .set({ updatedAt: sql`clock_timestamp()` })
+      .where(eq(companies.id, companyId));
   });
   if (policies.length) await tx.update(budgetPolicies).set({ evaluationVersion: sql`${budgetPolicies.evaluationVersion} + 1` })
     .where(inArray(budgetPolicies.id, policies.map(row => row.id)));

@@ -139,34 +139,22 @@ import { createReadStream } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { isDeepStrictEqual, types as utilTypes } from "node:util";
+import { isDeepStrictEqual } from "node:util";
 import { Router, type Request, type RequestHandler, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
-import { and, asc, desc, eq, getTableColumns, inArray, is, isNotNull, isNull, notInArray, or, SQL, sql } from "drizzle-orm";
-import { type AnyPgTable, PgTransaction } from "drizzle-orm/pg-core";
+import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { loadTaskGroups } from "../services/task-groups.js";
 import type { Db } from "@paperclipai/db";
-import {
-  DATABASE_WORK_CHANNEL,
-  databaseWorkCommitNotification,
-  enableDatabaseWorkNotifications,
-  installDatabaseWorkSignals,
-  primeDatabaseWorkTransactionId,
-  publishDatabaseWorkSettled,
-} from "@paperclipai/db/work-signals";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, applyAntigravitySwarmMarkers, loadAntigravitySwarmCommentMarkers, loadAntigravitySwarmCommentMarkersForIssues, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
 import { messageUndoService } from "../services/message-undo.js";
 import {
   activityLog,
-  agentTaskSessions,
   agentWakeupRequests,
   agents,
   approvals,
   authUsers,
-  budgetIncidents,
-  budgetPolicies,
   chatConversations,
   chatEndpoints,
   chatPublications,
@@ -174,11 +162,7 @@ import {
   companies,
   companyMemberships,
   documents,
-  dotAgentBindings,
-  dotRunnerAssignments,
-  environmentLeases,
   executionWorkspaces,
-  externalAgentHolds,
   heartbeatRuns,
   issueApprovals,
   issueAccessGrants,
@@ -187,14 +171,11 @@ import {
   issueExecutionDecisions,
   issueReferenceMentions,
   issueRelations,
-  issueRequirementLinks,
   issueRecoveryActions,
   issueThreadInteractions,
-  issueTreeHolds,
   issues as issueRows,
   issueWorkProducts,
   instanceUserRoles,
-  museRunnerAssignments,
   projectWorkspaces,
   projectAccessMembers,
   projects,
@@ -204,21 +185,8 @@ import {
   recordIssueLinks,
   records as companyRecords,
 } from "@paperclipai/db";
-import { agentReportingChainJsonbSubquery, type AgentReportingChainRow } from "../lib/agent-reporting-chain.js";
-import { evaluateAgentInvokability } from "../services/agent-invokability.js";
-import {
-  getAdapterSessionCodec,
-  normalizeSessionParams,
-  truncateDisplayId,
-} from "../services/heartbeat/run-state.js";
-import { maxConcurrentRunsSql, parseHeartbeatPolicy } from "../services/heartbeat/timer-policy.js";
-import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
-import { normalizeLegacyRunnerProvider } from "@paperclipai/adapter-utils";
-import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { currentPluginInteractionOrigin } from "../services/plugin-interaction-context.js";
 import { dashboardConversationReadable } from "../services/responsibility-privacy.js";
-import { redactCurrentUserValue } from "../log-redaction.js";
-import { sanitizeRecord } from "../redaction.js";
 import {
   areAgentsPositivelyLowTrust,
   assertLowTrustTaskCreationAllowed,
@@ -577,13 +545,7 @@ import {
   redactIssueMonitorExternalRef,
   setIssueExecutionPolicyMonitorScheduledBy,
 } from "../services/issue-execution-policy.js";
-import {
-  buildExecutionWorkspaceAdapterConfig,
-  parseProjectExecutionWorkspacePolicy,
-  parseIssueExecutionWorkspaceSettings,
-  resolveEffectiveWorkspaceStrategyType,
-  resolveExecutionWorkspaceMode,
-} from "../services/execution-workspace-policy.js";
+import { buildExecutionWorkspaceAdapterConfig, parseProjectExecutionWorkspacePolicy, parseIssueExecutionWorkspaceSettings } from "../services/execution-workspace-policy.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import {
   LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH,
@@ -22683,195 +22645,6 @@ export function issueRoutes(
     });
   }
 
-  const issueCommentColumnEntries = Object.entries(getTableColumns(issueComments));
-  const heartbeatRunColumnEntries = Object.entries(getTableColumns(heartbeatRuns));
-
-  function canUseSingleStatementChatIntakeFastPath(): boolean {
-    const txFn = (db as { transaction?: unknown }).transaction;
-    const hasMockTx = typeof txFn === "function" && "mock" in txFn;
-    return (
-      !is(db, PgTransaction) &&
-      !hasMockTx &&
-      !utilTypes.isProxy(db) &&
-      typeof (db as { execute?: unknown })?.execute === "function"
-    );
-  }
-
-  function decodePrefixedTableRow<T>(
-    entries: ReadonlyArray<readonly [string, { name: string; mapFromDriverValue: (v: unknown) => unknown }]>,
-    raw: Record<string, unknown>,
-    prefix: string,
-  ): T {
-    const decoded: Record<string, unknown> = {};
-    for (const [propKey, col] of entries) {
-      const value = raw[`${prefix}${col.name}`];
-      decoded[propKey] =
-        value === null || value === undefined
-          ? null
-          : value instanceof Date
-            ? value
-            : col.mapFromDriverValue(value);
-    }
-    return decoded as T;
-  }
-
-  function buildGuardedInsertFromCteSql(
-    table: AnyPgTable,
-    values: Record<string, unknown>,
-    guardCteName: string,
-  ): SQL {
-    const columns = getTableColumns(table);
-    const colSqls: SQL[] = [];
-    const valSqls: SQL[] = [];
-    for (const [propKey, col] of Object.entries(columns)) {
-      const rawVal = values[propKey];
-      if (rawVal === undefined) continue;
-      colSqls.push(sql.raw(`"${col.name}"`));
-      if (is(rawVal, SQL)) {
-        valSqls.push(rawVal);
-      } else {
-        const sqlType = col.getSQLType();
-        if (rawVal === null) {
-          valSqls.push(sql`null::${sql.raw(sqlType)}`);
-        } else {
-          const mapped = col.mapToDriverValue(rawVal);
-          if (sqlType === "jsonb") {
-            const jsonText = typeof mapped === "string" ? mapped : JSON.stringify(mapped);
-            valSqls.push(sql`${jsonText}::jsonb`);
-          } else {
-            valSqls.push(sql`${mapped}::${sql.raw(sqlType)}`);
-          }
-        }
-      }
-    }
-    return sql`INSERT INTO ${table} (${sql.join(colSqls, sql`, `)}) SELECT ${sql.join(valSqls, sql`, `)} FROM ${sql.raw(guardCteName)}`;
-  }
-
-  function readWarmBoardChatPreflight(
-    issueId: string,
-    userId: string,
-    checkInstanceAdmin: boolean,
-  ) {
-    return db
-      .select({
-        agent: agents,
-        companyStatus: companies.status,
-        companyPausedAt: companies.pausedAt,
-        projectFound: sql<boolean>`(${projects.id} is not null)`,
-        projectPausedAt: projects.pausedAt,
-        hasActiveMembership: sql<boolean>`exists (
-          select 1 from ${companyMemberships} cm
-          where cm.company_id = ${issueRows.companyId}
-            and cm.principal_type = 'user'
-            and cm.principal_id = ${userId}
-            and cm.status = 'active'
-        )`,
-        isInstanceAdmin: checkInstanceAdmin
-          ? sql<boolean>`exists (
-              select 1 from ${instanceUserRoles} iur
-              where iur.user_id = ${userId}
-                and iur.role = 'instance_admin'
-            )`
-          : sql<boolean>`false`,
-        hasActivePauseHoldInCompany: sql<boolean>`exists (
-          select 1 from ${issueTreeHolds} hold
-          where hold.company_id = ${issueRows.companyId}
-            and hold.status = 'active'
-            and hold.mode = 'pause'
-        )`,
-        hasAnyApplicableBudgetPolicy: sql<boolean>`(
-          exists (
-            select 1 from ${budgetPolicies} bp
-            where bp.company_id = ${issueRows.companyId}
-              and (
-                (bp.scope_type = 'company' and bp.scope_id = ${issueRows.companyId})
-                or (bp.scope_type = 'agent' and bp.scope_id = ${issueRows.conversationAgentId})
-                or (${issueRows.projectId} is not null and bp.scope_type = 'project' and bp.scope_id = ${issueRows.projectId})
-                or bp.scope_type = 'team'
-              )
-          )
-          or exists (
-            select 1 from ${budgetIncidents} bi
-            where bi.company_id = ${issueRows.companyId}
-              and bi.scope_type = 'team'
-              and bi.threshold_type = 'hard'
-              and bi.status = 'open'
-          )
-        )`,
-        hasAnyDependencyCandidate: sql<boolean>`(
-          exists (
-            select 1 from ${issueRelations} ir
-            where ir.company_id = ${issueRows.companyId}
-              and ir.type = 'blocks'
-              and ir.related_issue_id = ${issueRows.id}
-          )
-          or exists (
-            select 1 from ${issueRequirementLinks} irl
-            where irl.company_id = ${issueRows.companyId}
-              and irl.role = 'blocked_by'
-              and irl.issue_id = ${issueRows.id}
-          )
-        )`,
-        hasPendingPluginCleanup: sql<boolean>`exists (
-          select 1 from ${environmentLeases} el
-          where el.company_id = ${issueRows.companyId}
-            and el.issue_id = ${issueRows.id}
-            and el.status = 'pending_cleanup'
-        )`,
-        reportingChain: sql<AgentReportingChainRow[] | string>`case
-          when ${agents.reportsTo} is not null
-          then ${agentReportingChainJsonbSubquery(sql`${issueRows.companyId}`, sql`${agents.reportsTo}`)}
-          else '[]'::jsonb
-        end`,
-        taskSession: sql<{
-          id: string;
-          updatedAtMicros: string;
-          sessionDisplayId: string | null;
-          sessionParamsJson: Record<string, unknown> | null;
-        } | null>`(
-          select jsonb_build_object(
-            'id', ats.id,
-            'updatedAtMicros', (extract(epoch from ats.updated_at) * 1000000)::bigint::text,
-            'sessionDisplayId', ats.session_display_id,
-            'sessionParamsJson', ats.session_params_json
-          )
-          from ${agentTaskSessions} ats
-          where ats.company_id = ${issueRows.companyId}
-            and ats.agent_id = ${issueRows.conversationAgentId}
-            and ats.adapter_type = ${agents.adapterType}
-            and ats.task_key = ${issueId}
-          limit 1
-        )`,
-      })
-      .from(issueRows)
-      .innerJoin(companies, eq(companies.id, issueRows.companyId))
-      .innerJoin(
-        agents,
-        and(
-          eq(agents.id, issueRows.conversationAgentId),
-          eq(agents.companyId, issueRows.companyId),
-        ),
-      )
-      .leftJoin(
-        projects,
-        and(
-          eq(projects.id, issueRows.projectId),
-          eq(projects.companyId, issueRows.companyId),
-        ),
-      )
-      .where(
-        and(
-          eq(issueRows.id, issueId),
-          eq(issueRows.conversationUserId, userId),
-          isNotNull(issueRows.conversationAgentId),
-        ),
-      )
-      .limit(1)
-      .then((rows) => (rows[0] as (typeof rows)[number] | undefined) ?? null);
-  }
-
-  const FAST_CHAT_CTE_FALLBACK = Symbol("fast_chat_cte_fallback");
-
   router.post(
     "/issues/:id/comments",
     // A /swarm request without a request text gets the route's documented refusal, not a validation error.
@@ -22881,6 +22654,8 @@ export function issueRoutes(
       const swarmRequested = req.body.nativeCommand === ANTIGRAVITY_SWARM_COMMAND;
       const canPreflightWarmBoardChat =
         supportsTransactionalDirectCommentClaim &&
+        typeof heartbeat.readWarmBoardChatPreflight === "function" &&
+        typeof heartbeat.tryDirectClaimWarmBoardChatComment === "function" &&
         !swarmRequested &&
         req.actor.type === "board" &&
         Boolean(req.actor.userId) &&
@@ -22890,13 +22665,12 @@ export function issueRoutes(
         (req.body.attachmentIds?.length ?? 0) === 0 &&
         !req.body.replyToCommentId &&
         (req.body.schemaBlocks?.length ?? 0) === 0 &&
-        scanSchemaFences(String(req.body.body ?? "")).length === 0 &&
-        canUseSingleStatementChatIntakeFastPath();
+        scanSchemaFences(String(req.body.body ?? "")).length === 0;
 
       let preloadedGeneralSettings: Awaited<ReturnType<typeof instanceSettings.getGeneral>> | null = null;
       let preloadedExperimentalSettings: Awaited<ReturnType<typeof instanceSettings.getExperimental>> | null = null;
       let preloadedSchedulingSuppression: { suppressed: boolean } | null = null;
-      let preloadedWarmChatPreflight: Awaited<ReturnType<typeof readWarmBoardChatPreflight>> | null = null;
+      let preloadedWarmChatPreflight: Awaited<ReturnType<NonNullable<typeof heartbeat.readWarmBoardChatPreflight>>> | null = null;
       let baseIssue: Awaited<ReturnType<typeof getBaseIssueById>>;
       if (canPreflightWarmBoardChat) {
         const shouldCheckInstanceAdmin =
@@ -22918,7 +22692,11 @@ export function issueRoutes(
           typeof heartbeat.resolveSchedulingSuppression === "function"
             ? heartbeat.resolveSchedulingSuppression()
             : Promise.resolve({ suppressed: false }),
-          readWarmBoardChatPreflight(id, req.actor.userId!, shouldCheckInstanceAdmin),
+          heartbeat.readWarmBoardChatPreflight!({
+            issueId: id,
+            userId: req.actor.userId!,
+            checkInstanceAdmin: shouldCheckInstanceAdmin,
+          }),
         ]);
         if (baseIssueRes.status === "rejected") throw baseIssueRes.reason;
         baseIssue = baseIssueRes.value;
@@ -23088,11 +22866,11 @@ export function issueRoutes(
           preloadedWarmChatPreflight &&
           preloadedGeneralSettings &&
           validatedCommentSchemaBlocks.length === 0 &&
-          req.body.schemaBlocks === undefined
+          req.body.schemaBlocks === undefined &&
+          typeof heartbeat.tryDirectClaimWarmBoardChatComment === "function"
         ) {
           await trialBlockCheckPromise;
           const preflight = preloadedWarmChatPreflight;
-          const agent = preflight.agent;
           const boardDirectOwnerReadable =
             !req.actor.authorizingUserId &&
             !req.actor.onBehalfOfUserId &&
@@ -23107,20 +22885,7 @@ export function issueRoutes(
                   issue.responsibleUserId === userId ||
                   issue.assigneeUserId === userId)));
 
-          if (
-            boardDirectOwnerReadable &&
-            !preflight.hasActivePauseHoldInCompany &&
-            preflight.companyStatus === "active" &&
-            !preflight.companyPausedAt &&
-            (!issue.projectId || (preflight.projectFound && !preflight.projectPausedAt)) &&
-            !preflight.hasAnyApplicableBudgetPolicy &&
-            !preflight.hasAnyDependencyCandidate &&
-            !preflight.hasPendingPluginCleanup &&
-            agent.companyId === issue.companyId &&
-            agent.lifecycleState === "ready" &&
-            !["paused", "terminated", "pending_approval"].includes(agent.status) &&
-            nativeSessionCleanupBlock({ companyId: issue.companyId, issueId: issue.id }) === null
-          ) {
+          if (boardDirectOwnerReadable) {
             const [experimentalSettings, schedulingSuppression] =
               preloadedExperimentalSettings !== null && preloadedSchedulingSuppression !== null
                 ? [preloadedExperimentalSettings, preloadedSchedulingSuppression]
@@ -23131,704 +22896,39 @@ export function issueRoutes(
                         ? heartbeat.resolveSchedulingSuppression()
                         : Promise.resolve({ suppressed: false })),
                   ]);
-            const policy = parseHeartbeatPolicy(agent);
-            const rawAdapterConfig = parseObject(agent.adapterConfig);
-            const runnerProvider =
-              agent.adapterType === "paperclip_runner"
-                ? String(rawAdapterConfig.provider ?? "")
-                : "";
-            const isExternalRunnerBot =
-              agent.adapterType === "paperclip_runner" &&
-              (runnerProvider === "claude_duet" ||
-                runnerProvider === "grok_bot" ||
-                runnerProvider === "muse");
-            const requiresLegacyRunnerNormalize =
-              agent.adapterType === "paperclip_runner" &&
-              normalizeLegacyRunnerProvider(rawAdapterConfig) !== rawAdapterConfig;
-            let isolatedWorktreeMissingProject = false;
-            if (experimentalSettings?.enableIsolatedWorkspaces === true) {
-              const issueSettings = parseIssueExecutionWorkspaceSettings(
-                issue.executionWorkspaceSettings,
-              );
-              const resolvedMode = resolveExecutionWorkspaceMode({
-                projectPolicy: null,
-                issueSettings,
-                legacyUseProjectWorkspace: null,
-              });
-              const workspaceManagedConfig = buildExecutionWorkspaceAdapterConfig({
-                agentConfig: rawAdapterConfig,
-                projectPolicy: null,
-                issueSettings,
-                mode: resolvedMode,
-                legacyUseProjectWorkspace: null,
-              });
-              const resolvedStrategy = resolveEffectiveWorkspaceStrategyType(
-                resolvedMode,
-                workspaceManagedConfig,
-              );
-              isolatedWorktreeMissingProject =
-                (resolvedMode === "isolated_workspace" || resolvedMode === "operator_branch") &&
-                resolvedStrategy === "git_worktree" &&
-                !issue.projectId &&
-                !issue.projectWorkspaceId;
-            }
-            const parsedChain: AgentReportingChainRow[] = Array.isArray(preflight.reportingChain)
-              ? preflight.reportingChain
-              : typeof preflight.reportingChain === "string"
-                ? (JSON.parse(preflight.reportingChain) as AgentReportingChainRow[])
-                : [];
-            const invokability = evaluateAgentInvokability(agent, [agent, ...parsedChain]);
-
-            if (
-              !schedulingSuppression.suppressed &&
-              policy.wakeOnDemand &&
-              policy.maxDailyRuns == null &&
-              policy.maxDailyCostCents == null &&
-              !isAgentAwaitingSetup(agent) &&
-              !isExternalRunnerBot &&
-              !requiresLegacyRunnerNormalize &&
-              !isolatedWorktreeMissingProject &&
-              invokability.invokable
-            ) {
-              const codec = getAdapterSessionCodec(agent.adapterType);
-              const parsedSessionParams = normalizeSessionParams(
-                codec.deserialize(preflight.taskSession?.sessionParamsJson ?? null),
-              );
-              const preloadedSessionIdBefore = truncateDisplayId(
-                preflight.taskSession?.sessionDisplayId ??
-                  (codec.getDisplayId ? codec.getDisplayId(parsedSessionParams) : null) ??
-                  (typeof parsedSessionParams?.sessionId === "string" &&
-                  parsedSessionParams.sessionId.trim().length > 0
-                    ? parsedSessionParams.sessionId.trim()
-                    : null),
-              );
-              const pregeneratedRunId = randomUUID();
-              const pregeneratedChatCommentId = randomUUID();
-              const chatCommentMetadata = mergeCommentPageContextMetadata(
-                undefined,
-                req.body.pageContext,
-              );
-              const activityRedactor = (details: Record<string, unknown> | null) =>
-                details
-                  ? redactCurrentUserValue(sanitizeRecord(details), {
-                      enabled: preloadedGeneralSettings.censorUsernameInLogs,
-                    })
-                  : null;
-              const fastPublications: ActivityPublication[] = [];
-
-              const capturedWrites: {
-                comment: Record<string, unknown> | null;
-                activity: Record<string, unknown> | null;
-                wake: Record<string, unknown> | null;
-                run: Record<string, unknown> | null;
-                issueSet: Record<string, unknown> | null;
-              } = {
-                comment: null,
-                activity: null,
-                wake: null,
-                run: null,
-                issueSet: null,
-              };
-              const capturedSignals: Array<[string, string | undefined]> = [];
-
-              let resolveCteResult!: (value: {
-                commentRow: typeof issueComments.$inferSelect;
-                activityId: string;
-                runRow: typeof heartbeatRuns.$inferSelect;
-              }) => void;
-              let rejectCteResult!: (reason: unknown) => void;
-              const cteResultPromise = new Promise<{
-                commentRow: typeof issueComments.$inferSelect;
-                activityId: string;
-                runRow: typeof heartbeatRuns.$inferSelect;
-              }>((resolve, reject) => {
-                resolveCteResult = resolve;
-                rejectCteResult = reject;
-              });
-
-              const signalCollectorConn = {
-                async transaction<T>(cb: (tx: unknown) => Promise<T>): Promise<T> {
-                  return cb(signalCollectorTx);
-                },
-                async execute(_query: unknown, ..._rest: unknown[]) {
-                  return [{ xid: "0" }];
-                },
-              };
-              const signalCollectorTx: Record<string, unknown> = {
-                async transaction<T>(cb: (tx: unknown) => Promise<T>): Promise<T> {
-                  return cb(signalCollectorTx);
-                },
-                async execute(query: unknown) {
-                  // Extract exact (topic, hint) signals flushed at the end of signalCollectorConn.transaction
-                  const chunks = (query as { queryChunks?: unknown[] } | null)?.queryChunks ?? [];
-                  for (const chunk of chunks) {
-                    const paramVal =
-                      chunk && typeof chunk === "object" && "value" in chunk
-                        ? (chunk as { value: unknown }).value
-                        : chunk;
-                    if (typeof paramVal === "string" && paramVal.startsWith("[")) {
-                      try {
-                        const arr = JSON.parse(paramVal) as unknown[];
-                        for (const item of arr) {
-                          if (typeof item !== "string") continue;
-                          const parsed = JSON.parse(item) as {
-                            topic?: unknown;
-                            hints?: unknown;
-                          };
-                          if (typeof parsed.topic !== "string") continue;
-                          if (Array.isArray(parsed.hints) && parsed.hints.length > 0) {
-                            for (const h of parsed.hints) {
-                              if (typeof h === "string") capturedSignals.push([parsed.topic, h]);
-                            }
-                          } else {
-                            capturedSignals.push([parsed.topic, undefined]);
-                          }
-                        }
-                      } catch {
-                        // ignore non-notification JSON parameters
-                      }
-                    }
-                  }
-                  return [{ xid: "0" }];
-                },
-                insert(table: unknown) {
-                  return {
-                    values(vals: Record<string, unknown>) {
-                      if (table === issueComments) capturedWrites.comment = vals;
-                      else if (table === activityLog) capturedWrites.activity = vals;
-                      else if (table === agentWakeupRequests) capturedWrites.wake = vals;
-                      else if (table === heartbeatRuns) capturedWrites.run = vals;
-                      const makeExec = (kind: "comment" | "activity" | "run" | "wake") => ({
-                        execute: () =>
-                          cteResultPromise.then((res) => {
-                            if (kind === "comment") return [res.commentRow];
-                            if (kind === "activity") return [{ id: res.activityId }];
-                            if (kind === "run") return [res.runRow];
-                            return [];
-                          }),
-                      });
-                      const kind =
-                        table === issueComments
-                          ? "comment"
-                          : table === activityLog
-                            ? "activity"
-                            : table === heartbeatRuns
-                              ? "run"
-                              : "wake";
-                      return {
-                        ...makeExec(kind),
-                        returning: () => makeExec(kind),
-                      };
-                    },
-                  };
-                },
-                update(table: unknown) {
-                  return {
-                    set(vals: Record<string, unknown>) {
-                      if (table === issueRows) capturedWrites.issueSet = vals;
-                      return {
-                        where: () => ({
-                          execute: () => cteResultPromise.then(() => []),
-                        }),
-                      };
-                    },
-                  };
-                },
-              };
-              installDatabaseWorkSignals(signalCollectorConn as never);
-              enableDatabaseWorkNotifications(signalCollectorConn);
-
-              const syntheticPrefetched = {
-                eligible: true as const,
-                agent,
-                experimentalSettings,
-                dependencyReadiness: new Map([
-                  [
-                    issue.id,
-                    {
-                      issueId: issue.id,
-                      isDependencyReady: true,
-                      unresolvedBlockerCount: 0,
-                      unresolvedBlockerIssueIds: [] as string[],
-                      unresolvedBlockers: [],
-                      unresolvedRequirementCount: 0,
-                    },
-                  ],
-                ]) as never,
-                checkedActiveRunIdSet: new Set<string>(),
-                pregeneratedRunId,
-              };
-              const syntheticDirectWave = {
-                recoveryRows: [] as Array<{ id: string }>,
-                ownershipBlocker: null,
-                activeLegacyRuns: [] as Array<{ id: string }>,
-                sessionIdBefore: preloadedSessionIdBefore,
-                deferredCandidates: [] as Array<{ id: string }>,
-                slotCheck: {
-                  slotAvailable: true,
-                  runningCount: 0,
-                  agentLimit: policy.maxConcurrentRuns,
-                },
-              };
-              const syntheticLockedChat = {
-                id: issue.id,
-                companyId: issue.companyId,
-                status: issue.status,
-                assigneeAgentId: issue.assigneeAgentId,
-                conversationAgentId: issue.conversationAgentId,
-                conversationUserId: issue.conversationUserId,
-                executionRunId: issue.executionRunId,
-                workspacePendingSelection: issue.workspacePendingSelection,
-                originKind: issue.originKind,
-                projectId: issue.projectId,
-                projectWorkspaceId: issue.projectWorkspaceId,
-                executionWorkspaceSettings: issue.executionWorkspaceSettings,
-                hasUnadmittedChatWakeup: false,
-              };
-
-              const preparedInMemory = await signalCollectorConn.transaction(async (rawFakeTx) => {
-                primeDatabaseWorkTransactionId(rawFakeTx as object, "0");
-                const fakeTxDb = rawFakeTx as unknown as Db;
-                const directPlan = heartbeat.buildInteractiveCommentDirectClaimWriteInTx(
-                  fakeTxDb,
-                  syntheticPrefetched,
-                  syntheticDirectWave,
-                  syntheticLockedChat,
-                  {
-                    commentId: pregeneratedChatCommentId,
-                    actorUserId: userId,
-                    isConversation: true,
-                    source: "on_demand",
-                    triggerDetail: "manual",
-                    reason: "issue_commented",
-                    idempotencyKey: `conversation-comment:${pregeneratedChatCommentId}`,
-                    payload: {
-                      issueId: issue.id,
-                      commentId: pregeneratedChatCommentId,
-                    },
-                    contextSnapshot: {
-                      issueId: issue.id,
-                      ...(issue.projectId ? { projectId: issue.projectId } : {}),
-                      taskKey: issue.id,
-                      commentId: pregeneratedChatCommentId,
-                      wakeCommentId: pregeneratedChatCommentId,
-                      wakeCommentIds: [pregeneratedChatCommentId],
-                      source: "issue.comment",
-                    },
-                  },
-                );
-                if (!directPlan) return null;
-                const [prepComment, prepActivity] = await Promise.all([
-                  svc.prepareFastLockedBoardUserCommentWrite(fakeTxDb, {
-                    id: pregeneratedChatCommentId,
-                    companyId: issue.companyId,
-                    issueId: issue.id,
-                    userId,
-                    body: req.body.body,
-                    censorUsernameInLogs: preloadedGeneralSettings.censorUsernameInLogs,
-                    clientRequestId: req.body.clientRequestId,
-                    metadata: chatCommentMetadata,
-                    ...(validatedCommentKvLabels !== undefined
-                      ? { kvLabels: validatedCommentKvLabels }
-                      : {}),
-                    isConversation: true,
-                    updateIssueRecency: false,
-                  }),
-                  prepareTransactionalIssueActivityWrite(
-                    fakeTxDb,
-                    {
-                      companyId: issue.companyId,
-                      actorType: actor.actorType,
-                      actorId: actor.actorId,
-                      action: "issue.comment_added",
-                      entityType: "issue",
-                      entityId: issue.id,
-                      details: {
-                        commentId: pregeneratedChatCommentId,
-                        identifier: issue.identifier,
-                      },
-                    },
-                    fastPublications,
-                    { redactor: activityRedactor },
-                  ),
-                  directPlan.prepareNotifications(),
-                ]);
-                return { directPlan, prepComment, prepActivity };
-              });
-
-              if (preparedInMemory) {
-                const commentExecPromise = preparedInMemory.prepComment.executeInsert();
-                const activityExecPromise = preparedInMemory.prepActivity.executeInsert();
-                const claimExecPromise = preparedInMemory.directPlan.executeWriteWave();
-
-                const capturedCommentValues = capturedWrites.comment;
-                const capturedActivityValues = capturedWrites.activity;
-                const capturedWakeValues = capturedWrites.wake;
-                const capturedRunValues = capturedWrites.run;
-                const capturedIssueSetValues = capturedWrites.issueSet;
-                if (
-                  capturedCommentValues &&
-                  capturedActivityValues &&
-                  capturedWakeValues &&
-                  capturedRunValues &&
-                  capturedIssueSetValues
-                ) {
-                  const commitNotifications = capturedSignals.flatMap(
-                    ([topic, hint]) => databaseWorkCommitNotification(db, topic, hint) ?? [],
-                  );
-                  const expectedSessionId = preflight.taskSession?.id ?? null;
-                  const expectedSessionMicros = preflight.taskSession?.updatedAtMicros ?? null;
-                  const expectedWorkspaceSettingsJson =
-                    issue.executionWorkspaceSettings != null
-                      ? JSON.stringify(issue.executionWorkspaceSettings)
-                      : null;
-                  const selectCommentCols = sql.join(
-                    issueCommentColumnEntries.map(([, col]) =>
-                      sql.raw(`ic."${col.name}" AS "ic__${col.name}"`),
-                    ),
-                    sql`, `,
-                  );
-                  const selectRunCols = sql.join(
-                    heartbeatRunColumnEntries.map(([, col]) =>
-                      sql.raw(`ir."${col.name}" AS "ir__${col.name}"`),
-                    ),
-                    sql`, `,
-                  );
-                  const newExecutionAgentNameKey =
-                    typeof capturedIssueSetValues.executionAgentNameKey === "string"
-                      ? capturedIssueSetValues.executionAgentNameKey
-                      : null;
-
-                  let cteRawRows: unknown;
-                  try {
-                    cteRawRows = await db.execute<Record<string, unknown>>(sql`
-                      WITH locked_issue AS MATERIALIZED (
-                        SELECT i.id, i.company_id
-                        FROM ${issueRows} AS i
-                        WHERE i.id = ${issue.id}::uuid
-                          AND i.company_id = ${issue.companyId}::uuid
-                          AND i.assignee_agent_id = ${agent.id}::uuid
-                          AND i.conversation_agent_id = ${agent.id}::uuid
-                          AND i.conversation_user_id = ${userId}
-                          AND i.execution_run_id IS NULL
-                          AND i.workspace_pending_selection IS NULL
-                          AND i.status IN ('todo', 'in_progress', 'in_review')
-                          AND (i.origin_kind IS NULL OR NOT starts_with(i.origin_kind, 'routine'))
-                          AND i.project_id IS NOT DISTINCT FROM ${issue.projectId}::uuid
-                          AND i.project_workspace_id IS NOT DISTINCT FROM ${issue.projectWorkspaceId}::uuid
-                          AND i.execution_workspace_settings IS NOT DISTINCT FROM ${expectedWorkspaceSettingsJson}::jsonb
-                          AND NOT (${unadmittedChatWakeupCondition(sql`i.id`, sql`i.company_id`)})
-                          AND NOT EXISTS (
-                            SELECT 1 FROM ${chatConversations} AS cc
-                            WHERE cc.company_id = i.company_id
-                              AND cc.issue_id = i.id
-                          )
-                          AND NOT EXISTS (
-                            SELECT 1 FROM ${issueThreadInteractions} AS pending_ti
-                            WHERE pending_ti.company_id = i.company_id
-                              AND pending_ti.issue_id = i.id
-                              AND pending_ti.status = 'pending'
-                          )
-                          AND (
-                            EXISTS (
-                              SELECT 1 FROM ${issueComments} AS prior_c
-                              WHERE prior_c.company_id = i.company_id
-                                AND prior_c.issue_id = i.id
-                                AND prior_c.author_type = 'user'
-                                AND prior_c.author_user_id = ${userId}
-                                AND NOT EXISTS (
-                                  SELECT 1 FROM ${issueThreadInteractions} AS skipped
-                                  WHERE skipped.company_id = i.company_id
-                                    AND skipped.issue_id = i.id
-                                    AND skipped.kind = 'ask_user_questions'
-                                    AND skipped.status = 'rejected'
-                                    AND skipped.result->>'commentId' = prior_c.id::text
-                                )
-                            )
-                            OR EXISTS (
-                              SELECT 1 FROM ${issueThreadInteractions} AS prior_i
-                              WHERE prior_i.company_id = i.company_id
-                                AND prior_i.issue_id = i.id
-                                AND prior_i.status = 'answered'
-                                AND prior_i.resolved_by_user_id = ${userId}
-                            )
-                          )
-                        FOR UPDATE
-                      ),
-                      agent_locks AS MATERIALIZED (
-                        SELECT
-                          li.id AS issue_id,
-                          li.company_id,
-                          pg_try_advisory_xact_lock(hashtextextended(${"conversation-delivery:" + issue.id}, 0)) AS delivery_locked,
-                          pg_advisory_xact_lock(hashtextextended(${`paperclip:external-admission:${issue.companyId}:${agent.id}`}, 0))::text AS admission_locked
-                        FROM locked_issue AS li
-                      ),
-                      admitted AS MATERIALIZED (
-                        SELECT al.issue_id, al.company_id
-                        FROM agent_locks AS al
-                        WHERE al.delivery_locked = true
-                          AND NOT EXISTS (
-                            SELECT 1 FROM ${issueComments} AS ec
-                            WHERE ec.issue_id = al.issue_id
-                              AND ec.author_user_id = ${userId}
-                              AND ec.client_request_id = ${req.body.clientRequestId}
-                          )
-                          AND NOT EXISTS (
-                            SELECT 1 FROM ${issueComments} AS uc
-                            WHERE uc.company_id = al.company_id
-                              AND uc.issue_id = al.issue_id
-                              AND uc.deleted_at IS NULL
-                              AND uc.author_user_id IS NOT NULL
-                              AND uc.author_agent_id IS NULL
-                              AND uc.origin = 'comment'
-                              AND uc.client_request_id IS NOT NULL
-                              AND NOT EXISTS (
-                                SELECT 1 FROM ${agentWakeupRequests} AS awr
-                                WHERE awr.company_id = al.company_id
-                                  AND awr.idempotency_key = 'conversation-comment:' || uc.id::text
-                              )
-                          )
-                          AND NOT EXISTS (
-                            SELECT 1 FROM ${issueTreeHolds} AS hold
-                            WHERE hold.company_id = al.company_id
-                              AND hold.status = 'active'
-                              AND hold.mode = 'pause'
-                          )
-                          AND NOT EXISTS (
-                            SELECT 1 FROM ${budgetPolicies} AS bp
-                            WHERE bp.company_id = al.company_id
-                              AND (
-                                (bp.scope_type = 'company' AND bp.scope_id = al.company_id)
-                                OR (bp.scope_type = 'agent' AND bp.scope_id = ${agent.id}::uuid)
-                                OR (${issue.projectId !== null} AND bp.scope_type = 'project' AND bp.scope_id = ${issue.projectId}::uuid)
-                                OR bp.scope_type = 'team'
-                              )
-                          )
-                          AND NOT EXISTS (
-                            SELECT 1 FROM ${budgetIncidents} AS bi
-                            WHERE bi.company_id = al.company_id
-                              AND bi.scope_type = 'team'
-                              AND bi.threshold_type = 'hard'
-                              AND bi.status = 'open'
-                          )
-                          AND EXISTS (
-                            SELECT 1 FROM ${companies} AS c
-                            WHERE c.id = al.company_id
-                              AND c.status = 'active'
-                              AND c.paused_at IS NULL
-                          )
-                          AND (
-                            ${issue.projectId === null}
-                            OR EXISTS (
-                              SELECT 1 FROM ${projects} AS p
-                              WHERE p.id = ${issue.projectId}::uuid
-                                AND p.company_id = al.company_id
-                                AND p.paused_at IS NULL
-                            )
-                          )
-                          AND EXISTS (
-                            SELECT 1 FROM ${agents} AS a
-                            WHERE a.id = ${agent.id}::uuid
-                              AND a.company_id = al.company_id
-                              AND a.lifecycle_state = 'ready'
-                              AND a.status NOT IN ('paused', 'terminated', 'pending_approval')
-                              AND coalesce(jsonb_array_length(a.lifecycle_holds), 0) = 0
-                          )
-                          AND NOT EXISTS (
-                            SELECT 1 FROM ${issueRecoveryActions} AS ira
-                            WHERE ira.company_id = al.company_id
-                              AND ira.source_issue_id = al.issue_id
-                          )
-                          AND NOT EXISTS (
-                            SELECT 1 FROM ${heartbeatRuns} AS ar
-                            WHERE ar.company_id = al.company_id
-                              AND ar.status IN ('queued', 'running', 'scheduled_retry')
-                              AND (
-                                ar.issue_id = al.issue_id
-                                OR ar.native_issue_id = al.issue_id
-                                OR ar.context_snapshot->>'issueId' = ${issue.id}
-                              )
-                          )
-                          AND NOT EXISTS (
-                            SELECT 1 FROM ${heartbeatRuns} AS prev
-                            WHERE prev.company_id = al.company_id
-                              AND prev.runtime_mode = 'legacy'
-                              AND prev.status IN ('failed', 'timed_out', 'interrupted', 'cancelled')
-                              AND (
-                                prev.native_issue_id = al.issue_id
-                                OR (prev.native_issue_id IS NULL AND prev.context_snapshot->>'issueId' = ${issue.id})
-                              )
-                              AND (
-                                prev.process_pid IS NOT NULL
-                                OR prev.process_group_id IS NOT NULL
-                                OR prev.result_json->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'
-                                OR EXISTS (
-                                  SELECT 1 FROM ${environmentLeases} AS el
-                                  WHERE el.company_id = prev.company_id
-                                    AND el.heartbeat_run_id = prev.id
-                                    AND (el.released_at IS NULL OR el.status = 'pending_cleanup' OR el.cleanup_status = 'failed')
-                                )
-                              )
-                          )
-                          AND (
-                            SELECT count(*)::int FROM ${heartbeatRuns} AS r_slot
-                            WHERE r_slot.company_id = al.company_id
-                              AND r_slot.agent_id = ${agent.id}::uuid
-                              AND r_slot.status = 'running'
-                              AND r_slot.id <> ${pregeneratedRunId}::uuid
-                          ) < COALESCE(
-                            (
-                              SELECT ${maxConcurrentRunsSql()} FROM ${agents}
-                              WHERE ${agents.id} = ${agent.id}::uuid
-                                AND ${agents.companyId} = al.company_id
-                            ),
-                            1
-                          )
-                          AND NOT EXISTS (
-                            SELECT 1 FROM ${dotAgentBindings} AS dab
-                            WHERE dab.company_id = al.company_id
-                              AND dab.agent_id = ${agent.id}::uuid
-                              AND dab.provider_kind IN ('grok_bot', 'openai_dot', 'claude_duet')
-                          )
-                          AND NOT EXISTS (
-                            SELECT 1 FROM ${externalAgentHolds} AS eah
-                            WHERE eah.company_id = al.company_id
-                              AND eah.agent_id = ${agent.id}::uuid
-                              AND eah.released_at IS NULL
-                              AND (eah.worker_unknown = true OR eah.native_effects_unknown = true)
-                          )
-                          AND NOT EXISTS (
-                            SELECT 1 FROM ${museRunnerAssignments} AS mra
-                            WHERE mra.company_id = al.company_id
-                              AND mra.agent_id = ${agent.id}::uuid
-                              AND mra.status IN ('offered', 'claimed', 'accepted')
-                          )
-                          AND NOT EXISTS (
-                            SELECT 1 FROM ${dotRunnerAssignments} AS dra
-                            WHERE dra.company_id = al.company_id
-                              AND dra.agent_id = ${agent.id}::uuid
-                              AND dra.status IN ('offered', 'accepted')
-                          )
-                          AND (
-                            SELECT ats.id
-                            FROM ${agentTaskSessions} AS ats
-                            WHERE ats.company_id = al.company_id
-                              AND ats.agent_id = ${agent.id}::uuid
-                              AND ats.adapter_type = ${agent.adapterType}
-                              AND ats.task_key = ${issue.id}
-                            LIMIT 1
-                          ) IS NOT DISTINCT FROM ${expectedSessionId}::uuid
-                          AND (
-                            SELECT (extract(epoch from ats.updated_at) * 1000000)::bigint::text
-                            FROM ${agentTaskSessions} AS ats
-                            WHERE ats.company_id = al.company_id
-                              AND ats.agent_id = ${agent.id}::uuid
-                              AND ats.adapter_type = ${agent.adapterType}
-                              AND ats.task_key = ${issue.id}
-                            LIMIT 1
-                          ) IS NOT DISTINCT FROM ${expectedSessionMicros}
-                      ),
-                      inserted_comment AS (
-                        ${buildGuardedInsertFromCteSql(issueComments, capturedCommentValues, "admitted")}
-                        RETURNING *
-                      ),
-                      inserted_activity AS (
-                        ${buildGuardedInsertFromCteSql(activityLog, capturedActivityValues, "admitted")}
-                        RETURNING id
-                      ),
-                      inserted_wake AS (
-                        ${buildGuardedInsertFromCteSql(agentWakeupRequests, capturedWakeValues, "admitted")}
-                        RETURNING id
-                      ),
-                      inserted_run AS (
-                        ${buildGuardedInsertFromCteSql(heartbeatRuns, capturedRunValues, "admitted")}
-                        RETURNING *
-                      ),
-                      updated_issue AS (
-                        UPDATE ${issueRows} AS iss
-                        SET
-                          execution_run_id = ${pregeneratedRunId}::uuid,
-                          execution_agent_name_key = ${newExecutionAgentNameKey},
-                          execution_locked_at = statement_timestamp(),
-                          updated_at = statement_timestamp(),
-                          conversation_state = 'active'
-                        FROM admitted
-                        WHERE iss.id = admitted.issue_id
-                          AND iss.company_id = admitted.company_id
-                        RETURNING iss.id
-                      ),
-                      notified AS (
-                        SELECT pg_notify(${DATABASE_WORK_CHANNEL}, payload)
-                        FROM admitted
-                        CROSS JOIN jsonb_array_elements_text(${JSON.stringify(commitNotifications)}::jsonb) AS notification(payload)
-                      )
-                      SELECT
-                        ia.id AS "activity__id",
-                        ${selectCommentCols},
-                        ${selectRunCols}
-                      FROM inserted_comment AS ic
-                      CROSS JOIN inserted_activity AS ia
-                      CROSS JOIN inserted_wake AS iw
-                      CROSS JOIN inserted_run AS ir
-                      CROSS JOIN updated_issue AS ui
-                      LEFT JOIN notified AS nf ON true
-                    `);
-                  } catch (cteError) {
-                    for (const [topic, hint] of capturedSignals) {
-                      publishDatabaseWorkSettled(db, topic, hint);
-                    }
-                    rejectCteResult(FAST_CHAT_CTE_FALLBACK);
-                    await Promise.allSettled([commentExecPromise, activityExecPromise, claimExecPromise]);
-                    throw cteError;
-                  }
-
-                  const cteRows = Array.isArray(cteRawRows)
-                    ? cteRawRows
-                    : ((cteRawRows as { rows?: Array<Record<string, unknown>> } | null | undefined)?.rows ?? []);
-                  const cteRow = cteRows[0];
-                  if (cteRow) {
-                    for (const [topic, hint] of capturedSignals) {
-                      publishDatabaseWorkSettled(db, topic, hint);
-                    }
-                    const decodedComment = decodePrefixedTableRow<typeof issueComments.$inferSelect>(
-                      issueCommentColumnEntries,
-                      cteRow,
-                      "ic__",
-                    );
-                    const decodedRun = decodePrefixedTableRow<typeof heartbeatRuns.$inferSelect>(
-                      heartbeatRunColumnEntries,
-                      cteRow,
-                      "ir__",
-                    );
-                    resolveCteResult({
-                      commentRow: decodedComment,
-                      activityId: String(cteRow.activity__id ?? ""),
-                      runRow: decodedRun,
-                    });
-                    const [fastSavedComment, , fastDirectClaimResult] = await Promise.all([
-                      commentExecPromise,
-                      activityExecPromise,
-                      claimExecPromise,
-                    ]);
-                    for (const publication of fastPublications) publishActivity(publication);
-                    const hasChatBodyIssueReferences =
-                      extractIssueReferenceMatches(req.body.body).length > 0;
-                    if (!hasChatBodyIssueReferences) {
-                      issueReferencesSvc.noteNewPlainComment?.(fastSavedComment.id);
-                    }
-                    const dispatchPromise = fastDirectClaimResult.dispatchAfterCommit();
-                    const syncPromise = hasChatBodyIssueReferences
-                      ? issueReferencesSvc.syncComment(fastSavedComment.id)
-                      : Promise.resolve();
-                    const [, syncRes] = await Promise.allSettled([dispatchPromise, syncPromise]);
-                    if (syncRes.status === "rejected") throw syncRes.reason;
-                    res.status(201).json(fastSavedComment);
-                    return;
-                  }
-                }
-                rejectCteResult(FAST_CHAT_CTE_FALLBACK);
-                await Promise.allSettled([commentExecPromise, activityExecPromise, claimExecPromise]);
+            const fastOutcome = await heartbeat.tryDirectClaimWarmBoardChatComment({
+              preflight,
+              issue,
+              userId,
+              actorType: actor.actorType,
+              actorId: actor.actorId,
+              body: req.body.body,
+              clientRequestId: req.body.clientRequestId,
+              metadata: mergeCommentPageContextMetadata(undefined, req.body.pageContext),
+              ...(validatedCommentKvLabels !== undefined
+                ? { kvLabels: validatedCommentKvLabels }
+                : {}),
+              censorUsernameInLogs: preloadedGeneralSettings.censorUsernameInLogs,
+              experimentalSettings,
+              schedulingSuppression,
+            });
+            if (fastOutcome) {
+              for (const publication of fastOutcome.publications) {
+                publishActivity(publication);
               }
+              const hasChatBodyIssueReferences =
+                extractIssueReferenceMatches(req.body.body).length > 0;
+              if (!hasChatBodyIssueReferences) {
+                issueReferencesSvc.noteNewPlainComment?.(fastOutcome.comment.id);
+              }
+              const dispatchPromise = fastOutcome.dispatchAfterCommit();
+              const syncPromise = hasChatBodyIssueReferences
+                ? issueReferencesSvc.syncComment(fastOutcome.comment.id)
+                : Promise.resolve();
+              const [, syncRes] = await Promise.allSettled([dispatchPromise, syncPromise]);
+              if (syncRes.status === "rejected") throw syncRes.reason;
+              res.status(201).json(fastOutcome.comment);
+              return;
             }
           }
         }

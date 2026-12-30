@@ -30,7 +30,15 @@ import {
   issues,
   projects,
 } from "@paperclipai/db";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import {
+  databaseWorkPending,
+  reconcileDatabaseWork,
+  signalDatabaseWork,
+  subscribeDatabaseWork,
+  withSingleStatementDatabaseWork,
+} from "@paperclipai/db/work-signals";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { errorHandler } from "../middleware/index.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
@@ -582,7 +590,7 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
       runId: fixture.runId,
       expectedStatus: "running",
       reservationId: reservation.id,
-      enforceContinuationOwnership: true,
+      enforceContinuationOwnership: false,
       now: new Date(),
       dispatch: async () => {
         dispatchedCalls += 1;
@@ -842,6 +850,49 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
         .where(eq(agentWakeupRequests.id, stale.wakeupRequestId));
       expect(skippedWake?.status).toBe("skipped");
     }
+
+    // 5. Terminal/stale issue under enforceContinuationOwnership cancels even when executionRunId still matches
+    {
+      const terminalCont = await seedFixture({ runStatus: "running" });
+      await db
+        .update(heartbeatRuns)
+        .set({ contextSnapshot: { issueId: terminalCont.issueId, wakeReason: "issue_assigned" } })
+        .where(eq(heartbeatRuns.id, terminalCont.runId));
+      await db
+        .update(issues)
+        .set({ executionRunId: terminalCont.runId, status: "cancelled" })
+        .where(eq(issues.id, terminalCont.issueId));
+      const reservation = await reserveRunBudget(
+        db,
+        terminalCont.companyId,
+        terminalCont.runId,
+        null,
+        { issueId: terminalCont.issueId },
+        undefined,
+        terminalCont.agentId,
+      );
+      let dispatched = false;
+      const cancelled = await adapter.dispatchResolvedInteractionIfCurrent({
+        companyId: terminalCont.companyId,
+        runId: terminalCont.runId,
+        expectedStatus: "running",
+        reservationId: reservation.id,
+        enforceContinuationOwnership: true,
+        now: new Date(),
+        dispatch: async () => {
+          dispatched = true;
+          return "should-not-dispatch";
+        },
+      });
+      expect(dispatched).toBe(false);
+      expect(cancelled.dispatched).toBe(false);
+      const [cancelledRun] = await db
+        .select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, terminalCont.runId));
+      expect(cancelledRun?.status).toBe("cancelled");
+      expect(cancelledRun?.errorCode).toBe("issue_terminal_status");
+    }
   });
 
   it("completes warm board-chat follow-up POST /api/issues/:id/comments -> direct-claim in <= 2 DB waits (0 BEGIN/COMMIT transactions) while preserving activity logging, idempotency, and pause holds", async () => {
@@ -1054,6 +1105,320 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
         .expect(409);
     } finally {
       await hb.drainActiveRunExecutions();
+    }
+  });
+
+  it("enforces maxConcurrentRuns across two independent DB connections when two warm chat comments race on different issues for the same agent", async () => {
+    const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
+    const agentId = randomUUID();
+    const chatIssue1 = randomUUID();
+    const chatIssue2 = randomUUID();
+    const userId1 = `chat-race-1-${randomUUID()}`;
+    const userId2 = `chat-race-2-${randomUUID()}`;
+    createdUserIds.push(userId1, userId2);
+
+    await db.insert(authUsers).values([
+      {
+        id: userId1,
+        name: "Two Conn Race User 1",
+        email: `${userId1}@example.com`,
+        emailVerified: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      {
+        id: userId2,
+        name: "Two Conn Race User 2",
+        email: `${userId2}@example.com`,
+        emailVerified: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    ]);
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Two Conn Race Co",
+      issuePrefix: `TCR${companyId.slice(0, 4).toUpperCase()}`,
+    });
+    await db.insert(companyMemberships).values([
+      {
+        companyId,
+        principalType: "user",
+        principalId: userId1,
+        status: "active",
+        membershipRole: "owner",
+      },
+      {
+        companyId,
+        principalType: "user",
+        principalId: userId2,
+        status: "active",
+        membershipRole: "owner",
+      },
+    ]);
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Single Slot Agent",
+      role: "engineer",
+      status: "idle",
+      lifecycleState: "ready",
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "antigravity" },
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+    });
+    await db.insert(issues).values([
+      {
+        id: chatIssue1,
+        companyId,
+        identifier: "TCR-1",
+        title: "Warm chat 1",
+        status: "in_review",
+        assigneeAgentId: agentId,
+        conversationAgentId: agentId,
+        conversationUserId: userId1,
+        conversationState: "waiting",
+        visibility: "private",
+        createdByUserId: userId1,
+        responsibleUserId: userId1,
+      },
+      {
+        id: chatIssue2,
+        companyId,
+        identifier: "TCR-2",
+        title: "Warm chat 2",
+        status: "in_review",
+        assigneeAgentId: agentId,
+        conversationAgentId: agentId,
+        conversationUserId: userId2,
+        conversationState: "waiting",
+        visibility: "private",
+        createdByUserId: userId2,
+        responsibleUserId: userId2,
+      },
+    ]);
+    // Seed prior owner comment + delivered wakeup on both chats so both are eligible warm follow-up turns
+    for (const [issueId, ownerUserId] of [
+      [chatIssue1, userId1],
+      [chatIssue2, userId2],
+    ] as const) {
+      const seedCommentId = randomUUID();
+      await db.insert(issueComments).values({
+        id: seedCommentId,
+        companyId,
+        issueId,
+        authorUserId: ownerUserId,
+        authorType: "user",
+        origin: "comment",
+        clientRequestId: `seed-${seedCommentId}`,
+        body: "prior turn",
+      });
+      await db.insert(agentWakeupRequests).values({
+        id: randomUUID(),
+        companyId,
+        agentId,
+        source: "on_demand",
+        triggerDetail: "manual",
+        reason: "issue_commented",
+        status: "completed",
+        idempotencyKey: `conversation-comment:${seedCommentId}`,
+        requestedByActorType: "user",
+        requestedByActorId: ownerUserId,
+        payload: { issueId, commentId: seedCommentId },
+      });
+    }
+
+    const db1 = createDb(databaseUrl, { maxConnections: 2 });
+    const db2 = createDb(databaseUrl, { maxConnections: 2 });
+    const hbOpts: NonNullable<Parameters<typeof heartbeatService>[1]> = {
+      runtimeEnv: { PAPERCLIP_IN_WORKTREE: "false" },
+      onExecuteRunAttemptStart: async () => "stop_before_prepare" as const,
+    };
+    const makeApp = (conn: ReturnType<typeof createDb>, actorUserId: string) => {
+      const a = express();
+      a.use(express.json());
+      a.use((req, _res, next) => {
+        req.actor = {
+          type: "board",
+          source: "session",
+          userId: actorUserId,
+          companyIds: [companyId],
+          isInstanceAdmin: false,
+        };
+        next();
+      });
+      a.use("/api", issueRoutes(conn, {} as never, { heartbeatOptions: hbOpts }));
+      a.use(errorHandler);
+      return a;
+    };
+    const app1 = makeApp(db1, userId1);
+    const app2 = makeApp(db2, userId2);
+    try {
+      await Promise.all([
+        instanceSettingsService(db1).getGeneral(),
+        instanceSettingsService(db1).getExperimental(),
+        instanceSettingsService(db2).getGeneral(),
+        instanceSettingsService(db2).getExperimental(),
+      ]);
+
+      const [res1, res2] = await Promise.all([
+        request(app1)
+          .post(`/api/issues/${chatIssue1}/comments`)
+          .send({ body: "Concurrent warm turn A", clientRequestId: randomUUID() }),
+        request(app2)
+          .post(`/api/issues/${chatIssue2}/comments`)
+          .send({ body: "Concurrent warm turn B", clientRequestId: randomUUID() }),
+      ]);
+      expect(res1.status).toBe(201);
+      expect(res2.status).toBe(201);
+
+      const agentRuns = await db
+        .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+      expect(agentRuns).toHaveLength(2);
+      const runningRuns = agentRuns.filter((r) => r.status === "running");
+      const queuedRuns = agentRuns.filter((r) => r.status === "queued");
+      expect(runningRuns).toHaveLength(1);
+      expect(queuedRuns).toHaveLength(1);
+    } finally {
+      await heartbeatService(db1, hbOpts).drainActiveRunExecutions();
+      await heartbeatService(db2, hbOpts).drainActiveRunExecutions();
+      await db1.$client.end({ timeout: 1 });
+      await db2.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("reserves nonzero reservationCents when policy publication overlaps reserveRunBudget", async () => {
+    const fixture = await seedFixture({ runStatus: "running" });
+    const writerDb = createDb(databaseUrl, { maxConnections: 2 });
+    let releasePolicyTx!: () => void;
+    const policyTxGate = new Promise<void>((resolve) => {
+      releasePolicyTx = resolve;
+    });
+    let resolveLocksHeld!: () => void;
+    const locksHeldPromise = new Promise<void>((resolve) => {
+      resolveLocksHeld = resolve;
+    });
+
+    try {
+      // Simulate an in-flight budget policy publication holding scope locks (like fenceBudgetPolicies)
+      // while inserting an active policy below its spending limit with reservationCents = 400.
+      const policyPublishPromise = writerDb.transaction(async (tx) => {
+        await tx
+          .select({ id: companies.id })
+          .from(companies)
+          .where(eq(companies.id, fixture.companyId))
+          .for("no key update");
+        await tx
+          .select({ id: agents.id })
+          .from(agents)
+          .where(and(eq(agents.companyId, fixture.companyId), eq(agents.id, fixture.agentId)))
+          .for("no key update");
+        await tx.insert(budgetPolicies).values({
+          companyId: fixture.companyId,
+          scopeType: "agent",
+          scopeId: fixture.agentId,
+          metric: "billed_cents",
+          windowKind: "calendar_month_utc",
+          amount: 1000,
+          reservationCents: "400",
+          warnPercent: 80,
+          hardStopEnabled: true,
+          notifyEnabled: true,
+          isActive: true,
+        });
+        await tx
+          .update(companies)
+          .set({ updatedAt: sql`clock_timestamp()` })
+          .where(eq(companies.id, fixture.companyId));
+        resolveLocksHeld();
+        await policyTxGate;
+      });
+
+      await locksHeldPromise;
+      const reservePromise = reserveRunBudget(
+        db,
+        fixture.companyId,
+        fixture.runId,
+        null,
+        {},
+        undefined,
+        fixture.agentId,
+      );
+      // Let reserveRunBudget hit NOWAIT contention and queue onto the post-lock fresh-snapshot transaction
+      await Promise.resolve();
+      releasePolicyTx();
+
+      const [, reservation] = await Promise.all([policyPublishPromise, reservePromise]);
+      expect(Number(reservation.amountCents)).toBe(400);
+    } finally {
+      releasePolicyTx();
+      await writerDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("registers real pre-write work-signal intent and retains uncertain single-statement writes until the statement fence lock releases", async () => {
+    const events: string[] = [];
+    const topic = DELIVERY_QUEUES.budgetEnforcement;
+    const unsub = subscribeDatabaseWork(accountingDb(db), topic, (event) => {
+      events.push(event);
+    });
+    const holderDb = createDb(databaseUrl, { maxConnections: 1 });
+    let releaseBackendLock!: () => void;
+    const backendLockGate = new Promise<void>((resolve) => {
+      releaseBackendLock = resolve;
+    });
+    let resolveBackendHeld!: () => void;
+    const backendHeldPromise = new Promise<void>((resolve) => {
+      resolveBackendHeld = resolve;
+    });
+
+    try {
+      let capturedToken = "";
+      let backendHolderPromise: Promise<void> | null = null;
+      await expect(
+        withSingleStatementDatabaseWork(
+          accountingDb(db),
+          async (workConn, { statementFenceToken }) => {
+            capturedToken = statementFenceToken;
+            await signalDatabaseWork(workConn, topic, "company-hint");
+            // Simulate the PostgreSQL backend still holding the statement's transaction-scoped
+            // advisory lock when the client socket drops with a transport error.
+            backendHolderPromise = holderDb.transaction(async (tx) => {
+              await tx.execute(
+                sql`select pg_advisory_xact_lock(hashtextextended(${statementFenceToken}, 0))`,
+              );
+              resolveBackendHeld();
+              await backendLockGate;
+            });
+            await backendHeldPromise;
+            throw new Error("simulated connection reset during CTE execution");
+          },
+        ),
+      ).rejects.toThrow("simulated connection reset during CTE execution");
+
+      expect(capturedToken).toBeTruthy();
+      // Intent was published before the write, and premature "settled" was NOT published on uncertain error!
+      expect(events).toEqual(["intent"]);
+      expect(databaseWorkPending(accountingDb(db), topic)).toBe(true);
+
+      // While PostgreSQL still holds the statement fence advisory lock, reconcileDatabaseWork keeps it pending
+      await reconcileDatabaseWork(accountingDb(db), topic);
+      expect(databaseWorkPending(accountingDb(db), topic)).toBe(true);
+      expect(events).toEqual(["intent"]);
+
+      // Once the orphaned PostgreSQL transaction finishes (commits or aborts), reconcileDatabaseWork settles it
+      releaseBackendLock();
+      await backendHolderPromise;
+      await reconcileDatabaseWork(accountingDb(db), topic);
+      expect(databaseWorkPending(accountingDb(db), topic)).toBe(false);
+      expect(events).toEqual(["intent", "settled"]);
+    } finally {
+      releaseBackendLock();
+      unsub();
+      await holderDb.$client.end({ timeout: 1 });
     }
   });
 });

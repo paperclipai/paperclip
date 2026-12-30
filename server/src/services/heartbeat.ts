@@ -5547,6 +5547,8 @@ export function heartbeatService(
       heartbeatQueue.readInteractiveCommentDirectClaimWaveInTx,
     buildInteractiveCommentDirectClaimWriteInTx:
       heartbeatQueue.buildInteractiveCommentDirectClaimWriteInTx,
+    readWarmBoardChatPreflight: heartbeatQueue.readWarmBoardChatPreflight,
+    tryDirectClaimWarmBoardChatComment: heartbeatQueue.tryDirectClaimWarmBoardChatComment,
     resumeDeferredExecutionReceipts: heartbeatQueue.resumeDeferredExecutionReceipts,
     dispatchPendingNativeStatusWakeups,
     triggerIssueMonitor,
