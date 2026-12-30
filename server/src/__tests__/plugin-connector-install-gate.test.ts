@@ -228,11 +228,14 @@ const support = await getEmbeddedPostgresTestSupport();
     const [initial] = await f.gatewayTools(f.agentA.id);
     const id = initial!.catalogEntryId!;
     const [tool] = await f.resolve([id]);
-    await db.insert(toolPolicies).values({
+    const [policy] = await db.insert(toolPolicies).values({
       companyId: f.company.id, name: "Require query", priority: 1, policyType: "block",
       selectors: { connectionId }, conditions: { arguments: { fieldAbsent: ["query"] } },
-    });
-    expect(await f.resolve([id])).toEqual([]);
+    }).returning();
+    // Listing-mode decisions cannot evaluate call arguments, so an
+    // argument-conditioned block keeps the tool resolvable; the policy is
+    // enforced again with real arguments on the call path below.
+    expect((await f.resolve([id])).map((t) => t.catalogEntryId)).toEqual([id]);
     const call = (parameters: Record<string, unknown>) => f.gateway.executeTool({
       sessionToken: f.binding.sessionToken, tool: tool!.name, parameters, idempotencyKey: randomUUID(),
       runTarget: { ...f.binding, ref: tool!.ref },
@@ -247,6 +250,8 @@ const support = await getEmbeddedPostgresTestSupport();
       referencedCatalogEntryId: id, denialCause: "policy_denied_after_change",
     });
     expect(executeCalls()).toBe(before + 1);
+    await db.update(toolPolicies).set({ conditions: {} }).where(eq(toolPolicies.id, policy!.id));
+    expect(await f.resolve([id])).toEqual([]);
   });
 
   it.each(["approval", "keyed replay", "last rate slot replay"])("rechecks the governed payload before %s", async path => {
