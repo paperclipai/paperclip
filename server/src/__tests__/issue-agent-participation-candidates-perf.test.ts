@@ -344,6 +344,18 @@ describeEmbeddedPostgres("issue-agent-participation-candidates perf & parity", (
       expect(usedIndexes).toContain("issues_company_agent_creator_idx");
       expect(usedIndexes).toContain("issue_comments_company_agent_author_idx");
       expect(usedIndexes).toContain("activity_log_company_agent_issue_idx");
+      const recursiveUnions = overviewPlanNodes.filter(
+        (node) => node["Node Type"] === "Recursive Union",
+      );
+      const recursiveUnionIndexNames = new Set(
+        recursiveUnions.flatMap((ru) =>
+          collectPlanNodes(ru)
+            .map((node) => (typeof node["Index Name"] === "string" ? node["Index Name"] : null))
+            .filter(Boolean),
+        ),
+      );
+      expect(recursiveUnionIndexNames).toContain("issue_comments_company_agent_author_idx");
+      expect(recursiveUnionIndexNames).toContain("activity_log_company_agent_issue_idx");
 
       const updatedAsc = await svc.list(companyId, {
         ...baseFilters,
@@ -815,9 +827,38 @@ describeEmbeddedPostgres("issue-agent-participation-candidates perf & parity", (
       );
       expect(candidateQuery).toBeDefined();
       expect(candidateQuery!.query).not.toMatch(/LIMIT\s+\$\d+/i);
+      // Mid-volume (remaining_cnt 301..3000) must resolve in a single candidate
+      // query even when company-wide recent logs exceed the 10k scan cap,
+      // without deferring to multi-round-trip adaptive slices or re-running
+      // agent_participant_ids.
+      expect(
+        queries.filter((q) => q.query.includes("recent_comment_scan AS MATERIALIZED")),
+      ).toHaveLength(0);
+      expect(
+        queries.filter((q) => q.query.includes("agent_participant_ids AS MATERIALIZED")),
+      ).toHaveLength(1);
       const planNodes = collectPlanNodes(await explainGenericPlanTree(planDb, candidateQuery!));
       expect(sumLoopsForIndex(planNodes, "issue_comments_company_issue_created_at_idx")).toBeLessThanOrEqual(15);
       expect(sumLoopsForIndex(planNodes, "activity_log_company_entity_created_idx")).toBeLessThanOrEqual(15);
+
+      // Also verify limit=200 (the Tasks list page size) resolves in a single
+      // candidate query with exact parity under company-wide log overflow.
+      const { result: top200, queries: top200Queries } = await captureClientQueries(planDb, () =>
+        svc.list(companyId, {
+          ...baseFilters,
+          limit: 200,
+          offset: 0,
+        }),
+      );
+      expect(JSON.parse(JSON.stringify(top200))).toEqual(
+        JSON.parse(JSON.stringify(expected.slice(0, 200))),
+      );
+      expect(
+        top200Queries.filter((q) => q.query.includes("recent_comment_scan AS MATERIALIZED")),
+      ).toHaveLength(0);
+      expect(
+        top200Queries.filter((q) => q.query.includes("agent_participant_ids AS MATERIALIZED")),
+      ).toHaveLength(1);
     } finally {
       await planDb.$client.end();
     }
