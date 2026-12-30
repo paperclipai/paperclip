@@ -2,12 +2,7 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within } from "storybook/test";
 import { appearanceForPalette, type Agent, type Issue } from "@paperclipai/shared";
 import { CoordinatorSidebar } from "@/components/CoordinatorSidebar";
-import { ExperimentalPinnedAgentGridSetting } from "@/components/ExperimentalPinnedAgentGridSetting";
 import { agentChatPinKey } from "@/components/AgentChatPin";
-import {
-  readExperimentalPinnedAgentGrid,
-  saveExperimentalPinnedAgentGrid,
-} from "@/lib/experimental-pinned-agent-grid";
 import { getRecentTasksStorageKey, recordRecentTask } from "@/lib/recent-tasks";
 import { prepareFixtureApi } from "../../support/capability-gaps/api";
 import { storybookIssues } from "../../fixtures/paperclipData";
@@ -144,13 +139,10 @@ const meta = {
       implementation: "production",
       boundary: "fixtures",
       notes:
-        "Production CoordinatorSidebar with the experimental Pinned agent grid toggle enabled, backed by in-memory Storybook fixtures for agents, chats, and sidebar pins.",
+        "Production CoordinatorSidebar with the default pinned agent grid, backed by in-memory Storybook fixtures for agents, chats, and sidebar pins.",
     },
   },
   beforeEach: ({ args }) => {
-    const previousToggle = readExperimentalPinnedAgentGrid();
-    saveExperimentalPinnedAgentGrid(true);
-
     let currentPins: string[] = [
       ...STORY_AGENTS.slice(0, args.pinnedCount).map((agent) => agentChatPinKey(COMPANY_ID, agent.id)),
       "/routines",
@@ -195,7 +187,6 @@ const meta = {
 
     return () => {
       fixture.cleanup();
-      saveExperimentalPinnedAgentGrid(previousToggle);
       if (previousRecent === null) localStorage.removeItem(savedRecentKey);
       else localStorage.setItem(savedRecentKey, previousRecent);
     };
@@ -213,11 +204,12 @@ export const ThreePinnedDark: Story = {
     const canvas = within(canvasElement);
     const grid = await canvas.findByRole("region", { name: "Pinned agents" });
     await expect(within(grid).getByRole("link", { name: /Codie/ })).toHaveAttribute("aria-current", "page");
-    await expect(within(grid).getByLabelText("3 unread messages from Codie")).toHaveTextContent("3");
+    await expect(within(grid).getByLabelText("3 unread messages from Codie")).toBeVisible();
+    await expect(within(grid).getByLabelText("3 unread messages from Codie")).toHaveTextContent("");
     await expect(within(grid).getByLabelText("Unread messages from Mayer")).toBeVisible();
-    // Nova, Quinn, and Iris auto-surface because they have unread messages.
+    // Nova, Quinn, and Iris auto-surface because they have unread messages (6 total = 2 full rows).
     await expect(within(grid).getByRole("link", { name: /Nova/ })).toBeVisible();
-    await expect(within(grid).getByRole("button", { name: "Pin agent" })).toBeVisible();
+    await expect(within(grid).queryByRole("button", { name: "Pin agent" })).toBeNull();
   },
 };
 
@@ -252,12 +244,14 @@ export const TenPinnedScrollable: Story = {
 
 export const PinAgentFlyoutOpen: Story = {
   name: "05 · Pin agent picker open",
-  args: { pinnedCount: 3 },
+  args: { pinnedCount: 4 },
   globals: { theme: "dark" },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     const page = within(canvasElement.ownerDocument.body);
-    const addButton = await canvas.findByRole("button", { name: "Pin agent" });
+    const grid = await canvas.findByRole("region", { name: "Pinned agents" });
+    await userEvent.hover(grid);
+    const addButton = await within(grid).findByRole("button", { name: "Pin agent" });
     await userEvent.click(addButton);
     await expect(await page.findByPlaceholderText("Filter agents…")).toBeVisible();
   },
@@ -270,25 +264,10 @@ export const DefaultPrimaryAndUnread: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     const grid = await canvas.findByRole("region", { name: "Pinned agents" });
-    // First agent (Codie) always shows, plus unread agents (Mayer, Nova, Quinn, Iris).
+    // Unread agents (Codie, Mayer, Nova, Quinn, Iris = 5 tiles, leaving spot 3 for Add).
     await expect(within(grid).getByRole("link", { name: /Codie/ })).toBeVisible();
     await expect(within(grid).getByRole("link", { name: /Nova/ })).toBeVisible();
+    await userEvent.hover(grid);
     await expect(within(grid).getByRole("button", { name: "Pin agent" })).toBeVisible();
-  },
-};
-
-export const ExperimentalSettingToggle: Story = {
-  name: "07 · Settings · Experimental toggle",
-  globals: { theme: "dark" },
-  render: () => (
-    <div className="min-h-dvh bg-background p-6 text-foreground">
-      <div className="mx-auto max-w-3xl">
-        <ExperimentalPinnedAgentGridSetting />
-      </div>
-    </div>
-  ),
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await expect(await canvas.findByRole("switch", { name: "Pinned agent grid" })).toBeVisible();
   },
 };

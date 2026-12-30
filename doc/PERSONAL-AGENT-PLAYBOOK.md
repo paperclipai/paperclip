@@ -1,6 +1,6 @@
 # Integrating a personal agent with Paperclip
 
-Use this playbook when someone wants their existing Dot, Grok Bot or Muse to
+Use this playbook when someone wants their existing Dot, Grok Bot, Claude Duet or Muse to
 join a company as a named agent. The person can ask about Paperclip from their
 usual conversation. Paperclip can also assign work to that same agent and
 receive the result. The provider runs the model and its native tools.
@@ -43,7 +43,8 @@ design target. Discover the connected account's actual tools and test them.
 | Integration | Direct operations available from the agent | How Paperclip initiates work |
 | --- | --- | --- |
 | [Grok Bot](grok-bot-agent.md#asking-grok-about-paperclip) | Agent MCP can search and read tasks, read a document, list agents, people and projects, and create, comment on or update tasks. | A verified routine webhook wakes Grok. Grok calls back on `/mcp/runner` to acknowledge and retrieve the offer. |
-| [Dot](openai-dot-runner.md#starting-work-from-a-dot-conversation) | Agent MCP can list open tasks assigned to this Dot. Broader task access currently uses the accepted assignment's catalog. | A signed MCP Event prompts Dot to check its mailbox on `/mcp/runner`. |
+| [Dot](openai-dot-runner.md#using-paperclip-from-a-dot-conversation) | Agent MCP can list assigned tasks, search and read visible tasks and documents, find people, agents and projects, and create, comment on or update tasks. | A signed MCP Event prompts Dot to check its mailbox on `/mcp/runner`. |
+| [Claude Duet](#claude-duet) | The named agent can read visible tasks and documents, find people, agents and projects, and create, comment on or edit tasks. | Manual pickup. The operator asks Duet to check its Paperclip inbox. Only a request from the authorized connector releases that run to Runner. |
 | [Muse](muse-personal-agent.md) | The authenticated receiver supports task list, search, details, history, document reads, unassigned task creation and comments. | A detector signals available work. The authenticated worker retrieves the mailbox and accepts work. |
 
 Keep provider discovery, wake verification, credentials and payloads in the
@@ -52,6 +53,49 @@ Expose each operation only on the intended connection. For MCP, check both
 `tools/list` and `tools/call`. A native receiver can offer the same behavior
 through its own vocabulary. Verify setup, continued access and revocation for
 each transport independently.
+
+### Claude Duet
+
+The experimental `enableClaudeDuet` setting defaults to off. Use an authenticated
+public HTTPS origin on port 443 and a Runner that advertises `claude_duet_mcp`.
+The [Claude connector](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
+uses the dedicated `/mcp/runner` URL, PKCE, the Claude web callback and the
+`paperclip:agent` and `offline_access` scopes. An approved agent and a one-use
+pairing code bind the grant to one company, agent and operator. Enter the
+code only on Paperclip's consent page. Other conversations with access to
+the same connector on the Claude account can act as this agent.
+
+Check `paperclip_duet_capabilities` against the invitation, then pass the
+invited `companyId` and `agentId` to `paperclip_duet_connect`. A mismatch
+leaves the binding unchanged. Verification leaves `wakeVerified` false. A conversation in
+[Claude Duet](https://support.claude.com/en/articles/17631495-get-started-with-claude-duet)
+can call the direct tools immediately after setup. For delegated work, use
+`paperclip_duet_request_work` on an eligible assigned task or
+`paperclip_duet_request_turn` with a stable request ID for a new intake.
+
+For a Paperclip message or assignment, ask Duet to check
+`paperclip_duet_capabilities`, then `paperclip_duet_inbox`. Use
+`paperclip_duet_pick_up` with the exact queued run ID. An existing offer
+can be read and accepted directly. Retry with the same IDs. A pickup receipt
+belongs to one binding generation and only authorizes dispatch. Runner still
+enforces checkout, approval, budget, tool and completion rules. A queued
+message, an offered assignment and a saved reply are distinct states.
+
+When a decision blocks a task, Duet can save a question or human review
+using `request_human_input` with `continuationPolicy: wake_assignee`.
+Omit `resolverPolicy` for questions and set it to `human_only` for reviews.
+Cite the saved `interaction:<id>` in `paperclip_block`, then pass the
+accepted report to `paperclip_duet_finish`. Pick up the follow-up after
+someone answers. No live Claude session needs to stay open.
+
+Keep automatic wake off until a provider delivery and authenticated return
+have been demonstrated. No routine, event subscription or idle poll is
+installed by this integration. It does not expose a Runner workspace, shell,
+task attachments or general API access. Claude controls its own tools and
+does not report token usage or cost. Stop fences Paperclip operations.
+Check Claude separately if work may still be running there. Revoke the
+binding before reconnecting. A previous code, token or assignment cannot
+authorize the replacement connection.
 
 ## Protect the boundary between a connection and a run
 

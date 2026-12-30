@@ -72,6 +72,20 @@ and [`prefer-plugins-over-core.mdc`](prefer-plugins-over-core.mdc).
      customer-cloud storage orchestration, and deployment-tier entitlements or
      allowlists belong in distribution repositories or external plugins rather
      than hardcoded in Core.
+   - Never treat tenant-registrable wildcard cloud domain suffixes (such as
+     `*.amazonaws.com`, `*.cloudapp.azure.com`, or `*.azurecontainerapps.io`)
+     as sufficient authorization to transmit resolved `secret_ref` values,
+     project Git credentials (`resolveGitCredential`), or task runtime
+     credentials to a tenant-configured URL: require an operator-approved
+     exact-host binding or verified origin-bound credential before resolving
+     secrets, and cap total inbound WebSocket frames, cumulative bytes, and
+     frame rates before parsing frames from external endpoints.
+   - When an environment driver or storage backend is restricted to instance
+     administrators (`isInstanceAdmin`) and targets hosted Cloud deployments
+     (where `isInstanceAdmin` is granted to browser `Owner` sessions rather
+     than CLI `board_key` tokens), include at least a minimal flag-gated UI
+     configuration surface so end-to-end verification works through normal
+     browser controls.
 
 ## Examples (Good vs. Bad)
 
@@ -154,3 +168,7 @@ and [`prefer-plugins-over-core.mdc`](prefer-plugins-over-core.mdc).
 - Flag proprietary BYOC cloud drivers, customer-cloud storage orchestration, or
   deployment-tier entitlements added directly to Core instead of an external
   plugin or distribution repository.
+- Flag remote environment or storage drivers that transmit resolved
+  `secret_ref`, `resolveGitCredential`, or task runtime credentials to
+  endpoints validated only by registrable wildcard cloud suffixes, or that
+  parse unbounded WebSocket control frames from tenant-configured endpoints.

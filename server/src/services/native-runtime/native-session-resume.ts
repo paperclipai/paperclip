@@ -17,6 +17,7 @@ import {
 } from "../../vendor/paperclip-runner/index.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
+import { ACPX_STALLED_TOOL_ERROR_CODE } from "./native-provider-failure.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
@@ -612,11 +613,12 @@ export async function prepareNativeSessionBootstrapPersistence(
     selectedSessionId: string;
     execution: NativeExecutionInput;
     restoringCheckpoint: boolean;
+    preloadedHasProviderEvents?: boolean;
   },
 ) {
-  const hasProviderEvents = (
-    await nativeSessionProviderEvidence(db, [input.run.id])
-  ).has(input.run.id);
+  const hasProviderEvents =
+    input.preloadedHasProviderEvents ??
+    (await nativeSessionProviderEvidence(db, [input.run.id])).has(input.run.id);
   const profile = record(input.run.runnerProfileJson);
   if (
     profile.nativeExecutionInput !== undefined &&
@@ -845,7 +847,10 @@ export function rebindNativeSessionCheckpoint(input: {
   // result, so per-turn retirement can never release its runner state either.
   // Resuming would fail every later follow-up, so start fresh in the same
   // workspace, as that recovery does.
-  if (input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED) return null;
+  if (
+    input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED
+    || input.previousRun.errorCode === ACPX_STALLED_TOOL_ERROR_CODE
+  ) return null;
   if (input.previousRun.errorCode === GITHUB_REVIEW_SUPERSEDED) return null;
   if (input.previousRun.errorCode === NATIVE_RESTART_RECOVERY_BLOCKED) return null;
   if (input.previousRun.supersededByFreshContinuation === true) return null;

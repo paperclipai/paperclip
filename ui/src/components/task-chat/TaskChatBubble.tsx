@@ -1,3 +1,4 @@
+import { ProjectChatLaneAgentContext } from "@/components/project-chat/project-chat-room";
 import { uiStyle } from "@/lib/ui-refresh";
 import { QuestionResponseSummary } from "./QuestionAnswerValue";
 import { questionSetForInteraction, questionResponseForInteraction } from "@/lib/question-card";
@@ -272,6 +273,7 @@ function TaskChatBubbleContent({
 }: TaskChatBubbleProps) {
   const readRef = useAgentChatRead(item.id, item.createdAtIso, item.author === "agent" && !item.optimistic);
   const coordinator = useCoordinatorPresentation();
+  const projectChatAgentName = useContext(ProjectChatLaneAgentContext);
   const steeringReceipt = useContext(SteeringReceiptLabels)?.get(item.id);
   const recordedTimestamp = item.createdAtIso ?? (typeof item.atMs === "number" && Number.isFinite(item.atMs) ? new Date(item.atMs) : null);
   const timestamp = coordinator && recordedTimestamp && !item.optimistic
@@ -338,11 +340,14 @@ function TaskChatBubbleContent({
   } = item.questionReceipt
     ? { bodyText: bodyWithoutAttachmentLinks, inlineImageRefs: [], promotedImageRefs: [] }
     : partitionMessageImageEmbeds(bodyWithoutAttachmentLinks);
-  const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, attachments);
-  const hydratedInlineRefs = hydrateAttachmentRefs(inlineImageRefs, attachments);
+  const hydrationAttachments = item.referencedAttachments?.length
+    ? [...attachments, ...item.referencedAttachments]
+    : attachments;
+  const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, hydrationAttachments);
+  const hydratedInlineRefs = hydrateAttachmentRefs(inlineImageRefs, hydrationAttachments);
   const hydratedEmbeddedRefs = hydrateAttachmentRefs(
     promotedImageRefs,
-    attachments,
+    hydrationAttachments,
   );
   const inlineImageUrls = new Set(hydratedInlineRefs.map((ref) => ref.url));
   const inlineImageIds = new Set(
@@ -426,6 +431,11 @@ function TaskChatBubbleContent({
       ) : isHuman && !item.isCurrentUser && item.authorName ? (
         <span className={uiStyle("px-1 text-sm font-semibold text-foreground", "px-1 text-label font-label text-foreground")} data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
           <Identity name={item.authorName} avatarUrl={paperclipHumanAvatarUrl(item.authorAvatarUrl)} size="default" className="gap-2" />
+        </span>
+      ) : null}
+      {isOwnMessage && projectChatAgentName ? (
+        <span className="px-1 text-xs text-muted-foreground" data-testid="project-chat-recipient-label">
+          To {projectChatAgentName}
         </span>
       ) : null}
       {isHuman && item.replyTo ? (

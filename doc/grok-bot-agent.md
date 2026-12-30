@@ -50,11 +50,16 @@ the original request.
 
 If a connected Bot still shows older Paperclip tools after an upgrade, select
 **Copy tool refresh prompt** in Runtime and paste it into that Bot’s chat.
-Grok checks the saved tools and task creation status options, then uses
-`RestartMcpServers` once if it needs to refresh them.
-This briefly reconnects all installed MCP servers. The saved Paperclip
-connection, credentials, permissions, app settings, and routine stay in place.
-Grok checks that the direct task tools are available without calling them.
+Grok checks the saved tools, the `backlog` and `todo` creation statuses,
+`includeAttachments` on `paperclip_grok_get_task`, and `receiptOnly` on
+`paperclip_grok_request_work`. If a check fails, Grok uses
+`RestartMcpServers` once only after confirming the restart scope and that
+every affected connection and Bot is idle. It then repeats all checks.
+If scope or idleness is uncertain, or other work is active, Grok stops.
+The restart briefly reconnects all installed MCP servers and may affect
+other Bots. It keeps the saved Paperclip connection, credentials,
+permissions, app settings, and routine.
+Grok inspects the task tool schemas without calling them.
 
 If Runtime shows **Agent access ended**, inspect and stop any open work, then
 use **Disconnect agent access** to remove the old pairing. Select **Reconnect
@@ -73,9 +78,16 @@ queued without a specific reason. A queue behind other work shows a place in lin
 In task or personal chat, **Waiting for Grok Bot** without a place in line means
 Paperclip offered the assignment and Grok has yet to accept it. A prolonged
 pickup wait adds **View Grok Bot connection**, which also opens Runtime.
-Refreshing the chat restores the wait from the saved offer. The status and link
-clear when Grok accepts it. **Stop** remains available during the wait. Check for
-an existing run before sending the same request again.
+Refreshing the chat restores the wait from the saved offer. Acceptance clears
+the pickup status. If the run is still **Working** a minute after it started,
+Paperclip shows the connection link. Personal chats and turns with a queued
+message also remind you that you don’t need to resend it. Both survive a reload. The chat footer suggests checking
+the Grok Bot desktop app for approvals. Paperclip cannot tell whether
+Grok is waiting for approval. In Grok Bot, review the requested action and
+destination before approving or declining. If you decline a simple reply,
+Grok can close that chat turn without publishing the answer. If the chat
+stays **Working**, use **Stop** in Paperclip without resending the message.
+Check Grok for activity before retrying.
 
 ## Asking Grok about Paperclip
 
@@ -89,6 +101,7 @@ missing, use the task's normal sharing controls in Paperclip.
 | Request in Grok | Direct tool |
 | --- | --- |
 | Get status, assignee and recent comments on ACME-42 | `paperclip_grok_get_task` with `{"taskId":"ACME-42"}` |
+| Verify which files are attached to ACME-42 | `paperclip_grok_get_task` with `{"taskId":"ACME-42","includeAttachments":true}` |
 | Find a task by title, project, status or assignee | `paperclip_grok_search_tasks` |
 | Read a saved task document | `paperclip_grok_read_document` |
 | Find assignees or projects | `paperclip_grok_list_agents`, `paperclip_grok_list_people`, `paperclip_grok_list_projects` |
@@ -98,6 +111,17 @@ missing, use the task's normal sharing controls in Paperclip.
 
 A lookup returns current task data without creating a task or run. A direct
 write uses the regular task API and records the change under the paired agent.
+Use the attachment list to confirm a saved file. A filename in a comment
+alone does not confirm an attachment. The list contains metadata for up to
+10 files. An available empty list means there are no attachments.
+If the list is unavailable or truncated, explain that you could not verify
+the full list.
+
+After a completed managed finish, `paperclip_grok_get_task` can briefly wait
+for that same task's run to settle. If Paperclip says the work may still be
+finalizing, check the saved task in Paperclip or retry the read. Avoid repeating
+the write or starting another turn to verify it.
+
 For “Save this for later and assign the launch agent,” set the assignee and
 `status: "backlog"` to save it without scheduling work. Omit `status` to
 create it in `todo`.
@@ -134,8 +158,12 @@ If the connection needs recovery, restore it before using direct tools.
 The originating conversation checks the same request while admission is queued.
 A recently started Runner can return its offer in that call. Paperclip gives
 startup up to 15 seconds within the admission request before returning a pending
-receipt. Bot-initiated admission delivers its offer to the originating
-conversation. Keep the request ID and arguments stable. On clients without
+receipt. A pending receipt includes `pickupCall` and the Paperclip task link.
+In the originating conversation, wait `retryAfterMs` and use that call as
+returned. It checks the same request with `paperclip_grok_request_work`,
+`receiptOnly: true`, and the original task and request IDs. The call needs no
+prompt and cannot admit work. The original request does not start another Grok
+routine. On clients without
 an `includeAssignment` option, `paperclip_grok_request_turn` can return the
 current `offer` with schemas for task lookup, creation and completion. Use
 that offer directly. After acceptance, load the full catalog once with
@@ -151,11 +179,14 @@ requests through `paperclip_grok_request_work`. If only an assignment ID is avai
 read it with `paperclip_grok_read`. Accept offered work separately with
 `paperclip_grok_accept`. Never accept the same work twice.
 
-If `offerAvailable` is false, stop and check the original run. Otherwise retry
-the same request while its status is `requested` and the assignment is absent. A terminal
-`admission_completed` or `admission_failed` receipt ends the wait. Human-assigned
-work and continuations after an answered question use their normal assignment
-wakes.
+If the cached tool schema does not support `receiptOnly`, use
+`paperclip_grok_inbox` and look for an assignment with the exact receipt
+`runId`, when available. Keep `receiptOnly` on the advertised call. If
+`offerAvailable` is false, stop and check the original run. An offer or a
+terminal `admission_completed` or `admission_failed` receipt ends pickup. If five
+checks return neither, or the user forbids status checks, share the task link
+and explain that pickup will not continue automatically. Human-assigned work
+and continuations after an answered question use their normal assignment wakes.
 
 ## Files and completion
 
@@ -190,6 +221,13 @@ call returns pending, check the original request ID with
 `paperclip_grok_operation_status` before starting work. Never send a second
 accept request with a new ID.
 
+During a server restart, an assignment read or operation status check can
+return `pending` with `phase: "reconnecting"`. Wait for `retryAfterMs` and
+repeat that same read with the original IDs. Paperclip keeps the assignment
+and its receipts fenced until Runner reconnects. Do not start new work,
+repeat acceptance, or retry a write while waiting. If Paperclip reports that
+authority has ended, stop.
+
 A compact direct chat offer includes the conversation context, agent
 instructions, a reply report, and the context and history schemas. When the
 offer advertises `paperclip_grok_accept_and_reply`, Grok can accept and
@@ -204,20 +242,62 @@ with no remaining work, evidence or verification. Use this only when true.
 The supplied request ID is for finish. Paperclip derives stable acceptance
 and report IDs and checks the claim against the current offer. Clients can
 still send the full report and three IDs. After a lost response, check the
-finish ID first. If no finish exists, repeat the identical call. After a
+finish ID first. If no finish exists, repeat the identical call. A repeat of the
+short form without a feedback receipt or cursor can also recover the recorded
+finish after settlement when all three operations match. After a
 definitive report rejection, use the separately accepted report flow with
 a new report ID. Never switch IDs for an uncertain outcome.
+
+Use `declineCall` only if the user explicitly declines the proposed reply
+in Grok after acceptance. Copy it unchanged into `paperclip_grok_tool`.
+Silence, text in a prompt and a missing approval are insufficient. The
+shortcut requires a compact operator chat with an acknowledged wake, no
+other operations or files and no new feedback. On a lost response, look
+up its request ID with `paperclip_grok_operation_status`. A `declined`
+receipt records Grok's report, withdraws authority to reply and requests
+cancellation of that run. It neither approves work nor certifies that Grok
+has stopped elsewhere. Do not publish a blocked or successful reply.
 
 On `feedback_required`, apply the returned comments in order and retry the
 same call with the revised answer and `arguments.feedbackReceipt`. Paperclip
 checks the exact messages again when reserving the report. If the response
 was lost, the corrections stay unread. A changed message set needs a fresh
-receipt. The inline path supports up to eight eligible plain-text comments,
-4 KiB per comment and 8 KiB for the complete set including metadata. Use
-`get_task_history` once when the response requests it. If history omits or
-truncates a correction, leave it queued and use the regular blocked or
-follow-up workflow. Skip status checks on feedback. Check status for
+receipt. The inline path supports up to eight eligible plain-text comments
+within 8 KiB total, including metadata. A single correction can use the
+remaining space even if the history preview would truncate it.
+
+When a long correction needs more space, the same call can return a
+`chunk` and a `nextCursor`. Repeat the call with the same IDs and set
+`arguments.feedbackCursor` to that cursor. Keep chunks in order by comment ID
+and offset. A retry can return the same chunk. If the comments change, discard
+the earlier chunks and start from the new first chunk. The last page returns
+`feedbackReceipt`. Remove `feedbackCursor`, apply all corrections, and send the
+revised answer with that receipt. This path supports up to eight eligible
+comments with a combined encoded size of 128 KiB.
+
+For protected text, Paperclip withholds the correction and its receipt.
+The sender can open **Queued message actions**, choose **Edit message**,
+remove the secret and select **Save queued message**. Grok can check for the
+edit by repeating the same reply call with the original IDs after 15 seconds.
+Stop after four checks if the text is still protected. Tell the sender in Grok
+to edit the queued message. Never ask them to paste the protected text into
+a question. If a question returns `newer_comment_not_delivered`, Paperclip
+created no card. Return to the original reply call for the updated correction.
+If a batch exceeds eight
+comments or 128 KiB, ask the author to consolidate or shorten the messages.
+Never answer from a partial correction. Use `get_task_history` once only when
+the response requests it. If a correction is missing or truncated, use the
+regular blocked workflow. Skip status checks on feedback. Check status for
 pending or lost operations.
+
+When a correction arrives after the report was accepted, Paperclip holds the
+old reply until the new message has a durable place in the queue. On
+`follow_up_pending`, wait for `retryAfterMs` and repeat the same finish call
+with its original IDs. Paperclip suppresses the outdated answer and delivers
+the correction to the next turn. If the agent has reached its daily run
+limit, the saved correction waits in the outbox until the limit resets.
+The same connection can then resume with the original question and the
+correction together. Do not send a second reply yourself.
 
 The Runner's first accepted report
 is final. If another operator message is queued before the finish is

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { and, eq, isNull, sql } from "drizzle-orm";
-import { agentApiKeys, agents, companies, companyMemberships, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
+import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { agentApiKeys, agents, chatTaskHandoffs, companies, companyMemberships, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { agentApiKeyScopeSchema, isUuidLike, sendChatMessageSchema, type AgentApiKeyScope } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, tooManyRequests } from "../errors.js";
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -109,7 +109,11 @@ export async function sendAgentChatMessage(
       throw forbidden("Restricted task content cannot be sent to a company-visible chat");
     }
     const svc = issueService(tx);
-    let conversation = await svc.getConversation(actor.companyId, actor.agentId, userId);
+    const [sourceLane] = await tx.select({ projectId: issues.conversationProjectId }).from(chatTaskHandoffs)
+      .innerJoin(issues, and(eq(issues.id, chatTaskHandoffs.conversationId), eq(issues.companyId, chatTaskHandoffs.companyId)))
+      .where(and(eq(chatTaskHandoffs.companyId, actor.companyId), eq(chatTaskHandoffs.taskId, source.id),
+        eq(issues.conversationAgentId, actor.agentId), eq(issues.conversationUserId, userId), isNotNull(issues.conversationProjectId)));
+    let conversation = await svc.getConversation(actor.companyId, actor.agentId, userId, sourceLane?.projectId ?? null);
     if (!conversation && !options.receiptOnly) {
       conversation = await svc.create(actor.companyId, {
         title: `Chat with ${context.agent.name}`, generateConversationTitle: true, assigneeAgentId: actor.agentId,
@@ -153,7 +157,9 @@ export async function sendAgentChatMessage(
       eq(issueComments.issueId, conversation.id), eq(issueComments.authorAgentId, actor.agentId), eq(issueComments.clientRequestId, requestId)));
     const [company] = await tx.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, actor.companyId));
     const receipt = (commentId: string, replayed: boolean): ChatMessageReceipt => ({ commentId, conversationId: conversation!.id,
-      chatUrl: `/${company.prefix}/chats/${actor.agentId}`, sourceTaskId: source.id, replayed });
+      chatUrl: conversation!.conversationProjectId
+        ? `/${company.prefix}/projects/${conversation!.conversationProjectId}?chat=${actor.agentId}`
+        : `/${company.prefix}/chats/${actor.agentId}`, sourceTaskId: source.id, replayed });
     if (prior) {
       if (prior.metadata?.chatMessage?.contentHash !== contentHash) {
         if (options.receiptOnly) return null;

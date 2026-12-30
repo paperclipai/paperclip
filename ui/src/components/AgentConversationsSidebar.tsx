@@ -62,7 +62,8 @@ export function AgentConversationsSidebar({
     if (!agents.isSuccess) return [];
     const rosterIds = new Set(roster.map(agent => agent.id));
     return [...new Set((chats.data ?? [])
-      .flatMap(chat => chat.conversationAgentId && !rosterIds.has(chat.conversationAgentId) ? [chat.conversationAgentId] : []))];
+      .flatMap(chat => chat.conversationAgentId && chat.conversationAgentStatus !== "terminated"
+        && !rosterIds.has(chat.conversationAgentId) ? [chat.conversationAgentId] : []))];
   }, [agents.isSuccess, chats.data, roster]);
   const historyAgents = useQueries({ queries: missingIds.map(id => ({
     queryKey: queryKeys.agents.detail(id),

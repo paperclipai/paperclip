@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { chatCatalogNativePhaseDeadline, chatCatalogNativePhaseIsTimely, chatCatalogOriginalPhaseDeadline } from "../chat-catalog-contract.js";
 import { expect } from "@playwright/test";
 import { pollUntil } from "../api.js";
@@ -77,7 +78,7 @@ export const runtimeLifecycleCases = [runtimeDefinition("agents.pause-agent", ct
       accept: value => value.worker.status === "paused" && value.worker.lifecycleState === "paused" && value.runs.find(run => run.id === state.workerRunId)?.status === "cancelled" });
     state.humanPaused = true;
     await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" });
-    await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+    await expect(conversationComposer(ctx.input.page)).toBeVisible();
   },
   cleanup: async (_ctx, state) => releaseRuntimeWorker(state),
 })];

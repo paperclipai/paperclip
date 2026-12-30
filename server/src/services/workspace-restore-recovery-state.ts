@@ -19,7 +19,8 @@ export function nativeRunHasNoWorkspaceAccess(run: Pick<typeof heartbeatRuns.$in
   const provider = input.provider as Record<string, unknown> | undefined;
   const driver = input?.schema === "paperclip.native-execution-input.v8"
     ? provider?.kind === "muse" && provider.bridgeRevision === "muse-v1" ? "muse_external" : null
-    : provider?.kind === "grok_bot" ? "grok_bot_mcp"
+    : provider?.kind === "claude_duet" ? "claude_duet_mcp"
+      : provider?.kind === "grok_bot" ? "grok_bot_mcp"
       : provider?.kind === "openai_dot" ? "openai_dot_mcp" : null;
   return driver !== null && run.driverKind === driver && workspace?.access === "none" && workspace.cwd === null
     && binding?.runId === run.id && binding.companyId === run.companyId && binding.agentId === run.agentId

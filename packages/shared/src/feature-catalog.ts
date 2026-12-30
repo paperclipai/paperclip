@@ -132,6 +132,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableClaudeDuet: {
+    title: "Claude Duet",
+    description: "Connect an existing Claude Duet to a named Paperclip agent. Requires an authenticated public HTTPS instance. Claude manages the model and does not report spending.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableGrokBot: {
     title: "Grok Bot",
     description: "Connect an existing Grok Bot as a Paperclip agent. Requires Paperclip Runner and an authenticated public HTTPS instance. Provider spending is not reported.",
@@ -196,6 +203,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableAwsAgentcore: {
+    title: "AWS Bedrock & AgentCore",
+    description:
+      "Show AWS Bedrock & AgentCore connections (Workload Identity OIDC or IAM keys) in Onboarding and Connectors, allow hiring custom AgentCore runtimes, and enable AWS AgentCore Runtime and BYO EKS + EFS environments.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableByocStorage: {
     title: "Company BYO Object Storage",
     description:
@@ -221,10 +236,10 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableCombinedInboxTasks: {
     title: "Combined Inbox + Task List",
     description:
-      "Inbox becomes a set of views inside Tasks: one Tasks row in the nav carries the unread badge, and a Views menu reaches every inbox and task view.",
+      "Enabled by default: Inbox is a set of views inside Tasks, one Tasks row in the nav carries the unread badge, and a Views menu reaches every inbox and task view. Set to false to restore the legacy separate Inbox.",
     tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
+    cloudDefault: true,
+    selfHostedDefault: true,
   },
   enableArtifactsV1: {
     title: "Artifacts V1",

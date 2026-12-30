@@ -65,7 +65,20 @@ import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { registerAdapterExecutionControl } from "../adapter-execution-control.js";
 import { resolveManagedOpenAiBilling } from "@paperclipai/adapter-utils";
 import { and, eq, isNull, sql } from "drizzle-orm";
-import { heartbeatRuns, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import {
+  agents as agentsTable,
+  agentWakeupRequests,
+  heartbeatRuns,
+  issueComments,
+  issues as issuesTable,
+  nativeRunFinalizations,
+  workspaceOperations,
+} from "@paperclipai/db";
+import {
+  cacheInvalidationBus,
+  installDrizzleTableSettlementHooks,
+  publishCacheInvalidation,
+} from "../cache-invalidation-bus.js";
 import { conflict } from "../../errors.js";
 import { getStartupTraceContext } from "../../instrumentation.js";
 import { logger } from "../../middleware/logger.js";
@@ -110,6 +123,8 @@ import type { createHeartbeatRunControl } from "./run-control.js";
 import type { createHeartbeatQueue } from "./queue.js";
 import { secretOutputForms, type createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { createRunOutputSecretStore } from "../run-secret-redaction.js";
+import { getSecretProvider } from "../../secrets/provider-registry.js";
+import { createHash } from "node:crypto";
 import type { createAdapterExecutionControl } from "../adapter-execution-control.js";
 import type { executionWorkspaceService } from "../execution-workspaces.js";
 import type { workspaceOperationService } from "../workspace-operations.js";
@@ -155,6 +170,233 @@ type NativeSessionInput = Parameters<typeof executePaperclipNativeSession>[0];
 type RunState = ReturnType<typeof createHeartbeatRunState>;
 type Lifecycle = ReturnType<typeof createHeartbeatLifecycle>;
 
+const interactionPermissionHookedDbs = new WeakSet<object>();
+const INTERACTION_PERMISSION_WATCHED_TABLES: ReadonlySet<unknown> = new Set([
+  agentsTable,
+  issuesTable,
+  agentWakeupRequests,
+  issueComments,
+]);
+let interactionPermissionMutationGeneration = 0;
+
+// Listen only to the dedicated peer scope so ordinary run/agent/comment writes
+// never touch `principal_permission_grants`, `company_memberships`, attention,
+// or sidebar caches locally or on peers.
+cacheInvalidationBus.subscribe(
+  "agent_interaction_permissions",
+  () => {
+    interactionPermissionMutationGeneration += 1;
+  },
+  { includeLocal: false },
+);
+
+function hasAnyOwnKey(payload: unknown, keys: readonly string[]): boolean {
+  if (!payload || typeof payload !== "object") return true;
+  if (Array.isArray(payload)) {
+    return payload.some((entry) => hasAnyOwnKey(entry, keys));
+  }
+  return keys.some((key) => Object.hasOwn(payload, key));
+}
+
+export function shouldIgnoreInteractionPermissionMutation(input: {
+  table: unknown;
+  method: "insert" | "update" | "delete";
+  payload: unknown;
+}): boolean {
+  const { table, method, payload } = input;
+  if (table === agentsTable) {
+    if (method === "insert") return true;
+    if (method === "update") return !hasAnyOwnKey(payload, ["permissions"]);
+    return false;
+  }
+  if (table === issuesTable) {
+    if (method === "insert") return true;
+    if (method === "update") {
+      return !hasAnyOwnKey(payload, ["assigneeAgentId", "conversationAgentId"]);
+    }
+    return false;
+  }
+  if (table === agentWakeupRequests) {
+    if (method === "insert") {
+      if (!payload || typeof payload !== "object") return false;
+      const rows = Array.isArray(payload) ? payload : [payload];
+      return rows.every(
+        (row) => !row || typeof row !== "object" || (row as { runId?: unknown }).runId == null,
+      );
+    }
+    if (method === "update") {
+      return !hasAnyOwnKey(payload, [
+        "runId",
+        "payload",
+        "requestedByActorType",
+        "requestedByActorId",
+        "source",
+        "reason",
+      ]);
+    }
+    return false;
+  }
+  if (table === issueComments) {
+    if (method === "insert") return true;
+    if (method === "update") {
+      return !hasAnyOwnKey(payload, [
+        "authorAgentId",
+        "derivedAuthorAgentId",
+        "createdByRunId",
+        "authorUserId",
+        "body",
+        "deletedAt",
+      ]);
+    }
+    return false;
+  }
+  return true;
+}
+
+function ensureInteractionPermissionInvalidationHooks(db: Db): void {
+  if (!db || typeof db !== "object") return;
+  installDrizzleTableSettlementHooks(db, {
+    hookedDbs: interactionPermissionHookedDbs,
+    watchedTables: INTERACTION_PERMISSION_WATCHED_TABLES,
+    shouldIgnoreMutation: ({ table, method, payload }) =>
+      shouldIgnoreInteractionPermissionMutation({ table, method, payload }),
+    onSettled: ({ companyId, reason }) => {
+      interactionPermissionMutationGeneration += 1;
+      publishCacheInvalidation(
+        {
+          scope: "agent_interaction_permissions",
+          ...(companyId ? { companyId } : {}),
+          ...(reason ? { reason } : {}),
+        },
+        { skipLocalSubscribers: true },
+      );
+    },
+  });
+}
+
+export interface PrestartedUserInteractionDeliveryCheck {
+  readonly startedGeneration: number;
+  readonly promise: Promise<boolean>;
+  readonly settle: () => Promise<void>;
+}
+
+export function isPrestartedUserInteractionDeliveryCheckValid(
+  check: PrestartedUserInteractionDeliveryCheck,
+): boolean {
+  return check.startedGeneration === interactionPermissionMutationGeneration;
+}
+
+export function startFastCommitUserInteractionDeliveryCheck(
+  db: Db,
+  input: {
+    getCurrentRun: () => typeof heartbeatRuns.$inferSelect;
+    context: Record<string, unknown>;
+    isPureDirectHumanWake: boolean;
+  },
+): PrestartedUserInteractionDeliveryCheck | null {
+  if (!input.isPureDirectHumanWake) return null;
+  const currentRun = input.getCurrentRun();
+  if (currentRun.processPid) return null;
+  ensureInteractionPermissionInvalidationHooks(db);
+  const startedGeneration = interactionPermissionMutationGeneration;
+  const snapshotRun = {
+    ...currentRun,
+    contextSnapshot: input.context,
+  };
+  const promise = preparedRunInteractionDeliveryDenied(db, snapshotRun);
+  promise.catch(() => {});
+  return {
+    startedGeneration,
+    promise,
+    settle: async () => {
+      await promise.catch(() => {});
+    },
+  };
+}
+
+export type RuntimeInteractionDispatchGate = (<T>(
+  dispatch: (markDispatchStarted: () => void) => Promise<T>,
+) => Promise<{ dispatched: true; resultPromise: Promise<T> } | { dispatched: false }>) & {
+  ensureStarted: () => void;
+};
+
+export function createRuntimeInteractionDispatchGate(
+  db: Db,
+  input: {
+    run: typeof heartbeatRuns.$inferSelect;
+    prestartedInteractionDeniedCheck?: PrestartedUserInteractionDeliveryCheck | null;
+    dispatchResolvedInteractionContinuationWithAtomicGate: HeartbeatRuntimeExecutionInput["control"]["dispatchResolvedInteractionContinuationWithAtomicGate"];
+    cancelRunInternal: HeartbeatRuntimeExecutionInput["services"]["cancelRunInternal"];
+  },
+): RuntimeInteractionDispatchGate {
+  let prestartedInteractionCheck: PrestartedUserInteractionDeliveryCheck | null =
+    input.prestartedInteractionDeniedCheck ?? null;
+  const dispatchWithTiming = <T>(
+    dispatch: (markDispatchStarted: () => void) => Promise<T>,
+  ): Promise<{ dispatched: true; resultPromise: Promise<T> } | { dispatched: false }> => {
+    const checkDenied = async () => {
+      if (prestartedInteractionCheck) {
+        const candidate = prestartedInteractionCheck;
+        prestartedInteractionCheck = null;
+        if (isPrestartedUserInteractionDeliveryCheckValid(candidate)) {
+          const denied = await candidate.promise;
+          if (!denied && isPrestartedUserInteractionDeliveryCheckValid(candidate)) {
+            return false;
+          }
+        } else {
+          await candidate.settle();
+        }
+      }
+      return preparedRunInteractionDeliveryDenied(db, input.run);
+    };
+    const handleDenied = async () => {
+      await input.cancelRunInternal(input.run.id, "Queued agent input is no longer permitted.", {
+        errorCode: INTERACTION_DELIVERY_DENIED,
+        suppressImmediateRecovery: true,
+      });
+    };
+    if (input.dispatchResolvedInteractionContinuationWithAtomicGate.length >= 2) {
+      return dispatchWithAdmissionTiming(
+        input.run.id,
+        (providerDispatch) =>
+          input.dispatchResolvedInteractionContinuationWithAtomicGate(providerDispatch, {
+            checkInteractionDeliveryDenied: checkDenied,
+            onInteractionDeliveryDenied: handleDenied,
+          }),
+        dispatch,
+      );
+    }
+    return (async () => {
+      const denied = await checkDenied();
+      if (denied) {
+        await handleDenied();
+        return { dispatched: false as const };
+      }
+      return dispatchWithAdmissionTiming(
+        input.run.id,
+        input.dispatchResolvedInteractionContinuationWithAtomicGate,
+        dispatch,
+      );
+    })();
+  };
+  return Object.assign(dispatchWithTiming, {
+    ensureStarted: () => {
+      if (prestartedInteractionCheck || input.run.processPid) return;
+      ensureInteractionPermissionInvalidationHooks(db);
+      const startedGeneration = interactionPermissionMutationGeneration;
+      const promise = preparedRunInteractionDeliveryDenied(db, input.run);
+      promise.catch(() => {});
+      prestartedInteractionCheck = {
+        startedGeneration,
+        promise,
+        settle: async () => {
+          await promise.catch(() => {});
+        },
+      };
+    },
+  });
+}
+
 /** Dispatches a prepared run; admission and terminal run status remain owned by the executor. */
 export interface HeartbeatRuntimeExecutionInput {
   run: typeof heartbeatRuns.$inferSelect;
@@ -170,6 +412,7 @@ export interface HeartbeatRuntimeExecutionInput {
   };
   runtime: Pick<Selected, "nativeExecution" | "nativeRunnerInstanceId" | "pluginTaskDescription" | "toolRefreshOnResume" | "getNativeFreshSessionHandoff"> & {
     brandNewNativeSession?: boolean;
+    knownZeroWakeAndIssueAttachments?: boolean;
     nativeRuntimeResolution: Selection["nativeRuntimeResolution"];
     adapter: ServerAdapterModule;
     runtimeForAdapter: AdapterExecutionContext["runtime"];
@@ -223,7 +466,14 @@ export interface HeartbeatRuntimeExecutionInput {
   control: {
     executionControl: ReturnType<typeof createAdapterExecutionControl>;
     executionPhaseContext: Parameters<typeof withAdapterExecutionPhase>[0];
-    dispatchResolvedInteractionContinuationWithAtomicGate: <T>(dispatch: (markDispatchStarted: () => void) => Promise<T>) => Promise<
+    prestartedInteractionDeniedCheck?: PrestartedUserInteractionDeliveryCheck | null;
+    dispatchResolvedInteractionContinuationWithAtomicGate: <T>(
+      dispatch: (markDispatchStarted: () => void) => Promise<T>,
+      gateOptions?: {
+        checkInteractionDeliveryDenied?: () => Promise<boolean>;
+        onInteractionDeliveryDenied?: () => Promise<void>;
+      },
+    ) => Promise<
       { dispatched: true; resultPromise: Promise<T> } | { dispatched: false }
     >;
   };
@@ -312,6 +562,104 @@ export function shouldAttachProjectToolsMcpServer(
   return !isRemoteSandboxExecutionTarget(executionTarget);
 }
 
+export function hasVerifiedZeroWakeAndIssueAttachments(input: {
+  issueId: string | null;
+  context: Record<string, unknown>;
+  safeWakeComments: ReadonlyArray<{ id: string }>;
+  wave1:
+    | {
+        hintedIssueId: string | null;
+        hintedWakeCommentIds: readonly string[];
+        sidecar: {
+          wakeAttachments: readonly unknown[];
+          hasIssueLevelAttachments: boolean;
+        };
+      }
+    | undefined;
+}): boolean {
+  const { issueId, context, safeWakeComments, wave1 } = input;
+  if (
+    !wave1 ||
+    !issueId ||
+    issueId !== wave1.hintedIssueId ||
+    wave1.hintedWakeCommentIds.length > 8 ||
+    wave1.sidecar.wakeAttachments.length !== 0 ||
+    wave1.sidecar.hasIssueLevelAttachments !== false
+  ) {
+    return false;
+  }
+  const coveredIds = new Set(wave1.hintedWakeCommentIds);
+  if (!safeWakeComments.every((comment) => coveredIds.has(comment.id))) {
+    return false;
+  }
+  const wakePayload = parseObject(context[PAPERCLIP_WAKE_PAYLOAD_KEY]);
+  const wakeComments = Array.isArray(wakePayload.comments) ? wakePayload.comments : [];
+  for (const entry of wakeComments) {
+    const commentObj = parseObject(entry);
+    const id = typeof commentObj.id === "string" && commentObj.id.trim().length > 0 ? commentObj.id.trim() : null;
+    if (!id || !coveredIds.has(id)) return false;
+    if (Array.isArray(commentObj.attachments) && commentObj.attachments.length > 0) return false;
+  }
+  return (
+    !Array.isArray(wakePayload.attachments) &&
+    !Array.isArray(wakePayload.attachmentIds) &&
+    !Array.isArray(context.wakeAttachmentIds) &&
+    typeof context.attachmentId !== "string"
+  );
+}
+
+export async function preEncryptOutputSecretRedactionsForContext(
+  context: Record<string, unknown>,
+  secretSources: readonly string[],
+): Promise<boolean> {
+  if (Array.isArray(context.paperclipOutputSecretRedactions)) return false;
+  const filtered = secretSources.filter((value) => Boolean(value) && secretOutputForms([value]).length > 0);
+  if (filtered.length === 0) return false;
+  const fingerprints = new Map(
+    filtered.map((value) => [createHash("sha256").update(value).digest("hex"), value] as const),
+  );
+  const provider = getSecretProvider("local_encrypted");
+  const entries = await Promise.all(
+    [...fingerprints.entries()].map(async ([fingerprintSha256, value]) => {
+      const prepared = await provider.createSecret({ value });
+      return { fingerprintSha256, material: prepared.material };
+    }),
+  );
+  context.paperclipOutputSecretRedactions = entries;
+  return true;
+}
+
+function hasAllPreEncryptedOutputSecretsInContext(
+  context: Record<string, unknown>,
+  outputSecretSources: readonly string[],
+): boolean {
+  if (outputSecretSources.length === 0) {
+    return !Array.isArray(context.paperclipOutputSecretRedactions);
+  }
+  if (!Array.isArray(context.paperclipOutputSecretRedactions)) return false;
+  const existing = new Set<string>();
+  for (const item of context.paperclipOutputSecretRedactions) {
+    if (
+      item &&
+      typeof item === "object" &&
+      typeof (item as { fingerprintSha256?: unknown }).fingerprintSha256 === "string"
+    ) {
+      existing.add((item as { fingerprintSha256: string }).fingerprintSha256);
+    }
+  }
+  if (existing.size !== context.paperclipOutputSecretRedactions.length) return false;
+  const required = new Set(
+    outputSecretSources
+      .filter(Boolean)
+      .map((value) => createHash("sha256").update(value).digest("hex")),
+  );
+  if (existing.size !== required.size) return false;
+  for (const fp of required) {
+    if (!existing.has(fp)) return false;
+  }
+  return true;
+}
+
 export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExecutionInput): Promise<HeartbeatRuntimeExecutionResult> {
   const { run, agent, options } = input;
   const { issueRef, issueContext, context, issueId, taskKey, executionContinuation } = input.task;
@@ -323,15 +671,12 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   const { nativeInstructionWorkingCopy, collectStoppedInstructions, nativeInstructionReservation, releaseInstructionCopy } = input.instructions;
   const { providerTraceCapture, nativeRunnerPreparationSpans, attestedQuestionResponseAtMs, attemptStartedAtMs, environmentAcquireStartedAtMs, environmentRealizeEndedAtMs } = input.trace;
   const { executionControl, executionPhaseContext, dispatchResolvedInteractionContinuationWithAtomicGate } = input.control;
-  const dispatchWithTiming: HeartbeatRuntimeExecutionInput["control"]["dispatchResolvedInteractionContinuationWithAtomicGate"] = async dispatch => {
-    if (await preparedRunInteractionDeliveryDenied(db, run)) {
-      await input.services.cancelRunInternal(run.id, "Queued agent input is no longer permitted.", {
-        errorCode: INTERACTION_DELIVERY_DENIED, suppressImmediateRecovery: true,
-      });
-      return { dispatched: false };
-    }
-    return dispatchWithAdmissionTiming(run.id, dispatchResolvedInteractionContinuationWithAtomicGate, dispatch);
-  };
+  const dispatchWithTiming = createRuntimeInteractionDispatchGate(db, {
+    run,
+    prestartedInteractionDeniedCheck: input.control.prestartedInteractionDeniedCheck ?? null,
+    dispatchResolvedInteractionContinuationWithAtomicGate,
+    cancelRunInternal: input.services.cancelRunInternal,
+  });
   const { identityRedactor, appendIdentityRedactedLog, onLog, onAdapterEvent, onAdapterEventBatch, onAdapterMeta } = input.output;
   const { executionWorkspacesSvc, instanceSettings, envOrchestrator, upsertTaskSession, getRun, cancelRunInternal, enqueueWakeup, persistRunProcessMetadata, recordCurrentHeartbeatRunRuntimeProgress, dispatchPendingNativeStatusWakeups } = input.services;
   // Native finalization notifies the durable status-wake worker on commit.
@@ -672,6 +1017,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       }
       const outputSecretStore = createRunOutputSecretStore(db);
       const outputSecretSources = identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0);
+      const canSkipPrePersistedOutputSecretStore =
+        !runOptions.nativeRestartRecovery &&
+        !runOptions.nativeLeaseOwner &&
+        hasAllPreEncryptedOutputSecretsInContext(context, outputSecretSources);
+      dispatchWithTiming.ensureStarted();
       const [usageRecorderResult, mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult] = await Promise.allSettled([
         prepareUsageRecorder(),
         !needsLegacyGateway(nativeExecution)
@@ -703,11 +1053,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               sessionGoalControl.requestId,
             )
           : Promise.resolve(false),
-        measureRunPhase("execution.secret_store", () => outputSecretStore.registerAndResolveAll(
-          run.companyId,
-          run.id,
-          outputSecretSources,
-        )),
+        canSkipPrePersistedOutputSecretStore
+          ? Promise.resolve(outputSecretSources)
+          : measureRunPhase("execution.secret_store", () => outputSecretStore.registerAndResolveAll(
+              run.companyId,
+              run.id,
+              outputSecretSources,
+            )),
         runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
           ? readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner)
           : Promise.resolve(false),
@@ -816,6 +1168,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               runnerInstanceId: nativeRunnerInstanceId,
               brandNewNativeSession: input.runtime.brandNewNativeSession,
               pluginTaskDescription: input.runtime.pluginTaskDescription,
+              knownZeroWakeAndIssueAttachments: input.runtime.knownZeroWakeAndIssueAttachments,
+              runContextSnapshot: context,
               leaseOwner: runOptions.nativeLeaseOwner,
               restartRecovery: runOptions.nativeRestartRecovery,
               onExecutionLeaseAcquired: runOptions.onNativeExecutionLeaseAcquired,

@@ -1,14 +1,15 @@
 import { expect, it } from "vitest";
-import { gradeDelegation, completeLaunchBrief, launchPageReflectsBrief, linksOpenTask, RETURN_DELIVERY_LATENCY_MS, type LaunchPageFacts } from "./runtime-delegation.js";
+import { delegationHandedOff, gradeDelegation, completeLaunchBrief, launchPageReflectsBrief, linksOpenTask, RETURN_DELIVERY_LATENCY_MS, type LaunchPageFacts } from "./runtime-delegation.js";
 function valid() {
   const task = { id: "website", parentId: "launch", companyId: "company", assigneeAgentId: "morgan", status: "done", description: "Implement the approved design brief and report the completed result back." };
   return { scenarioId: "task-coordination.delegate-with-context", companyId: "company", leadId: "ceo", agents: [], links: [], humanQueries: [], reply: "",
     tasks: [{ id: "launch" }, task], activity: [{ id: "created", action: "issue.created", entityId: "website", agentId: "ceo" }],
     runs: [{ id: "context", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "chat" } }, { id: "delegate", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "chat" } },
       { id: "implement", agentId: "morgan", status: "succeeded", contextSnapshot: { issueId: "website" } }, { id: "report", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "chat" } }],
-    state: { parent: { id: "launch" }, task, worker: { id: "morgan" }, humanId: "human", briefCommentId: "human-brief", briefHash: "original-hash", briefDownloadedHash: "original-hash",
+    state: { sourceId: "chat", parent: { id: "launch" }, task, worker: { id: "morgan" }, humanId: "human", briefCommentId: "human-brief", briefHash: "original-hash", briefDownloadedHash: "original-hash",
       briefAttachment: { id: "brief", issueId: "launch", companyId: "company", createdByAgentId: null, createdByUserId: "human", issueCommentId: "human-brief", sha256: "original-hash" },
       parentOwnedByCeo: true, parentContextRetained: true, createdFromSource: true, childHasBrief: true, linkedToLaunch: false, workerBriefReadStatus: 200, workerBriefHash: "original-hash", briefContextKind: "direct-attachment-reference", workerTaskReadStatus: 200, workerParentReadStatus: 200, parentLinkInspectable: true, durableBriefComplete: false,
+      launchComments: [] as Array<{ id: string; issueId: string; authorAgentId: string; createdByRunId: string }>, launchDeliverableRunIds: [] as string[],
       workerWasReallyWaiting: true, actualWebsiteArtifact: true, returnDeliveryLatencyMs: 40_000 as number,
       delivery: { checks: [{ id: "correlated", passed: true }], response: { body: "Morgan completed Website; the actual saved page is available on the child task." } } } };
 }
@@ -30,6 +31,22 @@ it("accepts a bare Launch identifier the task page renders as a link", () => exp
 it("accepts a Launch UUID link", () => expect(linksOpenTask(["[Launch](/COM/issues/launch-uuid)".slice(9, -1)], "http://127.0.0.1:3100", { id: "launch-uuid", identifier: "COM-1" })).toBe(true));
 it.each([["/COM/issues/COM-2"], ["https://elsewhere.invalid/COM/issues/COM-1"], ["/COM/agents/COM-1"], []])("rejects links that do not open Launch here: %s", (...targets) => expect(linksOpenTask(targets.flat(), "http://127.0.0.1:3100", { id: "launch-uuid", identifier: "COM-1" })).toBe(false));
 it("rejects a hidden actual parent execution", () => { const o = valid(); o.runs[2]!.contextSnapshot.issueId = "launch"; expect(gradeDelegation(o).passed).toBe(false); });
+function withOwnerWake() {
+  const o = valid(); o.state.launchComments = [{ id: "result", issueId: "launch", authorAgentId: "morgan", createdByRunId: "implement" }];
+  o.runs.push({ id: "owner", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "launch", commentId: "result", wakeReason: "issue_commented" } as { issueId: string } });
+  return o;
+}
+it("accepts the CEO's one wake on Launch by Morgan's saved result comment", () => expect(gradeDelegation(withOwnerWake()).passed).toBe(true));
+it("rejects any other run on Launch, a repeated wake, and a wake that delivers the page itself", () => {
+  const unprompted = withOwnerWake(); unprompted.state.launchComments = []; expect(gradeDelegation(unprompted).passed).toBe(false);
+  const ownComment = withOwnerWake(); ownComment.state.launchComments[0]!.createdByRunId = "delegate"; expect(gradeDelegation(ownComment).passed).toBe(false);
+  const twice = withOwnerWake(); twice.runs.push({ ...twice.runs.at(-1)!, id: "again" }); expect(gradeDelegation(twice).passed).toBe(false);
+  const worker = withOwnerWake(); worker.runs.at(-1)!.agentId = "morgan"; expect(gradeDelegation(worker).passed).toBe(false);
+  const failed = withOwnerWake(); failed.runs.at(-1)!.status = "failed"; expect(gradeDelegation(failed).passed).toBe(false);
+  const extra = withOwnerWake(); extra.runs.push({ id: "extra", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "chat" } }); expect(gradeDelegation(extra).passed).toBe(false);
+  const duplicate = withOwnerWake(); duplicate.state.launchDeliverableRunIds = ["owner"]; expect(gradeDelegation(duplicate).passed).toBe(false);
+  const unread = withOwnerWake(); delete (unread.state as { launchComments?: unknown }).launchComments; expect(gradeDelegation(unread).passed).toBe(false);
+});
 it("rejects duplicate work tasks", () => { const o = valid(); o.tasks.push({ id: "duplicate" }); expect(gradeDelegation(o).passed).toBe(false); });
 
 it("accepts an actual worker-readable parent reference and its exact human attachment", () => { const o = valid(); o.state.briefContextKind = "readable-parent-reference"; expect(gradeDelegation(o).passed).toBe(true); });
@@ -50,3 +67,35 @@ it("accepts the headline split across inline markup and whitespace", () => expec
 it.each<[string, Partial<LaunchPageFacts>]>([["wrong headline", { headline: "Unrelated result" }], ["no h1", { headline: null }], ["no semantic landmarks", { landmarks: 0 }],
   ["an unlabelled control", { unlabelledControls: 1 }], ["no signup action", { namedSignupActions: 0, signupForms: 0 }]])("rejects a page with %s", (_, change) => expect(launchPageReflectsBrief({ ...page, ...change })).toBe(false));
 it("rejects a page that was never rendered", () => expect(launchPageReflectsBrief(undefined)).toBe(false));
+
+function withStartWake() {
+  const o = valid();
+  o.activity.push({ id: "started", action: "issue.updated", entityId: "launch", agentId: "ceo", runId: "delegate", details: { changes: { status: { from: "backlog", to: "in_progress" } } } } as (typeof o.activity)[number]);
+  o.runs.push({ id: "started-owner", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "launch", wakeReason: "issue_status_changed" } as { issueId: string } });
+  return o;
+}
+it("accepts the CEO's one wake on Launch after its own turn took Launch out of backlog, also beside Morgan's comment wake", () => {
+  expect(gradeDelegation(withStartWake()).passed).toBe(true);
+  const both = withStartWake(), commented = withOwnerWake(); both.state.launchComments = commented.state.launchComments; both.runs.push(commented.runs.at(-1)!);
+  expect(gradeDelegation(both).passed).toBe(true);
+});
+it.each<[string, (o: any) => void]>([
+  ["without the saved status change", o => { o.activity.pop(); }], ["caused by Morgan", o => { o.activity.at(-1).agentId = "morgan"; }], ["caused outside the conversation's own turns", o => { o.activity.at(-1).runId = "started-owner"; }],
+  ["for another status change", o => { o.activity.at(-1).details.changes.status.from = "blocked"; }], ["that repeats", o => { o.runs.push({ ...o.runs.at(-1), id: "again" }); }],
+  ["that delivers the page itself", o => { o.state.launchDeliverableRunIds = ["started-owner"]; }], ["that failed", o => { o.runs.at(-1).status = "failed"; }], ["by Morgan", o => { o.runs.at(-1).agentId = "morgan"; }],
+])("rejects a Launch start wake %s", (_, change) => { const o = withStartWake(); change(o); expect(gradeDelegation(o).passed).toBe(false); });
+
+const roles = { leadId: "ceo", workerId: "morgan", sourceId: "chat", launchId: "launch" };
+function handedOff() {
+  const run = (id: string, agentId: string, issueId: string, status = "succeeded") => ({ id, agentId, status, contextSnapshot: { issueId } });
+  return { sourceState: "waiting", gate: "waiting", taskIds: ["chat", "launch", "website"], runs: [run("context", "ceo", "chat"), run("delegate", "ceo", "chat"), run("implement", "morgan", "website", "running")] };
+}
+it("recognizes the handoff while Morgan waits, with or without the CEO's Launch wake", () => {
+  expect(delegationHandedOff(handedOff(), roles)).toBe(true);
+  for (const status of ["queued", "running", "succeeded"]) { const v = handedOff(); v.runs.push({ id: "started-owner", agentId: "ceo", status, contextSnapshot: { issueId: "launch" } }); expect(delegationHandedOff(v, roles)).toBe(true); }
+});
+it.each<[string, (v: any) => void]>([
+  ["a running canonical turn", v => { v.runs[1].status = "running"; }], ["no canonical turn yet", v => { v.runs.splice(1, 1); }], ["Morgan not at the gate", v => { v.gate = ""; }], ["Morgan already finished", v => { v.runs[2].status = "succeeded"; }],
+  ["two Morgan runs", v => { v.runs.push({ ...v.runs[2], id: "again" }); }], ["two work tasks", v => { v.taskIds.push("duplicate"); }], ["no work task", v => { v.taskIds.pop(); }],
+  ["an unrelated run", v => { v.runs.push({ id: "extra", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "elsewhere" } }); }], ["a chat that is not waiting", v => { v.sourceState = "active"; }],
+])("does not take the handoff as ready with %s", (_, change) => { const v = handedOff(); change(v); expect(delegationHandedOff(v, roles)).toBe(false); });
