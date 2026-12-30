@@ -3,6 +3,7 @@ import { chromium, type Browser, type Page } from "@playwright/test";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 import { openLinkedBudget } from "./identity-budgets-costs.js";
 import { assistantConsentExternalCases } from "./external-assistant-consent.js";
+import { verifyHeldRequestCard } from "./runtime-resume.js";
 import { answerOnCard, questionCard } from "./turn-response-card.test-fixtures.js";
 
 const executablePath = process.env.PAPERCLIP_RUNNER_E2E_CHROMIUM_EXECUTABLE;
@@ -39,6 +40,17 @@ describe.skipIf(!executablePath && process.env.CI)("pages opened from a chat ans
   }
   const context = (page: Page) => ({ input: { page, evidence: async () => {} } }) as unknown as ChatCatalogContext;
   const card = `<div data-testid="task-chat-composer-takeover"><div data-interaction-id="card">Which assistant?</div></div>`;
+  it("needs the held request's waiting card on the page, also after a reload", async () => {
+    const held = { ...consentAnswer(), scenarioId: "agents.resume-agent", agents: [], state: { firstRunIds: ["first"], secondReply: "", sourceInteractions: [] as unknown[] } };
+    held.state.sourceInteractions = held.interactions;
+    const page = await open("/chat", { "/chat": card }); await verifyHeldRequestCard(context(page), held);
+    const hidden = await open("/chat", { "/chat": `<div hidden>${card}</div>` }); await expect(verifyHeldRequestCard(context(hidden), held)).rejects.toThrow();
+    const once = await open("/chat", { "/chat": `<main></main><script>if (!sessionStorage.seen) { sessionStorage.seen = 1; document.querySelector("main").innerHTML = ${JSON.stringify(card)}; }</script>` });
+    await expect(verifyHeldRequestCard(context(once), held)).rejects.toThrow();
+    held.state.sourceInteractions = []; await expect(verifyHeldRequestCard(context(page), held)).rejects.toThrow("No reply or waiting card");
+    held.state.secondReply = "Morgan is still held by the budget."; await verifyHeldRequestCard(context(hidden), held);
+    for (const opened of [page, hidden, once]) await opened.close();
+  }, 30_000);
   it("accepts a consent answer given on the turn's waiting question card, or as a reply", async () => {
     const page = await open("/chat", { "/chat": `${card}<p id="comment-reply">Read-only access</p>` });
     await verify(context(page), {}, consentAnswer());

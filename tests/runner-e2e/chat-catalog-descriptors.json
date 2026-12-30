@@ -772,6 +772,7 @@
       "chat-catalog-domains/runtime-resume.ts",
       "chat-catalog-domains/runtime-support.ts",
       "chat-catalog-domains/turn-response-card.ts",
+      "chat-catalog-domains/external-support.ts",
       "chat-scenarios/agents.yaml"
     ],
     "oracleVersion": "paperclip.chat-catalog.runtime-resume.v4",
