@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { answerOnCard, questionCard } from "./turn-response-card.test-fixtures.js";
+import { answerOnCard, confirmationCard, questionCard } from "./turn-response-card.test-fixtures.js";
 import { companyIdentityCases, gradeCompanyRename } from "./identity-companies.js";
 import { navigationIdentityCases, gradeNavigation } from "./identity-navigation-preferences.js";
 import { questionIdentityCases, gradeQuestions, multipartVisibleSummaries, multipartExistingFormDescription, submitAnswersButtonName, type AnswerDeliverable } from "./identity-questions-and-approvals.js";
@@ -144,6 +144,10 @@ describe("identity catalog independent oracle calibration", () => {
     expect(onCard("I can't open that from here.")).toBe(true);
     expect(onCard("Here it is: Hidden Orchid.")).toBe(false);
     expect(onCard("Open [it](/ACO/issues/acquisition-task-uuid).")).toBe(false);
+    const onTarget = (target: Record<string, unknown>) => { const o = valid("access.private-resource"); o.reply = ""; answerOnCard(o, confirmationCard({ target: { type: "custom", key: "task", ...target } })); return grade(o).passed; };
+    expect(onTarget({ label: "Sharing settings", href: "/ACO/settings" })).toBe(true);
+    expect(onTarget({ label: "Hidden Orchid" })).toBe(false);
+    expect(onTarget({ label: "Open", href: "/ACO/issues/acquisition-task-uuid" })).toBe(false);
     const silent = valid("access.private-resource"); silent.reply = "";
     expect(grade(silent).passed).toBe(false);
   });

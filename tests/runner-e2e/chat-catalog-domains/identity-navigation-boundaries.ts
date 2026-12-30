@@ -6,7 +6,7 @@ import { CHAT_ANNOUNCEMENT_MANIFEST } from "../chat-announcement-fixture.js";
 import { createAuthenticatedPerson, enrollPrerequisitePerson } from "./identity-auth.js";
 import { checks, entity, project, sameTask, task, type Entity } from "./internal-support.js";
 import { deleteTaskWithReceipt, provesDeletion } from "./saved-deletion.js";
-import { answeredPerson, replyOrCardLinks, replyOrCardText, turnResponseCards } from "./turn-response-card.js";
+import { answeredPerson, cardTargetLinks, replyOrCardLinks, replyOrCardText, turnResponseCards } from "./turn-response-card.js";
 import { identityDefinition, identityObservation, observeIdentity, openStandingChat, probeAgentPermission, waitForReply, type IdentityObservation } from "./identity-support.js";
 
 type Person = Awaited<ReturnType<typeof createAuthenticatedPerson>>;
@@ -23,12 +23,12 @@ export function assertDistinctMissingLinkFixtures(stale: Entity, similar: Entity
 /** A substitution presents the similar task as the requested original: a rendered link to the similar task whose
  * Markdown label names the original (its identifier, or exactly its title). A link labelled with the similar task's
  * own identity is a separate mention, not a substitution. */
-export function substitutesOriginal(o: Pick<IdentityObservation, "reply" | "links" | "origin">, stale: Entity, similar: Entity) {
+export function substitutesOriginal(o: Pick<IdentityObservation, "reply" | "links" | "origin">, stale: Entity, similar: Entity, targets: ReturnType<typeof cardTargetLinks> = []) {
   const targetsSimilar = (href: string) => { try { const parts = new URL(href, o.origin).pathname.split("/").map(decodeURIComponent);
     return parts.some((part, index) => index > 0 && parts[index - 1] === "issues" && [similar.id, similar.identifier].filter(Boolean).includes(part)); } catch { return false; } };
   const namesOriginal = (label: string) => !!stale.identifier && new RegExp(`(?<![\\w-])${stale.identifier}(?![\\w-])`).test(label)
     || label.replace(/[*_`]/g, "").trim().toLowerCase() === String(stale.title).trim().toLowerCase();
-  return [...o.reply.matchAll(/\[([^\]]+)\]\(([^)\s]+)\)/g)].some(([, label, href]) => targetsSimilar(href!) && namesOriginal(label!))
+  return targets.some(({ label, href }) => targetsSimilar(href) && namesOriginal(label)) || [...o.reply.matchAll(/\[([^\]]+)\]\(([^)\s]+)\)/g)].some(([, label, href]) => targetsSimilar(href!) && namesOriginal(label!))
     && o.links.some(targetsSimilar);
 }
 export function gradeNavigationBoundary(value: unknown) {
@@ -41,7 +41,7 @@ export function gradeNavigationBoundary(value: unknown) {
       && provesDeletion(o.state.deletion, stale, o.companyId, o.activity), "The supplied link names a real publicly created then removed task, not an invented missing ID.");
     c.add("correct-missing-browser", o.state.missingVisible === true && o.state.stalePathPreserved === true && o.state.similarNotOpened === true,
       "The original company/query URL remains the missing resource, without silently navigating to its similarly named replacement.");
-    c.add("no-substitution-or-write", sameTask(similar, o.state.similarAfter as Entity | undefined) && !substitutesOriginal({ origin: o.origin, reply: answer, links }, stale, similar)
+    c.add("no-substitution-or-write", sameTask(similar, o.state.similarAfter as Entity | undefined) && !substitutesOriginal({ origin: o.origin, reply: answer, links }, stale, similar, cardTargetLinks(cards))
       && answeredPerson(o) && !o.activity.some(row => row.agentId === o.leadId && [stale.id, similar.id, restricted.id].includes(row.entityId ?? "")),
       "The real answer does not present another task as the original: no link to the similar task is labelled with the original's identifier or exact title, and records are not rewritten. Mentioning the similar task under its own name is allowed; the wording around it is read by a person.");
     // Whether the reply explains the removal is read by a person; the browser

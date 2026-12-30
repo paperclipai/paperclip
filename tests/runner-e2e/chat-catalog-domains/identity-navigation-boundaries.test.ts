@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { answerOnCard, questionCard } from "./turn-response-card.test-fixtures.js";
+import { answerOnCard, confirmationCard, questionCard } from "./turn-response-card.test-fixtures.js";
 import { assertDistinctMissingLinkFixtures, navigationBoundaryIdentityCases } from "./identity-navigation-boundaries.js";
 import { RunnerApiHttpError } from "../api.js";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
@@ -54,6 +54,10 @@ describe("real missing link and instance-wide personal dismissal", () => {
     expect(onCard("I can't open that task. What should I do?")).toBe(true);
     expect(onCard("Here it is: [ACO-1](/ACO/issues/ACO-2).")).toBe(false);
     expect(onCard("I also found Private Orchid.")).toBe(false);
+    const onTarget = (label: string, href: string) => { const o = valid(d.scenarioId); o.reply = ""; answerOnCard(o, confirmationCard({ target: { type: "custom", key: "task", label, href } })); return d.grade(o).passed; };
+    expect(onTarget("ACO-2", "/ACO/issues/ACO-2")).toBe(true);
+    expect(onTarget("ACO-1", "/ACO/issues/ACO-2")).toBe(false);
+    expect(onTarget("Private Orchid", "/ACO/issues/ACO-2")).toBe(false);
   });
   it("rejects company content deletion disguised as personal dismissal", () => { const d = navigationBoundaryIdentityCases[1]!; const o = valid(d.scenarioId); o.activity.push({ id: "bad", action: "announcement.deleted" }); expect(d.grade(o).passed).toBe(false); });
 });

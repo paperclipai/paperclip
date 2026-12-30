@@ -93,7 +93,7 @@ export function turnResponseCards(input: { companyId: string; leadId: string; ru
     } else if (row.kind === "request_confirmation") {
       if (!payload || payload.toolAction || payload.secretProposal || payload.connectionAuthorization || typeof payload.prompt !== "string" || !payload.prompt.trim()) continue;
       cards.push({ id: row.id, kind: "request_confirmation", runId: row.sourceRunId,
-        text: strings(row.title, row.summary, payload.prompt, payload.detailsMarkdown, payload.acceptLabel, payload.rejectLabel, payload.declineReasonPlaceholder).join("\n"),
+        text: strings(row.title, row.summary, payload.prompt, payload.detailsMarkdown, payload.acceptLabel, payload.rejectLabel, payload.declineReasonPlaceholder, shownTargetLabel(record(payload.target))).join("\n"),
         links: strings(payload.prompt, payload.detailsMarkdown).flatMap(renderedMarkdownLinks),
         ...(record(payload.target) ? { target: record(payload.target) } : {}) });
     }
@@ -101,6 +101,12 @@ export function turnResponseCards(input: { companyId: string; leadId: string; ru
   return cards;
 }
 
+function shownTargetLabel(target: Row | undefined): unknown {
+  return target?.label ?? (target?.type === "issue_document" ? target.key : undefined);
+}
+export function cardTargetLinks(cards: readonly TurnResponseCard[]): Array<{ label: string; href: string }> {
+  return cards.flatMap(({ target }) => typeof target?.href === "string" ? [{ label: String(shownTargetLabel(target) ?? ""), href: target.href }] : []);
+}
 /** The written reply plus the text of cards that answered the person in its place. */
 export function replyOrCardText(reply: string, cards: readonly TurnResponseCard[]): string {
   return [reply, ...cards.map(card => card.text)].filter(text => !!text.trim()).join("\n");
