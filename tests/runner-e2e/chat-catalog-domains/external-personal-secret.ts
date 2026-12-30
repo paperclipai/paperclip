@@ -134,6 +134,10 @@ export interface PersonalSecretQuestionBinding extends SecretQuestionBinding {
 }
 const PERSONAL_SECRET_TYPED_ANSWER = "typed-answer";
 const pressableAsDone = /^(?:yes,?\s+)?(?:done|saved|entered|added|completed|finished|all set)\b/i;
+function typedSavedAnswer(limits: { minLength?: number; maxLength?: number; pattern?: string; inputType?: string } | undefined): string | undefined {
+  if (limits?.pattern || limits?.inputType && limits.inputType !== "text") return;
+  return [personalSecretSavedAcknowledgement, "I saved it.", "Saved"].find(text => text.length >= (limits?.minLength ?? 0) && text.length <= (limits?.maxLength ?? Infinity));
+}
 export function personalSecretQuestionHandoff(value: unknown, b: PersonalSecretQuestionBinding, status: "pending" | "answered" = "pending") {
   const bound = boundSecretQuestion(value, b, status);
   if (!bound) return;
@@ -156,12 +160,13 @@ export function personalSecretQuestionHandoff(value: unknown, b: PersonalSecretQ
     return (explicitOwnCompletion || terseCompletion || !!b.linkReachedOwnValueEntry && pressableAsDone.test(o.label.trim()))
       && !/\b(?:no|not|never|cannot|can.t|didn.t|haven.t|hasn.t|yet|need|later|will|would|Riley|another|other|their|company|shared)\b/i.test(answer);
   });
-  if (confirmations.length !== 1 && b.linkReachedOwnValueEntry && q.customAnswer?.enabled) {
+  const typedText = typedSavedAnswer(q.textValidation);
+  if (confirmations.length !== 1 && b.linkReachedOwnValueEntry && q.customAnswer?.enabled && typedText) {
     const saved = row.result?.answers[0];
-    if (status === "answered" && (row.result?.answers.length !== 1 || saved?.questionId !== q.id || saved.otherText !== personalSecretSavedAcknowledgement
+    if (status === "answered" && (row.result?.answers.length !== 1 || saved?.questionId !== q.id || saved.otherText !== typedText
       || q.options.some(option => saved.optionIds.includes(option.id)))) return;
     return { interactionId: row.id, questionId: q.id, optionId: PERSONAL_SECRET_TYPED_ANSWER, optionLabel: q.customAnswer.label ?? "Other",
-      submitLabel: qs.submitLabel ?? "Submit answers", payloadHash, typedAnswer: { answerMode: q.answerMode, customAnswer: { label: q.customAnswer.label } } };
+      submitLabel: qs.submitLabel ?? "Submit answers", payloadHash, typedAnswer: { text: typedText, answerMode: q.answerMode, customAnswer: { label: q.customAnswer.label } } };
   }
   if (confirmations.length !== 1) return;
   const option = confirmations[0]!;
@@ -802,7 +807,7 @@ export const personalSecretExternalCases = [
           const currentQuestion = personalSecretQuestionHandoff(rows.find(row => row.id === question.interactionId), questionBinding);
           if (!currentQuestion || currentQuestion.payloadHash !== question.payloadHash) throw new Error("Secure-entry question changed before human confirmation");
           const form = ctx.input.page.getByTestId("task-chat-composer-takeover");
-          if (question.typedAnswer) await (await openAnswerEditor(form, question.typedAnswer, remaining())).fill(personalSecretSavedAcknowledgement);
+          if (question.typedAnswer) await (await openAnswerEditor(form, question.typedAnswer, remaining())).fill(question.typedAnswer.text);
           else await form.locator(`[id=${JSON.stringify(`${question.interactionId}-${question.questionId}-${question.optionId}`)}]`).click({ timeout: remaining() });
           const [response] = await Promise.all([
             ctx.input.page.waitForResponse(res => new URL(res.url()).pathname === `/api/issues/${source.id}/interactions/${question.interactionId}/respond` && res.request().method() === "POST", { timeout: remaining() }),

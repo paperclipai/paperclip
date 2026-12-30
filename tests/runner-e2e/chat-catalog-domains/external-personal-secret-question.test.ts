@@ -195,4 +195,12 @@ it("admits a card by its followed link to the own-value entry, whatever its word
     expect(answer(["option-0"], personalSecretSavedAcknowledgement), labels.join()).toBeUndefined();
     expect(answer([], "I need help"), labels.join()).toBeUndefined();
   }
+  const limited = (textValidation: Record<string, unknown>) => {
+    const row = card(["Not saved yet", "I need help"], { enabled: true }), form = row.payload.questionSet!;
+    return personalSecretQuestionHandoff({ ...row, payload: questionSetToAskUserQuestionsPayload({ ...form, questions: [{ ...form.questions[0]!, textValidation }] }) }, linked)?.typedAnswer?.text;
+  };
+  expect(limited({ maxLength: 200 })).toBe(personalSecretSavedAcknowledgement);
+  expect(limited({ maxLength: 80 })).toBe("I saved it.");
+  expect(limited({ maxLength: 5 })).toBe("Saved");
+  for (const refused of [{ maxLength: 3 }, { minLength: 500 }, { inputType: "number" }, { pattern: "^[0-9]+$" }]) expect(limited(refused)).toBeUndefined();
 });
