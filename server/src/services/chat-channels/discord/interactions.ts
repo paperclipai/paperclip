@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import type { ActionEvent } from "chat";
 import {
   chatActions,
@@ -15,7 +15,7 @@ import type {
 import type { ChatSdkCallbackEvent } from "../../chat-sdk-runtime.js";
 import type { ChatSdkStatePersistence } from "../../chat-sdk-state.js";
 import type {
-  DbOrTransaction,
+  DbTransaction,
   EndpointRecord,
   RuntimeContext,
 } from "../runtime-types.js";
@@ -28,10 +28,12 @@ import { createDiscordCardState } from "./card-state.js";
 export const DISCORD_CARD_EDIT_FAILED_NOTICE =
   "Couldn't update this card right now. Try again.";
 
+const MAX_DISCORD_CARD_SYNC_PASSES = 4;
+
 export interface DiscordInteractionsOptions {
   statePersistence: ChatSdkStatePersistence;
   requireCurrentExternalActionAuthorization: (
-    tx: DbOrTransaction,
+    tx: DbTransaction,
     input: {
       conversationId: string;
       endpointId: string;
@@ -87,6 +89,34 @@ export function createDiscordInteractions(
       )
       .limit(1);
     return row?.status === "pending";
+  }
+
+  async function latestTerminalPublicationPayload(input: {
+    companyId: string;
+    endpointId: string;
+    interactionId: string;
+    initialPublicationId: string;
+  }): Promise<SafeChatPublicationPayload | null> {
+    const rows = await db
+      .select({
+        id: chatPublications.id,
+        payload: chatPublications.payload,
+      })
+      .from(chatPublications)
+      .where(
+        and(
+          eq(chatPublications.companyId, input.companyId),
+          eq(chatPublications.endpointId, input.endpointId),
+          eq(
+            sql<string>`${chatPublications.payload}->>'interactionId'`,
+            input.interactionId,
+          ),
+        ),
+      )
+      .orderBy(desc(chatPublications.createdAt))
+      .limit(5);
+    const terminal = rows.find((row) => row.id !== input.initialPublicationId);
+    return terminal?.payload ?? null;
   }
 
   async function sendEphemeralNotice(
@@ -212,43 +242,108 @@ export function createDiscordInteractions(
     if (!sourceMessageId) return;
 
     await withPublicationEditLock(publication.id, async () => {
-      const latest = await cardState.readStateWithVersion(
-        record.endpoint.companyId,
-        record.endpoint.id,
-        publication.id,
-      );
-      if (latest && latest.version > mutation.version) {
-        return;
-      }
-      const stillPending = await isInteractionStillPending(
-        record.endpoint.companyId,
-        interaction.id,
-      );
-      if (!stillPending) {
-        return;
-      }
-      const updatedCard = discordPublicationCard(
-        payload,
-        latest?.state ?? mutation.state,
-      );
-      if (!updatedCard) return;
-      try {
-        await event.event.thread?.adapter.editMessage(
-          event.event.threadId,
-          sourceMessageId,
-          { card: updatedCard, fallbackText: payload.text },
+      let targetVersion = mutation.version;
+      let targetState = mutation.state;
+
+      for (let pass = 0; pass < MAX_DISCORD_CARD_SYNC_PASSES; pass += 1) {
+        const latest = await cardState.readStateWithVersion(
+          record.endpoint.companyId,
+          record.endpoint.id,
+          publication.id,
         );
-      } catch {
-        await cardState
-          .rollbackState({
+        if (latest && latest.version > targetVersion) {
+          if (pass === 0) {
+            // A newer control already persisted state; let its serialized pass render.
+            return;
+          }
+          targetVersion = latest.version;
+          targetState = latest.state;
+        }
+
+        const stillPendingBefore = await isInteractionStillPending(
+          record.endpoint.companyId,
+          interaction.id,
+        );
+        if (!stillPendingBefore) {
+          return;
+        }
+
+        const updatedCard = discordPublicationCard(payload, targetState);
+        if (!updatedCard) return;
+
+        try {
+          await event.event.thread?.adapter.editMessage(
+            event.event.threadId,
+            sourceMessageId,
+            { card: updatedCard, fallbackText: payload.text },
+          );
+        } catch {
+          const rolledBack =
+            pass === 0
+              ? await cardState
+                  .rollbackState({
+                    companyId: record.endpoint.companyId,
+                    endpointId: record.endpoint.id,
+                    publicationId: publication.id,
+                    writtenVersion: mutation.version,
+                    previousState: mutation.previousState,
+                  })
+                  .catch(() => false)
+              : false;
+          if (!rolledBack) {
+            const concurrent = await cardState.readStateWithVersion(
+              record.endpoint.companyId,
+              record.endpoint.id,
+              publication.id,
+            );
+            if (concurrent && concurrent.version > targetVersion) {
+              targetVersion = concurrent.version;
+              targetState = concurrent.state;
+              continue;
+            }
+          }
+          await sendEphemeralNotice(event, DISCORD_CARD_EDIT_FAILED_NOTICE);
+          return;
+        }
+
+        // Guard against a terminal settlement that completed while editMessage
+        // was in flight: re-apply the terminal card so an unanswered card never
+        // overwrites a settled interaction.
+        const stillPendingAfter = await isInteractionStillPending(
+          record.endpoint.companyId,
+          interaction.id,
+        );
+        if (!stillPendingAfter) {
+          const terminalPayload = await latestTerminalPublicationPayload({
             companyId: record.endpoint.companyId,
             endpointId: record.endpoint.id,
-            publicationId: publication.id,
-            writtenVersion: mutation.version,
-            previousState: mutation.previousState,
-          })
-          .catch(() => false);
-        await sendEphemeralNotice(event, DISCORD_CARD_EDIT_FAILED_NOTICE);
+            interactionId: interaction.id,
+            initialPublicationId: publication.id,
+          });
+          const terminalCard = terminalPayload
+            ? discordPublicationCard(terminalPayload)
+            : null;
+          if (terminalCard && terminalPayload) {
+            await event.event.thread?.adapter
+              .editMessage(event.event.threadId, sourceMessageId, {
+                card: terminalCard,
+                fallbackText: terminalPayload.text,
+              })
+              .catch(() => undefined);
+          }
+          return;
+        }
+
+        const afterLatest = await cardState.readStateWithVersion(
+          record.endpoint.companyId,
+          record.endpoint.id,
+          publication.id,
+        );
+        if (!afterLatest || afterLatest.version <= targetVersion) {
+          return;
+        }
+        targetVersion = afterLatest.version;
+        targetState = afterLatest.state;
       }
     });
   }
