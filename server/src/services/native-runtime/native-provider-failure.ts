@@ -341,8 +341,19 @@ export function readNativeTurnFailureDiagnostic(value: unknown): NativeTurnFailu
 export const ACPX_STALLED_TOOL_ERROR_CODE = "acpx_stalled_tool";
 export const ACPX_STALLED_TOOL_FALLBACK_MESSAGE =
   "A pending tool call had no update and Paperclip ended the hung turn.";
-const ACPX_STALLED_TOOL_MESSAGE_PATTERN =
+export const ACPX_STALLED_TOOL_MESSAGE_PATTERN =
   /^A pending tool call \(kind (read|edit|delete|move|search|execute|think|fetch|switch_mode|other|unknown)\) had no update and the turn remained silent for (\d{1,7})s; Paperclip ended the hung turn\.$/;
+
+export function isAcpxStalledToolMessage(message: unknown): boolean {
+  if (typeof message !== "string") return false;
+  return (
+    ACPX_STALLED_TOOL_MESSAGE_PATTERN.test(message) ||
+    message === ACPX_STALLED_TOOL_FALLBACK_MESSAGE ||
+    /\bA pending tool call(?: \(kind [^)]+\))? had no update and (?:the turn remained silent for \d+s; )?Paperclip ended the hung turn\b/.test(
+      message,
+    )
+  );
+}
 const ACPX_STALLED_TOOL_KINDS = new Set([
   "read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other", "unknown",
 ]);
@@ -555,7 +566,7 @@ export function createNativeProviderFailureObservation(
           overloadedTurnId = event.turnId;
         }
         const errorRecord = record(event.payload.error);
-        if (provider.kind === "acpx" && errorRecord.code === ACPX_STALLED_TOOL_ERROR_CODE) {
+        if (provider.kind === "acpx" && (errorRecord.code === ACPX_STALLED_TOOL_ERROR_CODE || isAcpxStalledToolMessage(errorRecord.message))) {
           stalledToolTurns.set(event.turnId, buildAcpxStalledToolClassification(errorRecord.message, provider.agent));
         }
         if (provider.kind === "acpx") {
