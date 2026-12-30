@@ -20,7 +20,7 @@ import { inUuidArray } from "../database-id-filter.js";
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import { withHumanDirectedWork } from "./human-directed-work.js";
+import { humanDirectedRunIssueSql, withHumanDirectedWork } from "./human-directed-work.js";
 import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-authority.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import {
@@ -1446,7 +1446,11 @@ type ReadAuthorizationSnapshot = {
   issues: Map<string, IssueAuthorizationRow & IssuePrivacyRow & { readable?: boolean }>;
   projects: Map<string, ProjectAuthorizationRow & Partial<ProjectPrivacyRow> & { readable?: boolean }>;
   agents: Map<string, AgentAuthorizationRow | null>;
-  runs: Map<string, { companyId: string; agentId: string; status?: string; contextSnapshot: Record<string, unknown> } | null>;
+  runs: Map<string, {
+    companyId: string; agentId: string; contextSnapshot: Record<string, unknown>;
+    /** Null means no human direction. Omit when the query did not check. */
+    humanDirectedIssueId?: string | null;
+  } | null>;
   memo: Map<string, Promise<unknown>>;
   /** Whether a user row exists, read in the same request. */
   users?: Map<string, boolean>;
@@ -1593,7 +1597,8 @@ export async function readableAgentRunIds(
     ${sql.param([...authorizingUsers.values()])}::text[]) as delegated(agent_id, user_id)`;
   const responsible = heartbeatRuns.responsibleUserId;
   const rows = await db.select({
-    runId: heartbeatRuns.id, status: heartbeatRuns.status, responsible, userId: authUsers.id, membership: companyMemberships,
+    runId: heartbeatRuns.id, responsible, userId: authUsers.id, membership: companyMemberships,
+    humanDirectedIssueId: humanDirectedRunIssueSql(),
     operatorId: operator.id, operatorMembership: membership,
     agent: { id: agents.id, companyId: agents.companyId, role: agents.role, status: agents.status,
       reportsTo: agents.reportsTo, permissions: agents.permissions },
@@ -1641,7 +1646,7 @@ export async function readableAgentRunIds(
     const agentId = agent.id;
     const authorization = createAuthorizationService(db, {
       memo, users, agents: new Map([[agentId, agent]]), projects: project ? new Map([[project.id, project]]) : new Map(),
-      runs: new Map([[runId, { companyId, agentId, status: row.status, contextSnapshot: row.policy }]]),
+      runs: new Map([[runId, { companyId, agentId, contextSnapshot: row.policy, humanDirectedIssueId: row.humanDirectedIssueId }]]),
       // All three privacy predicates were applied for this exact run.
       issues: new Map([[issue.id, { ...issue, readable: true }]]),
     });
@@ -2429,11 +2434,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       teamBoundary,
     });
     if (!input.actor.runId || resolution.kind !== "low_trust_review") return resolution;
-    // Human direction requires a running execution. Skip the lineage lookup
-    // for queued runs in the same authorization snapshot.
     const retained = readSnapshot?.runs.get(input.actor.runId);
-    if (retained?.status === "queued" && retained.companyId === input.companyId &&
-      retained.agentId === input.actorAgent.id) return resolution;
+    if (retained?.humanDirectedIssueId !== undefined && retained.companyId === input.companyId &&
+      retained.agentId === input.actorAgent.id && resolution.boundary.companyId === input.companyId) {
+      return retained.humanDirectedIssueId ? { ...resolution, humanDirectedIssueId: retained.humanDirectedIssueId } : resolution;
+    }
     return withHumanDirectedWork(db, resolution, {
       companyId: input.companyId, agentId: input.actorAgent.id, runId: input.actor.runId,
     });

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns,
+  agents, agentWakeupRequests, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns,
   authUsers, issues, mcpOauthClients, mcpOauthGrants, museAgentBindings, museRunnerAssignments, museRunnerOperations, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -138,13 +138,24 @@ const now = new Date("2026-10-13T18:36:00Z");
     const a = await readyDuet();
     const b = await readyDuet(a.companyId);
     const { companyId } = a;
-    const queued = [];
-    for (const agentId of [a.agentId, b.agentId]) {
+    const queued: string[] = [];
+    const review = (scope: { rootIssueId: string } | { projectIds: string[] }) => ({
+      trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review",
+        trustBoundary: { mode: "low_trust_review", companyId, ...scope } },
+    });
+    for (const { agentId, runId, issueId: offeredId, userId } of [a, b]) {
+      // Each offer is outside its review scope. Only its own authenticated
+      // human assignment can authorize the exact running task.
+      await db.update(heartbeatRuns).set({
+        contextSnapshot: { issueId: offeredId, executionPolicy: review({ projectIds: [randomUUID()] }) },
+      }).where(eq(heartbeatRuns.id, runId));
+      await db.insert(agentWakeupRequests).values({ companyId, agentId, runId, status: "completed",
+        requestedByActorType: "user", requestedByActorId: userId, source: "assignment", reason: "issue_assigned",
+        payload: { issueId: offeredId, _paperclipWakeContext: { source: "issue.assignment" } } });
       const id = randomUUID(), issueId = randomUUID();
       await db.insert(issues).values({ id: issueId, companyId, title: "Review this task", assigneeAgentId: agentId });
       await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, status: "queued",
-        contextSnapshot: { issueId, executionPolicy: { trustPreset: "low_trust_review",
-          authorizationPolicy: { trustPreset: "low_trust_review", trustBoundary: { mode: "low_trust_review", companyId, rootIssueId: issueId } } } } });
+        contextSnapshot: { issueId, executionPolicy: review({ rootIssueId: issueId }) } });
       queued.push(id);
     }
     const reader = createDb(database.connectionString);
@@ -166,6 +177,10 @@ const now = new Date("2026-10-13T18:36:00Z");
       expect(restricted.get(a.runId)?.cause).toBe("duet_task_access");
       expect(restricted.get(a.runId)?.manualPickup).toBeUndefined();
       expect(restricted.get(b.runId)?.manualPickup).toBe("claude_duet");
+      await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.runId, b.runId));
+      const cancelled = await executionProjectionsForRuns(reader, companyId, both, now);
+      expect(cancelled.get(b.runId)?.cause).toBe("duet_task_access");
+      expect(cancelled.get(queued[1]!)?.manualPickup).toBe("claude_duet");
     } finally {
       meter.uninstall();
       await reader.$client.end({ timeout: 1 });
