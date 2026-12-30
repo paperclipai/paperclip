@@ -57,7 +57,7 @@ export const DOT_EXTERNAL_CODEC: ExternalProviderCodec = {
 export const GROK_EXTERNAL_CODEC: ExternalProviderCodec = {
   provider: "grok_bot", driverKind: "grok_bot_mcp", displayName: "Grok Bot", revision: "grok-bot-mcp-v1",
   checkpointFile: "dot-provider-state.json", checkpointSchema: "paperclip.runner.dot-provider-state.v1", commandPrefix: "dot",
-  completionGuidance: "paperclip_grok_finish", runtimeRequestResolution: false,
+  completionGuidance: "paperclip_grok_finish", runtimeRequestResolution: false, combinedStartup: true,
   acceptedReportInstructions: "Before replying, call paperclip_grok_finish. Set reportRequestId to the accepted report tool requestId when supported, or pass the exact completionReport as result. Use one stable finish requestId distinct from the report requestId. If you already sent the finish, check paperclip_grok_operation_status with that finish requestId before retrying.",
 };
 export const DUET_EXTERNAL_CODEC: ExternalProviderCodec = {
