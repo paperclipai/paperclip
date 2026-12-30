@@ -1593,6 +1593,24 @@ fn validate_control_identity_version(
     Ok(())
 }
 
+/// Checks a lease renewal reply like any control frame, except for the
+/// local expiry that the reply itself may extend.
+pub(crate) fn validate_lease_renewal_identity(
+    value: &Value,
+    state: &DurableState,
+    connection: &ConnectionMetadata,
+) -> Result<(), DurableRunnerError> {
+    validate_control_identity_version(value, state, None, connection.protocol_version)?;
+    if required_string(value, "connectionId")? != connection.connection_id
+        || required_string(value, "connectionLeaseId")? != connection.lease_id
+    {
+        return Err(DurableRunnerError::invalid(
+            "lease renewal connection identity is mismatched",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_envelope_kind_version(
     value: &Value,
     kind: &str,

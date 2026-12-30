@@ -1,21 +1,42 @@
+#[derive(Clone, Copy, PartialEq)]
+enum ReconnectCase {
+    NoWelcomeCommand,
+    WelcomeCommand,
+    LateRenewalDuringSlowWelcomeCommand,
+}
+
 #[test]
 fn reconnect_renews_the_connection_lease_immediately() {
-    reconnect_renews_the_connection_lease(false);
+    reconnect_renews_the_connection_lease(ReconnectCase::NoWelcomeCommand);
 }
 
 #[test]
 fn reconnect_renews_the_connection_lease_before_welcome_commands() {
-    reconnect_renews_the_connection_lease(true);
+    reconnect_renews_the_connection_lease(ReconnectCase::WelcomeCommand);
 }
 
-fn reconnect_renews_the_connection_lease(welcome_command_on_reconnect: bool) {
-    struct LiveTurnExecutor;
+#[test]
+fn reconnect_applies_a_late_lease_renewal_after_a_slow_welcome_command() {
+    reconnect_renews_the_connection_lease(ReconnectCase::LateRenewalDuringSlowWelcomeCommand);
+}
+
+fn reconnect_renews_the_connection_lease(case: ReconnectCase) {
+    struct LiveTurnExecutor {
+        welcome_command_runs_until_unix_ms: Option<u64>,
+    }
 
     impl super::super::CommandExecutor for LiveTurnExecutor {
         fn execute(
             &mut self,
-            _command: &Command,
+            command: &Command,
         ) -> Result<super::super::CommandExecution, DurableRunnerError> {
+            if let Some(until) = self.welcome_command_runs_until_unix_ms {
+                while command.command_type == "session.snapshot"
+                    && current_unix_ms().unwrap() < until
+                {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
             Ok(super::super::CommandExecution::result(
                 json!({"status": "completed"}),
             ))
@@ -70,16 +91,20 @@ fn reconnect_renews_the_connection_lease(welcome_command_on_reconnect: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
+    let welcome_command_on_reconnect = case != ReconnectCase::NoWelcomeCommand;
+    let late_renewal = case == ReconnectCase::LateRenewalDuringSlowWelcomeCommand;
     let mut config = config(port);
-    config.max_runtime = Duration::from_secs(5);
+    config.max_runtime = Duration::from_secs(if late_renewal { 10 } else { 5 });
     let directory = std::env::temp_dir().join(format!(
-        "paperclip-runner-reconnect-lease-renewal-{}-{welcome_command_on_reconnect}",
-        std::process::id()
+        "paperclip-runner-reconnect-lease-renewal-{}-{}",
+        std::process::id(),
+        case as u8
     ));
     let _ = std::fs::remove_dir_all(&directory);
     config.state_dir = directory.clone();
     let state = test_state(&config);
-    let expires = current_unix_ms().unwrap() + 600_000;
+    // The late case's lease ends while the slow welcome command still runs.
+    let expires = current_unix_ms().unwrap() + if late_renewal { 4_000 } else { 600_000 };
     let renewed_expiry = expires + 3_600_000;
     let server_config = config.clone();
     let server_state = state.clone();
@@ -169,6 +194,9 @@ fn reconnect_renews_the_connection_lease(welcome_command_on_reconnect: bool) {
             renewal["payload"]["connectionLeaseExpiresAtUnixMs"],
             json!(expires)
         );
+        if late_renewal {
+            thread::sleep(Duration::from_millis(2_500));
+        }
         send_secure(
             &mut socket2,
             &mut secure2,
@@ -239,7 +267,9 @@ fn reconnect_renews_the_connection_lease(welcome_command_on_reconnect: bool) {
     let outcome = super::super::run_durable_runner(
         config.clone(),
         BootstrapTicket::new("bootstrap-secret".to_owned()).unwrap(),
-        LiveTurnExecutor,
+        LiveTurnExecutor {
+            welcome_command_runs_until_unix_ms: late_renewal.then_some(expires + 300),
+        },
     );
     let served = server.join();
     assert!(

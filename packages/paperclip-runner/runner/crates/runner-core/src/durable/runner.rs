@@ -11,8 +11,8 @@ use super::state::{
     WarmRunTransition, TRANSITION_STATE_SCHEMA,
 };
 use super::transport::{
-    current_unix_ms, validate_control_identity, AuthenticatedTransport, ConnectionMetadata,
-    LeaseCredential, RunnerTransportEndpoint,
+    current_unix_ms, validate_control_identity, validate_lease_renewal_identity,
+    AuthenticatedTransport, ConnectionMetadata, LeaseCredential, RunnerTransportEndpoint,
 };
 use super::{BootstrapTicket, DurableRunnerConfig, DurableRunnerError, PROTOCOL};
 
@@ -1163,6 +1163,18 @@ fn run_durable_runner_session<E: CommandExecutor>(
                 disconnected = true;
                 break;
             }
+            if let Some(credential) = lease.as_mut() {
+                if absorb_queued_lease_renewal(
+                    &mut transport,
+                    &state,
+                    &mut connection,
+                    credential,
+                    &mut deferred_control,
+                )? {
+                    next_lease_renewal =
+                        lease_renewal_deadline(current_unix_ms()?, connection.expires_at_unix_ms);
+                }
+            }
             if lifecycle.durable_state().is_some() {
                 if let Err(error) = wait_for_terminal_result_ack(
                     &mut transport,
@@ -1294,6 +1306,23 @@ fn run_durable_runner_session<E: CommandExecutor>(
                 state.record_diagnostic(error.to_string());
                 schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                 break;
+            }
+            let renewal_outstanding = lease
+                .as_mut()
+                .filter(|credential| credential.renewal_requested);
+            if let Some(credential) = renewal_outstanding {
+                if current_unix_ms()? >= connection.expires_at_unix_ms
+                    && absorb_queued_lease_renewal(
+                        &mut transport,
+                        &state,
+                        &mut connection,
+                        credential,
+                        &mut deferred_control,
+                    )?
+                {
+                    next_lease_renewal =
+                        lease_renewal_deadline(current_unix_ms()?, connection.expires_at_unix_ms);
+                }
             }
             if current_unix_ms()? >= connection.expires_at_unix_ms {
                 let _ = shutdown_preserving_cleanup(&state, &mut executor);
@@ -1905,6 +1934,41 @@ fn renew_lease_before_welcome_commands(
         return Ok(ReconnectLeaseRenewal::Renewed);
     }
     Ok(ReconnectLeaseRenewal::Unanswered)
+}
+
+fn absorb_queued_lease_renewal(
+    transport: &mut AuthenticatedTransport,
+    state: &DurableState,
+    connection: &mut ConnectionMetadata,
+    credential: &mut LeaseCredential,
+    deferred: &mut VecDeque<Value>,
+) -> Result<bool, DurableRunnerError> {
+    while credential.renewal_requested
+        && deferred.len() < RECONNECT_LEASE_RENEWAL_MAX_DEFERRED_FRAMES
+    {
+        let Ok(Some(message)) = transport.receive_queued_json() else {
+            return Ok(false);
+        };
+        // The controller renews only a lease it still holds as valid, so its
+        // reply to this request may be read after the local expiry passed.
+        let answers_request = message.get("kind").and_then(Value::as_str) == Some("lease_renewed")
+            && message
+                .pointer("/payload/previousExpiresAtUnixMs")
+                .and_then(Value::as_u64)
+                == Some(connection.expires_at_unix_ms)
+            && message
+                .pointer("/payload/connectionLeaseExpiresAtUnixMs")
+                .and_then(Value::as_u64)
+                .is_some_and(|expiry| current_unix_ms().is_ok_and(|now| expiry > now))
+            && validate_lease_renewal_identity(&message, state, connection).is_ok();
+        if !answers_request {
+            deferred.push_back(message);
+            continue;
+        }
+        apply_lease_renewal(&message, connection, credential)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn apply_lease_renewal(

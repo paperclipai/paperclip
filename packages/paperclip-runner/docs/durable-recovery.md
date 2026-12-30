@@ -39,7 +39,12 @@ of controller restarts with short connected windows between them could use up
 the lease without a renewal. When the welcome carries commands, the runner
 waits up to two seconds for `lease_renewed` before it runs them, so a slow
 command cannot delay the renewal. Control frames that arrive during this wait
-keep their order and are processed after the welcome commands. The request
+keep their order and are processed after the welcome commands. If the reply
+comes later, the runner applies it after each welcome command and before it
+exits for an expired lease. It accepts this one reply even after its local
+expiry, because the controller renews only a lease that is still valid on its
+side; the reply must echo the outstanding request and extend the lease past
+now. The request
 carries the current expiry and revocation epoch under the exact connection,
 lease, and run identity. The controller persists an extended expiry before
 returning `lease_renewed`, which also echoes the request's previous expiry.
