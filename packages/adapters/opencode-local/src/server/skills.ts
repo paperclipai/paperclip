@@ -26,9 +26,9 @@ function readConfigEnv(config: Record<string, unknown>): Record<string, unknown>
 }
 
 function resolveOpenCodeConfigDir(config: Record<string, unknown>): string | null {
-  const configDir =
-    asString(readConfigEnv(config).OPENCODE_CONFIG_DIR) ?? asString(process.env.OPENCODE_CONFIG_DIR);
-  return configDir ? path.resolve(configDir) : null;
+  const agentValue = readConfigEnv(config).OPENCODE_CONFIG_DIR;
+  const configDir = asString(typeof agentValue === "string" ? agentValue : process.env.OPENCODE_CONFIG_DIR);
+  return configDir && path.isAbsolute(configDir) ? path.resolve(configDir) : null;
 }
 
 export function resolveOpenCodeSkillsHome(config: Record<string, unknown>) {

@@ -25,6 +25,8 @@ instead, and `~/.claude/skills` is left untouched. OpenCode loads skills from
 that directory by itself, so a per-agent `OPENCODE_CONFIG_DIR` gives each agent
 a skills home of its own. Set `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1` as well to
 stop OpenCode from also reading the personal skills in `~/.claude/skills`.
+The path must be absolute; a relative value, or an empty one in the adapter
+config env, keeps the default `~/.claude/skills` home.
 
 An agent that uses a managed AI connection cannot set `OPENCODE_CONFIG_DIR` in
 its own env; Paperclip rejects that combination.

@@ -1061,7 +1061,7 @@ const openCodeLocalAdapter: ServerAdapterModule = {
   runtimeToolDelivery: "environment",
   execute: openCodeExecute,
   testEnvironment: openCodeTestEnvironment,
-  listSkills: listOpenCodeSkills, skillListingEnvKeys: ["HOME"],
+  listSkills: listOpenCodeSkills, skillListingEnvKeys: ["OPENCODE_CONFIG_DIR", "HOME"],
   syncSkills: syncOpenCodeSkills,
   sessionCodec: openCodeSessionCodec,
   models: openCodeModels,

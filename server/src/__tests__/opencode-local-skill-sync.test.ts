@@ -100,4 +100,54 @@ describe("opencode local skill sync", () => {
     expect((await fs.lstat(path.join(agentConfigDir, "skills", "paperclip"))).isSymbolicLink()).toBe(true);
     await expect(fs.lstat(path.join(home, ".claude"))).rejects.toThrow();
   });
+
+  it("treats an empty OPENCODE_CONFIG_DIR in the agent env as no config dir instead of using the server env", async () => {
+    const home = await makeTempDir("paperclip-opencode-skill-sync-home-");
+    const serverConfigDir = await makeTempDir("paperclip-opencode-skill-sync-server-config-");
+    cleanupDirs.add(home);
+    cleanupDirs.add(serverConfigDir);
+    vi.stubEnv("OPENCODE_CONFIG_DIR", serverConfigDir);
+
+    const ctx = {
+      agentId: "agent-1",
+      companyId: "company-1",
+      adapterType: "opencode_local",
+      config: {
+        env: {
+          HOME: home,
+          OPENCODE_CONFIG_DIR: "",
+        },
+      },
+    } as const;
+
+    const before = await listOpenCodeSkills(ctx);
+    expect(before.warnings).toContain("OpenCode currently uses the shared Claude skills home (~/.claude/skills).");
+
+    await syncOpenCodeSkills(ctx, [paperclipKey]);
+    expect((await fs.lstat(path.join(home, ".claude", "skills", "paperclip"))).isSymbolicLink()).toBe(true);
+    await expect(fs.lstat(path.join(serverConfigDir, "skills"))).rejects.toThrow();
+  });
+
+  it("keeps the Claude skills home when OPENCODE_CONFIG_DIR is a relative path", async () => {
+    const agentHome = await makeTempDir("paperclip-opencode-skill-sync-home-");
+    const serverHome = await makeTempDir("paperclip-opencode-skill-sync-home-");
+    cleanupDirs.add(agentHome);
+    cleanupDirs.add(serverHome);
+    const relativeConfigDir = `paperclip-opencode-relative-config-${path.basename(agentHome)}`;
+    cleanupDirs.add(path.resolve(relativeConfigDir));
+
+    const base = { agentId: "agent-1", companyId: "company-1", adapterType: "opencode_local" } as const;
+
+    const agentCtx = { ...base, config: { env: { HOME: agentHome, OPENCODE_CONFIG_DIR: relativeConfigDir } } };
+    const listed = await listOpenCodeSkills(agentCtx);
+    expect(listed.warnings).toContain("OpenCode currently uses the shared Claude skills home (~/.claude/skills).");
+    await syncOpenCodeSkills(agentCtx, [paperclipKey]);
+    expect((await fs.lstat(path.join(agentHome, ".claude", "skills", "paperclip"))).isSymbolicLink()).toBe(true);
+
+    vi.stubEnv("OPENCODE_CONFIG_DIR", relativeConfigDir);
+    await syncOpenCodeSkills({ ...base, config: { env: { HOME: serverHome } } }, [paperclipKey]);
+    expect((await fs.lstat(path.join(serverHome, ".claude", "skills", "paperclip"))).isSymbolicLink()).toBe(true);
+
+    await expect(fs.lstat(path.resolve(relativeConfigDir))).rejects.toThrow();
+  });
 });
