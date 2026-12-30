@@ -528,6 +528,69 @@ describe("AWS Bedrock & AgentCore UI — Hire flow, Step 1 cleanliness, roster p
       accessKeyInput.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
+    // Toggling path-style S3 addressing and saving a changed bucket requires explicit location-change confirmation
+    const upsertSpy = vi
+      .spyOn(storageBackendsApi, "upsert")
+      .mockResolvedValue({
+        enabled: true,
+        effectiveProvider: "s3",
+        backend: {
+          id: "backend-company-a",
+          companyId: COMPANY_ID,
+          provider: "s3",
+          status: "active",
+          fallbackReadDefault: true,
+          config: {
+            bucket: "edited-draft-bucket",
+            region: "us-east-1",
+            endpoint: null,
+            forcePathStyle: true,
+            keyPrefix: "prefix-a",
+          },
+          configuredCredentials: {
+            hasAccessKeyId: true,
+            hasSecretAccessKey: true,
+            hasSessionToken: false,
+          },
+          lastProbedAt: null,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      });
+    const pathStyleToggle = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button[role="switch"]'),
+    )[0]!;
+    await act(async () => {
+      pathStyleToggle.click();
+    });
+    await act(async () => {
+      saveBtn.click();
+    });
+    expect(upsertSpy).not.toHaveBeenCalled();
+    expect(container.textContent).toContain(
+      "Changing storage location does not move existing BYO files",
+    );
+    const confirmLocationBtn = Array.from(
+      container.querySelectorAll("button"),
+    ).find(
+      (b) => b.textContent?.trim() === "Confirm storage location change",
+    )!;
+    await act(async () => {
+      confirmLocationBtn.click();
+    });
+    await vi.waitFor(() => {
+      expect(upsertSpy).toHaveBeenCalledWith(
+        COMPANY_ID,
+        expect.objectContaining({
+          provider: "s3",
+          config: expect.objectContaining({
+            bucket: "edited-draft-bucket",
+            forcePathStyle: true,
+          }),
+        }),
+      );
+    });
+
     // Clicking "Reset to default storage" requires explicit warning confirmation before removing
     const removeSpy = vi
       .spyOn(storageBackendsApi, "remove")

@@ -86,6 +86,8 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
   const [azureAccountKey, setAzureAccountKey] = useState("");
   const [azureClientSecret, setAzureClientSecret] = useState("");
   const [confirmingReset, setConfirmingReset] = useState(false);
+  const [confirmingLocationChange, setConfirmingLocationChange] =
+    useState(false);
 
   const savedBackend = statusQuery.data?.backend ?? null;
   const hasAnyS3CredentialInput = Boolean(
@@ -97,8 +99,31 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
   const hasIncompleteS3Credentials =
     provider === "s3" && hasAnyS3CredentialInput && !hasFullS3CredentialInput;
 
+  const hasLocationChangeFromSaved = (() => {
+    if (!savedBackend) return false;
+    if (provider !== savedBackend.provider) return true;
+    if (provider === "s3" && isS3Config(savedBackend)) {
+      return (
+        s3Bucket.trim() !== savedBackend.config.bucket ||
+        (s3Region.trim() || "us-east-1") !==
+          (savedBackend.config.region || "us-east-1") ||
+        s3Endpoint.trim() !== (savedBackend.config.endpoint ?? "") ||
+        s3KeyPrefix.trim() !== (savedBackend.config.keyPrefix ?? "") ||
+        s3ForcePathStyle !== savedBackend.config.forcePathStyle
+      );
+    }
+    if (provider === "azure_blob" && isAzureConfig(savedBackend)) {
+      return (
+        azureContainerUrl.trim() !== savedBackend.config.containerUrl ||
+        azureKeyPrefix.trim() !== (savedBackend.config.keyPrefix ?? "")
+      );
+    }
+    return false;
+  })();
+
   function resetDraftFields() {
     setConfirmingReset(false);
+    setConfirmingLocationChange(false);
     setProvider("s3");
     setFallbackReadDefault(true);
     setS3Bucket("");
@@ -215,6 +240,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
     mutationFn: () => storageBackendsApi.upsert(companyId, buildPayload()),
     onSuccess: () => {
       setConfirmingReset(false);
+      setConfirmingLocationChange(false);
       setS3AccessKeyId("");
       setS3SecretAccessKey("");
       setS3SessionToken("");
@@ -230,6 +256,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
     mutationFn: () => storageBackendsApi.remove(companyId),
     onSuccess: () => {
       setConfirmingReset(false);
+      setConfirmingLocationChange(false);
       probeMutation.reset();
       void queryClient.invalidateQueries({
         queryKey: ["company-storage-backend", companyId],
@@ -361,6 +388,7 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
             value={provider}
             onValueChange={(val) => {
               setConfirmingReset(false);
+              setConfirmingLocationChange(false);
               probeMutation.reset();
               saveMutation.reset();
               setProvider(val as CompanyStorageProvider);
@@ -410,6 +438,14 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
                 onChange={(e) => setS3Endpoint(e.target.value)}
               />
             </Field>
+            <div className="sm:col-span-2">
+              <ToggleField
+                label="Use path-style S3 addressing"
+                hint="Enable for S3-compatible endpoints (such as MinIO or Ceph) that require https://endpoint/bucket/key URLs instead of virtual-hosted bucket subdomains."
+                checked={s3ForcePathStyle}
+                onChange={setS3ForcePathStyle}
+              />
+            </div>
             <Field
               label="Access Key ID"
               hint={
@@ -557,9 +593,17 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
               !canSave ||
               saveMutation.isPending ||
               probeMutation.isPending ||
-              removeMutation.isPending
+              removeMutation.isPending ||
+              (hasLocationChangeFromSaved && confirmingLocationChange)
             }
-            onClick={() => saveMutation.mutate()}
+            onClick={() => {
+              setConfirmingReset(false);
+              if (hasLocationChangeFromSaved) {
+                setConfirmingLocationChange(true);
+                return;
+              }
+              saveMutation.mutate();
+            }}
           >
             {saveMutation.isPending ? "Saving storage…" : "Save storage"}
           </Button>
@@ -583,12 +627,55 @@ export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
               size="sm"
               variant="ghost"
               disabled={removeMutation.isPending || saveMutation.isPending}
-              onClick={() => setConfirmingReset(true)}
+              onClick={() => {
+                setConfirmingLocationChange(false);
+                setConfirmingReset(true);
+              }}
             >
               Reset to default storage
             </Button>
           )}
         </div>
+
+        {savedBackend && hasLocationChangeFromSaved && confirmingLocationChange && (
+          <div
+            role="alert"
+            className="space-y-3 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-foreground"
+          >
+            <p className="font-medium text-destructive">
+              Changing storage location does not move existing BYO files
+            </p>
+            <p className="text-muted-foreground">
+              Replacing the saved storage provider, bucket/container, endpoint, or
+              key prefix does not copy objects already stored in the previous BYO
+              location. Historical reads only check the new location and default
+              storage, so files in the previous BYO store will stop loading unless
+              copied to the new location first.
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                disabled={saveMutation.isPending}
+                onClick={() => saveMutation.mutate()}
+              >
+                {saveMutation.isPending
+                  ? "Saving storage…"
+                  : "Confirm storage location change"}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={saveMutation.isPending}
+                onClick={() => setConfirmingLocationChange(false)}
+              >
+                Cancel
+              </Button>
+            </div>
+          </div>
+        )}
 
         {savedBackend && confirmingReset && (
           <div
