@@ -1615,6 +1615,35 @@ html[data-fixed-task-viewport] #root {
   padding-bottom: calc(var(--task-takeover-resting-dock-height, var(--task-composer-dock-height, 0px)) + var(--tc-takeover-thread-gap, calc(var(--spacing) * 4)));
 }
 
+[data-testid="task-chat-composer-takeover"] {
+  --tc-takeover-scroll-inset: var(--tc-takeover-pad-expanded);
+  scroll-padding-bottom: calc(var(--spacing) * 16);
+}
+
+[data-testid="task-chat-composer-takeover-body"] {
+  scroll-padding-bottom: calc(var(--spacing) * 16);
+}
+
+.paperclip-app-shell[data-mobile="true"] [data-testid="task-chat-composer-takeover"] {
+  --tc-takeover-scroll-inset: var(--spacing);
+}
+
+[data-testid="task-chat-composer-takeover-body"] :is([data-takeover-actions], [data-decision-footer]) {
+  position: sticky;
+  bottom: calc(-1 * var(--tc-takeover-scroll-inset));
+  z-index: 1;
+  padding-block: calc(var(--spacing) * 2) var(--tc-takeover-scroll-inset);
+  background: var(--card);
+}
+
+[data-testid="task-chat-composer-takeover-body"] article {
+  overflow: visible;
+}
+
+[data-testid="task-chat-composer-takeover-body"]:last-child :is([data-takeover-actions], [data-decision-footer]) {
+  margin-bottom: calc(-1 * var(--tc-takeover-scroll-inset));
+}
+
 :where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] {
   --tc-takeover-thread-gap: calc(var(--spacing) * 10);
   --tc-queued-list-max-h: min(calc(var(--spacing) * 22), 28dvh);

@@ -5687,6 +5687,19 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     expect(container.querySelector('[data-testid="task-chat-unanswered-question"]')).not.toBeNull();
   });
 
+  it.each(["confirmation", "question"] as const)("puts the answer buttons of a pending %s in the row index.css pins", async kind => {
+    const fixtures = await import("@/fixtures/issueThreadInteractionFixtures");
+    const request = kind === "confirmation"
+      ? fixtures.genericPendingRequestConfirmationInteraction
+      : fixtures.pendingAskUserQuestionsInteraction;
+    render(<TaskChatThread {...props} comments={[]} interactions={[request]}
+      onAcceptInteraction={vi.fn()} onRejectInteraction={vi.fn()} onSubmitInteractionAnswers={vi.fn()} />);
+    const pinned = takeover()!.querySelector(
+      '[data-testid="task-chat-composer-takeover-body"] :is([data-takeover-actions], [data-decision-footer])',
+    );
+    expect(pinned?.querySelectorAll("button").length).toBeGreaterThan(0);
+  });
+
   it.each(["request_confirmation", "request_checkbox_confirmation"] as const)("immediately closes %s while a new message is sending and keeps it reopenable", async kind => {
     const fixtures = await import("@/fixtures/issueThreadInteractionFixtures");
     const request = kind === "request_confirmation"

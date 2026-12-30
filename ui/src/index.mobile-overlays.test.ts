@@ -118,4 +118,9 @@ describe("index.css mobile toolbar wrapping and bottom-nav clearance", () => {
       /\.paperclip-app-shell\[data-mobile="true"\]:not\(\[data-keyboard-open="true"\]\)\s+#main-content\s+\[data-task-chat-shell\]\s+\[data-testid="task-chat-scroller"\]\s*>\s*\.paperclip-mobile-thread[^{]*\{[^}]*padding-bottom:\s*calc\([^;]*--task-composer-dock-height[^;]*\);/s,
     );
   });
+
+  it("keeps the answer buttons of a pending card pinned while its body scrolls", () => {
+    expect(css).toMatch(/\[data-testid="task-chat-composer-takeover-body"\] :is\(\[data-takeover-actions\], \[data-decision-footer\]\) \{[^}]*position:\s*sticky;[^}]*bottom:\s*calc\(-1 \* var\(--tc-takeover-scroll-inset\)\);/s);
+    expect(css).toMatch(/\[data-testid="task-chat-composer-takeover-body"\] article \{[^}]*overflow:\s*visible;/s);
+  });
 });
