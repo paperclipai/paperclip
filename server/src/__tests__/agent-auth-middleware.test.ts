@@ -120,6 +120,9 @@ function createApp(db: any, deploymentMode: "authenticated" | "local_trusted" = 
   app.post("/api/routine-triggers/public/:publicId/fire", (req, res) => {
     res.json({ reachedWebhook: true, actorType: req.actor.type });
   });
+  app.post("/api/chat-webhooks/:publicId/:provider", (req, res) => {
+    res.json({ reachedWebhook: true, actorType: req.actor.type });
+  });
   app.post("/mcp/gateways/:gatewayPublicId", (req, res) => {
     res.json({ reachedGatewayProtocol: true, actorType: req.actor.type });
   });
@@ -377,6 +380,28 @@ describe("agent auth middleware", () => {
   ])("does not bypass actor authentication for %s", async (path) => {
     const { db } = createDbState({ agent: { id: randomUUID(), companyId: randomUUID() } });
     const res = await request(createApp(db)).post(path).set("Authorization", "Bearer routine-secret");
+    expect(res.status).toBe(401);
+  });
+
+  it.each(["authenticated", "local_trusted"] as const)(
+    "leaves chat webhook authentication to the chat SDK in %s mode",
+    async (deploymentMode) => {
+      const { db } = createDbState({ agent: { id: randomUUID(), companyId: randomUUID() } });
+      const res = await request(createApp(db, deploymentMode))
+        .post("/api/chat-webhooks/1-IL4WPGXsAMCU0LfxEztN-mMaTrYTuvrpfEPDFmAEc/microsoft-teams")
+        .set("Authorization", "Bearer eyJ.fake-bot-framework-jwt.sig")
+        .send({ type: "message" });
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ reachedWebhook: true, actorType: "none" });
+    },
+  );
+
+  it.each([
+    "/api/chat-webhooks/abc123/microsoft-teams/extra",
+    "/api/chat-webhooks//microsoft-teams",
+  ])("does not bypass actor authentication for lookalike chat-webhook path %s", async (path) => {
+    const { db } = createDbState({ agent: { id: randomUUID(), companyId: randomUUID() } });
+    const res = await request(createApp(db)).post(path).set("Authorization", "Bearer eyJ.fake-bot-framework-jwt.sig");
     expect(res.status).toBe(401);
   });
 

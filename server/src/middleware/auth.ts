@@ -324,6 +324,11 @@ const publicRoutineWebhookPath = /^\/api\/routine-triggers\/public\/[a-f0-9]{24}
 
 const publicMcpGatewayProtocolPath = /^\/mcp\/gateways\/gw_[a-f0-9]{32}\/?$/i;
 
+// Chat providers (e.g. Microsoft Teams via Bot Framework) sign their own
+// Authorization bearer; the chat SDK validates it inside the webhook route.
+// Matches server/src/routes/chat-channels.ts's "/api/chat-webhooks/:publicId/:provider".
+const publicChatWebhookPath = /^\/api\/chat-webhooks\/[^/]+\/[^/]+\/?$/i;
+
 export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHandler {
   const boardAuth = boardAuthService(db);
   const touchAgentApiKey = createDebouncedKeyToucher((keyId) =>
@@ -371,6 +376,17 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
     // Routine ingress authenticates its own bearer/signature. Never interpret
     // webhook credentials as agent keys or attach an ambient browser session.
     if (req.method === "POST" && publicRoutineWebhookPath.test(req.path)) {
+      req.actor = { type: "none", source: "none" };
+      next();
+      return;
+    }
+
+    // Same reasoning for chat provider webhooks: Microsoft Teams' Bot
+    // Framework sends its own signed Authorization bearer, which the chat SDK
+    // validates inside the route. Treating it as a Paperclip agent/board
+    // credential here rejects every inbound Teams activity before the route
+    // ever sees it.
+    if (req.method === "POST" && publicChatWebhookPath.test(req.path)) {
       req.actor = { type: "none", source: "none" };
       next();
       return;
