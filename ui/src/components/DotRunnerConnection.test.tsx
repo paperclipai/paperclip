@@ -63,14 +63,15 @@ describe("DotRunnerConnection", () => {
     });
     for (let i = 0; i < 10 && !container.textContent?.includes("Event subscription:"); i++) {
       await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 10));
+        if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
+        else await new Promise((resolve) => setTimeout(resolve, 10));
       });
     }
     return container;
   }
 
   it("rechecks an idle subscription at each server deadline and notices renewal without pairing", async () => {
-    vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval"] });
+    vi.useFakeTimers();
     vi.setSystemTime(new Date("2040-01-01T00:00:00Z"));
     const ready = { status: "ready", connected: true, subscriptionVerified: true };
     let finishRenewal!: () => void;
@@ -83,7 +84,6 @@ describe("DotRunnerConnection", () => {
     const el = await renderConnection();
     const advance = (ms: number) => act(async () => {
       await vi.advanceTimersByTimeAsync(ms);
-      await new Promise(resolve => setTimeout(resolve, 0));
     });
     await advance(59_999);
     expect(apiMock.get).toHaveBeenCalledTimes(1);
@@ -95,6 +95,8 @@ describe("DotRunnerConnection", () => {
     await advance(79_999);
     expect(apiMock.get).toHaveBeenCalledTimes(2);
     await advance(1);
+    expect(apiMock.get).toHaveBeenCalledTimes(3);
+    await advance(1);
     expect(el.textContent).toContain("Event subscription: expired");
     expect(el.textContent).not.toContain("Test event delivery");
     await advance(5_000);
@@ -103,7 +105,7 @@ describe("DotRunnerConnection", () => {
   });
 
   it("rechecks on tab return and pauses after a failed read until refreshed", async () => {
-    vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval"] });
+    vi.useFakeTimers();
     const client = runtimeQueryClient();
     const binding = { status: "ready", connected: true };
     let failRead!: () => void;
@@ -124,7 +126,7 @@ describe("DotRunnerConnection", () => {
       expect(apiMock.get).toHaveBeenCalledTimes(2);
       failRead();
       await reconcile;
-      await new Promise(resolve => setTimeout(resolve, 10));
+      await vi.advanceTimersByTimeAsync(1);
     });
     expect(el.textContent).toContain("Connection updates paused");
     expect(el.textContent).not.toContain("Event subscription: verified");
@@ -133,7 +135,7 @@ describe("DotRunnerConnection", () => {
     const refresh = Array.from(el.querySelectorAll("button")).find(button => button.textContent === "Refresh connection")!;
     await act(async () => {
       refresh.click();
-      await new Promise(resolve => setTimeout(resolve, 10));
+      await vi.advanceTimersByTimeAsync(1);
     });
     expect(el.textContent).toContain("Event subscription: expired");
   });
