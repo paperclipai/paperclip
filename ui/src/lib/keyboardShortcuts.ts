@@ -57,6 +57,11 @@ export function commandKeyLabel(): string {
   return isMacPlatform() ? "⌘" : "Ctrl";
 }
 
+/** What this platform calls the Enter key. Use it wherever the UI names that key. */
+export function enterKeyLabel(): string {
+  return isMacPlatform() ? "Return" : "Enter";
+}
+
 export const MAX_SIDEBAR_SHORTCUTS = 9;
 
 /**
