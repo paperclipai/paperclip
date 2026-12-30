@@ -33,6 +33,19 @@ test("refuses executable tampering even when package metadata claims the right v
   const packageRoot = await fixture();
   assert.throws(() => materializePinnedCopilotBinary({ packageRoot, platform: "linux", architecture: "x64" }), /digest/);
 });
+test("refuses to copy a 0775 executable owned by another user", {
+  skip: typeof process.geteuid !== "function",
+}, async t => {
+  const packageRoot = await fixture();
+  const binary = join(packageRoot, "copilot");
+  await chmod(binary, 0o775);
+  const owner = fs.statSync(binary).uid;
+  t.mock.method(process, "geteuid", () => owner + 1);
+  assert.throws(() => materializePinnedCopilotBinary({
+    packageRoot, targetDirectory: packageRoot, platform: "linux", architecture: "x64",
+  }), /unsafe permissions/);
+});
+
 test("refuses executable symlinks, directory entries and writable binaries", async () => {
   const packageRoot = await fixture(); const binary = join(packageRoot, "copilot");
   await chmod(binary, 0o775);
