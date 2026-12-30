@@ -118,11 +118,10 @@ function RoutinesToolbarSpecimen() {
   const [direction, setDirection] = useState<RoutineSortDir>("desc");
   const [group, setGroup] = useState<RoutineGroupBy>("folder");
   const [action, setAction] = useState("");
-  return <Specimen title="Routines toolbar" source="RoutinesToolbar · shared routine search, sorting, grouping, folder creation and run history controls used by the Routines page.">
+  return <Specimen title="Routines toolbar" source="RoutinesToolbar · shared routine search, filter and view controls used by the Routines page.">
     <RoutinesToolbar query={query} onQueryChange={setQuery} sortField={field} sortDir={direction} groupBy={group}
       onSortChange={(nextField, nextDirection) => { setField(nextField); setDirection(nextDirection); }} onGroupChange={setGroup}
-      tasksHref="/issues?view=all&originKind=routine_execution" onNewFolder={group === "folder" ? () => setAction("New folder requested · local preview only") : undefined}
-      onCreateRoutine={() => setAction("Create routine requested · local preview only")} />
+      tasksHref="/issues?view=all&originKind=routine_execution" onCreateRoutine={() => setAction("Create routine requested · local preview only")} />
     <output className="block text-xs" aria-live="polite">Search: {query || "All routines"} · Sort: {field} · Direction: {direction} · Group: {group}{action ? ` · ${action}` : ""}</output>
   </Specimen>;
 }

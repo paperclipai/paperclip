@@ -47,7 +47,49 @@ import type {
 } from "chat";
 import type { EndpointRecord } from "../runtime-types.js";
 
-import type { ChatQuestionFormValidationResult } from "../../chat-question-forms.js";
+import type {
+  ChatQuestionFormSubmitTokenPayload,
+  ChatQuestionFormValidationResult,
+} from "../../chat-question-forms.js";
+
+/**
+ * Converts a canonical `422 invalid_question_response` error (such as regex
+ * `textValidation.pattern` evaluation in the bounded worker) into a Discord
+ * validation result so `handleDiscordFormCorrection` can retain the user's
+ * draft with field-level guidance and zero `pcff:` leakage.
+ */
+export function discordQuestionFormValidationError(
+  error: unknown,
+  fields: ChatQuestionFormSubmitTokenPayload["fields"],
+): Exclude<ChatQuestionFormValidationResult, { ok: true }> | null {
+  if (!error || typeof error !== "object") return null;
+  const failure = error as {
+    status?: unknown;
+    details?: { code?: unknown };
+  };
+  if (
+    failure.status !== 422 ||
+    failure.details?.code !== "invalid_question_response"
+  ) {
+    return null;
+  }
+  const message = error instanceof Error ? error.message : "";
+  const field =
+    fields.find(
+      (item) =>
+        message ===
+        `Question ${item.questionId} does not match the required format`,
+    ) ?? fields[0];
+  if (!field) return null;
+  const fieldError = message.includes("does not match the required format")
+    ? "Use the required format shown above."
+    : "The answer could not be validated. Please try again.";
+  return {
+    ok: false,
+    code: "invalid_form",
+    fieldErrors: { [field.fieldId]: fieldError },
+  };
+}
 type LoadedForm = NonNullable<Awaited<ReturnType<typeof loadChatQuestionFormSubmissionToken>>>;
 type DiscordFormActor = { principal: typeof chatExternalPrincipals.$inferSelect; userId: string };
 type DiscordFormCorrectionInput = {

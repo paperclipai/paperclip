@@ -621,7 +621,11 @@ export {
   SECRET_PROJECTION_CLASSES,
   CLASS3_STATIC_LEASE_ALLOWLIST,
   SECRET_SCOPES,
+  INSTANCE_STORAGE_PROVIDERS,
+  COMPANY_STORAGE_PROVIDERS,
   STORAGE_PROVIDERS,
+  COMPANY_STORAGE_BACKEND_STATUSES,
+  COMPANY_STORAGE_AZURE_AUTH_MODES,
   BILLING_TYPES,
   FINANCE_EVENT_KINDS,
   FINANCE_DIRECTIONS,
@@ -836,7 +840,11 @@ export {
   type SecretProjectionClass,
   type Class3StaticLeaseAllowlistKey,
   type SecretScope,
+  type InstanceStorageProvider,
+  type CompanyStorageProvider,
   type StorageProvider,
+  type CompanyStorageBackendStatus,
+  type CompanyStorageAzureAuthMode,
   type BillingType,
   type CostStatus,
   type FinanceEventKind,
@@ -1331,6 +1339,7 @@ export type {
   IssueExecutionStagePrincipal,
   IssueExecutionDecision,
   IssueComment,
+  IssueCommentReferencedAttachment,
   UndoIssueMessageResult,
   IssueRecentComments,
   IssueChatBootstrap,
@@ -1370,6 +1379,11 @@ export type {
   RequestConfirmationIssueAttachmentTarget,
   ConversationTaskHandoff,
   ConversationTaskHandoffPage,
+  ProjectChatTask,
+  ProjectChatTaskPage,
+  ProjectChatLane,
+  ProjectChatTimelineEntry,
+  ProjectChatTimelinePage,
   RequestConfirmationCustomTarget,
   RequestConfirmationTarget,
   RequestConfirmationPayload,
@@ -2203,6 +2217,8 @@ export {
   projectContextInputSchema,
   createProjectSchema,
   updateProjectSchema,
+  projectChatTimelineQuerySchema,
+  createProjectChatMessageSchema,
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
   updateProjectWorkspaceSchema,
@@ -2996,6 +3012,7 @@ export type {
   EnvironmentCapabilities,
   EnvironmentProviderCapability,
   EnvironmentSupportStatus,
+  PluginEnvironmentDriverCapability,
 } from "./environment-support.js";
 
 export type { AdapterRegistryEntry } from "./types/adapter-registry.js";
@@ -3185,6 +3202,7 @@ export { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "./retired
 
 export * from "./slack-tools.js";
 export * from "./microsoft-teams-tools.js";
+export * from "./telegram-tools.js";
 
 export { MEMORY_CONNECTOR_IDS, isMemoryConnectorId, type MemoryConnectorId } from "./memory-connectors.js";
 export * from "./connection-routing.js";
@@ -3260,7 +3278,7 @@ export {
   type AntigravityThinkingLevel,
 } from "./antigravity-models.js";
 export { ANTIGRAVITY_GENERATED_MODEL_CATALOG } from "./antigravity-models.generated.js";
-export { agentHarnessName, agentHarnessType, agentRuntimeSettingsHarness, agentRunner, isProviderApiPlacementAgent, isProviderApiRunnerProvider, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness, paperclipRunnerSupportsPlatform, supportsLinuxLibc, PAPERCLIP_RUNNER_MINIMUM_GLIBC_VERSION, type AgentRunnerChoice, type AgentRunner, type AgentRunnerAvailability, type ProviderApiRunnerProvider } from "./agent-runner.js";
+export { agentHarnessName, agentHarnessType, agentRuntimeSettingsHarness, agentRunner, isAwsAgentCoreRuntimeAgentConfig, isProviderApiPlacementAgent, isProviderApiRunnerProvider, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness, paperclipRunnerSupportsPlatform, supportsLinuxLibc, PAPERCLIP_RUNNER_MINIMUM_GLIBC_VERSION, type AgentRunnerChoice, type AgentRunner, type AgentRunnerAvailability, type ProviderApiRunnerProvider } from "./agent-runner.js";
 export { normalizeClaudeRunnerOptions, type AgentConfigurationWarning } from "./runner-configuration-warnings.js";
 export { EXTERNAL_AGENT_TOOL_GUIDANCE, DOT_AGENT_TOOL_GUIDANCE, GROK_BOT_AGENT_TOOL_GUIDANCE } from "./external-agent-guidance.js";
 
@@ -3286,6 +3304,7 @@ export {
 } from "./issue-creation-source.js";
 
 export * from "./grok-bot.js";
+export * from "./claude-duet.js";
 export * from "./agent-observability.js";
 export * from "./prompt-injection-prevention.js";
 
@@ -3349,6 +3368,8 @@ export * from "./types/coordination.js";
 export * from "./validators/coordination.js";
 export * from "./coordination-cel.js";
 export * from "./microsoft-foundry.js";
+export * from "./aws-agentcore.js";
+export * from "./storage-backends.js";
 export * from "./types/teams.js";
 export * from "./validators/teams.js";
 export {
@@ -3367,3 +3388,4 @@ export {
 export { connectionGrantMemberSubjectTypeSchema } from "./validators/tool-access.js";
 
 export * from "./chat-coordination.js";
+export * from "./discord-tools.js";

@@ -124,14 +124,22 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
               raw: { chat: { type: "private" } },
             })
           : (conversation.providerUrl ??
-            (record.endpoint.provider === "slack"
+            (record.endpoint.provider === "telegram" &&
+            /^telegram:-100\d+:\d+$/.test(conversation.externalThreadId)
               ? chatProviderConversationUrl({
-                  provider: "slack",
-                  providerAccountId: record.endpoint.providerAccountId,
+                  provider: "telegram",
+                  botUsername: record.endpoint.botUsername,
                   threadId: conversation.externalThreadId,
                   providerMessageId: "",
                 })
-              : null));
+              : record.endpoint.provider === "slack"
+                ? chatProviderConversationUrl({
+                    provider: "slack",
+                    providerAccountId: record.endpoint.providerAccountId,
+                    threadId: conversation.externalThreadId,
+                    providerMessageId: "",
+                  })
+                : null));
       return {
         id: conversation.id,
         companyId: conversation.companyId,

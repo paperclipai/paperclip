@@ -1,11 +1,39 @@
 export type AgentRunnerChoice = "auto" | "paperclip" | "legacy";
 export type AgentRunner = Exclude<AgentRunnerChoice, "auto">;
-export type ProviderApiRunnerProvider = "cursor_cloud" | "azure_foundry";
+export type ProviderApiRunnerProvider =
+  | "cursor_cloud"
+  | "azure_foundry"
+  | "aws_agentcore";
 
 export function isProviderApiRunnerProvider(
   value: unknown,
 ): value is ProviderApiRunnerProvider {
-  return value === "cursor_cloud" || value === "azure_foundry";
+  return (
+    value === "cursor_cloud" ||
+    value === "azure_foundry" ||
+    value === "aws_agentcore"
+  );
+}
+
+/**
+ * Distinguishes Boundary C2 hired AgentCore Runtime agents (`InvokeAgentRuntime`
+ * / A2A custom containers such as Strands or LangGraph, which use
+ * `ProviderApiPlacement` and run on AWS) from Boundary C1 `InvokeHarness`
+ * agents (`agentCoreProfileId`, which run `paperclip-runnerd` inside a sandbox).
+ */
+export function isAwsAgentCoreRuntimeAgentConfig(
+  config: Record<string, unknown> | null | undefined,
+): boolean {
+  if (!config || config.provider !== "aws_agentcore") return false;
+  return (
+    config.agentCoreMode === "runtime" ||
+    (typeof config.runtimeArn === "string" &&
+      config.runtimeArn.trim().length > 0) ||
+    (typeof config.connectionId === "string" &&
+      config.connectionId.trim().length > 0) ||
+    (typeof config.agentCoreAgentName === "string" &&
+      config.agentCoreAgentName.trim().length > 0)
+  );
 }
 
 export function isProviderApiPlacementAgent(
@@ -25,9 +53,11 @@ export function isProviderApiPlacementAgent(
   ) {
     return false;
   }
-  return isProviderApiRunnerProvider(
-    (agent.adapterConfig as Record<string, unknown>).provider,
-  );
+  const config = agent.adapterConfig as Record<string, unknown>;
+  if (config.provider === "aws_agentcore") {
+    return isAwsAgentCoreRuntimeAgentConfig(config);
+  }
+  return isProviderApiRunnerProvider(config.provider);
 }
 
 export interface AgentRunnerAvailability {

@@ -9,7 +9,7 @@ import { bindAccount } from "@/lib/account-scope";
 import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { getAdapterLabel } from "@/adapters/adapter-display-registry";
 import { bulkAgentDisabledReason, bulkAgentHarness } from "@/lib/bulk-agent-settings";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { useAgentRosterColumnPreferences } from "@/hooks/useAgentRosterColumnPreferences";
 import { resolveAgentCreatorProfile } from "@/lib/agent-creator";
 import { buildAgentRosterModelUpgrades } from "@/lib/agent-model-upgrade";
@@ -101,7 +101,7 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
   renderLastRun?: (agent: Agent) => ReactNode;
 }) {
   const client = useQueryClient();
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
   const openingRef = useRef(false);
   const [opening, setOpening] = useState(false);
   const [openError, setOpenError] = useState("");

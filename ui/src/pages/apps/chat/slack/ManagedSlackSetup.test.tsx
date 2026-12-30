@@ -112,6 +112,22 @@ async function renderSetup(
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 }
 
+describe("ManagedSlackSetup retry", () => {
+  it("does not turn the pressed Retry button into Continue when managed setup becomes available", async () => {
+    apiMock.slackSetupOptions.mockResolvedValueOnce({ defaultMethod: "automatic", managedAvailable: false, workspaces: [] });
+    await renderSetup(makeEndpoint());
+    const find = (label: string) => [...container.querySelectorAll("button")].find(b => b.textContent === label);
+    const retry = find("Retry")!;
+
+    await act(async () => { retry.click(); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    expect(find("Continue")).toBeTruthy();
+    expect(retry.isConnected).toBe(false);
+    expect(apiMock.provisionManagedSlack).not.toHaveBeenCalled();
+  });
+});
+
 describe("ManagedSlackSetup popup handling", () => {
   it("does not reserve a blank popup window when provisioning with an existing workspace grant", async () => {
     await renderSetup(makeEndpoint());

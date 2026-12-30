@@ -52,12 +52,14 @@ function authorKind(comment: IssueChatComment): TaskChatAuthorKind {
   return "agent";
 }
 
+const messageTimeFormat = new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
+
 /** Shared bubble-footer time format ("2:34 PM") — also used by the description bubble (PAP-375). */
 export function formatTaskChatTimestamp(value: unknown): string | undefined {
   if (!value) return undefined;
   const d = value instanceof Date ? value : new Date(value as string);
   if (Number.isNaN(d.getTime())) return undefined;
-  return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return messageTimeFormat.format(d);
 }
 
 /** Keep every comment footer on the same compact, user-visible timestamp. */
@@ -83,11 +85,18 @@ const REPLY_PREVIEW_LENGTH = 400;
 function replyTargetFor(id: string, target: IssueChatComment | undefined, ctx: TaskChatAdapterContext): TaskChatReplyTarget {
   if (!target || target.deletedAt) return { id, authorName: "", excerpt: "Earlier message" };
   const agentId = effectiveAgentId(target);
+  const isCurrentUser = !agentId && Boolean(target.authorUserId && target.authorUserId === ctx.currentUserId);
   const authorName = agentId ? ctx.agentMap?.get(agentId)?.name ?? "Agent"
-    : target.authorUserId && target.authorUserId === ctx.currentUserId ? "You"
+    : isCurrentUser ? "You"
     : (target.authorUserId && ctx.userLabelMap?.get(target.authorUserId)) || "Someone";
   const preview = messageExcerpt(target.body, REPLY_PREVIEW_LENGTH);
-  return { id, authorName, excerpt: messageExcerpt(target.body) || "Attachment", ...(preview ? { preview } : {}) };
+  return {
+    id,
+    authorName,
+    ...(isCurrentUser ? { isCurrentUser: true } : {}),
+    excerpt: messageExcerpt(target.body) || "Attachment",
+    ...(preview ? { preview } : {}),
+  };
 }
 
 export function commentsToTaskChatItems(
@@ -164,6 +173,7 @@ export function commentsToTaskChatItems(
     items.push({
       ...(replyTo ? { replyTo } : {}),
       ...(comment.reactions?.length ? { reactions: comment.reactions } : {}),
+      ...(comment.referencedAttachments?.length ? { referencedAttachments: comment.referencedAttachments } : {}),
       id: comment.id || comment.clientId || `${comment.createdAt}`,
       renderKey: comment.clientId ?? comment.id,
       kind: "message",
@@ -231,6 +241,7 @@ export function groupFastReplies(
 ) {
   let grouped: TaskChatItem[] | undefined;
   let tailOpening: string | undefined;
+  let tailOpeningId: string | undefined;
   for (let i = 0; i < items.length; i++) {
     const receipt = items[i];
     if (receipt.kind !== "message" || receipt.origin !== "fast_response" || !receipt.text.trim()) continue;
@@ -252,15 +263,43 @@ export function groupFastReplies(
     ) continue;
 
     grouped ??= items.slice();
-    grouped[i] = { ...receipt, hasContinuation: true };
+    const receiptIndex = i;
+    let hoistedReportedTasks = receipt.reportedTasks;
+    let hoistedReportedTaskIds: Set<string> | undefined;
+    let hoistedReplyTo = receipt.replyTo;
+    grouped[receiptIndex] = {
+      ...receipt,
+      hasContinuation: true,
+      ...(!current ? { isTailOpening: true } : {}),
+    };
     const opening = [receipt.text];
-    if (!current) tailOpening = receipt.text;
+    if (!current) {
+      tailOpening = receipt.text;
+      tailOpeningId = receipt.id;
+    }
     while (current) {
       const { reply, turn } = current;
+      if (reply.reportedTasks?.length) {
+        if (!hoistedReportedTasks?.length) {
+          hoistedReportedTasks = reply.reportedTasks;
+        } else {
+          hoistedReportedTaskIds ??= new Set(hoistedReportedTasks.map((task) => task.id));
+          const added = reply.reportedTasks.filter((task) => {
+            if (hoistedReportedTaskIds!.has(task.id)) return false;
+            hoistedReportedTaskIds!.add(task.id);
+            return true;
+          });
+          if (added.length) hoistedReportedTasks = [...hoistedReportedTasks, ...added];
+        }
+      }
+      if (!hoistedReplyTo && reply.replyTo) {
+        hoistedReplyTo = reply.replyTo;
+      }
       const following = continuationAt(items[i + 2]);
       const more = following?.runId === runId && following.authorId === agentId;
+      const { reportedTasks: _droppedReported, replyTo: _droppedReplyTo, ...replyWithoutRef } = reply;
       const continuation = {
-        ...reply,
+        ...replyWithoutRef,
         fastReplyText: more ? receipt.text : opening.join("\n\n"),
         ...(more ? { hasContinuation: true } : {}),
       };
@@ -269,8 +308,16 @@ export function groupFastReplies(
       opening.push(reply.text);
       current = following;
     }
+    if (hoistedReportedTasks !== receipt.reportedTasks || hoistedReplyTo !== receipt.replyTo) {
+      grouped[receiptIndex] = {
+        ...receipt,
+        hasContinuation: true,
+        ...(hoistedReportedTasks?.length ? { reportedTasks: hoistedReportedTasks } : {}),
+        ...(hoistedReplyTo ? { replyTo: hoistedReplyTo } : {}),
+      };
+    }
   }
-  return { items: grouped ?? items, tailOpening };
+  return { items: grouped ?? items, tailOpening, tailOpeningId };
 }
 
 export function replyCopyText(item: TaskChatMessageItem) {

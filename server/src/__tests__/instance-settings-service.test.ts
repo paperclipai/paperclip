@@ -112,6 +112,13 @@ describe("instance settings service", () => {
     });
     expect(applyExperimentalSettingsPatch(enabled, { enableOpenAiDot: false }).enableOpenAiDot).toBe(false);
   });
+  it("keeps Claude Duet independent of existing agent settings", () => {
+    const legacy = { enableOpenAiDot: true, enableGrokBot: true };
+    expect(normalizeExperimentalSettings(legacy).enableClaudeDuet).toBe(false);
+    const enabled = applyExperimentalSettingsPatch(legacy, { enableClaudeDuet: true });
+    expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(enabled))).enableClaudeDuet).toBe(true);
+    expect(applyExperimentalSettingsPatch(enabled, { enableClaudeDuet: false })).toMatchObject({ ...legacy, enableClaudeDuet: false });
+  });
   it("keeps chat connectors opt-in across legacy storage and patches without disabling Apps", () => {
     for (const stored of [undefined, {}, { enableApps: true }]) {
       expect(normalizeExperimentalSettings(stored).enableChatConnectors).toBe(false);
@@ -120,6 +127,16 @@ describe("instance settings service", () => {
     expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(enabled))).enableChatConnectors).toBe(true);
     const disabled = applyExperimentalSettingsPatch(enabled, { enableChatConnectors: false });
     expect(disabled).toMatchObject({ enableApps: true, enableChatConnectors: false });
+  });
+  it("preserves Telegram access for legacy enableChatConnectors installs while honoring explicit enableTelegramBot choices", () => {
+    expect(normalizeExperimentalSettings({}).enableTelegramBot).toBe(false);
+    expect(normalizeExperimentalSettings({ enableChatConnectors: true }).enableTelegramBot).toBe(true);
+    expect(
+      normalizeExperimentalSettings({ enableChatConnectors: true, enableTelegramBot: false }).enableTelegramBot,
+    ).toBe(false);
+    expect(
+      normalizeExperimentalSettings({ enableChatConnectors: false, enableTelegramBot: true }).enableTelegramBot,
+    ).toBe(true);
   });
   it("always enables Paperclip Runner and ignores stored or patched off values", () => {
     for (const stored of [undefined, null, {}, { enableNativeRunner: false }, { enableNativeRunner: "invalid" }]) {
@@ -172,15 +189,19 @@ describe("instance settings service", () => {
       enableOpenAiDot: false,
       enableMuse: false,
       enableGrokBot: false,
-      enableCombinedInboxTasks: false,
+      enableClaudeDuet: false,
+      enableCombinedInboxTasks: true,
       enableArtifactsV1: true,
       enableChatConnectors: false,
       enableMicrosoftTeamsBot: false,
+      enableTelegramBot: false,
       enablePaperclipNotebook: false,
       enableGoogleWorkspaceConnector: false,
       enableGoogleWorkspaceSelfManagedConnector: true,
       enableAwsConnector: true,
       enableAzureFoundry: false,
+      enableAwsAgentcore: false,
+      enableByocStorage: false,
       enableClassicTaskInterface: false,
       enableLegacyComposerSubmit: false,
       enableExternalObjects: true,
@@ -257,18 +278,41 @@ describe("instance settings service", () => {
     expect(patchInstanceExperimentalSettingsSchema.parse({ enableConferenceRoomChat: true })).toEqual({});
   });
 
-  it("defaults enableClassicTaskInterface to false for empty and legacy stored settings", () => {
+  it("defaults enableCombinedInboxTasks to true for empty and legacy stored settings and respects explicit opt-out", () => {
+    expect(normalizeExperimentalSettings(undefined).enableCombinedInboxTasks).toBe(true);
+    expect(normalizeExperimentalSettings({}).enableCombinedInboxTasks).toBe(true);
+    expect(normalizeExperimentalSettings({ enableGoalsSidebarLink: true }).enableCombinedInboxTasks).toBe(true);
+    expect(normalizeExperimentalSettings({ enableCombinedInboxTasks: "invalid" }).enableCombinedInboxTasks).toBe(true);
+    expect(normalizeExperimentalSettings({ enableCombinedInboxTasks: false }).enableCombinedInboxTasks).toBe(false);
+    expect(
+      normalizeExperimentalSettings({
+        enableCombinedInboxTasks: false,
+        enableGoalsSidebarLink: "invalid",
+      }).enableCombinedInboxTasks,
+    ).toBe(false);
+    expect(
+      applyExperimentalSettingsPatch(
+        { enableCombinedInboxTasks: false, enableGoalsSidebarLink: "invalid" },
+        { enableRecords: true },
+      ).enableCombinedInboxTasks,
+    ).toBe(false);
+    const optedOut = applyExperimentalSettingsPatch({}, { enableCombinedInboxTasks: false });
+    expect(optedOut.enableCombinedInboxTasks).toBe(false);
+    expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(optedOut))).enableCombinedInboxTasks).toBe(false);
+  });
+
+  it("forces retired enableClassicTaskInterface key to false for empty, legacy, and patched settings", () => {
     expect(normalizeExperimentalSettings(undefined).enableClassicTaskInterface).toBe(false);
     expect(normalizeExperimentalSettings({}).enableClassicTaskInterface).toBe(false);
-    // The retired enableTaskChatRedesign key must not bleed into the new flag:
-    // an install that had the chat redesign ON opted into chat-style, which is
-    // now the default — not into the classic view.
     expect(
       normalizeExperimentalSettings({ enableTaskChatRedesign: true }).enableClassicTaskInterface,
     ).toBe(false);
     expect(
       normalizeExperimentalSettings({ enableClassicTaskInterface: true }).enableClassicTaskInterface,
-    ).toBe(true);
+    ).toBe(false);
+    expect(
+      applyExperimentalSettingsPatch({}, { enableClassicTaskInterface: true }).enableClassicTaskInterface,
+    ).toBe(false);
   });
 
   it("defaults enableSimplifiedEnglishInteractions to false for empty and legacy stored settings", () => {

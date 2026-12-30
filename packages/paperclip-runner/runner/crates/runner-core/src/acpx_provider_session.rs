@@ -1242,7 +1242,7 @@ impl AcpxProviderSession {
                     && self.state.active_turn_id() == Some(turn_id.as_str());
                 self.quiet_turn_observed = self.completed_turn_observed
                     && terminal_quiet
-                    && self.config.agent == "claude"
+                    && self.config.mode.as_deref() != Some("swarm")
                     && self.cancelled_turn_id.as_deref() != Some(turn_id.as_str());
             }
         }

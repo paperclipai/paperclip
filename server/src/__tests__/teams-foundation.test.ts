@@ -531,7 +531,7 @@ describeEmbeddedPostgres("teams foundation (Phase 1)", { concurrent: false }, ()
     expect(sqlAfter).toHaveLength(0);
   });
 
-  it("does not silently grant admins access to team_private teams and audits ?breakGlass=true with lead notification", async () => {
+  it("does not grant non-member admins access to team_private teams even with ?breakGlass=true", async () => {
     const company = await seedCompany();
     const ownerId = await seedUserMember(company.id, "owner");
     const leadId = await seedUserMember(company.id, "operator");
@@ -547,22 +547,25 @@ describeEmbeddedPostgres("teams foundation (Phase 1)", { concurrent: false }, ()
         .send({ name: "Security Incident", defaultResourceVisibility: "team_private" })
     ).body;
 
-    // Owner does NOT silently inherit access to private team
+    // Owner does NOT inherit access to private team, with or without ?breakGlass=true
     const ownerList = await request(ownerApp)
       .get(`/api/companies/${company.id}/teams`);
     expect(ownerList.status).toBe(200);
     expect(ownerList.body.map((t: any) => t.id)).not.toContain(privateTeam.id);
 
+    const ownerListBreakGlass = await request(ownerApp)
+      .get(`/api/companies/${company.id}/teams?breakGlass=true`);
+    expect(ownerListBreakGlass.status).toBe(200);
+    expect(ownerListBreakGlass.body.map((t: any) => t.id)).not.toContain(privateTeam.id);
+
     const ownerReadWithoutBreakGlass = await request(ownerApp)
       .get(`/api/companies/${company.id}/teams/${privateTeam.id}`);
     expect(ownerReadWithoutBreakGlass.status).toBe(403);
 
-    // Non-admin cannot use ?breakGlass=true
     const outsiderBreakGlass = await request(outsiderApp)
       .get(`/api/companies/${company.id}/teams/${privateTeam.id}?breakGlass=true`);
     expect(outsiderBreakGlass.status).toBe(403);
 
-    // Subscribe to live events to verify visible notice to team leads
     const events: LiveEvent[] = [];
     const unsubscribe = subscribeCompanyLiveEvents(company.id, (event) => {
       events.push(event);
@@ -571,14 +574,15 @@ describeEmbeddedPostgres("teams foundation (Phase 1)", { concurrent: false }, ()
     try {
       const ownerBreakGlass = await request(ownerApp)
         .get(`/api/companies/${company.id}/teams/${privateTeam.id}?breakGlass=true`);
-      expect(ownerBreakGlass.status).toBe(200);
-      expect(ownerBreakGlass.body.id).toBe(privateTeam.id);
-      expect(ownerBreakGlass.body.breakGlass).toBe(true);
+      expect(ownerBreakGlass.status).toBe(403);
+
+      const ownerMembersBreakGlass = await request(ownerApp)
+        .get(`/api/companies/${company.id}/teams/${privateTeam.id}/members?breakGlass=true`);
+      expect(ownerMembersBreakGlass.status).toBe(403);
     } finally {
       unsubscribe();
     }
 
-    // Verify activity log audit entry
     const auditLogs = await db
       .select()
       .from(activityLog)
@@ -588,16 +592,8 @@ describeEmbeddedPostgres("teams foundation (Phase 1)", { concurrent: false }, ()
           eq(activityLog.action, "team.break_glass_read"),
         ),
       );
-    expect(auditLogs).toHaveLength(1);
-    expect(auditLogs[0]?.actorId).toBe(ownerId);
-    expect(auditLogs[0]?.entityId).toBe(privateTeam.id);
-    expect((auditLogs[0]?.details as any)?.teamLeadUserIds).toEqual([leadId]);
-
-    // Verify live event emitted to notify team leads
-    const breakGlassEvent = events.find((e) => e.type === "team.break_glass_read");
-    expect(breakGlassEvent).toBeDefined();
-    expect(breakGlassEvent?.payload?.teamId).toBe(privateTeam.id);
-    expect(breakGlassEvent?.payload?.teamLeadUserIds).toEqual([leadId]);
+    expect(auditLogs).toHaveLength(0);
+    expect(events.find((e) => e.type === "team.break_glass_read")).toBeUndefined();
   });
 
   it("blocks agent team-lead mutations when responsible user is not a team lead or admin, and runs registered TeamPolicyHook automatically", async () => {

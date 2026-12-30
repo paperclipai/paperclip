@@ -1,10 +1,10 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { configurationWarningMessages } from "../lib/configuration-warnings";
-import { useCallback, useEffect, useMemo, useState, useRef } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, FolderGit2, Gauge, Layers, Settings, SlidersHorizontal, Wrench } from "lucide-react";
+import { ArrowLeft, FolderGit2, Gauge, Layers, SlidersHorizontal, Wrench } from "lucide-react";
 import { isUuidLike, type BudgetPolicySummary, type Project } from "@paperclipai/shared";
 import { budgetsApi } from "../api/budgets";
 import { projectsApi } from "../api/projects";
@@ -14,11 +14,10 @@ import { describeError } from "../api/errors";
 import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
 import { useToastActions } from "../context/ToastContext";
-import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { canFetchProjectDetail, projectDetailQueryOptions } from "@/lib/project-detail-query";
 import { ProjectProperties, type ProjectConfigFieldKey, type ProjectFieldSaveState } from "../components/ProjectProperties";
-import { InlineEditor } from "../components/InlineEditor";
 import { ProjectIconColorPicker } from "../components/ProjectIconColorPicker";
 import { BudgetPolicyCard } from "../components/BudgetPolicyCard";
 import { CanonicalTasksView, prefetchCanonicalProjectTasks } from "../components/CanonicalTasksView";
@@ -28,7 +27,10 @@ import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { ProjectWorkspacesContent } from "../components/ProjectWorkspacesContent";
 import { MembershipAction } from "../components/MembershipAction";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
+import { useAgentChatEnabled } from "../hooks/useAgentChatEnabled";
+import { useExperimentalProjectBasedChats } from "../lib/experimental-project-based-chats";
 import { StarToggle } from "../components/StarToggle";
+import { persistCoordinatorProjectVisit } from "@/lib/coordinator-recents";
 import { projectRouteRef } from "../lib/utils";
 import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
 import {
@@ -41,7 +43,9 @@ import {
   type ProjectSettingsSection,
 } from "./project-detail/project-settings-navigation";
 import { useProjectWorkspacesVisibility } from "./project-detail/useProjectWorkspacesVisibility";
+import { useProjectPageHeader } from "./project-detail/ProjectPageHeader";
 import { Button } from "@/components/ui/button";
+import { hasProjectChatParam } from "@/lib/shell-navigation";
 import { cn } from "@/lib/utils";
 import { PluginLauncherOutlet } from "@/plugins/launchers";
 import { PluginSlotMount, PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
@@ -60,6 +64,10 @@ const SETTINGS_SECTION_ICONS: Record<ProjectSettingsSection, typeof SlidersHoriz
   "plugin-operations": Wrench,
 };
 
+const LazyProjectChatView = lazy(() =>
+  import("./project-detail/ProjectChatView").then((module) => ({ default: module.ProjectChatView })),
+);
+
 /* ── Main project page ── */
 
 export function ProjectDetail() {
@@ -71,8 +79,9 @@ export function ProjectDetail() {
   const { companies, selectedCompanyId, setSelectedCompanyId } = useCompany();
   const workspace = useCoordinatorWorkspaceEnabled();
   const classicWorkspace = workspace.loaded && !workspace.enabled;
+  const { enabled: agentChatEnabled } = useAgentChatEnabled();
+  const projectBasedChatsEnabled = useExperimentalProjectBasedChats();
   const { closePanel } = usePanel();
-  const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToastActions();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -95,7 +104,17 @@ export function ProjectDetail() {
   const activeView = resolvedView ?? "tasks";
   const pluginTabFromSearch = isProjectPluginTab(activeView) ? activeView : null;
   const isSettingsView = isProjectSettingsView(activeView);
+  const projectChatAvailable = projectBasedChatsEnabled && agentChatEnabled;
+  const showProjectChat =
+    (projectChatAvailable || (hasProjectChatParam(location.search) && agentChatEnabled)) && activeView === "tasks" && !filter;
 
+  // Subscribe to the shared company projects list so cold slug loads resolve
+  // project.id and mount CanonicalTasksView as soon as projects.list completes,
+  // without waiting for GET /api/projects/:slug.
+  useQuery({
+    ...companyProjectsQuery(lookupCompanyId ?? "__none__", { includeArchived: true }),
+    enabled: Boolean(lookupCompanyId),
+  });
   const projectQuery = useQuery(
     projectDetailQueryOptions(queryClient, routeProjectRef, lookupCompanyId),
   );
@@ -133,9 +152,9 @@ export function ProjectDetail() {
   const pluginTabDecisionLoaded = Boolean(resolvedCompanyId) && !pluginDetailSlotsLoading;
   const resolvedProjectId = project?.id ?? (isUuidLike(routeProjectRef) ? routeProjectRef : null);
   useEffect(() => {
-    if (project || activeView !== "tasks" || !resolvedCompanyId || !resolvedProjectId) return;
+    if (showProjectChat || project || activeView !== "tasks" || !resolvedCompanyId || !resolvedProjectId) return;
     void prefetchCanonicalProjectTasks(queryClient, resolvedCompanyId, resolvedProjectId, workspace.userId);
-  }, [project, activeView, resolvedCompanyId, resolvedProjectId, queryClient, workspace.userId]);
+  }, [showProjectChat, project, activeView, resolvedCompanyId, resolvedProjectId, queryClient, workspace.userId]);
   const managedPluginOriginPrefix = project?.managedByPlugin ? `plugin:${project.managedByPlugin.pluginKey}` : "__none__";
   const pluginOperationsIssuesQuery = useQuery({
     queryKey: queryKeys.issues.listPluginOperationsByProject(
@@ -165,6 +184,11 @@ export function ProjectDetail() {
     setSelectedCompanyId(project.companyId, { source: "route_sync" });
   }, [project?.companyId, selectedCompanyId, setSelectedCompanyId]);
 
+  useEffect(() => {
+    if (!project || project.archivedAt || !workspace.loaded) return;
+    persistCoordinatorProjectVisit(project.companyId, workspace.userId, project);
+  }, [project, workspace.loaded, workspace.userId]);
+
   const [projectResponseOrder] = useState(createProjectResponseOrder);
   // Save callbacks can outlive the render that started them; read the live route.
   const liveRouteRef = useRef({ routeProjectRef, lookupCompanyId, pathname: location.pathname, search: location.search });
@@ -180,6 +204,13 @@ export function ProjectDetail() {
       ? syncProjectRouteAfterRename(queryClient, navigate, { ...route, updated })
       : false;
     if (!redirected && isLatestSave) {
+      if (
+        updated &&
+        route.lookupCompanyId === updated.companyId &&
+        (route.routeProjectRef === updated.id || route.routeProjectRef === projectRouteRef(updated))
+      ) {
+        queryClient.setQueryData([...queryKeys.projects.detail(route.routeProjectRef), updated.companyId], updated);
+      }
       queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(route.routeProjectRef) });
     }
     queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(projectLookupRef) });
@@ -199,6 +230,10 @@ export function ProjectDetail() {
         queryClient.invalidateQueries({ queryKey: ["issues"] });
         queryClient.invalidateQueries({ queryKey: queryKeys.projects.accessMembers(updated?.id ?? projectLookupRef) });
       }
+    },
+    onError: (error) => {
+      const { title, body } = describeError(error, { action: "save project" });
+      pushToast({ title, body, tone: "error" });
     },
   });
 
@@ -274,21 +309,48 @@ export function ProjectDetail() {
     return SETTINGS_SECTION_ICONS[activeView] ?? SlidersHorizontal;
   }, [activeView, isSettingsView]);
 
-  useEffect(() => {
-    const projectLabel = project?.name ?? routeProjectRef ?? "Project";
-    if (isSettingsView && activeSettingsTitle) {
-      setBreadcrumbs([
-        { label: "Projects", href: "/projects" },
-        { label: projectLabel, href: projectDetailHref(canonicalProjectRef, "tasks") },
-        { label: activeSettingsTitle },
-      ]);
-      return;
-    }
-    setBreadcrumbs([
-      { label: "Projects", href: "/projects" },
-      { label: projectLabel },
-    ]);
-  }, [setBreadcrumbs, project, routeProjectRef, canonicalProjectRef, isSettingsView, activeSettingsTitle]);
+  const projectMembershipPending =
+    Boolean(project?.id) &&
+    membershipMutation.isPending &&
+    membershipMutation.variables?.resourceType === "project" &&
+    membershipMutation.variables.resourceId === project?.id;
+  const projectStarred = project?.id ? isStarred(membershipsQuery.data, "project", project.id) : false;
+  const projectStarPending = projectMembershipPending && membershipMutation.variables?.starred !== undefined;
+  const projectJoinLeavePending = projectMembershipPending && membershipMutation.variables?.starred === undefined;
+  const mutateProjectMembership = membershipMutation.mutate;
+
+  const tasksHeaderLeadingAction = useMemo(() => {
+    if (!classicWorkspace || isSettingsView || !project) return null;
+    return (
+      <StarToggle
+        size="button"
+        starred={projectStarred}
+        pending={projectStarPending}
+        resourceName={project.name}
+        onToggle={(next) => mutateProjectMembership({
+          resourceType: "project",
+          resourceId: project.id,
+          resourceName: project.name,
+          starred: next,
+        })}
+      />
+    );
+  }, [classicWorkspace, isSettingsView, project, projectStarred, projectStarPending, mutateProjectMembership]);
+
+  const projectHeaderLabel = project?.name ?? (routeProjectRef || "Project");
+  useProjectPageHeader({
+    enabled: !(showProjectChat && project && resolvedCompanyId),
+    project,
+    fallbackLabel: routeProjectRef || "Project",
+    canonicalProjectRef,
+    currentView: isSettingsView ? "settings" : "tasks",
+    projectChatAvailable,
+    documentTitle:
+      isSettingsView && activeSettingsTitle
+        ? `${activeSettingsTitle} — ${projectHeaderLabel}`
+        : projectHeaderLabel,
+    leadingAction: tasksHeaderLeadingAction,
+  });
 
   useEffect(() => {
     if (!project) return;
@@ -310,9 +372,10 @@ export function ProjectDetail() {
   }, [project, routeProjectRef, canonicalProjectRef, activeView, filter, navigate, location.pathname, location.search, location.hash]);
 
   useEffect(() => {
+    if (showProjectChat) return;
     closePanel();
     return () => closePanel();
-  }, [closePanel]);
+  }, [closePanel, showProjectChat]);
 
   useEffect(() => {
     if (!project?.id || projectMembershipState !== "joined") return;
@@ -352,6 +415,11 @@ export function ProjectDetail() {
   const updateProjectField = useCallback(async (field: ProjectConfigFieldKey, data: Record<string, unknown>) => {
     const requestId = (fieldSaveRequestIds.current[field] ?? 0) + 1;
     fieldSaveRequestIds.current[field] = requestId;
+    const existingTimer = fieldSaveTimers.current[field];
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      delete fieldSaveTimers.current[field];
+    }
     setFieldState(field, "saving");
     try {
       const updated = await projectsApi.update(projectLookupRef, data, resolvedCompanyId ?? lookupCompanyId);
@@ -439,15 +507,21 @@ export function ProjectDetail() {
     return <QueryErrorState size="page" error={error} action="load this project" onRetry={projectView.retry} retrying={projectView.isFetching} />;
   }
   if (!project) return null;
+
+  if (showProjectChat && resolvedCompanyId) {
+    return (
+      <Suspense fallback={<p className="py-4 text-sm text-muted-foreground">Loading project chat…</p>}>
+        <LazyProjectChatView
+          key={project.id}
+          project={project}
+          companyId={resolvedCompanyId}
+          canonicalProjectRef={canonicalProjectRef}
+        />
+      </Suspense>
+    );
+  }
   const showLeftProjectNotice =
     classicWorkspace && projectMembershipState === "left" && !dismissedLeftProjectIds.has(project.id);
-  const projectMembershipPending =
-    membershipMutation.isPending &&
-    membershipMutation.variables?.resourceType === "project" &&
-    membershipMutation.variables.resourceId === project.id;
-  const projectStarred = isStarred(membershipsQuery.data, "project", project.id);
-  const projectStarPending = projectMembershipPending && membershipMutation.variables?.starred !== undefined;
-  const projectJoinLeavePending = projectMembershipPending && membershipMutation.variables?.starred === undefined;
 
   return (
     <div className="space-y-6">
@@ -512,7 +586,7 @@ export function ProjectDetail() {
               <Button variant="ghost" size="sm" className="md:hidden" asChild>
                 <Link to={projectDetailHref(canonicalProjectRef, "tasks")}>
                   <ArrowLeft className="h-3.5 w-3.5 mr-1" aria-hidden="true" />
-                  Back to tasks
+                  {projectChatAvailable ? "Back to chat" : "Back to tasks"}
                 </Link>
               </Button>
             </div>
@@ -534,65 +608,22 @@ export function ProjectDetail() {
             </div>
           ) : null}
         </div>
-      ) : (
-        <div className="flex items-start gap-3">
-          <div className="h-7 flex items-center">
-            <ProjectIconColorPicker
-              color={project.color ?? null}
-              icon={project.icon ?? null}
-              size="md"
-              onSelectIcon={(icon) => updateProject.mutate({ icon })}
-              onSelectColor={(color) => updateProject.mutate({ color })}
-            />
-          </div>
-          <div className="min-w-0 space-y-2">
-            <InlineEditor
-              value={project.name}
-              onSave={(name) => updateProject.mutate({ name })}
-              as="h2"
-              className="text-xl font-bold"
-            />
-            {project.pauseReason === "budget" ? (
-              <div className={`inline-flex items-center gap-2 rounded-full border ${uiStyle("border-red-500/30 bg-red-500/10 px-3 py-1 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-caps) text-red-800 dark:text-red-200", "border-destructive/30 bg-danger-surface px-3 py-1 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-caps) text-destructive")}`}>
-                <span className={uiStyle("h-2 w-2 rounded-full bg-red-400", "h-2 w-2 rounded-full bg-destructive")} />
-                Paused by budget hard stop
-              </div>
-            ) : null}
-            {project.managedByPlugin ? (
-              <div className="inline-flex items-center gap-2 rounded-full border border-border bg-muted px-3 py-1 text-(length:--text-micro) font-medium text-muted-foreground">
-                <span className="h-2 w-2 rounded-full" style={{ backgroundColor: project.color ?? "var(--project-seed)" }} />
-                Managed by {project.managedByPlugin.pluginDisplayName}
-              </div>
-            ) : null}
-          </div>
-          <div className="ml-auto flex shrink-0 items-center gap-2">
-            {classicWorkspace && (
-              <StarToggle
-                size="button"
-                starred={projectStarred}
-                pending={projectStarPending}
-                resourceName={project.name}
-                onToggle={(next) => membershipMutation.mutate({
-                  resourceType: "project",
-                  resourceId: project.id,
-                  resourceName: project.name,
-                  starred: next,
-                })}
-              />
-            )}
-            <Button variant="ghost" size="icon-sm" asChild>
-              <Link
-                to={projectDetailHref(canonicalProjectRef, "general")}
-                aria-label="Project settings"
-                title="Project settings"
-                data-testid="project-settings-link"
-              >
-                <Settings className="h-4 w-4" aria-hidden="true" />
-              </Link>
-            </Button>
-          </div>
+      ) : project.pauseReason === "budget" || project.managedByPlugin ? (
+        <div className="flex flex-wrap items-center gap-2">
+          {project.pauseReason === "budget" ? (
+            <div className={`inline-flex items-center gap-2 rounded-full border ${uiStyle("border-red-500/30 bg-red-500/10 px-3 py-1 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-caps) text-red-800 dark:text-red-200", "border-destructive/30 bg-danger-surface px-3 py-1 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-caps) text-destructive")}`}>
+              <span className={uiStyle("h-2 w-2 rounded-full bg-red-400", "h-2 w-2 rounded-full bg-destructive")} />
+              Paused by budget hard stop
+            </div>
+          ) : null}
+          {project.managedByPlugin ? (
+            <div className="inline-flex items-center gap-2 rounded-full border border-border bg-muted px-3 py-1 text-(length:--text-micro) font-medium text-muted-foreground">
+              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: project.color ?? "var(--project-seed)" }} />
+              Managed by {project.managedByPlugin.pluginDisplayName}
+            </div>
+          ) : null}
         </div>
-      )}
+      ) : null}
 
       {!isSettingsView && (
         <>

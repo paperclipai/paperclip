@@ -45,6 +45,7 @@ import {
   canonicalizeSchemaSecretRefBindings,
 } from "./json-schema-secret-refs.js";
 import { pluginManifestRevision } from "./plugin-manifest-revision.js";
+import { RETIRED_BUNDLED_PLUGIN_ALIASES } from "./bundled-plugins.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
@@ -255,6 +256,7 @@ export interface ReadyPluginEnvironmentDriver {
   templateConfigBinding?: PluginEnvironmentDriverDeclaration["templateConfigBinding"];
   supportsTemplateDelete?: PluginEnvironmentDriverDeclaration["supportsTemplateDelete"];
   supportsLoginPty?: PluginEnvironmentDriverDeclaration["supportsLoginPty"];
+  supportsTasks?: boolean;
 }
 
 export function pluginDriverProviderKey(config: Pick<PluginEnvironmentConfig, "pluginKey" | "driverKey">): string {
@@ -388,8 +390,9 @@ export async function resolvePluginSandboxProviderConfigSchema(input: {
       order by declaration.position limit 1
     ) as schema_value
     from ${plugins}
-    where ${plugins.manifestJson} @> ${JSON.stringify({ environmentDrivers: [{ driverKey, kind: "sandbox_provider" }] })}::jsonb
-    order by ${plugins.installOrder} limit 1
+    where ${plugins.status} <> 'uninstalled'
+      and ${plugins.manifestJson} @> ${JSON.stringify({ environmentDrivers: [{ driverKey, kind: "sandbox_provider" }] })}::jsonb
+    order by ${plugins.installOrder} asc limit 1
   ), versioned_provider as materialized (
     select plugin_id, schema_value,
       encode(sha256(convert_to(coalesce(schema_value::text, 'null'), 'UTF8')), 'hex') as revision
@@ -438,6 +441,7 @@ export async function resolvePluginSandboxProviderDriverByKey(input: {
   const pluginRegistry = pluginRegistryService(input.db);
   const plugins = await pluginRegistry.list({ sandboxProviderDriverKey: input.driverKey });
   for (const plugin of plugins) {
+    if (plugin.status === "uninstalled") continue;
     const driver = plugin.manifestJson.environmentDrivers?.find(
       (candidate) => candidate.driverKey === input.driverKey && candidate.kind === "sandbox_provider",
     ) as PluginEnvironmentDriverDeclaration | undefined;
@@ -471,8 +475,17 @@ export async function resolvePluginSandboxProviderDriverById(input: {
   driverKey: string;
 }): Promise<{ plugin: Awaited<ReturnType<ReturnType<typeof pluginRegistryService>["getById"]>>; driver: PluginEnvironmentDriverDeclaration } | null> {
   const pluginRegistry = pluginRegistryService(input.db);
-  const plugin = await pluginRegistry.getById(input.pluginId);
+  let plugin = await pluginRegistry.getById(input.pluginId);
   if (!plugin) return null;
+  if (plugin.status === "uninstalled") {
+    const alias = Object.values(RETIRED_BUNDLED_PLUGIN_ALIASES).find(
+      (entry) => entry.retiredPluginKey === plugin!.pluginKey && entry.driverKey === input.driverKey,
+    );
+    if (!alias) return null;
+    const replacement = await pluginRegistry.getByKey(alias.replacementPluginKey);
+    if (!replacement || replacement.status === "uninstalled") return null;
+    plugin = replacement;
+  }
   const driver = plugin.manifestJson.environmentDrivers?.find(
     (candidate) => candidate.driverKey === input.driverKey && candidate.kind === "sandbox_provider",
   ) as PluginEnvironmentDriverDeclaration | undefined;
@@ -556,6 +569,9 @@ export async function listReadyPluginEnvironmentDrivers(input: {
           templateConfigBinding: driver.templateConfigBinding,
           supportsTemplateDelete: driver.supportsTemplateDelete,
           supportsLoginPty: driver.kind === "environment_driver" ? pluginSupportsLoginPty(driver, [...workerMethods]) : sandboxProviderSupportsLoginPty(driver),
+          supportsTasks: driver.kind === "environment_driver"
+            ? driver.supportsTasks === true && TASK_WORKER_METHODS.every((method) => workerMethods.has(method))
+            : false,
           ...(driver.supportsAgentlessLogin ? { supportsAgentlessLogin: true } : {}),
           ...(plugin.manifestJson.loginDriverPreference ? { loginDriverPreference: plugin.manifestJson.loginDriverPreference } : {}),
           ...supportedAdapterFields(plugin.pluginKey, driver, [...workerMethods]),

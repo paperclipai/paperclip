@@ -42,9 +42,9 @@ vi.mock("@/hooks/useWorkspaceIsolationControls", () => ({
   useWorkspaceIsolationControls: () => ({ visible: false }),
 }));
 
-vi.mock("@/hooks/useCloudHarnessPolicy", async () => {
+vi.mock("@/hooks/useHarnessPolicy", async () => {
   const { unrestrictedCloudHarnessPolicy } = await import("@/lib/cloud-harness-policy");
-  return { useCloudHarnessPolicy: () => unrestrictedCloudHarnessPolicy };
+  return { useHarnessPolicy: () => unrestrictedCloudHarnessPolicy };
 });
 
 vi.mock("@/hooks/useProjectOrder", () => ({
@@ -156,7 +156,6 @@ beforeEach(() => {
   mockPanelVisible = true;
   vi.clearAllMocks();
   vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
-    enableClassicTaskInterface: false,
     enableManagedSandboxOnly: true,
   } as Awaited<ReturnType<typeof instanceSettingsApi.getExperimental>>);
   vi.mocked(authApi.getSession).mockResolvedValue(null);

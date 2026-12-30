@@ -225,6 +225,22 @@ describe("AgentConversationsSidebar preload gating", () => {
     );
   });
 
+  it("does not load agents that the chat list already reports as terminated", async () => {
+    const activeAgent = makeAgent({ id: "agent-1", name: "Codie", urlKey: "codie", status: "active" });
+    const unlistedAgent = makeAgent({ id: "agent-4", name: "Dot 4", urlKey: "dot-4", status: "active" });
+    state.agents = [activeAgent];
+    state.chats = [
+      { ...makeChat("issue-3", "ISS-3", "agent-3"), conversationAgentStatus: "terminated" },
+      { ...makeChat("issue-4", "ISS-4", "agent-4"), conversationAgentStatus: "active" },
+    ];
+    state.getAgent.mockResolvedValue(unlistedAgent);
+
+    await renderSidebar();
+    await vi.waitFor(() => expect(state.getAgent).toHaveBeenCalled());
+
+    expect(state.getAgent.mock.calls.map(([id]) => id)).toEqual(["agent-4"]);
+  });
+
   it("excludes terminated agents from orderedAgents and chat preloads even when they have chat history or match the active route", async () => {
     const activeAgent = makeAgent({ id: "agent-1", name: "Codie", urlKey: "codie", status: "active" });
     const terminatedRosterAgent = makeAgent({ id: "agent-2", name: "Dot 2", urlKey: "dot-2", status: "terminated" });

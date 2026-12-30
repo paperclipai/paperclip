@@ -16,8 +16,8 @@ import { environmentsApi } from "@/api/environments";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { useCompany } from "@/context/CompanyContext";
 import { useAgentAppearanceDraft } from "@/hooks/useAgentAppearanceDraft";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
+import { useDeploymentHealth } from "@/hooks/useDeploymentHealth";
 import {
   resolveAdapterTestEnvironmentId,
   resolveLocalDefaultEnvironmentId,
@@ -100,6 +100,7 @@ export function AgentBasicsDialog({
   setupAgentId,
   initialStep,
   onInvite,
+  onHireAwsAgentCore,
 }: {
   open: boolean;
   onClose: () => void;
@@ -110,6 +111,11 @@ export function AgentBasicsDialog({
   setupAgentId?: string;
   initialStep?: AgentBasicsStep;
   onInvite?: () => void;
+  onHireAwsAgentCore?: (draft: {
+    setupAgentId?: string;
+    name: string;
+    appearance?: Agent["appearance"];
+  }) => void;
 }) {
   const id = useId();
   const { selectedCompanyId: companyId } = useCompany();
@@ -133,8 +139,9 @@ export function AgentBasicsDialog({
   const [advancedBinding, setAdvancedBinding] = useState<AiConnectionBinding | undefined>();
   const [retryingLoginComputer, setRetryingLoginComputer] = useState(false);
 
-  const cloud = Boolean(useCloudInstance());
-  const harnessPolicy = useCloudHarnessPolicy();
+  const health = useDeploymentHealth();
+  const managedRuntime = health?.features?.managedRuntime === true;
+  const harnessPolicy = useHarnessPolicy();
   const experimental = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: instanceSettingsApi.getExperimental,
@@ -184,7 +191,7 @@ export function AgentBasicsDialog({
             harnessPolicy,
             nativeRunnerEnabled: true,
           }) &&
-          (!cloud || adapter.type !== "cursor_cloud" || adapter.supportedRunners?.includes("paperclip")) &&
+          (!managedRuntime || adapter.type !== "cursor_cloud" || adapter.supportedRunners?.includes("paperclip")) &&
           !["process", "http"].includes(adapter.type) &&
           !getAdapterDisplay(adapter.type).comingSoon,
       ),
@@ -192,7 +199,7 @@ export function AgentBasicsDialog({
       ...(antigravityAvailable ? [{ ...nativeRunner!, type: "antigravity_runtime" }] : []),
       ...(kimiAvailable ? [{ ...nativeRunner!, type: "kimi_runtime" }] : []),
     ],
-    [adapters, antigravityAvailable, cloud, copilotAvailable, harnessPolicy, kimiAvailable, nativeRunner],
+    [adapters, antigravityAvailable, managedRuntime, copilotAvailable, harnessPolicy, kimiAvailable, nativeRunner],
   );
   const baseChoiceTypes = useMemo(() => choices.map((adapter) => adapter.type), [choices]);
   const managedHarnesses = useManagedAiHarnessChoices({
@@ -204,7 +211,12 @@ export function AgentBasicsDialog({
     () => managedHarnesses.find((item) => item.choiceId === adapterType) ?? null,
     [adapterType, managedHarnesses],
   );
-  const validAdapter = Boolean(selectedManagedHarness) || choices.some((adapter) => adapter.type === adapterType);
+  const awsAgentcoreChoiceAvailable =
+    Boolean(onHireAwsAgentCore) && experimental.data?.enableAwsAgentcore === true;
+  const validAdapter =
+    Boolean(selectedManagedHarness) ||
+    (awsAgentcoreChoiceAvailable && adapterType === "aws_agentcore") ||
+    choices.some((adapter) => adapter.type === adapterType);
   const availableCoreAdapterTypes = useMemo(
     () => new Set(choices.map((c) => c.type).filter(isCoreProviderAdapter)),
     [choices],
@@ -399,7 +411,7 @@ export function AgentBasicsDialog({
 
     const { nextAdapter, nextProvider, nextRunner, adapterConfig } = resolveWireAdapterSelection(
       targetAdapter,
-      cloud,
+      managedRuntime,
     );
     const pendingAntigravity = nextProvider === "antigravity" && !antigravityQualified;
     const { setupAdapterChoice: _previousChoice, ...metadata } = agent.metadata ?? {};
@@ -513,6 +525,15 @@ export function AgentBasicsDialog({
         return;
       }
 
+      if (awsAgentcoreChoiceAvailable && adapterType === "aws_agentcore" && onHireAwsAgentCore) {
+        onHireAwsAgentCore({
+          setupAgentId: agent.id,
+          name: name.trim() || agent.name,
+          appearance: agent.appearance ?? appearanceDraft.appearance,
+        });
+        return;
+      }
+
       if (selectedManagedHarness) {
         const hiredAgent = await hireManagedAiHarnessAgent({
           companyId,
@@ -556,7 +577,7 @@ export function AgentBasicsDialog({
       } else if (onContinue) {
         const { nextAdapter, nextProvider, nextRunner } = resolveWireAdapterSelection(
           adapterType,
-          cloud,
+          managedRuntime,
         );
         onContinue({
           name: agent.name,
@@ -846,7 +867,7 @@ export function AgentBasicsDialog({
                   <div
                     className={cn(
                       "grid grid-cols-2 gap-3",
-                      managedHarnesses.length + choices.length !== 4 && "sm:grid-cols-3",
+                      managedHarnesses.length + choices.length + (awsAgentcoreChoiceAvailable ? 1 : 0) !== 4 && "sm:grid-cols-3",
                     )}
                   >
                     <ManagedAiHarnessTiles
@@ -890,6 +911,34 @@ export function AgentBasicsDialog({
                         </label>
                       );
                     })}
+                    {awsAgentcoreChoiceAvailable && (
+                      <label key="aws_agentcore" className="relative cursor-pointer">
+                        <input
+                          type="radio"
+                          disabled={saving}
+                          name="new-agent-adapter"
+                          value="aws_agentcore"
+                          checked={adapterType === "aws_agentcore"}
+                          onChange={() => setAdapterType("aws_agentcore")}
+                          className="peer sr-only"
+                        />
+                        <span
+                          className={cn(
+                            "flex h-full flex-col items-center gap-2 rounded-lg border px-3 py-4 text-center peer-focus-visible:ring-2 peer-focus-visible:ring-ring hover:bg-accent/40",
+                            adapterType === "aws_agentcore"
+                              ? "border-foreground/40 bg-accent"
+                              : "border-border bg-card",
+                          )}
+                        >
+                          <AdapterMark type="aws_agentcore" />
+                          <span className="text-sm font-medium">AWS AgentCore</span>
+                          <span className="text-xs text-muted-foreground">Deployed runtime</span>
+                          {adapterType === "aws_agentcore" && (
+                            <Check className="absolute right-2 top-2 size-3.5" />
+                          )}
+                        </span>
+                      </label>
+                    )}
                   </div>
                 </fieldset>
               )}
@@ -925,7 +974,7 @@ export function AgentBasicsDialog({
                     ? "Choose adapter"
                     : selectedManagedHarness
                       ? "Create agent"
-                      : isCoreProviderAdapter(adapterType)
+                      : isCoreProviderAdapter(adapterType) || adapterType === "aws_agentcore"
                         ? "Next"
                         : "Configure agent"}
                 <ArrowRight className="size-4" />

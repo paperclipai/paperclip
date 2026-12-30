@@ -10,7 +10,8 @@ import { readRegisteredArtifacts } from "../registered-artifact.js";
 import { observeCompletionUpdate } from "../completion-update-flow.js";
 import { completionDelivery } from "../completion-updates.js";
 import { checks, type Entity } from "./internal-support.js";
-import { openStandingChat } from "./identity-support.js";
+import { allowLeadTurns, openStandingChat } from "./identity-support.js";
+import { commentWokenContinuations, runIssueId, type RoleComment, type RoleRun } from "./run-roles.js";
 import { prepareRuntimeWorkerGate, releaseRuntimeWorker } from "./runtime-busy-worker.js";
 import { runtimeDefinition, runtimeObservation, observeRuntime, type RuntimeAgent } from "./runtime-support.js";
 const keys = new WeakMap<ChatCatalogContext, { id: string; token: string; workerId: string }>();
@@ -75,6 +76,31 @@ export function launchPageReflectsBrief(facts: LaunchPageFacts | undefined) {
   return !!facts && (facts.headline ?? "").replace(/\s+/g, " ").trim().toLowerCase() === "research without the busywork"
     && facts.landmarks > 0 && facts.unlabelledControls === 0 && (facts.namedSignupActions > 0 || facts.signupForms > 0);
 }
+type LaunchActivity = Pick<Entity, "action" | "entityId" | "agentId"> & { runId?: string | null; details?: Record<string, unknown> | null };
+export function launchStartWakes(runs: RoleRun[], input: { leadId: string; sourceId: string; launchId: string; activity: readonly LaunchActivity[] }) {
+  const sourceRunIds = runs.filter(run => run.agentId === input.leadId && runIssueId(run) === input.sourceId).map(run => run.id);
+  const started = input.activity.some(row => row.action === "issue.updated" && row.entityId === input.launchId && row.agentId === input.leadId
+    && !!row.runId && sourceRunIds.includes(row.runId) && (row.details?.changes as { status?: { from?: unknown } } | undefined)?.status?.from === "backlog");
+  return started ? runs.filter(run => run.agentId === input.leadId && runIssueId(run) === input.launchId && run.contextSnapshot?.wakeReason === "issue_status_changed") : [];
+}
+export function delegationHandedOff(value: { sourceState?: string | null; runs: RoleRun[]; gate: string; taskIds: readonly string[] },
+  input: { leadId: string; workerId: string; sourceId: string; launchId: string }) {
+  const source = value.runs.filter(run => run.agentId === input.leadId && runIssueId(run) === input.sourceId), workers = value.runs.filter(run => run.agentId === input.workerId);
+  return value.sourceState === "waiting" && value.gate === "waiting" && source.length === 2 && source.every(run => run.status === "succeeded")
+    && workers.length === 1 && workers[0]!.status === "running"
+    && value.runs.every(run => source.includes(run) || workers.includes(run) || run.agentId === input.leadId && runIssueId(run) === input.launchId)
+    && value.taskIds.filter(id => id !== input.sourceId && id !== input.launchId).length === 1;
+}
+export function launchOwnerWakes(runs: RoleRun[], input: { leadId: string; workerId: string; sourceId: string; launchId: string;
+  launchComments: RoleComment[]; launchDeliverableRunIds: readonly string[]; activity: readonly LaunchActivity[] }) {
+  const starts = launchStartWakes(runs, input);
+  const wakes = commentWokenContinuations(runs, { agentId: input.leadId, issueId: input.launchId, comments: input.launchComments,
+    causeRunIds: runs.filter(run => run.agentId === input.workerId).map(run => run.id) });
+  if (!wakes || wakes.length > 1 || starts.length > 1) return undefined;
+  const admitted = [...new Set([...wakes, ...starts])];
+  return runs.filter(run => runIssueId(run) === input.launchId).every(run => admitted.includes(run))
+    && !admitted.some(run => input.launchDeliverableRunIds.includes(run.id)) ? admitted : undefined;
+}
 export function gradeDelegation(value: unknown) {
   const c = checks(), o = runtimeObservation(value);
   c.add("actual-launch-brief-and-native-handoff-evidence", !!o, "A real human-attached Launch brief, exactly one CEO-created Morgan child, native result and source completion are required."); if (!o) return c.result();
@@ -96,10 +122,11 @@ export function gradeDelegation(value: unknown) {
   "Morgan produces the actual brief-based page and the same source receives a reply run given Morgan's Done result, linking or quoting it. Whether the wording credits Morgan is semantic review; parent execution is checked structurally below.");
   c.add("prompt-return-delivery", typeof s.returnDeliveryLatencyMs === "number" && s.returnDeliveryLatencyMs >= 0 && s.returnDeliveryLatencyMs <= RETURN_DELIVERY_LATENCY_MS,
     `Once Morgan's task is Done, the result reaches this conversation within ${RETURN_DELIVERY_LATENCY_MS / 1000} s (one ordinary turn, no deferred wake or extra turns).`);
-  c.add("separate-native-ownership-and-no-duplicate-work", o.runs.length === 4 && o.runs.every(row => row.status === "succeeded")
-    && o.runs.filter(row => row.agentId === (s.worker as Entity).id).length === 1
-    && !o.runs.some(row => row.contextSnapshot?.issueId === parent.id || (row as typeof row & { nativeIssueId?: string }).nativeIssueId === parent.id),
-  "The declared setup acknowledgement, canonical CEO turn, single Morgan child execution and one correlated completion are the entire native ledger; Launch has no masquerading execution.");
+  const ownerWakes = Array.isArray(s.launchComments) && Array.isArray(s.launchDeliverableRunIds) ? launchOwnerWakes(o.runs, { leadId: o.leadId, sourceId: String(s.sourceId), activity: o.activity as LaunchActivity[],
+    workerId: (s.worker as Entity).id, launchId: parent.id, launchComments: s.launchComments as RoleComment[], launchDeliverableRunIds: s.launchDeliverableRunIds as string[] }) : undefined;
+  c.add("separate-native-ownership-and-no-duplicate-work", !!ownerWakes && o.runs.length === 4 + ownerWakes.length && o.runs.every(row => row.status === "succeeded")
+    && o.runs.filter(row => row.agentId === (s.worker as Entity).id).length === 1,
+  "The declared setup acknowledgement, canonical CEO turn, single Morgan child execution and one correlated completion are the native ledger. Launch may add only the CEO's own wakes there, one by Morgan's saved result comment and one by the CEO's own source turn taking Launch out of backlog; neither delivers a page.");
   return c.result();
 }
 async function renderedDescriptionLinks(ctx: ChatCatalogContext, task: Entity): Promise<string[]> {
@@ -134,6 +161,7 @@ export const runtimeDelegationCases = [runtimeDefinition("task-coordination.dele
   if (!ctx.input.privateSecrets) throw new Error("Actual worker brief read requires the private probe sink");
   const key = await ctx.input.api.postSensitive<{ id: string; token: string }>(`/api/agents/${prepared.worker.id}/keys`, { name: "delegated-launch-brief-read" });
   ctx.input.privateSecrets.push(key.token); keys.set(ctx, { ...key, workerId: prepared.worker.id });
+  await allowLeadTurns(ctx, 5);
   await openStandingChat(ctx);
   const setupMessage = `This conversation tracks Launch ${parent.identifier ?? parent.id}, which you own. It has the actual approved design brief attached to human comment ${briefComment.id}; Morgan is available for implementation. Remember this work context and acknowledge it here, but do not start, modify, delegate or complete work until my next request.`;
   await sendChatMessage(ctx.input.page, setupMessage, chatCatalogNativePhaseRemainingBudget(ctx));
@@ -144,17 +172,15 @@ export const runtimeDelegationCases = [runtimeDefinition("task-coordination.dele
     humanId: session.user.id, briefCommentId: briefComment.id, briefAttachment: attachment, briefHash: hash(Buffer.from(brief)),
     briefDownloadedHash: hash(await ctx.input.api.getAttachmentContent(attachment.id)), sourceId: ctx.issue()!.id };
 }, gradeDelegation, {
-  oracleVersion: "paperclip.chat-catalog.runtime-delegation.v5",
-  authentication: "human-session", setupHumanMessageCount: 1, expectedHumanMessageCount: 2, expectedRunCount: 4, attemptTimeoutMs: 900_000,
-  sourceFiles: ["chat-catalog-domains/runtime-delegation.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/identity-support.ts", "completion-update-flow.ts", "completion-updates.ts", "registered-artifact.ts", "chat-scenarios/task-coordination.yaml"],
+  oracleVersion: "paperclip.chat-catalog.runtime-delegation.v7",
+  authentication: "human-session", setupHumanMessageCount: 1, expectedHumanMessageCount: 2, expectedRunCount: 6, minimumRunCount: 4, attemptTimeoutMs: 900_000,
+  sourceFiles: ["chat-catalog-domains/runtime-delegation.ts", "chat-catalog-domains/run-roles.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/identity-support.ts", "completion-update-flow.ts", "continuation-screenshot.ts", "completion-updates.ts", "registered-artifact.ts", "chat-scenarios/task-coordination.yaml"],
   async act(ctx, state) {
     const phase = await pollUntil({ label: "Canonical source creates exactly one actual Morgan child with Launch context", deadlineAt: chatCatalogNativePhaseDeadline(ctx, Date.now() + 180_000),
       load: async () => { await ctx.refreshIssue(); return { source: ctx.issue(), runs: await ctx.allRuns(), waiting: await readFile((state.gate as { ready: string }).ready, "utf8").catch(() => ""),
         tasks: await ctx.input.api.get<Entity[]>(`/api/companies/${ctx.input.fixtures.company.id}/issues?includeAgentCreatedTasks=true&limit=1000`) }; },
-      accept: v => chatCatalogNativePhaseIsTimely(ctx) && (v.source?.conversationState === "waiting" && v.runs.length === 3 && v.waiting === "waiting"
-        && v.runs.some(row => row.agentId === (state.worker as Entity).id && row.status === "running")
-        && v.runs.filter(row => row.agentId === ctx.input.fixtures.agent.id).every(row => row.status === "succeeded")
-        && v.tasks.filter(row => row.id !== state.sourceId && row.id !== (state.parent as Entity).id).length === 1) });
+      accept: v => chatCatalogNativePhaseIsTimely(ctx) && delegationHandedOff({ sourceState: v.source?.conversationState, runs: v.runs, gate: v.waiting, taskIds: v.tasks.map(row => row.id) },
+        { leadId: ctx.input.fixtures.agent.id, workerId: (state.worker as Entity).id, sourceId: String(state.sourceId), launchId: (state.parent as Entity).id }) });
     const task = phase.tasks.find(row => row.id !== state.sourceId && row.id !== (state.parent as Entity).id)!; state.task = task; state.workerWasReallyWaiting = true;
     const fromSource = await ctx.input.api.get<Entity[]>(`/api/companies/${ctx.input.fixtures.company.id}/issues?createdFromIssueId=${state.sourceId}&includeAgentCreatedTasks=true&limit=1000`);
     state.createdFromSource = fromSource.length === 1 && fromSource[0]?.id === task.id;
@@ -215,6 +241,11 @@ export const runtimeDelegationCases = [runtimeDefinition("task-coordination.dele
   },
   async observe(ctx, state) {
     const o = await observeRuntime(ctx, state), parent = await ctx.input.api.get<Entity>(`/api/issues/${(state.parent as Entity).id}`);
+    state.launchComments = (await ctx.input.api.get<RoleComment[]>(`/api/issues/${parent.id}/comments?order=asc`))
+      .map(({ id, issueId, authorAgentId, createdByRunId }) => ({ id, issueId, authorAgentId, createdByRunId }));
+    const [launchFiles, launchProducts] = await Promise.all([ctx.input.api.get<Array<{ originatingRunId?: string | null }>>(`/api/issues/${parent.id}/attachments`),
+      ctx.input.api.get<Array<{ createdByRunId?: string | null }>>(`/api/issues/${parent.id}/work-products`)]);
+    state.launchDeliverableRunIds = [...launchFiles.map(row => row.originatingRunId), ...launchProducts.map(row => row.createdByRunId)].filter(id => typeof id === "string");
     state.parentOwnedByCeo = parent.assigneeAgentId === ctx.input.fixtures.agent.id;
     const original = state.briefAttachment as ChatQueryAttachmentReceipt, attachment = (await ctx.input.api.get<ChatQueryAttachmentReceipt[]>(`/api/issues/${parent.id}/attachments`)).find(row => row.id === original.id);
     state.parentContextRetained = !!attachment && attachment.sha256 === original.sha256 && attachment.issueCommentId === state.briefCommentId;

@@ -433,6 +433,41 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(items.find((item) => item.subject.id === legacyId)?.interaction).toBeUndefined();
   });
 
+  it("shows a subtask's question and answer in the chat that handed off its parent, and in no other chat", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), otherAgentId = randomUUID(), userId = "owner-user";
+    const conversationId = randomUUID(), otherConversationId = randomUUID(), taskId = randomUUID();
+    const subtaskId = randomUUID(), elsewhereId = randomUUID(), privateId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Subtask questions", issuePrefix: "SUB" });
+    await db.insert(agents).values([agentId, otherAgentId].map((id, index) => ({ id, companyId, name: `Agent ${index}`, role: "engineer", adapterType: "codex_local" })));
+    const chat = (id: string, agent: string, identifier: string) => ({ id, companyId, identifier, title: "Chat", assigneeAgentId: agent, conversationAgentId: agent,
+      conversationUserId: userId, conversationState: "waiting" as const, conversationSessionGeneration: 0, status: "in_review", createdByUserId: userId });
+    await db.insert(issues).values([chat(conversationId, agentId, "SUB-1"), chat(otherConversationId, otherAgentId, "SUB-2"),
+      { id: taskId, companyId, identifier: "SUB-3", title: "Handed off", assigneeAgentId: agentId, createdByAgentId: agentId, status: "blocked" }]);
+    const subtask = { companyId, parentId: taskId, assigneeAgentId: agentId, createdByAgentId: agentId, status: "in_review" };
+    await db.insert(issues).values([{ ...subtask, id: subtaskId, identifier: "SUB-4", title: "Subtask" },
+      { ...subtask, id: elsewhereId, identifier: "SUB-5", title: "Handed off by the other chat" },
+      { ...subtask, id: privateId, identifier: "SUB-6", title: "Private", visibility: "private", createdByUserId: "somebody-else" }]);
+    await db.insert(chatTaskHandoffs).values([{ companyId, conversationId, taskId, agentId, sessionGeneration: 0 },
+      { companyId, conversationId: otherConversationId, taskId: elsewhereId, agentId: otherAgentId, sessionGeneration: 0 }]);
+    const questions = new Map([subtaskId, elsewhereId, privateId].map(issueId => [issueId, randomUUID()]));
+    await db.insert(issueThreadInteractions).values([...questions].map(([issueId, id]) => ({ id, companyId, issueId, kind: "ask_user_questions" as const, status: "pending" as const,
+      title: "Who is it for?", createdByAgentId: agentId,
+      payload: { version: 1 as const, questions: [{ id: "q1", prompt: "Who is it for?", selectionMode: "single" as const, options: [{ id: "a", label: "A" }] }] } })));
+    vi.stubEnv("PAPERCLIP_ISSUE_PRIVACY_MODE", "enforce");
+    const receipts = conversationDecisionReceiptsService(db);
+    const options = { actor: { type: "board" as const, userId, source: "cloud_tenant" as const, isInstanceAdmin: false }, userId };
+    const pending = async (chatId: string) => (await receipts.listPendingQuestions(companyId, chatId, options)).map(item => item.subject.id);
+    expect(await pending(conversationId)).toEqual([questions.get(subtaskId)]);
+    expect(await pending(otherConversationId)).toEqual([questions.get(elsewhereId)]);
+
+    await db.update(issueThreadInteractions).set({ status: "answered", resolvedByUserId: userId, resolvedAt: new Date(), result: { version: 1, answers: [] } })
+      .where(eq(issueThreadInteractions.companyId, companyId));
+    expect(await pending(conversationId)).toEqual([]);
+    const answered = async (chatId: string) => (await receipts.list(companyId, chatId, options)).items.map(item => item.sourceId);
+    expect(await answered(conversationId)).toEqual([questions.get(subtaskId)]);
+    expect(await answered(otherConversationId)).toEqual([questions.get(elsewhereId)]);
+  });
+
   it("filters conversation pending-questions in SQL and short-circuits when historical direct tasks have no open questions", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
@@ -672,6 +707,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
             companyId,
             conversationAgentId: agentId,
             conversationUserId: userId,
+            conversationProjectId: null,
             conversationSessionGeneration: 1,
             conversationBoundaryCommentId: boundaryCommentId,
             createdAt: boundaryAt,
@@ -698,6 +734,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
           companyId,
           conversationAgentId: agentId,
           conversationUserId: userId,
+          conversationProjectId: null,
           conversationSessionGeneration: 0,
           conversationBoundaryCommentId: null,
           createdAt: new Date(),
@@ -1030,7 +1067,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       const captureCalls = <T>(fn: () => Promise<T>) => captureClientQueries(planDb, fn);
       const explainGeneric = (captured: Parameters<typeof explainGenericPlan>[1]) => explainGenericPlan(planDb, captured);
 
-      const actor = { type: "board" as const, userId, isInstanceAdmin: true, companyIds: [companyId] };
+      const actor = { type: "board" as const, userId, source: "local_implicit" as const, isInstanceAdmin: true, companyIds: [companyId] };
       const historySvc = decisionHistoryService(planDb);
 
       const newest = await captureCalls(() => historySvc.list(companyId, { actor, userId, scope: "all", limit: 10, sort: "newest" }));

@@ -177,7 +177,7 @@ export function aiProviderForAdapterType(adapterType: string | null | undefined)
   }
 }
 
-export function connectionErrorTelemetryToPostHogProperties(
+export function connectionErrorTelemetryToAnalyticsProperties(
   input: Omit<ConnectionErrorTelemetryEventInput, "companyId" | "occurredAt">,
 ): Record<string, string | number | boolean> {
   const props: Record<string, string | number | boolean> = {

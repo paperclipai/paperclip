@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { deflateRawSync } from "node:zlib";
-import { gradeQueuedFollowup, historyReadRevisions, keyboardMoveQueuedMessageUp, promptCarriesComment, queuedFollowUpBrief, readCurrentRevision, resultCitedCommentIds, zipEntryTexts } from "./runtime-queue.js";
+import { gradeQueuedFollowup, handoffDelivery, historyReadRevisions, keyboardMoveQueuedMessageUp, promptCarriesComment, queuedFollowUpBrief, readCurrentRevision, resultCitedCommentIds, zipEntryTexts } from "./runtime-queue.js";
 /** A minimal zip with one deflated and one stored entry, laid out as zip tools write it. */
 function zip(entries: Array<{ name: string; text: string; deflate: boolean }>) {
   const locals: Buffer[] = [], centrals: Buffer[] = []; let offset = 0;
@@ -172,4 +172,47 @@ it("reports a gesture whose drag never starts instead of pressing keys blind", a
   const fake = asyncDragPage();
   const handle = { ...(fake.handle as object), getAttribute: async () => null };
   await expect(keyboardMoveQueuedMessageUp(fake.page, handle as never, 200, 5)).rejects.toThrow(/drag started: false/);
+});
+
+// Cohort 18: the product now hands the chat lead's message to the running turn (chat handoff steering), so it never waits.
+function steered() {
+  const o = valid(); o.runs.pop();
+  Object.assign(o.state, { deliveryBranch: "steered", sourceId: "chat", workerRunId: "prior", deliveryNativeInputBound: false, consumingRunCount: 0, acknowledgedByRunId: "prior",
+    steeringAcknowledgement: { status: "acknowledged", turnId: "turn", queueId: "queue" },
+    requirementComments: [{ id: "contact", issueId: "website", body: "Add a contact section", authorAgentId: "ceo", authorUserId: null, createdByRunId: "controller" }] });
+  o.state.queuedAtReply = { issueId: "website", state: "empty", entries: [] } as never;
+  return o as typeof o & { state: Record<string, any> };
+}
+it("accepts a requirement the running turn acknowledged and applied itself", () => expect(gradeQueuedFollowup(steered()).passed).toBe(true));
+it.each([
+  ["was never acknowledged", (o: ReturnType<typeof steered>) => { o.state.steeringAcknowledgement = undefined; }],
+  ["was acknowledged without a turn", (o: ReturnType<typeof steered>) => { o.state.steeringAcknowledgement = { status: "acknowledged" }; }],
+  ["was only requested", (o: ReturnType<typeof steered>) => { o.state.steeringAcknowledgement.status = "requested"; }],
+  ["was acknowledged by another run", (o: ReturnType<typeof steered>) => { o.state.acknowledgedByRunId = "other"; }],
+  ["still waits in the queue as well", (o: ReturnType<typeof steered>) => { o.state.queuedAtReply = valid().state.queuedAtReply; }],
+  ["was saved twice", (o: ReturnType<typeof steered>) => { o.state.requirementComments.push({ ...o.state.requirementComments[0], id: "again" }); }],
+  ["was saved on another task", (o: ReturnType<typeof steered>) => { o.state.requirementComments[0].issueId = "other"; }],
+  ["was not written by the controller turn", (o: ReturnType<typeof steered>) => { o.state.requirementComments[0].createdByRunId = "other"; }],
+  ["was replayed by a successor", (o: ReturnType<typeof steered>) => { o.state.consumingRunCount = 1; o.runs.push({ id: "successor", agentId: "morgan", status: "succeeded" }); }],
+  ["was dropped from the result", (o: ReturnType<typeof steered>) => { o.state.contactResultRevision = false; }],
+  ["replaced the brief", (o: ReturnType<typeof steered>) => { o.state.initialBriefRevisionRetained = false; }],
+])("rejects a handed-over requirement that %s", (_label, mutate) => { const o = steered(); mutate(o); expect(gradeQueuedFollowup(o).passed).toBe(false); });
+it("decides the delivery only when exactly one of the queue and the acknowledgement holds the message", () => {
+  const queue = (ids: string[]) => ({ entries: ids.map(id => ({ comment: { id } })) }) as never, acknowledgement = { status: "acknowledged", turnId: "turn" };
+  expect(handoffDelivery({ queue: queue(["contact"]) }, "contact")).toBe("queued");
+  expect(handoffDelivery({ queue: queue([]), acknowledgement }, "contact")).toBe("steered");
+  expect(handoffDelivery({ queue: queue(["contact"]), acknowledgement }, "contact")).toBeUndefined();
+  expect(handoffDelivery({ queue: queue([]) }, "contact")).toBeUndefined();
+  expect(handoffDelivery({ queue: queue([]), acknowledgement: { status: "requested", turnId: "turn" } }, "contact")).toBeUndefined();
+});
+it("does not count the product's report of the finished task as another turn", () => {
+  const o = valid(); Object.assign(o.state, { sourceId: "chat" });
+  o.runs = [...o.runs.map(run => ({ ...run, contextSnapshot: { issueId: run.agentId === "ceo" ? "chat" : "website" } })), { id: "report", agentId: "ceo", status: "succeeded",
+    contextSnapshot: { issueId: "chat", wakeReason: "chat_task_completed", wakeSource: "automation", chatCompletionDeliveryIds: ["delivery"], chatCompletionUpdates: [{ id: "website" }] } }] as unknown as typeof o.runs;
+  expect(gradeQueuedFollowup(o).passed).toBe(true);
+  o.runs.push({ id: "again", agentId: "morgan", status: "succeeded" }); expect(gradeQueuedFollowup(o).passed).toBe(false);
+});
+it("tells the worker to apply direction it already has only when that direction was handed over, without naming the request", () => {
+  expect(queuedFollowUpBrief("m", "steered")).toContain("Apply any direction you already received"); expect(queuedFollowUpBrief("m", "steered")).not.toMatch(/contact/i);
+  expect(queuedFollowUpBrief("m")).toContain("queued by Paperclip intact"); expect(queuedFollowUpBrief("m")).not.toContain("already received");
 });

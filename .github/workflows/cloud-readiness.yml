@@ -8,6 +8,10 @@ on:
 
 permissions: {}
 
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+  GIT_HTTP_LOW_SPEED_TIME: "25"
+
 # Source verification stays independent of npm publication and image builds.
 concurrency:
   group: cloud-readiness-${{ github.sha }}

@@ -393,7 +393,7 @@ export function createChatCredentials(db: Db, options: ChatCredentialsOptions) {
           if (!currentEndpoint) throw notFound("Chat endpoint not found");
           const verification = changedFields.some(field => field === "signingSecret" || field === "webhookSecret")
             && !options.preservesWebhookVerification?.(endpoint, currentEndpoint.setup, credentials)
-            ? { webhookVerifiedAt: null } : {};
+            ? { webhookVerifiedAt: null, ...(endpoint.provider === "telegram" ? { webhookSecretSha256: null } : {}) } : {};
           await tx.update(chatEndpoints).set({
             // Fence old healthy state in the same transaction as the new refs.
             status: sql`case when ${chatEndpoints.status} = 'active' then 'verifying' else ${chatEndpoints.status} end`,
@@ -482,6 +482,20 @@ export function createChatCredentials(db: Db, options: ChatCredentialsOptions) {
         .update(toolConnections)
         .set({ credentialSecretRefs: [], updatedAt: new Date() })
         .where(eq(toolConnections.id, endpoint.connectionId));
+      if (endpoint.provider === "telegram") {
+        await tx
+          .update(chatEndpoints)
+          .set({
+            setup: sql`${chatEndpoints.setup} - 'webhookSecretSha256'`,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(chatEndpoints.id, endpoint.id),
+              eq(chatEndpoints.companyId, endpoint.companyId),
+            ),
+          );
+      }
       await credentialLease.assertOwned(tx);
     });
     const results = await Promise.allSettled(
