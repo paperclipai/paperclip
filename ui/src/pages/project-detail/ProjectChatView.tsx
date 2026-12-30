@@ -551,6 +551,22 @@ export function ProjectChatView({
   const pageMayMove = !pageAgentOpen || (!panelVisible && !location.hash);
   if (activeAgent && pageMayMove && pageAgentId !== activeAgent.id) setPageAgentId(activeAgent.id);
 
+  const laneUses = useRef(new Map<string, number>());
+  useEffect(() => {
+    if (activeAgent) laneUses.current.set(activeAgent.id, Date.now());
+  }, [activeAgent?.id]);
+  useEffect(() => {
+    if (openAgentIds.length <= OPEN_LANES || dockedValue !== recipientValue) return;
+    let closing: string | null = null;
+    for (const id of openAgentIds) {
+      if (id === activeAgent?.id || id === pageAgentId) continue;
+      const composer = composers.current.get(`agent:${id}`)?.current;
+      if (composer?.sending() || composer?.blockedReason()) continue;
+      if (closing === null || (laneUses.current.get(id) ?? 0) <= (laneUses.current.get(closing) ?? 0)) closing = id;
+    }
+    if (closing !== null) setOpenAgentIds((current) => current.filter((id) => id !== closing));
+  }, [openAgentIds, dockedValue, recipientValue, activeAgent?.id, pageAgentId]);
+
   const shownLaneIds = useProjectChatFeedValue(
     feed,
     useCallback((open: ProjectChatFeedLanes) => [...open.values()].flatMap((lane) => (lane.ready && lane.issueId ? [lane.issueId] : [])).join("\0"), []),

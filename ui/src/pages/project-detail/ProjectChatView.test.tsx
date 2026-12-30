@@ -107,6 +107,7 @@ const composer = {
   focus: vi.fn(() => true),
 };
 const laneMounts = vi.fn();
+const laneWindows = new Map<string, number>();
 const laneRows = new Map<string, { text: string; at: string }[]>();
 let latestTimeline: ProjectChatTimeline | null = null;
 const flushes = new Map<string, (sent: boolean) => void>();
@@ -145,7 +146,7 @@ function LaneStandIn({ issueId }: { issueId: string | null }) {
     return { key: text, ms: Date.parse(at), item: null, lane, node };
   }));
   useEffect(() => { laneMounts(lane); }, [lane]);
-  useLayoutEffect(() => feed.publish(lane, { ready: true, dock: true, rows }), [feed, lane, rows, issueId]);
+  useLayoutEffect(() => feed.publish(lane, { ready: true, dock: true, rows, windowStart: laneWindows.get(lane) ?? -Infinity }), [feed, lane, rows, issueId]);
   return <ComposerStandIn />;
 }
 
@@ -333,6 +334,7 @@ describe("ProjectChatView", () => {
     composer.addText.mockReset();
     laneMounts.mockReset();
     laneRows.clear();
+    laneWindows.clear();
     flushes.clear();
     mockPanelState.panelVisible = false;
     mockPanelState.setPanelVisible.mockReset();
@@ -671,6 +673,33 @@ describe("ProjectChatView", () => {
     expect(container.querySelector('[data-testid="task-chat-scroller"]')).toBe(scroller);
     expect(laneMounts).toHaveBeenCalledTimes(2);
     expect(pageOwner()).toEqual(["agent-mayer"]);
+  });
+
+  it("keeps older messages visible when an opened conversation has loaded only its newest part", async () => {
+    const own = lane("agent-mayer");
+    laneWindows.set("agent:agent-mayer", Date.parse(entry("", null, 5).createdAt));
+    laneRows.set("agent:agent-mayer", [{ text: "own-3", at: entry("", null, 3).createdAt }, { text: "own-5", at: entry("", null, 5).createdAt }]);
+    vi.mocked(projectsApi.listChatTimeline).mockResolvedValue({
+      lanes: [own], nextCursor: null,
+      entries: [entry("people-1", null, 1), entry("own-2", own.issueId, 2), entry("own-3", own.issueId, 3), entry("own-5", own.issueId, 5)],
+    });
+    renderProject(PROJECT_A);
+    await vi.waitFor(() => expect(laneMounts).toHaveBeenCalled());
+    await vi.waitFor(() => expect(feedRows()).toHaveLength(4));
+    order("people-1", "own-2", "own-3", "own-5");
+  });
+
+  it("closes the conversation that was used longest ago when more than six are open", async () => {
+    const roster = Array.from({ length: 9 }, (_, index) => ({ ...AGENTS[0]!, id: `agent-${index}`, urlKey: `mate-${index}`, name: `Mate ${index}` }) as Agent);
+    vi.mocked(agentsApi.list).mockResolvedValue(roster);
+    renderProject(PROJECT_A, null);
+    await vi.waitFor(() => expect(picker()).not.toBeNull());
+    for (const { name } of roster) await pick(name);
+    const open = () => Array.from(container.querySelectorAll("[data-project-chat-lane]")).map((node) => node.getAttribute("data-project-chat-lane"));
+    await vi.waitFor(() => expect(open().length).toBeLessThanOrEqual(6));
+    expect(open()).toContain("agent:agent-8");
+    expect(open()).toContain("agent:agent-7");
+    expect(open()).not.toContain("agent:agent-1");
   });
 
   it("keeps the recipient when the next composer still holds an unconfirmed message", async () => {

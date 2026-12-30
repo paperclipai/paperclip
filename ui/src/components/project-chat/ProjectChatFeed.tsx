@@ -73,24 +73,27 @@ export function ProjectChatFeed({ feed, revealed, mobile, coordinator, focusBloc
   const entries = timeline?.entries;
   const timelineStart = timeline?.windowStart ?? -Infinity;
 
-  const { rows, simple, windowStart } = useMemo(() => {
+  const { rows, simple } = useMemo(() => {
     const ready = [...lanes.values()].filter((lane) => lane.ready);
-    const shown = new Set(ready.flatMap((lane) => lane.issueId ?? []));
-    const start = Math.max(timelineStart, ...ready.map((lane) => lane.windowStart));
+    const laneStarts = new Map(ready.flatMap((lane) => (lane.issueId ? [[lane.issueId, lane.windowStart] as const] : [])));
     const others: { entry: ProjectChatTimelineEntry; row: ProjectChatFeedRow }[] = [];
     for (const entry of entries ?? []) {
-      if (entry.laneId !== null && shown.has(entry.laneId)) continue;
+      const ms = Date.parse(entry.createdAt);
+      const laneStart = entry.laneId === null ? undefined : laneStarts.get(entry.laneId);
+      if (laneStart !== undefined && ms >= laneStart) continue;
       let node = entryNodes.current.get(entry.id);
       if (!node) {
         node = createProjectChatFeedNode(null, entry.id);
         entryNodes.current.set(entry.id, node);
       }
-      others.push({ entry, row: { key: entry.id, ms: Date.parse(entry.createdAt), item: null, lane: entry.laneId, node, className: ANALYTICS_MASK_CLASS } });
+      others.push({ entry, row: { key: entry.id, ms, item: null, lane: entry.laneId, node, className: ANALYTICS_MASK_CLASS } });
     }
     return {
       simple: others,
-      windowStart: start,
-      rows: orderProjectChatRows([...ready.flatMap((lane) => lane.rows), ...others.map(({ row }) => row)], start),
+      rows: orderProjectChatRows([
+        ...ready.flatMap((lane) => lane.rows.filter((row) => row.ms >= lane.windowStart)),
+        ...others.map(({ row }) => row),
+      ], timelineStart),
     };
   }, [lanes, entries, timelineStart]);
   useLayoutEffect(() => {
@@ -105,8 +108,8 @@ export function ProjectChatFeed({ feed, revealed, mobile, coordinator, focusBloc
     loading: Boolean(timeline?.loadingOlder) || [...lanes.values()].some((lane) => lane.ready && lane.loadingOlder),
     error: timeline?.olderError || olderLanes.some((lane) => lane.olderError),
     load: () => Promise.all([
-      timeline?.hasOlder && timeline.windowStart >= windowStart ? timeline.loadOlder() : undefined,
-      ...olderLanes.filter((lane) => lane.windowStart >= windowStart).map((lane) => lane.loadOlder()),
+      timeline?.hasOlder ? timeline.loadOlder() : undefined,
+      ...olderLanes.filter((lane) => lane.windowStart >= timelineStart).map((lane) => lane.loadOlder()),
     ]),
   };
   const empty = revealed && rows.length === 0 && !history.hasMore && !notice && !tails.some((tail) => tail.childElementCount > 0);
