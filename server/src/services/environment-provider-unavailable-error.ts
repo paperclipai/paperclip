@@ -1,4 +1,4 @@
-import { isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentAcquireErrorDiagnostic, readEnvironmentAcquisitionDiagnostic } from "@paperclipai/plugin-sdk";
+import { isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentAcquireErrorDiagnostic, readEnvironmentAcquisitionDiagnostic, readWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import type { ProviderFailure } from "@paperclipai/shared";
 import { getEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
 
@@ -55,7 +55,7 @@ export function readTransientEnvironmentProviderFailure(error: unknown): Transie
 
 /**
  * A sandbox creation that a request started directly (an interactive setup or
- * a login sandbox), refused by the provider with a transient status. Only the
+ * a login sandbox), refused by the provider with a transient status or for lack of capacity. Only the
  * worker's validated RPC envelope on the error itself counts: a wrapper means
  * that Paperclip failed afterwards, for example while recording cleanup, and
  * must still be reported. Ownership of a provisional allocation stays with its
@@ -63,6 +63,9 @@ export function readTransientEnvironmentProviderFailure(error: unknown): Transie
  */
 export function readTransientSandboxCreationRefusal(error: unknown): { message: string } | null {
   if (!(error instanceof JsonRpcCallError)) return null;
+  if (readWorkspaceOperationFailureReason(error) === "capacity_unavailable") {
+    return { message: "The sandbox provider has no free capacity right now. Try again in a few minutes." };
+  }
   const acquisition = readEnvironmentAcquisitionDiagnostic(error);
   const envelope = readEnvironmentAcquireErrorDiagnostic(error);
   const timedOut = acquisition !== null && acquisition.elapsedMs >= acquisition.budgetMs;

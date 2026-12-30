@@ -27,9 +27,12 @@ export const RUNNER_REVISION_WAIT_RETRY_REASON = "runner_revision_wait";
 export const STORAGE_UNAVAILABLE_WAIT_RETRY_REASON = "storage_unavailable_wait";
 /** Waits for an agent computer that refused new workspaces while it updates. */
 export const RUNTIME_UPDATE_WAIT_RETRY_REASON = "runtime_update_wait";
+/** Waits for a runtime provider that had no free capacity for the run. */
+export const RUNTIME_CAPACITY_WAIT_RETRY_REASON = "runtime_capacity_wait";
 export const AGENT_DIRECTORY_BUSY_RETRY_REASON = "agent_directory_busy";
 export const PREPARATION_WAIT_RETRY_REASONS: ReadonlySet<string> = new Set([
   RUNNER_REVISION_WAIT_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON,
+  RUNTIME_CAPACITY_WAIT_RETRY_REASON,
 ]);
 export function isPreparationWaitRetryReason(reason: string | null | undefined): boolean {
   return typeof reason === "string" && PREPARATION_WAIT_RETRY_REASONS.has(reason);
