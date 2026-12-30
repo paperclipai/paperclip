@@ -1,7 +1,7 @@
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
 import type { ComposerSubmitKey } from "@/lib/composer-submit";
-import { isMacPlatform } from "@/lib/keyboardShortcuts";
+import { commandKeyLabel, isMacPlatform } from "@/lib/keyboardShortcuts";
 
 interface ShortcutEntry {
   keys: string[];
@@ -22,7 +22,7 @@ function hasSidebarNumberShortcuts(coordinatorWorkspace: boolean) {
 }
 
 function buildSections(coordinatorDecisions: boolean, submitKey: ComposerSubmitKey): ShortcutSection[] {
-  const modKey = isMacPlatform() ? "⌘" : "Ctrl";
+  const modKey = commandKeyLabel();
   const decisionsShortcuts: ShortcutEntry[] = coordinatorDecisions
     ? [
         { keys: ["j"], label: "Move down" },

@@ -177,7 +177,7 @@ describe("CoordinatorSidebar Cmd+number", () => {
     keydown({ key: "Meta" });
     expect(hints()).toEqual([]);
     act(() => void vi.advanceTimersByTime(SIDEBAR_SHORTCUT_HINT_DELAY_MS));
-    expect(hints()).toEqual(["1", "2", "3"]);
+    expect(hints()).toEqual(["⌘1", "⌘2", "⌘3"]);
     expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/routines"] kbd')).toBeNull();
     act(() => void document.body.dispatchEvent(new KeyboardEvent("keyup", { key: "Meta", bubbles: true })));
     expect(hints()).toEqual([]);
@@ -192,7 +192,7 @@ describe("CoordinatorSidebar Cmd+number", () => {
 
     const row = container.querySelector('a[href="/PAP/issues/PAP-101"]')!;
     const hints = row.querySelectorAll('[data-slot="sidebar-shortcut-hint"]');
-    expect(Array.from(hints, (hint) => hint.textContent)).toEqual(["2"]);
+    expect(Array.from(hints, (hint) => hint.textContent)).toEqual(["⌘2"]);
     // Out of flow inside the dot's own box, so neither the dot nor the title moves.
     expect(row.querySelector('[aria-label="Unread"]')?.contains(hints[0]!)).toBe(true);
     expect(hints[0]!.classList.contains("absolute")).toBe(true);

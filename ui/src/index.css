@@ -9121,10 +9121,22 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   animation: pinned-agent-tile-settle var(--motion-duration-slow) var(--motion-ease-out-expo) var(--motion-duration-instant) both;
 }
 
-/* Opaque, so the hover-only Pin button in the same corner does not show through. */
 .sidebar-shortcut-hint {
   border-color: color-mix(in oklab, var(--foreground) 28%, var(--sidebar));
   background: color-mix(in oklab, var(--foreground) 14%, var(--sidebar));
+}
+
+@keyframes pinned-agent-picked-hop {
+  0%, 100% { transform: none; }
+  16% { transform: scale(1.07, 0.9); }
+  42% { transform: translateY(calc(var(--spacing) * -1.5)) scale(0.96, 1.06); }
+  66% { transform: scale(1.05, 0.94); }
+  82% { transform: translateY(calc(var(--spacing) * -0.5)); }
+}
+
+.pinned-agent-picked-hop {
+  transform-origin: bottom;
+  animation: pinned-agent-picked-hop var(--motion-sidebar-agent-hop) var(--motion-ease-standard);
 }
 
 @keyframes pinned-agent-working-glow-pulse {
@@ -9138,7 +9150,8 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pinned-agent-tile-settle {
+  .pinned-agent-tile-settle,
+  .pinned-agent-picked-hop {
     animation: none;
   }
 

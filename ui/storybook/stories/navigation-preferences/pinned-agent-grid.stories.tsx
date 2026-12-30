@@ -291,7 +291,7 @@ async function holdCommandKey(canvasElement: HTMLElement) {
   await waitFor(() =>
     expect(
       Array.from(canvasElement.querySelectorAll('[data-slot="sidebar-shortcut-hint"]')).map((hint) => hint.textContent),
-    ).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"]),
+    ).toEqual(["⌘1", "⌘2", "⌘3", "⌘4", "⌘5", "⌘6", "⌘7", "⌘8", "⌘9"]),
   );
   // The pinned task is unread: its number covers the dot, in line with the project rows above.
   const rowHints = Array.from(

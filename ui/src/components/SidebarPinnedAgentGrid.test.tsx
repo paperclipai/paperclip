@@ -9,6 +9,7 @@ import { AlertDialog, AlertDialogContent, AlertDialogTitle } from "@/components/
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SIDEBAR_SHORTCUT_HINT_DELAY_MS } from "@/hooks/useSidebarNumberShortcuts";
+import { motionMilliseconds } from "@/lib/onboarding-motion-tokens";
 import * as AgentChatPinModule from "./AgentChatPin";
 import { SidebarNumberShortcuts } from "./SidebarNumberShortcuts";
 import { agentChatPinKey } from "./AgentChatPin";
@@ -1580,15 +1581,15 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
   it("numbers follow the tile order after a reorder, a pin and an unpin", () => {
     mount(["agent-codie", "agent-mayer", "agent-speko"]);
     holdCommand();
-    expect(hints()).toEqual([["agent-codie", "1"], ["agent-mayer", "2"], ["agent-speko", "3"]]);
+    expect(hints()).toEqual([["agent-codie", "⌘1"], ["agent-mayer", "⌘2"], ["agent-speko", "⌘3"]]);
 
     act(() => setPins(["agent-speko", "agent-codie", "agent-mayer"].map(pin)));
-    expect(hints()).toEqual([["agent-speko", "1"], ["agent-codie", "2"], ["agent-mayer", "3"]]);
+    expect(hints()).toEqual([["agent-speko", "⌘1"], ["agent-codie", "⌘2"], ["agent-mayer", "⌘3"]]);
     pressNumber(1);
     expect(pathname).toBe("/PAP/chats/agent-speko");
 
     act(() => setPins(["agent-nova", "agent-speko", "agent-mayer"].map(pin)));
-    expect(hints()).toEqual([["agent-nova", "1"], ["agent-speko", "2"], ["agent-mayer", "3"]]);
+    expect(hints()).toEqual([["agent-nova", "⌘1"], ["agent-speko", "⌘2"], ["agent-mayer", "⌘3"]]);
     pressNumber(3);
     expect(pathname).toBe("/PAP/chats/agent-mayer");
   });
@@ -1597,7 +1598,7 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
     const roster = Array.from({ length: 10 }, (_, index) => makeAgent(`agent-${index + 1}`, `Agent ${index + 1}`));
     mount(roster.map((agent) => agent.id), roster);
     holdCommand();
-    expect(hints().map(([, label]) => label)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+    expect(hints().map(([, label]) => label)).toEqual(["⌘1", "⌘2", "⌘3", "⌘4", "⌘5", "⌘6", "⌘7", "⌘8", "⌘9"]);
     pressNumber(9);
     expect(pathname).toBe("/PAP/chats/agent-9");
   });
@@ -1611,6 +1612,75 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
     expect(hints()).toHaveLength(2);
     key("keyup", { key: "Meta" });
     expect(hints()).toEqual([]);
+  });
+
+  /** Agents whose character is reacting to being picked. */
+  const pickedAgents = () =>
+    Array.from(container.querySelectorAll<HTMLElement>(".pinned-agent-picked-hop")).map(
+      (character) => character.closest<HTMLElement>('[data-slot="pinned-agent-tile-wrapper"]')?.dataset.agentId,
+    );
+
+  it("puts the hint in the tile's top-right corner and hides the actions button under it", () => {
+    mount(["agent-codie"]);
+    const menuButton = container.querySelector('[data-slot="pinned-agent-tile-menu-trigger"]')!;
+    holdCommand();
+    const hint = container.querySelector('[data-slot="sidebar-shortcut-hint"]')!;
+    expect(hint.className).toMatch(/\bright-0\.5\b.*\btop-0\.5\b/);
+    expect(hint.className).not.toMatch(/\bleft-/);
+    // `peer` only reaches later siblings.
+    expect(hint.classList.contains("peer")).toBe(true);
+    expect(hint.compareDocumentPosition(menuButton) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(hint.parentElement).toBe(menuButton.parentElement);
+  });
+
+  it("makes the picked agent hop, moves the hop to the next pick, then settles", () => {
+    mount(["agent-codie", "agent-mayer"]);
+    expect(pickedAgents()).toEqual([]);
+
+    // Codie is working, Mayer is idle; both light up.
+    const face = (id: string) => container.querySelector(`a[data-agent-id="${id}"] img`)?.getAttribute("src");
+    pressNumber(1);
+    expect(pickedAgents()).toEqual(["agent-codie"]);
+    expect(face("agent-codie")).toContain("/success.png");
+    expect(face("agent-mayer")).toContain("/rest.png?size=48");
+    pressNumber(2);
+    expect(pickedAgents()).toEqual(["agent-mayer"]);
+    expect(face("agent-codie")).toContain("/working.png");
+    expect(face("agent-mayer")).toContain("/success.png?size=48");
+    // Holding the key down must not keep it going.
+    wait(motionMilliseconds("--motion-sidebar-agent-picked") - 1);
+    pressNumber(2, { repeat: true });
+    expect(pickedAgents()).toEqual(["agent-mayer"]);
+    wait(1);
+    expect(pickedAgents()).toEqual([]);
+    expect(face("agent-mayer")).toContain("/rest.png?size=48");
+
+    pressNumber(2);
+    expect(pickedAgents()).toEqual(["agent-mayer"]);
+  });
+
+  it("does not hop for a mouse click", () => {
+    mount(["agent-codie", "agent-mayer"]);
+    act(() => container.querySelector<HTMLElement>('a[data-agent-id="agent-mayer"]')!.click());
+    expect(pathname).toBe("/PAP/chats/agent-mayer");
+    expect(pickedAgents()).toEqual([]);
+  });
+
+  it("does not hop when the person prefers reduced motion", () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query.includes("reduced-motion"),
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    try {
+      mount(["agent-codie"]);
+      pressNumber(1);
+      expect(pathname).toBe("/PAP/chats/agent-codie");
+      expect(pickedAgents()).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("never shows the hints for Cmd+C, even when Cmd stays down", () => {
