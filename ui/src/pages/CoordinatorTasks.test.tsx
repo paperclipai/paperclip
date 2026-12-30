@@ -6,9 +6,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ToastProvider } from "@/context/ToastContext";
 import { CoordinatorTasks } from "./CoordinatorTasks";
 
-const scope = vi.hoisted(() => ({ companyId: "company-a", userId: "user-a" }));
+const scope = vi.hoisted(() => ({ companyId: "company-a", userId: "user-a", updateError: null as Error | null }));
 const noop = vi.hoisted(() => vi.fn());
 const setBreadcrumbsMock = vi.hoisted(() => vi.fn());
 
@@ -24,6 +25,15 @@ vi.mock("@/context/BreadcrumbContext", () => ({
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => ({ userId: scope.userId, loaded: true }),
 }));
+vi.mock("@/hooks/useUpdateIssueMutation", () => ({
+  useUpdateIssueMutation: () => ({
+    mutate: noop,
+    mutateAsync: vi.fn(),
+    isPending: false,
+    variables: undefined,
+    error: scope.updateError,
+  }),
+}));
 
 it("remembers the layout after reloading and keeps it scoped to the viewer and organization", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -37,7 +47,9 @@ it("remembers the layout after reloading and keeps it scoped to the viewer and o
       <QueryClientProvider client={client}>
         <MemoryRouter key={navigation} initialEntries={["/issues?view=all"]}>
           <TooltipProvider>
-            <CoordinatorTasks />
+            <ToastProvider>
+              <CoordinatorTasks />
+            </ToastProvider>
           </TooltipProvider>
         </MemoryRouter>
       </QueryClientProvider>,
@@ -144,6 +156,41 @@ it("enables the filter indicator and shows '<agent name>'s Tasks' with avatar wh
     const clearedCrumbs = setBreadcrumbsMock.mock.calls.at(-1)?.[0];
     expect(clearedCrumbs).toEqual([{ label: "Tasks" }]);
   } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    container.remove();
+    localStorage.clear();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps the list rendered when a task update fails", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json([])));
+  scope.updateError = new Error("Update refused");
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+
+  try {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/issues?view=all"]}>
+            <TooltipProvider>
+              <ToastProvider>
+                <CoordinatorTasks />
+              </ToastProvider>
+            </TooltipProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("No tasks in this organization"));
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  } finally {
+    scope.updateError = null;
     await act(async () => root.unmount());
     client.clear();
     container.remove();
