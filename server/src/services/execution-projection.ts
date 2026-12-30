@@ -679,7 +679,7 @@ export function projectExecution(
   routineHolder?: string,
   predecessorCleanupRequired = false,
   retrySuccessorRunId: string | null = null,
-  duetState: "pickup" | "unavailable" | null = null,
+  duetState: "pickup" | "unavailable" | "access" | null = null,
   museWait?: MuseQueueWait,
 ): ExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
@@ -718,6 +718,12 @@ export function projectExecution(
     projection.recoveryOwner = "board";
     projection.nextAction = "Check that Claude Duet is enabled in experimental settings and reconnect the agent with an authorized operator.";
     return set("recovery_needed", "Claude Duet connection unavailable");
+  };
+  const duetAccess = () => {
+    projection.cause = "duet_task_access";
+    projection.recoveryOwner = "board";
+    projection.nextAction = "Check task access for Claude Duet, the person who connected it and the person responsible for this run. Stop the run if access should stay restricted.";
+    return set(run.status === "queued" ? "queued" : "waiting_for_provider", "Claude Duet needs task access");
   };
   if (recoveryAction?.status === "resolved" && recoveryAction.evidence?.automaticRecovery) {
     projection.cause = recoveryAction.cause;
@@ -911,12 +917,13 @@ export function projectExecution(
       projection.nextAction = waitingForProvider.provider === "muse"
         ? "Muse has not accepted this assignment yet."
         : "The assignment is offered. Waiting for the external agent to accept it.";
+      if (waitingForProvider.offeredAt) projection.lastConfirmedActivityAt = waitingForProvider.offeredAt.toISOString();
       if (waitingForProvider.provider === "claude_duet") {
         if (duetState === "unavailable") return duetUnavailable();
+        if (duetState === "access") return duetAccess();
         projection.manualPickup = "claude_duet";
         projection.nextAction = "Ask Claude Duet to read and accept the current Paperclip assignment.";
       }
-      if (waitingForProvider.offeredAt) projection.lastConfirmedActivityAt = waitingForProvider.offeredAt.toISOString();
       if (waitingForProvider.provider === "muse" && waitingForProvider.held) {
         projection.cause = "muse_offer_held";
         projection.nextAction = "Check the notice in Muse’s main chat and use Stop in Paperclip.";
@@ -940,6 +947,7 @@ export function projectExecution(
   }
   if (run.status === "queued" && !run.startedAt && duetState && !predecessorCleanupRequired) {
     if (duetState === "unavailable") return duetUnavailable();
+    if (duetState === "access") return duetAccess();
     projection.manualPickup = "claude_duet";
     projection.cause = agentQueue ? "agent_at_capacity" : "manual_pickup";
     if (agentQueue) projection.agentQueue = agentQueue;

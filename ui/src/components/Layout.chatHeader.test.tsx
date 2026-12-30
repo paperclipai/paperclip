@@ -216,6 +216,7 @@ describe("Layout desktop Chat and Task detail top header alignment", () => {
                 <Route path="issues/:issueId" element={<div>Task Detail</div>} />
                 <Route path="projects/:projectId" element={<div>Project Detail</div>} />
                 <Route path="projects/:projectId/issues" element={<div>Project Issues</div>} />
+                <Route path="projects/:projectId/issues/:filter" element={<div>Project Tasks Full</div>} />
                 <Route path="projects/:projectId/configuration" element={<div>Project Configuration</div>} />
               </Route>
             </Routes>
@@ -320,6 +321,21 @@ describe("Layout desktop Chat and Task detail top header alignment", () => {
     mockExperimentalProjectBasedChats = true;
     await act(async () => {
       renderAt("/PAP/projects/paperclip-core/configuration");
+    });
+
+    const contentRow = container.querySelector(".app-content-row") as HTMLDivElement | null;
+    const breadcrumbs = container.querySelectorAll('[data-testid="breadcrumb-bar"]');
+    const panel = container.querySelector('[data-testid="properties-panel"]') as HTMLElement | null;
+
+    expect(breadcrumbs).toHaveLength(1);
+    expect(contentRow!.contains(breadcrumbs[0]!)).toBe(false);
+    expect(panel!.getAttribute("data-task-detail-layout")).toBe("false");
+  });
+
+  it("keeps the standard full-width header on the full project tasks view (/issues/all) even when Project-based chats is enabled", async () => {
+    mockExperimentalProjectBasedChats = true;
+    await act(async () => {
+      renderAt("/PAP/projects/paperclip-core/issues/all");
     });
 
     const contentRow = container.querySelector(".app-content-row") as HTMLDivElement | null;

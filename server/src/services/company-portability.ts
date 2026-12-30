@@ -6,7 +6,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { createAgentLifecycle, requestAgentHireInTransaction, initializeImportedAgentConfigurationInTransaction, scheduleAgentLifecycle } from "./agent-lifecycle.js";
-import { agentAppearanceSchema, agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
+import { agentAppearanceSchema, agentHarnessType, isAwsAgentCoreRuntimeAgentConfig, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
 import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -3658,7 +3658,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           companyId,
           profile.managedProfileId,
         );
-      } else if (profile.provider === "aws_agentcore") {
+      } else if (
+        profile.provider === "aws_agentcore" &&
+        profile.backend === "aws_agentcore_harness_api"
+      ) {
         await remoteAgentProfileService(db).requireQualified(
           companyId,
           profile.agentCoreProfileId,
@@ -5455,6 +5458,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             if (experimental.enableAzureFoundry !== true) throw unprocessable(
               "Azure Foundry is experimental and disabled on this instance.",
               { code: "paperclip_runner_azure_foundry_disabled" },
+            );
+          } else if (config.provider === "aws_agentcore" && isAwsAgentCoreRuntimeAgentConfig(config)) {
+            if (experimental.enableAwsAgentcore !== true) throw unprocessable(
+              "AWS Bedrock & AgentCore is experimental and disabled on this instance.",
+              { code: "paperclip_runner_aws_agentcore_disabled" },
             );
           }
         }

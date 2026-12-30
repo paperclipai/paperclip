@@ -35948,6 +35948,42 @@ it("preserves acpx_stalled_tool from NativeProviderTerminalFailure as a permanen
   ).toBe("native_provider_terminal_failed");
 });
 
+it("classifies stalled tool messages from non-acpx provider terminal codes or wrapped errors as acpx_stalled_tool", () => {
+  const message =
+    "A pending tool call (kind execute) had no update and the turn remained silent for 2000s; Paperclip ended the hung turn.";
+  expect(
+    nativeSessionFailureSourceCode(
+      new NativeProviderTerminalFailure("provider_turn_failed", false, message),
+    ),
+  ).toBe("acpx_stalled_tool");
+
+  expect(
+    nativeSessionFailureSourceCode(
+      new NativeFinalizationMissingError(
+        { terminalEventType: "turn.failed", dispositionRecoveryAttempted: true },
+        message,
+      ),
+    ),
+  ).toBe("acpx_stalled_tool");
+
+  expect(
+    nativeSessionFailureSourceCode(
+      new Error(message),
+    ),
+  ).toBe("acpx_stalled_tool");
+});
+
+it("classifies unsupported plugin runner provider routing as permanent configuration_incomplete", () => {
+  const routingError = new Error("Plugin Runner does not support the selected provider routing");
+  const code = nativeSessionFailureSourceCode(routingError);
+  expect(code).toBe("configuration_incomplete");
+  expect(nativeSessionFailureDisposition(1, new Date(), code)).toEqual({
+    phase: "terminal_failure",
+    failureCode: "configuration_incomplete",
+    nextAttemptAt: null,
+  });
+});
+
 it("saves a runner-marked model rejection from a provider terminal as a model choice", () => {
   const rejected = new NativeProviderTerminalFailure("provider_turn_failed", false,
     "native_provider_model_rejected: openrouter/unavailable-model is not a valid model ID");

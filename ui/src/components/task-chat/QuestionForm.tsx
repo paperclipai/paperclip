@@ -4,6 +4,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  CircleHelp,
   Loader2,
   Search,
 } from "lucide-react";
@@ -47,6 +48,7 @@ type FormError = { message: string; fromMissingAnswer?: boolean };
 
 export interface QuestionFormProps {
   footerSlot?: ReactNode;
+  headerTitle?: string;
   id: string;
   presentation?: "default" | "decision";
   /** A decision card's ask already is this (single) question's prompt. */
@@ -57,6 +59,7 @@ export interface QuestionFormProps {
   inlineTextOption?: { questionId: string; optionId: string; followUp: Question };
   draftKey?: string;
   draftView?: QuestionView;
+  serverChecksPatterns?: boolean;
   disabled?: boolean;
   imageUploadHandler?: (file: File) => Promise<string>;
   mentions?: MentionOption[];
@@ -86,6 +89,7 @@ function answerHasValue(answer: Answer | undefined): boolean {
 function answerError(
   question: Question,
   answer: Answer | undefined,
+  serverChecksPatterns = false,
 ): string | null {
   if (question.required && !answerHasValue(answer))
     return "This question is required.";
@@ -106,7 +110,7 @@ function answerError(
     return `Enter no more than ${validation.maxLength} characters.`;
   if (validation?.pattern) {
     const result = matchSafeQuestionValidationPattern(validation.pattern, value);
-    if (result === "unsupported")
+    if (result === "unsupported" && !serverChecksPatterns)
       return "This question has an unsupported validation pattern.";
     if (result === "no_match") return "Use the requested format.";
   }
@@ -211,7 +215,7 @@ function SelectOption({
         </span>
       </span>
       <span className="min-w-0 flex-1">
-        <span className="flex flex-wrap items-center gap-1.5 text-sm font-medium leading-5 text-foreground">
+        <span className="block text-sm font-medium leading-5 text-foreground">
           <MarkdownBody
             mediaMode="render"
             linkIssueReferences={true}
@@ -221,7 +225,7 @@ function SelectOption({
             {label}
           </MarkdownBody>
           {recommended ? (
-            <span className="rounded-sm bg-background/70 px-1.5 py-0.5 text-(length:--text-micro) leading-4 font-medium text-muted-foreground">
+            <span className="ml-1.5 inline-flex shrink-0 align-middle rounded-sm bg-background/70 px-1.5 py-0.5 text-(length:--text-micro) leading-3 font-medium text-muted-foreground">
               Recommended
             </span>
           ) : null}
@@ -243,18 +247,38 @@ function SelectOption({
   );
 }
 
-function restoreInlineTaskDraft(draft: QuestionDraft, inlineOption?: QuestionFormProps["inlineTextOption"]): QuestionDraft {
-  if (!inlineOption) return draft;
+function restoreQuestionDraft(
+  draft: QuestionDraft,
+  questionSet: PaperclipQuestionSet,
+  inlineOption?: QuestionFormProps["inlineTextOption"],
+): QuestionDraft {
+  let next = draft;
+  for (const question of questionSet.questions) {
+    if (question.answerMode !== "text") continue;
+    const answer = next.answers[question.id];
+    if (answer && answer.text === undefined && answer.customText !== undefined && next.customActive[question.id] !== false) {
+      const { customText, ...rest } = answer;
+      next = {
+        ...next,
+        answers: {
+          ...next.answers,
+          [question.id]: { ...rest, text: customText },
+        },
+        customActive: { ...next.customActive, [question.id]: false },
+      };
+    }
+  }
+  if (!inlineOption) return next;
   const { questionId, optionId, followUp } = inlineOption;
-  if (draft.answers[followUp.id] || !draft.customActive[questionId]) return draft;
+  if (next.answers[followUp.id] || !next.customActive[questionId]) return next;
   return {
-    ...draft,
+    ...next,
     answers: {
-      ...draft.answers,
+      ...next.answers,
       [questionId]: { selectedOptionIds: [optionId] },
-      [followUp.id]: { text: draft.answers[questionId]?.customText ?? "" },
+      [followUp.id]: { text: next.answers[questionId]?.customText ?? "" },
     },
-    customActive: { ...draft.customActive, [questionId]: false },
+    customActive: { ...next.customActive, [questionId]: false },
   };
 }
 
@@ -266,6 +290,7 @@ export function QuestionForm(props: QuestionFormProps) {
 
 function QuestionFormForRequest({
   footerSlot,
+  headerTitle,
   id,
   presentation = "default",
   promptStated = false,
@@ -275,6 +300,7 @@ function QuestionFormForRequest({
   inlineTextOption,
   draftKey,
   draftView,
+  serverChecksPatterns = false,
   disabled = false,
   imageUploadHandler,
   mentions,
@@ -298,12 +324,12 @@ function QuestionFormForRequest({
         .map(([id]) => [id, true])),
     }),
   );
-  const { page, answers, customActive } = restoreInlineTaskDraft(sharedDraft.draft, inlineTextOption);
+  const { page, answers, customActive } = restoreQuestionDraft(sharedDraft.draft, questionSet, inlineTextOption);
   function latestDraft() {
-    return restoreInlineTaskDraft(sharedDraft.latestDraft(), inlineTextOption);
+    return restoreQuestionDraft(sharedDraft.latestDraft(), questionSet, inlineTextOption);
   }
   function update(change: (draft: QuestionDraft) => QuestionDraft, isAnswerEdit = true) {
-    return sharedDraft.update(current => change(restoreInlineTaskDraft(current, inlineTextOption)), isAnswerEdit);
+    return sharedDraft.update(current => change(restoreQuestionDraft(current, questionSet, inlineTextOption)), isAnswerEdit);
   }
 
   function setPage(page: number) {
@@ -347,10 +373,10 @@ function QuestionFormForRequest({
       Object.fromEntries(
         questionSet.questions.map((candidate) => [
           candidate.id,
-          answerError(candidate, activeAnswer(answers[candidate.id] ?? {}, customActive[candidate.id])),
+          answerError(candidate, activeAnswer(answers[candidate.id] ?? {}, customActive[candidate.id]), serverChecksPatterns),
         ]),
       ),
-    [answers, customActive, questionSet.questions],
+    [answers, customActive, questionSet.questions, serverChecksPatterns],
   );
   if (!question)
     return (
@@ -383,7 +409,7 @@ function QuestionFormForRequest({
       },
       customActive: { ...current.customActive, [question.id]: active },
     }));
-    if (answerError(question, activeAnswer(next, active)) == null) {
+    if (answerError(question, activeAnswer(next, active), serverChecksPatterns) == null) {
       setError((current) => current?.fromMissingAnswer ? null : current);
     }
   }
@@ -428,7 +454,7 @@ function QuestionFormForRequest({
       .map(([id, answer]) => [id, activeAnswer(answer, draft.customActive[id])]));
     const invalidIndex = questionSet.questions.findIndex(
       (candidate) =>
-        answerError(candidate, responseAnswers[candidate.id]) != null,
+        answerError(candidate, responseAnswers[candidate.id], serverChecksPatterns) != null,
     );
     if (invalidIndex >= 0) {
       setAttemptedQuestions((current) => ({ ...current, [questionSet.questions[invalidIndex]!.id]: true }));
@@ -457,9 +483,13 @@ function QuestionFormForRequest({
       await images.clear();
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === "AbortError") return;
+      const rejectedIndex = questionSet.questions.findIndex((candidate) =>
+        cause instanceof Error && cause.message.startsWith(`Question ${candidate.id} does not match the required format`));
+      if (rejectedIndex >= 0) setPage(rejectedIndex);
       setError({
-        message:
-          cause instanceof Error
+        message: rejectedIndex >= 0
+          ? "Use the requested format."
+          : cause instanceof Error
             ? cause.message
             : "The answers could not be submitted.",
       });
@@ -563,6 +593,7 @@ function QuestionFormForRequest({
   // A Needs You decision card renders the question directly under the card's
   // ask, numbered when there are several, without a nested inset container.
   const decision = presentation === "decision";
+  const inlineHeader = Boolean(headerTitle && !takeoverActions);
   const body = <>
       {questionSet.description ? (
         <div
@@ -586,7 +617,7 @@ function QuestionFormForRequest({
           {question.answerMode === "text" ? <span>Write an answer</span> : null}
         </div>
       ) : null}
-      {pagination ? (
+      {pagination && !inlineHeader ? (
         takeoverActions ? (
           <TaskChatComposerTakeoverControls>
             {pagination}
@@ -605,7 +636,7 @@ function QuestionFormForRequest({
         ) : null}
         <div ref={promptRef} tabIndex={-1} className={cn("leading-5", decision ? "text-(length:--text-compact)" : "text-sm", decision && promptStated && "sr-only", uiRefresh && decision && !promptStated && "flex flex-wrap items-baseline justify-between gap-x-2")}>
           <div id={`${id}-${question.id}-prompt`} className="flex items-start gap-1 font-medium text-foreground">
-            {decision && questionSet.questions.length > 1 ? <span>{page + 1}.</span> : null}
+            {decision && questionSet.questions.length > 1 ? <span className="shrink-0 tabular-nums">{page + 1}.</span> : null}
             <MarkdownBody
               mediaMode="render"
               linkIssueReferences={true}
@@ -757,9 +788,31 @@ function QuestionFormForRequest({
       ) : null}
   </>;
   return (
-    <div
-      key={question.id}
-      className="tc-question-page min-w-0 wrap-anywhere"
+    <>
+      {inlineHeader ? (
+        <div
+          className="mb-3 flex min-w-0 items-center gap-2"
+          data-testid="question-card-header"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <CircleHelp
+              aria-hidden
+              className="tc-question-icon h-4 w-4 shrink-0 text-muted-foreground"
+            />
+            <strong className="min-w-0 truncate text-sm font-medium text-foreground">
+              {headerTitle}
+            </strong>
+          </div>
+          {pagination ? (
+            <div className="ml-auto flex shrink-0 items-center text-sm text-muted-foreground">
+              {pagination}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      <div
+        key={question.id}
+        className="tc-question-page min-w-0 wrap-anywhere"
       onKeyDown={(event) => {
         if (
           disabled ||
@@ -788,7 +841,7 @@ function QuestionFormForRequest({
           </div>
         ) : null}
       </div>
-      <DecisionCardFooter leading={footerSlot} className="mt-3">
+      <DecisionCardFooter leading={footerSlot} className={footerSlot ? "mt-4" : "mt-3"}>
         <div className={cn(!footerSlot && "mt-3", "flex flex-wrap items-center justify-end gap-2")}>
           {cancelAction ? (
             <Button
@@ -840,6 +893,7 @@ function QuestionFormForRequest({
           }}
         />
       ) : null}
-    </div>
+      </div>
+    </>
   );
 }

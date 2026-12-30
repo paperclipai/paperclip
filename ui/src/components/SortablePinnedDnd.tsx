@@ -4,6 +4,7 @@ import { SortableContext, arrayMove, sortableKeyboardCoordinates, useSortable, v
 import { CSS } from "@dnd-kit/utilities";
 import { GripVertical, PinOff } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useTouchLongPress } from "@/hooks/useTouchLongPress";
 import { RecentTaskNavItem } from "./RecentTaskNavItem";
 import { SidebarNavItem } from "./SidebarNavItem";
 
@@ -19,6 +20,8 @@ export type PinnedNavigationItem = {
   label: string;
   to: string;
   icon: ReactNode;
+  end?: boolean;
+  active?: boolean;
   task?: { id: string; identifier: string | null; isUnreadForMe?: boolean };
   quickAction?: PinnedNavigationQuickAction;
 };
@@ -53,7 +56,7 @@ export function SortablePinnedDndRow({
       aria-label={`Reorder pinned ${label}`}
       title={`Drag to reorder ${label}`}
       className={cn(
-        "absolute top-1/2 flex -translate-y-1/2 touch-none cursor-grab items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity active:cursor-grabbing hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:opacity-100",
+        "absolute top-1/2 flex -translate-y-1/2 touch-none cursor-grab items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity active:cursor-grabbing hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
         handleClassName,
       )}
     >
@@ -106,29 +109,120 @@ export function SortablePinnedDndList({
   );
 }
 
-function PinnedItem({ item, onUnpin }: { item: PinnedNavigationItem; onUnpin: (key: string) => void }) {
+function PinnedItem({
+  item,
+  onUnpin,
+  editMode = false,
+  touchMode = false,
+  onEnterEditMode,
+}: {
+  item: PinnedNavigationItem;
+  onUnpin: (key: string) => void;
+  editMode?: boolean;
+  touchMode?: boolean;
+  onEnterEditMode?: () => void;
+}) {
   const rowClassName = "design-sidebar-item design-sidebar-pinned-item";
-  const link = { to: item.to, label: item.label, iconNode: item.icon, className: rowClassName };
-  return <SortablePinnedDndRow id={item.key} label={item.label} className="relative"
-    handleClassName="right-3 size-7" handleIconClassName="size-3.5">
-    {handle => <div className="design-sidebar-pinned-row relative" data-has-quick-action={item.quickAction ? "true" : undefined}>
+  const link = {
+    to: item.to,
+    label: item.label,
+    iconNode: item.icon,
+    className: rowClassName,
+    end: item.end,
+    active: item.active,
+  };
+  const disableDrag = touchMode && !editMode;
+  const longPress = useTouchLongPress({
+    enabled: Boolean(touchMode && !editMode && onEnterEditMode),
+    onLongPress: () => onEnterEditMode?.(),
+  });
+  return <SortablePinnedDndRow
+    id={item.key}
+    label={item.label}
+    disabled={disableDrag}
+    className="relative"
+    handleClassName={cn("right-3 size-7", touchMode && editMode && "opacity-100 pointer-events-auto")}
+    handleIconClassName="size-3.5"
+  >
+    {handle => <div
+      className={cn("design-sidebar-pinned-row relative", touchMode && !editMode && "touch-no-callout")}
+      data-has-quick-action={item.quickAction ? "true" : undefined}
+      onPointerDown={longPress.onPointerDown}
+      onPointerMove={longPress.onPointerMove}
+      onPointerUp={longPress.onPointerUp}
+      onPointerCancel={longPress.onPointerCancel}
+      onContextMenu={longPress.onContextMenu}
+      onClickCapture={(event) => {
+        if (longPress.consumeLongPressClick()) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
+    >
       {item.task ? <RecentTaskNavItem {...link} task={item.task} /> : <SidebarNavItem {...link} />}
-      {item.quickAction && <button type="button" aria-label={item.quickAction.ariaLabel} title={item.quickAction.title}
-        onMouseDown={event => event.stopPropagation()} onClick={item.quickAction.onClick}
-        className="absolute right-17 top-1/2 flex size-7 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:opacity-100">{item.quickAction.icon}</button>}
-      <button type="button" aria-label={`Unpin ${item.label}`} title={`Unpin ${item.label}`}
-        onMouseDown={event => event.stopPropagation()} onClick={() => onUnpin(item.key)}
-        className="absolute right-10 top-1/2 flex size-7 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:opacity-100"><PinOff className="size-3.5" /></button>
+      {item.quickAction && <button
+        type="button"
+        data-sidebar-quick-action="true"
+        aria-label={item.quickAction.ariaLabel}
+        title={item.quickAction.title}
+        onPointerDown={event => event.stopPropagation()}
+        onMouseDown={event => event.stopPropagation()}
+        onClick={item.quickAction.onClick}
+        className={cn(
+          "absolute top-1/2 flex size-7 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+          touchMode && !editMode
+            ? "right-3 opacity-100 pointer-events-auto"
+            : touchMode && editMode
+              ? "right-17 opacity-100 pointer-events-auto"
+              : "right-17 opacity-0 pointer-coarse:opacity-100",
+        )}
+      >{item.quickAction.icon}</button>}
+      <button
+        type="button"
+        aria-label={`Unpin ${item.label}`}
+        title={`Unpin ${item.label}`}
+        tabIndex={touchMode && !editMode ? -1 : undefined}
+        onPointerDown={event => event.stopPropagation()}
+        onMouseDown={event => event.stopPropagation()}
+        onClick={() => onUnpin(item.key)}
+        className={cn(
+          "absolute right-10 top-1/2 flex size-7 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+          touchMode
+            ? editMode
+              ? "opacity-100 pointer-events-auto"
+              : "opacity-0 pointer-events-none"
+            : "opacity-0",
+        )}
+      ><PinOff className="size-3.5" /></button>
       {handle}
     </div>}
   </SortablePinnedDndRow>;
 }
 
 /** Mounted inside the already-lazy CoordinatorSidebar so rows never remount on hover/focus. */
-export function PinnedNavigationList({ items, onReorder, onUnpin }: {
-  items: PinnedNavigationItem[]; onReorder: (keys: string[]) => void; onUnpin: (key: string) => void;
+export function PinnedNavigationList({
+  items,
+  onReorder,
+  onUnpin,
+  editMode = false,
+  touchMode = false,
+  onEnterEditMode,
+}: {
+  items: PinnedNavigationItem[];
+  onReorder: (keys: string[]) => void;
+  onUnpin: (key: string) => void;
+  editMode?: boolean;
+  touchMode?: boolean;
+  onEnterEditMode?: () => void;
 }) {
   return <SortablePinnedDndList keys={items.map(item => item.key)} onReorder={onReorder}>
-    {items.map(item => <PinnedItem key={item.key} item={item} onUnpin={onUnpin} />)}
+    {items.map(item => <PinnedItem
+      key={item.key}
+      item={item}
+      onUnpin={onUnpin}
+      editMode={editMode}
+      touchMode={touchMode}
+      onEnterEditMode={onEnterEditMode}
+    />)}
   </SortablePinnedDndList>;
 }

@@ -10,6 +10,23 @@ const run = { id: "run", agentId: "agent", status: "failed", scheduledRetryAt: n
   resultJson: { projectAccessDenied: { projectId: "22222222-2222-4222-8222-222222222222" } } };
 const agent = { status: "idle", pauseReason: null };
 
+it("rechecks a failed run after the remaining provider recovery window", () => {
+  const at = Date.parse("2026-12-01T10:00:00Z");
+  const failure = { ...run, runtimeMode: "native", errorCode: "native_provider_terminal_failed",
+    resultJson: null, finishedAt: new Date(at), providerRecoveryAt: new Date(at - 1_000) };
+  const state = { run: failure, action: { updatedAt: new Date(at + 2_000), evidence: {} }, agent, paused: false, approval: false };
+  expect(projectTaskInterruption(issue, state, at + 120_000)).toMatchObject({
+    state: "working", observedRunStatus: "failed", canRetry: false, recheckAfterMs: 2_000,
+  });
+  const expired = projectTaskInterruption(issue, state, at + 122_000);
+  expect(expired?.state).toBe("failed");
+  expect(expired).not.toHaveProperty("recheckAfterMs");
+  expect(projectTaskInterruption(issue, { ...state, automaticDispositionAt: at + 4_000 }, at + 122_000))
+    .toMatchObject({ state: "working", recheckAfterMs: 2_000 });
+  expect(projectTaskInterruption(issue, { ...state, run: { ...failure, status: "running" } }, at))
+    .not.toHaveProperty("recheckAfterMs");
+});
+
 describe("pending question presentation", () => {
   const failed = { ...run, errorCode: "native_session_interrupted", resultJson: null };
   const input = { run: failed, agent, paused: false, approval: false, question: true };
@@ -892,7 +909,7 @@ describe("hand-off of a run that failed before any provider work", () => {
 
   it("shows the task as working while its fresh-sandbox continuation is being queued", () => {
     expect(projectTaskInterruption(inProgress, { run: failedWithErrorCode, agent, paused: false, approval: false }, now))
-      .toMatchObject({ state: "working", canRetry: false });
+      .toMatchObject({ state: "working", canRetry: false, recheckAfterMs: 27_000 });
     for (const failureCause of ["native_predecessor_retirement_unproven", "native_failed_before_provider_turn"]) {
       expect(projectTaskInterruption(inProgress, { run: { ...failed, resultJson: { ...failed.resultJson, failureCause } },
         agent, paused: false, approval: false }, now)).toMatchObject({ state: "working", canRetry: false });

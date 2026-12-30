@@ -1,3 +1,4 @@
+import { discordPublicationCard } from "../discord/cards.js";
 import { teamsPublicationCard } from "../microsoft-teams/cards.js";
 import { slackPublicationCard } from "../slack/cards.js";
 import { isTelegramMessageNotModifiedError } from "../telegram/callback-dedupe.js";
@@ -136,6 +137,7 @@ function safeCardForPublication(
   provider: ChatProvider,
 ) {
   if (provider === "slack") return slackPublicationCard(payload);
+  if (provider === "discord") return discordPublicationCard(payload);
   if (provider === "telegram") return telegramPublicationCard(payload);
   if (provider === "microsoft-teams") return teamsPublicationCard(payload);
   if (!payload.card) return null;
