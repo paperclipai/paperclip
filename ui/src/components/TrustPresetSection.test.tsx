@@ -200,7 +200,6 @@ describe("TrustPresetSection", () => {
       onChange,
     });
 
-    // Only Boundary type uses a native select; Project uses InlineEntitySelector.
     expect(el.querySelectorAll("select")).toHaveLength(1);
     const trigger = getProjectTrigger(el);
     expect(trigger).toBeTruthy();
@@ -363,5 +362,79 @@ describe("TrustPresetSection", () => {
         }),
       }),
     }));
+  });
+
+  it("handles hundreds of projects with search and recent ordering within a linear read budget", async () => {
+    const TOTAL = 400;
+    const MAX_READS = TOTAL * 24;
+    let reads = 0;
+
+    localStorage.setItem("paperclip:recent-projects", JSON.stringify(["proj-0350", "proj-0120"]));
+
+    const manyProjects = Array.from({ length: TOTAL }, (_, index) => {
+      const padded = String(index).padStart(4, "0");
+      const raw = {
+        id: `proj-${padded}`,
+        label: `Project ${padded}`,
+        description: index === 399 ? "Needle target service" : `Workspace project ${padded}`,
+        icon: index % 2 === 0 ? "flame" : null,
+        color: index % 2 === 0 ? "var(--project-seed)" : null,
+        visibility: index % 5 === 0 ? "private" : "company",
+      };
+      return new Proxy(raw, {
+        get(target, prop, receiver) {
+          if (typeof prop === "string") {
+            reads += 1;
+            if (reads > MAX_READS) {
+              throw new Error(`TrustPresetSection exceeded project read budget (${reads} > ${MAX_READS})`);
+            }
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    });
+
+    const onChange = vi.fn();
+    const el = renderSection({
+      layout: "cards",
+      companyId: "company-1",
+      permissions: {
+        trustPreset: "low_trust_review",
+        authorizationPolicy: { trustPreset: "low_trust_review" },
+      },
+      projectCandidates: manyProjects,
+      issueCandidates: [],
+      onChange,
+    });
+
+    await openProjectPicker(el);
+    const initialButtons = getProjectOptionButtons();
+    expect(initialButtons).toHaveLength(TOTAL + 1);
+    expect(initialButtons.slice(0, 3).map((btn) => btn.textContent?.trim())).toEqual([
+      "No project",
+      "Project 0350",
+      "Project 0120",
+    ]);
+
+    await typeProjectSearch("needle target");
+    expect(getProjectOptionButtons().map((btn) => btn.textContent?.trim())).toEqual([
+      "No project",
+      "Project 0399",
+    ]);
+
+    const targetOption = getProjectOptionButtons().find((btn) => btn.textContent?.trim() === "Project 0399")!;
+    await act(async () => {
+      targetOption.click();
+    });
+
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({
+      authorizationPolicy: expect.objectContaining({
+        trustBoundary: expect.objectContaining({
+          companyId: "company-1",
+          projectIds: ["proj-0399"],
+        }),
+      }),
+    }));
+    expect(reads).toBeLessThanOrEqual(MAX_READS);
   });
 });

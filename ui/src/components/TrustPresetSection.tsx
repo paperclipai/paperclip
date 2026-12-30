@@ -67,6 +67,7 @@ export function TrustPresetSection({
   issueCandidates = [],
   candidatesLoading,
   allowSingleIssue = true,
+  projectPickerModal = false,
   projectAccessEditor,
   layout = "select",
   aside,
@@ -79,6 +80,7 @@ export function TrustPresetSection({
   issueCandidates?: LowTrustBoundaryCandidate[];
   candidatesLoading?: boolean;
   allowSingleIssue?: boolean;
+  projectPickerModal?: boolean;
   projectAccessEditor?: ReactNode;
   /** "cards" shows the presets as selectable cards beside `aside` (the agent page). */
   layout?: "select" | "cards";
@@ -230,6 +232,7 @@ export function TrustPresetSection({
                                 : "Select project"
                           }
                           mobileTitle="Select project"
+                          modal={projectPickerModal}
                           noneLabel="No project"
                           noneAtTop
                           openOnFocus={false}
