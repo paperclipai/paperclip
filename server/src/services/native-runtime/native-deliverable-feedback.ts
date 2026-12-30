@@ -219,8 +219,11 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
           const comparison = !namedDestination && /^(?:files?|documents?)$/iu.test(match[0]) && /\bas\s+the\s+$/iu.test(prefix)
             && new RegExp(`^\\s+${adverb}(?:reads|read(?!\\s+(?:by|from|into)\\b)|is|are|was|were|appears|looks|stands|says|shows|exists)\\b`, "iu").test(suffix);
           if (comparison) return false;
+          const toAfterNoun = /^to$/iu.test(destinationMatch?.[1] ?? "")
+            && /\b(?:export|build)\s+$/iu.test(beforeDestination)
+            && !/\b(?:compare|comparing|comparison)\b/iu.test(beforeDestination);
           const destination = destinationMatch !== null && (!json || !/^(?:to|named|called)$/iu.test(destinationMatch[1])
-            || !inputReference.test(beforeDestination));
+            || !inputReference.test(beforeDestination) || toAfterNoun);
           if (json) {
             const directObject = /^\s*(?:(?:a|an|the|my|your|our|their|his|her|its|this|that)\s+(?:(?:new|separate|downloadable|attached)\s+)*([\p{L}\p{N}_-]+\s+)?|(?:(?:new|separate|downloadable|attached)\s+)*)["'`*]*(?:[^\s]*\/)?$/iu.exec(prefix);
             if (!destination && (!directObject || inputReference.test(directObject[1] ?? ""))) return false;
