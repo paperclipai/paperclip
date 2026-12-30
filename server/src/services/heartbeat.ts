@@ -471,7 +471,6 @@ import {
 } from "./native-runtime/index.js";
 import { usesLiveApps } from "./native-runtime/app-tool-contract.js";
 import type { PluginTaskDescription } from "./environment-task-runtime.js";
-import { preparedRunInteractionDeliveryDenied } from "./agent-interaction-delivery.js";
 
 import { nativeChatWorkspaceCwd } from "./native-runtime/native-chat-workspace.js";
 import {
@@ -4601,19 +4600,11 @@ export function heartbeatService(
           });
         let runtimeServices: Awaited<ReturnType<typeof startHeartbeatRuntimeServices>>;
         let runtimeSelection: Awaited<ReturnType<typeof prepareAndSelectHeartbeatRuntime>>;
-        let prestartedInteractionDeniedPromise: Promise<boolean> | null = null;
         if (canOverlapRunStartWithRuntimeSelection) {
           try {
             runtimeSelection = await runRuntimeSelection({
               beforeRuntimeSelectionCommit: async () => {
                 await ensureRunOutputAndValidationReady();
-                if (!prestartedInteractionDeniedPromise) {
-                  prestartedInteractionDeniedPromise = preparedRunInteractionDeliveryDenied(
-                    db,
-                    run,
-                  );
-                  prestartedInteractionDeniedPromise.catch(() => {});
-                }
               },
               afterRuntimeSelectionCommit: async () => {
                 await ensureRunStartReady();
@@ -4624,12 +4615,7 @@ export function heartbeatService(
               },
             });
           } catch (error) {
-            await Promise.allSettled([
-              runStartWavePromise,
-              ...(prestartedInteractionDeniedPromise
-                ? [prestartedInteractionDeniedPromise]
-                : []),
-            ]);
+            await runStartWavePromise;
             throw error;
           }
           const readyOutput = await ensureRunStartReady();
@@ -4733,7 +4719,6 @@ export function heartbeatService(
             executionControl,
             executionPhaseContext,
             dispatchResolvedInteractionContinuationWithAtomicGate,
-            prestartedInteractionDeniedPromise,
           },
           output: {
             identityRedactor,

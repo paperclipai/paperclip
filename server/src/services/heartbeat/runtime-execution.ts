@@ -228,7 +228,6 @@ export interface HeartbeatRuntimeExecutionInput {
     dispatchResolvedInteractionContinuationWithAtomicGate: <T>(dispatch: (markDispatchStarted: () => void) => Promise<T>) => Promise<
       { dispatched: true; resultPromise: Promise<T> } | { dispatched: false }
     >;
-    prestartedInteractionDeniedPromise?: Promise<boolean> | null;
   };
   output: Pick<AdapterExecutionContext, "onLog"> & {
     onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
@@ -782,7 +781,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
           ? readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner)
           : Promise.resolve(false),
-        input.control.prestartedInteractionDeniedPromise ?? preparedRunInteractionDeliveryDenied(db, run),
+        preparedRunInteractionDeliveryDenied(db, run),
       ]);
       prestartedInteractionDeniedResult = interactionDeniedResult;
       if (usageRecorderResult.status === "rejected") throw usageRecorderResult.reason;

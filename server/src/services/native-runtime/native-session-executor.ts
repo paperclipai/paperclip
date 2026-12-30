@@ -16066,6 +16066,7 @@ async function executePaperclipNativeSessionAttempt(
             try {
               const leaseNow = new Date();
               const leaseNowIso = leaseNow.toISOString();
+              const fastClaimDeadline = performance.now() + executionLeaseTtlMs;
               currentControllerProcessStamp();
               const defaultProviderPackAdmission = prepareNativeProviderPackAdmission(
                 input.execution.binding.runId,
@@ -16217,7 +16218,7 @@ async function executePaperclipNativeSessionAttempt(
                   nativeSessionStartups.get(input.execution.binding.runId)!.executionContext = claimedStartupContext;
                   transferredStartupContext = true;
                 }
-                confirmedLeaseDeadline = performance.now() + executionLeaseTtlMs;
+                confirmedLeaseDeadline = fastClaimDeadline;
                 scheduledResumeContinuation = false;
                 preboundProducerUsageRunnerInstanceId =
                   producerOwnsUsageForClaim && fastRow.prebound_usage
