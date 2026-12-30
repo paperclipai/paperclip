@@ -52,6 +52,11 @@ export function isMacPlatform(): boolean {
   return /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || "");
 }
 
+/** How this platform labels the main shortcut modifier. */
+export function commandKeyLabel(): string {
+  return isMacPlatform() ? "⌘" : "Ctrl";
+}
+
 export const MAX_SIDEBAR_SHORTCUTS = 9;
 
 /**
