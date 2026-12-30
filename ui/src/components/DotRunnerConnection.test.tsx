@@ -2,9 +2,12 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DotRunnerConnection } from "./DotRunnerConnection";
+import { createConnectivityStore } from "../lib/connectivity";
+import { isVisibilityReconciledQuery } from "../lib/live-reconcile";
+import { createAppQueryClient } from "../lib/query-client";
 import { buildDotSetupPrompt } from "../lib/dot-setup-prompt";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -30,15 +33,21 @@ describe("DotRunnerConnection", () => {
     }
     container?.remove();
     container = null;
+    focusManager.setFocused(undefined);
+    vi.useRealTimers();
     apiMock.get.mockReset();
     apiMock.post.mockReset();
     apiMock.delete.mockReset();
   });
 
-  async function renderConnection() {
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
+  function runtimeQueryClient() {
+    return createAppQueryClient(
+      { connectivity: createConnectivityStore({ browserOnline: true }) },
+      { defaultOptions: { queries: { staleTime: 30_000, gcTime: 5 * 60_000, refetchOnWindowFocus: true } } },
+    );
+  }
+
+  async function renderConnection(queryClient = runtimeQueryClient()) {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -48,18 +57,88 @@ describe("DotRunnerConnection", () => {
           <DotRunnerConnection
             companyId="11111111-1111-4111-8111-111111111111"
             agentId="22222222-2222-4222-8222-222222222222"
-            onBinding={() => {}}
           />
         </QueryClientProvider>,
       );
     });
     for (let i = 0; i < 10 && !container.textContent?.includes("Event subscription:"); i++) {
       await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 10));
+        if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
+        else await new Promise((resolve) => setTimeout(resolve, 10));
       });
     }
     return container;
   }
+
+  it("rechecks an idle subscription at each server deadline and notices renewal without pairing", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2040-01-01T00:00:00Z"));
+    const ready = { status: "ready", connected: true, subscriptionVerified: true };
+    let finishRenewal!: () => void;
+    apiMock.get.mockResolvedValueOnce({ binding: { ...ready, subscriptionExpiresInMs: 60_000 } })
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finishRenewal = () => resolve({ binding: { ...ready, subscriptionExpiresInMs: 90_000 } });
+      }))
+      .mockResolvedValueOnce({ binding: { ...ready, subscriptionVerified: false, subscriptionExpired: true } })
+      .mockResolvedValue({ binding: { ...ready, subscriptionExpiresInMs: 60_000 } });
+    const el = await renderConnection();
+    const advance = (ms: number) => act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+    await advance(59_999);
+    expect(apiMock.get).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(apiMock.get).toHaveBeenCalledTimes(2);
+    await advance(10_000);
+    await act(async () => finishRenewal());
+    expect(el.textContent).toContain("Event subscription: verified");
+    await advance(79_999);
+    expect(apiMock.get).toHaveBeenCalledTimes(2);
+    await advance(1);
+    expect(apiMock.get).toHaveBeenCalledTimes(3);
+    await advance(1);
+    expect(el.textContent).toContain("Event subscription: expired");
+    expect(el.textContent).not.toContain("Test event delivery");
+    await advance(5_000);
+    expect(el.textContent).toContain("Event subscription: verified");
+    expect(apiMock.post).not.toHaveBeenCalled();
+  });
+
+  it("rechecks on tab return and pauses after a failed read until refreshed", async () => {
+    vi.useFakeTimers();
+    const client = runtimeQueryClient();
+    const binding = { status: "ready", connected: true };
+    let failRead!: () => void;
+    apiMock.get.mockResolvedValueOnce({ binding: { ...binding, subscriptionVerified: true, subscriptionExpiresInMs: 10_000 } })
+      .mockImplementationOnce(() => new Promise((_, reject) => {
+        failRead = () => reject(Object.assign(new Error("Access denied"), { status: 403 }));
+      }))
+      .mockResolvedValue({ binding: { ...binding, subscriptionVerified: false, subscriptionExpired: true } });
+    const el = await renderConnection(client);
+    focusManager.setFocused(false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
+    expect(apiMock.get).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      focusManager.setFocused(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(apiMock.get).toHaveBeenCalledTimes(2);
+      const reconcile = client.invalidateQueries({ type: "active", predicate: isVisibilityReconciledQuery }, { cancelRefetch: false });
+      expect(apiMock.get).toHaveBeenCalledTimes(2);
+      failRead();
+      await reconcile;
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(el.textContent).toContain("Connection updates paused");
+    expect(el.textContent).not.toContain("Event subscription: verified");
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(apiMock.get).toHaveBeenCalledTimes(2);
+    const refresh = Array.from(el.querySelectorAll("button")).find(button => button.textContent === "Refresh connection")!;
+    await act(async () => {
+      refresh.click();
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(el.textContent).toContain("Event subscription: expired");
+  });
 
   it("tells the operator to resubscribe, not pair again, when a ready Dot's subscription expired", async () => {
     apiMock.get.mockResolvedValue({

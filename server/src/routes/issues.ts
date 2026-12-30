@@ -1,5 +1,6 @@
 import { changeCommentReactionSchema, updateChatSettingsSchema } from "@paperclipai/shared";
 import { changeCommentReaction, withCommentReactions } from "../services/comment-reactions.js";
+import { filterActorReadableAssetIds } from "../services/asset-content-access.js";
 import { loadReferencedAttachmentsForComments } from "../services/comment-referenced-attachments.js";
 import { readChatSettings, saveChatSettings } from "../services/chat-settings.js";
 import { steerChatFollowUp } from "../services/chat-follow-up-steering.js";
@@ -50,6 +51,7 @@ import {
   readIssueChatBootstrapItems,
   readRecentCommentWindowsWithSidecarsForIssues,
 } from "../services/issue-chat-bootstrap.js";
+import { createAgentChatReadTiming } from "../services/agent-chat-read-timing.js";
 import { createChatBootstrapTiming, type ChatBootstrapTiming } from "../services/chat-bootstrap-timing.js";
 import { registerIssueDocumentBatchRoute } from "./issue-document-batch.js";
 import { pullRequestWorkProductsQueryError, pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
@@ -5723,6 +5725,10 @@ export function issueRoutes(
         }
         return allowed;
       },
+      filterReadableAssets: async (candidateAssets) => {
+        if (!req || candidateAssets.length === 0) return new Set<string>();
+        return filterActorReadableAssetIds(db, req.actor, companyId, candidateAssets);
+      },
     });
   }
 
@@ -9192,29 +9198,40 @@ export function issueRoutes(
    * no break-glass. Unreadable tasks are omitted like `/issues/summaries`.
    */
   router.get("/companies/:companyId/issues/chat-bootstrap", async (req, res) => {
-    const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    if (isTaskBridgeKeyActor(req)) {
-      res.status(403).json({ error: "Task bridge keys cannot use company-wide issue list APIs" });
-      return;
-    }
-    const parsed = issueChatBootstrapQuerySchema.safeParse(req.query);
-    if (!parsed.success) {
-      res.status(400).json({ error: "ids must be the only query parameter and contain one to ten comma-separated task UUIDs or identifiers" });
-      return;
-    }
-    const items = await readIssueChatBootstrapItems({
-      companyId,
-      refs: parsed.data.ids,
-      ...(typeof svc.getByRefsInCompany === "function"
-        ? { resolveBatch: (refs) => svc.getByRefsInCompany(companyId, refs) }
-        : { resolve: (ref) => (isUuidLike(ref) ? svc.getById(ref) : svc.getByIdentifier(ref)) }),
-      filterReadable: (rows) => filterIssuesForActor(req, rows),
-      readBatch: (readableIssues, concurrency) =>
-        readChatBootstrapPayloads(req, companyId, readableIssues, concurrency),
+    const timing = createChatBootstrapTiming({ "chat_bootstrap.kind": "batch_issues" });
+    await timing.run(async () => {
+      const companyId = req.params.companyId as string;
+      assertCompanyAccess(req, companyId);
+      if (isTaskBridgeKeyActor(req)) {
+        res.status(403).json({ error: "Task bridge keys cannot use company-wide issue list APIs" });
+        return;
+      }
+      const parsed = issueChatBootstrapQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        res.status(400).json({ error: "ids must be the only query parameter and contain one to ten comma-separated task UUIDs or identifiers" });
+        return;
+      }
+      const items = await readIssueChatBootstrapItems({
+        companyId,
+        refs: parsed.data.ids,
+        ...(typeof svc.getByRefsInCompany === "function"
+          ? { resolveBatch: (refs) => timing.time("resolve", () => svc.getByRefsInCompany(companyId, refs)) }
+          : {
+              resolve: (ref) =>
+                timing.time("resolve", () => (isUuidLike(ref) ? svc.getById(ref) : svc.getByIdentifier(ref))),
+            }),
+        filterReadable: (rows) => timing.time("filter", () => filterIssuesForActor(req, rows)),
+        readBatch: (readableIssues, concurrency) =>
+          timing.time("batch", () => readChatBootstrapPayloads(req, companyId, readableIssues, concurrency)),
+      });
+      timing.setAttributes({
+        "chat_bootstrap.requested_count": parsed.data.ids.length,
+        "chat_bootstrap.item_count": items.length,
+      });
+      res.setHeader("Cache-Control", "private, no-store");
+      res.setHeader("Server-Timing", timing.header());
+      res.json({ items });
     });
-    res.setHeader("Cache-Control", "private, no-store");
-    res.json({ items });
   });
 
   /**
@@ -18333,12 +18350,16 @@ export function issueRoutes(
             validatedPatchCommentKvLabels !== undefined),
       );
       const agentCommentUpdate = Boolean(commentBody && actor.actorType === "agent");
+      const isOpenWork = (status: unknown) => status === "todo" || status === "in_progress";
+      const agentStartsWork = actor.actorType === "agent" && !existing.conversationAgentId &&
+        (resumeRequested === true || (isOpenWork(updateFields.status) && !isOpenWork(existing.status)));
       const publishingPrivateIssue =
         (existing.visibility === "private" || existing.privacyRootIssueId !== null) &&
         updateFields.visibility === "open";
       const shouldUseTransactionalIssueUpdate =
         Boolean(commentAttachmentIds?.length || commentReplyToId) ||
         agentCommentUpdate ||
+        agentStartsWork ||
         commentWithAdapterOverrides ||
         commentWithStructuredPayload ||
         Boolean(decision) ||
@@ -18508,6 +18529,8 @@ export function issueRoutes(
                 sourceCommentId: transactionalComment.id, sourceKey: `comment:${transactionalComment.id}`, acceptedAt: new Date(transactionalComment.createdAt),
               });
             }
+
+            if (agentStartsWork) await followTaskFromChat(tx, updated, actor);
 
             if (decision && decisionId) {
               await tx.insert(issueExecutionDecisions).values({
@@ -21922,8 +21945,13 @@ export function issueRoutes(
       res.status(404).json({ error: "Comment not found" });
       return;
     }
-    const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [comment]);
-    res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, marked));
+    const [[marked], referencedAttachments] = await Promise.all([
+      withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [comment]),
+      loadReferencedAttachmentsForRequest(req, issue.companyId, [comment], new Set([issue.id])),
+    ]);
+    const referenced = referencedAttachments.get(comment.id);
+    const enriched = referenced ? { ...marked, referencedAttachments: referenced } : marked;
+    res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, enriched));
   });
 
   async function cleanUpAfterCommentTombstone(
@@ -22436,45 +22464,62 @@ export function issueRoutes(
       res.status(400).json({ error: "view must be 'picker' when provided" });
       return;
     }
-    const [canReadCompany, readCondition] = await Promise.all([
-      actorCanReadCompanyScope(req, companyId),
-      issueReadSqlCondition(db, effectiveChatActor(req)),
-    ]);
-    if (view === "picker") {
-      if (!canReadCompany) {
-        res.json({ items: [], hasMore: false });
+    const timing = createAgentChatReadTiming({
+      "agent_chat.kind": view === "picker" ? "picker" : "list",
+    });
+    await timing.run(async () => {
+      const [canReadCompany, readCondition] = await timing.time("scope", () =>
+        Promise.all([
+          actorCanReadCompanyScope(req, companyId),
+          issueReadSqlCondition(db, effectiveChatActor(req)),
+        ]),
+      );
+      if (view === "picker") {
+        if (!canReadCompany) {
+          timing.setAttributes({ "agent_chat.item_count": 0 });
+          res.setHeader("Server-Timing", timing.header());
+          res.json({ items: [], hasMore: false });
+          return;
+        }
+        const rawLimit = typeof req.query.limit === "string" && /^\d+$/.test(req.query.limit)
+          ? Number.parseInt(req.query.limit, 10)
+          : 50;
+        const rawOffset = typeof req.query.offset === "string" && /^\d+$/.test(req.query.offset)
+          ? Number.parseInt(req.query.offset, 10)
+          : 0;
+        const q = typeof req.query.q === "string" ? req.query.q : undefined;
+        const page = await timing.time("list", () =>
+          listConversationsForPicker(db, {
+            companyId,
+            userId: req.actor.userId!,
+            readCondition,
+            q,
+            limit: rawLimit,
+            offset: rawOffset,
+          }),
+        );
+        timing.setAttributes({ "agent_chat.item_count": page.items.length });
+        res.setHeader("Server-Timing", timing.header());
+        res.json(page);
         return;
       }
-      const rawLimit = typeof req.query.limit === "string" && /^\d+$/.test(req.query.limit)
-        ? Number.parseInt(req.query.limit, 10)
-        : 50;
-      const rawOffset = typeof req.query.offset === "string" && /^\d+$/.test(req.query.offset)
-        ? Number.parseInt(req.query.offset, 10)
-        : 0;
-      const q = typeof req.query.q === "string" ? req.query.q : undefined;
-      res.json(
-        await listConversationsForPicker(db, {
+      if (!canReadCompany) {
+        timing.setAttributes({ "agent_chat.item_count": 0 });
+        res.setHeader("Server-Timing", timing.header());
+        res.json([]);
+        return;
+      }
+      const items = await timing.time("list", () =>
+        listConversationsWithReadState(db, {
           companyId,
-          userId: req.actor.userId,
+          userId: req.actor.userId!,
           readCondition,
-          q,
-          limit: rawLimit,
-          offset: rawOffset,
         }),
       );
-      return;
-    }
-    if (!canReadCompany) {
-      res.json([]);
-      return;
-    }
-    res.json(
-      await listConversationsWithReadState(db, {
-        companyId,
-        userId: req.actor.userId,
-        readCondition,
-      }),
-    );
+      timing.setAttributes({ "agent_chat.item_count": items.length });
+      res.setHeader("Server-Timing", timing.header());
+      res.json(items);
+    });
   });
 
   /**
@@ -22612,36 +22657,61 @@ export function issueRoutes(
       const companyId = req.params.companyId as string;
       assertCompanyAccess(req, companyId);
       if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("User access required");
-      const [canReadCompany, readCondition] = await Promise.all([
-        actorCanReadCompanyScope(req, companyId),
-        issueReadSqlCondition(db, effectiveChatActor(req)),
-      ]);
-      const resolved = await getConversationByAgentRefWithReadState(db, {
-        companyId,
-        userId: req.actor.userId,
-        agentRef: req.params.agentRef as string,
-        readCondition,
+      const timing = createAgentChatReadTiming({
+        "agent_chat.kind": method === "get" ? "get_by_ref" : "ensure_by_ref",
       });
-      if (resolved.status === "ambiguous") throw conflict("Agent reference is ambiguous");
-      if (resolved.status === "not_found") throw notFound("Agent not found");
-      const { agent, conversation, readable } = resolved;
-      if (conversation && (!canReadCompany || !readable)) {
-        res.status(404).json({ error: "Issue not found" });
-        return;
-      }
-      if (conversation || method === "get") {
-        res.json(conversation);
-        return;
-      }
-      const issue = await svc.create(companyId, {
-        title: `Chat with ${agent.name}`, generateConversationTitle: true, assigneeAgentId: agent.id,
-        conversationAgentId: agent.id, conversationUserId: req.actor.userId,
-        conversationState: "waiting", status: "in_review", createdByUserId: req.actor.userId,
+      await timing.run(async () => {
+        const [canReadCompany, readCondition] = await timing.time("scope", () =>
+          Promise.all([
+            actorCanReadCompanyScope(req, companyId),
+            issueReadSqlCondition(db, effectiveChatActor(req)),
+          ]),
+        );
+        const resolved = await timing.time("resolve", () =>
+          getConversationByAgentRefWithReadState(db, {
+            companyId,
+            userId: req.actor.userId!,
+            agentRef: req.params.agentRef as string,
+            readCondition,
+          }),
+        );
+        if (resolved.status === "ambiguous") throw conflict("Agent reference is ambiguous");
+        if (resolved.status === "not_found") throw notFound("Agent not found");
+        const { agent, conversation, readable } = resolved;
+        if (conversation && (!canReadCompany || !readable)) {
+          res.status(404).json({ error: "Issue not found" });
+          return;
+        }
+        if (conversation || method === "get") {
+          timing.setAttributes({
+            "agent_chat.created": false,
+            "agent_chat.item_count": conversation ? 1 : 0,
+          });
+          res.setHeader("Server-Timing", timing.header());
+          res.json(conversation);
+          return;
+        }
+        const issue = await timing.time("create", async () => {
+          const created = await svc.create(companyId, {
+            title: `Chat with ${agent.name}`, generateConversationTitle: true, assigneeAgentId: agent.id,
+            conversationAgentId: agent.id, conversationUserId: req.actor.userId,
+            conversationState: "waiting", status: "in_review", createdByUserId: req.actor.userId,
+          });
+          await logActivity(db, { companyId, actorType: "user", actorId: req.actor.userId!,
+            action: "issue.conversation_opened", entityType: "issue", entityId: created.id,
+            details: { agentId: agent.id } });
+          return created;
+        });
+        const [hydrated] = await timing.time("read_state", () =>
+          withConversationReadState(db, companyId, req.actor.userId!, [issue]),
+        );
+        timing.setAttributes({
+          "agent_chat.created": true,
+          "agent_chat.item_count": hydrated ? 1 : 0,
+        });
+        res.setHeader("Server-Timing", timing.header());
+        res.json(hydrated);
       });
-      await logActivity(db, { companyId, actorType: "user", actorId: req.actor.userId,
-        action: "issue.conversation_opened", entityType: "issue", entityId: issue.id,
-        details: { agentId: agent.id } });
-      res.json((await withConversationReadState(db, companyId, req.actor.userId, [issue]))[0]);
     });
   }
 

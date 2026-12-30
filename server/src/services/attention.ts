@@ -20,6 +20,7 @@ import {
   chatEndpoints,
   chatGitHubReviews,
   companies,
+  chatTaskFollows,
   chatTaskHandoffs,
   companyMemberships,
   decisionBundles,
@@ -1478,13 +1479,14 @@ export async function resolveIssueAudienceContextMap(
   const chatUserByTaskId = new Map<string, string>();
   if (handoffTaskIds.length > 0) {
     const chat = alias(issues, "audience_handoff_chat");
-    const handoffBatches = await Promise.all(
-      chunkValues(handoffTaskIds, 1_000).map((chunk) =>
+    const chunks = chunkValues(handoffTaskIds, 1_000);
+    const handoffBatches = await Promise.all([chatTaskHandoffs, chatTaskFollows].flatMap((links) =>
+      chunks.map((chunk) =>
         db
-          .select({ taskId: chatTaskHandoffs.taskId, userId: chat.conversationUserId })
-          .from(chatTaskHandoffs)
+          .select({ taskId: links.taskId, userId: chat.conversationUserId })
+          .from(links)
           .innerJoin(chat, and(
-            eq(chat.id, chatTaskHandoffs.conversationId),
+            eq(chat.id, links.conversationId),
             eq(chat.companyId, companyId),
             isNotNull(chat.conversationAgentId),
           ))
@@ -1495,11 +1497,12 @@ export async function resolveIssueAudienceContextMap(
             eq(companyMemberships.status, "active"),
           ))
           .where(and(
-            eq(chatTaskHandoffs.companyId, companyId),
-            sql`${chatTaskHandoffs.taskId} = any(${sql.param(chunk)}::uuid[])`,
+            eq(links.companyId, companyId),
+            sql`${links.taskId} = any(${sql.param(chunk)}::uuid[])`,
+            links === chatTaskFollows ? eq(links.origin, "created") : undefined,
           )),
       ),
-    );
+    ));
     for (const rows of handoffBatches) {
       for (const row of rows) if (row.userId) chatUserByTaskId.set(row.taskId, row.userId);
     }

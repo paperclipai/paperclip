@@ -37,7 +37,7 @@ import type {
 
 import type { EndpointRecord } from "../runtime-types.js";
 
-function telegramCommandForThisBot(
+export function telegramCommandForThisBot(
   text: string,
   botUsername?: string | null,
 ): string | null {
@@ -360,10 +360,10 @@ export function telegramGuidanceResponse(
 ): string {
   const agentLabel = assignedAgentName?.trim() || "this agent";
   return guidanceCommand === "start"
-            ? `Send a direct message to start work with ${agentLabel}. In a group, use /task@${botUsername ?? "your_bot"} followed by your request. Use /connect to link your Paperclip account, or /status, /new, and /close to manage the active task.`
+            ? `Send a direct message to start work with ${agentLabel}. In a group, use /task@${botUsername ?? "your_bot"} followed by your request. Use /connect to link your Paperclip account, or /status, /stop, /new, and /close to manage the active task.`
             : guidanceCommand === "task"
               ? `Please include a request after /task@${botUsername ?? "your_bot"}.`
-              : `Available commands: /connect, /task@${botUsername ?? "your_bot"} followed by your request, /status, /new, and /close.`;
+              : `Available commands: /connect, /task@${botUsername ?? "your_bot"} followed by your request, /status, /stop, /new, and /close.`;
 }
 
 export function isTelegramUnwrappedTaskMessage(input: {

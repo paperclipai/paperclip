@@ -63,6 +63,7 @@ function makeConversationRow() {
     companyId: COMPANY_ID,
     conversationAgentId: AGENT_ID,
     conversationUserId: USER_ID,
+    conversationProjectId: null,
     conversationSessionGeneration: 0,
     conversationBoundaryCommentId: null,
     createdAt: new Date("2026-10-06T12:00:00Z"),
@@ -149,7 +150,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
 
     const pgDialect = new PgDialect();
     const scopeWheres = whereConditions.slice(1);
-    expect(scopeWheres).toHaveLength(3);
+    expect(scopeWheres).toHaveLength(5);
     for (const scopeWhere of scopeWheres) {
       expect(scopeWhere.condition).toBeDefined();
       const compiled = pgDialect.sqlToQuery(scopeWhere.condition!);
@@ -329,6 +330,8 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
       "issue_thread_interactions",
       "chat_task_handoffs",
       "chat_task_handoffs",
+      "chat_task_follows",
+      "chat_task_follows",
       "issues",
     ]);
     expect(taskQuestionsMock).toHaveBeenCalledTimes(1);

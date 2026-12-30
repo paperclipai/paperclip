@@ -3,6 +3,7 @@ import { withExternalAdmissionGuard } from "../modules/external-agents/index.js"
 import { and, eq, gt, gte, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import { dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, agentWakeupRequests, heartbeatRuns, issueAttachments, issueComments, issues, type Db } from "@paperclipai/db";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
+import { attentionNeutralWakeupUpdate } from "./attention-live-invalidation.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { isConversationReset } from "./agent-conversations.js";
 import { directHumanCommentCondition } from "./issue-participation.js";
@@ -14,6 +15,11 @@ type ExternalChatBinding = Pick<typeof dotAgentBindings.$inferSelect,
   "id" | "companyId" | "agentId" | "generation" | "operatorId"
 >;
 
+export function plainTextChatComment() {
+  return sql<boolean>`${issueComments.schemaBlocks} = '[]'::jsonb
+    and ${issueComments.kvLabels} = '{}'::jsonb and ${issueComments.presentation} is null`;
+}
+
 export async function unreadExternalChatFeedback(db: Pick<Db, "select">, binding: ExternalChatBinding,
   assignmentId: string, issue: Pick<typeof issues.$inferSelect, "id" | "conversationSessionGeneration">,
   lockComments = false, options?: { commentId?: string; limit?: number }) {
@@ -22,8 +28,7 @@ export async function unreadExternalChatFeedback(db: Pick<Db, "select">, binding
     id: issueComments.id,
     body: issueComments.body,
     updatedAt: issueComments.updatedAt,
-    plainText: sql<boolean>`${issueComments.schemaBlocks} = '[]'::jsonb
-      and ${issueComments.kvLabels} = '{}'::jsonb and ${issueComments.presentation} is null`,
+    plainText: plainTextChatComment(),
   }).from(dotMailboxItems)
     .innerJoin(issueComments, and(
       sql`${issueComments.id} = case when ${commentId} ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
@@ -85,9 +90,9 @@ export async function deferRecordedExternalChatReply(tx: Pick<Db, "select" | "up
   const prior = wakes.filter(row => row.runId === run.id).flatMap(row => queuedCommentIdsFromWakePayload(row.payload));
   const ids = [...new Set([...queuedCommentIdsFromRunContext(run.contextSnapshot), originalId,
     ...prior, ...queuedCommentIdsFromWakePayload(wake.payload)])];
-  await tx.update(agentWakeupRequests).set({
+  await tx.update(agentWakeupRequests).set(attentionNeutralWakeupUpdate({
     payload: withQueuedCommentIdsInWakePayload(wake.payload, ids), updatedAt: new Date(),
-  }).where(and(eq(agentWakeupRequests.id, wake.id), linked, pending));
+  })).where(and(eq(agentWakeupRequests.id, wake.id), linked, pending));
   const context = { skipIssueComment: true, deferredReplyWakeId: wake.id, deferredReplyCommentIds };
   await tx.update(heartbeatRuns).set({
     contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify(context)}::jsonb`,
@@ -270,11 +275,14 @@ async function consumeDotFollowUpComments(tx: DbTransaction, binding: ExternalCh
     const queued = queuedCommentIdsFromWakePayload(wake.payload);
     const remaining = queued.filter(id => !consumed.has(id));
     if (remaining.length === queued.length) continue;
-    await tx.update(agentWakeupRequests).set({
-      ...(remaining.length ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, remaining) }
-        : { status: "coalesced", runId: assignment.runId, finishedAt: now }),
-      updatedAt: now,
-    }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, assignment.companyId),
+    await tx.update(agentWakeupRequests).set(
+      remaining.length
+        ? attentionNeutralWakeupUpdate({
+            payload: withQueuedCommentIdsInWakePayload(wake.payload, remaining),
+            updatedAt: now,
+          })
+        : { status: "coalesced", runId: assignment.runId, finishedAt: now, updatedAt: now },
+    ).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, assignment.companyId),
       eq(agentWakeupRequests.status, "deferred_issue_execution")));
   }
 }

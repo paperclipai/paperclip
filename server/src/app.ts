@@ -39,6 +39,8 @@ import { registerBrowserUseCleanup } from "./services/browser-use-work.js";
 import { browserUseService } from "./services/browser-use.js";
 import { slackToolRoutes } from "./routes/slack-tools.js";
 import { microsoftTeamsToolRoutes } from "./routes/microsoft-teams-tools.js";
+import { discordToolRoutes } from "./routes/discord-tools.js";
+import { telegramToolRoutes } from "./routes/telegram-tools.js";
 import { createPublicMcpOAuth, livePublicMcpConfig, publicMcpConfig } from "./services/public-mcp/oauth.js";
 import { createDotPrincipalHttp } from "./modules/external-agents/index.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "./services/dot-runner-broker.js";
@@ -1139,6 +1141,8 @@ export async function createApp(
   }), { scopeMiddlewareToRoutes: true });
   apiDispatch.use(slackToolRoutes(db, opts.authPublicBaseUrl));
   apiDispatch.use(microsoftTeamsToolRoutes(db, opts.authPublicBaseUrl));
+  apiDispatch.use(discordToolRoutes(db, opts.authPublicBaseUrl));
+  apiDispatch.use(telegramToolRoutes(db));
   app.locals.toolGateway = toolGateway;
   registerAssignedMcpGateway(db, toolGateway);
   app.locals.toolActionDeliveries = toolActionDeliveries;

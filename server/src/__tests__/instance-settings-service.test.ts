@@ -128,6 +128,16 @@ describe("instance settings service", () => {
     const disabled = applyExperimentalSettingsPatch(enabled, { enableChatConnectors: false });
     expect(disabled).toMatchObject({ enableApps: true, enableChatConnectors: false });
   });
+  it("preserves Telegram access for legacy enableChatConnectors installs while honoring explicit enableTelegramBot choices", () => {
+    expect(normalizeExperimentalSettings({}).enableTelegramBot).toBe(false);
+    expect(normalizeExperimentalSettings({ enableChatConnectors: true }).enableTelegramBot).toBe(true);
+    expect(
+      normalizeExperimentalSettings({ enableChatConnectors: true, enableTelegramBot: false }).enableTelegramBot,
+    ).toBe(false);
+    expect(
+      normalizeExperimentalSettings({ enableChatConnectors: false, enableTelegramBot: true }).enableTelegramBot,
+    ).toBe(true);
+  });
   it("always enables Paperclip Runner and ignores stored or patched off values", () => {
     for (const stored of [undefined, null, {}, { enableNativeRunner: false }, { enableNativeRunner: "invalid" }]) {
       expect(normalizeExperimentalSettings(stored).enableNativeRunner).toBe(true);
@@ -184,6 +194,7 @@ describe("instance settings service", () => {
       enableArtifactsV1: true,
       enableChatConnectors: false,
       enableMicrosoftTeamsBot: false,
+      enableTelegramBot: false,
       enablePaperclipNotebook: false,
       enableGoogleWorkspaceConnector: false,
       enableGoogleWorkspaceSelfManagedConnector: true,
@@ -290,18 +301,18 @@ describe("instance settings service", () => {
     expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(optedOut))).enableCombinedInboxTasks).toBe(false);
   });
 
-  it("defaults enableClassicTaskInterface to false for empty and legacy stored settings", () => {
+  it("forces retired enableClassicTaskInterface key to false for empty, legacy, and patched settings", () => {
     expect(normalizeExperimentalSettings(undefined).enableClassicTaskInterface).toBe(false);
     expect(normalizeExperimentalSettings({}).enableClassicTaskInterface).toBe(false);
-    // The retired enableTaskChatRedesign key must not bleed into the new flag:
-    // an install that had the chat redesign ON opted into chat-style, which is
-    // now the default — not into the classic view.
     expect(
       normalizeExperimentalSettings({ enableTaskChatRedesign: true }).enableClassicTaskInterface,
     ).toBe(false);
     expect(
       normalizeExperimentalSettings({ enableClassicTaskInterface: true }).enableClassicTaskInterface,
-    ).toBe(true);
+    ).toBe(false);
+    expect(
+      applyExperimentalSettingsPatch({}, { enableClassicTaskInterface: true }).enableClassicTaskInterface,
+    ).toBe(false);
   });
 
   it("defaults enableSimplifiedEnglishInteractions to false for empty and legacy stored settings", () => {

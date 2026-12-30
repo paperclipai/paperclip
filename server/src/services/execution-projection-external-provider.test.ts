@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns,
+  agents, agentWakeupRequests, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns,
   authUsers, issues, mcpOauthClients, mcpOauthGrants, museAgentBindings, museRunnerAssignments, museRunnerOperations, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -63,8 +63,9 @@ const now = new Date("2026-10-13T18:36:00Z");
     return { companyId, agentId, bindingId, issueId, runId, assignmentId, project: () => executionProjectionsForRuns(db, companyId, [runId], now) };
   }
 
-  it("distinguishes a Duet offer and two uncollected runs after reload, including the busy agent's queue", async () => {
-    const { agentId, companyId, bindingId, runId } = await fixture("claude_duet");
+  async function readyDuet(existingCompanyId?: string) {
+    const offer = await fixture("claude_duet", { companyId: existingCompanyId });
+    const { companyId, agentId, bindingId } = offer;
     const userId = randomUUID(), clientId = randomUUID(), grantId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Operator", email: userId + "@example.test", createdAt: now, updatedAt: now });
     await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", membershipRole: "owner", status: "active" });
@@ -74,6 +75,11 @@ const now = new Date("2026-10-13T18:36:00Z");
     await db.insert(mcpOauthGrants).values({ id: grantId, clientId, userId, companyId, agentId,
       purpose: "agent", scopes: ["paperclip:agent", "offline_access"], resource: "https://example.test/mcp/runner" });
     await db.update(dotAgentBindings).set({ operatorId: userId, grantId, readyAt: now }).where(eq(dotAgentBindings.id, bindingId));
+    return { ...offer, userId, permission };
+  }
+
+  it("distinguishes a Duet offer and two uncollected runs after reload, including the busy agent's queue", async () => {
+    const { agentId, companyId, bindingId, runId, issueId: offeredIssue, permission } = await readyDuet();
     const queue = [randomUUID(), randomUUID()];
     for (const [i, id] of queue.entries()) {
       const issueId = randomUUID();
@@ -102,11 +108,83 @@ const now = new Date("2026-10-13T18:36:00Z");
       expect(first.get(id)).toMatchObject({ phase: "queued", manualPickup: "claude_duet", cause: "agent_at_capacity",
         agentQueue: { position: i + 1, queuedCount: 2 }, nextAction: expect.stringContaining("ask Claude Duet") });
     }
+    // A working connector does not imply access to every run in its mailbox.
+    const other = randomUUID();
+    await db.insert(authUsers).values({ id: other, name: "Other", email: other + "@example.test", createdAt: now, updatedAt: now });
+    await db.update(heartbeatRuns).set({ responsibleUserId: other }).where(eq(heartbeatRuns.id, queue[0]!));
+    await db.update(issues).set({ visibility: "private", privacyRootIssueId: offeredIssue,
+      createdByUserId: other, responsibleUserId: other }).where(eq(issues.id, offeredIssue));
+    const denied = await project();
+    for (const id of [runId, queue[0]!]) {
+      expect(denied.get(id)?.manualPickup).toBeUndefined();
+      expect(denied.get(id)).toMatchObject({
+        cause: "duet_task_access", recoveryOwner: "board", canStop: true,
+        nextAction: expect.stringContaining("task access"),
+      });
+    }
+    expect(denied.get(queue[1]!)?.manualPickup).toBe("claude_duet");
+    await db.insert(companyMemberships).values({ companyId, principalId: other, principalType: "user", membershipRole: "member", status: "active" });
+    await db.update(issues).set({ visibility: "open", privacyRootIssueId: null }).where(eq(issues.id, offeredIssue));
     await db.insert(dotMailboxItems).values({ bindingId, bindingGeneration: 1, companyId,
       kind: "pickup", sourceEventId: `duet-pickup:${queue[1]}`, references: { runId: queue[1] } });
     const updated = await project();
+    expect(updated.get(runId)?.manualPickup).toBe("claude_duet");
     expect(updated.get(queue[0]!)?.manualPickup).toBe("claude_duet");
     expect(updated.get(queue[1]!)?.manualPickup).toBeUndefined();
+  });
+
+  it("batches Duet task access without sharing private tasks between operators", async () => {
+    await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true });
+    const a = await readyDuet();
+    const b = await readyDuet(a.companyId);
+    const { companyId } = a;
+    const queued: string[] = [];
+    const review = (scope: { rootIssueId: string } | { projectIds: string[] }) => ({
+      trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review",
+        trustBoundary: { mode: "low_trust_review", companyId, ...scope } },
+    });
+    for (const { agentId, runId, issueId: offeredId, userId } of [a, b]) {
+      // Each offer is outside its review scope. Only its own authenticated
+      // human assignment can authorize the exact running task.
+      await db.update(heartbeatRuns).set({
+        contextSnapshot: { issueId: offeredId, executionPolicy: review({ projectIds: [randomUUID()] }) },
+      }).where(eq(heartbeatRuns.id, runId));
+      await db.insert(agentWakeupRequests).values({ companyId, agentId, runId, status: "completed",
+        requestedByActorType: "user", requestedByActorId: userId, source: "assignment", reason: "issue_assigned",
+        payload: { issueId: offeredId, _paperclipWakeContext: { source: "issue.assignment" } } });
+      const id = randomUUID(), issueId = randomUUID();
+      await db.insert(issues).values({ id: issueId, companyId, title: "Review this task", assigneeAgentId: agentId });
+      await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, status: "queued",
+        contextSnapshot: { issueId, executionPolicy: review({ rootIssueId: issueId }) } });
+      queued.push(id);
+    }
+    const reader = createDb(database.connectionString);
+    const meter = meterDatabaseStatements(reader, database.connectionString);
+    try {
+      const both = [a.runId, b.runId, ...queued];
+      const before = meter.read().statements;
+      await executionProjectionsForRuns(reader, companyId, [a.runId, queued[0]!], now);
+      const single = meter.read().statements - before;
+      const visible = await executionProjectionsForRuns(reader, companyId, both, now);
+      for (const id of both) expect(visible.get(id)?.manualPickup).toBe("claude_duet");
+      expect(single).toBeGreaterThan(0);
+      expect(meter.read().statements - before).toBe(2 * single);
+      for (const { issueId } of [a, b]) {
+        await db.update(issues).set({ visibility: "private", privacyRootIssueId: issueId,
+          createdByUserId: b.userId, responsibleUserId: b.userId }).where(eq(issues.id, issueId));
+      }
+      const restricted = await executionProjectionsForRuns(reader, companyId, both, now);
+      expect(restricted.get(a.runId)?.cause).toBe("duet_task_access");
+      expect(restricted.get(a.runId)?.manualPickup).toBeUndefined();
+      expect(restricted.get(b.runId)?.manualPickup).toBe("claude_duet");
+      await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.runId, b.runId));
+      const cancelled = await executionProjectionsForRuns(reader, companyId, both, now);
+      expect(cancelled.get(b.runId)?.cause).toBe("duet_task_access");
+      expect(cancelled.get(queued[1]!)?.manualPickup).toBe("claude_duet");
+    } finally {
+      meter.uninstall();
+      await reader.$client.end({ timeout: 1 });
+    }
   });
 
   it("batches Muse offered/claimed, Dot offered, and Grok Bot offered runs without calling them working", async () => {
@@ -142,6 +220,26 @@ const now = new Date("2026-10-13T18:36:00Z");
       meter.uninstall();
       await reader.$client.end({ timeout: 1 });
     }
+  });
+
+  it("updates an offered Muse run when detector contact stops and returns without accepting it", async () => {
+    const f = await fixture("muse");
+    const contact = new Date(now.getTime() - 90_000);
+    const persist = (receiverContactAt: Date) => db.update(museAgentBindings)
+      .set({ receiverContactAt }).where(eq(museAgentBindings.id, f.bindingId));
+    const read = async (at: Date) => (await executionProjectionsForRuns(db, f.companyId, [f.runId], at)).get(f.runId);
+    await persist(contact);
+    const waiting = { phase: "waiting_for_provider", label: "Waiting for Muse", cause: null,
+      lastConfirmedActivityAt: now.toISOString(), canStop: true };
+    expect(await read(now)).toMatchObject(waiting);
+    const next = new Date(now.getTime() + 15_000);
+    expect(await read(next)).toMatchObject({ ...waiting, cause: "muse_receiver_wait", label: "No recent Muse detector check" });
+    await persist(next);
+    expect(await read(new Date(next.getTime() + 15_000))).toMatchObject(waiting);
+    const accepted = new Date(now.getTime() + 45_000);
+    await db.update(museRunnerAssignments).set({ status: "accepted", claimedAt: accepted, nativeAcceptedAt: accepted })
+      .where(eq(museRunnerAssignments.id, f.assignmentId));
+    expect(await read(accepted)).toMatchObject({ phase: "working", cause: null });
   });
 
   it("batches direct Muse receiver waits only for exact queued agents and bindings", async () => {
@@ -192,7 +290,7 @@ const now = new Date("2026-10-13T18:36:00Z");
       const projections = await executionProjectionsForRuns(reader, companyId, [staleRun, foreignRun, ...unchanged], now);
       expect(museReceiverReads()).toHaveLength(1);
       expect(projections.get(staleRun)).toMatchObject({
-        phase: "queued", cause: "muse_receiver_wait", label: "Waiting for Muse connection", canStop: true,
+        phase: "queued", cause: "muse_receiver_wait", label: "No recent Muse detector check", canStop: true,
       });
       expect(projections.has(foreignRun)).toBe(false);
       for (const id of unchanged) expect(projections.get(id)).toMatchObject({ phase: "queued", cause: null, canStop: true });

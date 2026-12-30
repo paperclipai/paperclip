@@ -8,6 +8,7 @@ type MarkdownNode = {
 };
 
 const BARE_ISSUE_IDENTIFIER_RE = /^[A-Z][A-Z0-9]*-\d+$/i;
+const NON_ISSUE_PATH_SEGMENTS = new Set(["all", "active", "backlog", "done", "recent"]);
 const ISSUE_SCHEME_RE = /^issue:\/\/:?([^?#\s]+)([?#].*)?$/i;
 const ISSUE_REFERENCE_TOKEN_RE = /issue:\/\/:?[^\s<>()]+|https?:\/\/[^\s<>()]+|\/(?:[^\s<>()/]+\/)*issues\/[A-Z][A-Z0-9]*-\d+(?=$|[\s<>)\],.;!?:])|\b[A-Z][A-Z0-9]*-\d+\b/gi;
 const BARE_BOARD_PATH_RE = /(^|[\s(["'“‘—–,;])(\/([A-Za-z][A-Za-z0-9]*)(\/[a-z][^\s<>()"'“”‘’`|]*))/g;
@@ -29,9 +30,11 @@ export function parseIssuePathIdFromPath(pathOrUrl: string | null | undefined): 
 
   const segments = pathname.split("/").filter(Boolean);
   const issueIndex = segments.findIndex((segment) => segment === "issues");
-  if (issueIndex === -1 || issueIndex === segments.length - 1) return null;
+  if (issueIndex === -1 || issueIndex > 1 || segments.length !== issueIndex + 2) return null;
+  if (issueIndex === 1 && (segments[0] === "api" || segments[0]!.toLowerCase() === "projects")) return null;
   const issuePathId = safeDecodeURIComponent(segments[issueIndex + 1] ?? "");
   if (!issuePathId || issuePathId.startsWith(":")) return null;
+  if (NON_ISSUE_PATH_SEGMENTS.has(issuePathId.toLowerCase())) return null;
   return BARE_ISSUE_IDENTIFIER_RE.test(issuePathId) ? issuePathId.toUpperCase() : issuePathId;
 }
 

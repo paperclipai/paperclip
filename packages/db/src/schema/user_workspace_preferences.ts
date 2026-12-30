@@ -9,6 +9,8 @@ export const userWorkspacePreferences = pgTable("user_workspace_preferences", {
   classicWorkspaceEnabled: boolean("classic_workspace_enabled").notNull().default(false),
   /** IANA zone reported by the person's browser, used to read their times and dates. */
   timeZone: text("time_zone"),
+  /** Cmd/Ctrl+Enter sends instead of Enter. Null: no choice, so the instance default applies. */
+  submitWithModEnter: boolean("submit_with_mod_enter"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, table => ({

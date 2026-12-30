@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
+import { context, trace } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import {
@@ -1274,6 +1277,72 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     await request(scopedKeyServer)
       .get(`/api/companies/by-prefix/${companyRow!.issue_prefix}/chats/codie/bootstrap`)
       .expect(403);
+  });
+
+  it("emits compact Server-Timing and endpoint-gated foldable OTel spans on batch GET /companies/:companyId/issues/chat-bootstrap", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "Bootstrap batch timing");
+    const first = await seedTask(f.companyId, { userId: f.userId });
+    const second = await seedTask(f.companyId, { userId: f.userId, conversation: true });
+    const server = app(f.actor);
+
+    const exporter = new InMemorySpanExporter();
+    const provider = new TracerProvider({
+      spanProcessors: [new SimpleSpanProcessor({ exporter })],
+    });
+    const manager = new AsyncLocalStorageContextManager().enable();
+    context.setGlobalContextManager(manager);
+    trace.setGlobalTracerProvider(provider);
+
+    try {
+      vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "");
+      const noOtelRes = await request(server)
+        .get(`${url(f.companyId)}?ids=${first.issueId},${second.identifier},${randomUUID()}`)
+        .expect(200);
+      expect(noOtelRes.body.items).toHaveLength(2);
+      const noOtelHeader = String(noOtelRes.headers["server-timing"] ?? "");
+      expect(noOtelHeader).toMatch(/^paperclip_chat_boot;dur=\d+\.\d+, /);
+      expect(noOtelHeader).toContain("cb_resolve;dur=");
+      expect(noOtelHeader).toContain("cb_filter;dur=");
+      expect(noOtelHeader).toContain("cb_batch;dur=");
+      expect(noOtelHeader).not.toContain(f.companyId);
+      expect(noOtelHeader).not.toContain(first.issueId);
+      expect(exporter.getFinishedSpans()).toHaveLength(0);
+
+      vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "otel-collector.internal:4318");
+      const rootTracer = trace.getTracer("http.server.test");
+      await rootTracer.startActiveSpan("GET /api/companies/:companyId/issues/chat-bootstrap", async (httpSpan) => {
+        const tracedRes = await request(server)
+          .get(`${url(f.companyId)}?ids=${first.issueId},${second.identifier},${randomUUID()}`)
+          .expect(200);
+        expect(tracedRes.body.items).toHaveLength(2);
+        httpSpan.end();
+      });
+
+      const spans = exporter.getFinishedSpans();
+      const byName = new Map(spans.map((span) => [span.name, span]));
+      const httpSpan = byName.get("GET /api/companies/:companyId/issues/chat-bootstrap")!;
+      const rootSpan = byName.get("chat_bootstrap.read")!;
+      const resolveSpan = byName.get("chat_bootstrap.resolve")!;
+      const filterSpan = byName.get("chat_bootstrap.filter")!;
+      const batchSpan = byName.get("chat_bootstrap.batch")!;
+
+      expect(rootSpan.instrumentationScope.name).toBe("paperclip.chat-bootstrap");
+      expect(rootSpan.parentSpanContext?.spanId).toBe(httpSpan.spanContext().spanId);
+      expect(resolveSpan.parentSpanContext?.spanId).toBe(rootSpan.spanContext().spanId);
+      expect(filterSpan.parentSpanContext?.spanId).toBe(rootSpan.spanContext().spanId);
+      expect(batchSpan.parentSpanContext?.spanId).toBe(rootSpan.spanContext().spanId);
+      expect(rootSpan.attributes).toEqual({
+        "chat_bootstrap.kind": "batch_issues",
+        "chat_bootstrap.requested_count": 3,
+        "chat_bootstrap.item_count": 2,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      trace.disable();
+      context.disable();
+      manager.disable();
+      await provider.shutdown();
+    }
   });
 });
 
