@@ -13,6 +13,7 @@ import {
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { hasConversationContinuationPolicy } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
+import { acknowledgedSteeringInputsSql } from "./queued-comment-delivery.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
 import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
 import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
@@ -386,6 +387,7 @@ export async function buildExecutionContinuation(input: {
     input.previousContextRunId
       ? db
           .select({ context: heartbeatRuns.contextSnapshot, status: heartbeatRuns.status,
+            steered: acknowledgedSteeringInputsSql(),
             errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error })
           .from(heartbeatRuns)
           .where(
@@ -577,12 +579,17 @@ export async function buildExecutionContinuation(input: {
     ? priorEnvelope.messages.map(object).filter((message) =>
         !priorRejectedIds || !priorRejectedIds.has(String(message.id ?? "")))
     : null;
+  const alreadySteered = (message: typeof messages[number]) => {
+    const sent = previousRun?.steered?.[message.id];
+    return !message.deleted && sent?.updatedAt === message.updatedAt &&
+      sent.bodyHash === createHash("sha256").update(message.body).digest("hex");
+  };
   const deltaMessages =
     deliveredMessages && input.previousContextRunId
       ? messages.filter(
           (message) =>
             originCommentIds.includes(message.id) ||
-            !deliveredMessages.some(
+            !alreadySteered(message) && !deliveredMessages.some(
               (prior) =>
                 prior.id === message.id &&
                 prior.updatedAt === message.updatedAt &&

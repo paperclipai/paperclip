@@ -79,10 +79,10 @@ async function undeliveredCommentIds(
     }
   }
   if (valid.size === 0) return [];
-  const firstTurn = await firstTurnDeliveredCommentIds(db, { companyId, issueId, agentId, commentIds: [...valid] });
+  const received = await providerInputCommentIds(db, { companyId, issueId, agentId, commentIds: [...valid] }, true);
   const historyRead = await historyReadDeliveredCommentIds(db, { companyId, issueId, agentId,
-    commentIds: [...valid].filter(id => !firstTurn.has(id)) });
-  return commentIds.filter(id => valid.has(id) && !firstTurn.has(id) && !historyRead.has(id));
+    commentIds: [...valid].filter(id => !received.has(id)) });
+  return commentIds.filter(id => valid.has(id) && !received.has(id) && !historyRead.has(id));
 }
 
 /**
@@ -134,11 +134,48 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
                     and position('## Current request and continuation context' in coalesce(submitted.payload #>> '{prpEvent,payload,text}', '')) > 0)))
           or jsonb_path_exists(delivered_run.context_snapshot, '$.paperclipWake.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text)))))
+    or ${steeredCommentDeliveredSql(companyId, issueId, input.agentId)}
     or ${firstTurnDeliveredSql(companyId, issueId, input.agentId)}
     or ${historyReadDeliveredSql(companyId, issueId, input.agentId)}
     or ${replacedSwarmRequestSql(companyId)})`,
   ));
   return new Set(rows.map(row => row.id));
+}
+
+function acknowledgedSteeringSql(run: SQL, commentId: SQL, sent: SQL) {
+  return sql`(${sent}->>'runId' = ${run}.id::text
+    and (${run}.result_json->'queuedSteeringAcknowledgements'->${commentId}->>'status' = 'acknowledged'
+      or exists (select 1 from ${heartbeatRunEvents} ack
+      where ack.company_id = ${run}.company_id and ack.run_id = ${run}.id
+        and ack.agent_id = ${run}.agent_id and ack.event_type = 'item.completed'
+        and ack.source_event_id is not null
+        and ack.payload #>> '{prpEvent,payload,kind}' = 'steering_acknowledgement'
+        and nullif(ack.payload #>> '{prpEvent,turnId}', '') is not null
+        and ack.payload #>> '{prpEvent,itemId}' =
+          (ack.payload #>> '{prpEvent,turnId}') || ':steer:' || ${commentId})))`;
+}
+
+export function steeredCommentDeliveredSql(companyId: string, issueId: string, agentId: string, runId?: string) {
+  const id = sql`${issueComments.id}::text`;
+  const sent = sql`steered.context_snapshot->'queuedSteeringInputs'->${id}`;
+  return sql`(${issueComments.deletedAt} is null and exists (select 1 from ${heartbeatRuns} steered
+    where steered.company_id = ${companyId} and steered.agent_id = ${agentId}
+      and steered.status = 'succeeded' ${runId ? sql`and steered.id = ${runId}` : sql``}
+      and (steered.native_issue_id = ${issueId} or (steered.native_issue_id is null
+        and steered.context_snapshot->>'issueId' = ${issueId}))
+      and ${acknowledgedSteeringSql(sql`steered`, id, sent)}
+      and ${sent}->>'updatedAt' = to_char(${issueComments.updatedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+      and ${sent}->>'bodyHash' = encode(sha256(convert_to(${issueComments.body}, 'UTF8')), 'hex')))`;
+}
+
+export function acknowledgedSteeringInputsSql() {
+  const inputs = sql`${heartbeatRuns.contextSnapshot}->'queuedSteeringInputs'`;
+  return sql<Record<string, { bodyHash: string; updatedAt: string }> | null>`case when ${heartbeatRuns.status} = 'succeeded'
+    and jsonb_typeof(${inputs}) = 'object' then
+      (select jsonb_object_agg(input.id, input.sent)
+        from jsonb_each(${inputs}) input(id, sent)
+        where ${acknowledgedSteeringSql(sql`${heartbeatRuns}`, sql`input.id`, sql`input.sent`)})
+    end`;
 }
 
 /**
@@ -355,9 +392,17 @@ export function acceptedFirstTurnCommentIdsSql(run: { id: typeof heartbeatRuns.i
 export async function firstTurnDeliveredCommentIds(tx: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; commentIds: string[];
 }): Promise<Set<string>> {
+  return providerInputCommentIds(tx, input, false);
+}
+
+async function providerInputCommentIds(tx: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; agentId: string; commentIds: string[];
+}, includeSteered: boolean): Promise<Set<string>> {
   if (input.commentIds.length === 0) return new Set();
+  const first = firstTurnDeliveredSql(input.companyId, input.issueId, input.agentId);
   const rows = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
-    inArray(issueComments.id, input.commentIds), firstTurnDeliveredSql(input.companyId, input.issueId, input.agentId)));
+    inArray(issueComments.id, input.commentIds),
+    includeSteered ? sql`(${first} or ${steeredCommentDeliveredSql(input.companyId, input.issueId, input.agentId)})` : first));
   return new Set(rows.map(row => row.id));
 }

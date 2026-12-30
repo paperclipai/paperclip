@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, agentWakeupRequests, assets, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueAttachments,
+  agents, agentWakeupRequests, assets, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns, issueAttachments,
   issueComments, issues,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -12,6 +12,12 @@ import {
   claimFirstTurnQueuedInput, deferredWakeJoinsFirstTurn, firstTurnClaimedCommentIds, firstTurnQueuedCommentIds, firstTurnTakesAllQueuedComments,
   firstTurnWakeColumns, firstTurnWakeContextFields, firstTurnWakePayloadFields, runAcceptsFirstTurnQueuedInput,
 } from "./first-turn-queued-input.js";
+import { createQueuedCommentSteeringAdapter } from "../../modules/wake-queue/adapters/queued-comment-board-postgres.js";
+import { createSteerQueuedComment } from "../../modules/wake-queue/application/queued-comment-use-cases.js";
+import { queuedCommentQueueRevision } from "../issue-queued-comment-queue.js";
+import { settleConversationTurnForRun } from "../agent-conversations.js";
+import { buildExecutionContinuation } from "../execution-continuation.js";
+import * as nativeSession from "./native-session-executor.js";
 import { uniqueIssuePrefix } from "../../__tests__/helpers/issue-prefix.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -64,6 +70,90 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
   const accept = (f: { companyId: string; agentId: string }, runId: string) => appendHeartbeatRunEvent(db, {
     companyId: f.companyId, runId, agentId: f.agentId, eventType: "turn.accepted", stream: "system", level: "info", message: "turn accepted" });
   const readRun = async (id: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]!;
+
+  it.each(["on time", "late", "at completion"] as const)("counts a steering receipt arriving %s only for the sent revision", async timing => {
+    const f = await seed();
+    const build = (previousContextRunId?: string, commentId?: string) => buildExecutionContinuation({
+      ...f, db, previousContextRunId, context: { issueId: f.issueId, commentId }, summary: null, exposeLowTrustRaw: false,
+    });
+    const [opening] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+      authorType: "user", authorUserId: USER, body: "Start work" }).returning();
+    if (timing === "late") await db.update(issues).set({ conversationAgentId: f.agentId, conversationUserId: USER,
+      conversationState: "active", originKind: "agent_conversation", originId: `agent:${f.agentId}:user:${USER}` })
+      .where(eq(issues.id, f.issueId));
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, executionContinuation: await build(),
+      conversationSessionGeneration: 0, wakeCommentId: opening!.id } }).where(eq(heartbeatRuns.id, f.runId));
+    await db.insert(heartbeatRunEvents).values({ ...f, seq: 1, eventType: "turn.accepted" });
+    const commentId = await queueMessage(f, "Please also push the branch");
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+    const [comment] = await db.select().from(issueComments).where(eq(issueComments.id, commentId));
+    const revision = queuedCommentQueueRevision({ queueId: wake!.id, comments: [comment!] });
+    const receipt = { ...f, eventType: "item.completed", payload: { prpEvent: {
+      turnId: "turn", itemId: `turn:steer:${commentId}`, payload: { kind: "steering_acknowledgement" },
+    } } };
+    const finish = () => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, f.runId));
+    const confirm = () => db.insert(heartbeatRunEvents).values({ ...receipt, seq: 3, sourceEventId: randomUUID() });
+    const send = vi.spyOn(nativeSession, "steerNativeSession");
+    const steer = () => createSteerQueuedComment(createQueuedCommentSteeringAdapter(db))({
+      issue: { id: f.issueId, companyId: f.companyId }, targetRunId: f.runId, queueId: wake!.id, revision, commentId,
+      actor: { actorType: "user", actorId: USER, agentId: null, runId: null, agentApiKeyId: null },
+    });
+    const delivered = () => deliveredQueuedCommentIds(db, { ...f, commentIds: [commentId] });
+    try {
+      if (timing === "late") {
+        send.mockRejectedValueOnce(new nativeSession.NativeSessionSteeringError("steering_timeout", "Timed out"));
+        await expect(steer()).rejects.toMatchObject({ code: "steering_timeout" });
+        expect(await delivered()).toEqual(new Set());
+      } else if (timing === "at completion") {
+        send.mockImplementationOnce(async () => {
+          await confirm();
+          await finish();
+          return { turnId: "turn" };
+        });
+        await expect(steer()).rejects.toMatchObject({ code: "queued_comment_stale_target" });
+      } else {
+        send.mockResolvedValueOnce({ turnId: "turn" });
+        expect((await steer()).queue.entries).toEqual([]);
+      }
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ message: comment!.body, correlationId: commentId }));
+    } finally {
+      send.mockRestore();
+    }
+    if (timing !== "at completion") await finish();
+    if (timing === "late") {
+      await db.insert(heartbeatRunEvents).values({ ...receipt, seq: 2 });
+      expect(await delivered()).toEqual(new Set());
+    }
+    if (timing === "late") await confirm();
+    expect(await undeliveredLegacyUserCommentIds(db, f.companyId, f.issueId, f.agentId, [commentId])).toEqual([]);
+    const settleChat = async () => {
+      await settleConversationTurnForRun(db, f.companyId, f.runId);
+      return (await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.conversationState;
+    };
+    if (timing === "late") {
+      await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
+        authorAgentId: f.agentId, createdByRunId: f.runId, body: "Done." });
+      expect(await settleChat()).toBe("waiting");
+    }
+    const next = await queueMessage(f, "Check the tests too");
+    if (timing === "late") expect(await settleChat()).toBe("active");
+    const resumed = await build(f.runId, next);
+    expect(resumed.messages.map(m => m.id)).toContain(commentId);
+    expect(resumed.resumeDelta?.messages.filter(m => !m.createdByRunId).map(m => m.id)).toEqual([next]);
+    expect(await delivered()).toEqual(new Set([commentId]));
+    expect((await build(f.runId, commentId)).resumeDelta?.messages.map(m => m.id)).toContain(commentId);
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.runId));
+    expect((await build(f.runId, next)).resumeDelta?.messages.map(m => m.id)).toContain(commentId);
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(issueComments).set({ body: "Do not push" }).where(eq(issueComments.id, commentId));
+    expect(await delivered()).toEqual(new Set());
+    expect((await build(f.runId, next)).resumeDelta?.messages.map(m => m.id)).toContain(commentId);
+    await db.update(issueComments).set({ body: comment!.body, updatedAt: new Date(comment!.updatedAt.getTime() + 1000) })
+      .where(eq(issueComments.id, commentId));
+    expect(await delivered()).toEqual(new Set());
+    expect((await build(f.runId, next)).resumeDelta?.messages.map(m => m.id)).toContain(commentId);
+  });
 
   it("takes no queued message into a swarm run, whose only instruction is the recorded request", async () => {
     const f = await seed();

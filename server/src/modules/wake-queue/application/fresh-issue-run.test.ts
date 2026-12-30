@@ -2,6 +2,32 @@ import { describe, expect, it, vi } from "vitest";
 import { createFreshIssueRunAdmission, type FreshIssueRunStore } from "./fresh-issue-run.js";
 
 describe("createFreshIssueRunAdmission", () => {
+  it("keeps new input when a completed turn already received part of a deferred wake", async () => {
+    const insertQueuedRun = vi.fn<FreshIssueRunStore<{ id: string }>["insertQueuedRun"]>().mockResolvedValue({ id: "run" });
+    const admit = createFreshIssueRunAdmission({
+      saveReceipt: async () => ({ id: "new" }),
+      readCommentCandidates: async () => ({
+        handoffAgentId: null, steeredCommentIds: new Set(["sent", "explicit"]),
+        candidates: [{ id: "deferred", reason: "issue_commented", idempotencyKey: null,
+          payload: { _paperclipWakeContext: { wakeCommentIds: ["sent", "pending", "explicit"] } } }],
+      }),
+      readUndeliveredLegacyCommentIds: async (_issueId, _agentId, ids) => ids,
+      notifyRunMilestones: async () => {}, insertQueuedRun, bindReceipts: async () => {},
+    });
+    await admit({
+      receipt: { agentId: "agent", source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: { issueId: "issue" }, requestedByActorType: "user", requestedByActorId: "user", idempotencyKey: null },
+      issue: { id: "issue", assigneeAgentId: "agent", isConversation: false },
+      contextSnapshot: { issueId: "issue", wakeCommentIds: ["explicit", "new"] },
+      ownsReconstructionContinuation: false, resolveSessionIdBefore: async () => null, continuationAttempt: 0,
+      explicitContinuationRunId: null, retryOfRunId: null, reconciledSourceRunId: null, reconciledRestoreRetryCount: null,
+      resolveResponsibleUserId: async () => "user", recordContinuationDelivery: async () => {},
+    });
+    expect(insertQueuedRun.mock.calls[0]![0].contextSnapshot).toMatchObject({
+      wakeCommentIds: ["pending", "explicit", "new"], queuedCommentSourceWakeIds: ["deferred"],
+    });
+  });
+
   it("overlaps receipt insert, milestone notify, responsible user, and session lookup before inserting the run", async () => {
     let releaseReceipt!: () => void;
     let receiptStarted!: () => void;

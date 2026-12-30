@@ -1,4 +1,5 @@
 import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
+import { steeredCommentDeliveredSql } from "./queued-comment-delivery.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -495,6 +496,7 @@ export async function settleConversationTurn(
               eq(issueComments.issueId, issueId),
               isNull(issueComments.deletedAt),
               sql`${issueComments.authorUserId} is not null`,
+              sql`not ${steeredCommentDeliveredSql(run.companyId, issueId, issue.conversationAgentId!, run.id)}`,
               wake ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (select cursor.created_at, cursor.id from issue_comments cursor where cursor.id = ${wake.id}::uuid)` : undefined,
             ),
           )
