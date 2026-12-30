@@ -12,10 +12,8 @@ import type { ToolCredentialSecretRef } from "@paperclipai/shared";
 import { conflict, forbidden, notFound } from "../../../errors.js";
 import { logActivity } from "../../activity-log.js";
 import { readRegisteredDiscordCommandRegistration } from "../../chat-discord-command-registration-store.js";
-import type {
-  DiscordNativeCommandInvocation,
-  DiscordNativeCommandResponse,
-} from "../../chat-discord-native-commands.js";
+import type { DiscordNativeCommandInvocation } from "../../chat-discord-native-commands.js";
+import type { DiscordNativeCommandResponse } from "../../chat-sdk-runtime.js";
 import type {
   chatCredentialMutationLease,
   CredentialMutationLeaseGuard,
