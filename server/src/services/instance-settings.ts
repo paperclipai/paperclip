@@ -279,13 +279,18 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableClaudeDuet: parsed.data.enableClaudeDuet ?? false,
       enableChatConnectors: parsed.data.enableChatConnectors ?? false,
       enableMicrosoftTeamsBot: parsed.data.enableMicrosoftTeamsBot ?? false,
+      enableTelegramBot:
+        raw !== null && typeof raw === "object" && !Array.isArray(raw) && "enableTelegramBot" in raw
+          ? (parsed.data.enableTelegramBot ?? false)
+          : (parsed.data.enableChatConnectors ?? false),
       enablePaperclipNotebook: parsed.data.enablePaperclipNotebook ?? false,
       enableGoogleWorkspaceConnector: parsed.data.enableGoogleWorkspaceConnector ?? false,
       enableGoogleWorkspaceSelfManagedConnector: parsed.data.enableGoogleWorkspaceSelfManagedConnector ?? true,
       enableAgentChat: true,
       enableCombinedInboxTasks: parsed.data.enableCombinedInboxTasks ?? true,
       enableArtifactsV1: parsed.data.enableArtifactsV1 ?? true,
-      enableClassicTaskInterface: parsed.data.enableClassicTaskInterface ?? false,
+      // Classic Task Interface has been removed; ignore historical on values.
+      enableClassicTaskInterface: false,
       enableLegacyComposerSubmit: parsed.data.enableLegacyComposerSubmit ?? false,
       enableIssuePlanDecompositions: parsed.data.enableIssuePlanDecompositions ?? false,
       enableExperimentalFileViewer: parsed.data.enableExperimentalFileViewer ?? false,
@@ -351,6 +356,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableClaudeDuet: false,
     enableChatConnectors: false,
     enableMicrosoftTeamsBot: false,
+    enableTelegramBot: false,
     enablePaperclipNotebook: false,
     enableGoogleWorkspaceConnector: false,
     enableGoogleWorkspaceSelfManagedConnector: true,
@@ -446,6 +452,7 @@ export function applyManagedExperimentalOverlay(
       || key === "enableInteractiveDecisionViews"
       || key === "enableDottasRightTask"
       || key === "enableStatusCards"
+      || key === "enableClassicTaskInterface"
       || key === "enableStreamlinedUi"
     ) continue;
     next[key] = value;
@@ -817,6 +824,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           || key === "enableInteractiveDecisionViews"
           || key === "enableDottasRightTask"
           || key === "enableStatusCards"
+          || key === "enableClassicTaskInterface"
           || key === "enableStreamlinedUi"
         ) continue;
         if (enabled && patch[key as ManagedExperimentalFeatureKey] === false) {

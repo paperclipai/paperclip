@@ -84,6 +84,7 @@ import {
   slackToolCallSchema,
   slackSearchConfigSchema,
   microsoftTeamsToolCallSchema,
+  discordToolCallSchema,
   // Agent
   submitAgentCommentarySchema,
   sendChatMessageSchema,
@@ -2782,6 +2783,17 @@ for (const [method, path, summary, body] of [
   });
 }
 
+for (const [method, path, summary, body] of [
+  ["get", "/api/companies/{companyId}/discord/endpoints/{endpointId}/capabilities", "Inspect Discord bot capabilities and channel permissions", undefined],
+  ["post", "/api/companies/{companyId}/discord/tasks/{issueId}/tools", "Execute a task-bound Discord bot tool", discordToolCallSchema],
+] as const) {
+  registry.registerPath({ method, path, tags: ["chat-channels"], summary,
+    description: "Discord task tools. Current company, endpoint, linked Discord requester, live guild/channel permissions, private-source taint boundary, and action permissions are revalidated on every call. Bot credentials remain server-side.",
+    request: { params: z.object(Object.fromEntries([...path.matchAll(/\{([^}]+)\}/g)].map(match => [match[1], z.string().uuid()]))), ...(body ? { body: jsonBody(body) } : {}) },
+    responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+  });
+}
+
 // ─── Chat Channels ─────────────────────────────────────────────────────────
 
 registry.registerPath({
@@ -3086,6 +3098,26 @@ registry.registerPath({
   description: "Requires a connection manager and active company membership. Reuses only the actor's verified identity in the same workspace; otherwise returns paginated account choices and sends a private connection challenge. The account holder must confirm it while signed in before linking or test delivery. Revoked and conflicting links cannot be overwritten. The request ID prevents duplicate or ambiguous sends from being replayed.",
   request: { params: z.object({ endpointId: z.string().uuid() }), body: jsonBody(slackTestMessageSchema) },
   responses: { 200: r.ok(slackTestMessageResultSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable, 429: { description: "Wait before sending another test message" } },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:test",
+  method: "post", path: "/api/chat-endpoints/{endpointId}/telegram/test-message", tags: ["chat-channels"],
+  summary: "Send a one-off test DM to the caller's linked Telegram account",
+  description: "Requires a signed-in connection manager with an active linked Telegram account and direct messages enabled. Idempotent per requestId and rate-limited.",
+  request: { params: z.object({ endpointId: z.string().uuid() }), body: jsonBody(z.object({ requestId: z.string().uuid() }).strict()) },
+  responses: { 200: r.ok(z.object({ status: z.literal("sent"), telegramUrl: z.string().nullable().optional() })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable, 429: { description: "Wait before sending another test message" } },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post", path: "/api/chat-endpoints/{endpointId}/telegram/sync-avatar", tags: ["chat-channels"],
+  summary: "Upload the assigned agent's avatar to Telegram via setMyProfilePhoto",
+  description: "Renders the assigned agent's 512x512 PNG avatar and uploads it to the connected Telegram bot, persisting avatarSyncedAt.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: { 200: r.ok(z.object({ avatarSyncedAt: z.string() })), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
 });
 
 for (const action of ["registration", "install", "resume"] as const) {

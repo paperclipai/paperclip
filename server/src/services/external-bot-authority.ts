@@ -101,7 +101,12 @@ const duetGrantAuthority = and(
  * agent list only consider bindings with queued work. Retain all operator
  * evidence in this one query so the normal permission decision needs no reads. */
 export async function availableDuetBindings(db: Db, companyId?: string, agentIds?: readonly string[]) {
-  const available = new Map<string, string>();
+  const operators = await availableDuetOperators(db, companyId, agentIds);
+  return new Map([...operators].map(([agentId, { bindingId }]) => [agentId, bindingId]));
+}
+
+export async function availableDuetOperators(db: Db, companyId?: string, agentIds?: readonly string[]) {
+  const available = new Map<string, { bindingId: string; operatorId: string }>();
   if (agentIds?.length === 0 || !await externalBotEnabled(db, "claude_duet", db)) return available;
   const rows = await db.select({
     bindingId: dotAgentBindings.id, agentId: dotAgentBindings.agentId, ...operatorColumns,
@@ -129,7 +134,7 @@ export async function availableDuetBindings(db: Db, companyId?: string, agentIds
     ));
   for (const row of rows) {
     if (row.membership.membershipRole !== "viewer" && (await operatorPermissionDecision(db, row)).allowed) {
-      available.set(row.agentId, row.bindingId);
+      available.set(row.agentId, { bindingId: row.bindingId, operatorId: row.membership.principalId });
     }
   }
   return available;

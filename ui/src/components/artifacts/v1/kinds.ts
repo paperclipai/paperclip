@@ -142,6 +142,8 @@ export function mediaKindOf(subject: ArtifactSubject): MediaKind {
 }
 
 const KIND_BY_EXT: Record<string, ArtifactKind> = {
+  png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", svg: "image", avif: "image", bmp: "image", ico: "image", heic: "image",
+  mp4: "video", mov: "video", webm: "video", m4v: "video", ogv: "video",
   md: "document", markdown: "document", txt: "document",
   pdf: "pdf",
   ppt: "slides", pptx: "slides", key: "slides",

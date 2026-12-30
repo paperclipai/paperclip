@@ -69,6 +69,8 @@ export interface InstanceExperimentalSettings {
   enableChatConnectors: boolean;
   /** Exposes Microsoft Teams Bot setup and Board surfaces independently of other chat connectors; existing delivery continues when hidden. */
   enableMicrosoftTeamsBot: boolean;
+  /** Exposes Telegram Bot setup and Board surfaces independently of other chat connectors; existing delivery continues when hidden. */
+  enableTelegramBot: boolean;
   /** @deprecated Compatibility key only. Assistant connections (MCP) are always enabled. */
   enablePublicMcp: boolean;
   /** Enable the standalone Dot choice and dedicated agent MCP connection independently of the general Runner rollout. */
@@ -97,6 +99,7 @@ export interface InstanceExperimentalSettings {
   enableCombinedInboxTasks: boolean;
   /** The artifact presentation from the artifact directions lab (MVP V1) on the Artifacts page, the panel's Artifacts tab and the task thread. */
   enableArtifactsV1: boolean;
+  /** @deprecated Compatibility key only. Classic Task Interface has been removed. */
   enableClassicTaskInterface: boolean;
   /** Require Cmd/Ctrl+Enter to submit task replies and new tasks. */
   enableLegacyComposerSubmit: boolean;
