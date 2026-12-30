@@ -83,7 +83,7 @@ import { badRequest, conflict, forbidden, notFound, unprocessable } from "../err
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { assertManagedSandboxAllowsHostWorkspaceCommand, assertManagedSandboxAllowsHostWorkspaceFolder } from "../services/managed-sandbox-host-floor.js";
-import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
+import { assertBoard, assertBoardOrAgent, assertCompanyAccess, boardAccessRequired, getAccessibleResource, getActorInfo } from "./authz.js";
 import { assertStandardTrustAgent, isStandardTrustRequest } from "./agent-person-authz.js";
 import { canActorReadPrivateAgent, isDirectSubordinateAgent } from "../services/agent-privacy.js";
 import { resolveActorResponsibleUserIds } from "../services/authorization-read-scope.js";
@@ -1155,8 +1155,8 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     if (req.actor.type === "agent") {
       await assertAgentCanMutateProjects(req, project.companyId);
       if (subjectType !== "agent") {
-        res.status(403).json({ error: "Agents can only add subordinate agents to a private project" });
-        return;
+        // Sharing with a person or team is the owner's step; name the page that holds it.
+        throw boardAccessRequired(req);
       }
       if (!(await isDirectSubordinateAgent(db, project.companyId, req.actor.agentId, subjectId))) {
         res.status(403).json({ error: "Agents can only add subordinate agents they manage to a private project" });
