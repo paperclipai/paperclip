@@ -247,18 +247,38 @@ function SelectOption({
   );
 }
 
-function restoreInlineTaskDraft(draft: QuestionDraft, inlineOption?: QuestionFormProps["inlineTextOption"]): QuestionDraft {
-  if (!inlineOption) return draft;
+function restoreQuestionDraft(
+  draft: QuestionDraft,
+  questionSet: PaperclipQuestionSet,
+  inlineOption?: QuestionFormProps["inlineTextOption"],
+): QuestionDraft {
+  let next = draft;
+  for (const question of questionSet.questions) {
+    if (question.answerMode !== "text") continue;
+    const answer = next.answers[question.id];
+    if (answer && answer.text === undefined && answer.customText !== undefined && next.customActive[question.id] !== false) {
+      const { customText, ...rest } = answer;
+      next = {
+        ...next,
+        answers: {
+          ...next.answers,
+          [question.id]: { ...rest, text: customText },
+        },
+        customActive: { ...next.customActive, [question.id]: false },
+      };
+    }
+  }
+  if (!inlineOption) return next;
   const { questionId, optionId, followUp } = inlineOption;
-  if (draft.answers[followUp.id] || !draft.customActive[questionId]) return draft;
+  if (next.answers[followUp.id] || !next.customActive[questionId]) return next;
   return {
-    ...draft,
+    ...next,
     answers: {
-      ...draft.answers,
+      ...next.answers,
       [questionId]: { selectedOptionIds: [optionId] },
-      [followUp.id]: { text: draft.answers[questionId]?.customText ?? "" },
+      [followUp.id]: { text: next.answers[questionId]?.customText ?? "" },
     },
-    customActive: { ...draft.customActive, [questionId]: false },
+    customActive: { ...next.customActive, [questionId]: false },
   };
 }
 
@@ -304,12 +324,12 @@ function QuestionFormForRequest({
         .map(([id]) => [id, true])),
     }),
   );
-  const { page, answers, customActive } = restoreInlineTaskDraft(sharedDraft.draft, inlineTextOption);
+  const { page, answers, customActive } = restoreQuestionDraft(sharedDraft.draft, questionSet, inlineTextOption);
   function latestDraft() {
-    return restoreInlineTaskDraft(sharedDraft.latestDraft(), inlineTextOption);
+    return restoreQuestionDraft(sharedDraft.latestDraft(), questionSet, inlineTextOption);
   }
   function update(change: (draft: QuestionDraft) => QuestionDraft, isAnswerEdit = true) {
-    return sharedDraft.update(current => change(restoreInlineTaskDraft(current, inlineTextOption)), isAnswerEdit);
+    return sharedDraft.update(current => change(restoreQuestionDraft(current, questionSet, inlineTextOption)), isAnswerEdit);
   }
 
   function setPage(page: number) {

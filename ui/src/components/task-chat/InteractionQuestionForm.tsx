@@ -19,6 +19,7 @@ export function InteractionQuestionForm({
   onUploadImage,
   mentions,
   draftView,
+  summaryStated = false,
   ...presentation
 }: Pick<QuestionFormProps, "presentation" | "headerTitle" | "footerSlot" | "promptStated" | "draftView"> & {
   interaction: AskUserQuestionsInteraction;
@@ -28,9 +29,10 @@ export function InteractionQuestionForm({
   draftKey?: string;
   onUploadImage?: QuestionFormProps["imageUploadHandler"];
   mentions?: QuestionFormProps["mentions"];
+  summaryStated?: boolean;
 }) {
   const baseQuestionSet = isOnboardingWelcomeChoice(interaction) ? onboardingWelcomeQuestionPayload().questionSet! : questionSetForInteraction(interaction);
-  const resolvedDescription = presentation.presentation === "decision"
+  const resolvedDescription = presentation.presentation === "decision" || summaryStated
     ? baseQuestionSet.description
     : questionCardDescription(interaction, baseQuestionSet);
   const questionSet = resolvedDescription && resolvedDescription !== baseQuestionSet.description

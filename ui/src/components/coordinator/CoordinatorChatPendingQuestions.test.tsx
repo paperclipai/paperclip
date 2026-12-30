@@ -41,6 +41,10 @@ vi.mock("@/api/issues", () => ({
 
 // Preload lazy AttentionInteractionResolver before rendering in jsdom.
 import "@/components/AttentionInteractionResolver";
+import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
+import { saveStructuredDraft } from "@/lib/composer-draft";
+import { questionCardDescription, questionSetForInteraction } from "@/lib/question-card";
+import { interactionQuestionDraftKey, retireQuestionDraft } from "@/lib/question-draft";
 import { CoordinatorChatPendingQuestion } from "./CoordinatorChatPendingQuestions";
 
 function makePromotedQuestionItem(
@@ -310,5 +314,216 @@ describe("CoordinatorChatPendingQuestion parity with task-view ask-question form
     expect(host.textContent).toContain("The draft needs an audience before its examples can be chosen.");
     expect(host.textContent).toContain("Who is the primary reader?");
     expect(host.textContent).toContain("Confirm audience");
+  });
+
+  it("preserves leading Markdown code indentation in questionCardDescription", () => {
+    const indentedDescription = "    const mode = 'staging';\n    run(mode);";
+    const interactionWithSetDescription: AskUserQuestionsInteraction = {
+      ...pendingAskUserQuestionsInteraction,
+      id: "interaction-indented-set-desc",
+      summary: "Fallback summary",
+      payload: {
+        ...pendingAskUserQuestionsInteraction.payload,
+        questionSet: {
+          schema: "paperclip.question_set.v1",
+          description: indentedDescription,
+          questions: [
+            {
+              id: "q1",
+              prompt: "Approve snippet?",
+              answerMode: "single_select",
+              required: true,
+              options: [{ id: "yes", label: "Yes" }],
+            },
+          ],
+        },
+      },
+    };
+    expect(
+      questionCardDescription(
+        interactionWithSetDescription,
+        questionSetForInteraction(interactionWithSetDescription),
+      ),
+    ).toBe(indentedDescription);
+
+    const indentedSummary = "    pnpm verify";
+    const interactionWithSummary: AskUserQuestionsInteraction = {
+      ...pendingAskUserQuestionsInteraction,
+      id: "interaction-indented-summary",
+      title: "Verify command",
+      summary: indentedSummary,
+      payload: {
+        ...pendingAskUserQuestionsInteraction.payload,
+        questionSet: {
+          schema: "paperclip.question_set.v1",
+          questions: [
+            {
+              id: "q1",
+              prompt: "Should we run this?",
+              answerMode: "single_select",
+              required: true,
+              options: [{ id: "yes", label: "Yes" }],
+            },
+          ],
+        },
+      },
+    };
+    expect(
+      questionCardDescription(
+        interactionWithSummary,
+        questionSetForInteraction(interactionWithSummary),
+      ),
+    ).toBe(indentedSummary);
+  });
+
+  it("does not repeat interaction.summary inside InteractionQuestionForm on classic cards", async () => {
+    const summaryText = "Explain why this rollout configuration is needed once.";
+    const interaction: AskUserQuestionsInteraction = {
+      ...pendingAskUserQuestionsInteraction,
+      id: "interaction-classic-no-repeat",
+      title: "Rollout configuration",
+      summary: summaryText,
+      payload: {
+        ...pendingAskUserQuestionsInteraction.payload,
+        questionSet: {
+          schema: "paperclip.question_set.v1",
+          questions: [
+            {
+              id: "audience",
+              prompt: "Who should get access first?",
+              answerMode: "single_select",
+              required: true,
+              options: [
+                { id: "internal", label: "Internal" },
+                { id: "all", label: "All" },
+              ],
+            },
+          ],
+        },
+      },
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const host = document.createElement("div");
+    container.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider>
+            <TooltipProvider>
+              <IssueThreadInteractionCard
+                interaction={interaction}
+                presentationVariant="default"
+                currentUserId="user-1"
+                onSubmitInteractionAnswers={vi.fn()}
+              />
+            </TooltipProvider>
+          </ThemeProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    const occurrences = (host.textContent ?? "").split(summaryText).length - 1;
+    expect(occurrences).toBe(1);
+  });
+
+  it("shares saved legacy single-freeText drafts between Needs You and promoted coordinator chat", async () => {
+    const interaction: AskUserQuestionsInteraction = {
+      ...pendingAskUserQuestionsInteraction,
+      id: "interaction-legacy-freetext-draft",
+      title: "Release notes",
+      summary: null,
+      payload: {
+        version: 1,
+        questions: [
+          {
+            id: "notes",
+            prompt: "What should the release note say?",
+            selectionMode: "single",
+            required: true,
+            options: [
+              { id: "free", label: "Write release note", freeText: true },
+            ],
+          },
+        ],
+      },
+    };
+
+    const draftKey = interactionQuestionDraftKey(interaction, "user-1");
+    expect(draftKey).toBeTruthy();
+
+    try {
+      // 1. Draft saved by Needs You (legacy renderer uses customText + customActive)
+      saveStructuredDraft(draftKey!, {
+        page: 0,
+        answers: { notes: { selectedOptionIds: [], customText: "Shipped unified card" } },
+        customActive: { notes: true },
+      });
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const promotedHost = document.createElement("div");
+      container.appendChild(promotedHost);
+      const promotedRoot = createRoot(promotedHost);
+      roots.push(promotedRoot);
+
+      await act(async () => {
+        promotedRoot.render(
+          <QueryClientProvider client={queryClient}>
+            <ThemeProvider>
+              <TooltipProvider>
+                <IssueThreadInteractionCard
+                  interaction={interaction}
+                  presentationVariant="task-question"
+                  currentUserId="user-1"
+                  onSubmitInteractionAnswers={vi.fn()}
+                />
+              </TooltipProvider>
+            </ThemeProvider>
+          </QueryClientProvider>,
+        );
+      });
+
+      expect(promotedHost.textContent).toContain("Shipped unified card");
+
+      // 2. Draft saved by QuestionForm (uses answer.text) restores in Needs You legacy renderer
+      saveStructuredDraft(draftKey!, {
+        page: 0,
+        answers: { notes: { text: "Updated from coordinator chat" } },
+        customActive: { notes: false },
+      });
+
+      const needsYouHost = document.createElement("div");
+      container.appendChild(needsYouHost);
+      const needsYouRoot = createRoot(needsYouHost);
+      roots.push(needsYouRoot);
+
+      await act(async () => {
+        needsYouRoot.render(
+          <QueryClientProvider client={queryClient}>
+            <ThemeProvider>
+              <TooltipProvider>
+                <IssueThreadInteractionCard
+                  interaction={interaction}
+                  presentationVariant="coordinator-decision"
+                  currentUserId="user-1"
+                  onSubmitInteractionAnswers={vi.fn()}
+                />
+              </TooltipProvider>
+            </ThemeProvider>
+          </QueryClientProvider>,
+        );
+      });
+
+      expect(needsYouHost.textContent).toContain("Updated from coordinator chat");
+    } finally {
+      retireQuestionDraft(draftKey);
+    }
   });
 });
