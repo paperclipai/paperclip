@@ -14,8 +14,13 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { registerNativeRunnerCheckpoint } from "../services/native-runtime/native-runner-checkpoint.js";
-import { NATIVE_REVIEWED_CHAT_BINDING_WAIT } from "../services/native-runtime/native-controller-recovery.js";
+import { NATIVE_PLUGIN_TASK_CLEANUP_WAIT, NATIVE_REVIEWED_CHAT_BINDING_WAIT } from "../services/native-runtime/native-controller-recovery.js";
 import { deferResumedRunForReviewedChatBinding, REVIEWED_CHAT_RESUME_MAX_DEFERRALS, REVIEWED_CHAT_RESUME_RETRY_MS } from "../services/heartbeat/reviewed-chat-binding-wait.js";
+import {
+  deferResumedRunForPluginTaskCleanup,
+  PLUGIN_TASK_CLEANUP_RESUME_MAX_DEFERRALS,
+  PLUGIN_TASK_CLEANUP_RESUME_RETRY_MS,
+} from "../services/heartbeat/plugin-task-cleanup-wait.js";
 import { claimNativeSessionResumptions } from "../services/native-runtime/native-finalization-reconciler.js";
 import { decideScheduledResumeContinuation } from "../services/native-runtime/scheduled-resume-continuation.js";
 import { currentControllerProcessStamp } from "../services/controller-process-identity.js";
@@ -259,5 +264,70 @@ describeEmbeddedPostgres("heartbeat native reviewed chat resume wait", () => {
     const [second] = await claimNativeSessionResumptions({ db, runnerInstanceId: "fixture-runner", runIds: [f.runId], now: retryAt });
     expect(second).toBeDefined();
     expect(continuation(await read())).toEqual({ allowed: true });
+  }, 60_000);
+
+  it("defers a resumed native run on retryable plugin task cleanup pending within the bound and refuses non-retryable or exhausted refusals", async () => {
+    const f = await fixture.seedRun("PLUGIN-TASK-CLEANUP-RESUME");
+    const db = f.db;
+    const execution = buildNativeExecutionInput({ companyId, agentId, runId: f.runId,
+      issue: { id: f.issueId, identifier: "NRR-PLUGIN-CLEANUP-RESUME", title: "Resume after cleanup", description: null, workMode: "standard" },
+      taskPrompt: "Resume after transient plugin stop error.", provider: "codex",
+      workspace: { id: randomUUID(), cwd: path.join(runtimeRoot, f.runId), repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId: f.native.normalizedSessionId, runtimeContext: nativeRuntimeContextFixture(),
+      completionContract: { id: randomUUID(), sha256: `sha256:${"c".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Resume after cleanup", criteria: [{ id: "objective", requirement: "Finish" }] } } });
+    const identity = { companyId, issueId: f.issueId, runId: f.runId, agentId, sessionId: f.native.normalizedSessionId };
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { ...f.preparedProfile, nativeExecutionInput: execution,
+      sessionCheckpoint: { identity, providerSessionId: "carried-provider-session" } } }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(nativeRunFinalizations).set({ phase: "retryable_failure", attempt: 1, leaseOwner: null,
+      leaseExpiresAt: null, nextAttemptAt: null, failureCode: "plugin_task_operation_unavailable",
+      failureDetail: { recoveryMode: "bootstrap_retry", recoverable: true, providerSessionEstablished: false,
+        checkpointExists: true, originalFailureCode: "plugin_task_operation_unavailable" } })
+      .where(eq(nativeRunFinalizations.runId, f.runId));
+
+    const retryableErr = Object.assign(
+      new Error("native_plugin_recovery_termination_unconfirmed"),
+      { code: "native_plugin_recovery_termination_unconfirmed", retryableCleanupPending: true },
+    );
+    const nonRetryableErr = Object.assign(
+      new Error("native_plugin_recovery_termination_unconfirmed"),
+      { code: "native_plugin_recovery_termination_unconfirmed", retryableCleanupPending: false },
+    );
+
+    const schedule = vi.fn();
+    const record = vi.fn(async () => undefined);
+    expect(await deferResumedRunForPluginTaskCleanup(db, {
+      run: { id: f.runId, companyId }, error: retryableErr, schedule, record,
+    })).toBe("not_applicable");
+
+    let claimNow = new Date();
+    for (let cycle = 1; cycle <= PLUGIN_TASK_CLEANUP_RESUME_MAX_DEFERRALS; cycle++) {
+      const [claim] = await claimNativeSessionResumptions({ db, runnerInstanceId: "fixture-runner", runIds: [f.runId], now: claimNow });
+      expect(claim).toBeDefined();
+      expect(await deferResumedRunForPluginTaskCleanup(db, {
+        run: { id: f.runId, companyId }, error: nonRetryableErr, leaseOwner: claim!.leaseOwner, schedule, record,
+      })).toBe("not_applicable");
+
+      const started = Date.now();
+      expect(await deferResumedRunForPluginTaskCleanup(db, {
+        run: { id: f.runId, companyId }, error: retryableErr, leaseOwner: claim!.leaseOwner, schedule, record,
+      })).toBe("deferred");
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
+      expect(run).toMatchObject({ status: "running", errorCode: null, error: null,
+        contextSnapshot: expect.objectContaining({ pluginTaskCleanupDeferrals: cycle }) });
+      expect(coordinator).toMatchObject({ phase: "retryable_failure", leaseOwner: null, resultId: null,
+        failureCode: NATIVE_PLUGIN_TASK_CLEANUP_WAIT,
+        failureDetail: expect.objectContaining({ recoveryMode: "bootstrap_retry", providerSessionEstablished: false }) });
+      expect(coordinator!.nextAttemptAt!.getTime() - started).toBeGreaterThanOrEqual(PLUGIN_TASK_CLEANUP_RESUME_RETRY_MS - 100);
+      claimNow = coordinator!.nextAttemptAt!;
+    }
+
+    const [exhaustedClaim] = await claimNativeSessionResumptions({ db, runnerInstanceId: "fixture-runner", runIds: [f.runId], now: claimNow });
+    expect(exhaustedClaim).toBeDefined();
+    expect(await deferResumedRunForPluginTaskCleanup(db, {
+      run: { id: f.runId, companyId }, error: retryableErr, leaseOwner: exhaustedClaim!.leaseOwner, schedule, record,
+    })).toBe("refused");
+    expect(schedule).toHaveBeenCalledTimes(PLUGIN_TASK_CLEANUP_RESUME_MAX_DEFERRALS);
   }, 60_000);
 });
