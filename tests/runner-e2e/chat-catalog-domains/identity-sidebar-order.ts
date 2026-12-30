@@ -7,6 +7,8 @@ type Person = Awaited<ReturnType<typeof createAuthenticatedPerson>>;
 const observers = new WeakMap<ChatCatalogContext, Person>();
 interface Pins { pins: string[] | null }
 /** The person's own sidebar: the one that carries the workspace navigation. */
+/** A page in the open "More workspace pages" menu, never a link of the same name in the conversation. */
+export const workspaceMenuLink = (page: Page, name: string) => page.getByRole("link", { name, exact: true }).and(page.locator("[data-more-destination]"));
 export const personalSidebar = (page: Page) => page.locator("aside").filter({ has: page.getByRole("navigation", { name: "Workspace navigation", exact: true }) }).first();
 /** Pinned entries in the order the sidebar shows them; each has one reorder handle that names its saved pin. */
 export const renderedPins = (sidebar: Locator) => sidebar.locator("button[data-sortable-handle-id]")
@@ -87,7 +89,7 @@ export const sidebarOrderIdentityCases: readonly ChatCatalogCase[] = [identityDe
     const collapsed = sidebar.getByRole("button", { name: "Expand Recents", exact: true });
     await expect(collapsed).toBeVisible(); state.recentsCollapsed = true;
     await sidebar.getByRole("button", { name: "More workspace pages", exact: true }).click();
-    await page.getByRole("link", { name: "Projects", exact: true }).click();
+    await workspaceMenuLink(page, "Projects").click();
     await page.getByRole("main").getByRole("button", { name: "Pin Launch", exact: true }).click();
     state.collapseRetainedDuringNavigation = await collapsed.isVisible();
     await expect.poll(() => renderedPins(sidebar)).toEqual([...before, launchPin]);
