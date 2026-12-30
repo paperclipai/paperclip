@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { DirectChatMessage } from "@paperclipai/shared";
 import { DIRECT_CHAT_MAX_MESSAGE_LENGTH } from "@paperclipai/shared";
@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
+import { useComposerSubmit } from "@/hooks/useComposerSubmitKey";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
@@ -105,9 +106,8 @@ function DirectChatComposer({
     event?.preventDefault();
     if (canSend) send.mutate(text);
   };
-  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) submit(event);
-  };
+  // The person's own send shortcut; on a phone, Return adds a line.
+  const sendKey = useComposerSubmit(() => submit());
   return (
     <form
       onSubmit={submit}
@@ -126,10 +126,16 @@ function DirectChatComposer({
           rows={1}
           maxLength={DIRECT_CHAT_MAX_MESSAGE_LENGTH}
           onChange={(event) => setDraft(event.target.value)}
-          onKeyDown={onKeyDown}
+          onKeyDown={sendKey.onKeyDown}
           className="max-h-40 min-h-9 flex-1 resize-none"
         />
-        <Button type="submit" size="icon" aria-label="Send message" disabled={!canSend}>
+        <Button
+          type="submit"
+          size="icon"
+          aria-label="Send message"
+          title={`Send (${sendKey.shortcutLabel})`}
+          disabled={!canSend}
+        >
           <SendHorizontal className="size-4" aria-hidden="true" />
         </Button>
       </div>
