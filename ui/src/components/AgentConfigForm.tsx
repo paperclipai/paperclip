@@ -74,6 +74,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, SelectPopover } from "@/components/ui/select";
 import { AdapterMark } from "./AdapterMark";
+import { AwsAgentCoreHiredAgentPanel } from "./aws-agentcore/AwsAgentCoreHiredAgentPanel";
 import { FoundryHiredAgentPanel } from "./foundry/FoundryHiredAgentPanel";
 import { FolderOpen, Heart, X, Copy, Check, ExternalLink, Loader2, TriangleAlert, Bug } from "lucide-react";
 import { asBoolean, asFiniteNumber, asObject, cn } from "../lib/utils";
@@ -835,7 +836,19 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const isDuetRunner = runnerProvider === "claude_duet";
   const isMuseRunner = runnerProvider === "muse";
   const isAzureFoundryRunner = runnerProvider === "azure_foundry";
-  const isProviderApiRunner = isCursorCloudRunner || isProviderApiRunnerProvider(runnerProvider);
+  const isAwsAgentCoreRuntimeRunner =
+    runnerProvider === "aws_agentcore" &&
+    (effectiveConfig.agentCoreMode === "runtime" ||
+      (typeof effectiveConfig.runtimeArn === "string" &&
+        effectiveConfig.runtimeArn.trim().length > 0 &&
+        !(
+          typeof effectiveConfig.agentCoreProfileId === "string" &&
+          effectiveConfig.agentCoreProfileId.trim().length > 0
+        )));
+  const isProviderApiRunner =
+    isCursorCloudRunner ||
+    isAwsAgentCoreRuntimeRunner ||
+    (runnerProvider !== "aws_agentcore" && isProviderApiRunnerProvider(runnerProvider));
   useEffect(() => {
     if (props.mode !== "create" || !isProviderApiRunner || !props.values.defaultEnvironmentId) return;
     props.onChange({ defaultEnvironmentId: "" });
@@ -845,8 +858,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const isAntigravityRunner = adapterType === "paperclip_runner" && productHarnessName === "antigravity_runtime";
   const isCopilotRunner = adapterType === "paperclip_runner" && productHarnessName === "copilot_runtime";
   const isDedicatedAcpxRunner = isAntigravityRunner || isCopilotRunner;
-  const isExternalRunner = isDotRunner || isGrokBotRunner || isDuetRunner || isMuseRunner || isAzureFoundryRunner;
-  const showAdapterTestEnvironmentButton = !isGrokBotRunner && !isDuetRunner && !isAzureFoundryRunner && (props.showAdapterTestEnvironmentButton ?? true);
+  const isExternalRunner = isDotRunner || isGrokBotRunner || isDuetRunner || isMuseRunner || isAzureFoundryRunner || isAwsAgentCoreRuntimeRunner;
+  const showAdapterTestEnvironmentButton = !isGrokBotRunner && !isDuetRunner && !isAzureFoundryRunner && !isAwsAgentCoreRuntimeRunner && (props.showAdapterTestEnvironmentButton ?? true);
   const showInlineAdapterTestEnvironmentButton =
     showAdapterTestEnvironmentButton && !props.onTestActionChange && !props.compactTestFeedback;
   const isLocal = !isExternalRunner && (adapterCaps.supportsInstructionsBundle || adapterCaps.supportsSkills || adapterCaps.supportsLocalAgentJwt);
@@ -2299,6 +2312,44 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               />
             );
           })()}
+          {isAwsAgentCoreRuntimeRunner && !isCreate && (() => {
+            void eff("adapterConfig", "enablePaperclipMcp", config.enablePaperclipMcp);
+            return (
+              <AwsAgentCoreHiredAgentPanel
+                agentCoreAgentName={String(eff("adapterConfig", "agentCoreAgentName", config.agentCoreAgentName) ?? props.agent.name)}
+                runtimeArn={String(eff("adapterConfig", "runtimeArn", config.runtimeArn) ?? "")}
+                agentCoreQualifier={
+                  typeof eff("adapterConfig", "agentCoreQualifier", config.agentCoreQualifier) === "string"
+                    ? String(eff("adapterConfig", "agentCoreQualifier", config.agentCoreQualifier))
+                    : null
+                }
+                agentCoreProtocol={
+                  eff("adapterConfig", "agentCoreProtocol", config.agentCoreProtocol) === "a2a"
+                    ? "a2a"
+                    : "invocations"
+                }
+                maxEstimatedSessionCostUsd={
+                  Number(eff("adapterConfig", "maxEstimatedSessionCostUsd", config.maxEstimatedSessionCostUsd ?? 5)) || 5
+                }
+                companyContextInstructions={String(
+                  eff("adapterConfig", "companyContextInstructions", config.companyContextInstructions ?? "") ?? "",
+                )}
+                agentCoreConsoleUrl={
+                  typeof eff("adapterConfig", "agentCoreConsoleUrl", config.agentCoreConsoleUrl) === "string"
+                    ? String(eff("adapterConfig", "agentCoreConsoleUrl", config.agentCoreConsoleUrl))
+                    : null
+                }
+                onChangeProtocol={(next) => {
+                  mark("adapterConfig", "agentCoreProtocol", next);
+                  mark("adapterConfig", "enablePaperclipMcp", next === "invocations");
+                }}
+                onChangeMaxSessionCostUsd={(next) => mark("adapterConfig", "maxEstimatedSessionCostUsd", next)}
+                onChangeCompanyContextInstructions={(next) =>
+                  mark("adapterConfig", "companyContextInstructions", next || undefined)
+                }
+              />
+            );
+          })()}
           {showAdapterTypeField && (isGrokBotRunner || isDuetRunner) && (
             <Field label="Harness" hint={help.adapterType}>
               <div className="inline-flex items-center gap-1.5">
@@ -2308,7 +2359,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               </div>
             </Field>
           )}
-          {showAdapterTypeField && !isGrokBotRunner && !isDuetRunner && !isAzureFoundryRunner && (() => {
+          {showAdapterTypeField && !isGrokBotRunner && !isDuetRunner && !isAzureFoundryRunner && !isAwsAgentCoreRuntimeRunner && (() => {
             const currentHarnessChoice = activeManagedHarness
               ? activeManagedHarness.choiceId
               : isDotRunner
@@ -2571,7 +2622,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
             </Field>
           )}
 
-          {!isAzureFoundryRunner && renderAdapterFields("adapter")}
+          {!isAzureFoundryRunner && !isAwsAgentCoreRuntimeRunner && renderAdapterFields("adapter")}
           {isLocal && cloudHarnessAllowed && !hideModelForManagedHarness && (<>
               <ModelDropdown
                 models={models}
@@ -2706,7 +2757,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       </div>
 
       {/* ---- Configuration ---- */}
-      {(!isAzureFoundryRunner || (!isCreate && typeof config.bootstrapPromptTemplate === "string" && Boolean(config.bootstrapPromptTemplate)) || hasConfigurationAdvancedFields) && (
+      {((!isAzureFoundryRunner && !isAwsAgentCoreRuntimeRunner) || (!isCreate && typeof config.bootstrapPromptTemplate === "string" && Boolean(config.bootstrapPromptTemplate)) || hasConfigurationAdvancedFields) && (
         <div data-config-section="configuration" className={cn(!cards && "border-b border-border")}>
           {cards
             ? (untitled("configuration") ? null : <h3 className="text-sm font-medium mb-3">Configuration</h3>)

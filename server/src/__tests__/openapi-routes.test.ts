@@ -392,6 +392,12 @@ describe("openapi routes", () => {
     }
   });
 
+  it("does not tell agents to turn on fast responses in a setting that no longer exists", () => {
+    const { description } = buildOpenApiSpec().paths["/api/companies/{companyId}/fast-response"].get;
+    expect(description).toContain("/<prefix>/company/settings/connections");
+    expect(description).not.toMatch(/instance admin|experimental/i);
+  });
+
   it("describes cached link results with the lookup shape and shared batch bound", () => {
     const paths = buildOpenApiSpec().paths;
     const batch = paths["/api/companies/{companyId}/link-previews/cached"].get;
