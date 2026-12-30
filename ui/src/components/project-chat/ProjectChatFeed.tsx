@@ -91,7 +91,7 @@ export function ProjectChatFeed({ feed, revealed, mobile, coordinator, focusBloc
     return {
       simple: others,
       rows: orderProjectChatRows([
-        ...ready.flatMap((lane) => lane.rows.filter((row) => row.ms >= lane.windowStart)),
+        ...ready.flatMap((lane) => orderProjectChatRows(lane.rows, lane.windowStart)),
         ...others.map(({ row }) => row),
       ], timelineStart),
     };

@@ -108,7 +108,7 @@ const composer = {
 };
 const laneMounts = vi.fn();
 const laneWindows = new Map<string, number>();
-const laneRows = new Map<string, { text: string; at: string }[]>();
+const laneRows = new Map<string, { text: string; at: string; question?: boolean }[]>();
 let latestTimeline: ProjectChatTimeline | null = null;
 const flushes = new Map<string, (sent: boolean) => void>();
 let selectRecipient: (value: ProjectChatRecipientValue, quote?: string) => boolean = () => false;
@@ -140,10 +140,10 @@ function ComposerStandIn() {
 function LaneStandIn({ issueId }: { issueId: string | null }) {
   const slot = useProjectChatLaneSlot()!;
   const { feed, lane } = slot;
-  const [rows] = useState(() => (laneRows.get(lane) ?? []).map(({ text, at }) => {
+  const [rows] = useState(() => (laneRows.get(lane) ?? []).map(({ text, at, question }) => {
     const node = createProjectChatFeedNode(lane, text);
     node.textContent = text;
-    return { key: text, ms: Date.parse(at), item: null, lane, node };
+    return { key: text, ms: Date.parse(at), item: question ? { kind: "pending_question" } as never : null, lane, node };
   }));
   useEffect(() => { laneMounts(lane); }, [lane]);
   useLayoutEffect(() => feed.publish(lane, { ready: true, dock: true, rows, windowStart: laneWindows.get(lane) ?? -Infinity }), [feed, lane, rows, issueId]);
@@ -678,15 +678,15 @@ describe("ProjectChatView", () => {
   it("keeps older messages visible when an opened conversation has loaded only its newest part", async () => {
     const own = lane("agent-mayer");
     laneWindows.set("agent:agent-mayer", Date.parse(entry("", null, 5).createdAt));
-    laneRows.set("agent:agent-mayer", [{ text: "own-3", at: entry("", null, 3).createdAt }, { text: "own-5", at: entry("", null, 5).createdAt }]);
+    laneRows.set("agent:agent-mayer", [{ text: "open-question", at: entry("", null, 0).createdAt, question: true }, { text: "own-3", at: entry("", null, 3).createdAt }, { text: "own-5", at: entry("", null, 5).createdAt }]);
     vi.mocked(projectsApi.listChatTimeline).mockResolvedValue({
       lanes: [own], nextCursor: null,
       entries: [entry("people-1", null, 1), entry("own-2", own.issueId, 2), entry("own-3", own.issueId, 3), entry("own-5", own.issueId, 5)],
     });
     renderProject(PROJECT_A);
     await vi.waitFor(() => expect(laneMounts).toHaveBeenCalled());
-    await vi.waitFor(() => expect(feedRows()).toHaveLength(4));
-    order("people-1", "own-2", "own-3", "own-5");
+    await vi.waitFor(() => expect(feedRows()).toHaveLength(5));
+    order("open-question", "people-1", "own-2", "own-3", "own-5");
   });
 
   it("closes the conversation that was used longest ago when more than six are open", async () => {
