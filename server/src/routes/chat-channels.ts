@@ -364,7 +364,8 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
-    res.json(await service.syncTelegramAvatar(endpointId(req)));
+    const actorUserId = req.actor.type === "board" ? req.actor.userId : null;
+    res.json(await service.syncTelegramAvatar(endpointId(req), actorUserId ?? undefined));
   });
   router.post("/chat-endpoints/:endpointId/slack/registration", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/slack/registration"), validate(slackRegistrationSchema), async (req, res) => {
     assertSupportSessionMayMintCredentials(req.actor);

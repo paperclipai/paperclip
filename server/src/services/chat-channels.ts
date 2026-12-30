@@ -4029,7 +4029,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       return credentials.botToken || null;
     },
   });
-  async function syncTelegramAvatar(endpointId: string) {
+  async function syncTelegramAvatar(endpointId: string, actorUserId?: string) {
     const initial = await endpointRecord(endpointId);
     if (!initial || initial.endpoint.provider !== "telegram") {
       throw notFound("Active Telegram connection not found");
@@ -4043,7 +4043,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       if (!credentials.botToken) {
         throw conflict("Reconnect this Telegram bot before syncing its avatar");
       }
-      return syncTelegramBotAvatar({
+      const result = await syncTelegramBotAvatar({
         db,
         endpoint: record.endpoint,
         botToken: credentials.botToken,
@@ -4052,6 +4052,20 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         credentialLease,
         renderAvatar: options.renderSlackAvatar,
       });
+      try {
+        await logActivity(db, {
+          companyId: record.endpoint.companyId,
+          actorType: actorUserId ? "user" : "system",
+          actorId: actorUserId ?? "system",
+          action: "chat_telegram.avatar_synced",
+          entityType: "tool_connection",
+          entityId: record.endpoint.connectionId,
+          details: { endpointId, avatarSyncedAt: result.avatarSyncedAt },
+        });
+      } catch {
+        logger.warn({ endpointId }, "Telegram avatar sync activity could not be recorded");
+      }
+      return result;
     });
   }
   const { slackRegistration, verifySlackRequestUrl, sendSlackTestMessage } = createSlackSetupServices(db, {

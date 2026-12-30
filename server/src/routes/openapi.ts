@@ -3088,6 +3088,26 @@ registry.registerPath({
   responses: { 200: r.ok(slackTestMessageResultSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable, 429: { description: "Wait before sending another test message" } },
 });
 
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:test",
+  method: "post", path: "/api/chat-endpoints/{endpointId}/telegram/test-message", tags: ["chat-channels"],
+  summary: "Send a one-off test DM to the caller's linked Telegram account",
+  description: "Requires a signed-in connection manager with an active linked Telegram account and direct messages enabled. Idempotent per requestId and rate-limited.",
+  request: { params: z.object({ endpointId: z.string().uuid() }), body: jsonBody(z.object({ requestId: z.string().uuid() }).strict()) },
+  responses: { 200: r.ok(z.object({ status: z.literal("sent"), telegramUrl: z.string().nullable().optional() })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable, 429: { description: "Wait before sending another test message" } },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post", path: "/api/chat-endpoints/{endpointId}/telegram/sync-avatar", tags: ["chat-channels"],
+  summary: "Upload the assigned agent's avatar to Telegram via setMyProfilePhoto",
+  description: "Renders the assigned agent's 512x512 PNG avatar and uploads it to the connected Telegram bot, persisting avatarSyncedAt.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: { 200: r.ok(z.object({ avatarSyncedAt: z.string() })), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
 for (const action of ["registration", "install", "resume"] as const) {
   registry.registerPath({
     method: "post", path: `/api/chat-endpoints/{endpointId}/slack/${action}`, "x-paperclip-transport": "rest", "x-paperclip-connection-management": "connections:configure", tags: ["chat-channels"],

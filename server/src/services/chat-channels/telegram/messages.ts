@@ -4,6 +4,7 @@ import type { chatDeliveries } from "@paperclipai/db";
 import type { ChatProvider } from "@paperclipai/shared";
 import { normalizeTelegramRichMessage } from "../../chat-telegram-rich-intake.js";
 import { MAX_INBOUND_TEXT, type LifecycleActor } from "../message-lifecycle.js";
+import { isTelegramUnwrappedTaskMessage, telegramCommandForThisBot } from "./commands.js";
 
 
 type TelegramLifecycleEvent = {
@@ -373,11 +374,21 @@ export function telegramMessageMentionedBot(
   if (isTelegramReplyToThisBot(message.raw, endpoint.botExternalId, cleanBot)) {
     return true;
   }
+  const text = typeof message.text === "string" ? message.text : "";
+  if (
+    isTelegramUnwrappedTaskMessage({
+      text,
+      raw: message.raw,
+      botUsername: endpoint.botUsername,
+    }) ||
+    telegramCommandForThisBot(text, endpoint.botUsername) !== null
+  ) {
+    return true;
+  }
   const entityMentions = telegramMentionEntities(message.raw);
   if (entityMentions) {
     return entityMentions.includes(cleanBot);
   }
-  const text = typeof message.text === "string" ? message.text : "";
   if (!text) return null;
   const matches = [...text.matchAll(/(?:^|[^a-zA-Z0-9_])@([a-zA-Z0-9_]+)(?=$|[^a-zA-Z0-9_])/g)]
     .map((m) => m[1]!.toLowerCase());

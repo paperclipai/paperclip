@@ -124,7 +124,8 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
               raw: { chat: { type: "private" } },
             })
           : (conversation.providerUrl ??
-            (record.endpoint.provider === "telegram"
+            (record.endpoint.provider === "telegram" &&
+            /^telegram:-100\d+:\d+$/.test(conversation.externalThreadId)
               ? chatProviderConversationUrl({
                   provider: "telegram",
                   botUsername: record.endpoint.botUsername,

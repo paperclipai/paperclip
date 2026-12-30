@@ -45,6 +45,20 @@ describe("Telegram UX polish helpers", () => {
       }),
     ).toBe(false);
 
+    // Group command addressed to this bot that also mentions another user -> true
+    expect(
+      telegramMessageMentionedBot(endpoint, "mention", {
+        text: "/task@Ada_Paperclip_Bot review @other_user",
+        raw: {
+          text: "/task@Ada_Paperclip_Bot review @other_user",
+          entities: [
+            { type: "bot_command", offset: 0, length: 23 },
+            { type: "mention", offset: 31, length: 11 },
+          ],
+        },
+      }),
+    ).toBe(true);
+
     // Plain text mention fallback
     expect(
       telegramMessageMentionedBot(endpoint, "subscribed_message", {
