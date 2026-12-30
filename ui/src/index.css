@@ -8803,6 +8803,12 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   animation: pinned-agent-tile-settle var(--motion-duration-slow) var(--motion-ease-out-expo) var(--motion-duration-instant) both;
 }
 
+/* Opaque, so the hover-only Pin button in the same corner does not show through. */
+.pinned-agent-shortcut-hint {
+  border-color: color-mix(in oklab, var(--foreground) 28%, var(--sidebar));
+  background: color-mix(in oklab, var(--foreground) 14%, var(--sidebar));
+}
+
 @keyframes pinned-agent-working-glow-pulse {
   0%, 100% { filter: var(--sidebar-agent-working-glow-rest); }
   50% { filter: var(--sidebar-agent-working-glow-peak); }

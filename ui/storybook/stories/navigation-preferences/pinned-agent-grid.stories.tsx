@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect, userEvent, within } from "storybook/test";
+import { expect, fireEvent, userEvent, waitFor, within } from "storybook/test";
 import { appearanceForPalette, type Agent, type Issue } from "@paperclipai/shared";
 import { CoordinatorSidebar } from "@/components/CoordinatorSidebar";
 import { ExperimentalDecChatLayoutSetting } from "@/components/ExperimentalDecChatLayoutSetting";
@@ -295,4 +295,31 @@ export const ExperimentalSettingToggle: Story = {
     const canvas = within(canvasElement);
     await expect(await canvas.findByRole("switch", { name: "Experimental Dec chat layout" })).toBeVisible();
   },
+};
+
+async function holdCommandKey(canvasElement: HTMLElement) {
+  const canvas = within(canvasElement);
+  const grid = await canvas.findByRole("region", { name: "Pinned agents" });
+  await within(grid).findByRole("link", { name: /Codie/ });
+  // The shortcut exists on macOS only.
+  if (!/mac/i.test(navigator.platform)) return;
+  await fireEvent.keyDown(canvasElement.ownerDocument.body, { key: "Meta", metaKey: true });
+  // Iris joins as a seventh tile once the unread chats load.
+  await waitFor(() =>
+    expect(grid.querySelectorAll('[data-slot="pinned-agent-shortcut-hint"]').length).toBeGreaterThanOrEqual(6),
+  );
+}
+
+export const CommandHeldDark: Story = {
+  name: "08 · Cmd held · Number hints · Dark (macOS)",
+  args: { pinnedCount: 6 },
+  globals: { theme: "dark" },
+  play: ({ canvasElement }) => holdCommandKey(canvasElement),
+};
+
+export const CommandHeldLight: Story = {
+  name: "09 · Cmd held · Number hints · Light (macOS)",
+  args: { pinnedCount: 6 },
+  globals: { theme: "light" },
+  play: ({ canvasElement }) => holdCommandKey(canvasElement),
 };

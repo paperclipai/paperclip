@@ -29,6 +29,7 @@ import type { Agent, Issue } from "@paperclipai/shared";
 import type { Sample } from "@paperclipai/shared/cliplab/model";
 import { Link, NavLink } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
+import { useAgentGridShortcuts } from "@/hooks/useAgentGridShortcuts";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { motionCssValue, motionEase, motionMilliseconds, motionNumber } from "@/lib/onboarding-motion-tokens";
 import {
@@ -38,6 +39,7 @@ import {
   type DragInertiaMood,
   type DragInertiaSnapshot,
 } from "@/lib/agent-drag-inertia";
+import { MAX_AGENT_GRID_SHORTCUTS } from "@/lib/keyboardShortcuts";
 import { agentRouteRef, agentUrl, cn } from "@/lib/utils";
 import { uiRefresh } from "@/lib/ui-refresh";
 import { AgentAvatar } from "./AgentAvatar";
@@ -360,6 +362,8 @@ function DraggedAgentTileOverlay({
 function SortableAgentGridTile({
   ref,
   item,
+  shortcutNumber,
+  showShortcutHint,
   canPin,
   isAnyDragging,
   disableLayoutAnimation,
@@ -377,6 +381,9 @@ function SortableAgentGridTile({
 }: {
   ref?: Ref<HTMLDivElement>;
   item: SidebarPinnedAgentItem;
+  /** Position in the grid (1–9) when Cmd+number opens this tile. */
+  shortcutNumber: number | null;
+  showShortcutHint: boolean;
   canPin: boolean;
   isAnyDragging: boolean;
   disableLayoutAnimation: boolean;
@@ -500,6 +507,7 @@ function SortableAgentGridTile({
           data-slot={isPresent ? "pinned-agent-tile" : "pinned-agent-tile-exiting"}
           data-agent-id={item.agent.id}
           data-working={item.isRunning ? "true" : undefined}
+          aria-keyshortcuts={shortcutNumber === null ? undefined : `Meta+${shortcutNumber}`}
           className={cn(
             "relative flex w-full min-w-0 flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 text-center text-muted-foreground transition-colors outline-none hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:ring-1 aria-[current=page]:ring-border",
             canDrag && isAnyDragging && "cursor-grabbing",
@@ -538,6 +546,16 @@ function SortableAgentGridTile({
             {item.agent.name}
           </span>
         </NavLink>
+
+      {showShortcutHint && shortcutNumber !== null && !isAnyDragging && isPresent && (
+        <kbd
+          aria-hidden
+          data-slot="pinned-agent-shortcut-hint"
+          className="pinned-agent-shortcut-hint pointer-events-none absolute left-0.5 top-0.5 z-10 inline-flex size-4 items-center justify-center rounded-sm border font-mono text-(length:--text-nano) font-medium leading-none text-foreground"
+        >
+          {shortcutNumber}
+        </kbd>
+      )}
 
       {!isAnyDragging && isPresent && (
         <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
@@ -937,6 +955,22 @@ export function SidebarPinnedAgentGrid({
     [activeDragKey, items],
   );
 
+  const tilesRef = useRef<HTMLDivElement | null>(null);
+  // Click the tile itself, so the shortcut can never drift from a real click.
+  const openTileAt = (index: number, { repeat }: { repeat: boolean }) => {
+    const agentId = visibleItems[index]?.agent.id;
+    if (!agentId) return false;
+    const tiles = tilesRef.current?.querySelectorAll<HTMLElement>('[data-slot="pinned-agent-tile"]') ?? [];
+    const tile = Array.from(tiles).find((node) => node.dataset.agentId === agentId);
+    if (!tile) return false;
+    if (!repeat) tile.click();
+    return true;
+  };
+  const { available: shortcutsAvailable, hintsVisible } = useAgentGridShortcuts({
+    enabled: visibleItems.length > 0,
+    onOpen: openTileAt,
+  });
+
   const applyOverlayTransform = useCallback((snap: DragInertiaSnapshot) => {
     const node = overlayMotionRef.current;
     if (!node) return;
@@ -1119,12 +1153,14 @@ export function SidebarPinnedAgentGrid({
         >
           <SortableContext items={visiblePinnedKeys} strategy={rectSortingStrategy}>
             <LayoutGroup id="sidebar-pinned-agent-grid">
-              <div className="relative grid grid-cols-(--sidebar-pinned-agent-grid-cols) gap-1">
+              <div ref={tilesRef} className="relative grid grid-cols-(--sidebar-pinned-agent-grid-cols) gap-1">
                 <AnimatePresence initial={false} mode="popLayout" onExitComplete={handleExitComplete}>
-                  {visibleItems.map((item) => (
+                  {visibleItems.map((item, index) => (
                     <SortableAgentGridTile
                       key={item.key}
                       item={item}
+                      shortcutNumber={shortcutsAvailable && index < MAX_AGENT_GRID_SHORTCUTS ? index + 1 : null}
+                      showShortcutHint={hintsVisible}
                       canPin={canPin}
                       isAnyDragging={isAnyDragging}
                       disableLayoutAnimation={disableLayoutAnimation}

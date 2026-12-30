@@ -1,4 +1,5 @@
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { useExperimentalDecChatLayout } from "@/lib/experimental-dec-chat-layout";
 import { isMacPlatform } from "@/lib/keyboardShortcuts";
 
 interface ShortcutEntry {
@@ -14,7 +15,7 @@ interface ShortcutSection {
   shortcuts: ShortcutEntry[];
 }
 
-function buildSections(coordinatorDecisions: boolean): ShortcutSection[] {
+function buildSections(coordinatorDecisions: boolean, agentGrid: boolean): ShortcutSection[] {
   const modKey = isMacPlatform() ? "⌘" : "Ctrl";
   const decisionsShortcuts: ShortcutEntry[] = coordinatorDecisions
     ? [
@@ -74,6 +75,9 @@ function buildSections(coordinatorDecisions: boolean): ShortcutSection[] {
       shortcuts: [
         { keys: ["/"], label: "Search current page or quick search" },
         { keys: ["c"], label: "New task" },
+        ...(agentGrid && isMacPlatform()
+          ? [{ keys: ["⌘", "1–9"], label: "Open agent in the sidebar grid", combo: true }]
+          : []),
         { keys: ["["], label: "Toggle sidebar" },
         { keys: ["]"], label: "Toggle panel" },
         { keys: ["?"], label: "Show keyboard shortcuts" },
@@ -95,7 +99,7 @@ export function KeyboardShortcutsCheatsheetContent({
 }: {
   coordinatorDecisions?: boolean;
 } = {}) {
-  const sections = buildSections(coordinatorDecisions);
+  const sections = buildSections(coordinatorDecisions, useExperimentalDecChatLayout());
   return (
     <>
       <div className="max-h-(--sz-70vh) overflow-y-auto divide-y divide-border border-t border-border">
