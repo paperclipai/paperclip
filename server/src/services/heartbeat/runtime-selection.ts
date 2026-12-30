@@ -198,6 +198,8 @@ export interface HeartbeatRuntimeSelectionInput {
   /** Optional post-commit barrier (e.g. overlapped `run started` event write) awaited
    * alongside `runtime_selection.transaction` before returning. */
   afterRuntimeSelectionCommit?: () => Promise<void>;
+  /** Invoked immediately before `tryFastCommitWarmNativeRuntimeSelectionDetailed` after all provider discovery/selection reads have settled. */
+  onBeforeFastWarmCommit?: () => void;
   /** Optional deferred `execution_start` fused atomically into `tryFastCommitWarmNativeRuntimeSelection`. */
   deferredExecutionStart?: {
     fusedInput: FusedWarmExecutionStartInput;
@@ -593,6 +595,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     deferredStartSettled = true;
     return input.deferredExecutionStart.ensureFallbackStarted();
   };
+  try {
   const { issueRef, issueContext, context, executionContinuation, safeWakeComments, safeWakeCommentContext,
     paperclipWakePayload, acceptedPlanContinuationWake } = input.task;
   const { persistedNativeExecutionInput, persistedRunnerProfile, taskResumeSessionId, isFailedChatRunRetry, getFreshSessionHandoff } = input.session;
@@ -1898,6 +1901,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             !deferredStartSettled && input.deferredExecutionStart
               ? input.deferredExecutionStart
               : null;
+          input.onBeforeFastWarmCommit?.();
           const runFastCommit = () =>
             tryFastCommitWarmNativeRuntimeSelectionDetailed(db, {
               companyId: agent.companyId,
@@ -2108,4 +2112,16 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     prefetchLiveAppsForRun(run.id, db, nativeExecution);
   }
   return { selected: true, nativeExecution, nativeRunnerInstanceId, brandNewNativeSession, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync };
+  } catch (selectionErr) {
+    if (!deferredStartSettled && input.deferredExecutionStart) {
+      deferredStartSettled = true;
+      const started = await input.deferredExecutionStart
+        .ensureFallbackStarted()
+        .catch(() => true);
+      if (!started) {
+        return { selected: false };
+      }
+    }
+    throw selectionErr;
+  }
 }

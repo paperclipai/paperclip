@@ -564,4 +564,63 @@ describe("startWarmPrepareSpeculation", () => {
     expect(runUpdated).toBe(1);
     expect(accountSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("skips prestarted interaction-delivery checks on non-user wakes and invalidates on agent permission mutations", async () => {
+    const { agents } = await import("@paperclipai/db");
+    const {
+      isPrestartedUserInteractionDeliveryCheckValid,
+      startFastCommitUserInteractionDeliveryCheck,
+    } = await import("./runtime-execution.js");
+    const makeThenableBuilder = () => {
+      const builder = {
+        where: () => builder,
+        then: (
+          onFulfilled?: (v: unknown[]) => unknown,
+          onRejected?: (e: unknown) => unknown,
+        ) => Promise.resolve([]).then(onFulfilled, onRejected),
+      };
+      return builder;
+    };
+    const fakeDb = {
+      update: () => ({
+        set: () => makeThenableBuilder(),
+      }),
+    } as never;
+    const baseRun = {
+      id: "run-int-1",
+      companyId: "co-1",
+      agentId: "ag-1",
+      processPid: 1234,
+      contextSnapshot: {},
+    } as never;
+
+    expect(
+      startFastCommitUserInteractionDeliveryCheck(fakeDb, {
+        getCurrentRun: () => baseRun,
+        context: {},
+        isPureDirectHumanWake: false,
+      }),
+    ).toBeNull();
+
+    const prestarted = startFastCommitUserInteractionDeliveryCheck(fakeDb, {
+      getCurrentRun: () => baseRun,
+      context: {},
+      isPureDirectHumanWake: true,
+    });
+    expect(prestarted).not.toBeNull();
+    expect(isPrestartedUserInteractionDeliveryCheckValid(prestarted!)).toBe(true);
+    expect(await prestarted!.promise).toBe(false);
+
+    // Mutate agents permissions after promise settled: prestarted check immediately invalidates
+    await (
+      fakeDb as unknown as {
+        update: (t: unknown) => { set: (p: Record<string, unknown>) => { where: () => Promise<unknown> } };
+      }
+    )
+      .update(agents)
+      .set({ permissions: { allowAgentComments: false } })
+      .where();
+
+    expect(isPrestartedUserInteractionDeliveryCheckValid(prestarted!)).toBe(false);
+  });
 });

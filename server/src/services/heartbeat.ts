@@ -96,7 +96,6 @@ import {
   isNewRunLog,
   startInvokableHeartbeatExecution,
 } from "./heartbeat/run-output.js";
-import { preparedRunInteractionDeliveryDenied } from "./agent-interaction-delivery.js";
 import { readRecoverableRunLog } from "./native-runtime/native-run-log-recovery.js";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
 import {
@@ -116,6 +115,8 @@ import {
   NativeSessionResumeScheduledError,
   NativeWorkspaceFinalizeScheduledError,
   preEncryptOutputSecretRedactionsForContext,
+  startFastCommitUserInteractionDeliveryCheck,
+  type PrestartedUserInteractionDeliveryCheck,
 } from "./heartbeat/runtime-execution.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
@@ -4490,31 +4491,13 @@ export function heartbeatService(
           ),
         );
         const adapter = getServerAdapter(agent.adapterType);
-        const provisionalNativeResolution =
-          agent.adapterType === "paperclip_runner"
-            ? resolveHeartbeatNativeRuntimeMode({
-                persisted: run,
-                enabled: true,
-                museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
-                grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
-                duetEnabled: resolvedInstanceSettings.experimental.enableClaudeDuet === true,
-                dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
-                runtimeConfig: agent.runtimeConfig,
-                adapterConfig: agent.adapterConfig,
-                agent: {
-                  id: agent.id,
-                  companyId: agent.companyId,
-                  status: "running",
-                  adapterType: agent.adapterType,
-                },
-                issue: issueRef,
-                target: executionTarget,
-                workspaceId: persistedExecutionWorkspace?.id ?? null,
-              })
-            : null;
-        const canFuseWarmNativeExecutionStart =
-          provisionalNativeResolution?.kind === "native" &&
+        const canAttemptFusedWarmStart =
+          agent.adapterType === "paperclip_runner" &&
           Boolean(issueRef) &&
+          !isDotRun &&
+          Boolean(run.nativeSessionId ?? preparedSession.taskResumeSessionId) &&
+          Boolean(prestartedNativeSelectionReads.reads.previousNativeRunPromise) &&
+          Boolean(prestartedNativeSelectionReads.reads.completionContractCandidatePromise) &&
           !persistedNativeExecutionInput &&
           !runOptions.nativeRestartRecovery &&
           !runOptions.nativeLeaseOwner &&
@@ -4526,6 +4509,39 @@ export function heartbeatService(
           runScopedMentionedSkillKeys.length === 0 &&
           runtimeWorkspaceWarnings.length === 0 &&
           Object.keys(parseObject(hostExecutionWorkspaceConfig.workspaceRuntime)).length === 0;
+        const provisionalNativeResolution = canAttemptFusedWarmStart
+          ? (() => {
+              try {
+                return resolveHeartbeatNativeRuntimeMode({
+                  persisted: run,
+                  enabled: true,
+                  museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
+                  grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
+                  duetEnabled: resolvedInstanceSettings.experimental.enableClaudeDuet === true,
+                  dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
+                  runtimeConfig: agent.runtimeConfig,
+                  adapterConfig: agent.adapterConfig,
+                  agent: {
+                    id: agent.id,
+                    companyId: agent.companyId,
+                    status: "running",
+                    adapterType: agent.adapterType,
+                  },
+                  issue: issueRef,
+                  target: executionTarget,
+                  workspaceId: persistedExecutionWorkspace?.id ?? null,
+                });
+              } catch {
+                return null;
+              }
+            })()
+          : null;
+        const canFuseWarmNativeExecutionStart =
+          canAttemptFusedWarmStart &&
+          provisionalNativeResolution?.kind === "native" &&
+          !["muse_external", "openai_dot_mcp", "grok_bot_mcp", "claude_duet_mcp"].includes(
+            provisionalNativeResolution.profile.backend,
+          );
 
         let runningAgent: typeof agents.$inferSelect | null = null;
         let handlePersistedOnRun = false;
@@ -4724,18 +4740,33 @@ export function heartbeatService(
           runScopedMentionedSkillKeys.length === 0 &&
           runtimeWorkspaceWarnings.length === 0 &&
           Object.keys(parseObject(hostExecutionWorkspaceConfig.workspaceRuntime)).length === 0;
-        let prestartedInteractionDeniedPromise: Promise<boolean> | null =
-          nativeRuntimeResolution.kind === "native"
-            ? preparedRunInteractionDeliveryDenied(db, {
-                ...run,
-                contextSnapshot: context,
-              })
-            : null;
-        prestartedInteractionDeniedPromise?.catch(() => {});
+        const wakeCommentIdSet = new Set(safeWakeComments.map((c) => c.id));
+        const isPureDirectHumanWake =
+          run.invocationSource === "on_demand" &&
+          !run.retryOfRunId &&
+          !parseObject(context).interactionOrigin &&
+          (executionContinuation?.messages ?? [])
+            .filter((m) => wakeCommentIdSet.has(m.id))
+            .every((m) => m.authorType === "user" && !m.createdByRunId);
+        let prestartedInteractionDeniedCheck =
+          null as PrestartedUserInteractionDeliveryCheck | null;
+        const maybeStartFastCommitUserInteractionCheck = () => {
+          if (prestartedInteractionDeniedCheck) return;
+          prestartedInteractionDeniedCheck =
+            startFastCommitUserInteractionDeliveryCheck(db, {
+              getCurrentRun: () => run,
+              context,
+              isPureDirectHumanWake,
+            });
+        };
         const runRuntimeSelection = (
           overrides: Pick<
             Parameters<typeof prepareAndSelectHeartbeatRuntime>[1],
-            "onAdapterEvent" | "beforeRuntimeSelectionCommit" | "afterRuntimeSelectionCommit" | "deferredExecutionStart"
+            | "onAdapterEvent"
+            | "beforeRuntimeSelectionCommit"
+            | "afterRuntimeSelectionCommit"
+            | "onBeforeFastWarmCommit"
+            | "deferredExecutionStart"
           >,
         ) =>
           prepareAndSelectHeartbeatRuntime(db, {
@@ -4830,6 +4861,7 @@ export function heartbeatService(
               beforeRuntimeSelectionCommit: async () => {
                 await ensureWorkspaceValidatedOnce();
               },
+              onBeforeFastWarmCommit: maybeStartFastCommitUserInteractionCheck,
               deferredExecutionStart: buildFusedWarmDeferredExecutionStart(db, {
                 getRun: () => run,
                 setRun: (next) => {
@@ -4871,8 +4903,8 @@ export function heartbeatService(
                   settledRunStartOutput = output;
                 },
                 abortOnNotInvokable: async (abortedRun) => {
-                  await prestartedInteractionDeniedPromise?.catch(() => {});
-                  prestartedInteractionDeniedPromise = null;
+                  await prestartedInteractionDeniedCheck?.settle();
+                  prestartedInteractionDeniedCheck = null;
                   await cancelAbortedUninvokableHeartbeatExecution({
                     run: abortedRun,
                     agent,
@@ -4889,15 +4921,15 @@ export function heartbeatService(
               },
             });
           } catch (error) {
-            await prestartedInteractionDeniedPromise?.catch(() => {});
-            prestartedInteractionDeniedPromise = null;
+            await prestartedInteractionDeniedCheck?.settle();
+            prestartedInteractionDeniedCheck = null;
             if (!settledRunStartOutput && runOutput.handle) {
               await runLogStore.finalize(runOutput.handle).catch(() => {});
             }
             throw error;
           }
           if (!runtimeSelection.selected) {
-            await prestartedInteractionDeniedPromise?.catch(() => {});
+            await prestartedInteractionDeniedCheck?.settle();
             return;
           }
           runtimeServices = await timePreparation("runtime_services", () => startHeartbeatRuntimeServices(db, {
@@ -4913,6 +4945,7 @@ export function heartbeatService(
               afterRuntimeSelectionCommit: async () => {
                 await ensureRunStartReady();
               },
+              onBeforeFastWarmCommit: maybeStartFastCommitUserInteractionCheck,
               onAdapterEvent: async (event) => {
                 const output = settledRunStartOutput ?? await ensureRunStartReady();
                 return output.onAdapterEvent(event);
@@ -4921,7 +4954,9 @@ export function heartbeatService(
           } catch (error) {
             await Promise.allSettled([
               runStartWavePromise,
-              ...(prestartedInteractionDeniedPromise ? [prestartedInteractionDeniedPromise] : []),
+              ...(prestartedInteractionDeniedCheck
+                ? [prestartedInteractionDeniedCheck.settle()]
+                : []),
             ]);
             throw error;
           }
@@ -4941,14 +4976,14 @@ export function heartbeatService(
               onAdapterEvent: readyOutput.onAdapterEvent,
             });
           } catch (error) {
-            await prestartedInteractionDeniedPromise?.catch(() => {});
+            await prestartedInteractionDeniedCheck?.settle();
             throw error;
           }
         }
         const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onAdapterEventBatch } =
           settledRunStartOutput!;
         if (!runtimeSelection.selected) {
-          await prestartedInteractionDeniedPromise?.catch(() => {});
+          await prestartedInteractionDeniedCheck?.settle();
           return;
         }
         const {
@@ -5047,7 +5082,7 @@ export function heartbeatService(
           control: {
             executionControl,
             executionPhaseContext,
-            prestartedInteractionDeniedPromise,
+            prestartedInteractionDeniedCheck,
             dispatchResolvedInteractionContinuationWithAtomicGate,
           },
           output: {
