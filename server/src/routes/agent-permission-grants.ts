@@ -21,10 +21,6 @@ export function agentPermissionGrantRoutes(db: Db) {
     const { permissionKey, enabled } = req.body;
     const publications: ActivityPublication[] = [];
     const result = await db.transaction(async (tx) => {
-      // NO KEY UPDATE still serializes grant changes and status changes for this agent, and still
-      // blocks deletion. FOR UPDATE would also block the FOR KEY SHARE that the grant and membership
-      // runtime triggers take on every active agent in the company. Concurrent grant and membership
-      // writes would then deadlock (40P01).
       const agent = await tx
         .select({
           id: agents.id,
