@@ -217,8 +217,8 @@ describe("durable Dot Runner integration", () => {
     await f.events.stop();
   }, 30000);
 
-  async function liveDotOffer(now: () => number = Date.now) {
-    const f = await fixture({ now });
+  async function liveOffer(options: Parameters<typeof fixture>[0] = {}) {
+    const f = await fixture(options);
     const { run, assignment } = await offeredWork(f);
     const companyId = f.company.id;
     const [task] = await db.insert(issues).values({
@@ -234,10 +234,94 @@ describe("durable Dot Runner integration", () => {
   }
 
   it("does not add an assignment inbox anchor to Dot reads", async () => {
-    const { f, assignment } = await liveDotOffer();
+    const { f, assignment } = await liveOffer();
     const work = await f.broker.read(f.principal, assignment.id);
     expect(work).not.toHaveProperty("assignmentInboxAfter");
     await f.events.stop();
+  }, 30000);
+
+  it.each(["openai_dot", "grok_bot", "claude_duet"] as const)("stops exposing %s offers at the acceptance deadline without fencing accepted work", async provider => {
+    const { f, assignment } = await liveOffer({ provider });
+    const deadline = Date.now() + 1000;
+    const target = eq(dotRunnerAssignments.id, assignment.id);
+    const projection = { text: "Private task instructions", tools: [{ operationId: "get_task" }] };
+    const [offer] = await db.update(dotRunnerAssignments).set({
+      acceptBy: new Date(deadline), expiresAt: new Date(deadline + 1000), projection,
+    }).where(target).returning();
+    const databaseUrl = externalUrl ?? temporary.connectionString;
+    const meteredDb = createDb(databaseUrl);
+    const meter = meterDatabaseStatements(meteredDb, databaseUrl);
+    const broker = dotRunnerBroker(meteredDb);
+    const read = () => broker.read(f.principal, assignment.id);
+    const denied = { code: "access_denied", status: 409 };
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(deadline - 1);
+      await expect(read()).resolves.toMatchObject({ status: "offered", ...projection });
+      const requestId = randomUUID();
+      const receipts = () => db.select().from(dotRunnerOperations).where(eq(dotRunnerOperations.assignmentId, assignment.id));
+      if (provider !== "claude_duet") {
+        await expect(broker.operation(f.principal, assignment.id, requestId, "accept", {}, undefined, { deadline: performance.now() }))
+          .resolves.toMatchObject({ status: "pending", requestId });
+      }
+      const before = await receipts();
+      vi.setSystemTime(deadline);
+      meter.startLog();
+      await expect(read()).rejects.toMatchObject(denied);
+      const statements = meter.stopLog();
+      expect(statements.some(s => s.sql.includes("dot_runner_assignments"))).toBe(true);
+      expect(statements.filter(s => !/^\s*select\b/i.test(s.sql) || s.sql.includes("dot_mailbox_items"))).toEqual([]);
+      vi.setSystemTime(deadline + 1);
+      await expect(read()).rejects.toMatchObject(denied);
+      expect(await db.select().from(dotRunnerAssignments).where(target)).toEqual([offer]);
+      expect(await receipts()).toEqual(before);
+      if (provider !== "claude_duet") {
+        await expect(broker.operationStatus(f.principal, assignment.id, requestId)).resolves.toEqual({ status: "reserved", requestId });
+      }
+      await db.update(dotRunnerAssignments).set({ status: "accepted", acceptedAt: new Date(deadline - 1) }).where(target);
+      await expect(read()).resolves.toMatchObject({ status: "accepted", ...projection });
+      vi.setSystemTime(deadline + 1000);
+      await expect(read()).rejects.toMatchObject(denied);
+    } finally {
+      vi.useRealTimers();
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 1 });
+      await f.events.stop();
+    }
+  }, 30000);
+
+  it.each(["offered", "accepted"] as const)("withholds an expired Grok offer snapshot after waiting for its inbox anchor (%s)", async status => {
+    const { f, assignment } = await liveOffer({ provider: "grok_bot" });
+    const deadline = Date.now() + 10_000;
+    await db.update(dotRunnerAssignments).set({ acceptBy: new Date(deadline) }).where(eq(dotRunnerAssignments.id, assignment.id));
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { pending } = await db.transaction(async tx => {
+        await tx.select({ id: dotAgentBindings.id }).from(dotAgentBindings).where(eq(dotAgentBindings.id, assignment.bindingId)).for("update");
+        const [holder] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        const pending = f.broker.read(f.principal, assignment.id).then(result => ({ result }), error => ({ error }));
+        await vi.waitFor(async () => {
+          const [state] = await db.execute<{ waiting: boolean }>(sql`select exists (
+            select 1 from pg_stat_activity where datname=current_database() and wait_event_type='Lock'
+              and query ilike '%dot_agent_bindings%' and ${holder!.pid}=any(pg_blocking_pids(pid))
+          ) as waiting`);
+          expect(state?.waiting).toBe(true);
+        }, { timeout: 5000, interval: 20 });
+        if (status === "accepted") {
+          await tx.update(dotRunnerAssignments).set({ status, acceptedAt: new Date(deadline - 1) })
+            .where(eq(dotRunnerAssignments.id, assignment.id));
+        }
+        vi.setSystemTime(deadline);
+        return { pending };
+      });
+      expect(await pending).toMatchObject({ error: { code: "access_denied", status: 409 } });
+      if (status === "accepted") {
+        await expect(f.broker.read(f.principal, assignment.id)).resolves.toMatchObject({ status, assignmentId: assignment.id });
+      }
+    } finally {
+      vi.useRealTimers();
+      await f.events.stop();
+    }
   }, 30000);
 
   it("waits for a concurrent earlier assignment correction before choosing the Grok inbox anchor", async () => {
@@ -1111,7 +1195,7 @@ describe("durable Dot Runner integration", () => {
 
   it("rediscovers an unaccepted Dot offer after draining the reminder during controller handoff", async () => {
     let now = Date.now();
-    const { f, run, assignment, issueId } = await liveDotOffer(() => now);
+    const { f, run, assignment, issueId } = await liveOffer({ now: () => now });
     const call = grokTestClient(f);
     const drain = (after = 0) => call("paperclip_dot_inbox", { after });
     const assignmentId = assignment.id;
@@ -1160,7 +1244,7 @@ describe("durable Dot Runner integration", () => {
   });
 
   it("drains Dot correction pages before surfacing the current offer and preserves the cursor on pause", async () => {
-    const { f, assignment } = await liveDotOffer();
+    const { f, assignment } = await liveOffer();
     const first = await f.broker.mailbox(f.principal);
     const drain = (after: number) => f.broker.mailbox(f.principal, after);
     const corrections = await db.insert(dotMailboxItems).values(Array.from({ length: 51 }, () => ({
@@ -1181,7 +1265,7 @@ describe("durable Dot Runner integration", () => {
   });
 
   it("hides a Dot offer when task, run, grant, generation or deadline authority changes", async () => {
-    const { f, assignment, run, issueId } = await liveDotOffer();
+    const { f, assignment, run, issueId } = await liveOffer();
     const { nextCursor } = await f.broker.mailbox(f.principal);
     const drain = () => f.broker.mailbox(f.principal, nextCursor);
     const hidden = async () => expect(await drain()).not.toHaveProperty("pendingOffer");
