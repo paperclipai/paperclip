@@ -3,6 +3,7 @@ import { LIVE_EVENT_TYPES, type LiveEventType } from "@paperclipai/shared";
 import {
   ATTENTION_NEUTRAL_LIVE_EVENT_TYPES,
   attentionNeutralRunUpdate,
+  attentionNeutralWakeupUpdate,
   attentionSummaryClearCauseForLiveEvent,
   attentionSummaryClearCauseForMutation,
   mutationChangedNoRows,
@@ -27,6 +28,24 @@ describe("shouldInvalidateAttentionSummaryForLiveEvent", () => {
       expect(shouldInvalidateAttentionSummaryForLiveEvent({ type })).toBe(false);
     }
     expect(ATTENTION_NEUTRAL_LIVE_EVENT_TYPES.size).toBe(neutralEvents.length);
+    expect(
+      shouldInvalidateAttentionSummaryForLiveEvent({
+        type: "agent.session.goal.changed",
+        payload: { issueId: "i1", goalStatusChanged: false },
+      }),
+    ).toBe(false);
+    expect(
+      shouldInvalidateAttentionSummaryForLiveEvent({
+        type: "agent.session.goal.changed",
+        payload: { issueId: "i1", goalStatusChanged: true },
+      }),
+    ).toBe(true);
+    expect(
+      shouldInvalidateAttentionSummaryForLiveEvent({
+        type: "agent.session.goal.changed",
+        payload: { issueId: "i1" },
+      }),
+    ).toBe(true);
   });
 
   it("invalidates immediately for state-changing live events", () => {
@@ -170,27 +189,48 @@ describe("mutationChangedNoRows", () => {
 });
 
 describe("writes that cannot change the attention summary", () => {
-  it("skips tool gateway audit and asset.created activity and keeps every other activity", () => {
+  it("skips tool gateway audit, asset.created, cost.reported, and environment lease bookkeeping activity while keeping attention-affecting actions", () => {
     const logged = (action: unknown) => shouldInvalidateAttentionSummaryForLiveEvent({ type: "activity.logged", payload: { action } });
     for (const action of ["call_allowed", "call_completed", "discovery", "session_created"]) {
       expect(logged(`tool_gateway.${action}`)).toBe(false);
     }
     expect(logged("asset.created")).toBe(false);
+    expect(logged("cost.reported")).toBe(false);
+    expect(logged("environment.lease_acquired")).toBe(false);
+    expect(logged("environment.lease_released")).toBe(false);
+    expect(logged("environment.lease_replacement_requested")).toBe(false);
     expect(logged("asset.evicted")).toBe(true);
     expect(logged("issue.attachment_added")).toBe(true);
     expect(logged("attention.transferred")).toBe(true);
     expect(logged("tool_gateway.call_deferred")).toBe(true);
-    expect(logged("cost.reported")).toBe(true);
+    expect(logged("budget.soft_threshold_crossed")).toBe(true);
+    expect(logged("budget.hard_threshold_crossed")).toBe(true);
+    expect(logged("budget.incident_resolved")).toBe(true);
     expect(logged("issue.updated")).toBe(true);
     expect(logged("unknown.future_action")).toBe(true);
     expect(logged(undefined)).toBe(true);
   });
 
-  it("skips a wakeup write only when it changes nothing but updatedAt", () => {
-    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ updatedAt: new Date(0) })).toBe(false);
-    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ updatedAt: new Date(0), status: "queued" })).toBe(true);
-    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ updatedAt: new Date(0), payload: {} })).toBe(true);
+  it("skips neutral wakeup bookkeeping columns and marked comment-list payload normalization while failing closed on state or unmarked payload writes", () => {
+    const updatedAt = new Date(0);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ updatedAt })).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ coalescedCount: 2 })).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ coalescedCount: 3, claimedAt: updatedAt, finishedAt: null, error: null, triggerDetail: "system", updatedAt })).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ requestedByActorType: "user", requestedByActorId: "u1", updatedAt })).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ updatedAt, status: "queued" })).toBe(true);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ updatedAt, runId: "run-1" })).toBe(true);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ updatedAt, agentId: "agent-1" })).toBe(true);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ updatedAt, reason: "issue_commented" })).toBe(true);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ updatedAt, idempotencyKey: "tool-action-response:1" })).toBe(true);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ updatedAt, requestedAt: updatedAt })).toBe(true);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ updatedAt, payload: {} })).toBe(true);
+    const markedWakeSet = { payload: { issueId: "i1", _paperclipWakeContext: { wakeCommentIds: ["c1"] } }, updatedAt };
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate(markedWakeSet)).toBe(true);
+    expect(attentionNeutralWakeupUpdate(markedWakeSet)).toBe(markedWakeSet);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate(markedWakeSet)).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ ...markedWakeSet })).toBe(true);
     expect(shouldInvalidateAttentionSummaryForWakeupUpdate({})).toBe(true);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ updatedAt: undefined })).toBe(true);
     expect(shouldInvalidateAttentionSummaryForWakeupUpdate(undefined)).toBe(true);
   });
 
@@ -202,9 +242,20 @@ describe("writes that cannot change the attention summary", () => {
     expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ ...set })).toBe(true);
   });
 
-  it("skips session and delivery bookkeeping on runs", () => {
+  it("skips session, delivery, and run-liveness classification bookkeeping on runs", () => {
     expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ sessionIdAfter: "s", nativePhase: "p" })).toBe(false);
     expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ executionStatusDeliveryId: null })).toBe(false);
+    expect(
+      shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({
+        livenessState: "advanced",
+        livenessReason: "completed",
+        continuationAttempt: 0,
+        lastUsefulActionAt: new Date(0),
+        nextAction: null,
+        updatedAt: new Date(0),
+      }),
+    ).toBe(false);
     expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ executionStatusDeliveryId: null, status: "failed" })).toBe(true);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ livenessState: "failed", status: "failed" })).toBe(true);
   });
 });

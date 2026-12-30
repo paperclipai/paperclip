@@ -7,6 +7,7 @@ import {
   desc,
   eq,
   gt,
+  sql,
 } from "drizzle-orm";
 
 import {
@@ -63,6 +64,7 @@ import type {
 } from "chat";
 
 import type { EndpointRecord } from "../runtime-types.js";
+import { handleDiscordConnectCommand } from "./identity-links.js";
 import {
   stopActiveConversationWork,
   type StopActiveConversationWorkHeartbeat,
@@ -87,10 +89,11 @@ type DiscordCommandsOptions = {
   scheduleMessageProcessing: (task: () => Promise<void>) => void;
   processPendingPublications: () => Promise<unknown>;
   readonly heartbeat?: StopActiveConversationWorkHeartbeat;
+  getPublicBaseUrl: () => string | null;
 };
 
 export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
-  const { endpointRecord, runtimeContextForRecord, runtimeGeneration, credentialFingerprint, resolveCredentialRefs, fetchImpl, withCredentialMutationLease, runtimeCallbackRecord, ensurePrincipal, runtimeCallbackEndpoint, nonDirectDestinationAllowed, lockCurrentPrincipalAuthorization, getDiscordGatewayOwnership, discordGatewayRuntimeIsCurrent, stageAuthorizedTaskControlPublication, scheduleMessageProcessing, processPendingPublications } = options;
+  const { endpointRecord, runtimeContextForRecord, runtimeGeneration, credentialFingerprint, resolveCredentialRefs, fetchImpl, withCredentialMutationLease, runtimeCallbackRecord, ensurePrincipal, runtimeCallbackEndpoint, nonDirectDestinationAllowed, lockCurrentPrincipalAuthorization, getDiscordGatewayOwnership, discordGatewayRuntimeIsCurrent, stageAuthorizedTaskControlPublication, scheduleMessageProcessing, processPendingPublications, getPublicBaseUrl } = options;
 
 
   async function reconcileDiscordCommands(
@@ -261,7 +264,7 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
     const record = await runtimeCallbackRecord(
       event.endpointId,
       runtimeContext,
-      ["active"],
+      ["verifying", "active"],
     );
     if (
       !record ||
@@ -279,6 +282,8 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
     };
     const invocation = parseDiscordNativeCommand(event, scope);
     if (!invocation) return denied;
+    if (invocation.command !== "connect" && record.endpoint.status !== "active")
+      return denied;
     const initialRegistration = await readRegisteredDiscordCommandRegistration(
       db,
       scope,
@@ -292,6 +297,20 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
       event.event.user,
       event.event.raw,
     );
+    if (invocation.command === "connect") {
+      return handleDiscordConnectCommand(db, {
+        scope,
+        invocation,
+        principalId: principal.principal.id,
+        runtimeContext,
+        denied,
+        credentialFingerprint,
+        runtimeCallbackEndpoint,
+        getDiscordGatewayOwnership,
+        discordGatewayRuntimeIsCurrent,
+        getPublicBaseUrl,
+      });
+    }
     const authorityChanged = new Error("Discord command authority changed");
     let publish = false;
     type CommandTxOutcome =

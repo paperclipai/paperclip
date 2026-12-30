@@ -32,8 +32,8 @@ const api = vi.hoisted(() => ({
 }));
 
 const route = vi.hoisted(() => ({
-  params: { companyPrefix: "ACME", projectId: "platform-core" } as Record<string, string | undefined>,
-  pathname: "/ACME/projects/platform-core/issues",
+  params: { companyPrefix: "ACME", projectId: "platform-core", filter: "all" } as Record<string, string | undefined>,
+  pathname: "/ACME/projects/platform-core/issues/all",
   search: "",
   navigate: vi.fn(),
 }));
@@ -246,8 +246,8 @@ async function flush() {
 beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
-  route.params = { companyPrefix: "ACME", projectId: "platform-core" };
-  route.pathname = "/ACME/projects/platform-core/issues";
+  route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+  route.pathname = "/ACME/projects/platform-core/issues/all";
   route.search = "";
   const project = makeProject();
   api.getProject.mockResolvedValue(project);
@@ -446,6 +446,7 @@ describe("ProjectDetail board and repository query performance", () => {
   });
 
   it("does not request project-repositories when viewing the Budget tab", async () => {
+    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
     route.pathname = "/ACME/projects/platform-core/budget";
 
     await act(async () => {

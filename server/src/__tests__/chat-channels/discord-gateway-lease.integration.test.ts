@@ -373,7 +373,7 @@ describeEmbeddedPostgres("chat channels: discord gateway lease", () => {
     const fixture = await seedCompany();
     const applicationId = uniqueDiscordApplicationId();
     const guildId = "1457808928258658549";
-    const channelId = "333333333333333334";
+    const channelId = "333333333333333333";
     let holdOldCallbacks = false;
     let releaseOldCallbacks!: () => void;
     let messageAdmissionEntered!: () => void;
@@ -423,6 +423,19 @@ describeEmbeddedPostgres("chat channels: discord gateway lease", () => {
       },
       "owner-user",
     );
+    await owner.service.update(
+      endpoint.id,
+      { allowUnlinkedPeople: true },
+      "owner-user",
+    );
+    const discoveredResources = await owner.service.listResources(endpoint.id);
+    if (discoveredResources.length > 0) {
+      await owner.service.replaceResources(
+        endpoint.id,
+        discoveredResources.map((r) => ({ id: r.id, enabled: true })),
+        "owner-user",
+      );
+    }
     const rootMessageId = "555555555555555603";
     const channel = makeThread({
       channelId,
