@@ -100,4 +100,55 @@ describe("createChatBootstrapTiming", () => {
     ).rejects.toThrow("boom");
     expect(statuses).toEqual([{ code: SpanStatusCode.ERROR }]);
   });
+
+  it("supports batch_issues phases and requested/item count root attributes", async () => {
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "otel-collector.internal:4318";
+    const spans: Array<{ name: string; attributes: Record<string, unknown>; ended: boolean }> = [];
+    vi.spyOn(trace, "getTracer").mockReturnValue({
+      startActiveSpan: (
+        name: string,
+        options: { attributes?: Record<string, unknown> },
+        fn: (span: {
+          setAttribute: (k: string, v: unknown) => void;
+          setStatus: (s: unknown) => void;
+          end: () => void;
+        }) => unknown,
+      ) => {
+        const record = { name, attributes: { ...(options?.attributes ?? {}) }, ended: false };
+        spans.push(record);
+        return fn({
+          setAttribute: (k, v) => { record.attributes[k] = v; },
+          setStatus: () => {},
+          end: () => { record.ended = true; },
+        });
+      },
+    } as never);
+
+    const timing = createChatBootstrapTiming({ "chat_bootstrap.kind": "batch_issues" });
+    await timing.run(async () => {
+      await timing.time("resolve", async () => "resolved");
+      await timing.time("filter", async () => "filtered");
+      await timing.time("batch", async () => "batched");
+      timing.setAttributes({
+        "chat_bootstrap.requested_count": 4,
+        "chat_bootstrap.item_count": 3,
+      });
+    });
+
+    expect(spans.map((span) => span.name)).toEqual([
+      "chat_bootstrap.read",
+      "chat_bootstrap.resolve",
+      "chat_bootstrap.filter",
+      "chat_bootstrap.batch",
+    ]);
+    expect(spans[0]?.attributes).toEqual({
+      "chat_bootstrap.kind": "batch_issues",
+      "chat_bootstrap.requested_count": 4,
+      "chat_bootstrap.item_count": 3,
+    });
+    const header = timing.header();
+    expect(header).toContain("cb_resolve;dur=");
+    expect(header).toContain("cb_filter;dur=");
+    expect(header).toContain("cb_batch;dur=");
+  });
 });

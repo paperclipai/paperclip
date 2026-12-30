@@ -6,6 +6,8 @@ import type { IdleMcpBrokerIdentitySnapshot } from "./public-mcp/idle-wake-proof
 import { idleMcpWorkQuery } from "./public-mcp/idle-work-query.js";
 import { idleExternalAgentIncomingWorkQuery } from "../modules/external-agents/index.js";
 import { apiWakeFingerprint, createApiWakeAdmission, type ApiWakeAdmission } from "./idle-api-wake-admission.js";
+import type { TelegramWakeAdmission } from "./idle-telegram-wake-admission.js";
+import { readTelegramIdleIncomingProof } from "./chat-channels/telegram/idle-incoming.js";
 import { createHash } from "node:crypto";
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import {
@@ -66,6 +68,7 @@ export interface IdleWebhookBrokerIdentities {
 export interface IdleIncomingWakeProof {
   capability: IdleIncomingWakeCapability;
   apiWakeAdmission?: ApiWakeAdmission;
+  telegramWakeAdmission?: TelegramWakeAdmission;
   completedActionIds?: readonly string[];
   mcp?: IdleMcpSleepProof;
   connectionIds: string[];
@@ -148,6 +151,23 @@ export async function readIdleIncomingWakeProof(
         challenge: capability.apiKeyProof!.challenge, keyHash: row.keyHash }),
         expiresAt: row.expiresAt === null ? null : new Date(row.expiresAt).toISOString() })),
     });
+  }
+  if (capability.routes.includes("telegram-webhook-http-v1")) {
+    const stackId = process.env.PAPERCLIP_CLOUD_STACK_ID;
+    if (!stackId || !capability.telegramWebhookProof) {
+      throw new Error("Telegram webhook wake challenge is missing");
+    }
+    const telegram = await readTelegramIdleIncomingProof(tx, {
+      stackId,
+      ownerId: input.ownerId,
+      capabilityGeneration: capability.generation,
+      challenge: capability.telegramWebhookProof.challenge,
+      beforeRead,
+      remaining,
+    });
+    proof.telegramWakeAdmission = telegram.admission;
+    proof.endpointIds.push(...telegram.endpointIds);
+    proof.connectionIds.push(...telegram.connectionIds);
   }
   const hostBrokerIdentity = readHostWebhookBrokerIdentity();
   if (capability.routes.includes("slack-broker-events-v1")) {
@@ -430,7 +450,35 @@ export function incomingWakeWorkQuery(
     AND EXISTS (SELECT 1 FROM tool_connections draft_connection
       WHERE draft_connection.id = endpoint.connection_id AND draft_connection.company_id = endpoint.company_id
         AND draft_connection.connection_purpose = 'channel' AND draft_connection.transport = 'chat_sdk'
-        AND draft_connection.status = 'draft' AND draft_connection.enabled = false))) IS NOT TRUE) AND ${
+        AND draft_connection.status = 'draft' AND draft_connection.enabled = false))
+    OR (endpoint.provider = 'telegram'
+    AND endpoint.status = 'draft'
+    AND endpoint.activated_at IS NULL AND endpoint.provider_account_id IS NULL
+    AND endpoint.bot_external_id IS NULL AND endpoint.bot_username IS NULL
+    AND endpoint.last_event_at IS NULL AND endpoint.last_publication_at IS NULL
+    AND endpoint.health_message IS NULL AND endpoint.last_error IS NULL
+    AND EXISTS (SELECT 1 FROM tool_connections draft_connection
+      WHERE draft_connection.id = endpoint.connection_id AND draft_connection.company_id = endpoint.company_id
+        AND draft_connection.connection_purpose = 'channel' AND draft_connection.transport = 'chat_sdk'
+        AND draft_connection.status = 'draft' AND draft_connection.enabled = false))
+    OR (endpoint.provider = 'telegram'
+    AND endpoint.status = 'archived' AND endpoint.archived_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM tool_connections removed_connection
+      WHERE removed_connection.id = endpoint.connection_id AND removed_connection.company_id = endpoint.company_id
+        AND removed_connection.connection_purpose = 'channel' AND removed_connection.transport = 'chat_sdk'
+        AND removed_connection.status = 'archived' AND removed_connection.enabled = false
+        AND removed_connection.credential_secret_refs = '[]'::jsonb)
+    AND NOT EXISTS (SELECT 1 FROM chat_endpoint_leases lease WHERE lease.endpoint_id = endpoint.id)
+    AND NOT EXISTS (SELECT 1 FROM chat_actions action
+      WHERE action.endpoint_id = endpoint.id
+        AND action.kind = 'telegram_maintenance'
+        AND (
+          (action.status = 'processed' AND (action.result->>'providerConfirmed' = 'true'
+            OR action.result->>'code' = 'telegram_stop_subscription_confirmed'))
+          OR (action.status = 'cancelled' AND action.result->>'code' = 'telegram_maintenance_credentials_superseded')
+          OR (action.status = 'failed' AND action.result->>'retryable' = 'false'
+            AND action.result->>'code' = 'telegram_maintenance_failed')
+        ) IS NOT TRUE))) IS NOT TRUE) AND ${
           ids.length
             ? sql`endpoint.id NOT IN (${sql.join(
                 ids.map((id) => sql`${id}::uuid`),

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { HIDDEN_SETTINGS_ENV_KEY } from "../settings-visibility.js";
 import { NATIVE_PLAN_REVIEW_DIRECTIVE, buildPaperclipTaskMarkdown } from "./task-markdown.js";
 
 const issue = {
@@ -153,6 +154,29 @@ describe("heartbeat task markdown rendering", () => {
     // Without an identifier the prefix is unknown, so the documented placeholder stays.
     expect(buildPaperclipTaskMarkdown({ issue: { ...chat, identifier: null } })).toContain("/<prefix>/issues/<identifier>");
   });
+  it("states the company link prefix to a chat whose own identifier is not numbered", () => {
+    const chat = { id: "4f0b6b22-0000-4000-8000-000000000000", identifier: null, title: "Chat", conversationAgentId: "ceo" };
+    const markdown = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, companyPrefix: "COM" })!;
+    expect(markdown).toContain("Company link prefix: COM.");
+    expect(markdown).not.toContain("This conversation's own task identifier gives it");
+    expect(buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true })).not.toContain("Company link prefix:");
+    expect(buildPaperclipTaskMarkdown({ issue: { ...chat, conversationAgentId: null }, companyPrefix: "COM" })).not.toContain("Company link prefix:");
+  });
+  it("tells a chat agent about a saved description it is not shown", () => {
+    const chat = { id: "chat", identifier: null, title: "Chat", conversationAgentId: "ceo", description: "The server is at http://127.0.0.1:9/." };
+    const notice = "This conversation has a saved description that is not shown here.";
+    for (const includeDescription of [true, false]) {
+      const markdown = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, includeDescription })!;
+      expect(markdown).toContain(`${notice} Read it with get_task_context before you say that a detail is missing`);
+      expect(markdown).not.toContain(chat.description);
+    }
+    expect(buildPaperclipTaskMarkdown({ issue: chat })).toContain(`${notice} Read it from this issue before`);
+    for (const description of [undefined, null, "  "]) {
+      expect(buildPaperclipTaskMarkdown({ issue: { ...chat, description }, nativeRunner: true })).not.toContain(notice);
+    }
+    expect(buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, onboardingChat: true })).not.toContain(notice);
+    expect(buildPaperclipTaskMarkdown({ issue: { ...chat, conversationAgentId: null }, nativeRunner: true })).not.toContain(notice);
+  });
   it("does not present another agent's issue as the addressee's assignment", () => {
     const issue = { id: "issue-1", identifier: "PAP-18", title: "Build the core", description: "Ship it." };
     const owner = buildPaperclipTaskMarkdown({ issue });
@@ -209,6 +233,20 @@ describe("heartbeat task markdown rendering", () => {
     expect(app).toMatch(/path="responsibilities"/);
     const off = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, responsibilitiesEnabled: false })!;
     expect(off).toContain("Areas and responsibilities are turned off on this instance");
+    expect(off).toContain("[Experimental settings](/RUN/company/settings/instance/experimental)");
+    for (const setting of ["instance.experimental", "instance.experimental.enableResponsibilities", "company.secrets"]) {
+      vi.stubEnv(HIDDEN_SETTINGS_ENV_KEY, setting);
+      try {
+        const hidden = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, responsibilitiesEnabled: false })!;
+        const secretsHidden = setting === "company.secrets";
+        expect(hidden.includes("the hosting operator controls them"), setting).toBe(!secretsHidden);
+        expect(hidden.includes("/company/settings/instance/experimental)"), setting).toBe(secretsHidden);
+        expect(hidden.includes("the hosting operator controls saved secrets here"), setting).toBe(secretsHidden);
+        expect(hidden.includes("link the company's secrets at /RUN/company/settings/secrets"), setting).toBe(!secretsHidden);
+      } finally { vi.unstubAllEnvs(); }
+    }
+    expect(off).toContain("A saved secret value is never shown again");
+    expect(off).toContain("/RUN/company/settings/secrets");
     expect(off).not.toContain("list_responsibilities");
     expect(buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true })).not.toContain("Areas and responsibilities");
     expect(buildPaperclipTaskMarkdown({ issue: { ...chat, conversationAgentId: null }, nativeRunner: true, responsibilitiesEnabled: true }))

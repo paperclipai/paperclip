@@ -2200,6 +2200,7 @@ suite("fresh-continuation fallback", () => {
   it.each([
     { errorCode: "runner_revision_mismatch", retryReason: "runner_revision_wait", wakeReason: "runner_revision_retry", attempt: 10 },
     { errorCode: "workspace_runtime_updating", retryReason: "runtime_update_wait", wakeReason: "runtime_update_retry", attempt: 30 },
+    { errorCode: "workspace_runtime_capacity_unavailable", retryReason: "runtime_capacity_wait", wakeReason: "runtime_capacity_retry", attempt: 120 },
     { errorCode: "storage_unavailable", retryReason: "storage_unavailable_wait", wakeReason: "storage_unavailable_retry", attempt: 10 },
     { errorCode: "workspace_storage_pending", retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
     { errorCode: "workspace_storage_incomplete", retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },

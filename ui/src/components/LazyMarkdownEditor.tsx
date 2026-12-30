@@ -15,6 +15,7 @@ import type {
   MarkdownEditorRef,
   MentionOption,
 } from "./MarkdownEditor";
+import { isComposerSubmitEvent } from "../lib/composer-submit";
 import { applyTextareaListKeyDown } from "../lib/textarea-list-editing";
 import { applyTextareaPasteLink } from "../lib/paste-link";
 import { FILE_DROP_TARGET_ATTRIBUTE } from "../lib/file-drop-target";
@@ -72,25 +73,6 @@ export interface LazyMarkdownEditorProps extends MarkdownEditorProps {
    *   after first paint idle so initial route render stays fast.
    */
   deferLoad?: "immediate" | "idle-or-focus";
-}
-
-function isSubmitKeyEvent(
-  event: KeyboardEvent<HTMLTextAreaElement>,
-  submitKey: "enter" | "mod-enter",
-  composing: boolean,
-): boolean {
-  if (
-    event.key !== "Enter" ||
-    composing ||
-    event.nativeEvent.isComposing ||
-    event.keyCode === 229 ||
-    event.shiftKey ||
-    event.altKey
-  ) {
-    return false;
-  }
-  if (submitKey === "enter") return true;
-  return event.metaKey || event.ctrlKey;
 }
 
 /**
@@ -541,7 +523,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
               }}
               onKeyDown={(event) => {
                 if (readOnly) return;
-                if (onSubmit && isSubmitKeyEvent(event, submitKey, composingRef.current)) {
+                if (onSubmit && !composingRef.current && isComposerSubmitEvent(event, submitKey)) {
                   event.preventDefault();
                   event.stopPropagation();
                   onSubmit();

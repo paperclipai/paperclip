@@ -1,5 +1,5 @@
 {
-  "id": "c57daa92-d1bd-494c-b8a7-64d903b4c8fb",
+  "id": "d512b8ef-f290-4f13-8674-46ebfff590d1",
   "prevId": "663fdaa6-5577-4083-8bef-1819586d3e74",
   "version": "7",
   "dialect": "postgresql",
@@ -15886,6 +15886,13 @@
           "type": "uuid",
           "primaryKey": false,
           "notNull": true
+        },
+        "origin": {
+          "name": "origin",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'followed'"
         },
         "source_comment_id": {
           "name": "source_comment_id",
@@ -45053,21 +45060,6 @@
           ],
           "isUnique": false,
           "where": "\"heartbeat_runs\".\"runtime_mode\" = 'native' AND \"heartbeat_runs\".\"status\" NOT IN ('queued', 'running', 'scheduled_retry') AND (\"heartbeat_runs\".\"finished_at\" IS NULL OR \"heartbeat_runs\".\"status\" NOT IN ('succeeded', 'failed', 'cancelled', 'timed_out'))",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
-        "heartbeat_runs_wakeup_request_id_idx": {
-          "name": "heartbeat_runs_wakeup_request_id_idx",
-          "columns": [
-            {
-              "expression": "wakeup_request_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
           "concurrently": true,
           "method": "btree",
           "with": {}

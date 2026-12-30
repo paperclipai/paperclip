@@ -89,3 +89,37 @@ describe("workspace compaction config parsing", () => {
     expect(loadConfig().workspaceCompactionDelayHours).toBe(1);
   });
 });
+
+describe("plugin workspace idle pruning config parsing", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("defaults idle expiration to 7 days and per-sweep batch limit to 8", () => {
+    vi.stubEnv("PAPERCLIP_PLUGIN_WORKSPACE_IDLE_EXPIRATION_DAYS", undefined);
+    vi.stubEnv("PAPERCLIP_PLUGIN_WORKSPACE_IDLE_PRUNE_PER_SWEEP", undefined);
+    const config = loadConfig();
+    expect(config.pluginWorkspaceIdleExpirationDays).toBe(7);
+    expect(config.pluginWorkspaceIdlePrunePerSweep).toBe(8);
+  });
+
+  it("supports explicit 0 to disable idle expiration and positive integers", () => {
+    vi.stubEnv("PAPERCLIP_PLUGIN_WORKSPACE_IDLE_EXPIRATION_DAYS", "0");
+    expect(loadConfig().pluginWorkspaceIdleExpirationDays).toBe(0);
+    vi.stubEnv("PAPERCLIP_PLUGIN_WORKSPACE_IDLE_EXPIRATION_DAYS", "14");
+    expect(loadConfig().pluginWorkspaceIdleExpirationDays).toBe(14);
+    vi.stubEnv("PAPERCLIP_PLUGIN_WORKSPACE_IDLE_PRUNE_PER_SWEEP", "5");
+    expect(loadConfig().pluginWorkspaceIdlePrunePerSweep).toBe(5);
+  });
+
+  it("falls back safely on empty, negative, or non-numeric values", () => {
+    for (const value of ["", "   ", "-3", "never"]) {
+      vi.stubEnv("PAPERCLIP_PLUGIN_WORKSPACE_IDLE_EXPIRATION_DAYS", value);
+      expect(loadConfig().pluginWorkspaceIdleExpirationDays).toBe(7);
+    }
+    vi.stubEnv("PAPERCLIP_PLUGIN_WORKSPACE_IDLE_PRUNE_PER_SWEEP", "0");
+    expect(loadConfig().pluginWorkspaceIdlePrunePerSweep).toBe(1);
+    vi.stubEnv("PAPERCLIP_PLUGIN_WORKSPACE_IDLE_PRUNE_PER_SWEEP", "abc");
+    expect(loadConfig().pluginWorkspaceIdlePrunePerSweep).toBe(8);
+  });
+});

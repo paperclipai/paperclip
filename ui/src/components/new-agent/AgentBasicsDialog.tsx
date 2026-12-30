@@ -100,6 +100,7 @@ export function AgentBasicsDialog({
   setupAgentId,
   initialStep,
   onInvite,
+  onHireAwsAgentCore,
 }: {
   open: boolean;
   onClose: () => void;
@@ -110,6 +111,11 @@ export function AgentBasicsDialog({
   setupAgentId?: string;
   initialStep?: AgentBasicsStep;
   onInvite?: () => void;
+  onHireAwsAgentCore?: (draft: {
+    setupAgentId?: string;
+    name: string;
+    appearance?: Agent["appearance"];
+  }) => void;
 }) {
   const id = useId();
   const { selectedCompanyId: companyId } = useCompany();
@@ -205,7 +211,12 @@ export function AgentBasicsDialog({
     () => managedHarnesses.find((item) => item.choiceId === adapterType) ?? null,
     [adapterType, managedHarnesses],
   );
-  const validAdapter = Boolean(selectedManagedHarness) || choices.some((adapter) => adapter.type === adapterType);
+  const awsAgentcoreChoiceAvailable =
+    Boolean(onHireAwsAgentCore) && experimental.data?.enableAwsAgentcore === true;
+  const validAdapter =
+    Boolean(selectedManagedHarness) ||
+    (awsAgentcoreChoiceAvailable && adapterType === "aws_agentcore") ||
+    choices.some((adapter) => adapter.type === adapterType);
   const availableCoreAdapterTypes = useMemo(
     () => new Set(choices.map((c) => c.type).filter(isCoreProviderAdapter)),
     [choices],
@@ -511,6 +522,15 @@ export function AgentBasicsDialog({
         cache.setQueryData(queryKeys.agents.detail(agent.id), agent);
         void cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
         if (active.current) setStep("adapter");
+        return;
+      }
+
+      if (awsAgentcoreChoiceAvailable && adapterType === "aws_agentcore" && onHireAwsAgentCore) {
+        onHireAwsAgentCore({
+          setupAgentId: agent.id,
+          name: name.trim() || agent.name,
+          appearance: agent.appearance ?? appearanceDraft.appearance,
+        });
         return;
       }
 
@@ -847,7 +867,7 @@ export function AgentBasicsDialog({
                   <div
                     className={cn(
                       "grid grid-cols-2 gap-3",
-                      managedHarnesses.length + choices.length !== 4 && "sm:grid-cols-3",
+                      managedHarnesses.length + choices.length + (awsAgentcoreChoiceAvailable ? 1 : 0) !== 4 && "sm:grid-cols-3",
                     )}
                   >
                     <ManagedAiHarnessTiles
@@ -891,6 +911,34 @@ export function AgentBasicsDialog({
                         </label>
                       );
                     })}
+                    {awsAgentcoreChoiceAvailable && (
+                      <label key="aws_agentcore" className="relative cursor-pointer">
+                        <input
+                          type="radio"
+                          disabled={saving}
+                          name="new-agent-adapter"
+                          value="aws_agentcore"
+                          checked={adapterType === "aws_agentcore"}
+                          onChange={() => setAdapterType("aws_agentcore")}
+                          className="peer sr-only"
+                        />
+                        <span
+                          className={cn(
+                            "flex h-full flex-col items-center gap-2 rounded-lg border px-3 py-4 text-center peer-focus-visible:ring-2 peer-focus-visible:ring-ring hover:bg-accent/40",
+                            adapterType === "aws_agentcore"
+                              ? "border-foreground/40 bg-accent"
+                              : "border-border bg-card",
+                          )}
+                        >
+                          <AdapterMark type="aws_agentcore" />
+                          <span className="text-sm font-medium">AWS AgentCore</span>
+                          <span className="text-xs text-muted-foreground">Deployed runtime</span>
+                          {adapterType === "aws_agentcore" && (
+                            <Check className="absolute right-2 top-2 size-3.5" />
+                          )}
+                        </span>
+                      </label>
+                    )}
                   </div>
                 </fieldset>
               )}
@@ -926,7 +974,7 @@ export function AgentBasicsDialog({
                     ? "Choose adapter"
                     : selectedManagedHarness
                       ? "Create agent"
-                      : isCoreProviderAdapter(adapterType)
+                      : isCoreProviderAdapter(adapterType) || adapterType === "aws_agentcore"
                         ? "Next"
                         : "Configure agent"}
                 <ArrowRight className="size-4" />

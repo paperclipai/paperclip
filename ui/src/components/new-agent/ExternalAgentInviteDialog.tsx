@@ -6,7 +6,7 @@ import { museInvitationsApi } from "@/api/museInvitations";
 import { experimentalSettingsQueryOptions, useAccountIdentity } from "@/api/companies-query";
 import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
-import { useMuseConnection, useMuseConnectionState } from "@/hooks/useMuseConnection";
+import { museStopProblem, useMuseConnection, useMuseConnectionState } from "@/hooks/useMuseConnection";
 import { clearMuseInvitationDraft, readMuseInvitationDraft, saveMuseInvitationDraft, type MuseInvitationDraft } from "@/lib/muse-invitation-draft";
 import { accessApi } from "@/api/access";
 import { dotInvitationsApi, type DotInvitation, type DotPairing } from "@/api/dotInvitations";
@@ -14,6 +14,7 @@ import { describeError } from "@/api/errors";
 import { useCompany } from "@/context/CompanyContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { buildAgentOnboardingPrompt } from "@/lib/agent-onboarding-prompt";
+import { dotConnectionQuery } from "@/lib/dot-connection-query";
 import { buildDotSetupPrompt } from "@/lib/dot-setup-prompt";
 import { GrokBotSetup } from "./GrokBotSetup";
 import { DuetSetup } from "./DuetSetup";
@@ -36,6 +37,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const [invitation, setInvitation] = useState<DotInvitation | null>(null);
   const [pairing, setPairing] = useState<DotPairing | null>(null);
   const [expiredPairingBindingId, setExpiredPairingBindingId] = useState<string | null>(null);
+  const [invalidExpiryBindingId, setInvalidExpiryBindingId] = useState<string | null>(null);
   const [genericPrompt, setGenericPrompt] = useState("");
   const attemptedAutomaticPairing = useRef(false);
   const { hidden: hiddenSettings } = useHiddenSettings();
@@ -64,14 +66,9 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const museDisabledReason = museHidden
     ? "Muse is managed by your hosting operator. Contact support to request access."
     : "Enable Muse in experimental settings to connect your personal Muse.";
-  const key = ["dot-binding", companyId, invitation?.agent.id];
-  const state = useQuery({ queryKey: key,
-    queryFn: ({ signal }) => dotInvitationsApi.connection(companyId, invitation!.agent.id, signal),
-    enabled: preset === "dot" && !!invitation,
-    staleTime: 0,
-    refetchInterval: query => query.state.error ? false : query.state.data?.agentLifecycleState === "ready" && query.state.data.canConfigureConnection
-      && query.state.data.binding?.status === "ready" && query.state.data.binding.subscriptionVerified ? false : 2500,
-  });
+  const options = dotConnectionQuery(companyId, preset === "dot" ? invitation?.agent.id : undefined, "invitation");
+  const key = options.queryKey;
+  const state = useQuery(options);
   const generate = useMutation({
     mutationFn: async (kind: ExternalAgentPreset) => {
       if (kind === "dot") {
@@ -93,23 +90,29 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const pair = useMutation({
     mutationFn: async (replaceBindingId?: string) => {
       const result = await dotInvitationsApi.pair(companyId, invitation!.agent.id, replaceBindingId);
-      setPairing(result);
+      const expiresAt = Date.parse(result.expiresAt);
+      const usable = Number.isFinite(expiresAt) && expiresAt > Date.now();
+      setPairing(usable ? result : null);
+      setInvalidExpiryBindingId(usable ? null : result.bindingId);
       setExpiredPairingBindingId(null);
       // Do not retain a one-use code in React Query's mutation cache.
     },
-    onSuccess: () => { void cache.invalidateQueries({ queryKey: key }); },
+    onSuccess: () => cache.invalidateQueries({ queryKey: key }),
     onError: () => { void state.refetch(); },
     gcTime: 0,
   });
   const test = useMutation({ mutationFn: () => dotInvitationsApi.retry(companyId, invitation!.agent.id, state.data!.binding!.id),
     onSuccess: () => { void cache.invalidateQueries({ queryKey: key }); } });
   const binding = state.data?.binding;
+  const pendingBinding = binding?.status === "pairing" ? binding : null;
+  const hasCurrentPrompt = !!pairing && pairing.bindingId === pendingBinding?.id;
   const canPreparePairing = preset === "dot" && state.data?.enabled && !!state.data.resourceUrl
     && state.data.canConfigureConnection
-    && (!binding || binding.status === "pairing");
-  const preparePairing = canPreparePairing && !pairing && !state.error && !pair.error
+    && (binding === null || !!pendingBinding);
+  const pairError = canPreparePairing && pair.variables === binding?.id ? pair.error : null;
+  const preparePairing = canPreparePairing && !pairing && !invalidExpiryBindingId && !state.error && !pair.error
     && !attemptedAutomaticPairing.current
-    && (!expiredPairingBindingId || binding?.id === expiredPairingBindingId);
+    && (expiredPairingBindingId ? pendingBinding?.id === expiredPairingBindingId : binding === null);
   useEffect(() => {
     // Revalidate cached connection state before rotating an unfinished capability.
     // Attempt once per opening/expiry, so failed requests and other tabs cannot cause a renewal loop.
@@ -118,6 +121,11 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
       pair.mutate(binding?.id);
     }
   }, [preparePairing, state.isFetchedAfterMount, state.isFetching, pair.isPending, pair.mutate, binding?.id]);
+  useEffect(() => {
+    if (pairing && !hasCurrentPrompt && !pair.isPending && state.isSuccess && state.isFetchedAfterMount) {
+      setPairing(null);
+    }
+  }, [pairing, hasCurrentPrompt, pair.isPending, state.isSuccess, state.isFetchedAfterMount]);
   useEffect(() => {
     if (!pairing) return;
     const timer = window.setTimeout(() => {
@@ -131,27 +139,33 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const agentReady = state.data?.agentLifecycleState === "ready" && state.data.canConfigureConnection;
   const finishingSetup = ["preparing", "verifying"].includes(state.data?.agentLifecycleState ?? "")
     && state.data?.canConfigureConnection;
+  const promptUnavailable = canPreparePairing && state.isFetchedAfterMount
+    && !preparePairing && !pair.isPending && !pairError && !hasCurrentPrompt;
+  const invalidPromptExpiry = invalidExpiryBindingId !== null
+    && (binding === null || pendingBinding?.id === invalidExpiryBindingId);
   const connection: DotConnectionState = {
     phase: checksReady ? agentReady ? "ready" : finishingSetup ? "finishing" : "ready"
+      : binding?.subscriptionExpired ? "connected"
       : binding?.hasPendingChallenge ? "testing" : binding?.subscriptionVerified ? "subscribed" : binding?.connected ? "connected" : "waiting",
     problem: state.error ? "offline"
+      : binding?.subscriptionExpired ? "subscription_expired"
       : checksReady && !agentReady && !finishingSetup ? "agent_unavailable"
-      : binding?.status === "pairing" && !preparePairing && !pair.isPending && !state.isFetching && !pair.error && pairing?.bindingId !== binding.id ? "prompt_unavailable" // query-error-ok: derived connection-state label;copy rendered by the dialog
+      : promptUnavailable ? invalidPromptExpiry ? "prompt_expiry_invalid" : "prompt_unavailable"
       : binding?.challengeExpiresAt && !binding.hasPendingChallenge && binding.status !== "ready" ? "event_timeout" : undefined,
   };
   const pendingApproval = (state.data?.agentStatus ?? invitation?.agent.status) === "pending_approval";
   const unavailable = state.data && !state.data.canConfigureConnection && !pendingApproval;
-  const prompt = preset === "dot" ? pairing && pairing.bindingId === binding?.id && state.data?.resourceUrl && invitation
+  const prompt = preset === "dot" ? hasCurrentPrompt && state.data?.resourceUrl && invitation
     ? buildDotSetupPrompt({ companyId, agentId: invitation.agent.id, resourceUrl: state.data.resourceUrl, ...pairing }) : "" : genericPrompt;
-  const error = (generate.variables === preset ? generate.error : null) ?? (preset === "dot" ? (binding?.connected ? null : pair.error) ?? test.error : null);
+  const error = (generate.variables === preset ? generate.error : null) ?? (preset === "dot" ? pairError ?? test.error : null);
   const busy = generate.isPending || pair.isPending || test.isPending || preparePairing
-    || (preset === "dot" && !!invitation && (state.isPending || (!prompt && state.isFetching)));
+    || (preset === "dot" && !!invitation && (state.isPending || (!state.isFetchedAfterMount && state.isFetching)));
   const retry = () => {
     if (preset === "muse" || preset === "claude_duet") { void experimental.refetch(); return; }
     if (unavailable) { void state.refetch(); return; }
     if (state.error) { void state.refetch(); return; }
     if (generate.error || !invitation) { if (preset) generate.mutate(preset); return; }
-    if (pair.error && !binding?.connected) { pair.mutate(binding?.status === "pairing" ? binding.id : undefined); return; }
+    if (pairError) { pair.mutate(pair.variables); return; }
     test.mutate();
   };
   return <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
@@ -168,7 +182,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
         approvalHref={pendingApproval && invitation?.approvalId ? `/approvals/${invitation.approvalId}` : undefined}
         onSelect={kind => { setPreset(kind); if (kind !== "muse" && kind !== "grok_bot" && kind !== "claude_duet" && (kind === "dot" ? !invitation : !genericPrompt)) generate.mutate(kind); }}
         onBack={() => setPreset(null)} onClose={preset ? onClose : onBack} onCopied={() => { if (preset === "dot") void state.refetch(); }}
-        onRetry={retry} onNewPrompt={() => pair.mutate(binding?.id)} />}
+        onRetry={retry} onNewPrompt={() => { if (canPreparePairing) pair.mutate(pendingBinding?.id); }} />}
     </AnimatedDialogContent>
   </Dialog>;
 }
@@ -217,17 +231,19 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
     // The creation receipt contains no ticket; pairing happens in the mounted connection hook.
   }, gcTime: 0 });
   const b = muse.binding;
-  const canPrepare = !!invitation && !(muse.state.status === "error") && muse.state.data?.enabled && muse.state.data.canConfigureConnection
-    && !!muse.state.data.publicOrigin && (!b || b.status === "pairing");
+  const stopProblem = museStopProblem(b);
+  const pendingPrompt = b?.status === "pairing" && !b.paired && b.credentialState === "pending";
+  const canPrepare = !stopProblem && !!invitation && !(muse.state.status === "error") && muse.state.data?.enabled && muse.state.data.canConfigureConnection
+    && !!muse.state.data.publicOrigin && (!b || (b.status === "pairing" && !b.paired));
   useEffect(() => {
     if (canPrepare && muse.state.isFetchedAfterMount && !muse.state.isFetching && !muse.pair.isPending
       && !muse.pairing && !attemptedAutomaticPairing.current) {
       attemptedAutomaticPairing.current = true;
-      muse.repair();
+      if (!b || b.credentialState === "expired") muse.repair();
     }
-  }, [canPrepare, muse.state.isFetchedAfterMount, muse.state.isFetching, muse.pair.isPending, muse.pairing, b?.id, b?.revision]);
+  }, [canPrepare, muse.state.isFetchedAfterMount, muse.state.isFetching, muse.pair.isPending, muse.pairing, b?.id, b?.revision, b?.credentialState]);
   useEffect(() => {
-    if (!(muse.state.status === "error") && b?.paired && b.credentialState === "active" && b.receiverDetected && !b.backgroundReplyVerified && !b.challengeExpiresAt
+    if (!stopProblem && !(muse.state.status === "error") && b?.paired && b.credentialState === "active" && b.receiverDetected && !b.backgroundReplyVerified && !b.challengeExpiresAt
       && muse.state.data?.enabled && muse.state.data.canConfigureConnection
       && muse.state.isFetchedAfterMount && !muse.state.isFetching && !muse.verify.isPending && !muse.verify.isError) {
       const identity = `${b.id}:${b.generation}`;
@@ -236,12 +252,11 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
         muse.verify.mutate(b);
       }
     }
-  }, [b, muse.state.data, (muse.state.status === "error"), muse.state.isFetchedAfterMount, muse.state.isFetching, muse.verify.isPending, muse.verify.isError]);
+  }, [b, stopProblem, muse.state.data, (muse.state.status === "error"), muse.state.isFetchedAfterMount, muse.state.isFetching, muse.verify.isPending, muse.verify.isError]);
   const pendingApproval = (muse.state.data?.agentStatus ?? invitation?.agent.status) === "pending_approval";
   const busy = create.isPending || muse.pair.isPending || muse.verify.isPending || (!invitation && (resume.isPending && !identity.failed || !identity.settled && !identity.failed))
     || (!!invitation && muse.state.isPending);
-  const promptUnavailable = canPrepare && !!b && !b.paired && b.status === "pairing" && !muse.pairing
-    && attemptedAutomaticPairing.current && !muse.pair.isPending && !muse.state.isFetching;
+  const promptUnavailable = canPrepare && pendingPrompt && muse.state.isFetchedAfterMount && !muse.pairing && !muse.pair.isPending;
   const connection = useMuseConnectionState(muse.state.data, { offline: (muse.state.status === "error"), promptUnavailable });
   const verifyError = muse.verify.error instanceof ApiError && muse.verify.error.status === 409 && b?.challengeExpiresAt
     && Date.parse(b.challengeExpiresAt) > Date.now() ? null : muse.verify.error;
@@ -259,6 +274,7 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
     onClose={() => { if (connection.ready) { clearMuseInvitationDraft(companyId, identity.userId); void cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) }); } onClose(); }}
     onCopied={() => { void muse.state.refetch(); }}
     onRetry={() => { if (identity.failed) { void cache.invalidateQueries({ queryKey: queryKeys.auth.session }); return; } if ((resume.status === "error")) { void resume.refetch(); return; } if (missingPublicOrigin) { void muse.state.refetch(); return; } if (create.error && !invitation) { create.mutate(draft); return; }
-      if ((muse.state.status === "error")) { void muse.state.refetch(); return; } if (b?.paired) muse.verify.mutate(b); else muse.repair(); }}
+      if (pendingPrompt) { muse.pair.reset(); void muse.state.refetch(); return; }
+      if (stopProblem || muse.state.status === "error") { void muse.state.refetch(); return; } if (b?.paired) muse.verify.mutate(b); else muse.repair(); }}
     onNewPrompt={() => muse.repair()} />;
 }

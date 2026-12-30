@@ -74,9 +74,23 @@ export function assertDuetQuestion(input: Record<string, unknown>) {
 export const duetInstructions =
   "Use the direct Paperclip tools for questions and ordinary task changes. Reuse the same request ID and arguments on retry. " +
   "If a tool is unavailable or denied, explain why and stop. For delegated work, use paperclip_duet_request_work for an eligible assigned task or paperclip_duet_request_turn for new work. " +
-  "Check paperclip_duet_inbox when asked to collect work. Use paperclip_duet_pick_up for pendingPickup, then read and accept the offer. " +
-  "Follow its completion instructions, honor corrections, approvals and Stop, and use your own tools under their existing permissions. " +
+  "Check paperclip_duet_inbox when asked to collect work. For paperclip_duet_pick_up use only the requested runId. Use pendingPickup.runId only if the user did not specify a run. Follow the receipt instructions. " +
+  "Follow the assignment’s completion instructions, honor corrections, approvals and Stop, and use your own tools under their existing permissions. " +
   "There is no automatic wake. Provider usage and costs are unavailable.";
+
+export function duetPickupInstruction({ status, assignment }: { status: string; assignment: { status: string } | null }) {
+  if (assignment?.status === "accepted") {
+    return "This assignment was already accepted. Stop and report its status. Do not accept it again or repeat the work.";
+  }
+  if (assignment?.status === "offered") {
+    return "Read this assignment with paperclip_duet_read. Use paperclip_duet_accept only if it is still offered. If its status changed, stop and report the change.";
+  }
+  const recovery = "Ask the user to return to Paperclip and refresh this run. Do not switch runs or start new work.";
+  if (status === "queued" || status === "running") {
+    return "Retry paperclip_duet_pick_up briefly with the same runId only. If there is still no assignment, stop and report that pickup is pending. " + recovery;
+  }
+  return `Stop and report the run status (${status.replaceAll("_", " ")}). ${recovery}`;
+}
 
 // A new tool for another provider must not automatically become a Claude permission.
 const sharedTools = new Set([
@@ -89,7 +103,7 @@ export function duetToolDefinitions(managed: Array<{ name: string; description: 
   return [
     { name: "paperclip_duet_connect", description: "Verify the connector using both IDs from the Paperclip invitation. Never substitute another company or agent. This does not start work or enable automatic delivery.",
       schema: z.object({ companyId: z.uuid(), agentId: z.uuid() }).strict() },
-    { name: "paperclip_duet_pick_up", description: "Release the queued run referenced by pendingPickup from the inbox. Retry with the same runId. Read the resulting assignment and accept it before work.", schema: z.object({ runId: z.uuid() }).strict() },
+    { name: "paperclip_duet_pick_up", description: "Pick up only the requested runId. Follow the receipt instructions. Read the assignment and accept it only if still offered.", schema: z.object({ runId: z.uuid() }).strict() },
     ...shared.map(tool => ({
       ...tool,
       name: tool.name.replace("paperclip_dot_", "paperclip_duet_"),

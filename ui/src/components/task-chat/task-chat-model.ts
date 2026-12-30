@@ -1,6 +1,5 @@
 /**
- * Normalized presentation model for the chat-style task thread (the default
- * task view; the classic legacy view sits behind enableClassicTaskInterface).
+ * Normalized presentation model for the task chat thread.
  *
  * This is a deliberately small, protocol-agnostic model that the new render
  * layer consumes. Two producers feed it:
@@ -31,7 +30,6 @@ import type {
   DecisionHistoryItem,
   ConversationTaskHandoff,
   AttentionItem,
-  ProjectChatTimelineEntry,
 } from "@paperclipai/shared";
 import type {
   PaperclipQuestionResponse,
@@ -151,6 +149,7 @@ export interface TaskChatMessageItem {
   questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
   hasContinuation?: boolean;
+  isTailOpening?: boolean;
   fastReplyText?: string;
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
@@ -685,6 +684,7 @@ export interface TaskChatTurnItem {
   animateFold?: boolean;
   /** New-runner turns keep Worked/Stopped fixed above their ordered timeline. */
   standaloneHeader?: boolean;
+  runStatus?: string;
   /** This segment resumes the same native run after a steering input. */
   continuedAfterSteering?: boolean;
   runActive?: boolean;
@@ -754,7 +754,6 @@ export interface TaskChatTimerItem {
 }
 
 export type TaskChatItem =
-  | { id: string; kind: "project_chat_entry"; entry: ProjectChatTimelineEntry }
   | { id: string; kind: "pending_question"; question: AttentionItem }
   | { id: string; kind: "decision_receipt"; receipt: DecisionHistoryItem }
   | { id: string; kind: "task_handoff"; handoff: ConversationTaskHandoff; animateEntry?: boolean }
