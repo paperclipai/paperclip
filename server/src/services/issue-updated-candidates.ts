@@ -499,7 +499,10 @@ export async function selectPriorityCandidatePage(
           GROUP BY issue_id
         ),
         overflow_logs_agg AS MATERIALIZED (
-          SELECT entity_id::uuid AS id, MAX(created_at) AS latest_log_at
+          SELECT
+            entity_id::uuid AS id,
+            MAX(created_at) AS raw_latest_log_at,
+            bool_or(action = 'issue.recovery_action_resolved') AS has_recovery_action
           FROM recent_company_logs_scan
           WHERE (SELECT remaining_cnt FROM remaining_probe_meta) > ${probeCapSql}
             AND created_at > (SELECT t_cutoff FROM cutoff)
@@ -510,7 +513,8 @@ export async function selectPriorityCandidatePage(
           SELECT
             COALESCE(rc.id, rl.id) AS id,
             rc.latest_comment_at,
-            rl.latest_log_at
+            rl.raw_latest_log_at,
+            COALESCE(rl.has_recovery_action, false) AS has_recovery_action
           FROM overflow_comments_agg rc
           FULL OUTER JOIN overflow_logs_agg rl ON rl.id = rc.id
           WHERE (SELECT remaining_cnt FROM remaining_probe_meta) > ${probeCapSql}
@@ -526,10 +530,19 @@ export async function selectPriorityCandidatePage(
             GREATEST(
               i.updated_at,
               COALESCE(ec.latest_comment_at, to_timestamp(0)),
-              COALESCE(ec.latest_log_at, to_timestamp(0))
+              COALESCE(
+                CASE
+                  WHEN ec.has_recovery_action THEN verified_log.latest_log_at
+                  ELSE ec.raw_latest_log_at
+                END,
+                to_timestamp(0)
+              )
             ) AS canonical_at,
             ec.latest_comment_at,
-            ec.latest_log_at
+            CASE
+              WHEN ec.has_recovery_action THEN verified_log.latest_log_at
+              ELSE ec.raw_latest_log_at
+            END AS latest_log_at
           FROM overflow_candidates ec
           CROSS JOIN LATERAL (
             SELECT ${issues.id} AS id, ${issues.updatedAt} AS updated_at
@@ -543,6 +556,16 @@ export async function selectPriorityCandidatePage(
               )
             LIMIT 1
           ) i
+          LEFT JOIN LATERAL (
+            SELECT ${activityLog.createdAt} AS latest_log_at
+            FROM ${activityLog}
+            WHERE ec.has_recovery_action
+              AND ${canonicalLogFilter}
+              AND ${activityLog.entityId} = i.id::text
+              AND ${activityLog.createdAt} > (SELECT t_cutoff FROM cutoff)
+            ORDER BY ${activityLog.createdAt} DESC
+            LIMIT 1
+          ) verified_log ON TRUE
           WHERE (SELECT remaining_cnt FROM remaining_probe_meta) > ${probeCapSql}
         )
       SELECT

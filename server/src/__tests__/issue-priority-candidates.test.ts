@@ -796,4 +796,72 @@ describeEmbeddedPostgres("issue priority candidates fast path", () => {
       await planDb.$client.end({ timeout: 1 });
     }
   });
+
+  it("does not drop real activity behind excluded recovery cleanup logs when remaining bucket exceeds 3,000 rows", async () => {
+    const companyId = randomUUID();
+    const userId = `prio-overflow-rec-${randomUUID()}`;
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "Priority Overflow Recovery Guard",
+      issuePrefix: `PR${companyId.slice(0, 5).toUpperCase()}`,
+    });
+
+    await ctx.db.execute(sql`
+      INSERT INTO issues (
+        id, company_id, title, status, priority, scope, visibility,
+        created_by_user_id, created_at, updated_at
+      )
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        'Overflow #' || g,
+        'todo',
+        'critical',
+        'board',
+        'open',
+        ${userId},
+        TIMESTAMP WITH TIME ZONE '2026-10-01T00:00:00Z' + (g * interval '1 second'),
+        TIMESTAMP WITH TIME ZONE '2026-10-01T00:00:00Z' + (g * interval '1 second')
+      FROM generate_series(1, 3050) AS g
+    `);
+
+    const oldestTwo = await ctx.db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(sql`${issues.companyId} = ${companyId}`)
+      .orderBy(issues.updatedAt)
+      .limit(2);
+    const cleanupOnlyId = oldestTwo[0]!.id;
+    const realActivityId = oldestTwo[1]!.id;
+
+    await ctx.db.insert(activityLog).values([
+      {
+        companyId,
+        entityType: "issue",
+        entityId: cleanupOnlyId,
+        actorType: "user",
+        actorId: userId,
+        action: "issue.recovery_action_resolved",
+        details: { source: "source_revalidation", trigger: "read_projection" },
+        createdAt: new Date("2026-10-12T13:00:00Z"),
+      },
+      {
+        companyId,
+        entityType: "issue",
+        entityId: realActivityId,
+        actorType: "user",
+        actorId: userId,
+        action: "issue.updated",
+        createdAt: new Date("2026-10-12T12:00:00Z"),
+      },
+    ]);
+
+    const topOne = await selectPriorityCandidatePage(ctx.db, {
+      companyId,
+      baseConditions: [sql`${issues.companyId} = ${companyId}`],
+      limit: 1,
+      offset: 0,
+    });
+    expect(topOne.map((row) => row.id)).toEqual([realActivityId]);
+  });
 });
