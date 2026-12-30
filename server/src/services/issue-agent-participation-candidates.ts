@@ -47,9 +47,18 @@ function buildAdaptiveRemainingProbedCtes(
 ): SQL {
   const prioritySelect = options?.includePriorityRank ? sql`e.priority_rank,` : sql``;
   const adaptiveThresholdSql = positiveIntSqlLiteral(PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD);
+  const minRemainingSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING);
   const deferAdaptiveExpr = sql`(
     (SELECT t_cutoff FROM cutoff) IS NOT NULL
     AND (SELECT cnt FROM remaining_stats) > ${adaptiveThresholdSql}
+  )`;
+  const useBulkRemainingExpr = sql`(
+    NOT (SELECT defer_adaptive FROM adaptive_dispatch)
+    AND (SELECT cnt FROM remaining_stats) > ${minRemainingSql}
+  )`;
+  const useLateralRemainingExpr = sql`(
+    NOT (SELECT defer_adaptive FROM adaptive_dispatch)
+    AND (SELECT cnt FROM remaining_stats) <= ${minRemainingSql}
   )`;
   return sql`
     remaining_stats AS MATERIALIZED (
@@ -63,8 +72,7 @@ function buildAdaptiveRemainingProbedCtes(
         ${issueComments.issueId} AS issue_id,
         MAX(${issueComments.createdAt}) AS latest_comment_at
       FROM ${issueComments}
-      WHERE NOT (SELECT defer_adaptive FROM adaptive_dispatch)
-        AND (SELECT cnt FROM remaining_stats) > 0
+      WHERE ${useBulkRemainingExpr}
         AND ${issueComments.companyId} = ${companyId}
         AND ${issueComments.issueId} = ANY(ARRAY(SELECT id FROM remaining_eligible))
         AND ${issueComments.createdAt} >= COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz)
@@ -75,8 +83,7 @@ function buildAdaptiveRemainingProbedCtes(
         ${activityLog.entityId} AS entity_id,
         MAX(${activityLog.createdAt}) AS latest_log_at
       FROM ${activityLog}
-      WHERE NOT (SELECT defer_adaptive FROM adaptive_dispatch)
-        AND (SELECT cnt FROM remaining_stats) > 0
+      WHERE ${useBulkRemainingExpr}
         AND ${canonicalLogFilter}
         AND ${activityLog.entityId} = ANY(ARRAY(SELECT id::text FROM remaining_eligible))
         AND ${activityLog.createdAt} >= COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz)
@@ -88,22 +95,33 @@ function buildAdaptiveRemainingProbedCtes(
         e.parent_id,
         e.updated_at,
         ${prioritySelect}
-        rc.latest_comment_at,
-        rl.latest_log_at,
+        COALESCE(rc.latest_comment_at, lc.latest_comment_at) AS latest_comment_at,
+        COALESCE(rl.latest_log_at, ll.latest_log_at) AS latest_log_at,
         GREATEST(
           e.updated_at,
-          COALESCE(rc.latest_comment_at, to_timestamp(0)),
-          COALESCE(rl.latest_log_at, to_timestamp(0))
+          COALESCE(rc.latest_comment_at, lc.latest_comment_at, to_timestamp(0)),
+          COALESCE(rl.latest_log_at, ll.latest_log_at, to_timestamp(0))
         ) AS canonical_at
       FROM remaining_eligible e
-      LEFT JOIN remaining_comments_agg rc ON rc.issue_id = e.id
-      LEFT JOIN remaining_logs_agg rl ON rl.entity_id = e.id::text
+      LEFT JOIN remaining_comments_agg rc
+        ON ${useBulkRemainingExpr}
+        AND rc.issue_id = e.id
+      LEFT JOIN remaining_logs_agg rl
+        ON ${useBulkRemainingExpr}
+        AND rl.entity_id = e.id::text
+      ${buildLatestActivityLaterals(companyId, canonicalLogFilter, {
+        commentGateSql: useLateralRemainingExpr,
+        logGateSql: useLateralRemainingExpr,
+        minCreatedAtSql: sql`COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz)`,
+      })}
       WHERE NOT (SELECT defer_adaptive FROM adaptive_dispatch)
         AND (
           (SELECT t_cutoff FROM cutoff) IS NULL
           OR GREATEST(e.updated_at, to_timestamp(0)) >= (SELECT t_cutoff FROM cutoff)
           OR rc.latest_comment_at IS NOT NULL
+          OR lc.latest_comment_at IS NOT NULL
           OR rl.latest_log_at IS NOT NULL
+          OR ll.latest_log_at IS NOT NULL
         )
     )
   `;
