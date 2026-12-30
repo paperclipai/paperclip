@@ -8174,6 +8174,8 @@ registerCurrentRoute({
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
+const SIDEBAR_CONTROLS_NOTE = "Agents cannot change a user's sidebar. In the web app, to put a project first, the user pins it on the Projects page (/<prefix>/projects) and drags it to the top of the sidebar pins. Sections such as Recents collapse with the arrow beside the section name. The collapsed state stays in that browser tab, is not saved, and has no API operation.";
+
 registry.registerPath({
   method: "get",
   path: "/api/sidebar-preferences/me",
@@ -8205,7 +8207,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/sidebar-preferences/me",
   tags: ["sidebar"],
   summary: "Get sidebar project ordering for a user in a company",
-  description: "Board users read their own sidebar project ordering; authorized agents may read their responsible user's ordering (or another user via userId when authorized by their inbox agent policy or an inbox:manage grant).",
+  description: "Board users read their own sidebar project ordering; authorized agents may read their responsible user's ordering (or another user via userId when authorized by their inbox agent policy or an inbox:manage grant). " + SIDEBAR_CONTROLS_NOTE,
   request: {
     params: z.object({ companyId: z.string() }),
     query: z.object({ userId: z.string().min(1).optional() }),
@@ -8218,6 +8220,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/sidebar-preferences/me",
   tags: ["sidebar"],
   summary: "Update sidebar preferences for company",
+  description: SIDEBAR_CONTROLS_NOTE,
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(upsertSidebarOrderPreferenceSchema),
@@ -8230,7 +8233,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/sidebar-preferences/me/pins",
   tags: ["sidebar"],
   summary: "Get ordered sidebar pins for a user in a company (pins is null until first saved)",
-  description: "Board users read their own sidebar pins; authorized agents may read their responsible user's pins (or another user via userId when authorized by their inbox agent policy or an inbox:manage grant).",
+  description: "Board users read their own sidebar pins; authorized agents may read their responsible user's pins (or another user via userId when authorized by their inbox agent policy or an inbox:manage grant). " + SIDEBAR_CONTROLS_NOTE,
   request: {
     params: z.object({ companyId: z.string() }),
     query: z.object({ userId: z.string().min(1).optional() }),
@@ -8243,6 +8246,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/sidebar-preferences/me/pins",
   tags: ["sidebar"],
   summary: "Replace your ordered sidebar pins for a company",
+  description: SIDEBAR_CONTROLS_NOTE,
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(upsertSidebarPinnedNavigationSchema),
@@ -11324,6 +11328,9 @@ registry.registerPath({
   path: "/api/plugins/install",
   tags: ["plugins"],
   summary: "Install a plugin",
+  description: "Instance administrators only; agents cannot install plugins. "
+    + "For an npm package, an administrator opens /<prefix>/company/settings/instance/plugins, chooses Install system plugin and enters the package name. "
+    + "That page has no field for a local folder. For a local folder, an administrator runs `paperclipai plugin install --local <absolute path>` in a terminal; the path must exist on the Paperclip server.",
   request: {
     body: jsonBody(
       z.object({

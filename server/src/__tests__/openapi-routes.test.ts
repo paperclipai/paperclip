@@ -583,6 +583,18 @@ describe("openapi routes", () => {
     expect(spec.paths["/api/companies/{companyId}/members"].get.description).toContain("/<prefix>/company/settings/members");
   });
 
+  it("says how a person arranges their sidebar and installs a local plugin", () => {
+    const paths = buildOpenApiDocument().paths as Record<string, Record<string, { description?: string }>>;
+    const sidebar = "/api/companies/{companyId}/sidebar-preferences/me";
+    for (const operation of [paths[sidebar].get, paths[sidebar].put, paths[`${sidebar}/pins`].get, paths[`${sidebar}/pins`].put]) {
+      expect(operation.description).toContain("/<prefix>/projects");
+      expect(operation.description).toContain("is not saved, and has no API operation");
+    }
+    const install = paths["/api/plugins/install"].post.description;
+    expect(install).toContain("/<prefix>/company/settings/instance/plugins");
+    expect(install).toContain("paperclipai plugin install --local <absolute path>");
+  });
+
   it("separates a queued message from its task, and names where archived companies and routine firings are found", () => {
     const paths = (buildOpenApiSpec() as any).paths;
     expect(paths["/api/issues/{id}/queued-comments"].get.description).toContain("not a separate task");
