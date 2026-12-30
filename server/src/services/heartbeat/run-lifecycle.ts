@@ -1,6 +1,4 @@
-import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
-import { PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE } from "../execution-workspace-policy.js";
-import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
+import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../continuation-cause.js";
 import { HttpError } from "../../errors.js";
 import { assertLowTrustTaskWriteAllowed } from "../low-trust-privacy.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
@@ -142,14 +140,15 @@ import {
   hasAcceptedSemanticResult,
   completedPlanProposalIds,
   readCompletedAssistantMessageCandidate,
+  readMessageReadSeqs,
   selectHeartbeatRunFinalAgentMessage,
+  type CompletedFinalAgentMessageCandidate,
   type RunPresentationDecision,
 } from "../heartbeat-run-summary.js";
 import {
   buildHeartbeatRunStopMetadata,
   mergeHeartbeatRunStopMetadata,
 } from "../heartbeat-stop-metadata.js";
-import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
 import {
   classifyRunLiveness,
   type RunLivenessClassificationInput,
@@ -246,7 +245,7 @@ export interface HeartbeatLifecycleDependencies extends Pick<ReturnType<typeof c
   enqueueWakeup: ReturnType<typeof createHeartbeatQueue>["enqueueWakeup"];
   getCurrentUserRedactionOptions: () => Promise<CurrentUserRedactionOptions>;
   budgetHooks: BudgetServiceHooks;
-  emitTerminalAgentTaskRun: (run: HeartbeatRun, previousStatus: string | null, failureReport?: RunFailureReportOptions) => void;
+  emitTerminalAgentTaskRun: (run: HeartbeatRun, before: HeartbeatRun | null, failureReport?: RunFailureReportOptions) => void;
 }
 
 export function redactDetectedSuccessfulRunProgressSummaryForBoard(
@@ -282,28 +281,7 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
   "error",
 ];
 
-export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
-  "project_access_denied",
-  "permission_denied",
-  "github_repo_not_accessible",
-  "github_auth_required",
-  "codex_auth_required",
-  "ephemeral_execution_configuration_required",
-  "task_workspace_binding_unavailable",
-  "plugin_workspace_owner_mismatch",
-  "low_trust_isolation_unavailable",
-  "low_trust_requires_isolated_workspace",
-  "low_trust_boundary_mismatch",
-  "low_trust_requires_sandbox_environment",
-  "low_trust_runtime_services_denied",
-  "binding_not_allowed",
-  ...TRUST_PRESET_DENY_REASONS,
-  "chat_failed_run_retry_not_authorized",
-  CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
-  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
-  // A requested /swarm that cannot run waits for the user (send /swarm again or Retry).
-  ANTIGRAVITY_SWARM_UNAVAILABLE,
-]);
+export { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES };
 
 // Error codes that mark a pre-dispatch setup failure. The adapter process never
 // started, so no agent could post an issue comment. The setup catch writes one
@@ -1227,7 +1205,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         payload: buildHeartbeatRunStatusLiveEventPayload(updated),
       });
       publishRunLifecyclePluginEvent(updated);
-      emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null);
+      emitTerminalAgentTaskRun(updated, previousStatus);
     }
 
     return updated;
@@ -1436,7 +1414,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         });
       }
       publishRunLifecyclePluginEvent(updated);
-      emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null, failureReport);
+      emitTerminalAgentTaskRun(updated, previousStatus, failureReport);
       return { run: updated, updated: true as const };
     }
 
@@ -2451,6 +2429,18 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     publishPersistedRunEvent(run, issueId, eventAt, prepared, persistedEvent.row.seq);
   }
 
+  async function publishAlreadyPersistedRunEvent(
+    run: typeof heartbeatRuns.$inferSelect,
+    event: AppendRunEventInput,
+    seq: number,
+    eventAt = new Date(),
+  ) {
+    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
+    const prepared = prepareRunEvent(event, currentUserRedactionOptions, eventAt);
+    const issueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
+    publishPersistedRunEvent(run, issueId, eventAt, prepared, seq);
+  }
+
   async function appendRunEventBatch(
     run: typeof heartbeatRuns.$inferSelect,
     events: readonly AppendRunEventInput[],
@@ -2614,12 +2604,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       )
       .orderBy(desc(heartbeatRunEvents.seq))
       .limit(200);
-    const candidates: Array<{
-      seq: number;
-      text: string;
-      sourceEventId: string | null;
-      channel: "final" | "unknown";
-    }> = [];
+    const candidates: CompletedFinalAgentMessageCandidate[] = [];
     const proposedItemIds = completedPlanProposalIds(await db
       .select({ payload: heartbeatRunEvents.payload })
       .from(heartbeatRunEvents)
@@ -2666,6 +2651,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     return selectHeartbeatRunFinalAgentMessage({
       candidates,
       semanticResultRecoveryAfterSeq: recoveryBoundary,
+      messageReadSeqs: await readMessageReadSeqs(db, { companyId, id: runId }, candidates),
     });
   }
 
@@ -3404,6 +3390,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   return {
     appendRunEvent,
     appendRunEventBatch,
+    publishAlreadyPersistedRunEvent,
     escalatePlanApprovalResumeFailureNeedsAttention,
     recordPlanApprovalResumeFailureRetry,
     setRunStatusIfRunning,

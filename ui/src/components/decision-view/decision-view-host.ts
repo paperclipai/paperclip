@@ -321,8 +321,11 @@ function reportSize(){
   if(!body||!doc)return;
   autoGrowProse(body);
   var rectH=body.getBoundingClientRect?body.getBoundingClientRect().height:0;
-  var h=Math.ceil(Math.max(body.scrollHeight,body.offsetHeight,rectH))+4;
-  doc.setAttribute("data-overflow",h>640?"true":"false");
+  var contentH=Math.ceil(Math.max(body.scrollHeight,body.offsetHeight,rectH));
+  var h=contentH+4;
+  var vh=window.innerHeight||doc.clientHeight||0;
+  var overflows=vh>0?contentH>vh+2:h>640;
+  doc.setAttribute("data-overflow",overflows?"true":"false");
   if(h>0&&h!==lastHeight){
     lastHeight=h;
     parent.postMessage({jsonrpc:"2.0",method:"ui/notifications/size-changed",params:{height:h}},"*");

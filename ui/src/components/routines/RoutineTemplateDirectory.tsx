@@ -302,32 +302,33 @@ export function RoutineTemplateDirectory({
   return (
     <div className="space-y-5">
       {/* Search + filter dropdown */}
-      <div className="flex flex-wrap items-center justify-end gap-2">
-        <div className="w-full sm:w-64">
-          <ToolbarSearch
-            query={query}
-            onQueryChange={setQuery}
-            label="Search routine templates"
-            placeholder="Search templates…"
-          />
-        </div>
+      <div
+        data-canonical-toolbar="routine-directory"
+        role="toolbar"
+        aria-label="Routine template controls"
+        className="flex flex-wrap items-center justify-end gap-2"
+      >
+        <ToolbarSearch
+          expandable
+          query={query}
+          onQueryChange={setQuery}
+          label="Search routine templates"
+          placeholder="Search templates…"
+        />
         <Popover>
           <PopoverTrigger asChild>
             <Button
               type="button"
-              variant="outline"
+              variant="ghost"
               size="icon"
-              className={cn(
-                "size-9 shrink-0",
-                activeFilterCount > 0 && "border-foreground/30 bg-selected text-foreground",
-              )}
+              className="shrink-0"
               title="Filter"
               aria-label={
                 activeFilterCount > 0
                   ? `Filter templates (${activeFilterCount})`
                   : "Filter templates"
               }
-              data-active={activeFilterCount > 0}
+              data-active={activeFilterCount > 0 || undefined}
             >
               <Filter className="size-4" aria-hidden="true" />
             </Button>
@@ -428,7 +429,7 @@ export function RoutineTemplateDirectory({
       {/* Centered Install Modal */}
       <Dialog open={Boolean(selectedTemplate)} onOpenChange={(open) => !open && setActiveSlug(null)}>
         <DialogContent
-          className="flex max-h-(--sz-calc-18) flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl"
+          className="flex max-h-(--sz-calc-18) flex-col gap-0 overflow-hidden p-0 sm:max-w-4xl lg:max-w-5xl"
           aria-describedby={undefined}
           onOpenAutoFocus={(event) => event.preventDefault()}
         >

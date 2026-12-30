@@ -63,7 +63,6 @@ import {
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
 import { listPluginLoginTargets } from "../services/login-environment.js";
 import { assertBoard, assertBoardOrgAccess, assertCompanyAccess, boardAccessRequired, getActorInfo } from "./authz.js";
-import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../services/team-break-glass.js";
 import { z } from "zod";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { environmentService } from "../services/environments.js";
@@ -446,13 +445,20 @@ export function environmentRoutes(
     }
     if (
       environment.config &&
-      Object.prototype.hasOwnProperty.call(
+      (Object.prototype.hasOwnProperty.call(
         environment.config,
         "foundryConnectionBoundByUserId",
-      )
+      ) ||
+        Object.prototype.hasOwnProperty.call(
+          environment.config,
+          "awsConnectionBoundByUserId",
+        ))
     ) {
-      const { foundryConnectionBoundByUserId: _boundBy, ...cleanConfig } =
-        environment.config;
+      const {
+        foundryConnectionBoundByUserId: _foundryBoundBy,
+        awsConnectionBoundByUserId: _awsBoundBy,
+        ...cleanConfig
+      } = environment.config;
       environment = { ...environment, config: cleanConfig };
     }
     if (environment.metadata) {
@@ -800,18 +806,7 @@ export function environmentRoutes(
       isManagedSandboxOnlyInstance(),
     ]);
     const baseVisible = managedSandboxOnly ? rows.filter((row) => row.driver !== "local") : rows;
-    let visible = baseVisible;
-    if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
-      await authorizeAndAuditTeamBreakGlass(db, {
-        companyId,
-        teamId: null,
-        actor: req.actor,
-        resourceType: "environment",
-        resourceId: companyId,
-      });
-    } else {
-      visible = await svc.filterAccessibleEnvironments(companyId, baseVisible, environmentActorFromReq(req));
-    }
+    const visible = await svc.filterAccessibleEnvironments(companyId, baseVisible, environmentActorFromReq(req));
     res.json(visible.map((row) => presentEnvironmentForRead(req, row)));
   });
 
@@ -952,13 +947,35 @@ export function environmentRoutes(
       assertEnvironmentCompanyAccess(req, companyId);
       pluginLoginTargets = await listPluginLoginTargets(db, companyId, loginDrivers);
     }
-    res.json({ ...capabilities, ...(pluginLoginTargets && { pluginLoginTargets }), loginPtyDrivers: Object.fromEntries(loginDrivers.map(driver => [
-      `${driver.pluginKey}:${driver.driverKey}`, {
-        supportsLoginPty: driver.supportsLoginPty === true,
-        loginAdapters: driver.loginAdapters,
-        ...(driver.supportsAgentlessLogin ? { supportsAgentlessLogin: true } : {}),
-      },
-    ])) });
+    const pluginEnvironmentDrivers = Object.fromEntries(
+      loginDrivers
+        .filter((driver) => !isManagedPluginEnvironmentDeclared(driver.pluginKey))
+        .map((driver) => [
+          `${driver.pluginKey}:${driver.driverKey}`,
+          {
+            pluginKey: driver.pluginKey,
+            pluginId: driver.pluginId,
+            driverKey: driver.driverKey,
+            displayName: driver.displayName || driver.driverKey,
+            description: driver.description,
+            configSchema: driver.configSchema,
+            supportsTasks: driver.supportsTasks === true,
+            supportsLoginPty: driver.supportsLoginPty === true,
+          },
+        ]),
+    );
+    res.json({
+      ...capabilities,
+      ...(pluginLoginTargets && { pluginLoginTargets }),
+      ...(Object.keys(pluginEnvironmentDrivers).length > 0 && { pluginEnvironmentDrivers }),
+      loginPtyDrivers: Object.fromEntries(loginDrivers.map(driver => [
+        `${driver.pluginKey}:${driver.driverKey}`, {
+          supportsLoginPty: driver.supportsLoginPty === true,
+          loginAdapters: driver.loginAdapters,
+          ...(driver.supportsAgentlessLogin ? { supportsAgentlessLogin: true } : {}),
+        },
+      ])),
+    });
   });
 
   router.get("/environments/:environmentId/custom-image-template", async (req, res) => {
@@ -1287,20 +1304,8 @@ export function environmentRoutes(
       assertCompanyAccess(req, queryCompanyId);
       const allowed = await svc.canActorAccessEnvironment(queryCompanyId, environment.id, environmentActorFromReq(req));
       if (!allowed) {
-        if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
-          const members = await svc.listAccessMembers(queryCompanyId, environment.id);
-          const teamMember = members.find((m) => m.subjectType === "team");
-          await authorizeAndAuditTeamBreakGlass(db, {
-            companyId: queryCompanyId,
-            teamId: teamMember?.subjectId ?? null,
-            actor: req.actor,
-            resourceType: "environment",
-            resourceId: environment.id,
-          });
-        } else {
-          res.status(404).json({ error: "Environment not found" });
-          return;
-        }
+        res.status(404).json({ error: "Environment not found" });
+        return;
       }
     }
     res.json(presentEnvironmentForRead(req, environment));
@@ -1415,6 +1420,7 @@ export function environmentRoutes(
     const existingConfigObj = parseObject(existing.config);
     const patchBodyConfig = parseObject(req.body.config);
     delete patchBodyConfig.foundryConnectionBoundByUserId;
+    delete patchBodyConfig.awsConnectionBoundByUserId;
     const configSource =
       req.body.config !== undefined
         ? req.body.driver !== undefined && req.body.driver !== existing.driver
@@ -1725,7 +1731,11 @@ export function environmentRoutes(
     async (req, res) => {
       const companyId = req.params.companyId as string;
       assertCanAccessInstanceEnvironments(req);
-      if (req.body.driver === "sandbox" || req.body.driver === "ssh") {
+      if (
+        req.body.driver === "sandbox" ||
+        req.body.driver === "ssh" ||
+        req.body.driver === "plugin"
+      ) {
         await assertCanReadSecretsForDraftProbe(req, companyId);
       }
       const actor = getActorInfo(req);

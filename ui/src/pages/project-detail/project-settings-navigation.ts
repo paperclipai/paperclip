@@ -110,6 +110,10 @@ export function projectDetailHref(projectRef: string, view: ProjectDetailView = 
   return `/projects/${projectRef}/${view}`;
 }
 
+export function projectTasksListHref(projectRef: string): string {
+  return `/projects/${projectRef}/issues/all`;
+}
+
 export function projectSettingsViewLabel(view: ProjectSettingsSection): string {
   const item = PROJECT_SETTINGS_NAVIGATION.flatMap((section) => section.items).find(
     (entry) => entry.value === view,

@@ -18,7 +18,10 @@ export function primarySchedule(triggers: readonly RoutineTrigger[]): RoutineTri
 }
 
 export function routineToDraft(
-  routine: Pick<RoutineDetail, "title" | "description" | "projectId" | "assigneeAgentId" | "responsibleUserId" | "variables" | "env" | "triggers">,
+  routine: Pick<
+    RoutineDetail,
+    "title" | "description" | "projectId" | "assigneeAgentId" | "assigneeAdapterOverrides" | "responsibleUserId" | "variables" | "env" | "triggers"
+  >,
   responsibilityId = "",
 ): RoutineFormDraft {
   const schedule = primarySchedule(routine.triggers);
@@ -28,6 +31,7 @@ export function routineToDraft(
     description: routine.description ?? "",
     projectId: routine.projectId ?? "",
     assigneeAgentId: routine.assigneeAgentId ?? "",
+    assigneeAdapterOverrides: routine.assigneeAdapterOverrides ?? null,
     responsibleUserId: routine.responsibleUserId ?? "",
     responsibilityId,
     variables: routine.variables,
@@ -53,6 +57,7 @@ export function routineFieldsPayload(draft: RoutineFormDraft) {
     description: draft.description.trim() || null,
     projectId: draft.projectId || null,
     assigneeAgentId: draft.assigneeAgentId || null,
+    assigneeAdapterOverrides: draft.assigneeAgentId ? draft.assigneeAdapterOverrides : null,
     variables: draft.variables,
     env: cleanEnv(draft.env),
   };

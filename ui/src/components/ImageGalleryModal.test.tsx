@@ -2,7 +2,9 @@
 
 import { act as reactAct, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+import { saveGalleryAutoplayVideos } from "@/lib/gallery-autoplay";
 import { ImageGalleryModal, type GalleryMediaItem } from "./ImageGalleryModal";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -23,6 +25,12 @@ async function renderModal(node: ReactNode) {
   });
 }
 
+beforeEach(() => {
+  window.localStorage.removeItem(DEVICE_STORAGE_KEYS.galleryAutoplayVideos);
+  saveGalleryAutoplayVideos(true);
+  window.localStorage.removeItem(DEVICE_STORAGE_KEYS.galleryAutoplayVideos);
+});
+
 afterEach(async () => {
   if (root) {
     await act(() => {
@@ -32,6 +40,7 @@ afterEach(async () => {
   }
   container?.remove();
   container = null;
+  window.localStorage.removeItem(DEVICE_STORAGE_KEYS.galleryAutoplayVideos);
   vi.restoreAllMocks();
 });
 
@@ -292,6 +301,7 @@ describe("ImageGalleryModal zoom & pan", () => {
   });
 
   it("disables zoom controls for video and non-zoomable custom content", async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
     const videoItem: GalleryMediaItem = {
       id: "vid-1",
       contentPath: "/api/attachments/vid/content",
@@ -390,5 +400,546 @@ describe("ImageGalleryModal zoom & pan", () => {
     expect(img.getAttribute("src")).toBe("/api/attachments/1/content");
     expect(img.style.width).toBe("1600px");
     expect(img.style.height).toBe("1000px");
+  });
+
+  it("supports two-finger pinch-to-zoom, full-res upgrade, smooth single-finger handoff, and does not dismiss on release", async () => {
+    const onOpenChange = vi.fn();
+    await renderModal(
+      <ImageGalleryModal
+        items={SAMPLE_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={onOpenChange}
+      />,
+    );
+
+    const stage = getZoomStage();
+    const img = document.body.querySelector<HTMLImageElement>('img[alt="first.png"]')!;
+
+    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({
+      width: 400,
+      height: 600,
+      top: 0,
+      left: 0,
+      bottom: 600,
+      right: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(img, "getBoundingClientRect").mockReturnValue({
+      width: 360,
+      height: 240,
+      top: 180,
+      left: 20,
+      bottom: 420,
+      right: 380,
+      x: 20,
+      y: 180,
+      toJSON: () => ({}),
+    });
+
+    await act(() => {
+      stage.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 1,
+        pointerType: "touch",
+        button: 0,
+        clientX: 150,
+        clientY: 300,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 2,
+        pointerType: "touch",
+        button: 0,
+        clientX: 250,
+        clientY: 300,
+        bubbles: true,
+      }));
+    });
+
+    await act(() => {
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 1,
+        pointerType: "touch",
+        clientX: 100,
+        clientY: 300,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 2,
+        pointerType: "touch",
+        clientX: 300,
+        clientY: 300,
+        bubbles: true,
+      }));
+    });
+
+    expect(getResetButton().textContent).toBe("200%");
+    expect(getZoomCanvas().style.transform).toContain("scale(2)");
+    expect(img.getAttribute("src")).toBe("/api/attachments/1/content");
+    expect(img.style.width).toBe("360px");
+    expect(img.style.height).toBe("240px");
+
+    await act(() => {
+      stage.dispatchEvent(new PointerEvent("pointerup", {
+        pointerId: 2,
+        pointerType: "touch",
+        clientX: 300,
+        clientY: 300,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 1,
+        pointerType: "touch",
+        clientX: 130,
+        clientY: 320,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointerup", {
+        pointerId: 1,
+        pointerType: "touch",
+        clientX: 130,
+        clientY: 320,
+        bubbles: true,
+      }));
+    });
+
+    expect(getZoomCanvas().style.transform).toBe("translate(30px, 20px) scale(2)");
+
+    await act(() => {
+      stage.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    await act(() => {
+      stage.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 3,
+        pointerType: "touch",
+        button: 0,
+        clientX: 100,
+        clientY: 300,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 4,
+        pointerType: "touch",
+        button: 0,
+        clientX: 300,
+        clientY: 300,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 3,
+        pointerType: "touch",
+        clientX: 150,
+        clientY: 300,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 4,
+        pointerType: "touch",
+        clientX: 250,
+        clientY: 300,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointerup", {
+        pointerId: 3,
+        pointerType: "touch",
+        clientX: 150,
+        clientY: 300,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointerup", {
+        pointerId: 4,
+        pointerType: "touch",
+        clientX: 250,
+        clientY: 300,
+        bubbles: true,
+      }));
+    });
+
+    expect(getResetButton().textContent).toBe("100%");
+    expect(img.getAttribute("src")).toBe("/api/attachments/1/content?size=1600");
+  });
+
+  it("preserves focal-point math for off-center moving pinches and re-baselines cleanly on three-finger handoff", async () => {
+    await renderModal(
+      <ImageGalleryModal
+        items={SAMPLE_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    const stage = getZoomStage();
+    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({
+      width: 400,
+      height: 600,
+      top: 0,
+      left: 0,
+      bottom: 600,
+      right: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    await act(() => {
+      stage.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 1,
+        pointerType: "touch",
+        button: 0,
+        clientX: 210,
+        clientY: 340,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 2,
+        pointerType: "touch",
+        button: 0,
+        clientX: 310,
+        clientY: 340,
+        bubbles: true,
+      }));
+    });
+
+    await act(() => {
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 1,
+        pointerType: "touch",
+        clientX: 190,
+        clientY: 320,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 2,
+        pointerType: "touch",
+        clientX: 390,
+        clientY: 320,
+        bubbles: true,
+      }));
+    });
+
+    expect(getZoomCanvas().style.transform).toBe("translate(-30px, -60px) scale(2)");
+
+    await act(() => {
+      stage.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 3,
+        pointerType: "touch",
+        button: 0,
+        clientX: 290,
+        clientY: 320,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointerup", {
+        pointerId: 1,
+        pointerType: "touch",
+        clientX: 190,
+        clientY: 320,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 2,
+        pointerType: "touch",
+        clientX: 400,
+        clientY: 335,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 3,
+        pointerType: "touch",
+        clientX: 300,
+        clientY: 335,
+        bubbles: true,
+      }));
+    });
+
+    expect(getZoomCanvas().style.transform).toBe("translate(-20px, -45px) scale(2)");
+  });
+
+  it("prevents Safari gesturestart and gesturechange defaults on the zoom stage", async () => {
+    await renderModal(
+      <ImageGalleryModal
+        items={SAMPLE_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    const stage = getZoomStage();
+    const gestureStart = new Event("gesturestart", { bubbles: true, cancelable: true });
+    const gestureChange = new Event("gesturechange", { bubbles: true, cancelable: true });
+
+    await act(() => {
+      stage.dispatchEvent(gestureStart);
+      stage.dispatchEvent(gestureChange);
+    });
+
+    expect(gestureStart.defaultPrevented).toBe(true);
+    expect(gestureChange.defaultPrevented).toBe(true);
+  });
+
+  it("keeps the top bar uncluttered by placing zoom controls in the bottom bar", async () => {
+    await renderModal(
+      <ImageGalleryModal
+        items={SAMPLE_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    const topBar = document.body.querySelector<HTMLElement>("[data-gallery-top-bar]");
+    const bottomBar = document.body.querySelector<HTMLElement>("[data-gallery-bottom-bar]");
+    expect(topBar).not.toBeNull();
+    expect(bottomBar).not.toBeNull();
+
+    expect(topBar!.querySelector('[aria-label="Zoom controls"]')).toBeNull();
+    expect(bottomBar!.querySelector('[aria-label="Zoom controls"]')).not.toBeNull();
+
+    const counter = topBar!.querySelector<HTMLElement>("[data-gallery-counter]");
+    expect(counter).not.toBeNull();
+    expect(counter!.textContent?.trim()).toBe("1 / 2");
+    expect(counter!.classList.contains("whitespace-nowrap")).toBe(true);
+    expect(counter!.classList.contains("shrink-0")).toBe(true);
+  });
+});
+
+describe("ImageGalleryModal video autoplay & kebab menu", () => {
+  const MIXED_ITEMS: GalleryMediaItem[] = [
+    {
+      id: "img-1",
+      contentPath: "/api/attachments/1/content",
+      contentType: "image/png",
+      originalFilename: "first.png",
+    },
+    {
+      id: "vid-1",
+      contentPath: "/api/attachments/vid-1/content",
+      contentType: "video/mp4",
+      originalFilename: "demo-1.mp4",
+    },
+    {
+      id: "vid-2",
+      contentPath: "/api/attachments/vid-2/content",
+      contentType: "video/mp4",
+      originalFilename: "demo-2.mp4",
+    },
+  ];
+
+  async function openGalleryOptionsMenu(): Promise<HTMLElement> {
+    const trigger = document.body.querySelector<HTMLButtonElement>('button[aria-label="Gallery options"]');
+    expect(trigger).not.toBeNull();
+    await act(async () => {
+      trigger!.dispatchEvent(new PointerEvent("pointerdown", { button: 0, bubbles: true }));
+      trigger!.click();
+      await Promise.resolve();
+    });
+    const menu = document.body.querySelector<HTMLElement>('[role="menu"]');
+    expect(menu).not.toBeNull();
+    return menu!;
+  }
+
+  it("autoplays videos on open and when navigating to video slides by arrow button or keyboard", async () => {
+    const playSpy = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+
+    await renderModal(
+      <ImageGalleryModal
+        items={MIXED_ITEMS}
+        initialIndex={1}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    const firstVideo = document.body.querySelector<HTMLVideoElement>("video");
+    expect(firstVideo).not.toBeNull();
+    expect(firstVideo!.muted).toBe(false);
+    expect(playSpy).toHaveBeenCalledTimes(1);
+
+    // Navigate to next video via keyboard ArrowRight
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(playSpy).toHaveBeenCalledTimes(2);
+
+    // Navigate to image (wraps to index 0) -> no extra play call
+    const nextBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Next"]')!;
+    await act(async () => {
+      nextBtn.click();
+      await Promise.resolve();
+    });
+    expect(document.body.querySelector("video")).toBeNull();
+    expect(playSpy).toHaveBeenCalledTimes(2);
+
+    // Navigate from image back to video via Next button -> autoplays again
+    await act(async () => {
+      nextBtn.click();
+      await Promise.resolve();
+    });
+    expect(document.body.querySelector("video")).not.toBeNull();
+    expect(playSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("falls back to muted playback when unmuted play() rejects with NotAllowedError", async () => {
+    let callCount = 0;
+    const playSpy = vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (this: HTMLMediaElement) {
+      callCount += 1;
+      if (callCount === 1) {
+        return Promise.reject(new DOMException("Autoplay blocked", "NotAllowedError"));
+      }
+      return Promise.resolve();
+    });
+
+    await renderModal(
+      <ImageGalleryModal
+        items={MIXED_ITEMS}
+        initialIndex={1}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const video = document.body.querySelector<HTMLVideoElement>("video")!;
+    expect(playSpy).toHaveBeenCalledTimes(2);
+    expect(video.muted).toBe(true);
+  });
+
+  it("handles muted fallback rejection cleanly without unhandled errors and leaves controls ready", async () => {
+    const playSpy = vi
+      .spyOn(HTMLMediaElement.prototype, "play")
+      .mockRejectedValue(new DOMException("Playback blocked", "NotAllowedError"));
+
+    await renderModal(
+      <ImageGalleryModal
+        items={MIXED_ITEMS}
+        initialIndex={1}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const video = document.body.querySelector<HTMLVideoElement>("video")!;
+    expect(playSpy).toHaveBeenCalledTimes(2);
+    expect(video.muted).toBe(true);
+    expect(video.controls).toBe(true);
+  });
+
+  it("does not retry muted playback on a stale video when play() rejects after navigation", async () => {
+    let rejectFirstPlay!: (reason?: unknown) => void;
+    const playedVideos: HTMLVideoElement[] = [];
+    const playSpy = vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (this: HTMLVideoElement) {
+      playedVideos.push(this);
+      if (playedVideos.length === 1) {
+        return new Promise<void>((_, reject) => {
+          rejectFirstPlay = reject;
+        });
+      }
+      return Promise.resolve();
+    });
+
+    await renderModal(
+      <ImageGalleryModal
+        items={MIXED_ITEMS}
+        initialIndex={1}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    const firstVideo = document.body.querySelector<HTMLVideoElement>("video")!;
+    expect(firstVideo).not.toBeNull();
+    expect(playSpy).toHaveBeenCalledTimes(1);
+    expect(playedVideos[0]).toBe(firstVideo);
+
+    // Navigate away to the second video while the first video's play() is still pending
+    const nextBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Next"]')!;
+    await act(async () => {
+      nextBtn.click();
+      await Promise.resolve();
+    });
+
+    const secondVideo = document.body.querySelector<HTMLVideoElement>("video")!;
+    expect(secondVideo).not.toBe(firstVideo);
+    expect(playSpy).toHaveBeenCalledTimes(2);
+    expect(playedVideos[1]).toBe(secondVideo);
+
+    // Reject the first video's pending play() with NotAllowedError after navigation
+    await act(async () => {
+      rejectFirstPlay(new DOMException("Autoplay blocked", "NotAllowedError"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(firstVideo.muted).toBe(false);
+    expect(playSpy).toHaveBeenCalledTimes(2);
+    expect(playedVideos.filter((v) => v === firstVideo)).toHaveLength(1);
+  });
+
+  it("toggles and persists Autoplay videos via the header kebab menu without closing the modal", async () => {
+    const playSpy = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    const onOpenChange = vi.fn();
+
+    await renderModal(
+      <ImageGalleryModal
+        items={MIXED_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={onOpenChange}
+      />,
+    );
+
+    // Open kebab menu and verify Autoplay videos is checked by default
+    const menu = await openGalleryOptionsMenu();
+    const autoplayItem = menu.querySelector<HTMLElement>('[role="menuitemcheckbox"]');
+    expect(autoplayItem).not.toBeNull();
+    expect(autoplayItem!.textContent).toContain("Autoplay videos");
+    expect(autoplayItem!.getAttribute("aria-checked")).toBe("true");
+
+    // Turn off Autoplay videos
+    await act(async () => {
+      autoplayItem!.click();
+      await Promise.resolve();
+    });
+
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem(DEVICE_STORAGE_KEYS.galleryAutoplayVideos)).toBe("false");
+
+    // Navigate to video slide -> should NOT autoplay while disabled
+    const nextBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Next"]')!;
+    await act(async () => {
+      nextBtn.click();
+      await Promise.resolve();
+    });
+    expect(document.body.querySelector("video")).not.toBeNull();
+    expect(playSpy).not.toHaveBeenCalled();
+
+    // Re-open kebab menu and turn Autoplay videos back on -> starts playback and persists "true"
+    const reopenedMenu = await openGalleryOptionsMenu();
+    const reopenedItem = reopenedMenu.querySelector<HTMLElement>('[role="menuitemcheckbox"]')!;
+    expect(reopenedItem.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => {
+      reopenedItem.click();
+      await Promise.resolve();
+    });
+
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem(DEVICE_STORAGE_KEYS.galleryAutoplayVideos)).toBe("true");
+    expect(playSpy).toHaveBeenCalledTimes(1);
   });
 });

@@ -7,14 +7,12 @@ import { Button } from "@/components/ui/button";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useAgentChatNavigation, useOpenAgentChat } from "@/hooks/useAgentChatNavigation";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
-import { useExperimentalDecChatLayout } from "@/lib/experimental-dec-chat-layout";
 import { recordedAgentChatIssueId, useRecentAgentChats } from "@/lib/recent-agent-chats";
-import { Link, useNavigate } from "@/lib/router";
+import { Link, useLocation, useNavigate } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
 
 type AgentChatsPhase =
   | "config-loading"
-  | "disabled"
   | "no-company"
   | "reconnecting"
   | "redirecting"
@@ -32,9 +30,9 @@ export function AgentChats() {
 
 function AgentChatsContent({ companyId, userId, enabled, loaded, agents, chats, session }: Pick<ReturnType<typeof useAgentChatNavigation>, "companyId" | "userId" | "enabled" | "loaded" | "agents" | "chats" | "session">) {
   const primary = usePrimaryAgentPresentation(companyId);
-  const experimentalDecChatLayout = useExperimentalDecChatLayout();
   const openChat = useOpenAgentChat(companyId, userId);
   const navigate = useNavigate();
+  const visit = useLocation().key;
   const recentIds = useRecentAgentChats(companyId ?? "", userId);
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
@@ -64,38 +62,33 @@ function AgentChatsContent({ companyId, userId, enabled, loaded, agents, chats, 
     : undefined;
   const primaryAgent = agents.data?.find(agent => agent.id === primary?.primaryAgentId
     && agent.status !== "terminated" && agent.status !== "pending_approval");
-  const defaultAgent = primaryAgent ?? (experimentalDecChatLayout
-    ? agents.data?.find(agent => agent.status !== "terminated" && agent.status !== "pending_approval")
-    : undefined);
+  const defaultAgent = primaryAgent ?? agents.data?.find(agent => agent.status !== "terminated" && agent.status !== "pending_approval");
   const entryPath = recentChatPath ?? (loaded && enabled && !blockingError && !resolvingRecent
     && agents.isFetched && session.isFetched && !primary?.loading && defaultAgent
     ? `/chats/${encodeURIComponent(agentRouteRef(defaultAgent))}` : undefined);
   useEffect(() => {
     if (entryPath) navigate(entryPath, { replace: true });
-  }, [navigate, entryPath]);
+  }, [navigate, entryPath, visit]);
   const error = blockingError ?? (recentIds.length > 0 && chatsView.kind === "error" ? chats.error : null);
   const phase: AgentChatsPhase = !loaded
     ? "config-loading"
-    : !enabled
-      ? "disabled"
-      : !companyId
-        ? "no-company"
-        : reconnecting
-          ? "reconnecting"
-          : resolvingRecent || entryPath || primary?.loading
-            ? "redirecting"
-            : error
-              ? "error"
-              : agents.isPending || session.isPending || !isQueryViewSettled(agentsView.kind) || !isQueryViewSettled(sessionView.kind)
-                ? "agents-loading"
-                : "picker";
+    : !companyId
+      ? "no-company"
+      : reconnecting
+        ? "reconnecting"
+        : resolvingRecent || entryPath || primary?.loading
+          ? "redirecting"
+          : error
+            ? "error"
+            : agents.isPending || session.isPending || !isQueryViewSettled(agentsView.kind) || !isQueryViewSettled(sessionView.kind)
+              ? "agents-loading"
+              : "picker";
   usePageContentReady(
-    phase === "disabled" || phase === "no-company" || phase === "error" || phase === "picker",
+    phase === "no-company" || phase === "error" || phase === "picker",
     null,
     { enabled: phase !== "no-company" },
   );
   if (phase === "config-loading") return <p role="status" className="text-sm text-muted-foreground">Loading chat…</p>;
-  if (phase === "disabled") return <p className="text-sm text-muted-foreground">Agent Chat is off for this instance. An administrator can enable it in <Link className="underline underline-offset-4" to="/company/settings/instance/experimental#experimental-enableAgentChat">Experimental settings</Link>. Your workspace preference does not change Chat availability.</p>;
   if (phase === "no-company") return <p className="text-sm text-muted-foreground">Select a company to start a conversation.</p>;
   if (phase === "reconnecting") return <p role="status" className="text-sm text-muted-foreground">Loading chat…</p>;
   if (phase === "redirecting") return <p role="status" className="text-sm text-muted-foreground">Opening chat…</p>;

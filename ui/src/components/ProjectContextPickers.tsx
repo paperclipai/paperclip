@@ -34,7 +34,12 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { queryKeys } from "@/lib/queryKeys";
-import { fuzzyTextMatchesQuery } from "@/lib/searchable-select";
+import {
+  prepareProjectRepository,
+  rankBySearchScore,
+  scoreFuzzyTextFields,
+  scorePreparedProjectRepository,
+} from "@/lib/searchable-select";
 import { uiStyle } from "@/lib/ui-refresh";
 import { cn, relativeTime } from "@/lib/utils";
 
@@ -131,6 +136,7 @@ export function ProjectRepositorySearchList({
   refreshing,
   onRetry,
   onDone,
+  closeOnSelect = false,
 }: {
   available: ProjectRepository[];
   selectedIds: Set<string>;
@@ -142,6 +148,7 @@ export function ProjectRepositorySearchList({
   refreshing: boolean;
   onRetry: () => void;
   onDone?: () => void;
+  closeOnSelect?: boolean;
 }) {
   const [query, setQuery] = useState("");
   const [visibleUnselectedLimit, setVisibleUnselectedLimit] = useState(REPO_INITIAL_VISIBLE);
@@ -151,17 +158,19 @@ export function ProjectRepositorySearchList({
     () =>
       available.map((repo) => ({
         repo,
-        searchText: `${repo.fullName} ${repo.connections.join(" ")}`,
+        prepared: prepareProjectRepository(repo),
       })),
     [available],
   );
 
   const filtered = useMemo(() => {
     const trimmed = query.trim();
+    const ranked = trimmed
+      ? rankBySearchScore(searchableRepos, (entry) => scorePreparedProjectRepository(entry.prepared, trimmed))
+      : searchableRepos;
     const selected: ProjectRepository[] = [];
     const unselected: ProjectRepository[] = [];
-    for (const entry of searchableRepos) {
-      if (trimmed && !fuzzyTextMatchesQuery(entry.searchText, trimmed)) continue;
+    for (const entry of ranked) {
       if (selectedIds.has(entry.repo.id)) {
         selected.push(entry.repo);
       } else {
@@ -292,13 +301,29 @@ export function ProjectRepositorySearchList({
         ) : (
           <>
             {filtered.selected.map((repo) => (
-              <RepoOptionRow key={repo.id} repo={repo} selected onToggle={() => onToggleRepo(repo)} />
+              <RepoOptionRow
+                key={repo.id}
+                repo={repo}
+                selected
+                onToggle={() => {
+                  onToggleRepo(repo);
+                  if (closeOnSelect) onDone?.();
+                }}
+              />
             ))}
             {filtered.selected.length > 0 && filtered.unselected.length > 0 && (
               <div className="my-1 border-t border-border" role="separator" />
             )}
             {visibleUnselected.map((repo) => (
-              <RepoOptionRow key={repo.id} repo={repo} selected={false} onToggle={() => onToggleRepo(repo)} />
+              <RepoOptionRow
+                key={repo.id}
+                repo={repo}
+                selected={false}
+                onToggle={() => {
+                  onToggleRepo(repo);
+                  if (closeOnSelect) onDone?.();
+                }}
+              />
             ))}
             {remainingUnselectedCount > 0 && (
               <div className="p-1.5 text-center">
@@ -322,7 +347,7 @@ export function ProjectRepositorySearchList({
           <Plus className="size-3.5" />
           Connect GitHub account
         </Button>
-        {onDone && (
+        {onDone && !closeOnSelect && (
           <Button type="button" size="sm" onClick={onDone}>
             Done{selectedIds.size > 0 ? ` (${selectedIds.size})` : ""}
           </Button>
@@ -440,7 +465,6 @@ type ChatPickerCandidate = {
   identifier: string | null;
   updatedAt: Date | string;
   updatedAtMs: number;
-  searchText: string;
 };
 
 export function ProjectChatsPickerDialog({
@@ -509,7 +533,6 @@ export function ProjectChatsPickerDialog({
           identifier: item.identifier ?? null,
           updatedAt: item.updatedAt,
           updatedAtMs: Number.isNaN(updatedAtMs) ? 0 : updatedAtMs,
-          searchText: `${item.title} ${item.identifier ?? ""}`,
         });
       }
     };
@@ -522,11 +545,25 @@ export function ProjectChatsPickerDialog({
     return [...byId.values()].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
   }, [chatsQuery.data?.pages, issuesQuery.data?.pages]);
 
+  const isServerSettled =
+    query.trim() === debouncedQuery && !chatsQuery.isPlaceholderData && !issuesQuery.isPlaceholderData;
+
   const filtered = useMemo(() => {
     const trimmed = query.trim();
-    if (!trimmed || trimmed === debouncedQuery) return candidates;
-    return candidates.filter((item) => fuzzyTextMatchesQuery(item.searchText, trimmed));
-  }, [candidates, debouncedQuery, query]);
+    if (!trimmed) return candidates;
+    return rankBySearchScore(
+      candidates,
+      (item) =>
+        scoreFuzzyTextFields(
+          [
+            { text: item.title, weight: 0 },
+            { text: item.identifier, weight: 5 },
+          ],
+          trimmed,
+        ),
+      { keepUnmatched: isServerSettled },
+    );
+  }, [candidates, isServerSettled, query]);
 
   const hasData = chatsQuery.data !== undefined || issuesQuery.data !== undefined;
   const loading = !hasData && (chatsQuery.isPending || issuesQuery.isPending);
@@ -753,7 +790,7 @@ export function ProjectArtifactsPickerDialog({
   const loadedArtifacts = useMemo(() => {
     const byId = new Map<
       string,
-      { artifact: CompanyArtifactPickerItem; mapped: SelectedArtifactContext; searchText: string }
+      { artifact: CompanyArtifactPickerItem; mapped: SelectedArtifactContext }
     >();
     for (const page of artifactsQuery.data?.pages ?? []) {
       for (const artifact of page.items) {
@@ -761,7 +798,6 @@ export function ProjectArtifactsPickerDialog({
           byId.set(artifact.id, {
             artifact,
             mapped: toSelectedArtifactContext(artifact),
-            searchText: `${artifact.title} ${artifact.mediaKind} ${artifact.issue.identifier} ${artifact.issue.title}`,
           });
         }
       }
@@ -769,11 +805,26 @@ export function ProjectArtifactsPickerDialog({
     return [...byId.values()];
   }, [artifactsQuery.data?.pages]);
 
+  const isServerSettled = query.trim() === debouncedQuery && !artifactsQuery.isPlaceholderData;
+
   const filtered = useMemo(() => {
     const trimmed = query.trim();
-    if (!trimmed || trimmed === debouncedQuery) return loadedArtifacts;
-    return loadedArtifacts.filter((entry) => fuzzyTextMatchesQuery(entry.searchText, trimmed));
-  }, [debouncedQuery, loadedArtifacts, query]);
+    if (!trimmed) return loadedArtifacts;
+    return rankBySearchScore(
+      loadedArtifacts,
+      (entry) =>
+        scoreFuzzyTextFields(
+          [
+            { text: entry.artifact.title, weight: 0 },
+            { text: entry.artifact.issue.identifier, weight: 10 },
+            { text: entry.artifact.issue.title, weight: 20 },
+            { text: entry.artifact.mediaKind, weight: 30 },
+          ],
+          trimmed,
+        ),
+      { keepUnmatched: isServerSettled },
+    );
+  }, [isServerSettled, loadedArtifacts, query]);
 
   const hasData = artifactsQuery.data !== undefined;
   const loading = !hasData && artifactsQuery.isPending;

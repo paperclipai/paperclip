@@ -583,7 +583,10 @@ async function bootstrapOtel(endpoint: string): Promise<void> {
     const exporter = withFragmentAndUrlScrubbingExporter((protocol === "grpc"
       ? new OTLPTraceExporter({ url: endpoint })
       : new OTLPTraceExporter()) as Parameters<typeof withUrlScrubbingExporter>[0]) as never;
+    const { configureRunSampling, runIdGenerator } = await import("./task-run-trace.js");
+    configureRunSampling(sdkNode.tracing.TraceIdRatioBasedSampler);
     const sdk = new NodeSDK({
+      idGenerator: runIdGenerator(new sdkNode.tracing.RandomIdGenerator()),
       // This integration exports traces only. NodeSDK otherwise creates
       // default OTLP metric/log exporters even when none were configured.
       metricReaders: [],

@@ -191,7 +191,13 @@ before the server entry point loads:
 - `captureException(error, reference?)` — receives uncaught Express 5xx errors
   (with `SecretSensitiveRequestError` sanitization for secret-bearing routes),
   startup failures (except supervised-transient refusals), and unsettled
-  adapter stop timeouts.
+  adapter stop timeouts. The optional `reference` can carry a run reference
+  (`runId`, `companyId`, `agentId`) and bounded, redacted `tags` and
+  `contexts` that the error's owning module selects. For example, an OAuth
+  dynamic client registration failure carries `oauth_operation`,
+  `oauth_provider_status`, `oauth_provider_error`, `oauth_provider_response`,
+  `oauth_provider_content_type`, and `oauth_connector` tags plus an
+  `oauth_provider_failure` context.
 - `captureRunFailure?(event)` — receives redacted terminal heartbeat run
   failures when `PAPERCLIP_RUN_FAILURE_REPORTING` (or legacy
   `PAPERCLIP_SENTRY_RUN_FAILURES`) is set to `unexpected` or `all` (default
@@ -222,7 +228,26 @@ sends events to an external ingest origin, declare that origin via
 
 ### Task execution attempts
 
-When an operator enables OTLP, the root `task.execution_attempt` span has three
+With OTLP enabled, schema 4 groups attempts under `Process task run`.
+Core exports the root after the terminal write, using the saved creation and
+finish times. A queued cancellation can have no children. A pending retry
+leaves the root open. The first terminal transition sets the root outcome.
+A later status repair does not export a second root. Look for attempts
+before the root arrives. Workers must
+use the same sampler configuration. Sampling can omit the entire run.
+
+Filter by service and `paperclip.task.run.run_id` as before. Group by trace
+and the nearest `task.execution_attempt` ancestor. Use `native.session.execute`
+for actual runtime work. For historical session duration, read
+`paperclip.task.run.wall_ms` on the zero-duration `Session history start`
+marker. Add that duration to the marker timestamp to recover the close time.
+History can begin before its attempt. Older traces use linked
+`task.provider_session` spans. Keep those queries for older data.
+For `execution.dispatch_admission`, filter `paperclip.task.run.dispatch_boundary`
+by `callback` for dispatch entry or `wrapper` for admission return. The
+callback measurement may be absent. Do not add the two durations.
+
+Each `task.execution_attempt` span has three
 independent attributes. They default to `unknown`, including on early failures.
 
 * `paperclip.task.run.input_class` is `first` for the earliest recorded task run

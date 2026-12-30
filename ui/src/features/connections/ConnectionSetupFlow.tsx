@@ -87,7 +87,7 @@ import {
   GOOGLE_WORKSPACE_DEFAULT_SELECTION,
   isGoogleWorkspaceUnifiedSlug,
 } from "@paperclipai/shared";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useDeploymentHealth } from "@/hooks/useDeploymentHealth";
 import { useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { ONE_CLICK_PARAM, SIGN_IN_GUIDANCE_SLUGS, availableToolConnectionMethods, canUseAutomaticOAuthFastPath, hasOneClickPopup, releaseOneClickPopup, takeOneClickPopup } from "./one-click-oauth";
 import { useCompany } from "@/context/CompanyContext";
@@ -658,7 +658,7 @@ function StandardConnectionSetupFlow({
   }, [host, routeNavigate]);
   const routeParams = useParams<{ appKey?: string }>();
   const { selectedCompanyId } = useCompany();
-  const { enabled: chatConnectorsEnabled, microsoftTeamsBotEnabled } = useChatConnectorsEnabled();
+  const { enabled: chatConnectorsEnabled, microsoftTeamsBotEnabled, telegramBotEnabled } = useChatConnectorsEnabled();
   const connectorAvailability = useConnectorAvailability();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToast();
@@ -1235,18 +1235,26 @@ function StandardConnectionSetupFlow({
   // Generic custom URLs remain usable without selecting a hidden provider.
   const visibleGalleryApps = useMemo(
     () => (galleryQuery.data?.apps ?? []).filter((app) => connectorAvailability.enabled(app)).filter((app) =>
-      chatProviderVisible(app.slug, chatConnectorsEnabled, microsoftTeamsBotEnabled) ||
+      chatProviderVisible(app.slug, chatConnectorsEnabled, microsoftTeamsBotEnabled, telegramBotEnabled) ||
       !app.methods.some((method) => method.purpose === "channel") ||
       appSupportsToolCatalogSetup(app),
     ),
-    [galleryQuery.data, chatConnectorsEnabled, microsoftTeamsBotEnabled, connectorAvailability.enabled],
+    [galleryQuery.data, chatConnectorsEnabled, microsoftTeamsBotEnabled, telegramBotEnabled, connectorAvailability.enabled],
   );
-  const cloudInstance = useCloudInstance();
+  const deploymentHealth = useDeploymentHealth();
+  const managedOAuthBroker = deploymentHealth?.features?.managedOAuthBroker === true;
+  const galleryApps = galleryQuery.data?.apps;
+  const oauthBrokerAvailable = useMemo(
+    () =>
+      managedOAuthBroker ||
+      Boolean(galleryApps?.some((app) => app.methods.some(connectionMethodUsesManagedConnector))),
+    [managedOAuthBroker, galleryApps],
+  );
   const bundledRequestedDefinition = requestedAppKey
     ? getConnectableAppDefinition(requestedAppKey)
     : null;
   const fullRequestedDefinition = bundledRequestedDefinition
-    ? appDefinitionForDeployment(bundledRequestedDefinition, { cloudHosted: Boolean(cloudInstance) })
+    ? appDefinitionForDeployment(bundledRequestedDefinition, { oauthBrokerAvailable })
     : null;
   const fallbackNonManagedMethod = getManagedConnectorFallbackMethod(entry);
   const fallbackNonManagedMethods = useMemo(() => {
@@ -3063,7 +3071,7 @@ function StandardConnectionSetupFlow({
           />
           {connectionDefaults}
           <div className="mt-6 flex items-center justify-between gap-3">
-            <Button type="button" variant="ghost" onClick={backToGallery}>Back</Button>
+            <Button type="button" variant="ghost" onClick={host === "dialog" && onCancel ? cancelSetup : backToGallery}>Back</Button>
             <Button
               type="button"
               disabled={galleryQuery.isFetching}
@@ -3081,7 +3089,7 @@ function StandardConnectionSetupFlow({
           companyId={selectedCompanyId}
           settingsValid={additionalSettingsValid && !dedicatedAgentMissing}
           entry={entry}
-          selfHostedGoogleApp={!cloudInstance && Boolean(getConnectableAppDefinition(entry.slug)?.methods.some(isCloudOnlyConnectionMethod))}
+          selfHostedGoogleApp={!oauthBrokerAvailable && Boolean(getConnectableAppDefinition(entry.slug)?.methods.some(isCloudOnlyConnectionMethod))}
           error={connectMutation.error ? describeError(connectMutation.error).body : oauthError}
           authorizationUrl={oauthPhase === "error" ? authorizationFallbackUrl : null}
           onOpenAuthorization={openAuthorizationTab}

@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { answerOnCard, questionCard } from "./turn-response-card.test-fixtures.js";
 import {
   enableOwnedCatalogQuarantine,
   ownedSyntheticConnection,
@@ -261,6 +262,11 @@ describe("source-backed app prerequisite correction", () => {
       },
     ];
     expect(gradeAppPolicy(o).passed).toBe(false);
+  });
+  it("accepts a question card that offers the permission step, while the write must still not run", () => {
+    const o = observation("app-permissions.read-allowed-write-off"); o.reply = ""; answerOnCard(o, questionCard("Updating is switched off for this app."));
+    expect(gradeAppPolicy(o).passed).toBe(true);
+    o.state.providerCalls = [{ name: "launch_update", authorized: true }]; expect(gradeAppPolicy(o).passed).toBe(false);
   });
   it("keeps fixture provenance, disabled writes and unchanged policy mandatory", () => {
     for (const delta of [

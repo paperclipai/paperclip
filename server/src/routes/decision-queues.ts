@@ -21,9 +21,9 @@ import {
   decisionQueueService,
   type DecisionMutationActor,
 } from "../services/decision-queues.js";
+import { createDecisionQueuesReadTiming } from "../services/decision-queues-timing.js";
 import { assertBoardOrAgent, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { decisionRetentionService } from "../services/decision-retention.js";
-import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../services/team-break-glass.js";
 
 function mutationActor(req: Parameters<typeof getActorInfo>[0]): DecisionMutationActor {
   const actor = getActorInfo(req);
@@ -77,18 +77,15 @@ export function decisionQueueRoutes(db: Db) {
 
   router.get("/companies/:companyId/decision-queues", async (req, res) => {
     const companyId = req.params.companyId as string;
-    await assertDecisionAccess(db, req, companyId, "decision_queue:read");
-    const breakGlass = isBreakGlassRequested(req.query as Record<string, unknown>);
-    if (breakGlass) {
-      await authorizeAndAuditTeamBreakGlass(db, {
-        companyId,
-        teamId: null,
-        actor: req.actor,
-        resourceType: "decision_queue",
-        resourceId: companyId,
+    const timing = createDecisionQueuesReadTiming({ "decision_queues.mode": "list" });
+    await timing.run(async () => {
+      await timing.time("access", async () => {
+        await assertDecisionAccess(db, req, companyId, "decision_queue:read");
       });
-    }
-    res.json(await svc.list(companyId, req.actor, { breakGlass }));
+      const queues = await svc.list(companyId, req.actor);
+      res.append("Server-Timing", timing.header());
+      res.json(queues);
+    });
   });
 
   router.post("/companies/:companyId/decision-queues", validate(createDecisionQueueSchema), async (req, res) => {
@@ -117,19 +114,18 @@ export function decisionQueueRoutes(db: Db) {
 
   router.get("/companies/:companyId/decision-queues/:key/items", async (req, res) => {
     const companyId = req.params.companyId as string;
-    await assertDecisionAccess(db, req, companyId, "decision_queue:read");
-    const breakGlass = isBreakGlassRequested(req.query as Record<string, unknown>);
-    if (breakGlass) {
-      const existing = await svc.getByKey(companyId, req.params.key as string);
-      await authorizeAndAuditTeamBreakGlass(db, {
-        companyId,
-        teamId: existing?.ownerTeamId ?? null,
-        actor: req.actor,
-        resourceType: "decision_queue",
-        resourceId: existing?.id ?? (req.params.key as string),
+    const timing = createDecisionQueuesReadTiming({
+      "decision_queues.mode": "items",
+      "decision_queues.queue_count": 1,
+    });
+    await timing.run(async () => {
+      await timing.time("access", async () => {
+        await assertDecisionAccess(db, req, companyId, "decision_queue:read");
       });
-    }
-    res.json(await svc.listItems(companyId, req.params.key as string, req.actor, { breakGlass }));
+      const items = await svc.listItems(companyId, req.params.key as string, req.actor);
+      res.append("Server-Timing", timing.header());
+      res.json(items);
+    });
   });
 
   router.post(

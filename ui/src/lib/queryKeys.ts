@@ -1,4 +1,10 @@
 export const queryKeys = {
+  projectChat: {
+    all: (companyId: string) => ["project-chat", companyId] as const,
+    timeline: (companyId: string, projectId: string) => ["project-chat", companyId, projectId, "timeline"] as const,
+    lane: (companyId: string, projectId: string, userId: string | null, agentId: string | undefined) =>
+      ["project-chat", companyId, projectId, "lane", userId, agentId] as const,
+  },
   agentSetupProgress: (id: string | null) => ["agent-setup-progress", id] as const,
   linkPreview: (companyId: string, userId: string | null, url: string) =>
     ["link-preview", companyId, userId, url] as const,
@@ -295,6 +301,8 @@ export const queryKeys = {
       ["records", companyId, "database", dbRef, "views"] as const,
     permissions: (companyId: string, dbRef: string) =>
       ["records", companyId, "database", dbRef, "permissions"] as const,
+    folderPermissions: (companyId: string, prefix: string) =>
+      ["records", companyId, "folder-permissions", prefix] as const,
     query: (companyId: string, dbRef: string, query: object) =>
       ["records", companyId, "query", dbRef, query] as const,
     detail: (companyId: string, recordId: string) =>
@@ -317,6 +325,7 @@ export const queryKeys = {
     status: (companyId: string) => ["cloud-inference", companyId, "status"] as const,
   },
   issues: {
+    timers: (id: string) => ["issues", id, "timers"] as const,
     recoveryActions: (id: string, actionId: string | null, runId: string | null) =>
       ["issues", id, "recovery-actions", actionId, runId] as const,
     allRecoveryActions: (id: string) => ["issues", id, "recovery-actions"] as const,
@@ -368,6 +377,8 @@ export const queryKeys = {
     labels: (companyId: string) => ["issues", companyId, "labels"] as const,
     listByProject: (companyId: string, projectId: string) =>
       ["issues", companyId, "project", projectId] as const,
+    listChatTasksByProject: (companyId: string, projectId: string) =>
+      ["issues", companyId, "project", projectId, "chat-tasks"] as const,
     listPluginOperationsByProject: (
       companyId: string,
       projectId: string,
@@ -404,6 +415,7 @@ export const queryKeys = {
       ["issues", companyId, "summaries", userId ?? "__local_board__", sortedIds] as const,
     detail: (id: string) => ["issues", "detail", id] as const,
     comments: (issueId: string) => ["issues", "comments", issueId] as const,
+    chatSettings: (issueId: string) => ["issues", "chat-settings", issueId] as const,
     acknowledgedComments: (issueId: string) => ["issues", "comments", issueId, "acknowledged"] as const,
     earlierComments: (issueId: string) => ["issues", "comments", issueId, "earlier"] as const,
     commentsList: (issueId: string) =>
@@ -494,6 +506,7 @@ export const queryKeys = {
         filters?.projectId ?? "__all-projects__",
       ] as const,
     detail: (id: string) => ["routines", "detail", id] as const,
+    accessMembers: (id: string) => ["routines", "access-members", id] as const,
     runs: (id: string) => ["routines", "runs", id] as const,
     historyPrefix: (companyId: string) => ["routines", "history", companyId] as const,
     history: (companyId: string, routineId: string) => ["routines", "history", companyId, routineId] as const,
@@ -651,10 +664,14 @@ export const queryKeys = {
       ] as const,
     byAgent: (companyId: string, agentId: string) =>
       ["artifacts", companyId, "by-agent", agentId] as const,
+    byProject: (companyId: string, projectId: string) =>
+      ["artifacts", companyId, "by-project", projectId] as const,
   },
   budgets: {
     overview: (companyId: string) =>
       ["budgets", "overview", companyId] as const,
+    agentUnpricedUsage: (companyId: string, agentId: string) =>
+      ["budgets", "agent-unpriced-usage", companyId, agentId] as const,
   },
   approvals: {
     list: (companyId: string, status?: string) =>
@@ -860,16 +877,15 @@ export const queryKeys = {
   },
   teams: {
     all: (companyId: string) => ["teams", companyId] as const,
-    list: (companyId: string, opts?: { includeArchived?: boolean; breakGlass?: boolean }) =>
+    list: (companyId: string, opts?: { includeArchived?: boolean }) =>
       [
         "teams",
         companyId,
         "list",
         opts?.includeArchived ? "archived" : "active",
-        opts?.breakGlass ? "break-glass" : "normal",
       ] as const,
-    detail: (companyId: string, teamId: string, opts?: { breakGlass?: boolean }) =>
-      ["teams", companyId, "detail", teamId, opts?.breakGlass ? "break-glass" : "normal"] as const,
+    detail: (companyId: string, teamId: string) =>
+      ["teams", companyId, "detail", teamId] as const,
     forPrincipal: (companyId: string, subjectType: "user" | "agent", subjectId: string) =>
       ["teams", companyId, "principal", subjectType, subjectId] as const,
   },

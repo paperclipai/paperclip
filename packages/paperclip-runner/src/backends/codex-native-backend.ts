@@ -71,6 +71,7 @@ function transportDriverIdentity(input: NativeExecutionInput): {
     | "opencode_server"
     | "claude_managed_agents_api"
     | "aws_agentcore_harness_api"
+    | "aws_agentcore_runtime_api"
     | "azure_foundry_agent_api"
     | "acpx_runtime";
   displayName: string;
@@ -101,6 +102,13 @@ function transportDriverIdentity(input: NativeExecutionInput): {
         version: input.provider.managedProfile.betaVersion,
       };
     case "aws_agentcore":
+      if ("awsAgentCoreRuntimeProfile" in input.provider) {
+        return {
+          kind: "aws_agentcore_runtime_api",
+          displayName: "AWS AgentCore Runtime",
+          version: input.provider.awsAgentCoreRuntimeProfile.qualifier ?? "v1",
+        };
+      }
       return {
         kind: "aws_agentcore_harness_api",
         toolCatalog: agentCoreToolCatalog,
@@ -127,6 +135,40 @@ function transportDriverIdentity(input: NativeExecutionInput): {
   }
 }
 
+function supportsCollaborativePlanning(input: NativeExecutionInput): boolean {
+  return ["codex", "opencode", "acpx"].includes(input.provider.kind);
+}
+
+function runnerTaskConstraints(input: NativeExecutionInput): string[] {
+  const planMode = supportsCollaborativePlanning(input) &&
+    "executionMode" in input &&
+    input.executionMode === "plan";
+  const claudeAcpx = input.provider.kind === "acpx" && input.provider.agent === "claude";
+  return [
+    ...(planMode
+      ? [
+          "Use native plan collaboration mode and do not modify workspace files.",
+          "Treat the supplied Paperclip planning context as the canonical pinned base revision.",
+          ...planProposalConstraints(input.provider.kind, claudeAcpx),
+        ]
+      : claudeAcpx && input.task.workMode === "standard"
+        ? [
+            // Agents may opt into a plan approval gate on Standard tasks too.
+            "If the task asks for a plan first, or the change is risky enough that the user should agree on the approach, you may use EnterPlanMode and then ExitPlanMode with the complete plan. Paperclip saves it as the task's Plan document, asks the user to approve it and ends this turn; continue after approval.",
+          ]
+        : []),
+    ...nativeTaskConstraints(input),
+  ];
+}
+
+/** Task rules that a prepared envelope must carry in every turn, also when a run attaches to a warm session without building a backend. */
+export function nativePreparedTaskConstraints(input: NativeExecutionInput): string[] | undefined {
+  return input.schema === NATIVE_EXECUTION_INPUT_SCHEMA
+    || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V7
+    || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V9 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V10
+    ? runnerTaskConstraints(input) : undefined;
+}
+
 function createTransportBackedNativeSessionBackend(
   input: NativeExecutionInput,
   options: CodexNativeSessionBackendOptions,
@@ -142,13 +184,6 @@ function createTransportBackedNativeSessionBackend(
   }
   const driverIdentity = transportDriverIdentity(input);
   const isCodex = input.provider.kind === "codex";
-  const preparedContext = input.schema === NATIVE_EXECUTION_INPUT_SCHEMA
-    || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V7
-    || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V9 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V10;
-  const supportsCollaborativePlanning =
-    isCodex ||
-    input.provider.kind === "opencode" ||
-    input.provider.kind === "acpx";
   if (
     input.provider.kind === "codex" &&
     input.provider.approvalPolicy !== undefined &&
@@ -159,25 +194,8 @@ function createTransportBackedNativeSessionBackend(
     );
   }
 
-  const planMode = supportsCollaborativePlanning &&
-    "executionMode" in input &&
-    input.executionMode === "plan";
-  const claudeAcpx = input.provider.kind === "acpx" && input.provider.agent === "claude";
-  const constraints = [
-    ...(planMode
-      ? [
-          "Use native plan collaboration mode and do not modify workspace files.",
-          "Treat the supplied Paperclip planning context as the canonical pinned base revision.",
-          ...planProposalConstraints(input.provider.kind, claudeAcpx),
-        ]
-      : claudeAcpx && input.task.workMode === "standard"
-        ? [
-            // Agents may opt into a plan approval gate on Standard tasks too.
-            "If the task asks for a plan first, or the change is risky enough that the user should agree on the approach, you may use EnterPlanMode and then ExitPlanMode with the complete plan. Paperclip saves it as the task's Plan document, asks the user to approve it and ends this turn; continue after approval.",
-          ]
-        : []),
-    ...nativeTaskConstraints(input),
-  ];
+  const constraints = runnerTaskConstraints(input);
+  const preparedTaskConstraints = nativePreparedTaskConstraints(input);
 
   const baseInstructions = options.retainedSystemInstructions ?? nativeSystemInstructions(input);
   const transportFactory = options.transportFactory;
@@ -205,7 +223,7 @@ function createTransportBackedNativeSessionBackend(
           )
         : [],
       requestedCollaborationMode:
-        supportsCollaborativePlanning && "executionMode" in input
+        supportsCollaborativePlanning(input) && "executionMode" in input
           ? input.executionMode
           : "default",
       taskEnvelope: createCodexTaskEnvelope({
@@ -214,7 +232,7 @@ function createTransportBackedNativeSessionBackend(
         criteria: input.completionContract.contract.criteria,
         constraints,
       }),
-      conversationMode: preparedContext ? "prepared" : "task",
+      conversationMode: preparedTaskConstraints ? "prepared" : "task",
       runnerInstanceId:
         options.runnerInstanceId ?? `paperclip-native-${input.binding.runId}`,
       onSpawn: options.onSpawn,
@@ -230,16 +248,16 @@ function createTransportBackedNativeSessionBackend(
       driverIdentity,
       capabilities: isCodex
         ? {}
-        : { steering: false, goals: false, threadLineage: false,
+        : { steering: input.provider.kind === "opencode", goals: false, threadLineage: false,
             ...(input.provider.kind === "cursor_cloud" ? { runtimeRequestResolution: false } : {}),
             toolRefreshOnResume: input.provider.kind !== "acpx"
               || ACPX_CAPABILITY_PROFILES[input.provider.agent].toolRefreshOnResume === true },
-      collaborationModes: supportsCollaborativePlanning
+      collaborationModes: supportsCollaborativePlanning(input)
         ? ["default", "plan"]
         : ["default"],
       requireProviderSessionIdentity: options.transportFactory !== undefined,
     }),
-    preparedContext ? constraints : undefined,
+    preparedTaskConstraints,
     // Codex interruption uses a bounded 30-second transport command. Keep
     // listening for its terminal through that window before quarantining a wait.
     input.provider.kind === "cursor_cloud" ? CURSOR_CLOUD_TERMINAL_DRAIN_TIMEOUT_MS

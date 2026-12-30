@@ -1,6 +1,7 @@
 import type { Db } from "@paperclipai/db";
 import {
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
+  FAST_RESPONSE_DEFAULT_MODEL,
   resolveCloudTrialModel,
 } from "@paperclipai/shared";
 import {
@@ -423,8 +424,6 @@ export function createCloudTrialPluginProxyHelper(
         OPENROUTER_API_KEY: "",
         PAPERCLIP_AI_PROXY_BASE_URL: proxyUrl,
         PAPERCLIP_AI_PROXY_TOKEN: token,
-        PAPERCLIP_OPENROUTER_PROXY_URL: proxyUrl,
-        PAPERCLIP_OPENROUTER_PROXY_TOKEN: token,
       },
       secretValues: [token, creds.apiKey],
       defaultModel,
@@ -650,7 +649,7 @@ export function createCloudTrialPluginProxyHelper(
     companyId: string,
     options: { allowRemoteFetch?: boolean; timeoutMs?: number; signal?: AbortSignal } = {},
   ): Promise<string> {
-    if (!pluginHooks) return state.configuredFastResponseModel();
+    if (!pluginHooks) return FAST_RESPONSE_DEFAULT_MODEL;
     const active = await pluginHooks.hasActivePlugin(
       db,
       companyId,
@@ -658,7 +657,7 @@ export function createCloudTrialPluginProxyHelper(
     );
     if (!active) {
       clearCompanyPluginCaches(companyId);
-      return state.configuredFastResponseModel();
+      return FAST_RESPONSE_DEFAULT_MODEL;
     }
     const cached = pluginFastResponseModels.get(companyId);
     if (cached) return cached;
@@ -672,7 +671,7 @@ export function createCloudTrialPluginProxyHelper(
       const fromStatus = pluginFastResponseModels.get(companyId);
       if (fromStatus) return fromStatus;
     }
-    return state.configuredFastResponseModel();
+    return FAST_RESPONSE_DEFAULT_MODEL;
   }
 
   async function tryPreparePluginFastResponse(
@@ -956,7 +955,7 @@ export function createCloudTrialPluginProxyHelper(
     resolveFastResponseModel,
     getCachedFastResponseModel: (companyId?: string) =>
       (companyId ? pluginFastResponseModels.get(companyId) : undefined)
-      ?? state.configuredFastResponseModel(),
+      ?? FAST_RESPONSE_DEFAULT_MODEL,
     getCachedUpstreamBaseUrl: (companyId: string) =>
       pluginUpstreamBaseUrls.get(companyId),
     getCachedDefaultModel: (companyId: string) =>

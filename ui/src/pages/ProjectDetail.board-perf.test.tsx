@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, type ReactNode } from "react";
+import React, { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -32,8 +32,8 @@ const api = vi.hoisted(() => ({
 }));
 
 const route = vi.hoisted(() => ({
-  params: { companyPrefix: "ACME", projectId: "platform-core" } as Record<string, string | undefined>,
-  pathname: "/ACME/projects/platform-core/issues",
+  params: { companyPrefix: "ACME", projectId: "platform-core", filter: "all" } as Record<string, string | undefined>,
+  pathname: "/ACME/projects/platform-core/issues/all",
   search: "",
   navigate: vi.fn(),
 }));
@@ -53,6 +53,15 @@ vi.mock("@/api/issues", () => ({
     listCompact: api.listCompactIssues,
     listLabels: api.listLabels,
   },
+}));
+vi.mock("@/api/access", () => ({
+  accessApi: {
+    listUserDirectory: vi.fn().mockResolvedValue({ users: [] }),
+  },
+}));
+vi.mock("@/hooks/useTaskCancellation", () => ({
+  TaskCancellationDismissedError: class extends Error {},
+  useTaskCancellation: () => vi.fn(),
 }));
 vi.mock("@/api/execution-workspaces", () => ({
   executionWorkspacesApi: {
@@ -136,6 +145,19 @@ vi.mock("@/lib/router", () => ({
   useParams: () => route.params,
   useNavigate: () => route.navigate,
   useLocation: () => ({ pathname: route.pathname, search: route.search, hash: "" }),
+  useSearchParams: () => {
+    const [, forceUpdate] = React.useState(0);
+    const params = new URLSearchParams(route.search);
+    const setParams = (
+      next: URLSearchParams | ((current: URLSearchParams) => URLSearchParams),
+    ) => {
+      const resolved = typeof next === "function" ? next(new URLSearchParams(route.search)) : next;
+      const serialized = resolved.toString();
+      route.search = serialized ? `?${serialized}` : "";
+      forceUpdate((n) => n + 1);
+    };
+    return [params, setParams] as const;
+  },
   Navigate: ({ to }: { to: string }) => <div data-navigate={to} />,
   Link: ({ children, to }: { children: ReactNode; to: string }) => <a href={to}>{children}</a>,
 }));
@@ -224,8 +246,8 @@ async function flush() {
 beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
-  route.params = { companyPrefix: "ACME", projectId: "platform-core" };
-  route.pathname = "/ACME/projects/platform-core/issues";
+  route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+  route.pathname = "/ACME/projects/platform-core/issues/all";
   route.search = "";
   const project = makeProject();
   api.getProject.mockResolvedValue(project);
@@ -233,7 +255,7 @@ beforeEach(() => {
   api.repositoryOptions.mockResolvedValue({ repositories: [], connectionCount: 1, failedConnectionCount: 0 });
   api.listAllIssues.mockResolvedValue([makeIssue(0), makeIssue(1), makeIssue(2)]);
   api.listIssues.mockResolvedValue([]);
-  api.listCompactIssues.mockResolvedValue([]);
+  api.listCompactIssues.mockResolvedValue([makeIssue(0), makeIssue(1), makeIssue(2)]);
   api.listLabels.mockResolvedValue([]);
   api.listExecutionWorkspaces.mockResolvedValue([]);
   api.listExecutionWorkspaceSummaries.mockResolvedValue([]);
@@ -278,7 +300,7 @@ describe("ProjectDetail board and repository query performance", () => {
         ([, filters]) => typeof (filters as { displayStatus?: string } | undefined)?.displayStatus === "string",
       );
 
-    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
     expect(displayStatusCalls()).toHaveLength(0);
 
     const boardButton = container.querySelector<HTMLButtonElement>('button[aria-label="Board view"]');
@@ -319,7 +341,7 @@ describe("ProjectDetail board and repository query performance", () => {
       JSON.stringify({ viewMode: "board" }),
     );
     let resolveIssues!: (issues: Issue[]) => void;
-    api.listAllIssues.mockImplementationOnce(
+    api.listCompactIssues.mockImplementationOnce(
       () => new Promise<Issue[]>((resolve) => {
         resolveIssues = resolve;
       }),
@@ -336,21 +358,25 @@ describe("ProjectDetail board and repository query performance", () => {
     });
     await flush();
 
-    // While listAll is still pending, no displayStatus burst should fire.
-    expect(api.listCompactIssues).not.toHaveBeenCalled();
+    // While listCompact is still pending, no displayStatus burst should fire.
+    const displayStatusCalls = () =>
+      api.listCompactIssues.mock.calls.filter(
+        ([, filters]) => typeof (filters as { displayStatus?: string } | undefined)?.displayStatus === "string",
+      );
+    expect(displayStatusCalls()).toHaveLength(0);
 
     await act(async () => {
       resolveIssues([makeIssue(0), makeIssue(1)]);
     });
     await flush();
 
-    expect(api.listCompactIssues).not.toHaveBeenCalled();
+    expect(displayStatusCalls()).toHaveLength(0);
     expect(container.querySelectorAll("[data-board-card]")).toHaveLength(2);
   });
 
   it("renders 500 loaded tasks on the unified board without firing per-column displayStatus queries", async () => {
     const fiveHundredIssues = Array.from({ length: 500 }, (_, i) => makeIssue(i));
-    api.listAllIssues.mockResolvedValueOnce(fiveHundredIssues);
+    api.listCompactIssues.mockResolvedValueOnce(fiveHundredIssues);
     localStorage.setItem(
       `paperclip:project-issues-view:${COMPANY_ID}`,
       JSON.stringify({ viewMode: "board" }),
@@ -400,7 +426,7 @@ describe("ProjectDetail board and repository query performance", () => {
     await flush();
 
     const searchCalls = api.listCompactIssues.mock.calls.filter(
-      ([, filters]) => (filters as { q?: string } | undefined)?.q === "acme1",
+      ([, filters]) => (filters as { q?: string } | undefined)?.q?.toLowerCase() === "acme1",
     );
     expect(searchCalls.length).toBeGreaterThan(0);
 
@@ -420,6 +446,7 @@ describe("ProjectDetail board and repository query performance", () => {
   });
 
   it("does not request project-repositories when viewing the Budget tab", async () => {
+    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
     route.pathname = "/ACME/projects/platform-core/budget";
 
     await act(async () => {

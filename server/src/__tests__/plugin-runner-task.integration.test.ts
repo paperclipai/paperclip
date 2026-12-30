@@ -647,4 +647,207 @@ databaseSuite("Core plugin Runner task lifecycle", () => {
     expect(create).not.toHaveBeenCalled();
   });
 
+  it("waits briefly when an in-flight pending_cleanup sweep settles the prior lease during same-run recovery", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID(), oldLeaseId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "In-flight cleanup settle", issuePrefix: `I${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Fixture", adapterType: "paperclip_runner" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "running" });
+    await db.insert(environments).values({ id: environmentId, name: `Inflight ${environmentId}`, driver: "plugin", status: "active", config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} } });
+    await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: "fixture-inflight-cleanup", version: "1.0.0", status: "ready", manifestJson: {
+      capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey: "tasks", supportsTasks: true }],
+    } as never });
+    const provider = `plugin:${pluginId}:tasks`;
+    await db.insert(environmentLeases).values({
+      id: oldLeaseId, companyId, environmentId, heartbeatRunId: runId, status: "pending_cleanup", cleanupStatus: "failed",
+      releasedAt: new Date(), provider, providerLeaseId: "old-task",
+      metadata: {
+        driver: "plugin", pluginId, pluginKey: pluginId, driverKey: "tasks", agentId,
+        runnerTaskLease: true, runnerTaskDispatched: true,
+        pendingCleanupInFlight: true, pendingCleanupAttemptId: randomUUID(), pendingCleanupLeaseExpiresAtMs: Date.now() + 60_000,
+      },
+    });
+    const receipt = remoteTerminationReceipt({ id: oldLeaseId, companyId, heartbeatRunId: runId, provider, providerLeaseId: "old-task" }, { providerLeaseId: "old-task", state: "stopped" });
+    const sweepTimer = setTimeout(() => {
+      void db.update(environmentLeases).set({
+        status: "failed", cleanupStatus: "success", releasedAt: new Date(),
+        metadata: {
+          driver: "plugin", pluginId, pluginKey: pluginId, driverKey: "tasks", agentId,
+          runnerTaskLease: true, runnerTaskDispatched: false,
+          pendingCleanupInFlight: false, pendingCleanupLeaseExpiresAtMs: 0,
+          remoteExecutionTermination: receipt,
+        },
+      }).where(eq(environmentLeases.id, oldLeaseId)).then(() => {});
+    }, 150);
+    try {
+      const workers = {
+        isRunning: () => true,
+        getWorker: () => ({ supportedMethods: ["environmentTask", "environmentReleaseLease", "environmentAcquireLease"] }),
+        call: async (_id: string, method: string) => {
+          if (method === "environmentAcquireLease") return { providerLeaseId: "new-task", metadata: {} };
+          throw new Error(`Unexpected method ${method}`);
+        },
+      } as unknown as PluginWorkerManager;
+      const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers });
+      const next = await environmentRunOrchestrator(db, { environmentRuntime: runtime }).acquireForRun({
+        companyId, selectedEnvironmentId: environmentId, localEnvironmentId: randomUUID(), adapterType: "paperclip_runner", agentId,
+        issueId: null, heartbeatRunId: runId, persistedExecutionWorkspace: null, executionWorkspaceSettings: null, recoverPluginTask: true,
+      });
+      expect(next.lease.id).not.toBe(oldLeaseId);
+      expect(next.lease.providerLeaseId).toBe("new-task");
+    } finally {
+      clearTimeout(sweepTimer);
+    }
+  });
+
+  it("settles a prior lease moved to pending_cleanup concurrently and proceeds when all leases are confirmed released even after a release error", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
+    const racedLeaseId = randomUUID(), pendingLeaseId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Concurrent pending cleanup", issuePrefix: `C${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Fixture", adapterType: "paperclip_runner" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "running" });
+    await db.insert(environments).values({ id: environmentId, name: `Concurrent ${environmentId}`, driver: "plugin", status: "active", config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} } });
+    await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: "fixture-concurrent-cleanup", version: "1.0.0", status: "ready", manifestJson: {
+      capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey: "tasks", supportsTasks: true }],
+    } as never });
+    const provider = `plugin:${pluginId}:tasks`;
+    await db.insert(environmentLeases).values([
+      {
+        id: racedLeaseId, companyId, environmentId, heartbeatRunId: runId, status: "active",
+        provider, providerLeaseId: "raced-task",
+        metadata: { driver: "plugin", pluginId, pluginKey: pluginId, driverKey: "tasks", agentId, runnerTaskLease: true, runnerTaskDispatched: true },
+      },
+      {
+        id: pendingLeaseId, companyId, environmentId, heartbeatRunId: runId, status: "pending_cleanup", cleanupStatus: "failed",
+        releasedAt: new Date(), provider, providerLeaseId: "pending-task",
+        metadata: { driver: "plugin", pluginId, pluginKey: pluginId, driverKey: "tasks", agentId, runnerTaskLease: true, runnerTaskDispatched: false },
+      },
+    ]);
+    const racedReceipt = remoteTerminationReceipt({ id: racedLeaseId, companyId, heartbeatRunId: runId, provider, providerLeaseId: "raced-task" }, { providerLeaseId: "raced-task", state: "stopped" });
+    const workers = {
+      isRunning: () => true,
+      getWorker: () => ({ supportedMethods: ["environmentTask", "environmentReleaseLease", "environmentAcquireLease"] }),
+      call: async (_id: string, method: string, params: any) => {
+        if (method === "environmentAcquireLease") return { providerLeaseId: "new-task", metadata: {} };
+        if (method === "environmentReleaseLease") {
+          return { providerLeaseId: params.providerLeaseId, state: "stopped" };
+        }
+        return { kind: "accepted", taskId: params.taskId };
+      },
+    } as unknown as PluginWorkerManager;
+    const baseRuntime = environmentRuntimeService(db, { pluginWorkerManager: workers });
+    // Simulate lease 1 already settling via another worker just as releaseRunLeases hits a transient error,
+    // while lease 2 is pending_cleanup and still needs settleRunPendingCleanup.
+    const wrappedRuntime = {
+      ...baseRuntime,
+      releaseRunLeases: async (heartbeatRunId: string, _status: any, onLeaseReleaseError?: (leaseId: string, error: unknown) => void) => {
+        await db.update(environmentLeases).set({
+          status: "released", releasedAt: new Date(), cleanupStatus: "success",
+          metadata: { driver: "plugin", pluginId, pluginKey: pluginId, driverKey: "tasks", agentId, runnerTaskLease: true, runnerTaskDispatched: false, remoteExecutionTermination: racedReceipt },
+        }).where(eq(environmentLeases.id, racedLeaseId));
+        onLeaseReleaseError?.(racedLeaseId, new Error("concurrent release race"));
+        return [];
+      },
+    };
+    const next = await environmentRunOrchestrator(db, { environmentRuntime: wrappedRuntime }).acquireForRun({
+      companyId, selectedEnvironmentId: environmentId, localEnvironmentId: randomUUID(), adapterType: "paperclip_runner", agentId,
+      issueId: null, heartbeatRunId: runId, persistedExecutionWorkspace: null, executionWorkspaceSettings: null, recoverPluginTask: true,
+    });
+    expect(next.lease.providerLeaseId).toBe("new-task");
+    const [settledPending] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, pendingLeaseId));
+    expect(settledPending).toMatchObject({ status: "released", cleanupStatus: "success" });
+  });
+
+  it("claims and settles a pending_cleanup lease once an in-flight cleanup fails and releases its claim", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID(), oldLeaseId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "In-flight fail then settle", issuePrefix: `F${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Fixture", adapterType: "paperclip_runner" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "running" });
+    await db.insert(environments).values({ id: environmentId, name: `InflightFail ${environmentId}`, driver: "plugin", status: "active", config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} } });
+    await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: "fixture-inflight-fail", version: "1.0.0", status: "ready", manifestJson: {
+      capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey: "tasks", supportsTasks: true }],
+    } as never });
+    const provider = `plugin:${pluginId}:tasks`;
+    await db.insert(environmentLeases).values({
+      id: oldLeaseId, companyId, environmentId, heartbeatRunId: runId, status: "pending_cleanup", cleanupStatus: "failed",
+      releasedAt: new Date(), provider, providerLeaseId: "old-task",
+      metadata: {
+        driver: "plugin", pluginId, pluginKey: pluginId, driverKey: "tasks", agentId,
+        runnerTaskLease: true, runnerTaskDispatched: false,
+        pendingCleanupInFlight: true, pendingCleanupAttemptId: randomUUID(), pendingCleanupLeaseExpiresAtMs: Date.now() + 60_000,
+      },
+    });
+    const sweepTimer = setTimeout(() => {
+      void db.update(environmentLeases).set({
+        metadata: {
+          driver: "plugin", pluginId, pluginKey: pluginId, driverKey: "tasks", agentId,
+          runnerTaskLease: true, runnerTaskDispatched: false,
+          pendingCleanupInFlight: false, pendingCleanupLeaseExpiresAtMs: 0,
+        },
+      }).where(eq(environmentLeases.id, oldLeaseId)).then(() => {});
+    }, 150);
+    try {
+      const workers = {
+        isRunning: () => true,
+        getWorker: () => ({ supportedMethods: ["environmentTask", "environmentReleaseLease", "environmentAcquireLease"] }),
+        call: async (_id: string, method: string, params: any) => {
+          if (method === "environmentReleaseLease") return { providerLeaseId: params.providerLeaseId, state: "stopped" };
+          if (method === "environmentAcquireLease") return { providerLeaseId: "new-task", metadata: {} };
+          throw new Error(`Unexpected method ${method}`);
+        },
+      } as unknown as PluginWorkerManager;
+      const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers });
+      const next = await environmentRunOrchestrator(db, { environmentRuntime: runtime }).acquireForRun({
+        companyId, selectedEnvironmentId: environmentId, localEnvironmentId: randomUUID(), adapterType: "paperclip_runner", agentId,
+        issueId: null, heartbeatRunId: runId, persistedExecutionWorkspace: null, executionWorkspaceSettings: null, recoverPluginTask: true,
+      });
+      expect(next.lease.providerLeaseId).toBe("new-task");
+      const [settled] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, oldLeaseId));
+      expect(settled).toMatchObject({ status: "released", cleanupStatus: "success" });
+    } finally {
+      clearTimeout(sweepTimer);
+    }
+  });
+
+  it("re-queries pending_cleanup leases after releaseRunLeases when an active lease moves to pending_cleanup concurrently", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID(), oldLeaseId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Active to pending race", issuePrefix: `A${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Fixture", adapterType: "paperclip_runner" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "running" });
+    await db.insert(environments).values({ id: environmentId, name: `ActiveToPending ${environmentId}`, driver: "plugin", status: "active", config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} } });
+    await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: "fixture-active-to-pending", version: "1.0.0", status: "ready", manifestJson: {
+      capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey: "tasks", supportsTasks: true }],
+    } as never });
+    const provider = `plugin:${pluginId}:tasks`;
+    await db.insert(environmentLeases).values({
+      id: oldLeaseId, companyId, environmentId, heartbeatRunId: runId, status: "active",
+      provider, providerLeaseId: "old-task",
+      metadata: { driver: "plugin", pluginId, pluginKey: pluginId, driverKey: "tasks", agentId, runnerTaskLease: true, runnerTaskDispatched: false },
+    });
+    const workers = {
+      isRunning: () => true,
+      getWorker: () => ({ supportedMethods: ["environmentTask", "environmentReleaseLease", "environmentAcquireLease"] }),
+      call: async (_id: string, method: string, params: any) => {
+        if (method === "environmentReleaseLease") return { providerLeaseId: params.providerLeaseId, state: "stopped" };
+        if (method === "environmentAcquireLease") return { providerLeaseId: "new-task", metadata: {} };
+        throw new Error(`Unexpected method ${method}`);
+      },
+    } as unknown as PluginWorkerManager;
+    const baseRuntime = environmentRuntimeService(db, { pluginWorkerManager: workers });
+    const wrappedRuntime = {
+      ...baseRuntime,
+      releaseRunLeases: async (heartbeatRunId: string, status: any, onError: any) => {
+        await db.update(environmentLeases).set({ status: "pending_cleanup", cleanupStatus: "failed", releasedAt: new Date() })
+          .where(eq(environmentLeases.id, oldLeaseId));
+        return baseRuntime.releaseRunLeases(heartbeatRunId, status, onError);
+      },
+    };
+    const next = await environmentRunOrchestrator(db, { environmentRuntime: wrappedRuntime }).acquireForRun({
+      companyId, selectedEnvironmentId: environmentId, localEnvironmentId: randomUUID(), adapterType: "paperclip_runner", agentId,
+      issueId: null, heartbeatRunId: runId, persistedExecutionWorkspace: null, executionWorkspaceSettings: null, recoverPluginTask: true,
+    });
+    expect(next.lease.providerLeaseId).toBe("new-task");
+    const [settled] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, oldLeaseId));
+    expect(settled).toMatchObject({ status: "released", cleanupStatus: "success" });
+  });
+
 });

@@ -93,7 +93,7 @@ vi.mock("@/lib/connectivity", async (importOriginal) => {
     }),
   };
 });
-vi.mock("@/hooks/useCloudInstance", () => ({ useCloudInstance: () => null }));
+vi.mock("@/hooks/useDeploymentHealth", () => ({ useDeploymentHealth: () => null }));
 vi.mock("@/hooks/useChatConnectorsEnabled", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/hooks/useChatConnectorsEnabled")>();
   return { ...actual, useChatConnectorsEnabled: () => ({ enabled: true }) };

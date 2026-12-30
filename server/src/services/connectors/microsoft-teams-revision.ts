@@ -12,6 +12,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
+import { buildConnectorRelevantProfileEntriesSql } from "../tool-access/profiles/summary-entries.js";
 import { textAsUuid } from "../../database-id-filter.js";
 import { memoizeMicrosoftTeamsPreparationRevision } from "./microsoft-teams-authority.js";
 
@@ -304,28 +305,9 @@ export async function microsoftTeamsAuthorizationRevision(
             metadataConnectionId: relevantProfiles.metadataConnectionId,
             metadataAgentId: relevantProfiles.metadataAgentId,
           })
-          .from(relevantProfiles),
-        db
-          .select({
-            id: toolProfileEntries.id,
-            profileId: toolProfileEntries.profileId,
-            selectorType: toolProfileEntries.selectorType,
-            effect: toolProfileEntries.effect,
-            applicationId: toolProfileEntries.applicationId,
-            connectionId: toolProfileEntries.connectionId,
-            catalogEntryId: toolProfileEntries.catalogEntryId,
-            toolName: toolProfileEntries.toolName,
-            riskLevel: toolProfileEntries.riskLevel,
-            conditions: toolProfileEntries.conditions,
-          })
-          .from(toolProfileEntries)
-          .where(
-            and(
-              eq(toolProfileEntries.companyId, companyId),
-              sql`(${toolProfileEntries.selectorType} <> 'connection' or ${toolProfileEntries.connectionId} is null or ${toolProfileEntries.connectionId} = ${connectionId})`,
-              sql`exists (select 1 from relevant_profiles where relevant_profiles.id = ${toolProfileEntries.profileId})`,
-            ),
-          ),
+          .from(relevantProfiles)
+          .getSQL(),
+        buildConnectorRelevantProfileEntriesSql(companyId, connectionId),
         db
           .select({
             id: boundBindings.id,
@@ -337,7 +319,8 @@ export async function microsoftTeamsAuthorizationRevision(
           .from(boundBindings)
           .where(
             sql`exists (select 1 from relevant_profiles where relevant_profiles.id = ${boundBindings.profileId})`,
-          ),
+          )
+          .getSQL(),
       ];
       const digests = queries.map(
         (query) => sql`(
@@ -346,7 +329,7 @@ export async function microsoftTeamsAuthorizationRevision(
             coalesce(bit_xor(hash_record_extended(revision_row, 1)), 0),
             coalesce(sum(hash_record_extended(revision_row, 2)), 0)
           )
-          from (${query.getSQL()}) as revision_row
+          from (${"getSQL" in query ? query.getSQL() : query}) as revision_row
         )`,
       );
       const [result] = await db

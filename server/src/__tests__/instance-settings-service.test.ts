@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { INSTANCE_FEATURE_CATALOG, instanceExperimentalSettingsSchema, type InstanceExperimentalSettings } from "@paperclipai/shared";
+import { INSTANCE_FEATURE_CATALOG, instanceExperimentalSettingsSchema, patchInstanceExperimentalSettingsSchema, type InstanceExperimentalSettings } from "@paperclipai/shared";
 import {
   applyExperimentalSettingsPatch,
   applyCloudCatalogDefaults,
@@ -10,6 +10,14 @@ import {
 import type { ManagedInstanceConfig } from "../services/managed-config.js";
 
 describe("instance settings service", () => {
+  it("keeps the three-column inbox opt-in independent from sidebar visibility", () => {
+    expect(normalizeExperimentalSettings({ enableGoalsSidebarLink: true }).enableThreeColumnDecisionInbox).toBe(false);
+    const enabled = applyExperimentalSettingsPatch({}, { enableThreeColumnDecisionInbox: true });
+    const saved = JSON.parse(JSON.stringify(enabled));
+    expect(applyExperimentalSettingsPatch(saved, { enableGoalsSidebarLink: false }).enableThreeColumnDecisionInbox).toBe(true);
+    expect(applyExperimentalSettingsPatch(saved, { enableThreeColumnDecisionInbox: false }).enableThreeColumnDecisionInbox).toBe(false);
+  });
+
   it("retains the legacy composer preference through saved and unrelated settings updates", () => {
     expect(normalizeExperimentalSettings({}).enableLegacyComposerSubmit).toBe(false);
     const enabled = applyExperimentalSettingsPatch({}, { enableLegacyComposerSubmit: true });
@@ -104,14 +112,31 @@ describe("instance settings service", () => {
     });
     expect(applyExperimentalSettingsPatch(enabled, { enableOpenAiDot: false }).enableOpenAiDot).toBe(false);
   });
+  it("keeps Claude Duet independent of existing agent settings", () => {
+    const legacy = { enableOpenAiDot: true, enableGrokBot: true };
+    expect(normalizeExperimentalSettings(legacy).enableClaudeDuet).toBe(false);
+    const enabled = applyExperimentalSettingsPatch(legacy, { enableClaudeDuet: true });
+    expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(enabled))).enableClaudeDuet).toBe(true);
+    expect(applyExperimentalSettingsPatch(enabled, { enableClaudeDuet: false })).toMatchObject({ ...legacy, enableClaudeDuet: false });
+  });
   it("keeps chat connectors opt-in across legacy storage and patches without disabling Apps", () => {
-    for (const stored of [undefined, {}, { enableApps: true }, { enableConferenceRoomChat: true }]) {
+    for (const stored of [undefined, {}, { enableApps: true }]) {
       expect(normalizeExperimentalSettings(stored).enableChatConnectors).toBe(false);
     }
     const enabled = applyExperimentalSettingsPatch({}, { enableChatConnectors: true });
     expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(enabled))).enableChatConnectors).toBe(true);
     const disabled = applyExperimentalSettingsPatch(enabled, { enableChatConnectors: false });
     expect(disabled).toMatchObject({ enableApps: true, enableChatConnectors: false });
+  });
+  it("preserves Telegram access for legacy enableChatConnectors installs while honoring explicit enableTelegramBot choices", () => {
+    expect(normalizeExperimentalSettings({}).enableTelegramBot).toBe(false);
+    expect(normalizeExperimentalSettings({ enableChatConnectors: true }).enableTelegramBot).toBe(true);
+    expect(
+      normalizeExperimentalSettings({ enableChatConnectors: true, enableTelegramBot: false }).enableTelegramBot,
+    ).toBe(false);
+    expect(
+      normalizeExperimentalSettings({ enableChatConnectors: false, enableTelegramBot: true }).enableTelegramBot,
+    ).toBe(true);
   });
   it("always enables Paperclip Runner and ignores stored or patched off values", () => {
     for (const stored of [undefined, null, {}, { enableNativeRunner: false }, { enableNativeRunner: "invalid" }]) {
@@ -164,28 +189,32 @@ describe("instance settings service", () => {
       enableOpenAiDot: false,
       enableMuse: false,
       enableGrokBot: false,
-      enableCombinedInboxTasks: false,
+      enableClaudeDuet: false,
+      enableCombinedInboxTasks: true,
       enableArtifactsV1: true,
       enableChatConnectors: false,
       enableMicrosoftTeamsBot: false,
+      enableTelegramBot: false,
       enablePaperclipNotebook: false,
       enableGoogleWorkspaceConnector: false,
       enableGoogleWorkspaceSelfManagedConnector: true,
       enableAwsConnector: true,
       enableAzureFoundry: false,
-      enableConferenceRoomChat: false,
+      enableAwsAgentcore: false,
+      enableByocStorage: false,
       enableClassicTaskInterface: false,
       enableLegacyComposerSubmit: false,
       enableExternalObjects: true,
       enableCloudTrialInference: false,
       enableIssuePlanDecompositions: true,
       enableExperimentalFileViewer: true,
-      enableDottasRightTask: false,
+      enableDottasRightTask: true,
       enableBuiltInAgents: true,
       enableBetaSkills: false,
       enableStatusCards: false,
       enableResponsibilities: false,
-      enableRecords: false,
+      enableRecords: true,
+      enableThreeColumnDecisionInbox: false,
       enableFastResponses: true,
       enableDecisionPrioritization: false,
       enableGoalsSidebarLink: true,
@@ -233,14 +262,6 @@ describe("instance settings service", () => {
     ).toBe(true);
   });
 
-  it("defaults enableDottasRightTask to false and preserves explicit opt-in", () => {
-    expect(normalizeExperimentalSettings(undefined).enableDottasRightTask).toBe(false);
-    expect(normalizeExperimentalSettings({}).enableDottasRightTask).toBe(false);
-    expect(
-      normalizeExperimentalSettings({ enableDottasRightTask: true }).enableDottasRightTask,
-    ).toBe(true);
-  });
-
   it("strips the removed enableFirstTaskPlanProposal key from stored settings", () => {
     const normalized = normalizeExperimentalSettings({
       enableFirstTaskPlanProposal: true,
@@ -250,27 +271,48 @@ describe("instance settings service", () => {
     expect(normalized.enablePaperclipDeveloperMode).toBe(true);
   });
 
-  it("defaults enableConferenceRoomChat to false for empty and legacy stored settings", () => {
-    expect(normalizeExperimentalSettings(undefined).enableConferenceRoomChat).toBe(false);
-    expect(normalizeExperimentalSettings({}).enableConferenceRoomChat).toBe(false);
-    // Rows persisted before the flag existed (PAP-137) must normalize to off.
-    expect(
-      normalizeExperimentalSettings({ enableStreamlinedLeftNavigation: true }).enableConferenceRoomChat,
-    ).toBe(false);
+  it("ignores the retired Conference Room setting in stored rows and patches", () => {
+    const stored = normalizeExperimentalSettings({ enableConferenceRoomChat: true, enableAzureFoundry: true });
+    expect(stored).not.toHaveProperty("enableConferenceRoomChat");
+    expect(stored.enableAzureFoundry).toBe(true);
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableConferenceRoomChat: true })).toEqual({});
   });
 
-  it("defaults enableClassicTaskInterface to false for empty and legacy stored settings", () => {
+  it("defaults enableCombinedInboxTasks to true for empty and legacy stored settings and respects explicit opt-out", () => {
+    expect(normalizeExperimentalSettings(undefined).enableCombinedInboxTasks).toBe(true);
+    expect(normalizeExperimentalSettings({}).enableCombinedInboxTasks).toBe(true);
+    expect(normalizeExperimentalSettings({ enableGoalsSidebarLink: true }).enableCombinedInboxTasks).toBe(true);
+    expect(normalizeExperimentalSettings({ enableCombinedInboxTasks: "invalid" }).enableCombinedInboxTasks).toBe(true);
+    expect(normalizeExperimentalSettings({ enableCombinedInboxTasks: false }).enableCombinedInboxTasks).toBe(false);
+    expect(
+      normalizeExperimentalSettings({
+        enableCombinedInboxTasks: false,
+        enableGoalsSidebarLink: "invalid",
+      }).enableCombinedInboxTasks,
+    ).toBe(false);
+    expect(
+      applyExperimentalSettingsPatch(
+        { enableCombinedInboxTasks: false, enableGoalsSidebarLink: "invalid" },
+        { enableRecords: true },
+      ).enableCombinedInboxTasks,
+    ).toBe(false);
+    const optedOut = applyExperimentalSettingsPatch({}, { enableCombinedInboxTasks: false });
+    expect(optedOut.enableCombinedInboxTasks).toBe(false);
+    expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(optedOut))).enableCombinedInboxTasks).toBe(false);
+  });
+
+  it("forces retired enableClassicTaskInterface key to false for empty, legacy, and patched settings", () => {
     expect(normalizeExperimentalSettings(undefined).enableClassicTaskInterface).toBe(false);
     expect(normalizeExperimentalSettings({}).enableClassicTaskInterface).toBe(false);
-    // The retired enableTaskChatRedesign key must not bleed into the new flag:
-    // an install that had the chat redesign ON opted into chat-style, which is
-    // now the default — not into the classic view.
     expect(
       normalizeExperimentalSettings({ enableTaskChatRedesign: true }).enableClassicTaskInterface,
     ).toBe(false);
     expect(
       normalizeExperimentalSettings({ enableClassicTaskInterface: true }).enableClassicTaskInterface,
-    ).toBe(true);
+    ).toBe(false);
+    expect(
+      applyExperimentalSettingsPatch({}, { enableClassicTaskInterface: true }).enableClassicTaskInterface,
+    ).toBe(false);
   });
 
   it("defaults enableSimplifiedEnglishInteractions to false for empty and legacy stored settings", () => {
@@ -312,7 +354,7 @@ describe("instance settings service", () => {
   });
 
   it("keeps promoted features on across stored and managed values", () => {
-    for (const key of ["enableExternalObjects", "enableFastResponses", "enableInteractiveDecisionViews"] as const) {
+    for (const key of ["enableExternalObjects", "enableFastResponses", "enableInteractiveDecisionViews", "enableDottasRightTask"] as const) {
       expect(instanceExperimentalSettingsSchema.parse({})[key]).toBe(true);
       expect(INSTANCE_FEATURE_CATALOG[key]).toMatchObject({ cloudDefault: true, selfHostedDefault: true });
       expect(normalizeExperimentalSettings({ [key]: false })[key]).toBe(true);
@@ -342,25 +384,6 @@ describe("instance settings service", () => {
     ).toBe(true);
   });
 
-  it("round-trips an enableConferenceRoomChat patch through the update merge", () => {
-    // updateExperimental merges `{ ...normalize(current), ...patch }` and
-    // re-normalizes; emulate that to prove the flag survives the roundtrip
-    // without disturbing other settings.
-    const current = normalizeExperimentalSettings({});
-    const enabled = normalizeExperimentalSettings({ ...current, enableConferenceRoomChat: true });
-    expect(enabled.enableConferenceRoomChat).toBe(true);
-    expect(enabled.enableStreamlinedLeftNavigation).toBe(true);
-
-    const disabled = normalizeExperimentalSettings({ ...enabled, enableConferenceRoomChat: false });
-    expect(disabled).toEqual(current);
-  });
-
-  it("rejects non-boolean enableConferenceRoomChat values back to the default", () => {
-    expect(
-      normalizeExperimentalSettings({ enableConferenceRoomChat: "yes" }).enableConferenceRoomChat,
-    ).toBe(false);
-  });
-
   it("defaults enableBuiltInAgents to false for empty and legacy stored settings", () => {
     expect(normalizeExperimentalSettings(undefined).enableBuiltInAgents).toBe(false);
     expect(normalizeExperimentalSettings({}).enableBuiltInAgents).toBe(false);
@@ -373,18 +396,18 @@ describe("instance settings service", () => {
     expect(normalizeExperimentalSettings({ enableBetaSkills: true }).enableBetaSkills).toBe(true);
   });
 
-  it("defaults enableRecords to false and round-trips experimental patches", () => {
-    expect(normalizeExperimentalSettings(undefined).enableRecords).toBe(false);
-    expect(normalizeExperimentalSettings({}).enableRecords).toBe(false);
+  it("always enables enableRecords and ignores historical off values or patches", () => {
+    expect(normalizeExperimentalSettings(undefined).enableRecords).toBe(true);
+    expect(normalizeExperimentalSettings({}).enableRecords).toBe(true);
+    expect(normalizeExperimentalSettings({ enableRecords: false }).enableRecords).toBe(true);
     expect(INSTANCE_FEATURE_CATALOG.enableRecords).toMatchObject({
-      title: "Record Databases",
+      title: "Record Databases (compatibility)",
       tier: "managed",
-      cloudDefault: false,
-      selfHostedDefault: false,
+      cloudDefault: true,
+      selfHostedDefault: true,
     });
-    const enabled = applyExperimentalSettingsPatch({}, { enableRecords: true });
-    expect(enabled.enableRecords).toBe(true);
-    expect(applyExperimentalSettingsPatch(enabled, { enableRecords: false }).enableRecords).toBe(false);
+    const patchedOff = applyExperimentalSettingsPatch({}, { enableRecords: false });
+    expect(patchedOff.enableRecords).toBe(true);
   });
 
   it("sets worktree run execution activation fields on a false to true transition", () => {
