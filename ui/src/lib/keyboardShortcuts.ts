@@ -64,34 +64,21 @@ export const MAX_SIDEBAR_SHORTCUTS = 9;
 export type ShortcutModifier = "Meta" | "Control";
 
 const MAC_SIDEBAR_MODIFIERS: readonly ShortcutModifier[] = ["Meta"];
-const TOUCH_BROWSER_SIDEBAR_MODIFIERS: readonly ShortcutModifier[] = ["Control", "Meta"];
-const TOUCH_APP_SIDEBAR_MODIFIERS: readonly ShortcutModifier[] = ["Meta", "Control"];
+const IPAD_BROWSER_SIDEBAR_MODIFIERS: readonly ShortcutModifier[] = ["Control", "Meta"];
+const IPAD_HOME_SCREEN_SIDEBAR_MODIFIERS: readonly ShortcutModifier[] = ["Meta", "Control"];
 const NO_SIDEBAR_MODIFIERS: readonly ShortcutModifier[] = [];
 
-/**
- * Modifiers that open sidebar items with a number, the one to show first.
- * Command only on a Mac. Safari on iPadOS switches tabs with Cmd+number and
- * never sends the number to the page, so iPads also get Ctrl+number. Empty on
- * Windows and Linux, where Ctrl+number and Alt+number switch browser tabs.
- */
 export function sidebarShortcutModifiers(): readonly ShortcutModifier[] {
   if (!isMacPlatform()) return NO_SIDEBAR_MODIFIERS;
-  // iPadOS Safari reports a Mac platform, but no Mac has a touch screen.
-  const touch = typeof navigator !== "undefined" && navigator.maxTouchPoints > 1;
-  if (!touch) return MAC_SIDEBAR_MODIFIERS;
-  return isChromelessDisplayMode() ? TOUCH_APP_SIDEBAR_MODIFIERS : TOUCH_BROWSER_SIDEBAR_MODIFIERS;
+  const isIPad = typeof navigator !== "undefined" && navigator.maxTouchPoints > 1;
+  if (!isIPad) return MAC_SIDEBAR_MODIFIERS;
+  return isChromelessDisplayMode() ? IPAD_HOME_SCREEN_SIDEBAR_MODIFIERS : IPAD_BROWSER_SIDEBAR_MODIFIERS;
 }
 
-/** The symbol for the modifier to press with a sidebar number. */
 export function sidebarShortcutSymbol(): string {
   return sidebarShortcutModifiers()[0] === "Control" ? "⌃" : "⌘";
 }
 
-/**
- * Zero-based position for a modifier plus 1 … 9, or null when the event is
- * another key. `code` covers layouts such as AZERTY, where the unshifted
- * number row types punctuation.
- */
 export function resolveSidebarShortcutIndex(
   event: Pick<KeyboardEvent, "key" | "code" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">,
   modifiers: readonly ShortcutModifier[],

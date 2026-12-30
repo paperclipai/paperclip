@@ -1489,7 +1489,6 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
     Object.defineProperty(navigator, "platform", { value, configurable: true });
   }
 
-  /** iPadOS Safari reports the platform of a Mac. */
   function setIPad({ homeScreenApp = false } = {}) {
     Object.defineProperty(navigator, "maxTouchPoints", { value: 5, configurable: true });
     Object.defineProperty(navigator, "standalone", { value: homeScreenApp, configurable: true });
@@ -1818,7 +1817,6 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
     expect(pathname).toBe("/PAP/chats/agent-mayer");
     expect(pressNumber(1, { ...control, metaKey: true }).defaultPrevented).toBe(false);
     expect(pressNumber(1, { ...control, altKey: true }).defaultPrevented).toBe(false);
-    // An iPad app that does pass Cmd+number on still opens the agent.
     expect(pressNumber(1).defaultPrevented).toBe(true);
     expect(pathname).toBe("/PAP/chats/agent-codie");
   });
@@ -1856,6 +1854,19 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
     expect(hints()).toEqual(shown);
     key("keyup", { key: "Meta" });
     expect(hints()).toEqual([]);
+  });
+
+  it.each([
+    ["Ctrl", { metaKey: false, ctrlKey: true }],
+    ["Cmd", {}],
+  ])("leaves %s+number to an input method that is composing text", (_name, modifier) => {
+    setIPad();
+    mount(["agent-codie"]);
+    const textarea = container.querySelector("textarea")!;
+    expect(pressNumber(1, { ...modifier, isComposing: true }, textarea).defaultPrevented).toBe(false);
+    expect(pathname).toBe("/PAP/issues");
+    expect(pressNumber(1, modifier, textarea).defaultPrevented).toBe(true);
+    expect(pathname).toBe("/PAP/chats/agent-codie");
   });
 
   it("leaves Ctrl+number alone on a Mac", () => {

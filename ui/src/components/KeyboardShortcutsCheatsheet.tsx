@@ -16,7 +16,6 @@ interface ShortcutSection {
   shortcuts: ShortcutEntry[];
 }
 
-/** The number shortcut needs a Mac or iPad and the coordinator sidebar; the classic sidebar has no pinned items. */
 function hasSidebarNumberShortcuts(coordinatorWorkspace: boolean) {
   return coordinatorWorkspace && sidebarShortcutModifiers().length > 0;
 }

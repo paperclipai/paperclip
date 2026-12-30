@@ -159,7 +159,6 @@ interface CommandKeyHeldOptions {
   keepsHold?: (event: KeyboardEvent) => boolean;
   /** Ignores the modifier while this returns true. */
   isBlocked?: () => boolean;
-  /** Keys that count as the modifier. Defaults to Cmd on macOS and Ctrl elsewhere. */
   modifiers?: readonly ShortcutModifier[];
 }
 
@@ -169,7 +168,7 @@ const OTHER_MODIFIERS: readonly ShortcutModifier[] = ["Control"];
 /**
  * Tracks whether the primary command modifier (Cmd on macOS, Ctrl elsewhere)
  * is currently held down so shortcut badges can be revealed on demand.
- * Pass stable callbacks and modifiers; a new one restarts the listeners.
+ * Pass stable callbacks; a new function restarts the listeners.
  */
 export function useCommandKeyHeld(
   enabled: boolean,
@@ -218,8 +217,8 @@ export function useCommandKeyHeld(
 
     const handleKeyUp = (event: KeyboardEvent) => {
       if (!modKeys.includes(event.key)) return;
-      // Moving from one accepted modifier to the other keeps the hold.
-      if (!isDown(event, event.key === "Meta" ? "Control" : "Meta")) clear();
+      const otherModifier = event.key === "Meta" ? "Control" : "Meta";
+      if (!isDown(event, otherModifier)) clear();
     };
 
     const handleVisibilityChange = () => {
@@ -227,7 +226,6 @@ export function useCommandKeyHeld(
     };
 
     // The OS can swallow the release, for example when it opens its own overlay.
-    // A tap on an iPad moves no pointer, so presses count too.
     const handlePointer = (event: PointerEvent) => {
       if (holding && !isDown(event, "Meta") && !isDown(event, "Control")) clear();
     };

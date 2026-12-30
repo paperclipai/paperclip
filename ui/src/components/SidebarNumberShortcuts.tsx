@@ -11,11 +11,6 @@ const HintsVisibleContext = createContext(false);
 type SidebarPick = { key: string; count: number };
 const PickContext = createContext<SidebarPick | null>(null);
 
-/**
- * Gives the first nine `keys` Cmd+1 … Cmd+9 (Ctrl in an iPad browser), in
- * order. Holding the modifier re-renders only the hints, not the sidebar
- * around them.
- */
 export function SidebarNumberShortcuts({ keys, children }: { keys: readonly string[]; children: ReactNode }) {
   const [pick, setPick] = useState<SidebarPick | null>(null);
   useEffect(() => {
@@ -66,7 +61,6 @@ export function useSidebarShortcutPick(key: string): number {
   return pick?.key === key ? pick.count : 0;
 }
 
-/** Marks the link that the number shortcut clicks. */
 export function sidebarShortcutLinkProps(number: number | null) {
   if (number === null) return {};
   return {
@@ -75,7 +69,6 @@ export function sidebarShortcutLinkProps(number: number | null) {
   };
 }
 
-/** The small shortcut box (⌘1, or ⌃1 in an iPad browser), shown only while the modifier is held. */
 export function SidebarShortcutHint({ number, className }: { number: number | null; className?: string }) {
   const visible = useContext(HintsVisibleContext);
   if (!visible || number === null) return null;
