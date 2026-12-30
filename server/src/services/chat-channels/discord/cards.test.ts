@@ -112,8 +112,6 @@ function makeInteraction(
 describe("discord/cards", () => {
   it("renders Q02 short single-choice buttons on 1 ActionRow and strips duplicate title", () => {
     const payload: SafeChatPublicationPayload = {
-      classification: "external",
-      source: "issue_interaction",
       text: "Choose deployment target",
       interactionId: "11111111-1111-4111-8111-111111111111",
       card: {
@@ -160,8 +158,6 @@ describe("discord/cards", () => {
       description: `Cluster ${index + 1}`,
     }));
     const payload: SafeChatPublicationPayload = {
-      classification: "external",
-      source: "issue_interaction",
       text: "Choose region",
       interactionId,
       card: {
@@ -214,8 +210,6 @@ describe("discord/cards", () => {
     const interactionId = "11111111-1111-4111-8111-111111111111";
     const submitId = "pcq:submit0000000000000000";
     const payload: SafeChatPublicationPayload = {
-      classification: "external",
-      source: "issue_interaction",
       text: "Release checklist",
       interactionId,
       card: {
@@ -278,8 +272,6 @@ describe("discord/cards", () => {
 
   it("renders Q11 connection request with passive style-5 link button and Not now callback button", () => {
     const payload: SafeChatPublicationPayload = {
-      classification: "external",
-      source: "issue_interaction",
       text: "Connect Notion",
       interactionId: "11111111-1111-4111-8111-111111111111",
       card: {
@@ -319,8 +311,6 @@ describe("discord/cards", () => {
   it("enforces code-point-safe label and option limits without splitting surrogate pairs", () => {
     const emojiLabel = "🚀".repeat(120);
     const payload: SafeChatPublicationPayload = {
-      classification: "external",
-      source: "issue_interaction",
       text: "Emoji test",
       interactionId: "11111111-1111-4111-8111-111111111111",
       card: {
@@ -399,8 +389,6 @@ describe("discord/cards", () => {
     ]);
 
     const rendered = discordPublicationCard({
-      classification: "external",
-      source: "issue_interaction",
       text: plan.body,
       interactionId: interaction.id,
       card: {
@@ -488,8 +476,6 @@ describe("discord/cards", () => {
       selected: index === 0,
     }));
     const payload: SafeChatPublicationPayload = {
-      classification: "external",
-      source: "issue_interaction",
       text: "Multi",
       interactionId: "11111111-1111-4111-8111-111111111111",
       card: {
