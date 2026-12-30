@@ -514,9 +514,9 @@ export function hasImageFilesColumn(
 export function resolveInitialRecordViewSettings(options: {
   layout: RecordView["layout"];
   columns: readonly Pick<RecordColumnRow, "kind" | "config" | "archivedAt">[];
-  settings?: RecordView["settings"];
-}): NonNullable<RecordView["settings"]> {
-  const base = options.settings ? { ...options.settings } : {};
+  settings?: RecordView["settings"] | Record<string, unknown> | null;
+}): Record<string, unknown> {
+  const base: Record<string, unknown> = options.settings ? { ...options.settings } : {};
   if (
     options.layout === "board" &&
     base.cardPreview === undefined &&

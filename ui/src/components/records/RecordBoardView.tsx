@@ -461,8 +461,11 @@ export function RecordBoardView({
   }, [allColumns, columns, visibleColumns]);
 
   const defaultCardPreview = useMemo(
-    () => resolveDefaultBoardCardPreview({ columns: previewColumns, records }),
-    [previewColumns, records],
+    () =>
+      viewSettings?.cardPreview !== undefined
+        ? viewSettings.cardPreview
+        : resolveDefaultBoardCardPreview({ columns: previewColumns, records }),
+    [previewColumns, records, viewSettings?.cardPreview],
   );
 
   const settings = useMemo(

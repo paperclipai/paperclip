@@ -482,7 +482,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     () =>
       normalizeRecordViewSettings(rawViewSettings, {
         defaultCardPreview:
-          currentLayout === "board"
+          currentLayout === "board" && rawViewSettings.cardPreview === undefined
             ? resolveDefaultBoardCardPreview({
                 columns: activeColumns,
                 records: combinedRecords,

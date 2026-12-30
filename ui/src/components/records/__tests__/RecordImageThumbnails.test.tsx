@@ -432,6 +432,151 @@ describe("Records image thumbnail sizing", () => {
     expect(container.textContent).not.toContain("contract.pdf");
   });
 
+  it("bounds attachment reads linearly on a large board with general files columns and skips rescanning on unchanged rerenders", async () => {
+    const RECORD_COUNT = 300;
+    const generalFilesColA: RecordColumn = {
+      ...FILES_COLUMN,
+      id: "col-files-a",
+      key: "files_a",
+      name: "Files A",
+      config: { multiple: true },
+    };
+    const generalFilesColB: RecordColumn = {
+      ...FILES_COLUMN,
+      id: "col-files-b",
+      key: "files_b",
+      name: "Files B",
+      config: { multiple: true },
+    };
+    const docAttA: RecordHydratedAttachment = {
+      id: "att-doc-a",
+      assetId: "asset-doc-a",
+      columnId: generalFilesColA.id,
+      filename: "spec.pdf",
+      contentType: "application/pdf",
+      byteSize: 42_000,
+      mediaKind: "document",
+      contentPath: "/api/assets/asset-doc-a/content",
+      createdAt: "2026-12-16T00:00:00.000Z",
+    };
+    const docAttB: RecordHydratedAttachment = {
+      id: "att-doc-b",
+      assetId: "asset-doc-b",
+      columnId: generalFilesColB.id,
+      filename: "notes.pdf",
+      contentType: "application/pdf",
+      byteSize: 28_000,
+      mediaKind: "document",
+      contentPath: "/api/assets/asset-doc-b/content",
+      createdAt: "2026-12-16T00:00:00.000Z",
+    };
+
+    // Strict linear budget: at most 1 read per (record x general files column) for the full no-image scan.
+    const MAX_ATTACHMENT_READS = RECORD_COUNT * 2;
+    let attachmentReads = 0;
+
+    const buildMeteredRecords = (): CompanyRecord[] =>
+      Array.from({ length: RECORD_COUNT }, (_, idx) => {
+        const backingAttachments: Record<string, RecordHydratedAttachment[]> = {
+          [generalFilesColA.id]: [docAttA],
+          [generalFilesColB.id]: [docAttB],
+        };
+        const record: CompanyRecord = {
+          ...buildRecord([]),
+          id: `rec-${idx}`,
+          recordKey: `record-${idx}`,
+          title: `Record ${idx}`,
+          properties: { status: "open" },
+          rawValues: { "col-status": "open" },
+          position: idx,
+        };
+        Object.defineProperty(record, "attachmentsByColumnId", {
+          enumerable: true,
+          configurable: true,
+          get() {
+            attachmentReads += 1;
+            if (attachmentReads > MAX_ATTACHMENT_READS) {
+              throw new Error(
+                `Attachment read budget exceeded: ${attachmentReads} > ${MAX_ATTACHMENT_READS}`,
+              );
+            }
+            return backingAttachments;
+          },
+        });
+        return record;
+      });
+
+    const records = buildMeteredRecords();
+    const visibleCols: RecordColumn[] = [];
+    const allCols: RecordColumn[] = [generalFilesColA, generalFilesColB, STATUS_COLUMN];
+    const emptySettings = {};
+    const onOpenRecord = vi.fn();
+    const onMoveRecord = vi.fn();
+
+    // 1. Full scan with no images: reads each (record, general files column) once and resolves cardPreview: "none"
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <RecordBoardView
+            records={records}
+            columns={visibleCols}
+            allColumns={allCols}
+            groupByColumn={STATUS_COLUMN}
+            viewSettings={emptySettings}
+            loadingMore={false}
+            onOpenRecord={onOpenRecord}
+            onMoveRecord={onMoveRecord}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    expect(attachmentReads).toBe(RECORD_COUNT * 2);
+    expect(container.querySelectorAll("img")).toHaveLength(0);
+
+    // 2. Rerendering with unchanged records/columns/viewSettings must hit useMemo and perform 0 additional reads
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <RecordBoardView
+            records={records}
+            columns={visibleCols}
+            allColumns={allCols}
+            groupByColumn={STATUS_COLUMN}
+            viewSettings={emptySettings}
+            loadingMore={true}
+            onOpenRecord={onOpenRecord}
+            onMoveRecord={onMoveRecord}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    expect(attachmentReads).toBe(RECORD_COUNT * 2);
+
+    // 3. Explicit cardPreview skips the default-preview scan entirely (0 attachment reads)
+    attachmentReads = 0;
+    const explicitNoneSettings = { cardPreview: "none" as const };
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <RecordBoardView
+            records={records}
+            columns={visibleCols}
+            allColumns={allCols}
+            groupByColumn={STATUS_COLUMN}
+            viewSettings={explicitNoneSettings}
+            loadingMore={true}
+            onOpenRecord={onOpenRecord}
+            onMoveRecord={onMoveRecord}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    expect(attachmentReads).toBe(0);
+  });
+
   it("uses ?size=512 for RecordDocumentSection inline & markdown images while keeping downloads and lightbox full-res", async () => {
     const embeddedAtt: RecordHydratedAttachment = {
       ...LOCAL_IMG_1,
