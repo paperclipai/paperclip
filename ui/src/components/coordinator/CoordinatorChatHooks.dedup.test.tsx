@@ -3,11 +3,12 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ConversationTaskHandoff } from "@paperclipai/shared";
 import { detachInflightGets } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 import { useCoordinatorChatDecisionReceipts } from "./CoordinatorChatDecisionReceipts";
 import { useCoordinatorChatPendingQuestions } from "./CoordinatorChatPendingQuestions";
-import { useCoordinatorChatTaskHandoffs } from "./CoordinatorChatTaskHandoffs";
+import { splitChatTasks, useCoordinatorChatTaskHandoffs } from "./CoordinatorChatTaskHandoffs";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -108,6 +109,16 @@ describe("CoordinatorChat hooks deduplication and viewer isolation", () => {
     }
     await act(async () => root.render(<QueryClientProvider client={client}><Lists /></QueryClientProvider>));
     await vi.waitFor(() => expect(container.textContent).toBe("started,asked | started"));
+  });
+
+  it("sorts hundreds of tasks from several pages in one pass", () => {
+    const items = Array.from({ length: 600 }, (_, index) => ({ id: `task-${index}`, origin: (["created", "followed", "asked"] as const)[index % 3] }) as ConversationTaskHandoff);
+    const pages = [0, 1, 2, 3, 4, 5].map((page) => ({ items: items.slice(page * 100, (page + 1) * 100), nextCursor: null }));
+    pages[0]!.items.push(items[599]!);
+    let visits = 0;
+    const { tasks, handoffs } = splitChatTasks(pages, () => { visits += 1; });
+    expect([tasks.length, handoffs.length, visits]).toEqual([600, 400, 601]);
+    expect(handoffs.some((task) => task.origin === "asked")).toBe(false);
   });
 
   it("detaches in-flight URL fetches when the viewer changes so a new account never joins an older account's request", async () => {

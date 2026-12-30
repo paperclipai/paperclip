@@ -28,15 +28,16 @@ export function taskAsksPersonCondition(companyId: string, userId: string) {
       and ${pendingRequestCondition(userId)})`;
 }
 
-/** The task waits for this person, or has asked them something since a point in time, answered or not. */
+/** The task has an unanswered request for this person, however old, or has asked them something since a point in time. */
 export function taskAskedPersonCondition(companyId: string, userId: string, since: Date | null = null) {
   const after = since?.toISOString() ?? "-infinity";
   return sql<boolean>`exists (select 1 from ${issueThreadInteractions}
     where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${issues.id}
-      and (${pendingRequestCondition(userId)} or (${personRequestKindCondition()}
-        and ${issueThreadInteractions.addresseeAgentId} is null
-        and (${issueThreadInteractions.addresseeUserId} is null or ${issueThreadInteractions.addresseeUserId} = ${userId})
-        and greatest(${issueThreadInteractions.createdAt}, ${issueThreadInteractions.resolvedAt}) >= ${after}::timestamptz)))`;
+      and ${personRequestKindCondition()}
+      and ${issueThreadInteractions.addresseeAgentId} is null
+      and (${issueThreadInteractions.addresseeUserId} is null or ${issueThreadInteractions.addresseeUserId} = ${userId})
+      and (${issueThreadInteractions.status} = 'pending'
+        or greatest(${issueThreadInteractions.createdAt}, ${issueThreadInteractions.resolvedAt}) >= ${after}::timestamptz))`;
 }
 
 type FactRow = {

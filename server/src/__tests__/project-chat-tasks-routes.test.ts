@@ -494,8 +494,10 @@ const support = await getEmbeddedPostgresTestSupport();
 
         it("keeps a task in the list after its question is answered, withdrawn or passed over in a comment", async () => {
           const quiet = await makeTask("PCT-80");
+          const beforeTheChat = new Date(at(0).getTime() - 60_000);
           const [answered, withdrawn, passedOver, finished] = await Promise.all(["PCT-81", "PCT-82", "PCT-83", "PCT-84"].map((name) => makeTask(name)));
-          const asked = await Promise.all([answered!, withdrawn!, passedOver!, finished!].map((id) => ask(id)));
+          const asked = await Promise.all([answered!, withdrawn!, passedOver!, finished!].map((id) =>
+            ask(id, id === passedOver ? { createdAt: beforeTheChat } : {})));
           await db.update(issues).set({ status: "done" }).where(eq(issues.id, finished!));
           expect(await groups()).toEqual({ "PCT-81": "waiting_on_you", "PCT-82": "waiting_on_you", "PCT-83": "waiting_on_you", "PCT-84": "waiting_on_you" });
           const resolved = { resolvedAt: new Date(), resolvedByUserId: dana };
