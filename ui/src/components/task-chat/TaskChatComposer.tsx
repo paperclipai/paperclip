@@ -1279,7 +1279,6 @@ export function TaskChatComposer({
     !pendingTakeover &&
     !(takeover && !takeoverVisible) &&
     !(disabled && disabledReason) &&
-    // The single-line bar clips the live preview and has no room for the error row.
     !dictation.listening &&
     !dictation.error,
   );
@@ -1320,17 +1319,12 @@ export function TaskChatComposer({
   }, [compactExpanded, canBeCompact]);
 
   const editorReadOnly = disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly));
-  // A pause replaces the whole composer (see the early return below), including the stop control.
   const pauseHidesComposer = Boolean(pause && (!conversationMode || queuedEdit));
   const cancelDictation = dictation.cancel;
-  // The composer re-renders on every interim result, so the draft ref is current here
-  // without subscribing the whole composer to each keystroke.
   const dictationPreview = dictation.listening ? dictationPreviewCssContent(bodyRef.current, dictation.interimText) : null;
   useEffect(() => {
     if (editorReadOnly || pauseHidesComposer) cancelDictation();
   }, [cancelDictation, editorReadOnly, pauseHidesComposer]);
-  // Opening or leaving a queued-message edit, or moving to another task, swaps
-  // the draft in place. Late speech must not land in the replacement draft.
   const queuedEditId = queuedEdit?.commentId ?? null;
   useEffect(() => {
     cancelDictation();
@@ -1350,8 +1344,6 @@ export function TaskChatComposer({
 
   async function submit(held?: HeldMessage) {
     if (disabled || (pause && !canResetPausedConversation)) return;
-    // Late speech results must not land in the composer after the draft is sent.
-    // A held message is sent from its own copy, so dictation into the draft carries on.
     if (held === undefined) {
       if (dictation.listening && dictation.interimText) {
         changeBody(appendDictatedText(bodyRef.current, dictation.interimText));
@@ -2173,9 +2165,6 @@ export function TaskChatComposer({
           <div
             ref={inputWrapRef}
             data-testid="task-chat-composer-input"
-            // Unsent speech must stay out of session replay, which keeps `style`
-            // values. The no-capture class arrives and leaves in the same commit
-            // as the transcript variable, so replay skips every change to it.
             className={cn(
               isCompact ? "order-2 flex min-h-8 min-w-0 flex-1 cursor-text items-center" : "min-h-(--sz-48px)",
               dictationPreview && ["paperclip-dictation-preview", ANALYTICS_NO_CAPTURE_CLASS],
@@ -2226,8 +2215,6 @@ export function TaskChatComposer({
             />
           </div>
 
-          {/* The rich editor draws the preview inline with CSS. If it fell back to a
-              plain textarea, CSS cannot draw there, so this line shows it instead. */}
           {dictationPreview ? (
             <p
               className={cn("paperclip-dictation-fallback truncate px-1 text-sm text-muted-foreground", ANALYTICS_NO_CAPTURE_CLASS)}
@@ -2237,7 +2224,6 @@ export function TaskChatComposer({
               {dictation.interimText}
             </p>
           ) : null}
-          {/* The preview is drawn with CSS, which assistive technology does not read. */}
           <p className={cn("sr-only", ANALYTICS_NO_CAPTURE_CLASS)} aria-live="polite">{dictation.listening ? dictation.interimText : ""}</p>
           {dictation.error ? (
             <div className="flex items-start gap-1 px-1">
@@ -2532,7 +2518,6 @@ export function TaskChatComposer({
                 listening={dictation.listening}
                 disabled={editorReadOnly}
                 onToggle={() => {
-                  // Starting dictation expands the compact bar; snapshot it so the change animates.
                   if (isCompact) captureCompactFlip();
                   dictation.toggle();
                 }}

@@ -8,7 +8,6 @@ import {
 } from "@/lib/speech-dictation";
 
 interface UseSpeechDictationOptions {
-  /** Receives each finished phrase. */
   onFinalText: (text: string) => void;
 }
 
@@ -17,9 +16,7 @@ export interface SpeechDictation {
   listening: boolean;
   interimText: string;
   error: string | null;
-  /** Stops listening and keeps the phrase that is in progress. */
   stop: () => void;
-  /** Stops listening and discards the phrase that is in progress. */
   cancel: () => void;
   toggle: () => void;
   clearError: () => void;
@@ -77,7 +74,6 @@ export function useSpeechDictation({ onFinalText }: UseSpeechDictationOptions): 
   }, [Recognition, detach]);
 
   const stop = useCallback(() => {
-    // Keep the handlers so the browser can deliver the last final phrase before `end`.
     recognitionRef.current?.stop();
   }, []);
 

@@ -2955,9 +2955,6 @@ html[data-fixed-task-viewport] #root {
   white-space: nowrap;
 }
 
-/* Live dictation preview: words the browser is still recognizing read as a
-   faint continuation of the draft, in the draft's own font. Lexical renders an
-   empty paragraph as <p><br></p>, so it gets the text before the <br>. */
 .paperclip-dictation-preview .paperclip-mdxeditor-content > :last-child:not(:has(> br:only-child))::after,
 .paperclip-dictation-preview .paperclip-mdxeditor-content > :last-child:has(> br:only-child)::before {
   content: var(--dictation-preview);
@@ -2970,7 +2967,6 @@ html[data-fixed-task-viewport] #root {
   visibility: hidden;
 }
 
-/* The inline preview above replaces the composer's fallback preview line. */
 .paperclip-dictation-preview:has(.paperclip-mdxeditor-content) ~ .paperclip-dictation-fallback {
   display: none;
 }

@@ -8,7 +8,6 @@ interface ComposerDictationButtonProps {
   testId?: string;
 }
 
-/** Microphone toggle that types speech into the composer. */
 export function ComposerDictationButton({
   listening,
   disabled = false,

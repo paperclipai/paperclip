@@ -1,7 +1,3 @@
-// Browser speech-to-text (Web Speech API) helpers for composer dictation.
-// The DOM lib does not ship SpeechRecognition types, so this file declares the
-// small subset the composer uses.
-
 export interface DictationRecognitionAlternative {
   transcript: string;
 }
@@ -38,7 +34,6 @@ export interface DictationRecognition {
 
 export type DictationRecognitionConstructor = new () => DictationRecognition;
 
-/** Returns the browser's speech recognition constructor, or null when dictation is unsupported. */
 export function getSpeechRecognitionConstructor(
   scope: unknown = typeof window === "undefined" ? undefined : window,
 ): DictationRecognitionConstructor | null {
@@ -48,7 +43,6 @@ export function getSpeechRecognitionConstructor(
   return typeof candidate === "function" ? (candidate as DictationRecognitionConstructor) : null;
 }
 
-/** Appends one dictated phrase to the draft with one separating space. */
 export function appendDictatedText(draft: string, phrase: string): string {
   const text = phrase.replace(/\s+/g, " ").trim();
   if (!text) return draft;
@@ -56,10 +50,6 @@ export function appendDictatedText(draft: string, phrase: string): string {
   return `${draft} ${text}`;
 }
 
-/**
- * Builds the CSS string for the live dictation preview, which is drawn as a
- * faint continuation of the draft. Returns null when there is nothing to show.
- */
 export function dictationPreviewCssContent(draft: string, interimText: string): string | null {
   const text = interimText.replace(/\s+/g, " ").trim();
   if (!text) return null;
@@ -67,11 +57,6 @@ export function dictationPreviewCssContent(draft: string, interimText: string): 
   return `"${preview.replace(/[\\"]/g, "\\$&")}"`;
 }
 
-/**
- * Splits a recognition event into newly final text and the current interim text.
- * `resultIndex` is only the first result that changed: final text before it was
- * already reported, but every interim result is part of the current preview.
- */
 export function readDictationEvent(event: DictationRecognitionEvent): { finalText: string; interimText: string } {
   let finalText = "";
   let interimText = "";
@@ -84,7 +69,6 @@ export function readDictationEvent(event: DictationRecognitionEvent): { finalTex
   return { finalText: finalText.trim(), interimText: interimText.trim() };
 }
 
-/** Maps a recognition error code to a short message, or null when the user needs no message. */
 export function dictationErrorMessage(code: string): string | null {
   switch (code) {
     case "aborted":

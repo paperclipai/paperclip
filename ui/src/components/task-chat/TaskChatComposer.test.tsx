@@ -519,11 +519,9 @@ beforeEach(() => {
       expect(input.classList.contains("paperclip-dictation-preview")).toBe(true);
       expect(input.style.getPropertyValue("--dictation-preview")).toBe('" login"');
       expect(editable().textContent).toBe("Fix the");
-      // Visible when the rich editor is unavailable; CSS hides it next to the inline preview.
       const fallback = container.querySelector('[data-testid="task-chat-composer-dictation-fallback"]');
       expect(fallback?.textContent).toBe("login");
       expect(fallback?.getAttribute("aria-hidden")).toBe("true");
-      // Session replay keeps `style` values, so every copy of unsent speech is blocked.
       expect(input.classList.contains("ph-no-capture")).toBe(true);
       expect(fallback?.classList.contains("ph-no-capture")).toBe(true);
       expect(container.querySelector('p[aria-live="polite"].sr-only')?.classList.contains("ph-no-capture")).toBe(true);
