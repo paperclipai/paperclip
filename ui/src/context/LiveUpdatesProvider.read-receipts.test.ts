@@ -43,9 +43,10 @@ describe("live read receipts", () => {
     const badges = queryKeys.sidebarBadges("company-1");
     const chats = queryKeys.agentChats.list("company-1", "viewer");
     const navigation = queryKeys.issues.summaryBatch("company-1", "viewer", ["task-1"]);
-    const coordinatorTable = [...queryKeys.issues.coordinatorTable("company-1"), "index", "viewer"];
-    const coordinatorAttention = [...queryKeys.issues.coordinatorAttentionIndex("company-1"), "viewer", ["task-1"]];
-    const ownReads = [mine, touched, unread, badges, chats, navigation, coordinatorTable, coordinatorAttention].map(key => watch(key));
+    const taskTable = [...queryKeys.issues.list("company-1"), "coordinator-table", "index", "viewer"];
+    const projectTaskTable = [...queryKeys.issues.listByProject("company-1", "project-1"), "coordinator-table", "index", "viewer"];
+    const attentionTasks = [...queryKeys.issues.list("company-1"), "coordinator-attention-index", null, "viewer", ["task-1"]];
+    const ownReads = [mine, touched, unread, badges, chats, navigation, taskTable, projectTaskTable, attentionTasks].map(key => watch(key));
     const unrelatedReads = [
       queryKeys.issues.list("company-1"),
       [...queryKeys.issues.list("company-1"), "row-context"],
@@ -54,6 +55,7 @@ describe("live read receipts", () => {
       queryKeys.dashboard("company-1"),
       queryKeys.agentChats.list("company-1", "other-viewer"),
       queryKeys.issues.listMineByMe("company-2"),
+      [...queryKeys.issues.list("company-2"), "coordinator-table", "index", "viewer"],
     ].map(key => watch(key));
 
     receipt(action, "viewer");

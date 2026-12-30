@@ -197,6 +197,7 @@ import {
   extractIssueWorkModeChanges,
 } from "../lib/issue-timeline-events";
 import { projectChatDraftKey } from "@/components/project-chat/project-chat-room";
+import { invalidateCoordinatorTaskLists } from "../lib/coordinator-task-lists";
 import { queryKeys } from "../lib/queryKeys";
 import { keepPreviousDataForSameQueryTail } from "../lib/query-placeholder-data";
 import { useIssueWorkProducts } from "../hooks/useIssueWorkProducts";
@@ -4649,12 +4650,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         queryClient.invalidateQueries({
           queryKey: queryKeys.issues.listUnreadTouchedByMe(selectedCompanyId),
         });
-        queryClient.invalidateQueries({
-          queryKey: queryKeys.issues.coordinatorTable(selectedCompanyId),
-        });
-        queryClient.invalidateQueries({
-          queryKey: queryKeys.issues.coordinatorAttentionIndex(selectedCompanyId),
-        });
+        invalidateCoordinatorTaskLists(queryClient, selectedCompanyId);
         queryClient.invalidateQueries({
           queryKey: queryKeys.sidebarBadges(selectedCompanyId),
         });

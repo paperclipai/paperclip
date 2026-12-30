@@ -96,6 +96,7 @@ import {
 } from "../lib/optimistic-issue-runs";
 import { useConnectivityStore } from "../lib/connectivity";
 import { activeProjectChatLane, isVisibleProjectChatLane } from "../lib/project-chat-active-lane";
+import { invalidateCoordinatorTaskLists } from "../lib/coordinator-task-lists";
 import { queryKeys } from "../lib/queryKeys";
 import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
 import { useLocation } from "../lib/router";
@@ -2574,11 +2575,10 @@ function invalidateActivityQueries(
         queryKeys.issues.listMineByMe(companyId),
         queryKeys.issues.listTouchedByMe(companyId),
         queryKeys.issues.listUnreadTouchedByMe(companyId),
-        queryKeys.issues.coordinatorTable(companyId),
-        queryKeys.issues.coordinatorAttentionIndex(companyId),
         queryKeys.sidebarBadges(companyId),
         queryKeys.agentChats.list(companyId, readerId),
       ]) queryClient.invalidateQueries({ queryKey });
+      invalidateCoordinatorTaskLists(queryClient, companyId);
     }
     return;
   }

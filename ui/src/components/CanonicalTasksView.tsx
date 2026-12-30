@@ -161,6 +161,7 @@ export function prefetchCanonicalProjectTasks(
           offset: pageParam,
           includeAgentCreatedTasks: true,
           includeRoutineExecutions: true,
+          includeReadState: true,
           sortField: "updated",
           sortDir: "desc",
           inboxArchive: userId ? "include" : undefined,
@@ -474,6 +475,7 @@ export function CanonicalTasksView({
         participantAgentId,
         workspaceId,
         originKind,
+        includeReadState: true,
         unreadForUserId: view === "unread" ? "me" : undefined,
         inboxArchivedByUserId: hideArchived && userId ? "me" : undefined,
         inboxArchive,
@@ -522,6 +524,7 @@ export function CanonicalTasksView({
           includeBlockedBy: includeBlockedBy || undefined,
           includeAgentCreatedTasks: true,
           includeRoutineExecutions: true,
+          includeReadState: true,
         }, { signal });
         if (!projectId && !deferredQuery && !participantAgentId && !originKind && ids.some((id) => !rows.some((row) => row.id === id))) {
           throw new Error("Some tasks with pending decisions couldn’t load.");
