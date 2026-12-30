@@ -16,6 +16,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { canFetchProjectDetail, projectDetailQueryOptions } from "@/lib/project-detail-query";
 import { ProjectProperties, type ProjectConfigFieldKey, type ProjectFieldSaveState } from "../components/ProjectProperties";
 import { InlineEditor } from "../components/InlineEditor";
@@ -31,6 +32,7 @@ import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspace
 import { useAgentChatEnabled } from "../hooks/useAgentChatEnabled";
 import { useExperimentalProjectBasedChats } from "../lib/experimental-project-based-chats";
 import { StarToggle } from "../components/StarToggle";
+import { persistCoordinatorProjectVisit } from "@/lib/coordinator-recents";
 import { projectRouteRef } from "../lib/utils";
 import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
 import {
@@ -107,6 +109,13 @@ export function ProjectDetail() {
   const showProjectChat =
     (projectBasedChatsEnabled || hasProjectChatParam(location.search)) && agentChatEnabled && activeView === "tasks" && !filter;
 
+  // Subscribe to the shared company projects list so cold slug loads resolve
+  // project.id and mount CanonicalTasksView as soon as projects.list completes,
+  // without waiting for GET /api/projects/:slug.
+  useQuery({
+    ...companyProjectsQuery(lookupCompanyId ?? "__none__", { includeArchived: true }),
+    enabled: Boolean(lookupCompanyId),
+  });
   const projectQuery = useQuery(
     projectDetailQueryOptions(queryClient, routeProjectRef, lookupCompanyId),
   );
@@ -175,6 +184,11 @@ export function ProjectDetail() {
     if (!project?.companyId || project.companyId === selectedCompanyId) return;
     setSelectedCompanyId(project.companyId, { source: "route_sync" });
   }, [project?.companyId, selectedCompanyId, setSelectedCompanyId]);
+
+  useEffect(() => {
+    if (!project || project.archivedAt || !workspace.loaded) return;
+    persistCoordinatorProjectVisit(project.companyId, workspace.userId, project);
+  }, [project, workspace.loaded, workspace.userId]);
 
   const [projectResponseOrder] = useState(createProjectResponseOrder);
   // Save callbacks can outlive the render that started them; read the live route.

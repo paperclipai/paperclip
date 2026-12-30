@@ -4201,6 +4201,13 @@
       "when": 1798576492023,
       "tag": "0601_lying_hairball",
       "breakpoints": true
+    },
+    {
+      "idx": 602,
+      "version": "7",
+      "when": 1798647099763,
+      "tag": "0602_cynical_brother_voodoo",
+      "breakpoints": true
     }
   ]
 }

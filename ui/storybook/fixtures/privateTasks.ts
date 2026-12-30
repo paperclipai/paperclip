@@ -747,7 +747,6 @@ export function installPrivacyApi(state: PrivacyState) {
       );
     if (path === "/api/instance/settings/experimental")
       return json({
-        enableClassicTaskInterface: state.options.classic === true,
         enableIsolatedWorkspaces: false,
         enableManagedSandboxOnly: false,
       });

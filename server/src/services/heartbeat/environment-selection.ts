@@ -72,7 +72,11 @@ function shouldReopenClosedBoundExecutionWorkspace(
     gitCacheExpirationRemovedWorkspace(
       workspace as Parameters<typeof readGitCacheExpiration>[0],
     ) ||
-    readTaskDirectoryRetention(workspace) !== null
+    readTaskDirectoryRetention(workspace) !== null ||
+    (workspace.providerType === "plugin" &&
+      workspace.mode === "isolated_workspace" &&
+      workspace.cleanupReason?.startsWith("idle_expired") === true &&
+      workspace.metadata?.workspaceProviderRetired !== true)
   ) {
     return true;
   }

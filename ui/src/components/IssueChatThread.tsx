@@ -615,10 +615,9 @@ interface IssueChatThreadProps {
   linkedRuns?: IssueChatLinkedRun[];
   timelineEvents?: IssueTimelineEvent[];
   /**
-   * Work-mode switch history from the activity feed. Only the chat-style
-   * TaskChatThread consumes this to tag each agent reply with the mode its
-   * request ran under; this thread — the classic task view behind
-   * enableClassicTaskInterface — ignores it.
+   * Work-mode switch history from the activity feed. Only TaskChatThread
+   * consumes this to tag each agent reply with the mode its request ran under;
+   * IssueChatThread ignores it.
    */
   workModeChanges?: IssueWorkModeChange[];
   liveRuns?: LiveRunForIssue[];

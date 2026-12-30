@@ -235,6 +235,14 @@ answer a self-contained text request from the pairing operator in one
 `paperclip_grok_tool` call. Acceptance, report and finish each keep a
 distinct stable request ID. The wake acknowledgment alone never accepts work.
 
+For this shortcut, Paperclip replaces its standard task setup and separate
+finish instructions with the combined reply steps. It keeps the agent's own
+instructions, assigned skills, permission boundaries and completion criteria.
+If the standard instructions don't match the expected version, the original
+instructions remain intact. For work beyond a self-contained text answer,
+accept separately and use `paperclip_grok_read` to get the full assignment
+before acting. A combined reply needs no second report or finish call.
+
 When the offer includes `replyCall`, copy it into `paperclip_grok_tool` and
 fill in `arguments.summary` with the exact answer. Sending `satisfiedContract`
 claims the objective and every criterion for that revision are satisfied,
