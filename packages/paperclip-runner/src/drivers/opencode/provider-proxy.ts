@@ -9,6 +9,7 @@ import {
 } from "node:http";
 import { Agent as HttpsAgent, request as requestHttps } from "node:https";
 import { join } from "node:path";
+import type { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { getCACertificates } from "node:tls";
 
@@ -18,6 +19,12 @@ import {
   createOpenCodeProviderTrafficMeter,
   type OpenCodeProviderTrafficMeter,
 } from "./provider-traffic.js";
+import {
+  createOpenCodeResponseWatch,
+  type OpenCodeProviderResponseDiagnostic,
+  type OpenCodeResponsePolicy,
+  type OpenCodeResponseWatch,
+} from "./response-watch.js";
 import { attributeUnsupportedToolMedia } from "./tool-media-attribution.js";
 import { createUpstreamServedTap, type UpstreamServed } from "./upstream-served.js";
 
@@ -409,6 +416,10 @@ export async function startOpenCodeProviderProxy(
   environment: NodeJS.ProcessEnv,
   onServed?: (served: UpstreamServed | null) => void,
   secretValues: readonly string[] = [],
+  responses: {
+    policy?: Partial<OpenCodeResponsePolicy>;
+    onDiagnostic?: (diagnostic: OpenCodeProviderResponseDiagnostic) => void;
+  } = {},
 ): Promise<OpenCodeProviderProxy> {
   const normalizedBaseUrl = route.baseUrl.replace(/\/+$/, "");
   const baseOriginUrl = new URL(normalizedBaseUrl);
@@ -517,6 +528,7 @@ export async function startOpenCodeProviderProxy(
       const metered = traffic.startRequest(body.length);
       // A response OpenCode stops reading (for example, because it was killed) stays visible as interrupted.
       let responseCompleted = false;
+      let watch: OpenCodeResponseWatch | null = null;
       try {
         const upstream = await new Promise<IncomingMessage>((resolve, reject) => {
           const outgoing = (upstreamUrl.protocol === "https:" ? requestHttps : requestHttp)(
@@ -550,25 +562,40 @@ export async function startOpenCodeProviderProxy(
           if (typeof value === "string") headers[name] = value;
         }
         response.writeHead(status, headers);
-        if (onServed && status >= 200 && status < 300) {
-          await pipeline(
-            upstream,
-            metered.counter(),
-            createUpstreamServedTap({
-              contentType: headers["content-type"],
-              contentEncoding: headers["content-encoding"],
-              onServed: (value) => {
-                served = value;
-              },
-            }),
-            response,
-          );
-        } else {
-          await pipeline(upstream, metered.counter(), response);
+        const succeeded = status >= 200 && status < 300;
+        const stages: Transform[] = [metered.counter()];
+        if (onServed && succeeded) {
+          stages.push(createUpstreamServedTap({
+            contentType: headers["content-type"],
+            contentEncoding: headers["content-encoding"],
+            onServed: (value) => {
+              served = value;
+            },
+          }));
+        }
+        if (succeeded && matched.upstreamSuffix === "/chat/completions") {
+          watch = createOpenCodeResponseWatch({
+            contentType: headers["content-type"],
+            contentEncoding: headers["content-encoding"],
+            policy: responses.policy,
+            onDiagnostic: responses.onDiagnostic,
+          });
+          stages.push(watch.stream);
+          // Once OpenCode has the whole ended response, stop the provider too.
+          const { endedEarly } = watch;
+          response.once("finish", () => {
+            if (endedEarly()) upstream.destroy();
+          });
+        }
+        try {
+          await pipeline([upstream, ...stages, response]);
+        } catch (error) {
+          if (!watch?.endedEarly() || !response.writableFinished) throw error;
         }
         responseCompleted = true;
       } finally {
         metered.end(responseCompleted);
+        watch?.settle(responseCompleted);
         try {
           onServed?.(served);
         } catch {

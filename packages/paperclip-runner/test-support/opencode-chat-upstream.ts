@@ -21,7 +21,11 @@ export async function collectTurnEvents(
 }
 
 export type MockOpenCodeChatStep =
-  | { kind: "tool_call"; id: string; name: string; arguments: Record<string, unknown> }
+  | {
+    kind: "tool_call"; id: string; name: string; arguments: Record<string, unknown>;
+    /** Keep streaming this after the complete call, for at most `forMs`, before finishing. */
+    trailing?: { argumentsDelta: string; forMs: number; onClosedEarly: () => void };
+  }
   | { kind: "text"; content: string | ((requestBody: string) => string) };
 
 export async function createMockOpenCodeChatUpstream(script: MockOpenCodeChatStep[]): Promise<{
@@ -80,6 +84,21 @@ export async function createMockOpenCodeChatUpstream(script: MockOpenCodeChatSte
             ],
           }),
         );
+        if (action.trailing) {
+          const { argumentsDelta, forMs, onClosedEarly } = action.trailing;
+          const until = Date.now() + forMs;
+          while (Date.now() < until && !response.destroyed) {
+            response.write(sse({
+              id: `chatcmpl-step-${step}`,
+              object: "chat.completion.chunk",
+              created: 1,
+              model: "deepseek/deepseek-v4-flash-0731",
+              choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: argumentsDelta } }] }, finish_reason: null }],
+            }));
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          if (response.destroyed) { onClosedEarly(); return; }
+        }
         response.write(
           sse({
             id: `chatcmpl-step-${step}`,

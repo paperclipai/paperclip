@@ -1,9 +1,16 @@
+import {
+  PROVIDER_RESPONSE_DIAGNOSTIC_SCHEMA,
+  PROVIDER_RESPONSE_OUTCOMES,
+  type OpenCodeProviderResponseDiagnostic,
+} from "../drivers/opencode/response-watch.js";
+
 type Warning = { method: "warning"; params: { threadId: string; message: string } };
 export function createOpenCodeFinishDiagnosticForwarder(send: (frame: Warning) => void) {
   let threadId: string | undefined;
   let offered: Record<string, unknown> | undefined;
   let rejections = 0;
   let coercions = 0;
+  let responses = 0;
   const emit = (value: Record<string, unknown>) => {
     if (!threadId) return;
     try { send({ method: "warning", params: { threadId, message: JSON.stringify(value) } }); } catch {}
@@ -21,6 +28,11 @@ export function createOpenCodeFinishDiagnosticForwarder(send: (frame: Warning) =
       if (value && typeof value === "object" && !Array.isArray(value)
         && value.schema === "paperclip.opencode.tool-delivery-diagnostic/v1") {
         if (validToolDelivery(value)) emit(value);
+        return;
+      }
+      if (value && typeof value === "object" && !Array.isArray(value)
+        && value.schema === PROVIDER_RESPONSE_DIAGNOSTIC_SCHEMA) {
+        if (responses < 32 && validProviderResponse(value)) { responses += 1; emit(value); }
         return;
       }
       if (value && typeof value === "object" && !Array.isArray(value)
@@ -78,4 +90,25 @@ function validInputCoercion(value: Record<string, unknown>): boolean {
     && typeof value.tool === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(value.tool)
     && Array.isArray(value.paths) && value.paths.length > 0 && value.paths.length <= 32
     && value.paths.every(path => typeof path === "string" && /^(\/[A-Za-z0-9_.-]{1,64}){1,16}$/.test(path));
+}
+
+const count = (entry: unknown) => typeof entry === "number" && Number.isSafeInteger(entry) && entry >= 0;
+const countOrNull = (entry: unknown) => entry === null || count(entry);
+const PROVIDER_RESPONSE_FIELDS: Record<keyof OpenCodeProviderResponseDiagnostic, (entry: unknown) => boolean> = {
+  schema: entry => entry === PROVIDER_RESPONSE_DIAGNOSTIC_SCHEMA,
+  outcome: entry => PROVIDER_RESPONSE_OUTCOMES.some(outcome => outcome === entry),
+  providerRequestId: entry => entry === null || (typeof entry === "string" && /^[A-Za-z0-9_.:-]{1,240}$/.test(entry)),
+  elapsedMs: count, usableIdleMs: countOrNull, frameIdleMs: countOrNull,
+  frames: count, emptyFrames: count, keepAlives: count,
+  reasoningChars: count, textChars: count, toolArgumentChars: count, ignoredArgumentChars: count, whitespaceChars: count,
+  toolCalls: count, incompleteToolCalls: count, tailRepeatPercent: count,
+  finishReason: entry => entry === null || (typeof entry === "string" && /^[a-z_]{1,16}$/.test(entry)),
+  completionTokens: countOrNull,
+};
+// Response records carry only sizes, counts and timings. Reject anything else
+// so this channel cannot forward model output.
+function validProviderResponse(value: Record<string, unknown>): boolean {
+  const keys = Object.keys(PROVIDER_RESPONSE_FIELDS) as (keyof OpenCodeProviderResponseDiagnostic)[];
+  return Object.keys(value).length === keys.length
+    && keys.every(key => Object.hasOwn(value, key) && PROVIDER_RESPONSE_FIELDS[key](value[key]));
 }
