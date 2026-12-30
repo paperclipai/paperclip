@@ -804,12 +804,9 @@ function ThreadComposer(props: ComponentProps<typeof TaskChatComposer>) {
 }
 
 /**
- * Chat-style task thread — the default task detail experience.
+ * Task chat thread — the task detail experience.
  *
- * Renders the Claude-Code-style thread for the live task. It shares
- * IssueChatThread's exact prop type — so the IssueDetail seam ternary
- * (`classic ? IssueChatThread : TaskChatThread`, flag:
- * `enableClassicTaskInterface`) type-checks with no casts.
+ * Renders the conversation thread for the live task.
  *
  * Two data sources feed the render layer, both reused from the existing thread:
  *   - the comment stream (incl. optimistic echoes) → author-typed bubbles, and

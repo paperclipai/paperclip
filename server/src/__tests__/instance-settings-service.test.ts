@@ -301,18 +301,18 @@ describe("instance settings service", () => {
     expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(optedOut))).enableCombinedInboxTasks).toBe(false);
   });
 
-  it("defaults enableClassicTaskInterface to false for empty and legacy stored settings", () => {
+  it("forces retired enableClassicTaskInterface key to false for empty, legacy, and patched settings", () => {
     expect(normalizeExperimentalSettings(undefined).enableClassicTaskInterface).toBe(false);
     expect(normalizeExperimentalSettings({}).enableClassicTaskInterface).toBe(false);
-    // The retired enableTaskChatRedesign key must not bleed into the new flag:
-    // an install that had the chat redesign ON opted into chat-style, which is
-    // now the default — not into the classic view.
     expect(
       normalizeExperimentalSettings({ enableTaskChatRedesign: true }).enableClassicTaskInterface,
     ).toBe(false);
     expect(
       normalizeExperimentalSettings({ enableClassicTaskInterface: true }).enableClassicTaskInterface,
-    ).toBe(true);
+    ).toBe(false);
+    expect(
+      applyExperimentalSettingsPatch({}, { enableClassicTaskInterface: true }).enableClassicTaskInterface,
+    ).toBe(false);
   });
 
   it("defaults enableSimplifiedEnglishInteractions to false for empty and legacy stored settings", () => {
