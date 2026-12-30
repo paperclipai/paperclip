@@ -86,6 +86,7 @@ describe("remote managed runtime", () => {
   });
 
   it("removes real filesystem trees containing read-only 0444 files and 0555 directories", async () => {
+    if (typeof process.getuid === "function" && process.getuid() === 0) return;
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-readonly-removal-"));
     cleanupDirs.push(root);
     const sub = path.join(root, "readonly-dir");
