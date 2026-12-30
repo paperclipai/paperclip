@@ -18,6 +18,13 @@ export function isCanonicalUuid(value: string): boolean {
   return CANONICAL_UUID_RE.test(value);
 }
 
+const UUID_TEXT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** True when a request-supplied id can be bound to a Postgres uuid parameter without a cast error. */
+export function isUuidText(value: string): boolean {
+  return UUID_TEXT_RE.test(value);
+}
+
 export function textAsUuid(column: SQLWrapper) {
   return sql<string | null>`case when octet_length(${column}) = 36 and ((${column}) collate "C") like '________-____-____-____-____________' and translate(${column}, '0123456789abcdef', '') = '----' then (${column})::uuid else null end`;
 }

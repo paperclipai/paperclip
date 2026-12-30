@@ -98,6 +98,18 @@ describeDatabase("goal parent company validation", () => {
     expect(await service.list(companyId)).toMatchObject([{ id: child.id, title: "Original", parentId: null }]);
   });
 
+  it("treats a malformed goal id as missing without querying Postgres with it", async () => {
+    const companyId = await company();
+    const service = goalService(db);
+    const goal = await service.create(companyId, { title: "Kept" });
+    for (const id of ["probe-not-a-uuid", "", `${goal.id}x`]) {
+      expect(await service.getById(id)).toBeNull();
+      expect(await service.update(id, { title: "Must not change" })).toBeNull();
+      expect(await service.remove(id)).toBeNull();
+    }
+    expect(await service.getById(goal.id.toUpperCase())).toMatchObject({ id: goal.id, title: "Kept" });
+  });
+
   it("keeps a missing update target as null", async () => {
     expect(await goalService(db).update("db7da378-99a6-43ea-964f-000000000000", { title: "Missing" })).toBeNull();
   });
