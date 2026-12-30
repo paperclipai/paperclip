@@ -153,10 +153,12 @@ acceptance with `paperclip_dot_operation_status` before executing tools.
 Neither a delivered webhook nor an inbox read starts work.
 
 For a low-risk direct text message from the pairing operator, the offered
-`paperclip_dot_read` response can start with `toolUsageInstructions` before
-the assignment text. In this case, `tools` includes reply, control, and skill
-schemas plus `search_tasks`, `get_task`, `list_task_documents`, and
-`read_task_document` when available. After explicit acceptance, Dot can
+`paperclip_dot_read` response puts acceptance and completion instructions
+before the longer assignment context. `currentMessage`, when present, is the
+exact message already present in the prepared assignment text. The offer
+lists `search_tasks`, `get_task`, `list_task_documents`, and `read_task_document`
+first when available, followed by its other reply, control, and skill tools.
+After explicit acceptance, Dot can
 look up a task identifier with `search_tasks` and read its saved report
 without a second catalog read. Search can return similar identifiers.
 Use only the exact match's `id` as `taskId`. For an operation in `deferredToolIds`,
@@ -536,6 +538,8 @@ checks continue until the binding and agent lifecycle are both ready. A manual
 pause or pending hire approval still blocks setup.
 
 Enable **OpenAI Dot**, then choose **New Agent → Invite an external agent → Dot**. Copy the setup prompt into your Dot. Paperclip creates a scoped Runner agent and watches connection, event subscription, and a harmless event round trip. If your company requires hire approval, approve the agent before copying its pairing prompt. The test event is sent automatically after the callback is verified; Retry test event remains available if confirmation times out.
+
+Event subscriptions last up to 24 hours. Runtime and an open invitation recheck the connection when the last active subscription is due to expire. If it expires, Dot stays paired but cannot start new work. Ask Dot to subscribe to `paperclip.dot.mailbox_updated` again with the same company and binding ID. The connection status updates automatically after renewal.
 
 Reopening setup resumes the operator's unfinished invitation. Pairing codes are not stored in browser persistence. After refreshing or when an open prompt expires, setup automatically prepares a fresh prompt to copy. It first checks current connection state and replaces only the pending capability, without revoking an established connection. A failed renewal offers a retry rather than looping. If another browser window replaces the prompt, the current window asks before replacing it again. Hermes and Other continue to use the ordinary external-agent invitation flow.
 

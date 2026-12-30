@@ -36,7 +36,7 @@ import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotE
 import { updateAgentConfigurationInTransaction } from "../../services/agent-configuration-transaction.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, asc, eq, gt, inArray, isNull, notExists, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, notExists, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { DOT_AGENT_TOOL_GUIDANCE, GROK_BOT_AGENT_TOOL_GUIDANCE, setAgentAvatarSchema, type SetAgentAvatarInput } from "@paperclipai/shared";
 import { setAgentProfileAvatar } from "../../services/agent-profile-avatar.js";
@@ -99,13 +99,14 @@ const dotActiveBindingStatement = preparedStatement((db) =>
 );
 
 const dotActiveSubscriptionStatement = preparedStatement((db) =>
-  db.select({ id: mcpEventSubscriptions.id }).from(mcpEventSubscriptions)
+  db.select({ expiresAt: mcpEventSubscriptions.expiresAt }).from(mcpEventSubscriptions)
     .where(and(
       eq(mcpEventSubscriptions.grantId, sql.placeholder("grantId")),
       eq(mcpEventSubscriptions.bindingId, sql.placeholder("bindingId")),
       isNull(mcpEventSubscriptions.stoppedAt),
       gt(mcpEventSubscriptions.expiresAt, columnPlaceholder("now", mcpEventSubscriptions.expiresAt)),
     ))
+    .orderBy(desc(mcpEventSubscriptions.expiresAt))
     .limit(1)
     .prepare("dot_active_subscription_for_binding"),
 );
@@ -135,6 +136,7 @@ const DOT_INLINE_FINISH_INSTRUCTIONS =
 const DOT_LEGACY_FINISH_INSTRUCTIONS =
   "For other work or clients without report support, call paperclip_finish or paperclip_block through paperclip_dot_tool, then pass the exact accepted report as result to paperclip_dot_finish.";
 const DOT_COMPLETION_POINTER = "Follow this assignment's completionInstructions.";
+const DOT_CHAT_LOOKUP_TOOLS = new Set(["search_tasks", "get_task", "list_task_documents", "read_task_document"]);
 const DOT_CHAT_OFFER_TOOLS = new Set([
   ...DIRECT_CHAT_TOOLS, READ_CURRENT_WAKE_COMMENTS_TOOL_NAME, "get_identity", "read_tool_result",
   "get_task", "list_task_documents", "read_task_document",
@@ -148,7 +150,18 @@ const DOT_DEFERRED_TOOL_INSTRUCTIONS =
   "Accept explicitly with paperclip_dot_accept using this assignmentId and a stable requestId. Follow completionInstructions for the reply. " +
   "After acceptance, use the listed read tools through paperclip_dot_tool. Only if you need an operation in deferredToolIds, call paperclip_dot_read once with the same assignmentId to load the full catalog. Do not accept again.";
 
-function previewDotChatTools(tools: unknown, wake: Record<string, unknown> | undefined, messageId: string) {
+function readProjectedDotChatMessage(wake: Record<string, unknown>, messageId: string, projectedText: unknown) {
+  const [comment] = Array.isArray(wake.comments) ? wake.comments : [];
+  if (comment?.id !== messageId || comment.authorType !== "user" || comment.bodyTruncated !== false
+      || comment.deletedAt !== null || typeof comment.body !== "string" || !comment.body.trim()
+      || typeof projectedText !== "string") return;
+  try {
+    const prompt: unknown = JSON.parse(projectedText)?.task?.prompt;
+    if (typeof prompt === "string" && prompt.includes(comment.body)) return { id: messageId, text: comment.body };
+  } catch {}
+}
+
+function previewDotChatTools(tools: unknown, wake: Record<string, unknown> | undefined, messageId: string, projectedText: unknown) {
   if (wake?.fallbackFetchNeeded !== false || wake.truncated !== false || wake.externalChatProvider || wake.recovery ||
     wake.interactionId || wake.dispositionRepair || wake.livenessContinuation ||
     !Array.isArray(wake.commentIds) || wake.commentIds.length !== 1 ||
@@ -158,7 +171,13 @@ function previewDotChatTools(tools: unknown, wake: Record<string, unknown> | und
   const canSearch = tools.some(tool => tool.operationId === "search_tasks" && tool.inputSchema?.properties?.query?.type === "string");
   const catalog = previewDirectChatTools(tools, canSearch ? DOT_CHAT_OFFER_WITH_SEARCH : DOT_CHAT_OFFER_TOOLS);
   if (!catalog) return;
-  return { catalog, instructions: DOT_DEFERRED_TOOL_INSTRUCTIONS + (canSearch ? DOT_IDENTIFIER_INSTRUCTIONS : "") };
+  const immediate = catalog.tools;
+  const isLookup = (tool: { operationId: string }) => DOT_CHAT_LOOKUP_TOOLS.has(tool.operationId);
+  return {
+    currentMessage: readProjectedDotChatMessage(wake, messageId, projectedText),
+    catalog: { ...catalog, tools: [...immediate.filter(isLookup), ...immediate.filter(tool => !isLookup(tool))] },
+    instructions: DOT_DEFERRED_TOOL_INSTRUCTIONS + (canSearch ? DOT_IDENTIFIER_INSTRUCTIONS : ""),
+  };
 }
 
 function inlineDotInstructions(instructions: unknown) {
@@ -601,12 +620,15 @@ function createBroker(db: Db) {
       ]);
       const routine = routineState && !connected ? { ...routineState, verified: false } : routineState;
       const nowMs = Date.now();
+      const expiresAt = activeSubscriptions[0]?.expiresAt.getTime();
+      const subscriptionVerified = expiresAt !== undefined && expiresAt > nowMs;
       return { id: b.id, companyId: b.companyId, agentId: b.agentId, generation: b.generation, status: b.status, providerKind: b.providerKind, dotUrl: b.dotUrl,
-        readyAt: b.readyAt, pairingExpiresAt: b.pairingExpiresAt, challengeExpiresAt: b.challengeExpiresAt, connected, subscriptionVerified: b.providerKind === "openai_dot" && activeSubscriptions.length > 0,
+        readyAt: b.readyAt, pairingExpiresAt: b.pairingExpiresAt, challengeExpiresAt: b.challengeExpiresAt, connected, subscriptionVerified,
+        ...(b.providerKind === "openai_dot" && { subscriptionExpiresInMs: subscriptionVerified ? expiresAt - nowMs : null }),
         // Event subscriptions last at most 24 hours. A ready binding keeps its
         // pairing; the Dot only needs to subscribe again.
-        subscriptionExpired: b.providerKind === "openai_dot" && b.status === "ready" && !!b.readyAt && !!b.grantId && activeSubscriptions.length === 0,
-        wakeVerified: b.providerKind === "grok_bot" ? connected && routine?.verified === true && !routine.recoveryNeeded : b.providerKind === "openai_dot" && activeSubscriptions.length > 0 && !!b.readyAt, routine,
+        subscriptionExpired: b.providerKind === "openai_dot" && b.status === "ready" && !!b.readyAt && !!b.grantId && !subscriptionVerified,
+        wakeVerified: b.providerKind === "grok_bot" ? connected && routine?.verified === true && !routine.recoveryNeeded : subscriptionVerified && !!b.readyAt, routine,
         hasPendingChallenge: !!b.challengeHash && !!b.challengeExpiresAt && b.challengeExpiresAt.getTime() > nowMs,
         assignment: active ? { ...active, attentionRequired: active.status === "accepted" && active.lastActivityAt.getTime() < nowMs - 15 * 60_000 } : null };
     },
@@ -801,7 +823,7 @@ function createBroker(db: Db) {
       const tools = assignment.projection.tools;
       const dotPreview = inlineDotReply && message?.plainText && run?.driverKind === "openai_dot_mcp" &&
         run.contextSnapshot?.source === "issue.comment" && !run.contextSnapshot.executionPolicy
-        ? previewDotChatTools(tools, wake, message.id)
+        ? previewDotChatTools(tools, wake, message.id, assignment.projection.text)
         : undefined;
       const canLookUpPostedComments = grok && fromBotConversation && Array.isArray(tools) &&
         ["search_api", "call_api"].every(operationId => tools.some(tool => tool?.operationId === operationId));
@@ -843,9 +865,16 @@ function createBroker(db: Db) {
         })
         : undefined;
       if (options.compactReply && !compact) throw fail("This shortcut is only available for a current compact direct operator chat.");
+      const completion = completionInstructions(toolPrefix, inlineDotReply);
       return { assignmentId, revision: assignment.revision, status: assignment.status,
         expiresAt: assignment.expiresAt,
-        ...(dotPreview ? { toolUsageInstructions: dotPreview.instructions } : {}),
+        ...(dotPreview ? {
+          toolUsageInstructions: dotPreview.instructions,
+          ...(dotPreview.currentMessage ? { currentMessage: dotPreview.currentMessage } : {}),
+          completionInstructions: completion,
+          completionContract: assignment.projection.completionContract,
+          ...dotPreview.catalog,
+        } : {}),
         ...assignment.projection, ...(grokTools ? { tools: grokTools } : {}), ...toolPreview, ...dotPreview?.catalog,
         ...(inlineDotReply ? inlineDotInstructions(assignment.projection.instructions) : {}),
         ...(assignmentInboxAfter !== undefined ? { assignmentInboxAfter } : {}),
@@ -858,7 +887,7 @@ function createBroker(db: Db) {
             : PAPERCLIP_ASSIGNMENT_INSTRUCTIONS + (ordinaryGrokTask ? ` ${GROK_SINGLE_TASK_COMMENT_INSTRUCTIONS}` : "")) +
           assignmentInboxInstructions,
         ...(directChatReply ? { directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" } } : {}),
-        completionInstructions: completionInstructions(toolPrefix, inlineDotReply),
+        completionInstructions: completion,
         leaseInstructions: `Renew before expiry using ${toolPrefix}_renew and a stable requestId. Renewal is bounded to 24 hours from admission and cannot revive an expired or fenced run.`,
         ...(grok ? {
           toolUsageInstructions: (toolPreview ? `${GROK_DEFERRED_TOOL_INSTRUCTIONS}\n\n` : "") +

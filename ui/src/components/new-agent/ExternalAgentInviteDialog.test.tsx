@@ -95,6 +95,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
 
   afterEach(() => {
     flushSync(() => root?.unmount());
+    vi.useRealTimers();
     vi.restoreAllMocks();
     root = null;
     host.remove();
@@ -130,6 +131,35 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     await flushReact();
     return client;
   }
+
+  it("replaces Done with resubscription guidance if Dot expires in the open invitation", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval"] });
+    const connection = { enabled: true, resourceUrl: "https://paperclip.example/mcp/runner",
+      agentLifecycleState: "ready", canConfigureConnection: true };
+    const binding = { id: "paired-1", status: "ready", connected: true };
+    const ready = { ...connection, binding: { ...binding, subscriptionVerified: true, subscriptionExpiresInMs: 60_000 } };
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
+    mocks.getDotConnection.mockResolvedValueOnce(ready)
+      .mockResolvedValueOnce({ ...connection, binding: { ...binding, subscriptionVerified: false, subscriptionExpired: true, hasPendingChallenge: true } })
+      .mockResolvedValue(ready);
+    await renderDialog({ experimental: { enableOpenAiDot: true } });
+    Array.from(document.querySelectorAll("button")).find(button => button.textContent?.includes("Your Dot in ChatGPT"))!.click();
+    await flushReact();
+    expect(document.body.textContent).toContain("Done");
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(mocks.getDotConnection).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await flushReact();
+    expect(document.body.textContent).toContain("paperclip.dot.mailbox_updated");
+    expect(document.body.textContent).toContain("Task updates enabled: needs attention");
+    expect(document.body.textContent).toContain("You do not need to pair it again");
+    expect(document.body.textContent).not.toContain("Done");
+    expect(document.body.textContent).not.toContain("Set up the plugin manually");
+    await vi.advanceTimersByTimeAsync(2500);
+    await flushReact();
+    expect(document.body.textContent).toContain("Done");
+    expect(mocks.pairDot).not.toHaveBeenCalled();
+  });
 
   it("gives a new Dot user the manual plugin path next to the setup prompt", async () => {
     const resourceUrl = "https://paperclip.example/mcp/runner";
