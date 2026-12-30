@@ -30,6 +30,7 @@ import { createTelegramCallbackDedupe } from "./callback-dedupe.js";
 import { createTelegramCardState } from "./card-state.js";
 import { telegramInboundControls, telegramGuidanceCommand } from "./commands.js";
 import { telegramPublicationCard } from "./interaction-cards.js";
+import { formatTelegramRichMessage } from "./rich-markdown.js";
 import {
   createTelegramPolledUpdateHandler,
   TELEGRAM_POLLING_OFFSET_KEY,
@@ -129,6 +130,71 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it("keeps prices and paragraph gaps in a rich message, sent or edited", async () => {
+    const sent: unknown[] = [];
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          rich_message?: { markdown?: string };
+        };
+        sent.push(body.rich_message?.markdown);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              message_id: 42,
+              date: 1,
+              chat: { id: 7, type: "private" },
+              text: "ok",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      });
+
+    try {
+      const adapter = hardenTelegramAdapter(
+        new TelegramAdapter({ botToken: "123456:test-token" }),
+      );
+      const markdown =
+        "The balance is -$7,793.99 today.\n\nAfter the refund it is about -$2,300.";
+      const expected =
+        "The balance is -\\$7,793.99 today.\n\n<br>After the refund it is about -\\$2,300.";
+      await adapter.postMessage("telegram:7", { markdown });
+      await adapter.editMessage("telegram:7", "7:42", { markdown });
+
+      expect(sent).toEqual([expected, expected]);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    ["($5 or $10)", "(\\$5 or \\$10)"],
+    ["**$8,029.81** and $3", "**\\$8,029.81** and \\$3"],
+    ["$5-$6", "\\$5-\\$6"],
+    ["US$ 1,200 or R$ 5", "US\\$ 1,200 or R\\$ 5"],
+    ["\\$5 or $10", "\\$5 or \\$10"],
+    ["run `echo $1-$2` for $5", "run `echo $1-$2` for \\$5"],
+    ["```sh\necho $1-$2\n```", "```sh\necho $1-$2\n```"],
+    ["https://example.com/?low=$5&high=$9", "https://example.com/?low=$5&high=$9"],
+    ["$x + 1$, $2+2$ and $$a^2$$ for $5", "$x + 1$, $2+2$ and $$a^2$$ for \\$5"],
+    ["One price, $5", "One price, $5"],
+  ])("escapes only the prices in %j", (markdown, expected) => {
+    expect(formatTelegramRichMessage({ markdown })).toEqual({ markdown: expected });
+  });
+
+  it.each([
+    ["One.\n\n**Two**\n\nThree.", "One.\n\n<br>**Two**\n\n<br>Three."],
+    ["One.\n\n- a\n- b\n\nTwo.", "One.\n\n- a\n- b\n\nTwo."],
+    ["- a\n\n  more a\n\n- b", "- a\n\n  more a\n\n- b"],
+    ["# Title\n\nOne.\nStill one.", "# Title\n\nOne.\nStill one."],
+    ["```\na\n\nb\n```", "```\na\n\nb\n```"],
+  ])("adds a line break only between two paragraphs in %j", (markdown, expected) => {
+    expect(formatTelegramRichMessage({ markdown })).toEqual({ markdown: expected });
   });
 
   it("omits message_thread_id: 1 for Telegram General forum topic and preserves migrateToChatId", async () => {
