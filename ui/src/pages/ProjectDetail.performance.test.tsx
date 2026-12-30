@@ -84,7 +84,23 @@ vi.mock("@/context/ToastContext", () => ({
   useToastActions: () => ({ pushToast: vi.fn() }),
   useOptionalToastActions: () => ({ pushToast: vi.fn() }),
 }));
-vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }) }));
+const breadcrumbState = vi.hoisted(() => ({
+  breadcrumbs: [] as Array<{ label: string; href?: string }>,
+  toolbarAction: null as ReactNode,
+  setBreadcrumbs: vi.fn((crumbs: Array<{ label: string; href?: string }>) => {
+    breadcrumbState.breadcrumbs = crumbs;
+  }),
+  setBreadcrumbToolbarAction: vi.fn((node: ReactNode) => {
+    breadcrumbState.toolbarAction = node;
+  }),
+}));
+
+vi.mock("@/context/BreadcrumbContext", () => ({
+  useBreadcrumbs: () => ({
+    setBreadcrumbs: breadcrumbState.setBreadcrumbs,
+    setBreadcrumbToolbarAction: breadcrumbState.setBreadcrumbToolbarAction,
+  }),
+}));
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => ({ loaded: true, enabled: true }),
 }));
@@ -239,6 +255,8 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    breadcrumbState.breadcrumbs = [];
+    breadcrumbState.toolbarAction = null;
     localStorage.clear();
     resetPageContentGatesForTest();
     ({ createIssue } = await vi.importActual<typeof import("../../storybook/fixtures/paperclipData")>(
@@ -298,7 +316,8 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     });
 
     expect(container.querySelector("[data-page-skeleton]")).toBeNull();
-    expect(container.textContent).toContain("Platform Core");
+    expect(breadcrumbState.breadcrumbs).toHaveLength(1);
+    expect(breadcrumbState.breadcrumbs[0]?.label).toBe("Platform Core");
     expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
     expect(api.listCompactIssues).toHaveBeenCalledWith(
       COMPANY_ID,
@@ -353,7 +372,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     );
   });
 
-  it("renders tasks directly on bare project URL with settings gear link and zero workspace/budget probes", async () => {
+  it("renders tasks directly on bare project URL with unified header actions and zero workspace/budget probes", async () => {
     const project = makeProject();
     route.params = { companyPrefix: "ACME", projectId: "platform-core" };
     route.pathname = "/ACME/projects/platform-core";
@@ -376,8 +395,10 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       expect(container.textContent).toContain("Single fetch task");
     });
 
-    const settingsLink = container.querySelector('[data-testid="project-settings-link"]');
-    expect(settingsLink?.getAttribute("href")).toBe("/projects/platform-core/configuration");
+    expect(breadcrumbState.breadcrumbs).toHaveLength(1);
+    expect(breadcrumbState.breadcrumbs[0]?.label).toBe("Platform Core");
+    expect(breadcrumbState.toolbarAction).not.toBeNull();
+    expect(container.querySelector("h2")).toBeNull();
     expect(container.querySelector("[data-navigate]")).toBeNull();
     expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
     expect(api.listIssues).not.toHaveBeenCalled();
@@ -1022,7 +1043,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
 
     await vi.waitFor(() => {
       expect(container.querySelector("[data-page-skeleton]")).toBeNull();
-      expect(container.textContent).toContain("Platform Core");
+      expect(breadcrumbState.breadcrumbs[0]?.label).toBe("Platform Core");
       expect(container.textContent).toContain("Cold slug task");
     });
     expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
@@ -1043,7 +1064,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     });
 
     await vi.waitFor(() => {
-      expect(container.textContent).toContain("Platform Core");
+      expect(breadcrumbState.breadcrumbs[0]?.label).toBe("Platform Core");
     });
     expect(api.getProject).not.toHaveBeenCalled();
 
@@ -1074,7 +1095,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       );
     });
 
-    expect(container.textContent).toContain("Platform Core");
+    expect(breadcrumbState.breadcrumbs[0]?.label).toBe("Platform Core");
     await vi.waitFor(() => {
       expect(api.getProject).toHaveBeenCalledTimes(1);
     });
