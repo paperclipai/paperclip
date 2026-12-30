@@ -540,6 +540,20 @@ beforeEach(() => {
       expect(dictateButton()!.getAttribute("aria-pressed")).toBe("false");
     });
 
+    it("sends the words still being recognized when the draft is sent mid-phrase", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", draftKey: "dictation-mid-phrase" });
+      typeText("Fix the");
+      flushSync(() => dictateButton()!.click());
+      const recognition = FakeRecognition.instances[0]!;
+      recognition.say("login bug", false);
+      await act(async () => sendButton().click());
+      expect(recognition.abort).toHaveBeenCalled();
+      expect(onAdd).toHaveBeenCalledWith("Fix the login bug", undefined, undefined, undefined, expect.any(String));
+      recognition.say("login bug", true);
+      expect(editable().textContent).toBe("");
+    });
+
     it("keeps listening while a held message is sent automatically", async () => {
       const settle: Array<() => void> = [];
       const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));

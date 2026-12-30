@@ -1352,7 +1352,12 @@ export function TaskChatComposer({
     if (disabled || (pause && !canResetPausedConversation)) return;
     // Late speech results must not land in the composer after the draft is sent.
     // A held message is sent from its own copy, so dictation into the draft carries on.
-    if (held === undefined) cancelDictation();
+    if (held === undefined) {
+      if (dictation.listening && dictation.interimText) {
+        changeBody(appendDictatedText(bodyRef.current, dictation.interimText));
+      }
+      cancelDictation();
+    }
     if (creation) {
       // A swarm is started from a comment on an existing task; never create an ordinary task from it.
       if (!creation.errorAction && parseSwarmCommand(bodyRef.current)) {
