@@ -542,11 +542,9 @@
   --side-panel-tab-label-fade-width: var(--sz-32px);
   --sidebar-nav-action-fade-width: calc(var(--spacing) * 4);
   --sidebar-pinned-agent-grid-cols: repeat(3, minmax(0, 1fr));
-  --sidebar-agent-tile-working-bg: color-mix(in srgb, var(--interactive) 6%, transparent);
-  --sidebar-agent-tile-working-ring: color-mix(in srgb, var(--interactive) 20%, transparent);
-  --sidebar-agent-tile-working-glow: 0 0 14px color-mix(in srgb, var(--interactive) 16%, transparent), inset 0 0 0 1px var(--sidebar-agent-tile-working-ring);
-  --sidebar-agent-tile-working-aura: radial-gradient(circle, color-mix(in srgb, var(--interactive) 22%, transparent) 0%, transparent 70%);
-  --motion-sidebar-agent-working-aura: 2.6s;
+  --sidebar-agent-working-glow-rest: drop-shadow(0 0 1.5px color-mix(in srgb, var(--interactive) 72%, transparent)) drop-shadow(0 0 5px color-mix(in srgb, var(--interactive) 38%, transparent));
+  --sidebar-agent-working-glow-peak: drop-shadow(0 0 2px color-mix(in srgb, var(--interactive) 92%, transparent)) drop-shadow(0 0 8px color-mix(in srgb, var(--interactive) 58%, transparent));
+  --motion-sidebar-agent-working-glow: 2.4s;
   --side-panel-tab-radius: var(--radius-xl);
   --side-panel-control-radius: var(--radius-xl);
   --side-panel-launcher-width: var(--sz-320px);
@@ -946,10 +944,8 @@
   --status-task-icon-done: #34d06f;
   --status-task-icon-cancelled: #9a958a;
   --skill-mention-foreground: var(--color-violet-300);
-  --sidebar-agent-tile-working-bg: color-mix(in srgb, var(--interactive) 10%, transparent);
-  --sidebar-agent-tile-working-ring: color-mix(in srgb, var(--interactive) 28%, transparent);
-  --sidebar-agent-tile-working-glow: 0 0 16px color-mix(in srgb, var(--interactive) 22%, transparent), inset 0 0 0 1px var(--sidebar-agent-tile-working-ring);
-  --sidebar-agent-tile-working-aura: radial-gradient(circle, color-mix(in srgb, var(--interactive) 26%, transparent) 0%, transparent 70%);
+  --sidebar-agent-working-glow-rest: drop-shadow(0 0 1.5px color-mix(in srgb, var(--interactive) 80%, transparent)) drop-shadow(0 0 6px color-mix(in srgb, var(--interactive) 46%, transparent));
+  --sidebar-agent-working-glow-peak: drop-shadow(0 0 2px color-mix(in srgb, var(--interactive) 96%, transparent)) drop-shadow(0 0 10px color-mix(in srgb, var(--interactive) 66%, transparent));
 }
 
 .dark:where([data-ui-refresh]),
@@ -7740,13 +7736,6 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 [data-ui-refresh] [data-canonical-toolbar="inbox"] [data-toolbar-search]:not([data-toolbar-search-expandable="true"]) {
   width: var(--design-page-search-width);
 }
-[data-ui-refresh] [data-canonical-toolbar="routines"] .design-toolbar-controls {
-  flex: 1;
-  align-items: center;
-}
-[data-ui-refresh] [data-canonical-toolbar="routines"] .design-toolbar-controls > [data-toolbar-primary] {
-  margin-inline-start: auto;
-}
 @container list-tools (max-width: 46rem) {
   [data-ui-refresh] [data-canonical-toolbar] [data-toolbar-search]:not([data-toolbar-search-expandable="true"]) {
     flex: 1 1 var(--design-page-search-min);
@@ -8849,29 +8838,14 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   animation: pinned-agent-tile-settle var(--motion-duration-slow) var(--motion-ease-out-expo) var(--motion-duration-instant) both;
 }
 
-@layer components {
-  .pinned-agent-tile-working {
-    background-color: var(--sidebar-agent-tile-working-bg);
-  }
-
-  .pinned-agent-tile-working::before {
-    content: "";
-    pointer-events: none;
-    position: absolute;
-    inset: 0;
-    border-radius: inherit;
-    box-shadow: var(--sidebar-agent-tile-working-glow);
-  }
+@keyframes pinned-agent-working-glow-pulse {
+  0%, 100% { filter: var(--sidebar-agent-working-glow-rest); }
+  50% { filter: var(--sidebar-agent-working-glow-peak); }
 }
 
-@keyframes pinned-agent-working-aura-pulse {
-  0%, 100% { opacity: 0.65; }
-  50% { opacity: 1; }
-}
-
-.pinned-agent-working-aura {
-  background: var(--sidebar-agent-tile-working-aura);
-  animation: pinned-agent-working-aura-pulse var(--motion-sidebar-agent-working-aura) var(--motion-ease-in-out) infinite;
+.pinned-agent-working-character {
+  filter: var(--sidebar-agent-working-glow-rest);
+  animation: pinned-agent-working-glow-pulse var(--motion-sidebar-agent-working-glow) var(--motion-ease-in-out) infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -8879,8 +8853,8 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
     animation: none;
   }
 
-  .pinned-agent-working-aura {
+  .pinned-agent-working-character {
     animation: none;
-    opacity: 0.85;
+    filter: var(--sidebar-agent-working-glow-rest);
   }
 }

@@ -33,7 +33,7 @@ import { LockedIssueChip } from "./LockedIssueChip";
 import { agentsApi } from "../api/agents";
 import { getCachedIssueDetail } from "../lib/issueDetailCache";
 import { queryKeys } from "../lib/queryKeys";
-import { parseIssueReferenceFromHref, remarkLinkIssueReferences } from "../lib/issue-reference";
+import { isCompanyBoardPath, parseIssueReferenceFromHref, remarkLinkIssueReferences } from "../lib/issue-reference";
 import {
   createRemarkWorkspaceFileRefs,
   parseWorkspaceFileHref,
@@ -1095,6 +1095,13 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({
         {linkChildren}
       </Link>
     ) : <>{linkChildren}</>;
+  }
+  if (href && isCompanyBoardPath(href, knownPrefixes)) {
+    return (
+      <Link to={href} title={anchorProps.title} style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}>
+        {linkChildren}
+      </Link>
+    );
   }
   return (
     <MarkdownUrlLink href={href} title={anchorProps.title} style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}>

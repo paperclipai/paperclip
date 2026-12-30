@@ -295,4 +295,100 @@ describe("executeEnvironmentTask RPC timeouts", () => {
       30_000,
     );
   });
+
+  it("gives submit the 60s launch budget standalone and caps it by an active executionContext deadline", async () => {
+    const submitOperation = {
+      kind: "submit" as const,
+      preparedLaunchId: "configuration",
+      projectIds: [projectId],
+      bootstrapTicket: "transient-test-ticket",
+      runner: {
+        protocolMin: 1,
+        protocolMax: 1,
+        harness: "codex",
+        runnerId: "runner",
+        leaseId,
+        runId: "run",
+        sessionId: "session",
+        turnId: "turn",
+        itemId: "item",
+      },
+      launch: {
+        runnerVersion: "0.0.1",
+        runnerDigest: `sha256:${"a".repeat(64)}`,
+        maxOutboxBytes: 65_536,
+        p0ReserveBytes: 16_384,
+        maxRuntimeMs: 60_000,
+        maxLifetimeMs: 60_000,
+        reconnectGraceMs: 5_000,
+        lifecyclePolicy: { mode: "per_turn" as const, idleTimeoutMs: null },
+      },
+    };
+    const accepted = { kind: "accepted", taskId: "attempt-1" };
+
+    const standaloneWorkers = makeWorker(accepted);
+    await expect(
+      executeEnvironmentTask(makeDb(), standaloneWorkers as never, {
+        companyId: "company",
+        leaseId,
+        operation: submitOperation,
+      }),
+    ).resolves.toEqual(accepted);
+    expect(standaloneWorkers.call).toHaveBeenCalledWith(
+      "original",
+      "environmentTask",
+      expect.objectContaining({ operation: submitOperation }),
+      60_000,
+    );
+
+    const longContextWorkers = makeWorker(accepted);
+    longContextWorkers.call.mockImplementation(async (...args: any[]) => {
+      args[5]?.();
+      return accepted;
+    });
+    const longContext = new NativeExecutionContext(
+      { binding: { companyId: "company", agentId: "agent", runId: "run" } } as never,
+      120_000,
+    );
+    longContext.pluginSupported = true;
+    try {
+      await expect(
+        executeEnvironmentTask(makeDb(), longContextWorkers as never, {
+          companyId: "company",
+          leaseId,
+          operation: submitOperation,
+          executionContext: longContext,
+        }),
+      ).resolves.toEqual(accepted);
+      expect((longContextWorkers.call.mock.calls[0] as unknown as any[])[3]).toBe(60_000);
+    } finally {
+      longContext.finish();
+    }
+
+    const shortContextWorkers = makeWorker(accepted);
+    shortContextWorkers.call.mockImplementation(async (...args: any[]) => {
+      args[5]?.();
+      return accepted;
+    });
+    const shortContext = new NativeExecutionContext(
+      { binding: { companyId: "company", agentId: "agent", runId: "run" } } as never,
+      25_000,
+    );
+    shortContext.pluginSupported = true;
+    try {
+      await expect(
+        executeEnvironmentTask(makeDb(), shortContextWorkers as never, {
+          companyId: "company",
+          leaseId,
+          operation: submitOperation,
+          executionContext: shortContext,
+        }),
+      ).resolves.toEqual(accepted);
+      const boundedTimeout = (shortContextWorkers.call.mock.calls[0] as unknown as any[])[3] as number;
+      expect(boundedTimeout).toBeGreaterThan(20_000);
+      expect(boundedTimeout).toBeLessThanOrEqual(25_000);
+    } finally {
+      shortContext.finish();
+    }
+  });
 });

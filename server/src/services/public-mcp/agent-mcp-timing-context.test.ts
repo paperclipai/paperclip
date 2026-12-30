@@ -75,12 +75,12 @@ it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("exports one Grok tool span with 
   }
 });
 
-it("still honors the configured root sampler when ingress was unsampled", async () => {
+it.each(["paperclip_grok_read", "paperclip_dot_accept"])("honors the configured root sampler for %s", async (tool) => {
   const root = new AlwaysOffSampler();
   const shouldSample = vi.spyOn(root, "shouldSample");
   const exporter = setupTracing(new ParentBasedSampler({ root }));
   await context.with(trace.setSpanContext(ROOT_CONTEXT, requestParent(TraceFlags.NONE)), async () => {
-    await expect(withAgentMcpSpan("call", async () => true, "agent", "paperclip_grok_read")).resolves.toBe(true);
+    await expect(withAgentMcpSpan("call", async () => true, "agent", tool)).resolves.toBe(true);
   });
   expect(shouldSample).toHaveBeenCalledOnce();
   expect(exporter.getFinishedSpans()).toEqual([]);
@@ -109,6 +109,35 @@ it("exports an unsampled Grok call failure without attaching error details", asy
   expect(exporter.getFinishedSpans()[0]?.parentSpanContext).toBeUndefined();
 });
 
+it.each(["paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_accept"])(
+  "retains the start and duration of %s after unsampled ingress",
+  async (tool) => {
+    const exporter = setupTracing();
+    const parent = requestParent(TraceFlags.NONE);
+    const result = { outcome: "completed", text: "private result" };
+    const work = vi.fn(async () => {
+      const child = trace.getTracer("tool-operations").startSpan("database.select");
+      expect(child.isRecording()).toBe(false);
+      child.end();
+      await setImmediate();
+      return result;
+    });
+
+    await context.with(trace.setSpanContext(ROOT_CONTEXT, parent), async () => {
+      expect(await withAgentMcpSpan("call", work, "private-agent", tool)).toBe(result);
+      expect(trace.getActiveSpan()?.spanContext()).toEqual(parent);
+    });
+
+    expect(work).toHaveBeenCalledOnce();
+    const spans = exporter.getFinishedSpans();
+    expect(spans).toHaveLength(1);
+    expect(spans[0]).toMatchObject({ name: "mcp.agent.call", events: [], links: [] });
+    expect(spans[0]?.attributes).toEqual({ "paperclip.mcp.tool": tool });
+    expect(spans[0]?.parentSpanContext).toBeUndefined();
+    expect(spans[0]!.duration[0] * 1e9 + spans[0]!.duration[1]).toBeGreaterThan(0);
+  },
+);
+
 it("keeps concurrent Grok phase durations scoped to their own calls", async () => {
   const exporter = setupTracing();
   const invoke = (parent: ReturnType<typeof requestParent>, tool: string, phase: "connection" | "dispatch") =>
@@ -136,6 +165,7 @@ it("leaves unknown tools, missing agent identity and other protocols under ingre
     await withAgentMcpSpan("resolve", async () => true, "agent");
     await withAgentMcpSpan("call", async () => true, "agent", "paperclip_grok_unknown");
     await withAgentMcpSpan("call", async () => true, "agent", "paperclip_dot_finish");
+    await withAgentMcpSpan("call", async () => true, null, "paperclip_dot_accept");
     await withAgentMcpSpan("call", async () => true, null, "paperclip_grok_finish");
   });
   expect(exporter.getFinishedSpans()).toEqual([]);
