@@ -10,7 +10,6 @@ type MarkdownNode = {
 const BARE_ISSUE_IDENTIFIER_RE = /^[A-Z][A-Z0-9]*-\d+$/i;
 const ISSUE_SCHEME_RE = /^issue:\/\/:?([^?#\s]+)([?#].*)?$/i;
 const ISSUE_REFERENCE_TOKEN_RE = /issue:\/\/:?[^\s<>()]+|https?:\/\/[^\s<>()]+|\/(?:[^\s<>()/]+\/)*issues\/[A-Z][A-Z0-9]*-\d+(?=$|[\s<>)\],.;!?:])|\b[A-Z][A-Z0-9]*-\d+\b/gi;
-// Case-sensitive, and only at the start of a word, so a path inside a URL or a longer file path never matches.
 const BARE_BOARD_PATH_RE = /(^|[\s(["'“‘—–,;])(\/([A-Z][A-Z0-9]*)(\/[a-z][^\s<>()"'“”‘’`|]*))/g;
 
 function safeDecodeURIComponent(value: string): string | null {
@@ -163,13 +162,6 @@ function linkifyIssueReferencesInText(value: string, knownPrefixes?: Set<string>
   return nodes;
 }
 
-/**
- * Links a bare path to a board page of a company the reader belongs to, such as
- * /ACME/agents/new. Agents write these in question cards and replies, and plain
- * text leaves the reader no way to open the page. The prefix must be a known
- * company and the next segment a real board root, so file paths and API routes
- * stay text. Route templates (/ACME/agents/{id}, /ACME/agents/:id) open nothing.
- */
 function linkifyBoardPathsInText(value: string, knownPrefixes?: Set<string>): MarkdownNode[] {
   const nodes: MarkdownNode[] = [];
   let cursor = 0;
