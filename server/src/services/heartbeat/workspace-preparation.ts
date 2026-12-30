@@ -180,6 +180,8 @@ export interface HeartbeatWorkspacePreparationInput {
     preverifiedAccessPromise?: Promise<
       import("../environment-run-orchestrator.js").VerifiedEnvironmentAccessProof | null
     > | null;
+    /** Optional Wave-2 preloaded active/retained/pending_cleanup plugin lease rows for fast rotation before `environmentResumeLease`. */
+    preloadedPluginLeaseRows?: import("../environment-runtime.js").PreloadedPluginTaskLeaseCandidates;
   };
   config: {
     mergedConfig: Record<string, unknown>;
@@ -1061,6 +1063,9 @@ async function prepareHeartbeatWorkspaceLocked(
     ...(input.deferEnvironmentActivityLogToRunSettlement ? { deferActivityLog: true } : {}),
     ...(input.onWarmAttachedResumeRpc
       ? { onWarmAttachedResumeRpc: input.onWarmAttachedResumeRpc }
+      : {}),
+    ...(input.environment.preloadedPluginLeaseRows
+      ? { preloadedPluginLeaseRows: input.environment.preloadedPluginLeaseRows }
       : {}),
     ...(priorVerificationLease && persistedExecutionWorkspace && persistedExecutionWorkspace.id !== refusedWorkspaceId
       ? { replacementWorkspaceCreation: persistedExecutionWorkspace.id } : {}),

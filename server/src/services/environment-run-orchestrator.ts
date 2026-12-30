@@ -463,6 +463,8 @@ export function environmentRunOrchestrator(
     onBeforeSlowAcquire?: () => Promise<void>;
     /** Optional sidecar work overlapped with attached warm plugin `environmentResumeLease` RPC. */
     onWarmAttachedResumeRpc?: () => Promise<void>;
+    /** Optional Wave-2 preloaded active/retained/pending_cleanup plugin lease rows for fast rotation before `environmentResumeLease`. */
+    preloadedPluginLeaseRows?: import("./environment-runtime.js").PreloadedPluginTaskLeaseCandidates;
   }): Promise<EnvironmentAcquisitionResult> {
     let slowAcquireHookSettled = false;
     const ensureSlowAcquireAuthorized = async () => {
@@ -644,6 +646,9 @@ export function environmentRunOrchestrator(
         : {}),
       ...(environment.driver === "plugin" && input.onWarmAttachedResumeRpc
         ? { onWarmAttachedResumeRpc: input.onWarmAttachedResumeRpc }
+        : {}),
+      ...(environment.driver === "plugin" && input.preloadedPluginLeaseRows
+        ? { preloadedPluginLeaseRows: input.preloadedPluginLeaseRows }
         : {}),
     };
     let leaseRecord: EnvironmentRuntimeLeaseRecord;

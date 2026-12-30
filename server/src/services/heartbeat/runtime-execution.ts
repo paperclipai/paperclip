@@ -68,12 +68,10 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import {
   agents as agentsTable,
   agentWakeupRequests,
-  companies,
   heartbeatRuns,
-  instanceSettings,
   issueComments,
+  issues as issuesTable,
   nativeRunFinalizations,
-  principalPermissionGrants,
   workspaceOperations,
 } from "@paperclipai/db";
 import {
@@ -175,22 +173,84 @@ type Lifecycle = ReturnType<typeof createHeartbeatLifecycle>;
 const interactionPermissionHookedDbs = new WeakSet<object>();
 const INTERACTION_PERMISSION_WATCHED_TABLES: ReadonlySet<unknown> = new Set([
   agentsTable,
-  companies,
-  instanceSettings,
-  principalPermissionGrants,
+  issuesTable,
   agentWakeupRequests,
   issueComments,
 ]);
 let interactionPermissionMutationGeneration = 0;
 
-for (const scope of ["principal_permission_grants", "company_memberships"] as const) {
-  cacheInvalidationBus.subscribe(
-    scope,
-    () => {
-      interactionPermissionMutationGeneration += 1;
-    },
-    { includeLocal: true },
-  );
+// Listen only to the dedicated peer scope so ordinary run/agent/comment writes
+// never touch `principal_permission_grants`, `company_memberships`, attention,
+// or sidebar caches locally or on peers.
+cacheInvalidationBus.subscribe(
+  "agent_interaction_permissions",
+  () => {
+    interactionPermissionMutationGeneration += 1;
+  },
+  { includeLocal: false },
+);
+
+function hasAnyOwnKey(payload: unknown, keys: readonly string[]): boolean {
+  if (!payload || typeof payload !== "object") return true;
+  if (Array.isArray(payload)) {
+    return payload.some((entry) => hasAnyOwnKey(entry, keys));
+  }
+  return keys.some((key) => Object.hasOwn(payload, key));
+}
+
+export function shouldIgnoreInteractionPermissionMutation(input: {
+  table: unknown;
+  method: "insert" | "update" | "delete";
+  payload: unknown;
+}): boolean {
+  const { table, method, payload } = input;
+  if (table === agentsTable) {
+    if (method === "insert") return true;
+    if (method === "update") return !hasAnyOwnKey(payload, ["permissions"]);
+    return false;
+  }
+  if (table === issuesTable) {
+    if (method === "insert") return true;
+    if (method === "update") {
+      return !hasAnyOwnKey(payload, ["assigneeAgentId", "conversationAgentId"]);
+    }
+    return false;
+  }
+  if (table === agentWakeupRequests) {
+    if (method === "insert") {
+      if (!payload || typeof payload !== "object") return false;
+      const rows = Array.isArray(payload) ? payload : [payload];
+      return rows.every(
+        (row) => !row || typeof row !== "object" || (row as { runId?: unknown }).runId == null,
+      );
+    }
+    if (method === "update") {
+      return !hasAnyOwnKey(payload, [
+        "runId",
+        "payload",
+        "requestedByActorType",
+        "requestedByActorId",
+        "source",
+        "reason",
+      ]);
+    }
+    return false;
+  }
+  if (table === issueComments) {
+    if (method === "insert") return true;
+    if (method === "update") {
+      return !hasAnyOwnKey(payload, [
+        "authorAgentId",
+        "derivedAuthorAgentId",
+        "createdByRunId",
+        "authorUserId",
+        "body",
+        "deletedAt",
+      ]);
+    }
+    return false;
+  }
+  return true;
 }
 
 function ensureInteractionPermissionInvalidationHooks(db: Db): void {
@@ -198,14 +258,18 @@ function ensureInteractionPermissionInvalidationHooks(db: Db): void {
   installDrizzleTableSettlementHooks(db, {
     hookedDbs: interactionPermissionHookedDbs,
     watchedTables: INTERACTION_PERMISSION_WATCHED_TABLES,
-    shouldIgnoreMutation: () => false,
+    shouldIgnoreMutation: ({ table, method, payload }) =>
+      shouldIgnoreInteractionPermissionMutation({ table, method, payload }),
     onSettled: ({ companyId, reason }) => {
       interactionPermissionMutationGeneration += 1;
-      publishCacheInvalidation({
-        scope: "principal_permission_grants",
-        ...(companyId ? { companyId } : {}),
-        ...(reason ? { reason } : {}),
-      });
+      publishCacheInvalidation(
+        {
+          scope: "agent_interaction_permissions",
+          ...(companyId ? { companyId } : {}),
+          ...(reason ? { reason } : {}),
+        },
+        { skipLocalSubscribers: true },
+      );
     },
   });
 }
@@ -231,10 +295,12 @@ export function startFastCommitUserInteractionDeliveryCheck(
   },
 ): PrestartedUserInteractionDeliveryCheck | null {
   if (!input.isPureDirectHumanWake) return null;
+  const currentRun = input.getCurrentRun();
+  if (currentRun.processPid) return null;
   ensureInteractionPermissionInvalidationHooks(db);
   const startedGeneration = interactionPermissionMutationGeneration;
   const snapshotRun = {
-    ...input.getCurrentRun(),
+    ...currentRun,
     contextSnapshot: input.context,
   };
   const promise = preparedRunInteractionDeliveryDenied(db, snapshotRun);
@@ -246,6 +312,89 @@ export function startFastCommitUserInteractionDeliveryCheck(
       await promise.catch(() => {});
     },
   };
+}
+
+export type RuntimeInteractionDispatchGate = (<T>(
+  dispatch: (markDispatchStarted: () => void) => Promise<T>,
+) => Promise<{ dispatched: true; resultPromise: Promise<T> } | { dispatched: false }>) & {
+  ensureStarted: () => void;
+};
+
+export function createRuntimeInteractionDispatchGate(
+  db: Db,
+  input: {
+    run: typeof heartbeatRuns.$inferSelect;
+    prestartedInteractionDeniedCheck?: PrestartedUserInteractionDeliveryCheck | null;
+    dispatchResolvedInteractionContinuationWithAtomicGate: HeartbeatRuntimeExecutionInput["control"]["dispatchResolvedInteractionContinuationWithAtomicGate"];
+    cancelRunInternal: HeartbeatRuntimeExecutionInput["services"]["cancelRunInternal"];
+  },
+): RuntimeInteractionDispatchGate {
+  let prestartedInteractionCheck: PrestartedUserInteractionDeliveryCheck | null =
+    input.prestartedInteractionDeniedCheck ?? null;
+  const dispatchWithTiming = <T>(
+    dispatch: (markDispatchStarted: () => void) => Promise<T>,
+  ): Promise<{ dispatched: true; resultPromise: Promise<T> } | { dispatched: false }> => {
+    const checkDenied = async () => {
+      if (prestartedInteractionCheck) {
+        const candidate = prestartedInteractionCheck;
+        prestartedInteractionCheck = null;
+        if (isPrestartedUserInteractionDeliveryCheckValid(candidate)) {
+          const denied = await candidate.promise;
+          if (!denied && isPrestartedUserInteractionDeliveryCheckValid(candidate)) {
+            return false;
+          }
+        } else {
+          await candidate.settle();
+        }
+      }
+      return preparedRunInteractionDeliveryDenied(db, input.run);
+    };
+    const handleDenied = async () => {
+      await input.cancelRunInternal(input.run.id, "Queued agent input is no longer permitted.", {
+        errorCode: INTERACTION_DELIVERY_DENIED,
+        suppressImmediateRecovery: true,
+      });
+    };
+    if (input.dispatchResolvedInteractionContinuationWithAtomicGate.length >= 2) {
+      return dispatchWithAdmissionTiming(
+        input.run.id,
+        (providerDispatch) =>
+          input.dispatchResolvedInteractionContinuationWithAtomicGate(providerDispatch, {
+            checkInteractionDeliveryDenied: checkDenied,
+            onInteractionDeliveryDenied: handleDenied,
+          }),
+        dispatch,
+      );
+    }
+    return (async () => {
+      const denied = await checkDenied();
+      if (denied) {
+        await handleDenied();
+        return { dispatched: false as const };
+      }
+      return dispatchWithAdmissionTiming(
+        input.run.id,
+        input.dispatchResolvedInteractionContinuationWithAtomicGate,
+        dispatch,
+      );
+    })();
+  };
+  return Object.assign(dispatchWithTiming, {
+    ensureStarted: () => {
+      if (prestartedInteractionCheck || input.run.processPid) return;
+      ensureInteractionPermissionInvalidationHooks(db);
+      const startedGeneration = interactionPermissionMutationGeneration;
+      const promise = preparedRunInteractionDeliveryDenied(db, input.run);
+      promise.catch(() => {});
+      prestartedInteractionCheck = {
+        startedGeneration,
+        promise,
+        settle: async () => {
+          await promise.catch(() => {});
+        },
+      };
+    },
+  });
 }
 
 /** Dispatches a prepared run; admission and terminal run status remain owned by the executor. */
@@ -522,57 +671,12 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   const { nativeInstructionWorkingCopy, collectStoppedInstructions, nativeInstructionReservation, releaseInstructionCopy } = input.instructions;
   const { providerTraceCapture, nativeRunnerPreparationSpans, attestedQuestionResponseAtMs, attemptStartedAtMs, environmentAcquireStartedAtMs, environmentRealizeEndedAtMs } = input.trace;
   const { executionControl, executionPhaseContext, dispatchResolvedInteractionContinuationWithAtomicGate } = input.control;
-  let prestartedInteractionCheck: PrestartedUserInteractionDeliveryCheck | null =
-    input.control.prestartedInteractionDeniedCheck ?? null;
-  let prestartedInteractionDeniedPromise: Promise<boolean> | null = null;
-  const dispatchWithTiming = <T>(
-    dispatch: (markDispatchStarted: () => void) => Promise<T>,
-  ): Promise<{ dispatched: true; resultPromise: Promise<T> } | { dispatched: false }> => {
-    const checkDenied = async () => {
-      if (prestartedInteractionCheck) {
-        const candidate = prestartedInteractionCheck;
-        prestartedInteractionCheck = null;
-        if (isPrestartedUserInteractionDeliveryCheckValid(candidate)) {
-          const denied = await candidate.promise;
-          if (!denied && isPrestartedUserInteractionDeliveryCheckValid(candidate)) {
-            return false;
-          }
-        } else {
-          await candidate.settle();
-        }
-      }
-      if (prestartedInteractionDeniedPromise) {
-        const pending = prestartedInteractionDeniedPromise;
-        prestartedInteractionDeniedPromise = null;
-        return pending;
-      }
-      return preparedRunInteractionDeliveryDenied(db, run);
-    };
-    const handleDenied = async () => {
-      await input.services.cancelRunInternal(run.id, "Queued agent input is no longer permitted.", {
-        errorCode: INTERACTION_DELIVERY_DENIED, suppressImmediateRecovery: true,
-      });
-    };
-    if (dispatchResolvedInteractionContinuationWithAtomicGate.length >= 2) {
-      return dispatchWithAdmissionTiming(
-        run.id,
-        (providerDispatch) =>
-          dispatchResolvedInteractionContinuationWithAtomicGate(providerDispatch, {
-            checkInteractionDeliveryDenied: checkDenied,
-            onInteractionDeliveryDenied: handleDenied,
-          }),
-        dispatch,
-      );
-    }
-    return (async () => {
-      const denied = await checkDenied();
-      if (denied) {
-        await handleDenied();
-        return { dispatched: false as const };
-      }
-      return dispatchWithAdmissionTiming(run.id, dispatchResolvedInteractionContinuationWithAtomicGate, dispatch);
-    })();
-  };
+  const dispatchWithTiming = createRuntimeInteractionDispatchGate(db, {
+    run,
+    prestartedInteractionDeniedCheck: input.control.prestartedInteractionDeniedCheck ?? null,
+    dispatchResolvedInteractionContinuationWithAtomicGate,
+    cancelRunInternal: input.services.cancelRunInternal,
+  });
   const { identityRedactor, appendIdentityRedactedLog, onLog, onAdapterEvent, onAdapterEventBatch, onAdapterMeta } = input.output;
   const { executionWorkspacesSvc, instanceSettings, envOrchestrator, upsertTaskSession, getRun, cancelRunInternal, enqueueWakeup, persistRunProcessMetadata, recordCurrentHeartbeatRunRuntimeProgress, dispatchPendingNativeStatusWakeups } = input.services;
   // Native finalization notifies the durable status-wake worker on commit.
@@ -917,10 +1021,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         !runOptions.nativeRestartRecovery &&
         !runOptions.nativeLeaseOwner &&
         hasAllPreEncryptedOutputSecretsInContext(context, outputSecretSources);
-      if (!prestartedInteractionCheck) {
-        prestartedInteractionDeniedPromise = preparedRunInteractionDeliveryDenied(db, run);
-        prestartedInteractionDeniedPromise.catch(() => {});
-      }
+      dispatchWithTiming.ensureStarted();
       const [usageRecorderResult, mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult] = await Promise.allSettled([
         prepareUsageRecorder(),
         !needsLegacyGateway(nativeExecution)

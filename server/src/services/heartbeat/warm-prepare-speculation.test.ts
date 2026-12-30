@@ -565,62 +565,346 @@ describe("startWarmPrepareSpeculation", () => {
     expect(accountSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("skips prestarted interaction-delivery checks on non-user wakes and invalidates on agent permission mutations", async () => {
-    const { agents } = await import("@paperclipai/db");
+  it("re-runs interaction-delivery permission checks on undispatched runs after agent permission changes and prevents provider dispatch without polluting permission caches", async () => {
+    const { randomUUID } = await import("node:crypto");
+    const { eq } = await import("drizzle-orm");
     const {
+      agents,
+      agentWakeupRequests,
+      companies,
+      createDb,
+      heartbeatRuns,
+      issueComments,
+      issues,
+    } = await import("@paperclipai/db");
+    const {
+      getEmbeddedPostgresTestSupport,
+      startEmbeddedPostgresTestDatabase,
+    } = await import("../../__tests__/helpers/embedded-postgres.js");
+    const { cacheInvalidationBus } = await import("../cache-invalidation-bus.js");
+    const { INTERACTION_DELIVERY_DENIED } = await import("../agent-interaction-delivery.js");
+    const {
+      createRuntimeInteractionDispatchGate,
       isPrestartedUserInteractionDeliveryCheckValid,
       startFastCommitUserInteractionDeliveryCheck,
     } = await import("./runtime-execution.js");
-    const makeThenableBuilder = () => {
-      const builder = {
-        where: () => builder,
-        then: (
-          onFulfilled?: (v: unknown[]) => unknown,
-          onRejected?: (e: unknown) => unknown,
-        ) => Promise.resolve([]).then(onFulfilled, onRejected),
-      };
-      return builder;
-    };
-    const fakeDb = {
-      update: () => ({
-        set: () => makeThenableBuilder(),
-      }),
-    } as never;
-    const baseRun = {
-      id: "run-int-1",
-      companyId: "co-1",
-      agentId: "ag-1",
-      processPid: 1234,
-      contextSnapshot: {},
-    } as never;
 
-    expect(
-      startFastCommitUserInteractionDeliveryCheck(fakeDb, {
-        getCurrentRun: () => baseRun,
-        context: {},
-        isPureDirectHumanWake: false,
-      }),
-    ).toBeNull();
+    const support = await getEmbeddedPostgresTestSupport();
+    if (!support.supported) return;
 
-    const prestarted = startFastCommitUserInteractionDeliveryCheck(fakeDb, {
-      getCurrentRun: () => baseRun,
-      context: {},
-      isPureDirectHumanWake: true,
-    });
-    expect(prestarted).not.toBeNull();
-    expect(isPrestartedUserInteractionDeliveryCheckValid(prestarted!)).toBe(true);
-    expect(await prestarted!.promise).toBe(false);
+    const database = await startEmbeddedPostgresTestDatabase("warm-interaction-gate-");
+    const db = createDb(database.connectionString);
+    const permissionCacheSpy = vi.fn();
+    const unsubscribe = cacheInvalidationBus.subscribe(
+      "principal_permission_grants",
+      permissionCacheSpy,
+      { includeLocal: true },
+    );
 
-    // Mutate agents permissions after promise settled: prestarted check immediately invalidates
-    await (
-      fakeDb as unknown as {
-        update: (t: unknown) => { set: (p: Record<string, unknown>) => { where: () => Promise<unknown> } };
-      }
-    )
-      .update(agents)
-      .set({ permissions: { allowAgentComments: false } })
-      .where();
+    try {
+      const companyId = randomUUID();
+      const senderAgentId = randomUUID();
+      const targetAgentId = randomUUID();
+      const issueId = randomUUID();
+      const commentId = randomUUID();
+      const wakeupId = randomUUID();
+      const runId = randomUUID();
 
-    expect(isPrestartedUserInteractionDeliveryCheckValid(prestarted!)).toBe(false);
-  });
+      await db.insert(companies).values({
+        id: companyId,
+        name: "Interaction Gate Co",
+        issuePrefix: companyId.replace(/-/g, "").slice(0, 6).toUpperCase(),
+      });
+      await db.insert(agents).values([
+        {
+          id: senderAgentId,
+          companyId,
+          name: "Sender Agent",
+          adapterType: "process",
+          status: "idle",
+          permissions: {},
+        },
+        {
+          id: targetAgentId,
+          companyId,
+          name: "Target Agent",
+          adapterType: "process",
+          status: "running",
+          permissions: {},
+        },
+      ]);
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Undispatched permission gate task",
+        status: "in_progress",
+        assigneeAgentId: targetAgentId,
+      });
+      await db.insert(issueComments).values({
+        id: commentId,
+        companyId,
+        issueId,
+        authorAgentId: senderAgentId,
+        body: "Peer agent comment delivered before permission revocation",
+      });
+      await db.insert(agentWakeupRequests).values({
+        id: wakeupId,
+        companyId,
+        agentId: targetAgentId,
+        source: "on_demand",
+        triggerDetail: "system",
+        reason: "issue_commented",
+        payload: { issueId, commentId },
+        status: "claimed",
+        runId,
+      });
+      const [undispatchedRun] = await db
+        .insert(heartbeatRuns)
+        .values({
+          id: runId,
+          companyId,
+          agentId: targetAgentId,
+          invocationSource: "on_demand",
+          triggerDetail: "system",
+          status: "running",
+          wakeupRequestId: wakeupId,
+          processPid: null,
+          contextSnapshot: { issueId, wakeCommentId: commentId },
+        })
+        .returning();
+
+      expect(undispatchedRun!.processPid).toBeNull();
+
+      // Non-user wake skips prestart entirely.
+      expect(
+        startFastCommitUserInteractionDeliveryCheck(db, {
+          getCurrentRun: () => undispatchedRun!,
+          context: { issueId, wakeCommentId: commentId },
+          isPureDirectHumanWake: false,
+        }),
+      ).toBeNull();
+
+      // Prestart against the real undispatched run (processPid === null): initially permitted.
+      const prestarted = startFastCommitUserInteractionDeliveryCheck(db, {
+        getCurrentRun: () => undispatchedRun!,
+        context: { issueId, wakeCommentId: commentId },
+        isPureDirectHumanWake: true,
+      });
+      expect(prestarted).not.toBeNull();
+      expect(await prestarted!.promise).toBe(false);
+      expect(isPrestartedUserInteractionDeliveryCheckValid(prestarted!)).toBe(true);
+
+      // Ordinary run status writes neither invalidate the prestarted check nor publish principal_permission_grants.
+      await db
+        .update(agents)
+        .set({ status: "running", lastHeartbeatAt: new Date() })
+        .where(eq(agents.id, targetAgentId));
+      expect(isPrestartedUserInteractionDeliveryCheckValid(prestarted!)).toBe(true);
+      expect(permissionCacheSpy).not.toHaveBeenCalled();
+
+      // Revoke incoming agent-comment permission in Postgres AFTER the prestarted check resolved `false`.
+      await db
+        .update(agents)
+        .set({
+          permissions: {
+            interactions: {
+              canReceiveCommentsFromAgents: false,
+            },
+          },
+        })
+        .where(eq(agents.id, targetAgentId));
+      expect(isPrestartedUserInteractionDeliveryCheckValid(prestarted!)).toBe(false);
+      expect(permissionCacheSpy).not.toHaveBeenCalled();
+
+      // Exercise the real runtime dispatch gate: must re-run the permission check, cancel the run, and block provider dispatch.
+      const cancelRunInternal = vi.fn(async () => null);
+      const providerDispatchSpy = vi.fn(async () => ({ exitCode: 0 }));
+      const dispatchGate = createRuntimeInteractionDispatchGate(db, {
+        run: undispatchedRun!,
+        prestartedInteractionDeniedCheck: prestarted,
+        dispatchResolvedInteractionContinuationWithAtomicGate: async (
+          providerDispatch,
+          gateOptions,
+        ) => {
+          if (await gateOptions?.checkInteractionDeliveryDenied?.()) {
+            await gateOptions?.onInteractionDeliveryDenied?.();
+            return { dispatched: false as const };
+          }
+          return {
+            dispatched: true as const,
+            resultPromise: providerDispatch(() => {}),
+          };
+        },
+        cancelRunInternal: cancelRunInternal as never,
+      });
+
+      const dispatchOutcome = await dispatchGate(providerDispatchSpy);
+      expect(dispatchOutcome).toEqual({ dispatched: false });
+      expect(providerDispatchSpy).not.toHaveBeenCalled();
+      expect(cancelRunInternal).toHaveBeenCalledWith(
+        runId,
+        "Queued agent input is no longer permitted.",
+        expect.objectContaining({
+          errorCode: INTERACTION_DELIVERY_DENIED,
+          suppressImmediateRecovery: true,
+        }),
+      );
+
+      const [persistedRun] = await db
+        .select({ resultJson: heartbeatRuns.resultJson })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, runId));
+      expect(persistedRun?.resultJson).toMatchObject({
+        interactionPermissionDenials: {
+          [commentId]: expect.objectContaining({
+            code: "agent_interaction_denied",
+            permission: "canReceiveCommentsFromAgents",
+          }),
+        },
+      });
+
+      // Verify speculative attached-plugin fast lease rotation + resume metadata sync + atomic revert on resume failure.
+      const { environmentLeases, environments, plugins } = await import("@paperclipai/db");
+      const { environmentService, isFastRotatedControllerFencedLease } = await import(
+        "../environments.js"
+      );
+      const envSvc = environmentService(db);
+      const pluginId = randomUUID();
+      const envId = randomUUID();
+      const prevRunId = randomUUID();
+      const nextRunId = randomUUID();
+      const prevLeaseId = randomUUID();
+
+      const [insertedPlugin] = await db
+        .insert(plugins)
+        .values({
+          id: pluginId,
+          pluginKey: `test.warm-rotate.${pluginId.slice(0, 8)}`,
+          packageName: "@paperclipai/test-warm-rotate",
+          version: "1.0.0",
+          apiVersion: 1,
+          categories: ["workspace"],
+          manifestJson: {
+            id: `test.warm-rotate.${pluginId.slice(0, 8)}`,
+            apiVersion: 1,
+            version: "1.0.0",
+            displayName: "Warm Rotate Test",
+            description: "Test plugin",
+            categories: ["workspace"],
+            capabilities: ["environment.drivers.register"],
+            entrypoints: { worker: "dist/worker.js" },
+          } as never,
+          status: "ready",
+        })
+        .returning({ updatedAt: plugins.updatedAt });
+      const pluginUpdatedAt = insertedPlugin!.updatedAt;
+      await db.insert(environments).values({
+        id: envId,
+        name: `Warm Rotate Env ${envId.slice(0, 8)}`,
+        driver: "plugin",
+        status: "active",
+        config: { pluginKey: `test.warm-rotate.${pluginId.slice(0, 8)}`, driverKey: "sandbox" },
+      });
+      await db.insert(heartbeatRuns).values([
+        {
+          id: prevRunId,
+          companyId,
+          agentId: targetAgentId,
+          invocationSource: "on_demand",
+          status: "succeeded",
+          runtimeMode: "native",
+        },
+        {
+          id: nextRunId,
+          companyId,
+          agentId: targetAgentId,
+          invocationSource: "on_demand",
+          status: "running",
+          runtimeMode: "native",
+        },
+      ]);
+      await db.insert(environmentLeases).values({
+        id: prevLeaseId,
+        companyId,
+        environmentId: envId,
+        executionWorkspaceId: null,
+        issueId,
+        heartbeatRunId: prevRunId,
+        status: "retained",
+        leasePolicy: "reuse_by_environment",
+        provider: "plugin:test:sandbox",
+        providerLeaseId: "prov-lease-1",
+        metadata: {
+          agentId: targetAgentId,
+          pluginId,
+          driverKey: "sandbox",
+          runnerTaskFingerprint: "fp-1",
+          providerMetadata: { remoteCwd: "/work" },
+        },
+      });
+
+      const rotated = await envSvc.tryFastRotateAttachedPluginTaskLease({
+        companyId,
+        environmentId: envId,
+        executionWorkspaceId: null,
+        issueId,
+        heartbeatRunId: nextRunId,
+        agentId: targetAgentId,
+        pluginId,
+        expectedPluginUpdatedAtIso: pluginUpdatedAt.toISOString(),
+        driverKey: "sandbox",
+        provider: "plugin:test:sandbox",
+        expectedProviderLeaseId: "prov-lease-1",
+        expectedFingerprint: "fp-1",
+        checkSessionHandoff: false,
+        overlayMetadata: {
+          agentId: targetAgentId,
+          pluginId,
+          driverKey: "sandbox",
+          runnerTaskFingerprint: "fp-1",
+          runnerTaskLease: true,
+        },
+      });
+      expect(rotated).not.toBeNull();
+      expect(isFastRotatedControllerFencedLease(rotated)).toBe(true);
+
+      const syncedExpiry = new Date("2099-01-01T00:00:00.000Z");
+      const synced = await envSvc.syncFastRotatedAttachedPluginTaskLeaseResume({
+        companyId,
+        heartbeatRunId: nextRunId,
+        leaseId: rotated!.id,
+        expiresAt: syncedExpiry,
+        providerMetadata: { remoteCwd: "/work", resumedGen: 2 },
+      });
+      expect(synced?.expiresAt?.toISOString()).toBe(syncedExpiry.toISOString());
+      expect(synced?.metadata?.providerMetadata).toEqual({ remoteCwd: "/work", resumedGen: 2 });
+      expect(isFastRotatedControllerFencedLease(synced)).toBe(true);
+
+      const reverted = await envSvc.revertFastRotatedAttachedPluginTaskLease({
+        companyId,
+        heartbeatRunId: nextRunId,
+        fastLeaseId: rotated!.id,
+        previousLeaseId: prevLeaseId,
+      });
+      expect(reverted).toBe(true);
+
+      const [restoredPrev] = await db
+        .select()
+        .from(environmentLeases)
+        .where(eq(environmentLeases.id, prevLeaseId));
+      const [deletedFast] = await db
+        .select()
+        .from(environmentLeases)
+        .where(eq(environmentLeases.id, rotated!.id));
+      expect(deletedFast).toBeUndefined();
+      expect(restoredPrev?.status).toBe("retained");
+      expect(restoredPrev?.releasedAt).toBeNull();
+      expect(restoredPrev?.cleanupStatus).toBeNull();
+      expect(restoredPrev?.metadata?.reusableLeaseSuccessor).toBeUndefined();
+    } finally {
+      unsubscribe();
+      await db.$client.end();
+      await database.cleanup();
+    }
+  }, 60_000);
 });

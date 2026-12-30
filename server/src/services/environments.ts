@@ -2785,6 +2785,104 @@ export function environmentService(db: Db) {
       );
     },
 
+    syncFastRotatedAttachedPluginTaskLeaseResume: async (input: {
+      companyId: string;
+      heartbeatRunId: string;
+      leaseId: string;
+      expiresAt: Date | null | undefined;
+      providerMetadata: Record<string, unknown>;
+    }): Promise<EnvironmentLease | null> => {
+      const now = new Date();
+      const [updated] = await db
+        .update(environmentLeases)
+        .set({
+          ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || jsonb_build_object('providerMetadata', ${JSON.stringify(input.providerMetadata)}::jsonb)`,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(environmentLeases.id, input.leaseId),
+            eq(environmentLeases.companyId, input.companyId),
+            eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
+            eq(environmentLeases.status, "active"),
+          ),
+        )
+        .returning();
+      if (!updated) return null;
+      const mapped = toEnvironmentLease(updated);
+      fastRotatedControllerFencedLeases.add(mapped);
+      return mapped;
+    },
+
+    revertFastRotatedAttachedPluginTaskLease: async (input: {
+      companyId: string;
+      heartbeatRunId: string;
+      fastLeaseId: string;
+      previousLeaseId: string;
+    }): Promise<boolean> => {
+      if (typeof (db as { execute?: unknown }).execute !== "function") {
+        return false;
+      }
+      const nowIso = new Date().toISOString();
+      const notificationPairs = buildReusableLeaseAcquireNotificationPairs(
+        input.companyId,
+        input.heartbeatRunId,
+      );
+      return withSingleStatementDatabaseWork(
+        db,
+        async (workConnection, { statementFenceToken, getCommitNotifications }) => {
+          for (const [topic, hint] of notificationPairs) {
+            publishDatabaseWorkSettled(workConnection, topic, hint);
+          }
+          const commitNotifications = getCommitNotifications();
+          const rows = await db.execute<{ restored_id: string }>(sql`
+            WITH statement_fence AS MATERIALIZED (
+              SELECT pg_advisory_xact_lock(hashtextextended(${statementFenceToken}, 0)) AS fenced
+            ),
+            deleted AS (
+              DELETE FROM ${environmentLeases} el
+              WHERE EXISTS (SELECT 1 FROM statement_fence)
+                AND el.id = ${input.fastLeaseId}::uuid
+                AND el.company_id = ${input.companyId}::uuid
+                AND el.heartbeat_run_id = ${input.heartbeatRunId}::uuid
+                AND el.status = 'active'
+                AND el.released_at IS NULL
+                AND coalesce((el.metadata->>'runnerTaskDispatched')::boolean, false) = false
+              RETURNING el.id
+            ),
+            restored AS (
+              UPDATE ${environmentLeases} prev
+              SET
+                status = 'retained',
+                released_at = NULL,
+                cleanup_status = NULL,
+                updated_at = ${nowIso}::timestamptz,
+                metadata = coalesce(prev.metadata, '{}'::jsonb) - 'reusableLeaseSuccessor'
+              WHERE EXISTS (SELECT 1 FROM deleted)
+                AND prev.id = ${input.previousLeaseId}::uuid
+                AND prev.company_id = ${input.companyId}::uuid
+                AND prev.status = 'expired'
+                AND (prev.metadata #>> '{reusableLeaseSuccessor,successorLeaseId}') = ${input.fastLeaseId}
+              RETURNING prev.id::text AS restored_id
+            ),
+            notify_remote AS MATERIALIZED (
+              SELECT pg_notify(${DATABASE_WORK_CHANNEL}, payload)
+              FROM jsonb_array_elements_text(${JSON.stringify(commitNotifications)}::jsonb) AS n(payload)
+              WHERE EXISTS (SELECT 1 FROM restored)
+            )
+            SELECT r.restored_id
+            FROM restored r
+            LEFT JOIN LATERAL (SELECT count(*)::int FROM notify_remote) _nr ON true
+          `);
+          const list = Array.isArray(rows)
+            ? rows
+            : ((rows as { rows?: Array<{ restored_id: string }> }).rows ?? []);
+          return list.length > 0;
+        },
+      );
+    },
+
     releaseLease: async (
       id: string,
       status: Extract<EnvironmentLeaseStatus, "released" | "expired" | "failed" | "retained" | "pending_cleanup"> = "released",

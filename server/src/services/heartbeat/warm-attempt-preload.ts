@@ -1,7 +1,8 @@
 import { types as utilTypes } from "node:util";
-import { and, eq, exists, sql } from "drizzle-orm";
+import { and, eq, exists, inArray, or, sql } from "drizzle-orm";
 import {
   agents,
+  environmentLeases,
   heartbeatRuns,
   pluginCompanySettings,
   plugins,
@@ -212,6 +213,7 @@ export interface WarmAttemptWave2Result<THolderResult = unknown> {
     workspaceId: string;
     promise: Promise<THolderResult>;
   };
+  preloadedPluginLeaseRows?: import("../environment-runtime.js").PreloadedPluginTaskLeaseCandidates;
 }
 
 /**
@@ -652,6 +654,7 @@ export async function executeWarmAttemptWave2<
     workspaceProjectContextRes,
     providersRes,
     settingsRes,
+    pluginLeasesRes,
   ] = await Promise.allSettled([
     skipNonConversationPrepare
       ? Promise.resolve({
@@ -727,6 +730,59 @@ export async function executeWarmAttemptWave2<
         )
       : Promise.resolve(undefined),
     wave1InstanceSettingsPromise ?? instanceSettings.get(),
+    (() => {
+      const candidatePluginEnv =
+        !earlyExternalProvider &&
+        !earlyIsDotRun &&
+        !nativeRestartRecovery &&
+        !nativeLeaseOwner &&
+        agent.adapterType === "paperclip_runner" &&
+        Boolean(w1IssueId) &&
+        wave1.candidateEnvironment &&
+        (wave1.candidateEnvironment as { driver?: unknown }).driver === "plugin" &&
+        (wave1.candidateEnvironment as { status?: unknown }).status === "active" &&
+        typeof (wave1.candidateEnvironment as { id?: unknown }).id === "string"
+          ? (wave1.candidateEnvironment as { id: string; config?: unknown })
+          : null;
+      const candidateDriverKey = candidatePluginEnv
+        ? readNonEmptyString(parseObject(candidatePluginEnv.config).driverKey)
+        : null;
+      if (!candidatePluginEnv || !candidateDriverKey || !w1IssueId) {
+        return Promise.resolve(null);
+      }
+      return retryIdempotentDatabaseOperation(() =>
+        db
+          .select()
+          .from(environmentLeases)
+          .where(
+            and(
+              eq(environmentLeases.companyId, agent.companyId),
+              eq(environmentLeases.environmentId, candidatePluginEnv.id),
+              or(
+                and(
+                  eq(environmentLeases.heartbeatRunId, run.id),
+                  eq(environmentLeases.status, "active"),
+                ),
+                and(
+                  inArray(environmentLeases.status, ["retained", "pending_cleanup"]),
+                  eq(environmentLeases.issueId, w1IssueId),
+                  sql`${environmentLeases.metadata}->>'agentId' = ${agent.id}`,
+                  sql`${environmentLeases.metadata}->>'driverKey' = ${candidateDriverKey}`,
+                  sql`${environmentLeases.metadata}->'portableTaskSuccessor' is null`,
+                ),
+              ),
+            ),
+          )
+          .then((rows) => ({
+            environmentId: candidatePluginEnv.id,
+            issueId: w1IssueId,
+            agentId: agent.id,
+            driverKey: candidateDriverKey,
+            heartbeatRunId: run.id,
+            rows,
+          })),
+      );
+    })(),
   ]);
 
   const prewarmedWorkspaceSourceLock =
@@ -803,6 +859,9 @@ export async function executeWarmAttemptWave2<
     executionContinuationPromise,
     readDecisions,
     executionWorkspaceHolder,
+    ...(pluginLeasesRes.status === "fulfilled" && pluginLeasesRes.value
+      ? { preloadedPluginLeaseRows: pluginLeasesRes.value }
+      : {}),
   };
 }
 
