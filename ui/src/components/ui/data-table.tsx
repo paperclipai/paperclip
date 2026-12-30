@@ -9,6 +9,7 @@ import {
   clampDataTableWidth,
   dataTableFileName,
   dataTableStorageKey,
+  dataTableMinWidth,
   dataTableToCsv,
   defaultDataTableState,
   filterDataTableRows,
@@ -153,7 +154,7 @@ export function DataTable<T>({
         actions={actions}
       />
       <div className="max-w-full overflow-x-auto">
-        <table aria-label={label} className="w-full table-fixed text-sm">
+        <table aria-label={label} className="w-full table-fixed text-sm" style={{ minWidth: dataTableMinWidth(columns, state.widths) }}>
           <colgroup>
             {columns.map((column) => {
               const width = widthOf(column);

@@ -43,6 +43,7 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("DataTable", () => {
@@ -84,15 +85,39 @@ describe("DataTable", () => {
     expect(width).toMatch(/px$/);
   });
 
-  it("exports the filtered, sorted rows as CSV", () => {
+  it("exports every filtered, sorted row as CSV, not only the current page", async () => {
     const created: Blob[] = [];
-    vi.spyOn(URL, "createObjectURL").mockImplementation((blob) => { created.push(blob as Blob); return "blob:test"; });
-    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    vi.stubGlobal("URL", Object.assign(Object.create(URL), {
+      createObjectURL: (blob: Blob) => { created.push(blob); return "blob:test"; },
+      revokeObjectURL: () => undefined,
+    }));
     vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
-    render(rows.slice(0, 2));
+    render();
+    act(() => button("Filters").click());
+    type(container.querySelector<HTMLInputElement>('input[aria-label="Filter Name"]')!, "agent 1");
+    act(() => button("Name").click());
+    act(() => button("Name").click());
+    expect(bodyNames()).toHaveLength(10);
     act(() => button("Export CSV").click());
     expect(created).toHaveLength(1);
     expect(created[0].type).toContain("text/csv");
+    const text = await new Promise<string>((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.readAsText(created[0]);
+    });
+    const lines = text.replace(/^\uFEFF/, "").trim().split(/\r?\n/);
+    expect(lines[0]).toBe("Name,Runs");
+    expect(lines.slice(1).map((line) => line.split(",")[0])).toEqual(
+      ["Agent 19", "Agent 18", "Agent 17", "Agent 16", "Agent 15", "Agent 14", "Agent 13", "Agent 12", "Agent 11", "Agent 10", "Agent 1"],
+    );
+  });
+
+  it("keeps every column readable on narrow screens by letting the table scroll", () => {
+    render();
+    const table = container.querySelector("table")!;
+    expect(table.style.minWidth).toBe("192px");
+    expect(table.parentElement?.className).toContain("overflow-x-auto");
   });
 
   it("shows the empty message, and a different one when filters hide every row", () => {

@@ -48,6 +48,7 @@ const columns: DataTableColumn<CostByUserRow>[] = [
     align: "right",
     value: (row) => row.costCents,
     exportValue: (row) => (row.costCents / 100).toFixed(2),
+    searchValue: (row) => `${(row.costCents / 100).toFixed(2)}`,
     cell: (row) => (
       <>
         <CostAmount costCents={row.costCents} eventCount={row.eventCount} estimatedEventCount={row.estimatedEventCount} unpricedEventCount={row.unpricedEventCount} />
