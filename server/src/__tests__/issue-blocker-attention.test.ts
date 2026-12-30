@@ -23,6 +23,9 @@ import {
 } from "./helpers/embedded-postgres.js";
 import type { Issue } from "@paperclipai/shared";
 import { issueService } from "../services/issues.js";
+import { loadInteractionLane } from "../services/attention-source-lanes.js";
+import { createAttentionReadTiming } from "../services/attention-read-timing.js";
+import { EMPTY_DISMISSAL_MAP } from "../services/attention-post-hydration.js";
 import { buildIssueGraphLivenessIncidentKey } from "../services/recovery/origins.js";
 
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
@@ -410,6 +413,10 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     const attention = async () => (await svc.list(companyId, { status: "blocked" }))
       .find((issue) => issue.id === parentId)?.blockerAttention;
     const review = async () => ((await svc.list(companyId, { issueIds: [issueId] })) as Issue[])[0]?.reviewAttention;
+    const coveringIds = async () => (await loadInteractionLane({
+      readDb: db, companyId, summaryOnly: true, includeQueues: false,
+      timing: createAttentionReadTiming(), dismissals: EMPTY_DISMISSAL_MAP,
+    })).pendingInteractionFacts.map((fact) => fact.id);
     const contextSnapshot = {
       issueId, interactionId, interactionKind: "ask_user_questions",
       source: "issue.interaction.created", wakeReason: "interaction_pending",
@@ -432,6 +439,7 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       state: "stalled", reason: "stalled_review", stalledBlockerCount: 1, blockingTreeLive: false,
     });
     expect((await review())?.state).toBe("stalled");
+    expect(await coveringIds()).toEqual([]);
     const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId));
     expect(card?.status).toBe("pending");
 
@@ -455,6 +463,7 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
     expect(await attention()).toMatchObject(covered);
     expect((await review())?.state).toBe("covered");
+    expect(await coveringIds()).toEqual([interactionId]);
   });
 
   it("does not treat a pending interaction as a covered path when its host has no assignee", async () => {

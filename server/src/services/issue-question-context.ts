@@ -140,7 +140,7 @@ export function inactiveIssueInteractionSql(alias: string): string {
 // A pending question is still answerable if delivery failed. It only stops
 // covering a review when every matching recipient run proves non-delivery.
 // No run history, a started run or a replacement in flight keeps coverage.
-function undeliveredAgentQuestionCondition() {
+export function undeliveredAgentQuestionCondition() {
   return sql<boolean>`case
     when ${ordinaryQuestionCondition()}
       and ${issueThreadInteractions.addresseeAgentId} is not null
@@ -170,10 +170,14 @@ function undeliveredAgentQuestionCondition() {
  * conversational interactions superseded by a newer human comment, while
  * preserving non-feed optional interaction coverage such as `suggest_routine`).
  */
-export function reviewCoverageInteractionCondition() {
+export function reviewCoverageCandidateCondition() {
   return sql<boolean>`(${sql.raw(
     `(${historicalQuestionExpr("issue_thread_interactions")} or ${historicalDeferrableInteractionExpr("issue_thread_interactions")} or ${deferredInteractionExpr("issue_thread_interactions")})`,
-  )}) is not true and not (${undeliveredAgentQuestionCondition()})`;
+  )}) is not true`;
+}
+
+export function reviewCoverageInteractionCondition() {
+  return sql<boolean>`(${reviewCoverageCandidateCondition()}) and not (${undeliveredAgentQuestionCondition()})`;
 }
 
 export function hasGovernedPayload(payload: unknown, keys: readonly string[] = GOVERNED_REVIEW_PAYLOAD_KEYS): boolean {
