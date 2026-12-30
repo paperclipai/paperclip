@@ -692,45 +692,49 @@ export function foundryMcpRoutes(
         return;
       }
       try {
-        const [agentRow] = await db
-          .select({ adapterConfig: agents.adapterConfig })
-          .from(agents)
-          .where(
-            and(
-              eq(agents.companyId, grant.companyId),
-              eq(agents.id, grant.agentId),
-            ),
-          )
-          .limit(1);
-        const rawConfig =
-          agentRow?.adapterConfig &&
-          typeof agentRow.adapterConfig === "object" &&
-          !Array.isArray(agentRow.adapterConfig)
-            ? (agentRow.adapterConfig as Record<string, unknown>)
-            : null;
-        if (!rawConfig || !isAwsAgentCoreRuntimeAgentConfig(rawConfig)) {
-          res.status(422).json({
-            error: "Agent does not have a valid AWS AgentCore Runtime profile",
-          });
-          return;
-        }
-        let parsedProfile: AwsAgentCoreRuntimeRunnerProviderProfile;
-        try {
-          parsedProfile = parseAwsAgentCoreRuntimeProviderProfile(
-            rawConfig,
-            (_code, message) => {
-              throw new Error(message);
-            },
-          );
-        } catch {
-          res.status(422).json({
-            error: "Agent does not have a valid AWS AgentCore Runtime profile",
-          });
-          return;
+        let targetConnectionId = grant.connectionId;
+        if (!targetConnectionId) {
+          const [agentRow] = await db
+            .select({ adapterConfig: agents.adapterConfig })
+            .from(agents)
+            .where(
+              and(
+                eq(agents.companyId, grant.companyId),
+                eq(agents.id, grant.agentId),
+              ),
+            )
+            .limit(1);
+          const rawConfig =
+            agentRow?.adapterConfig &&
+            typeof agentRow.adapterConfig === "object" &&
+            !Array.isArray(agentRow.adapterConfig)
+              ? (agentRow.adapterConfig as Record<string, unknown>)
+              : null;
+          if (!rawConfig || !isAwsAgentCoreRuntimeAgentConfig(rawConfig)) {
+            res.status(422).json({
+              error: "Agent does not have a valid AWS AgentCore Runtime profile",
+            });
+            return;
+          }
+          let parsedProfile: AwsAgentCoreRuntimeRunnerProviderProfile;
+          try {
+            parsedProfile = parseAwsAgentCoreRuntimeProviderProfile(
+              rawConfig,
+              (_code, message) => {
+                throw new Error(message);
+              },
+            );
+          } catch {
+            res.status(422).json({
+              error: "Agent does not have a valid AWS AgentCore Runtime profile",
+            });
+            return;
+          }
+          targetConnectionId = parsedProfile.connectionId;
         }
         const resolved = await resolveCompanyAwsAgentCoreConnection(db, {
           companyId: grant.companyId,
-          connectionId: parsedProfile.connectionId,
+          connectionId: targetConnectionId,
           userId: grant.responsibleUserId,
           agentId: grant.agentId,
           allowSystemSharedWithoutUser: !grant.responsibleUserId,

@@ -1,6 +1,7 @@
 import { and, eq } from "drizzle-orm";
 import {
   type Db,
+  companyMemberships,
   companySecrets,
   connectionGrantMembers,
   connectionGrants,
@@ -146,6 +147,27 @@ function mapConnectionStatus(
   return "connected";
 }
 
+async function hasActiveCompanyUserMembership(
+  db: Db,
+  companyId: string,
+  userId: string | null | undefined,
+): Promise<boolean> {
+  if (!userId) return false;
+  const [row] = await db
+    .select({ id: companyMemberships.id })
+    .from(companyMemberships)
+    .where(
+      and(
+        eq(companyMemberships.companyId, companyId),
+        eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, userId),
+        eq(companyMemberships.status, "active"),
+      ),
+    )
+    .limit(1);
+  return Boolean(row);
+}
+
 export async function listCompanyAwsAgentCoreConnections(
   db: Db,
   input: {
@@ -154,6 +176,12 @@ export async function listCompanyAwsAgentCoreConnections(
     allowSystemSharedWithoutUser?: boolean;
   },
 ): Promise<AwsAgentCoreConnectionSummary[]> {
+  if (
+    input.userId &&
+    !(await hasActiveCompanyUserMembership(db, input.companyId, input.userId))
+  ) {
+    return [];
+  }
   const [rows, audienceRows] = await Promise.all([
     db
       .select({ connection: toolConnections, grant: connectionGrants })
@@ -257,6 +285,14 @@ export async function authorizeCompanyAwsAgentCoreConnection(
   db: Db,
   input: AuthorizeAwsAgentCoreConnectionInput,
 ): Promise<AuthorizedCompanyAwsAgentCoreConnection> {
+  if (
+    input.userId &&
+    !(await hasActiveCompanyUserMembership(db, input.companyId, input.userId))
+  ) {
+    throw forbidden(
+      "Active company membership is required to use this AWS Bedrock & AgentCore connection.",
+    );
+  }
   const rows = (
     await db
       .select({ connection: toolConnections, grant: connectionGrants })
@@ -359,6 +395,20 @@ export async function authorizeCompanyAwsAgentCoreConnection(
     );
   }
 
+  if (
+    selected.grant.kind === "user" &&
+    (!selected.grant.subjectUserId ||
+      !(await hasActiveCompanyUserMembership(
+        db,
+        input.companyId,
+        selected.grant.subjectUserId,
+      )))
+  ) {
+    throw forbidden(
+      "The owner of this personal AWS Bedrock & AgentCore connection is no longer an active company member.",
+    );
+  }
+
   const credentialRef = selected.grant.credentialSecretRefs?.find(
     (ref) => ref.configPath === "ai.credential" && Boolean(ref.secretId),
   );
@@ -389,10 +439,10 @@ export async function authorizeCompanyAwsAgentCoreConnection(
         (install.targetType === "agent" && install.targetId === input.agentId),
     );
     const permittedPersonalUninstalled =
+      input.allowUninstalledPersonal === true &&
       selected.grant.kind === "user" &&
       Boolean(input.userId) &&
-      selected.grant.subjectUserId === input.userId &&
-      (input.allowUninstalledPersonal === true || allInstalls.length === 0);
+      selected.grant.subjectUserId === input.userId;
     const permittedSharedUninstalled =
       input.allowUninstalledShared === true &&
       selected.grant.kind === "organization";

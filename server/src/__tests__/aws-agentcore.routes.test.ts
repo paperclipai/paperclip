@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   agents,
   companyMemberships,
+  connectionGrantMembers,
+  connectionGrants,
   heartbeatRuns,
   instanceSettings,
   toolConnectionInstalls,
@@ -86,12 +88,13 @@ const AGENT_ID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 const RUNTIME_ARN =
   "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/strands_agent-abc123";
 
-function createRouteGuardDb(
+  function createRouteGuardDb(
   actor: Express.Request["actor"],
   options: {
     enableAwsAgentcore?: boolean;
     runStatus?: string;
     hasExistingConnection?: boolean;
+    agentConnectionId?: string;
   } = {},
 ): Db {
   const enableAwsAgentcore = options.enableAwsAgentcore ?? true;
@@ -133,7 +136,7 @@ function createRouteGuardDb(
                 adapterConfig: {
                   provider: "aws_agentcore",
                   agentCoreMode: "runtime",
-                  connectionId: CONN_ID,
+                  connectionId: options.agentConnectionId ?? CONN_ID,
                   runtimeArn: RUNTIME_ARN,
                   agentCoreAgentName: "strands_agent",
                   agentCoreProtocol: "invocations",
@@ -201,7 +204,7 @@ function createRouteGuardDb(
                 adapterConfig: {
                   provider: "aws_agentcore",
                   agentCoreMode: "runtime",
-                  connectionId: CONN_ID,
+                  connectionId: options.agentConnectionId ?? CONN_ID,
                   runtimeArn: RUNTIME_ARN,
                   agentCoreAgentName: "strands_agent",
                   agentCoreProtocol: "invocations",
@@ -221,6 +224,7 @@ function buildApp(
   options: {
     enableAwsAgentcore?: boolean;
     hasExistingConnection?: boolean;
+    agentConnectionId?: string;
     fetch?: typeof fetch;
   } = {},
 ) {
@@ -516,8 +520,16 @@ describe("AWS Bedrock & AgentCore routes, experimental gates, ProviderApiPlaceme
       .send({});
     expect(hijackAttempt.status).toBe(401);
 
-    // Local runner holding the dedicated `token_refresh` token succeeds!
-    const legitimateRefresh = await request(app)
+    // Local runner holding the dedicated `token_refresh` token succeeds AND stays
+    // pinned to the run's saved `CONN_ID` even if the agent's current adapterConfig
+    // is edited mid-run to point at a different connection!
+    const editedAgentConnId = "99999999-9999-4999-8999-999999999999";
+    const { app: editedAgentApp } = buildApp(adminActor, {
+      enableAwsAgentcore: true,
+      agentConnectionId: editedAgentConnId,
+    });
+    resolveConnectionMock.mockClear();
+    const legitimateRefresh = await request(editedAgentApp)
       .post(`/api/mcp/foundry-runs/${runId}`)
       .set("Authorization", `Bearer ${refreshToken}`)
       .set("x-paperclip-agentcore-action", "refresh_aws_credentials")
@@ -525,6 +537,13 @@ describe("AWS Bedrock & AgentCore routes, experimental gates, ProviderApiPlaceme
     expect(legitimateRefresh.status).toBe(200);
     expect(legitimateRefresh.body.accessKeyId).toBe("ASIAREFRESHED1234567");
     expect(legitimateRefresh.body.sessionToken).toBe("refreshed-session-token");
+    expect(resolveConnectionMock).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        companyId: COMPANY_A,
+        connectionId: CONN_ID,
+      }),
+    );
 
     // Revoking at run end invalidates both tokens immediately
     prepared.revoke();
@@ -596,5 +615,139 @@ describe("AWS Bedrock & AgentCore routes, experimental gates, ProviderApiPlaceme
       if (prevMcpBase !== undefined) process.env.PAPERCLIP_FOUNDRY_MCP_PUBLIC_BASE_URL = prevMcpBase;
       if (prevAllow !== undefined) process.env.PAPERCLIP_ALLOW_LOOPBACK_AGENTCORE_ENDPOINT = prevAllow;
     }
+  });
+
+  it("denies AWS connection access when responsible user membership is inactive or when personal connection installs were removed", async () => {
+    const {
+      authorizeCompanyAwsAgentCoreConnection:
+        realAuthorizeCompanyAwsAgentCoreConnection,
+    } = await vi.importActual<
+      typeof import("../services/aws-agentcore/connection-resolver.js")
+    >("../services/aws-agentcore/connection-resolver.js");
+    const makeResolverDb = (opts: {
+      activeMember: boolean;
+      grantKind: "organization" | "user";
+      installs: Array<{ targetType: string; targetId: string }>;
+    }) => {
+      const withChain = (rows: unknown[]) =>
+        Object.assign(Promise.resolve(rows), {
+          limit: async () => rows,
+        });
+      return {
+        select: () => ({
+          from: (table: unknown) => ({
+            innerJoin: () => ({
+              where: () =>
+                withChain([
+                  {
+                    connection: {
+                      id: CONN_ID,
+                      companyId: COMPANY_A,
+                      connectionPurpose: "ai",
+                      name: "AWS Account",
+                      enabled: true,
+                      status: "active",
+                      healthStatus: "ok",
+                      config: {
+                        ai: {
+                          provider: "openai",
+                          method: "api_key",
+                          routing: {
+                            kind: "aws-agentcore",
+                            protocol: "chat",
+                            models: [],
+                            awsAgentcore: {
+                              region: "us-east-1",
+                              authMode: "iam_role_oidc",
+                              roleArn: "arn:aws:iam::123456789012:role/test",
+                            },
+                          },
+                        },
+                      },
+                    },
+                    grant: {
+                      id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+                      companyId: COMPANY_A,
+                      connectionId: CONN_ID,
+                      kind: opts.grantKind,
+                      subjectUserId: opts.grantKind === "user" ? "user-1" : null,
+                      status: "active",
+                      credentialSecretRefs: [
+                        {
+                          configPath: "ai.credential",
+                          secretId: "77777777-7777-4777-8777-777777777777",
+                        },
+                      ],
+                    },
+                  },
+                ]),
+            }),
+            where: () => {
+              if (table === companyMemberships) {
+                return withChain(opts.activeMember ? [{ id: "mem-1" }] : []);
+              }
+              if (table === connectionGrantMembers) {
+                return withChain([]);
+              }
+              if (table === toolConnectionInstalls) {
+                return withChain(opts.installs);
+              }
+              return withChain([]);
+            },
+          }),
+        }),
+      } as unknown as Db;
+    };
+
+    // 1. Removed/suspended company member cannot access even an organization-wide grant
+    await expect(
+      realAuthorizeCompanyAwsAgentCoreConnection(
+        makeResolverDb({
+          activeMember: false,
+          grantKind: "organization",
+          installs: [{ targetType: "company", targetId: COMPANY_A }],
+        }),
+        {
+          companyId: COMPANY_A,
+          connectionId: CONN_ID,
+          userId: "user-1",
+          agentId: AGENT_ID,
+        },
+      ),
+    ).rejects.toThrow(/Active company membership is required/);
+
+    // 2. Removing the last agent installation on a personal connection revokes agent access
+    await expect(
+      realAuthorizeCompanyAwsAgentCoreConnection(
+        makeResolverDb({
+          activeMember: true,
+          grantKind: "user",
+          installs: [],
+        }),
+        {
+          companyId: COMPANY_A,
+          connectionId: CONN_ID,
+          userId: "user-1",
+          agentId: AGENT_ID,
+        },
+      ),
+    ).rejects.toThrow(/not permitted for this agent/);
+
+    // 3. Explicit setup-time allowUninstalledPersonal=true still succeeds for active owner
+    const allowedDuringSetup = await realAuthorizeCompanyAwsAgentCoreConnection(
+      makeResolverDb({
+        activeMember: true,
+        grantKind: "user",
+        installs: [],
+      }),
+      {
+        companyId: COMPANY_A,
+        connectionId: CONN_ID,
+        userId: "user-1",
+        agentId: AGENT_ID,
+        allowUninstalledPersonal: true,
+      },
+    );
+    expect(allowedDuringSetup.connectionId).toBe(CONN_ID);
   });
 });

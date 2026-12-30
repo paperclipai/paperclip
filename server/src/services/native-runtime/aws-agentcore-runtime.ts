@@ -159,6 +159,7 @@ export async function prepareAwsAgentCoreRuntime(input: {
       agentId: execution.binding.agentId,
       issueId: execution.binding.issueId,
       purpose: "token_refresh",
+      connectionId: profile.connectionId,
     });
     environment.AWS_AGENTCORE_CREDENTIALS_REFRESH_URL = `${baseUrl}${refreshMinted.urlPath}`;
     environment.AWS_AGENTCORE_CREDENTIALS_REFRESH_BEARER = refreshMinted.token;
