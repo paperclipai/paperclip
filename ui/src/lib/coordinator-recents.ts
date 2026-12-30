@@ -27,8 +27,9 @@ function storageKeyForScope(scope: string): string {
   return `${COORDINATOR_PROJECT_VISITS_STORAGE_PREFIX}${encodeURIComponent(scope)}`;
 }
 
-const snapshotCache = new Map<string, { raw: string | null; value: CoordinatorProjectVisits }>();
-const memoryFallback = new Map<string, CoordinatorProjectVisits>();
+const snapshotCache = new Map<string, { raw: string | null; sessionVersion: number; value: CoordinatorProjectVisits }>();
+const sessionAdditions = new Map<string, Record<string, number>>();
+const sessionVersions = new Map<string, number>();
 
 function emptyVisits(scope: string): CoordinatorProjectVisits {
   return { scope, entries: {} };
@@ -43,34 +44,64 @@ function normalizeProjectVisitEntries(rawEntries: unknown): Record<string, numbe
     valid.push([projectId, timestamp]);
   }
   if (valid.length > MAX_COORDINATOR_PROJECT_VISITS) {
-    valid.sort((a, b) => b[1] - a[1]);
+    valid.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
     valid.length = MAX_COORDINATOR_PROJECT_VISITS;
   }
   return Object.fromEntries(valid);
 }
 
+function mergeProjectVisitEntries(
+  base: Record<string, number>,
+  additions?: Record<string, number>,
+): Record<string, number> {
+  if (!additions) return normalizeProjectVisitEntries(base);
+  const merged: Record<string, number> = { ...base };
+  for (const [projectId, timestamp] of Object.entries(additions)) {
+    const existing = merged[projectId];
+    if (existing === undefined || timestamp > existing) {
+      merged[projectId] = timestamp;
+    }
+  }
+  return normalizeProjectVisitEntries(merged);
+}
+
+function sameEntries(a: Record<string, number>, b: Record<string, number>): boolean {
+  const keysA = Object.keys(a);
+  if (keysA.length !== Object.keys(b).length) return false;
+  return keysA.every((key) => b[key] === a[key]);
+}
+
+function parseStoredEntries(raw: string | null): Record<string, number> {
+  if (!raw) return {};
+  try {
+    return normalizeProjectVisitEntries(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+
 export function readCoordinatorProjectVisits(scope: string): CoordinatorProjectVisits {
   if (!scope) return emptyVisits("");
   const key = storageKeyForScope(scope);
+  const version = sessionVersions.get(scope) ?? 0;
+  const local = sessionAdditions.get(scope);
+  let raw: string | null = null;
   if (typeof window !== "undefined") {
     try {
-      const raw = window.localStorage.getItem(key);
-      const cached = snapshotCache.get(scope);
-      if (cached && cached.raw === raw) return cached.value;
-      const entries = raw ? normalizeProjectVisitEntries(JSON.parse(raw)) : {};
-      const value: CoordinatorProjectVisits = { scope, entries };
-      snapshotCache.set(scope, { raw, value });
-      memoryFallback.set(scope, value);
-      return value;
+      raw = window.localStorage.getItem(key);
     } catch {
-      // Fall through to in-memory fallback when browser storage is unavailable or corrupted.
+      raw = null;
     }
   }
-  const existing = memoryFallback.get(scope);
-  if (existing) return existing;
-  const fallback = emptyVisits(scope);
-  memoryFallback.set(scope, fallback);
-  return fallback;
+  const cached = snapshotCache.get(scope);
+  if (cached && cached.raw === raw && cached.sessionVersion === version) {
+    return cached.value;
+  }
+  const storedEntries = parseStoredEntries(raw);
+  const entries = mergeProjectVisitEntries(storedEntries, local);
+  const value: CoordinatorProjectVisits = { scope, entries };
+  snapshotCache.set(scope, { raw, sessionVersion: version, value });
+  return value;
 }
 
 export function recordProjectRecentVisit(
@@ -102,23 +133,43 @@ export function persistCoordinatorProjectVisit(
   const previous = readCoordinatorProjectVisits(scope);
   const next = recordProjectRecentVisit(previous, scope, project, now);
   if (next === previous) return previous;
-  memoryFallback.set(scope, next);
-  const raw = JSON.stringify(next.entries);
+  const recordedAt = next.entries[project.id];
+  const nextLocal = recordedAt !== undefined
+    ? mergeProjectVisitEntries(sessionAdditions.get(scope) ?? {}, { [project.id]: recordedAt })
+    : (sessionAdditions.get(scope) ?? {});
+  sessionAdditions.set(scope, nextLocal);
+  const nextVersion = (sessionVersions.get(scope) ?? 0) + 1;
+  sessionVersions.set(scope, nextVersion);
+
+  const key = storageKeyForScope(scope);
+  let persistedValue = next;
   if (typeof window !== "undefined") {
+    let latestRaw: string | null = null;
     try {
-      window.localStorage.setItem(storageKeyForScope(scope), raw);
-      snapshotCache.set(scope, { raw, value: next });
+      latestRaw = window.localStorage.getItem(key);
     } catch {
-      // In-memory fallback still keeps the visit visible for the current session.
-      snapshotCache.delete(scope);
+      latestRaw = null;
+    }
+    const mergedEntries = mergeProjectVisitEntries(parseStoredEntries(latestRaw), nextLocal);
+    persistedValue = { scope, entries: mergedEntries };
+    const serialized = JSON.stringify(mergedEntries);
+    try {
+      window.localStorage.setItem(key, serialized);
+      snapshotCache.set(scope, { raw: serialized, sessionVersion: nextVersion, value: persistedValue });
+    } catch {
+      // Storage may be full (getItem works while setItem throws). Keep the visit in
+      // sessionAdditions and cache against the current raw value so later reads preserve it.
+      snapshotCache.set(scope, { raw: latestRaw, sessionVersion: nextVersion, value: persistedValue });
     }
     window.dispatchEvent(
       new CustomEvent<{ scope: string }>(COORDINATOR_PROJECT_VISITS_UPDATED_EVENT, {
         detail: { scope },
       }),
     );
+  } else {
+    snapshotCache.set(scope, { raw: null, sessionVersion: nextVersion, value: persistedValue });
   }
-  return next;
+  return persistedValue;
 }
 
 export function subscribeCoordinatorProjectVisits(
@@ -132,10 +183,27 @@ export function subscribeCoordinatorProjectVisits(
     if (!detail?.scope || detail.scope === scope) listener();
   };
   const onStorage = (event: StorageEvent) => {
-    if (event.key === null || event.key === key) {
-      snapshotCache.delete(scope);
-      listener();
+    if (event.key !== null && event.key !== key) return;
+    snapshotCache.delete(scope);
+    const local = sessionAdditions.get(scope);
+    if (event.key === key && event.newValue !== null && local && Object.keys(local).length > 0) {
+      const remoteEntries = parseStoredEntries(event.newValue);
+      const reconciled = mergeProjectVisitEntries(remoteEntries, local);
+      if (!sameEntries(remoteEntries, reconciled)) {
+        const serialized = JSON.stringify(reconciled);
+        try {
+          window.localStorage.setItem(key, serialized);
+          snapshotCache.set(scope, {
+            raw: serialized,
+            sessionVersion: sessionVersions.get(scope) ?? 0,
+            value: { scope, entries: reconciled },
+          });
+        } catch {
+          // If storage is full, sessionAdditions still preserves local visits on read.
+        }
+      }
     }
+    listener();
   };
   window.addEventListener(COORDINATOR_PROJECT_VISITS_UPDATED_EVENT, onLocalUpdate);
   window.addEventListener("storage", onStorage);
@@ -147,7 +215,8 @@ export function subscribeCoordinatorProjectVisits(
 
 export function resetCoordinatorProjectVisitsForTests(): void {
   snapshotCache.clear();
-  memoryFallback.clear();
+  sessionAdditions.clear();
+  sessionVersions.clear();
 }
 
 export function buildCoordinatorRecents({

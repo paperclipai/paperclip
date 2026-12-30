@@ -246,6 +246,56 @@ describe("CoordinatorSidebar Recents ordering", () => {
     expect(readCoordinatorProjectVisits(scope)).toEqual({ scope, entries: { "proj-mem": 7_000 } });
   });
 
+  it("keeps visits visible when storage is full (only setItem throws)", () => {
+    const scope = getCoordinatorProjectVisitsScope("company-1", "user-1");
+    const storageKey = `${COORDINATOR_PROJECT_VISITS_STORAGE_PREFIX}${encodeURIComponent(scope)}`;
+    localStorage.setItem(storageKey, JSON.stringify({ "proj-existing": 3_000 }));
+
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("QuotaExceededError", "QuotaExceededError");
+    });
+
+    persistCoordinatorProjectVisit("company-1", "user-1", makeProject("proj-new", 1_000), 8_000);
+    const visits = readCoordinatorProjectVisits(scope);
+    expect(visits).toEqual({
+      scope,
+      entries: { "proj-existing": 3_000, "proj-new": 8_000 },
+    });
+    expect(readCoordinatorProjectVisits(scope)).toBe(visits);
+  });
+
+  it("reconciles concurrent cross-tab writes without losing visits or looping", () => {
+    const scope = getCoordinatorProjectVisitsScope("company-1", "user-1");
+    const storageKey = `${COORDINATOR_PROJECT_VISITS_STORAGE_PREFIX}${encodeURIComponent(scope)}`;
+    const listener = vi.fn();
+    const unsubscribe = subscribeCoordinatorProjectVisits(scope, listener);
+
+    // Tab A records proj-a.
+    persistCoordinatorProjectVisit("company-1", "user-1", makeProject("proj-a", 1_000), 5_000);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // Tab B concurrently overwrites storage with only proj-b.
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+    const concurrentPayload = JSON.stringify({ "proj-b": 6_000 });
+    localStorage.setItem(storageKey, concurrentPayload);
+    setItemSpy.mockClear();
+
+    window.dispatchEvent(new StorageEvent("storage", { key: storageKey, newValue: concurrentPayload }));
+
+    // Tab A reconciles and restores proj-a alongside proj-b in storage.
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    const reconciledRaw = localStorage.getItem(storageKey)!;
+    expect(JSON.parse(reconciledRaw)).toEqual({ "proj-a": 5_000, "proj-b": 6_000 });
+    expect(readCoordinatorProjectVisits(scope).entries).toEqual({ "proj-a": 5_000, "proj-b": 6_000 });
+
+    // Receiving the already-reconciled payload does not trigger another write.
+    setItemSpy.mockClear();
+    window.dispatchEvent(new StorageEvent("storage", { key: storageKey, newValue: reconciledRaw }));
+    expect(setItemSpy).not.toHaveBeenCalled();
+
+    unsubscribe();
+  });
+
   it("ignores other scopes, tolerates invalid chat timestamps, and scans large collections linearly", () => {
     const scope = "company-1:user-1";
     const agents = Array.from({ length: 150 }, (_, index) => makeAgent(`agent-${index}`));
