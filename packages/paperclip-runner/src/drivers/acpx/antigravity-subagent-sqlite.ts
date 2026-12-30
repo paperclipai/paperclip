@@ -113,6 +113,11 @@ interface SqliteCacheEntry<T> {
   value: T;
 }
 
+interface SelectedSqliteRow {
+  jsonStrings: string[];
+  toolRow: Record<string, unknown> | null;
+}
+
 export interface AntigravityConversationSummaryRecord {
   title: string | null;
   status: string | null;
@@ -440,10 +445,14 @@ function inspectSqliteRows(
     } catch {
       continue;
     }
-    for (const item of rows.reverse()) {
+    const selectedRows: SelectedSqliteRow[] = [];
+    let reservedEntries = entries.length;
+    for (const item of rows) {
       if (signal?.aborted) return null;
+      if (reservedEntries >= MAX_SQLITE_ENTRIES) break;
+      const jsonStrings: string[] = [];
       for (const field of SNAPSHOT_JSON_COLUMN_NAMES) {
-        if (entries.length >= MAX_SQLITE_ENTRIES) break;
+        if (reservedEntries >= MAX_SQLITE_ENTRIES) break;
         const raw = item[field];
         if (typeof raw !== "string") continue;
         const trimmed = raw.trim();
@@ -451,15 +460,24 @@ function inspectSqliteRows(
         const byteLen = Buffer.byteLength(trimmed, "utf8");
         if (parsedBytes + byteLen > MAX_SQLITE_SNAPSHOT_PARSE_BYTES) continue;
         parsedBytes += byteLen;
-        try {
-          const parsed = JSON.parse(trimmed);
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            entries.push(parsed as Record<string, unknown>);
-          }
-        } catch {
-          continue;
-        }
+        reservedEntries += 1;
+        jsonStrings.push(trimmed);
       }
+      let toolRow: Record<string, unknown> | null = null;
+      if (
+        reservedEntries < MAX_SQLITE_ENTRIES &&
+        (typeof item.tool_name === "string" || typeof item.tool === "string")
+      ) {
+        reservedEntries += 1;
+        toolRow = item;
+      }
+      if (jsonStrings.length > 0 || toolRow !== null) {
+        selectedRows.push({ jsonStrings, toolRow });
+      }
+    }
+    for (let index = rows.length - 1; index >= 0; index -= 1) {
+      if (signal?.aborted) return null;
+      const item = rows[index]!;
       const itemModel = trimmedString(item.model ?? item.applied_model, 240);
       if (itemModel) model = itemModel;
       const itemSummary = trimmedString(item.summary ?? item.title ?? item.last_message, 400);
@@ -475,11 +493,24 @@ function inspectSqliteRows(
           if (itemStatus) status = itemStatus;
         }
       }
-      if (
-        entries.length < MAX_SQLITE_ENTRIES &&
-        (typeof item.tool_name === "string" || typeof item.tool === "string")
-      ) {
-        entries.push(item);
+    }
+    for (let index = selectedRows.length - 1; index >= 0; index -= 1) {
+      if (signal?.aborted) return null;
+      const selected = selectedRows[index]!;
+      for (const rawJson of selected.jsonStrings) {
+        if (signal?.aborted) return null;
+        if (entries.length >= MAX_SQLITE_ENTRIES) break;
+        try {
+          const parsed = JSON.parse(rawJson);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            entries.push(parsed as Record<string, unknown>);
+          }
+        } catch {
+          continue;
+        }
+      }
+      if (selected.toolRow !== null && entries.length < MAX_SQLITE_ENTRIES) {
+        entries.push(selected.toolRow);
       }
     }
   }
@@ -585,8 +616,10 @@ export async function readConversationSummaryIndex(
             160,
           );
           if (!id || !UUID_PATTERN.test(id)) continue;
+          const normalizedId = id.toLowerCase();
+          if (result.has(normalizedId)) continue;
           const rawTitle = trimmedString(item.title ?? item.summary ?? item.role, 240);
-          result.set(id.toLowerCase(), {
+          result.set(normalizedId, {
             title: rawTitle
               ? sanitizeAntigravityArtifactText(rawTitle, workspaceVariants, 240)
               : null,

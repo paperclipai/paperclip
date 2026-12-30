@@ -16,6 +16,7 @@ import {
   MAX_SQLITE_DB_BYTES,
   MAX_SQLITE_ENTRIES,
   MAX_SQLITE_JSON_FIELD_CHARS,
+  MAX_SQLITE_SNAPSHOT_PARSE_BYTES,
   readConversationSqliteSnapshot,
   readConversationSummaryIndex,
 } from "./antigravity-subagent-sqlite.js";
@@ -428,5 +429,206 @@ describe("Antigravity artifact confinement and bounded SQLite reader", () => {
       summaryMisses: 0,
       summaryHits: 0,
     });
+  });
+
+  it("spends SQLite parse byte and entry budgets on newest rows first and preserves chronological order", async () => {
+    const { cliRoot } = await makeSandbox();
+    const convDir = join(cliRoot, "conversations");
+    await mkdir(convDir, { recursive: true });
+    const convId = "88888888-8888-4888-8888-888888888888";
+
+    const db = new DatabaseSync(join(convDir, `${convId}.db`));
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE steps (
+        id INTEGER PRIMARY KEY,
+        model TEXT,
+        payload TEXT,
+        status TEXT
+      );
+    `);
+    const insertStep = db.prepare(
+      "INSERT INTO steps (model, payload, status) VALUES (?, ?, ?)",
+    );
+
+    const padding = "p".repeat(28_000);
+    let olderBytes = 0;
+    for (let index = 0; index < 12; index += 1) {
+      const payload = JSON.stringify({
+        PLANNER_RESPONSE: {
+          model: "gemini-4-neon-low",
+          tool_calls: [
+            {
+              id: `call_old_${index}`,
+              name: "read_file",
+              args: { Path: `/work/repo/old_${index}.ts`, toolSummary: `Read old_${index}.ts` },
+              output: padding,
+            },
+          ],
+          response: `Stale older answer ${index}`,
+        },
+      });
+      olderBytes += Buffer.byteLength(payload, "utf8");
+      insertStep.run("gemini-4-neon-low", payload, "running");
+    }
+    expect(olderBytes).toBeGreaterThan(MAX_SQLITE_SNAPSHOT_PARSE_BYTES);
+
+    insertStep.run(
+      "gemini-4-neon-high",
+      JSON.stringify({
+        PLANNER_RESPONSE: {
+          model: "gemini-4-neon-high",
+          tool_calls: [
+            {
+              id: "call_new_1",
+              name: "read_file",
+              args: { Path: "/work/repo/new_1.ts", toolSummary: "Read new_1.ts" },
+            },
+          ],
+        },
+      }),
+      "running",
+    );
+    insertStep.run(
+      "gemini-4-neon-high",
+      JSON.stringify({
+        PLANNER_RESPONSE: {
+          model: "gemini-4-neon-high",
+          tool_calls: [
+            {
+              id: "call_new_2",
+              name: "edit_file",
+              args: { Path: "/work/repo/new_2.ts", toolSummary: "Edit new_2.ts" },
+            },
+          ],
+        },
+      }),
+      "running",
+    );
+    insertStep.run(
+      "gemini-4-neon-high",
+      JSON.stringify({
+        stop_reason: "end_turn",
+        PLANNER_RESPONSE: {
+          model: "gemini-4-neon-high",
+          response: "Final answer after /work/repo/new_2.ts.",
+        },
+      }),
+      null,
+    );
+
+    try {
+      const completedSnap = await readConversationSqliteSnapshot(cliRoot, convId, ["/work/repo"]);
+      expect(completedSnap).not.toBeNull();
+      expect(completedSnap!.model).toBe("gemini-4-neon-high");
+      expect(completedSnap!.status).toBe("completed");
+      expect(completedSnap!.latestSummary).toBe("Final answer after new_2.ts.");
+      expect(completedSnap!.latestAction).toBe("Edit new_2.ts");
+      const completedCallIds = completedSnap!.toolCalls.map((call) => call.callId);
+      expect(completedCallIds.slice(-2)).toEqual(["call_new_1", "call_new_2"]);
+      expect(completedCallIds).not.toContain("call_old_0");
+      expect(completedCallIds).not.toContain("call_old_1");
+      expect(completedCallIds).not.toContain("call_old_2");
+
+      insertStep.run(
+        "gemini-4-neon-high",
+        JSON.stringify({
+          stop_reason: "error",
+          PLANNER_RESPONSE: {
+            model: "gemini-4-neon-high",
+            response: "Child failed on final check.",
+          },
+        }),
+        null,
+      );
+
+      const failedSnap = await readConversationSqliteSnapshot(cliRoot, convId, ["/work/repo"]);
+      expect(failedSnap).not.toBeNull();
+      expect(failedSnap!.status).toBe("failed");
+      expect(failedSnap!.latestSummary).toBe("Child failed on final check.");
+      expect(failedSnap!.toolCalls.map((call) => call.callId).slice(-2)).toEqual([
+        "call_new_1",
+        "call_new_2",
+      ]);
+      expect(failedSnap!.toolCalls.map((call) => call.callId)).not.toContain("call_old_0");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("spends MAX_SQLITE_ENTRIES on newest rows first and keeps newest duplicate summary record", async () => {
+    const { cliRoot } = await makeSandbox();
+    const convDir = join(cliRoot, "conversations");
+    await mkdir(convDir, { recursive: true });
+    const convId = "99999999-9999-4999-8999-999999999999";
+
+    const db = new DatabaseSync(join(convDir, `${convId}.db`));
+    db.exec(`
+      CREATE TABLE steps (
+        id INTEGER PRIMARY KEY,
+        payload TEXT,
+        data TEXT,
+        json TEXT,
+        content TEXT
+      );
+    `);
+    const insertStep = db.prepare(
+      "INSERT INTO steps (payload, data, json, content) VALUES (?, ?, ?, ?)",
+    );
+    for (let row = 0; row < 80; row += 1) {
+      const makeEntry = (suffix: string) =>
+        JSON.stringify({
+          PLANNER_RESPONSE: {
+            tool_calls: [{ id: `row_${row}_${suffix}`, name: "read_file" }],
+          },
+        });
+      insertStep.run(
+        makeEntry("payload"),
+        makeEntry("data"),
+        makeEntry("json"),
+        row === 79
+          ? JSON.stringify({
+              stop_reason: "end_turn",
+              PLANNER_RESPONSE: { response: "Newest entry budget answer." },
+            })
+          : makeEntry("content"),
+      );
+    }
+
+    const summaryDb = new DatabaseSync(join(cliRoot, "conversation_summaries.db"));
+    summaryDb.exec(`
+      CREATE TABLE summaries (
+        id INTEGER PRIMARY KEY,
+        conversation_id TEXT,
+        title TEXT,
+        status TEXT,
+        model TEXT
+      );
+    `);
+    const insertSummary = summaryDb.prepare(
+      "INSERT INTO summaries (conversation_id, title, status, model) VALUES (?, ?, ?, ?)",
+    );
+    insertSummary.run(convId, "Older Summary Title", "running", "gemini-4-neon-low");
+    insertSummary.run(convId.toUpperCase(), "Newest Summary Title", "completed", "gemini-4-neon-high");
+
+    try {
+      const snapshot = await readConversationSqliteSnapshot(cliRoot, convId);
+      expect(snapshot).not.toBeNull();
+      expect(snapshot!.status).toBe("completed");
+      expect(snapshot!.latestSummary).toBe("Newest entry budget answer.");
+      const callIds = snapshot!.toolCalls.map((call) => call.callId);
+      expect(callIds.slice(-3)).toEqual(["row_79_payload", "row_79_data", "row_79_json"]);
+      expect(callIds).not.toContain("row_0_payload");
+
+      const index = await readConversationSummaryIndex(cliRoot);
+      expect(index.get(convId)).toEqual({
+        title: "Newest Summary Title",
+        status: "completed",
+        model: "gemini-4-neon-high",
+      });
+    } finally {
+      db.close();
+      summaryDb.close();
+    }
   });
 });
