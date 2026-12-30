@@ -71,6 +71,37 @@ describe("remote managed runtime", () => {
     }
   });
 
+  it("makes private runtime directory writable before recursive removal so read-only files and subdirectories can be deleted", async () => {
+    runSshCommand.mockResolvedValueOnce({ stdout: "/tmp/paperclip-ssh-runtime.readonly\n", stderr: "" });
+    const restore = vi.fn(async () => {});
+    const runtime = await prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "readonly-test", adapterKey: "codex", workspaceLocalDir: "/unused", syncWorkspace: false,
+      privateRuntime: true, assets: [{ key: "home", localDir: "/fixture", restore }],
+    });
+    await runtime.restoreWorkspace();
+    const cleanupCall = runSshCommand.mock.calls.find(call => typeof call[1] === "string" && call[1].includes("/tmp/paperclip-ssh-runtime.readonly"));
+    expect(cleanupCall).toBeDefined();
+    expect(cleanupCall![1]).toBe("chmod -R u+w -- '/tmp/paperclip-ssh-runtime.readonly' 2>/dev/null || true; rm -rf -- '/tmp/paperclip-ssh-runtime.readonly'");
+  });
+
+  it("does not fail workspace restore when disposable private runtime cleanup fails after successful restore", async () => {
+    runSshCommand.mockResolvedValueOnce({ stdout: "/tmp/paperclip-ssh-runtime.cleanupfail\n", stderr: "" });
+    const restore = vi.fn(async () => {});
+    const runtime = await prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "cleanup-fail-test", adapterKey: "codex", workspaceLocalDir: "/unused", syncWorkspace: false,
+      privateRuntime: true, assets: [{ key: "home", localDir: "/fixture", restore }],
+    });
+    runSshCommand.mockRejectedValueOnce(new Error("SSH cleanup timeout or permission denied"));
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(runtime.restoreWorkspace()).resolves.toBeUndefined();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   it("isolates managed credentials for overlapping in-place SSH runs and removes each private runtime after copy-back", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-credentials-"));
     cleanupDirs.push(rootDir);
@@ -94,8 +125,8 @@ describe("remote managed runtime", () => {
     await first.restoreWorkspace();
     expect(restore).toHaveBeenCalledTimes(1);
     expect(restore).toHaveBeenCalledWith(expect.objectContaining({ assetDir: "/tmp/paperclip-ssh-runtime.first/home" }));
-    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), "rm -rf -- '/tmp/paperclip-ssh-runtime.first'", expect.anything());
-    expect(runSshCommand.mock.calls.some(call => call[1] === "rm -rf -- '/tmp/paperclip-ssh-runtime.second'")).toBe(false);
+    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), "chmod -R u+w -- '/tmp/paperclip-ssh-runtime.first' 2>/dev/null || true; rm -rf -- '/tmp/paperclip-ssh-runtime.first'", expect.anything());
+    expect(runSshCommand.mock.calls.some(call => call[1]?.includes("paperclip-ssh-runtime.second"))).toBe(false);
     expect(prepareWorkspaceForSshExecution).not.toHaveBeenCalled();
     await second.restoreWorkspace();
   });
@@ -127,7 +158,7 @@ describe("remote managed runtime", () => {
     });
     if (phase === "staging") await expect(prepare).rejects.toThrow("staging failed");
     else await expect((await prepare).restoreWorkspace()).rejects.toThrow("refresh failed");
-    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), "rm -rf -- '/tmp/paperclip-ssh-runtime.failed'", expect.anything());
+    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), "chmod -R u+w -- '/tmp/paperclip-ssh-runtime.failed' 2>/dev/null || true; rm -rf -- '/tmp/paperclip-ssh-runtime.failed'", expect.anything());
   });
 
   it("restores runtime assets without restoring an in-place SSH workspace", async () => {

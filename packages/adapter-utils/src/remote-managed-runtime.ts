@@ -157,8 +157,13 @@ export async function prepareRemoteManagedRuntime(input: {
   let privateRuntimeDir: string | null = null;
   const cleanupPrivateRuntime = async () => {
     if (!privateRuntimeDir) return;
-    await runSshCommand(input.spec, `rm -rf -- ${shellQuote(privateRuntimeDir)}`, { timeoutMs: 15_000 });
+    const target = privateRuntimeDir;
     privateRuntimeDir = null;
+    await runSshCommand(
+      input.spec,
+      `chmod -R u+w -- ${shellQuote(target)} 2>/dev/null || true; rm -rf -- ${shellQuote(target)}`,
+      { timeoutMs: 15_000 },
+    );
   };
 
   const preparedWorkspace = syncWorkspace
@@ -301,7 +306,15 @@ export async function prepareRemoteManagedRuntime(input: {
       }); } catch (error) { failure ??= error; }
     }
     if (!input.retainRuntime) {
-      try { await cleanupPrivateRuntime(); } catch (error) { failure ??= error; }
+      try {
+        await cleanupPrivateRuntime();
+      } catch (error) {
+        if (failure) {
+          // Preserve earlier workspace/asset failure
+        } else {
+          console.warn("Failed to clean up remote private runtime directory:", error);
+        }
+      }
     }
     if (failure) throw failure;
   };
