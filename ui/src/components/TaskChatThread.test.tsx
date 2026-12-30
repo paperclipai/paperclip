@@ -5628,6 +5628,46 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     expect(takeover()).not.toBeNull();
   });
 
+  it("keeps a governed confirmation reachable in the composer pending indicator after a newer user message", async () => {
+    const governed = {
+      ...genericPendingRequestConfirmationInteraction,
+      id: "governed-tool-action",
+      title: "Approve production deploy",
+      createdAt: old.createdAt,
+      effectiveResolverPolicySource: "company_cap" as const,
+    };
+    const show = (comments = movedOn.slice(0, 0)) => render(<TaskChatThread {...props} comments={comments} interactions={[governed]} />);
+    show();
+    expect(takeover()).not.toBeNull();
+    await act(async () => show(movedOn));
+    // Sending or having a newer user comment collapses the full takeover so typing stays free,
+    // but the governed gate must remain reachable via the composer pending indicator.
+    expect(takeover()).toBeNull();
+    expect(pendingIndicator()).not.toBeNull();
+    await act(async () => pendingIndicator()!.click());
+    expect(takeover()).not.toBeNull();
+  });
+
+  it.each(["not_creator", "human_only"] as const)("keeps a plain confirmation reachable in the composer pending indicator on a %s review issue after a newer user message", async (issueReviewPolicy) => {
+    const plainReview = {
+      ...genericPendingRequestConfirmationInteraction,
+      id: `${issueReviewPolicy}-review-confirmation`,
+      title: "Approve deliverable",
+      createdAt: old.createdAt,
+      effectiveResolverPolicySource: "requested" as const,
+    };
+    const show = (comments = movedOn.slice(0, 0)) => render(
+      <TaskChatThread {...props} issueReviewPolicy={issueReviewPolicy} comments={comments} interactions={[plainReview]} />,
+    );
+    show();
+    expect(takeover()).not.toBeNull();
+    await act(async () => show(movedOn));
+    expect(takeover()).toBeNull();
+    expect(pendingIndicator()).not.toBeNull();
+    await act(async () => pendingIndicator()!.click());
+    expect(takeover()).not.toBeNull();
+  });
+
   it.each([true, false])("keeps a new confirmation open when an earlier message finishes sending (success=%s)", async success => {
     const request = genericPendingRequestConfirmationInteraction;
     const next = { ...request, id: "new-review", title: "New review", createdAt: new Date("2026-11-06T12:00:00Z") };

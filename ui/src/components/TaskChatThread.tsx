@@ -523,6 +523,7 @@ function resolvedWithoutUserFacingResponse(value: unknown): boolean {
 }
 
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
+  issueReviewPolicy?: Issue["reviewPolicy"];
   conversationMode?: boolean;
   secondaryQueriesReady?: boolean;
   creationActivity?: ActivityEvent[];
@@ -554,6 +555,60 @@ type PendingComposerInput =
       interaction: TaskChatInteractionItem["interaction"];
       label: string;
     };
+
+/**
+ * Mirrors server `deferrableInteractionExpr` in `issue-question-context.ts`:
+ * governed gates stay reachable in the composer pending indicator even after a
+ * newer user comment, while conversational requests collapse into history.
+ */
+function isGovernedPendingInteraction(
+  interaction: TaskChatInteractionItem["interaction"],
+  issueReviewPolicy?: Issue["reviewPolicy"],
+): boolean {
+  if (
+    (issueReviewPolicy === "not_creator" || issueReviewPolicy === "human_only") &&
+    interaction.kind !== "ask_user_questions"
+  ) {
+    return true;
+  }
+  if (
+    interaction.effectiveResolverPolicySource != null &&
+    interaction.effectiveResolverPolicySource !== "requested"
+  ) {
+    return true;
+  }
+  if (interaction.addresseeAgentId) return true;
+  if (interaction.kind === "connection_intent") return true;
+  const payload = interaction.payload as unknown as Record<string, unknown> | undefined;
+  if (!payload) return false;
+  if (
+    payload.toolAction !== undefined ||
+    payload.secretProposal !== undefined ||
+    payload.connectionAuthorization !== undefined ||
+    payload.projectGitAuthorization !== undefined ||
+    payload.qualityReview !== undefined
+  ) {
+    return true;
+  }
+  const target = payload.target as { type?: unknown } | undefined;
+  if (target?.type === "issue_document") return true;
+  if (
+    interaction.kind === "request_item_verdicts" &&
+    Array.isArray(payload.items) &&
+    payload.items.some(
+      (item) =>
+        Boolean(
+          item &&
+            typeof item === "object" &&
+            "qualityReview" in item &&
+            (item as { qualityReview?: unknown }).qualityReview != null,
+        ),
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
 
 function durableInputLabel(
   interaction: TaskChatInteractionItem["interaction"],
@@ -823,6 +878,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     suggestedAssigneeValue,
     assigneeAdapterOverrides,
     issueStatus,
+    issueReviewPolicy = null,
     issueAssigneeAgentId = null,
     onAcceptInteraction,
     onRejectInteraction,
@@ -3379,10 +3435,15 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     !isInputDismissed(input) && !(input.kind === "durable"
       && latestUserComment && toMs(input.interaction.createdAt) < toMs(latestUserComment.createdAt))),
   [pendingComposerInputs, isInputDismissed, latestUserComment]);
-  const pendingReminderInputs = useMemo(() => currentPendingInputs.filter(input =>
-    !(input.kind === "durable" && input.interaction.kind === "ask_user_questions")),
-  [currentPendingInputs]);
   const currentPendingKeys = useMemo(() => new Set(currentPendingInputs.map(input => input.key)), [currentPendingInputs]);
+  const pendingReminderInputs = useMemo(() => pendingComposerInputs.filter(input => {
+    if (input.kind === "durable") {
+      const governed = isGovernedPendingInteraction(input.interaction, issueReviewPolicy);
+      if (input.interaction.kind === "ask_user_questions" && !governed) return false;
+      if (governed) return !input.interaction.dismissedAt;
+    }
+    return currentPendingKeys.has(input.key);
+  }), [pendingComposerInputs, currentPendingKeys, issueReviewPolicy]);
   const [takeoverMode, setTakeoverMode] = useState<"open" | "normal">("open");
   const [selectedPendingKey, setSelectedPendingKey] = useState<string | null>(
     null,
@@ -3433,9 +3494,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     : undefined;
   const openPendingTakeover = useCallback(() => {
     inputSelectionVersionRef.current += 1;
-    if (!pendingReminderInputs.some(input => input.key === selectedPendingInput?.key)) {
-      setSelectedPendingKey(pendingReminderInputs[0]?.key ?? null);
-    }
+    const nextKey = pendingReminderInputs.some(input => input.key === selectedPendingInput?.key)
+      ? selectedPendingInput!.key
+      : (pendingReminderInputs[0]?.key ?? null);
+    explicitlyOpenedInputRef.current = nextKey;
+    setSelectedPendingKey(nextKey);
     setTakeoverMode("open");
   }, [pendingReminderInputs, selectedPendingInput]);
   const selectedPendingReminderIndex = selectedPendingInput
@@ -3523,7 +3586,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
       setTakeoverMode("normal");
       try {
         await onAdd(...args);
-        dismissInput(pendingComposerInputs.map(input => input.kind === "durable" ? input.interaction.id : input.key));
+        dismissInput(
+          pendingComposerInputs
+            .filter(input => input.kind !== "durable" || !isGovernedPendingInteraction(input.interaction, issueReviewPolicy))
+            .map(input => input.kind === "durable" ? input.interaction.id : input.key),
+        );
       } catch (error) {
         if (inputSelectionVersionRef.current === selectionVersion) {
           explicitlyOpenedInputRef.current = selectedPendingInput?.key ?? null;
@@ -3534,7 +3601,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         throw error;
       }
     },
-    [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode],
+    [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode, issueReviewPolicy],
   );
   // A message an MCP Apps view proposed, sent only after the viewer clicked
   // Send, through the same path as a typed message.
