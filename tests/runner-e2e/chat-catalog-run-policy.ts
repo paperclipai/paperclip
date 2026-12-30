@@ -69,9 +69,27 @@ export function chatCatalogSupersededQueuedRuns(runs: ChatRun[], source?: ChatIs
       && !chatCatalogReassignedQueuedRun(other, source) && Date.parse(other.createdAt ?? "") >= created);
   });
 }
+export const CHAT_CATALOG_MAX_HELD_ANSWER_RUNS = 1;
+export function chatCatalogHeldAnswerRuns(runs: ChatRun[], source?: ChatIssue): ChatRun[] {
+  return runs.filter(run => {
+    const wake = record(run.contextSnapshot), issueId = taskId(run);
+    return run.status === "cancelled" && run.errorCode === "issue_not_in_progress" && record(run.resultJson).stopReason === "issue_not_in_progress"
+      && !run.startedAt && !run.logRef && !run.nativeIssueId && typeof issueId === "string" && issueId.length > 0 && issueId !== source?.id
+      && wake.source === "issue.interaction.respond" && wake.interactionStatus === "answered" && typeof wake.interactionId === "string"
+      && runs.some(other => {
+        const waiting = record(record(other.resultJson).nativeResult), continuation = record(waiting.continuation);
+        return other.id !== run.id && other.status === "succeeded" && other.agentId === run.agentId && other.companyId === run.companyId && taskId(other) === issueId
+          && waiting.reportedWorkDisposition === "yielded" && continuation.kind === "response_wake" && continuation.idempotencyKey === `interaction-response:${wake.interactionId}`;
+      });
+  });
+}
+function heldAnswerWorkContinued(held: ChatRun, runs: ChatRun[]): boolean {
+  const created = Date.parse(held.createdAt ?? "");
+  return Number.isFinite(created) && runs.some(run => run.agentId !== held.agentId && run.companyId === held.companyId && taskId(run) === taskId(held) && Date.parse(run.createdAt ?? "") >= created);
+}
 /** The raw ledger without superseded queued runs: the runs that count as provider work. */
 export function chatCatalogProviderRuns(runs: ChatRun[], source?: ChatIssue): ChatRun[] {
-  const superseded = new Set([...chatCatalogSupersededQueuedRuns(runs, source), ...chatCatalogSkippedReportRuns(runs, source)].map(run => run.id));
+  const superseded = new Set([...chatCatalogSupersededQueuedRuns(runs, source), ...chatCatalogSkippedReportRuns(runs, source), ...chatCatalogHeldAnswerRuns(runs, source)].map(run => run.id));
   return runs.filter(run => !superseded.has(run.id));
 }
 export function chatCatalogSkippedReportRuns(runs: ChatRun[], source?: ChatIssue): ChatRun[] {
@@ -163,6 +181,9 @@ export function gradeChatCatalogRuns(input: {
   ];
   if (superseded.length) checks.push({ id: "catalog-superseded-queued-runs", passed: superseded.length <= CHAT_CATALOG_MAX_SUPERSEDED_QUEUED_RUNS,
     detail: "A queued run retired before it started because its task changed assignee is lifecycle, not provider work, only when the new assignee ran on that task; at most one per case." });
+  const heldAnswers = chatCatalogHeldAnswerRuns(input.runs, source);
+  if (heldAnswers.length) checks.push({ id: "catalog-held-task-answers", passed: heldAnswers.length <= CHAT_CATALOG_MAX_HELD_ANSWER_RUNS && heldAnswers.every(run => heldAnswerWorkContinued(run, runs)),
+    detail: "The answer to a card its agent was waiting on may stay unstarted only when someone else held the task and another agent then worked on it; at most one per case." });
   if (continued.length) checks.push({ id: "catalog-continued-turns", passed: continued.length <= CHAT_CATALOG_MAX_CONTINUED_TURNS,
     detail: "A run the repeated-call brake ended counts with the one successor that finished its turn; at most one such turn per case." });
   if (c.expectedCancelledWorkerRun !== undefined || c.runPolicy?.kind === "source-settled-with-active-work" && c.runPolicy.expectedWorkerCancellation !== undefined) {

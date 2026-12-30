@@ -5587,7 +5587,7 @@
       "product-journeys/task-panel.ts",
       "chat-scenarios/task-coordination.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime.independent-review.v10",
+    "oracleVersion": "paperclip.chat-catalog.runtime.independent-review.v11",
     "coverageGaps": [],
     "expectedRunCount": 7,
     "minimumRunCount": 5,
