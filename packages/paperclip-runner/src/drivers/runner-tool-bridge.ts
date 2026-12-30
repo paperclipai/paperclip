@@ -16,6 +16,7 @@ import { RepeatedToolInputRejectionGuard } from "./repeated-tool-input-rejection
 import { toolInputVariantError } from "../contracts/tool-input-variants.js";
 
 import {
+  advertisedRunnerToolInputSchema,
   PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_BLOCK_TOOL_DESCRIPTION,
   PRP_BLOCK_TOOL_NAME,
@@ -23,6 +24,22 @@ import {
   PRP_COMPLETION_TOOL_DESCRIPTION,
   PRP_COMPLETION_TOOL_NAME,
 } from "../contracts/completion-result.js";
+import {
+  ANTIGRAVITY_MCP_TOOL_LIST_BUDGET,
+  TOOL_LIST_BUDGET_DIAGNOSTIC_SCHEMA,
+  antigravityBridgeToolListBudget,
+  applyToolListBudget,
+  estimateToolListBytes,
+  type RunnerToolListBudget,
+} from "./tool-list-budget.js";
+
+export {
+  ANTIGRAVITY_MCP_TOOL_LIST_BUDGET,
+  TOOL_LIST_BUDGET_DIAGNOSTIC_SCHEMA,
+  antigravityBridgeToolListBudget,
+  estimateToolListBytes,
+  type RunnerToolListBudget,
+};
 
 export const RUNNER_TOOL_SCOPE_TOKEN_HEADER = "x-paperclip-runner-scope-token";
 
@@ -76,6 +93,11 @@ export interface RunnerToolBridgeOptions {
    * including `paperclip_finish` and `paperclip_block`. Calls are still
    * validated against the original full schemas. */
   compactToolSchemas?: boolean;
+  /** Optional declaration byte budget for `tools/list`. When the served catalog
+   * would exceed this budget, reserved lifecycle and core coordination tools
+   * are kept first and overflow tools are omitted from `tools/list` while
+   * remaining admitted for `tools/call`. */
+  toolListBudget?: RunnerToolListBudget;
 }
 
 export interface RunnerToolBridge {
@@ -109,6 +131,7 @@ const DEFAULT_REQUEST_BODY_TIMEOUT_MS = 30_000;
 const MAX_CALLS = 2_048;
 const MAX_RESULT_CHUNK_BYTES = 64 * 1024;
 const PROVIDER_TOOL_USE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const CLIENT_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const RESERVED_TOOLS: readonly RunnerToolDefinition[] = [
   {
     name: PRP_COMPLETION_TOOL_NAME,
@@ -149,6 +172,81 @@ export function canonicalRunnerToolName(name: string): string {
   return trimmed;
 }
 
+const RESERVED_TOOL_NAMES = new Set(RESERVED_TOOLS.map((tool) => tool.name));
+export const SERVED_SCHEMA_CACHE_MAX_ENTRIES = 1024;
+export const SERVED_SCHEMA_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+type ServedSchemaCacheEntry = { schema: Record<string, unknown>; bytes: number };
+const servedSchemaCache = new Map<string, ServedSchemaCacheEntry>();
+let servedSchemaCacheBytes = 0;
+
+export function servedToolSchemaCacheStats(): { entries: number; bytes: number } {
+  return { entries: servedSchemaCache.size, bytes: servedSchemaCacheBytes };
+}
+
+function forgetServedSchemaEntry(key: string): void {
+  const existing = servedSchemaCache.get(key);
+  if (!existing) return;
+  servedSchemaCache.delete(key);
+  servedSchemaCacheBytes -= existing.bytes;
+}
+
+function rememberServedSchemaEntry(key: string, schema: Record<string, unknown>): void {
+  const bytes = Buffer.byteLength(JSON.stringify(schema), "utf8");
+  if (bytes > SERVED_SCHEMA_CACHE_MAX_BYTES) return;
+  forgetServedSchemaEntry(key);
+  servedSchemaCache.set(key, { schema, bytes });
+  servedSchemaCacheBytes += bytes;
+  for (const oldest of servedSchemaCache.keys()) {
+    if (
+      servedSchemaCache.size <= SERVED_SCHEMA_CACHE_MAX_ENTRIES
+      && servedSchemaCacheBytes <= SERVED_SCHEMA_CACHE_MAX_BYTES
+    ) {
+      break;
+    }
+    forgetServedSchemaEntry(oldest);
+  }
+}
+
+function deepFreezeSchema<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const nested of Object.values(value)) deepFreezeSchema(nested);
+  }
+  return value;
+}
+
+function getServedToolSchema(
+  tool: RunnerToolDefinition,
+  cacheKey: string | undefined,
+  schemaPatternDialect: RunnerToolBridgeOptions["schemaPatternDialect"],
+  compactToolSchemas: boolean,
+): Record<string, unknown> {
+  const fullKey = cacheKey
+    ? `${tool.name}\0${cacheKey}\0${schemaPatternDialect ?? ""}\0${compactToolSchemas ? "1" : "0"}`
+    : undefined;
+  if (fullKey) {
+    const cached = servedSchemaCache.get(fullKey);
+    if (cached) {
+      servedSchemaCache.delete(fullKey);
+      servedSchemaCache.set(fullKey, cached);
+      return cached.schema;
+    }
+  }
+  let inputSchema = advertisedRunnerToolInputSchema(tool.name, tool.inputSchema);
+  if (schemaPatternDialect === "re2") {
+    inputSchema = re2PortableSchema(inputSchema) as Record<string, unknown>;
+  }
+  if (compactToolSchemas) {
+    inputSchema = compactToolInputSchema(inputSchema) as Record<string, unknown>;
+  }
+  if (fullKey) {
+    const frozen = deepFreezeSchema(inputSchema);
+    rememberServedSchemaEntry(fullKey, frozen);
+    return frozen;
+  }
+  return inputSchema;
+}
+
 /** Start one authenticated, loopback-only MCP endpoint for a closed run catalog. */
 export async function startRunnerToolBridge(
   options: RunnerToolBridgeOptions,
@@ -166,36 +264,45 @@ export async function startRunnerToolBridge(
       );
     }
   }
-  const validators = compileValidators(tools, [...structuredClone(RESERVED_TOOLS), ...privateTools]);
-  const visibleTools = [...tools.filter((tool) => validators.has(tool.name)), ...structuredClone(RESERVED_TOOLS)];
+  const { validators, schemaCacheKeys } = compileValidators(tools, [...RESERVED_TOOLS, ...privateTools]);
+  const reservedTools = options.preloadClaudeTaskTools
+    ? RESERVED_TOOLS.map((tool) => ({ ...tool }))
+    : [...RESERVED_TOOLS];
+  const visibleTools = [...tools.filter((tool) => validators.has(tool.name)), ...reservedTools];
   if (options.preloadClaudeTaskTools) {
+    const chat = visibleTools.some((tool) => tool.name === "react_to_message");
     for (const tool of visibleTools) {
-      if (tool.name === "set_task_title" || tool.name === PRP_COMPLETION_TOOL_NAME || tool.name === PRP_BLOCK_TOOL_NAME) {
+      if ((chat && (tool.name === "react_to_message" || tool.name === "create_task")) || tool.name === "set_task_title" || tool.name === PRP_COMPLETION_TOOL_NAME || tool.name === PRP_BLOCK_TOOL_NAME) {
         tool._meta = { "anthropic/alwaysLoad": true };
       }
     }
   }
   const admittedTools = [...visibleTools, ...privateTools];
-  const servedTools = visibleTools.map(tool => {
-    let inputSchema = tool.inputSchema;
-    let description = tool.description;
-    if (options.schemaPatternDialect === "re2") {
-      inputSchema = re2PortableSchema(inputSchema) as Record<string, unknown>;
-    }
-    if (options.compactToolSchemas === true) {
-      inputSchema = compactToolInputSchema(inputSchema) as Record<string, unknown>;
-      description = compactToolDescription(description);
-    }
-    return inputSchema === tool.inputSchema && description === tool.description
-      ? tool
-      : { ...tool, ...(description === undefined ? {} : { description }), inputSchema };
-  });
+  const compactSchemas = options.compactToolSchemas === true;
+  const servedTools = applyToolListBudget(
+    visibleTools.map((tool) => {
+      const inputSchema = getServedToolSchema(
+        tool,
+        schemaCacheKeys.get(tool.name),
+        options.schemaPatternDialect,
+        compactSchemas,
+      );
+      const description = compactSchemas ? compactToolDescription(tool.description) : tool.description;
+      return inputSchema === tool.inputSchema && description === tool.description
+        ? tool
+        : { ...tool, ...(description === undefined ? {} : { description }), inputSchema };
+    }),
+    options.toolListBudget,
+    canonicalRunnerToolName,
+    options.onDiagnostic,
+  );
   const calls = new Map<string, AdmittedCall>();
   const controllers = new Map<string, AbortController>();
   const context = {
     secret,
     preserveToolNames: options.preserveToolNames === true,
     visibleTools: servedTools,
+    visibleToolsJson: null as string | null,
     admittedTools: new Map(admittedTools.map((tool) => [tool.name, tool])),
     validators,
     rejections: new RepeatedToolInputRejectionGuard(),
@@ -207,6 +314,8 @@ export async function startRunnerToolBridge(
     sessionScope: options.sessionScope,
     scopeToken: options.scopeToken,
     sessions: new Map<string, string>(),
+    clientCounter: 0,
+    latestClientPrefix: "",
     activeScope: null as string | null,
     handler: options.handler,
     captureSemanticReceipt: options.captureSemanticReceipt,
@@ -287,9 +396,12 @@ async function handleRequest(
     sessionScope?: () => string | null;
     scopeToken?: () => string | null;
     sessions: Map<string, string>;
+    clientCounter: number;
+    latestClientPrefix: string;
     activeScope: string | null;
     preserveToolNames: boolean;
     visibleTools: RunnerToolDefinition[];
+    visibleToolsJson: string | null;
     admittedTools: Map<string, RunnerToolDefinition>;
     validators: Map<string, ValidateFunction>;
     rejections: RepeatedToolInputRejectionGuard;
@@ -366,6 +478,20 @@ async function handleRequest(
       }
       sessionKey = supplied + ":";
     }
+  } else if (method !== "initialize") {
+    const rawSupplied = request.headers["mcp-session-id"];
+    if (Array.isArray(rawSupplied)) {
+      response.statusCode = 400; response.end(); return;
+    }
+    const supplied = typeof rawSupplied === "string" ? rawSupplied.trim() : "";
+    if (supplied.length > 0) {
+      if (!CLIENT_SESSION_ID.test(supplied)) {
+        response.statusCode = 400; response.end(); return;
+      }
+      sessionKey = clientSessionPrefix(supplied);
+    } else {
+      sessionKey = context.latestClientPrefix;
+    }
   }
   if (method === "notifications/cancelled") {
     const params = isRecord(message.params) ? message.params : {};
@@ -388,6 +514,8 @@ async function handleRequest(
     if (context.sessionScope) {
       if (context.sessions.size >= 64) { response.statusCode = 429; response.end(); return; }
       context.sessions.set(sessionId, context.activeScope!);
+    } else {
+      context.latestClientPrefix = `mi.${++context.clientCounter}:`;
     }
     response.setHeader("Mcp-Session-Id", sessionId);
     writeRpc(response, id, {
@@ -402,7 +530,8 @@ async function handleRequest(
     return;
   }
   if (method === "tools/list") {
-    writeRpc(response, id, { tools: context.visibleTools });
+    context.visibleToolsJson ??= `{"tools":${JSON.stringify(context.visibleTools)}}`;
+    writePreSerializedRpcResult(response, id, context.visibleToolsJson);
     return;
   }
   if (method !== "tools/call") {
@@ -437,7 +566,7 @@ async function handleRequest(
       providerToolUseId = supplied;
     }
   }
-  const callId = context.sessionScope ? sessionKey + rpcIdKey(id) : String(id);
+  const callId = context.sessionScope ? sessionKey + rpcIdKey(id) : sessionKey + String(id);
   const requestKey = sessionKey + rpcIdKey(id);
   const callKey = providerToolUseId === undefined ? requestKey : `tool-use:${providerToolUseId}`;
   const cancelKey = mcpSessionKey(request) + requestKey;
@@ -561,6 +690,10 @@ function mcpSessionKey(request: IncomingMessage): string {
   return typeof session === "string" ? `${session}\u0000` : "";
 }
 
+function clientSessionPrefix(sessionId: string): string {
+  return `ms.${createHash("sha256").update(sessionId).digest("hex").slice(0, 24)}:`;
+}
+
 function normalizeTools(
   input: readonly Readonly<Record<string, unknown>>[],
   visibility: "public" | "private",
@@ -568,14 +701,13 @@ function normalizeTools(
 ): RunnerToolDefinition[] {
   const tools: RunnerToolDefinition[] = [];
   const seen = new Set<string>();
-  const reservedNames = new Set(RESERVED_TOOLS.map((tool) => tool.name));
   for (const raw of input) {
     const name =
       typeof raw.name === "string" ? (preserveNames ? raw.name : canonicalRunnerToolName(raw.name)) : "";
     if (!/^[A-Za-z0-9_.:-]{1,256}$/.test(name)) {
       throw new Error(`Runner ${visibility} tool has an invalid name`);
     }
-    if (reservedNames.has(name)) {
+    if (RESERVED_TOOL_NAMES.has(name)) {
       throw new Error(`Runner tool ${name} is reserved by the protocol`);
     }
     if (seen.has(name)) {
@@ -589,7 +721,7 @@ function normalizeTools(
       ...(typeof raw.description === "string"
         ? { description: raw.description.slice(0, 4_096) }
         : {}),
-      inputSchema: structuredClone(raw.inputSchema),
+      inputSchema: raw.inputSchema as Record<string, unknown>,
     });
     seen.add(name);
   }
@@ -599,14 +731,23 @@ function normalizeTools(
 function compileValidators(
   offered: readonly RunnerToolDefinition[],
   required: readonly RunnerToolDefinition[],
-): Map<string, ValidateFunction> {
+): { validators: Map<string, ValidateFunction>; schemaCacheKeys: Map<string, string> } {
   const validators = new Map<string, ValidateFunction>();
+  const schemaCacheKeys = new Map<string, string>();
+  const requiredSet = new Set(required);
   for (const tool of [...offered, ...required]) {
-    const admission = admitToolInputSchema(tool.inputSchema);
-    if (admission.ok) validators.set(tool.name, admission.validate);
-    else if (required.includes(tool)) throw new Error(`Runner tool ${tool.name} has an invalid input schema`);
+    const admission = admitToolInputSchema(tool.inputSchema, { omitSchema: true, lazyCompile: true });
+    if (admission.ok) {
+      if (!RESERVED_TOOL_NAMES.has(tool.name)) {
+        tool.inputSchema = admission.schema;
+      }
+      validators.set(tool.name, admission.validate);
+      if (admission.cacheKey) schemaCacheKeys.set(tool.name, admission.cacheKey);
+    } else if (requiredSet.has(tool)) {
+      throw new Error(`Runner tool ${tool.name} has an invalid input schema`);
+    }
   }
-  return validators;
+  return { validators, schemaCacheKeys };
 }
 
 function authorized(value: string | undefined, secret: string): boolean {
@@ -694,6 +835,21 @@ function writeToolError(
     isError: true,
     content: [{ type: "text", text: message }],
   });
+}
+
+function writePreSerializedRpcResult(
+  response: ServerResponse,
+  id: unknown,
+  serializedResult: string,
+): void {
+  response.statusCode = 200;
+  response.setHeader("Content-Type", "application/json");
+  const serializedId = JSON.stringify(id);
+  response.end(
+    serializedId === undefined
+      ? `{"jsonrpc":"2.0","result":${serializedResult}}`
+      : `{"jsonrpc":"2.0","id":${serializedId},"result":${serializedResult}}`,
+  );
 }
 
 function writeRpc(

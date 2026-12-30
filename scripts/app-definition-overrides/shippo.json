@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "slug": "shippo",
+  "name": "Shippo",
+  "description": "Inspect Shippo addresses, shipments, shipping labels, carrier accounts, and package tracking, and create addresses or rate-quoted shipments via the Shippo API.",
+  "categories": [
+    "commerce"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/shippo.png",
+    "darkLogoUrl": "/brands/apps/shippo-dark.png"
+  },
+  "urlPatterns": [
+    "https://apps.goshippo.com/*",
+    "https://api.goshippo.com/*"
+  ],
+  "docsUrl": "https://docs.goshippo.com/shippoapi/public-api/",
+  "agentInstructions": {
+    "id": "shippo-default-v1",
+    "version": 1,
+    "summary": "Guide agents on inspecting Shippo addresses, shipments, carrier accounts, and tracking status before creating addresses or shipments.",
+    "text": "Use Shippo to inspect shipping addresses, shipments, purchased label transactions, carrier accounts, and package tracking, and to create addresses or rate-quoted shipments.\n\n- Start with `shippo_list_addresses` and `shippo_list_carrier_accounts` to obtain valid 32-character hex `objectId` values and active carrier tokens.\n- Never purchase labels or mutate production shipping records unless the user explicitly asks; `shippo_create_shipment` only fetches shipping rates and does not buy a label.\n- If `shippo_create_address` or `shippo_create_shipment` fails or times out, call `shippo_list_addresses` or `shippo_list_shipments` before retrying to avoid duplicate records."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Use an API token",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Shippo using a vaulted Shippo API token from Settings -> Advanced -> API.",
+      "defaults": {
+        "serverUrl": "https://api.goshippo.com"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Shippo API Token",
+          "type": "password",
+          "secret": true,
+          "required": true,
+          "placeholder": "Paste your Shippo live or test API token",
+          "helperMd": "Generate a Live or Test API token in Shippo under Settings -> Advanced -> API. Paperclip stores it in the vault and sends it with the ShippoToken Authorization header."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "ShippoToken "
+      },
+      "guidanceMd": "In Shippo, open Settings -> Advanced -> API, generate an API token for Paperclip, and paste it below.",
+      "riskTier": "S3",
+      "consoleLinks": {
+        "keys": "https://apps.goshippo.com/settings/api/",
+        "docs": "https://docs.goshippo.com/shippoapi/public-api/"
+      }
+    }
+  ]
+}

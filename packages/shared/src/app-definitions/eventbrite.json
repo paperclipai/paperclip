@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "slug": "eventbrite",
+  "name": "Eventbrite",
+  "description": "Inspect Eventbrite organizations, events, venues, orders, and attendees, and create or publish events via the Eventbrite v3 REST API.",
+  "categories": [
+    "productivity",
+    "commerce"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/eventbrite.png"
+  },
+  "urlPatterns": [
+    "https://eventbrite.com/*",
+    "https://www.eventbrite.com/*",
+    "https://www.eventbriteapi.com/*"
+  ],
+  "docsUrl": "https://www.eventbrite.com/platform/api",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Eventbrite",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect your Eventbrite account using an Eventbrite Private Token (Authorization: Bearer <token>).",
+      "defaults": {
+        "serverUrl": "https://www.eventbriteapi.com/v3"
+      },
+      "guidanceMd": "Open Eventbrite Account Settings -> Developer Links -> API Keys, copy your Private Token, and paste it below. Paperclip stores the token in its encrypted vault and authenticates requests with `Authorization: Bearer <token>`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Eventbrite Private Token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Eventbrite Private Token",
+          "secret": true,
+          "helperMd": "Copy your Eventbrite Private Token from Account Settings -> Developer Links -> API Keys. The token stays encrypted in the Paperclip vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://www.eventbrite.com/account-settings/apps",
+        "docs": "https://www.eventbrite.com/platform/api"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "eventbrite-default-v1",
+    "version": 1,
+    "text": "When using Eventbrite REST tools, start with eventbrite_get_current_user and eventbrite_list_organizations to discover valid numeric organizationId values before calling eventbrite_list_events or eventbrite_list_venues. Use eventbrite_get_event, eventbrite_list_event_orders, and eventbrite_list_event_attendees for read-only inspection. Confirm title, UTC start/end timestamps, timezone, currency, and listing visibility before calling eventbrite_create_event, and only call eventbrite_publish_event when explicitly asked to make a draft event public. If a call fails with 401/403, report that the Private Token is invalid; if eventbrite_create_event fails with eventbrite_outcome_unknown or a timeout, inspect eventbrite_list_events before retrying so you do not create duplicate draft events."
+  }
+}

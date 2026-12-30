@@ -3,6 +3,7 @@ import { RefreshCw, Unplug } from "lucide-react";
 import type { ConnectionGrant } from "@paperclipai/shared";
 import { RevokeGrantDialog } from "@/pages/apps/app-detail/IdentitiesSection";
 import { Button } from "@/components/ui/button";
+import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { cn } from "@/lib/utils";
 import { AI_PROVIDERS, type AiConnectionSummary } from "./model";
 import { describeError } from "@/api/errors";
@@ -13,6 +14,7 @@ import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 /** AI-only account controls; identity, access and navigation belong to AppDetail. */
 export function AiConnectionAccountControls({
   account, grant, currentUserId, readOnly, defaultPending, onMakeDefault, onReconnect, onRevoke, revocationDetails,
+  canEditPaidCredits, paidCreditsPending, onTogglePaidCredits,
 }: {
   account: AiConnectionSummary;
   grant: ConnectionGrant;
@@ -23,6 +25,9 @@ export function AiConnectionAccountControls({
   onReconnect: () => void;
   onRevoke: () => void | Promise<void>;
   revocationDetails?: ReactNode;
+  canEditPaidCredits?: boolean;
+  paidCreditsPending?: boolean;
+  onTogglePaidCredits?: (usePaidCredits: boolean) => void;
 }) {
   const [revoking, setRevoking] = useState(false);
   const [revokePending, setRevokePending] = useState(false);
@@ -31,6 +36,8 @@ export function AiConnectionAccountControls({
   const available = account.status === "connected";
   const activeDefault = account.isDefault && available;
   const providerName = AI_PROVIDERS[account.provider].name;
+  const isAntigravitySubscription = account.provider === "google" && account.method === "subscription" && !account.routing;
+  const usePaidCredits = account.usePaidCredits !== false;
   return (
     <section className="space-y-4" aria-label="AI account settings">
       {eligibleForDefault && (
@@ -45,6 +52,22 @@ export function AiConnectionAccountControls({
           {!account.isDefault && (!readOnly && account.canSetDefault ? (
             <Button variant="outline" size="sm" disabled={!available || Boolean(account.unavailableReason) || defaultPending} onClick={onMakeDefault}>Set as default for {providerName}</Button>
           ) : <span className="text-xs text-muted-foreground">Not default</span>)}
+        </div>
+      )}
+      {isAntigravitySubscription && (
+        <div className="flex items-center justify-between gap-4 rounded-lg border border-border p-3">
+          <div className="min-w-0 space-y-0.5">
+            <h3 className="text-sm font-semibold">Use paid AI credits</h3>
+            <p className="text-xs text-muted-foreground">
+              Spend Google AI credits when included subscription quota runs out.
+            </p>
+          </div>
+          <ToggleSwitch
+            aria-label="Use paid AI credits"
+            checked={usePaidCredits}
+            disabled={readOnly || !canEditPaidCredits || !onTogglePaidCredits || paidCreditsPending}
+            onCheckedChange={(checked) => onTogglePaidCredits?.(checked)}
+          />
         </div>
       )}
       <div className="flex flex-wrap items-center justify-between gap-3">

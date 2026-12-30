@@ -73,7 +73,7 @@ test("finished files and hooks count as progress", () => {
 test("a file that never finishes loading is named from the moment it is queued", () => {
   let now = 0;
   const lines = [];
-  const reporter = new StalledFileReporter({ limitMs: 1000, now: () => now, write: line => lines.push(line), exit: () => {}, root: "/repo" });
+  const reporter = new StalledFileReporter({ limitMs: 1000, now: () => now, write: line => lines.push(line), exit: () => {}, root: "/repo", graceMs: 0 });
   reporter.onTestModuleQueued({ moduleId: "/repo/server/src/top-level-await.test.ts" });
   now = 1000; reporter.check();
   assert.match(lines[0] ?? "", /^::error file=server\/src\/top-level-await\.test\.ts,.*while in: loading the file\./);
@@ -84,7 +84,7 @@ test("a file that never finishes loading is named from the moment it is queued",
 // a test timeout longer than the CI job, holds Vitest until the job is
 // cancelled and never prints the file's name.
 for (const [label, body, steps] of [
-  ["a test that never settles", 'import { test } from "vitest";\nimport { writeFileSync } from "node:fs";\ntest("waits forever", () => { writeFileSync(process.env.PAPERCLIP_WATCHDOG_TEST_STARTED, "started"); return new Promise(() => {}); }, 600_000);\n', ['test "waits forever"']],
+  ["a test that never settles", 'import { test } from "vitest";\nimport { writeFileSync } from "node:fs";\ntest("waits forever", () => { writeFileSync(process.env.PAPERCLIP_WATCHDOG_TEST_STARTED, "started"); return new Promise(() => {}); }, 600_000);\n', ['test "waits forever"', "starting the file's tests"]],
   ["a top-level await that never settles", 'import { test } from "vitest";\nawait new Promise(() => {});\ntest("never collected", () => {});\n', ["loading the file"]],
 ]) test(`a real Vitest run with ${label} fails fast and names the file`, () => {
   const directory = realpathSync(mkdtempSync(path.join(tmpdir(), "stalled-file-reporter-")));
@@ -113,7 +113,9 @@ export default class extends Base {
     }, this.limitMs + 500);
   }
   check() {
-    if (!this.ready || !existsSync(${JSON.stringify(startedMarker)})) return;
+    if (!existsSync(${JSON.stringify(startedMarker)})) return;
+    this.startSeenAt ??= Date.now();
+    if (!this.ready && Date.now() - this.startSeenAt < 8000) return;
     super.check();
   }
 }

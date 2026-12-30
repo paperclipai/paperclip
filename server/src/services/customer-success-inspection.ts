@@ -31,6 +31,8 @@ import { listRunPlatformDiagnostics } from "./run-platform-diagnostics.js";
 
 export interface CustomerSuccessInspectionOptions {
   pluginWorkerManager?: PluginWorkerManager;
+  inspectionAuthorityTimeoutMs?: number;
+  inspectionAuthorityEnv?: NodeJS.ProcessEnv;
 }
 
 /**

@@ -38,7 +38,7 @@ no deployment-specific preference list. Without the variable, the adapter's
 normal default remains in use. The authenticated health response exposes valid
 preferences as `onboardingModels`.
 
-For a new Claude or Codex subscription agent, onboarding verifies each preferred
+For a new Claude, Codex, or Grok subscription agent, onboarding verifies each preferred
 model against the chosen saved account and environment. Only a structured model
 refusal permits the next preference. Authentication, quota, permission, runtime
 and cleanup failures stop the attempt. The existing shared connection deadline

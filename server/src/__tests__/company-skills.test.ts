@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   discoverProjectWorkspaceSkillDirectories,
-  findMissingLocalSkillIds,
+  isLocalSkillMissing,
   normalizeGitHubSkillDirectory,
   parseSkillImportSourceInput,
   readLocalSkillImportFromDirectory,
@@ -18,7 +18,7 @@ afterEach(async () => {
 });
 
 async function makeTempDir(prefix: string) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  const dir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), prefix));
   cleanupDirs.add(dir);
   return dir;
 }
@@ -29,60 +29,33 @@ async function writeSkillDir(skillDir: string, name: string) {
 }
 
 describe("company skill import source parsing", () => {
-  it("parses a skills.sh command without executing shell input", () => {
-    const parsed = parseSkillImportSourceInput(
-      "npx skills add https://github.com/vercel-labs/skills --skill find-skills",
+  it.each([
+    "npx skills add https://github.com/vercel-labs/skills --skill find-skills",
+    "npx skills add https://github.com/remotion-dev/skills --skill remotion-best-practices",
+    "npx skills add Vercel-Labs/Agent-Browser --skill agent-browser -g",
+    "https://skills.sh/google-labs-code/stitch-skills/design-md",
+    "https://skills.sh/vercel-labs/skills",
+    "https://www.skills.sh/vercel-labs/skills",
+    "https://skills.sh./vercel-labs/skills",
+    "https://www.skills.sh./vercel-labs/skills",
+    "http://skills.sh/vercel-labs/skills",
+  ])("rejects skills.sh import source %s", (source) => {
+    expect(() => parseSkillImportSourceInput(source)).toThrow(
+      "Importing skills from skills.sh is not supported. Use a GitHub URL, HTTPS URL, or local path instead.",
     );
+  });
 
-    expect(parsed.resolvedSource).toBe("https://github.com/vercel-labs/skills");
-    expect(parsed.requestedSkillSlug).toBe("find-skills");
-    expect(parsed.originalSkillsShUrl).toBeNull();
+  it("does not rewrite 3-segment owner/repo/skill shorthand to GitHub or skills.sh", () => {
+    const parsed = parseSkillImportSourceInput("vercel-labs/skills/find-skills");
+
+    expect(parsed.resolvedSource).toBe("vercel-labs/skills/find-skills");
     expect(parsed.warnings).toEqual([]);
   });
 
-  it("parses owner/repo/skill shorthand as skills.sh-managed", () => {
-    const parsed = parseSkillImportSourceInput("vercel-labs/skills/find-skills");
-
-    expect(parsed.resolvedSource).toBe("https://github.com/vercel-labs/skills");
-    expect(parsed.requestedSkillSlug).toBe("find-skills");
-    expect(parsed.originalSkillsShUrl).toBe("https://skills.sh/vercel-labs/skills/find-skills");
-  });
-
-  it("resolves skills.sh URL with org/repo/skill to GitHub repo and preserves original URL", () => {
-    const parsed = parseSkillImportSourceInput(
-      "https://skills.sh/google-labs-code/stitch-skills/design-md",
-    );
-
-    expect(parsed.resolvedSource).toBe("https://github.com/google-labs-code/stitch-skills");
-    expect(parsed.requestedSkillSlug).toBe("design-md");
-    expect(parsed.originalSkillsShUrl).toBe("https://skills.sh/google-labs-code/stitch-skills/design-md");
-  });
-
-  it("resolves skills.sh URL with org/repo (no skill) to GitHub repo and preserves original URL", () => {
-    const parsed = parseSkillImportSourceInput(
-      "https://skills.sh/vercel-labs/skills",
-    );
-
-    expect(parsed.resolvedSource).toBe("https://github.com/vercel-labs/skills");
-    expect(parsed.requestedSkillSlug).toBeNull();
-    expect(parsed.originalSkillsShUrl).toBe("https://skills.sh/vercel-labs/skills");
-  });
-
-  it("parses skills.sh commands whose requested skill differs from the folder name", () => {
-    const parsed = parseSkillImportSourceInput(
-      "npx skills add https://github.com/remotion-dev/skills --skill remotion-best-practices",
-    );
-
-    expect(parsed.resolvedSource).toBe("https://github.com/remotion-dev/skills");
-    expect(parsed.requestedSkillSlug).toBe("remotion-best-practices");
-    expect(parsed.originalSkillsShUrl).toBeNull();
-  });
-
-  it("does not set originalSkillsShUrl for owner/repo shorthand", () => {
+  it("resolves owner/repo shorthand to GitHub", () => {
     const parsed = parseSkillImportSourceInput("vercel-labs/skills");
 
     expect(parsed.resolvedSource).toBe("https://github.com/vercel-labs/skills");
-    expect(parsed.originalSkillsShUrl).toBeNull();
   });
 
   it("rejects secret-bearing remote URLs without echoing the secret", () => {
@@ -112,7 +85,6 @@ describe("company skill import source parsing", () => {
     expect(parsed.resolvedSource).toBe(
       "https://github.com/vercel-labs/agent-browser/blob/main/skills/Upper/SKILL.MD",
     );
-    expect(parsed.originalSkillsShUrl).toBeNull();
   });
 });
 
@@ -398,20 +370,7 @@ describe("missing local skill reconciliation", () => {
     await writeSkillDir(skillDir, "Ghost");
     await fs.rm(skillDir, { recursive: true, force: true });
 
-    const missingIds = await findMissingLocalSkillIds([
-      {
-        id: "skill-1",
-        sourceType: "local_path",
-        sourceLocator: skillDir,
-      },
-      {
-        id: "skill-2",
-        sourceType: "github",
-        sourceLocator: "https://github.com/vercel-labs/agent-browser",
-      },
-    ]);
-
-    expect(missingIds).toEqual(["skill-1"]);
+    expect(await isLocalSkillMissing({ directory: skillDir, project: null })).toBe(true);
   });
 
   it("flags local-path skills whose SKILL.md file was removed", async () => {
@@ -420,14 +379,23 @@ describe("missing local skill reconciliation", () => {
     await writeSkillDir(skillDir, "Ghost");
     await fs.rm(path.join(skillDir, "SKILL.md"), { force: true });
 
-    const missingIds = await findMissingLocalSkillIds([
-      {
-        id: "skill-1",
-        sourceType: "local_path",
-        sourceLocator: skillDir,
-      },
-    ]);
+    expect(await isLocalSkillMissing({ directory: skillDir, project: null })).toBe(true);
+  });
+});
 
-    expect(missingIds).toEqual(["skill-1"]);
+describe("bundled proactive automation skill package", () => {
+  it("imports paperclip-proactive-automation cleanly as a markdown-only skill", async () => {
+    const skillDir = path.resolve(import.meta.dirname, "../../../skills/paperclip-proactive-automation");
+    const imported = await readLocalSkillImportFromDirectory(
+      "11111111-1111-1111-1111-111111111111",
+      skillDir,
+      { metadata: { sourceKind: "paperclip_bundled" } },
+    );
+
+    expect(imported.slug).toBe("paperclip-proactive-automation");
+    expect(imported.key).toBe("paperclipai/paperclip/paperclip-proactive-automation");
+    expect(imported.trustLevel).toBe("markdown_only");
+    expect(imported.description).toContain("Introspect a person's Paperclip usage");
+    expect(imported.fileInventory.map((entry) => entry.path)).toEqual(["SKILL.md"]);
   });
 });

@@ -16,6 +16,7 @@ import {
   ISSUE_EXECUTION_STATE_STATUSES,
   ISSUE_COMMENT_AUTHOR_TYPES,
   ISSUE_COMMENT_METADATA_ROW_TYPES,
+  MINICHAT_CONTEXT_KINDS,
   ISSUE_COMMENT_PRESENTATION_KINDS,
   ISSUE_COMMENT_PRESENTATION_TONES,
   ISSUE_COMMENT_PRESENTATION_DENSITIES,
@@ -41,6 +42,15 @@ import {
   ISSUE_WATCHDOG_DISCOVERY_KINDS,
   REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT,
   REQUEST_ITEM_VERDICTS_ITEM_LIMIT,
+  REQUEST_DECISION_VIEW_MAX_HTML_BYTES,
+  REQUEST_DECISION_VIEW_MAX_DATA_BYTES,
+  REQUEST_DECISION_VIEW_MAX_MEDIA_COUNT,
+  REQUEST_DECISION_VIEW_MAX_MEDIA_VALUE_BYTES,
+  REQUEST_DECISION_VIEW_MAX_TOTAL_MEDIA_BYTES,
+  REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES,
+  REQUEST_DECISION_VIEW_MAX_SUMMARY_CHARS,
+  REQUEST_DECISION_VIEW_MIN_HEIGHT,
+  REQUEST_DECISION_VIEW_MAX_HEIGHT,
 } from "../constants.js";
 import { multilineTextSchema } from "./text.js";
 import {
@@ -53,6 +63,7 @@ import {
   kvLabelValueSchema,
   writableKvLabelKeySchema,
 } from "../headless/labels.js";
+import { resolveLabelColorHex } from "../unified-labels.js";
 import {
   SCHEMA_REF_REGEX,
   normalizeChannelPath,
@@ -69,7 +80,7 @@ export const issueSummariesQuerySchema = z.object({
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const MAX_ISSUE_KV_LABELS = 64;
-const MAX_ISSUE_SCHEMA_BLOCKS = 32;
+export const MAX_ISSUE_SCHEMA_BLOCKS = 32;
 
 export const issueKvLabelsSchema = z
   .record(writableKvLabelKeySchema, kvLabelValueSchema)
@@ -621,6 +632,7 @@ export const issueReviewRequestSchema = z
 export const issueExecutionStateSchema = z.object({
   status: z.enum(ISSUE_EXECUTION_STATE_STATUSES),
   currentStageId: z.string().guid().nullable(),
+  currentStageAttemptId: z.string().guid().nullable().optional(),
   currentStageIndex: z.number().int().nonnegative().nullable(),
   currentStageType: z.enum(ISSUE_EXECUTION_STAGE_TYPES).nullable(),
   currentParticipant: issueExecutionStagePrincipalSchema.nullable(),
@@ -1007,6 +1019,9 @@ function requireTitleOrDescription(
 export const createIssueSchema = withCreateIssueStatusDefault(
   createIssueBaseSchema.extend({
     title: z.string().optional(),
+    pluginAvailabilityNotification: z.object({
+      pluginName: z.string().trim().min(1).max(240),
+    }).strict().optional(),
     ...createIssueDuplicateGuardSchema,
     ...onboardingFirstTaskMarkerSchema,
   }),
@@ -1059,14 +1074,45 @@ export type CreateAcceptedPlanDecomposition = z.infer<
   typeof createAcceptedPlanDecompositionSchema
 >;
 
-export const createIssueLabelSchema = z.object({
-  name: z.string().trim().min(1).max(48),
-  color: z
-    .string()
-    .regex(/^#(?:[0-9a-fA-F]{6})$/, "Color must be a 6-digit hex value"),
-});
+export const issueLabelColorSchema = z
+  .string()
+  .trim()
+  .transform((value, ctx) => {
+    const resolved = resolveLabelColorHex(value);
+    if (!resolved) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Color must be a 6-digit hex value or valid swatch id",
+      });
+      return z.NEVER;
+    }
+    return resolved;
+  });
+
+export const createIssueLabelSchema = z
+  .object({
+    name: z.string().trim().min(1).max(128).optional(),
+    labelKey: writableKvLabelKeySchema.optional(),
+    labelValue: kvLabelValueSchema.nullable().optional(),
+    color: issueLabelColorSchema,
+  })
+  .refine((data) => Boolean(data.name || data.labelKey), {
+    message: "Provide either name or labelKey",
+    path: ["name"],
+  });
 
 export type CreateIssueLabel = z.infer<typeof createIssueLabelSchema>;
+
+export const updateIssueLabelSchema = z
+  .object({
+    name: z.string().trim().min(1).max(128).optional(),
+    color: issueLabelColorSchema.optional(),
+  })
+  .refine((data) => data.name !== undefined || data.color !== undefined, {
+    message: "Provide name or color to update",
+  });
+
+export type UpdateIssueLabel = z.infer<typeof updateIssueLabelSchema>;
 
 const issueCommentAttachmentIdsSchema = z
   .array(z.string().uuid())
@@ -1088,11 +1134,18 @@ export const updateIssueSchema = objectWithoutDefaults(
     expectedStatusVersion: z.number().int().nonnegative().optional(),
     /** Reject a policy write if the policy changed after the caller read it. */
     expectedExecutionPolicy: z.record(z.string(), z.unknown()).optional().nullable(),
+    /** Reject a stage decision unless this stage is still pending with the caller as its active participant. */
+    expectedExecutionStageId: z.string().guid().optional(),
+    /** Reject a stage decision unless the pending stage attempt matches (distinguishes resubmitted review rounds). */
+    expectedExecutionStageAttemptId: z.string().guid().nullable().optional(),
     requestDepth: issueRequestDepthInputSchema.optional(),
     assigneeAgentId: z.string().trim().min(1).optional().nullable(),
     kvLabels: issueKvLabelsPatchSchema.optional(),
     comment: multilineTextSchema.pipe(z.string().min(1)).optional(),
+    summary: multilineTextSchema.pipe(z.string().min(1)).optional(),
+    output: z.record(z.string(), z.unknown()).optional(),
     commentClientRequestId: z.string().uuid().optional(),
+    replyToCommentId: z.string().uuid().nullable().optional(),
     commentKvLabels: issueKvLabelsSchema.optional(),
     commentSchemaBlocks: issueSchemaBlocksSchema.optional(),
     /** Only valid with a comment; the route binds these in the update transaction. */
@@ -1105,10 +1158,21 @@ export const updateIssueSchema = objectWithoutDefaults(
     interrupt: z.boolean().optional(),
     /** Assignment-only handoff; the following structured goal action owns the wake. */
     deferWakeForGoal: z.boolean().optional(),
+    /** Opt-in when transitioning visibility from private to open to also publish manageable private subtasks. */
+    cascadePrivateSubtasks: z.boolean().optional(),
     hiddenAt: z.string().datetime().nullable().optional(),
   });
 
 export type UpdateIssue = z.infer<typeof updateIssueSchema>;
+
+export const updateIssueRequestSchema = z.union([
+  updateIssueSchema.omit({ expectedStatusVersion: true }).strict(),
+  z.strictObject({
+    status: z.literal("todo"),
+    expectedStatusVersion: updateIssueSchema.shape.expectedStatusVersion.unwrap(),
+  }),
+]);
+
 export type IssueExecutionWorkspaceSettings = z.infer<
   typeof issueExecutionWorkspaceSettingsSchema
 >;
@@ -1237,6 +1301,35 @@ export const issueCommentMetadataSectionSchema = z
   })
   .strict();
 
+export const minichatContextKindSchema = z.enum(MINICHAT_CONTEXT_KINDS);
+
+export const minichatContextParamSchema = z
+  .object({
+    label: z.string().trim().min(1).max(40),
+    value: z.string().trim().min(1).max(160),
+    mono: z.boolean().optional(),
+  })
+  .strict();
+
+export const minichatPageContextSchema = z
+  .object({
+    kind: minichatContextKindSchema,
+    kindLabel: z.string().trim().min(1).max(40),
+    entityTitle: z.string().trim().min(1).max(160),
+    entityId: z.string().trim().min(1).max(120).optional(),
+    pageUrl: z
+      .string()
+      .trim()
+      .min(1)
+      .max(512)
+      .refine(
+        (value) => value.startsWith("/") && !value.startsWith("//") && !/[\r\n]/.test(value),
+        { message: "pageUrl must be a single-line app-relative path starting with /" },
+      ),
+    params: z.array(minichatContextParamSchema).max(8),
+  })
+  .strict();
+
 export const issueCommentMetadataSchema = z
   .object({
     version: z.literal(1),
@@ -1248,6 +1341,7 @@ export const issueCommentMetadataSchema = z
     }).strict().optional(),
     recoveryResponsibility: z.enum(["system", "user"]).optional(),
     onboardingWelcomeAgentId: z.uuid().optional(),
+    pageContext: minichatPageContextSchema.optional(),
     attachmentPreparation: z.object({ attachmentId: z.uuid() }).strict().optional(),
     sourceChannel: z.enum(CHAT_PROVIDERS).optional(),
     sourceRunId: z.string().guid().nullable().optional(),
@@ -1269,10 +1363,16 @@ export const issueCommentMetadataSchema = z
     sections: z.array(issueCommentMetadataSectionSchema).max(20),
   })
   .strict()
-  .refine(metadata => metadata.onboardingWelcomeAgentId !== undefined || metadata.sections.length > 0, {
-    path: ["sections"],
-    message: "Comment metadata requires at least one section",
-  });
+  .refine(
+    metadata =>
+      metadata.onboardingWelcomeAgentId !== undefined ||
+      metadata.pageContext !== undefined ||
+      metadata.sections.length > 0,
+    {
+      path: ["sections"],
+      message: "Comment metadata requires at least one section",
+    },
+  );
 
 export type IssueCommentMetadata = z.infer<typeof issueCommentMetadataSchema>;
 
@@ -1285,6 +1385,7 @@ export const markIssueReadSchema = z.object({ throughCommentId: z.uuid().optiona
 
 export const addIssueCommentSchema = z.object({
   clientRequestId: z.string().uuid().optional(),
+  replyToCommentId: z.string().uuid().nullable().optional(),
   body: multilineTextSchema.pipe(z.string().min(1)),
   attachmentIds: issueCommentAttachmentIdsSchema.optional(),
   kvLabels: issueKvLabelsSchema.optional(),
@@ -1293,6 +1394,7 @@ export const addIssueCommentSchema = z.object({
   authorType: issueCommentAuthorTypeSchema.optional(),
   presentation: issueCommentPresentationSchema.nullable().optional(),
   metadata: issueCommentMetadataSchema.nullable().optional(),
+  pageContext: minichatPageContextSchema.nullable().optional(),
   reopen: z.boolean().optional(),
   resume: z.boolean().optional(),
   interrupt: z.boolean().optional(),
@@ -1559,7 +1661,7 @@ const paperclipQuestionSchema = z
     options: z.array(paperclipQuestionOptionSchema).max(128).optional(),
     customAnswer: z
       .object({
-        enabled: z.literal(true),
+        enabled: z.boolean(),
         label: maxStringLength(z.string(), 1000).optional(),
         placeholder: maxStringLength(z.string(), 1000).optional(),
       })
@@ -1737,6 +1839,11 @@ export const askUserQuestionsAnswerSchema = z.object({
 });
 
 export const askUserQuestionsResultSchema = z.object({
+  workLookup: z.object({
+    sources: z.string().max(8000).nullable(),
+    name: z.string(),
+    domain: z.string(),
+  }).optional(),
   version: z.literal(1),
   outcome: z
     .enum(["skipped", "withdrawn", "issue_closed", "addressee_deleted"])
@@ -1838,6 +1945,7 @@ const qualityReviewBindingSchema = z.object({
 }).strict();
 
 export const requestConfirmationPayloadSchema = z.object({
+  projectGitAuthorization: z.object({ version: z.literal(1), projectId: z.string().uuid() }).strict().optional(),
   qualityReview: qualityReviewBindingSchema.optional(),
   version: z.literal(1),
   prompt: z.string().trim().min(1).max(1000),
@@ -2211,6 +2319,154 @@ export const requestItemVerdictsResultSchema = z
     }
   });
 
+const decisionViewUtf8Bytes = (value: string) =>
+  new TextEncoder().encode(value).length;
+
+const DECISION_VIEW_MEDIA_KEY_REGEX = /^[a-zA-Z0-9_.-]{1,120}$/;
+const DECISION_VIEW_SAFE_DATA_IMAGE_REGEX =
+  /^data:image\/(svg\+xml|png|jpeg|gif|webp)(;[a-z0-9=.+-]+)*,/i;
+
+function decisionViewJsonBytes(value: unknown): number | null {
+  try {
+    const serialized = JSON.stringify(value);
+    if (typeof serialized !== "string") return null;
+    return decisionViewUtf8Bytes(serialized);
+  } catch {
+    return null;
+  }
+}
+
+export const requestDecisionViewPayloadSchema = z
+  .object({
+    version: z.literal(1),
+    prompt: z.string().trim().min(1).max(1000),
+    html: z
+      .string()
+      .min(1)
+      .refine(
+        (html) => decisionViewUtf8Bytes(html) <= REQUEST_DECISION_VIEW_MAX_HTML_BYTES,
+        `Decision view HTML exceeds ${REQUEST_DECISION_VIEW_MAX_HTML_BYTES} bytes`,
+      ),
+    data: z.record(z.string(), z.unknown()).nullable().optional(),
+    media: z.record(z.string(), z.string().trim()).nullable().optional(),
+    submitLabel: z.string().trim().min(1).max(80).nullable().optional(),
+    cancelLabel: z.string().trim().min(1).max(80).nullable().optional(),
+    requireDraft: z.boolean().optional().default(true),
+    defaultHeight: z
+      .number()
+      .int()
+      .min(REQUEST_DECISION_VIEW_MIN_HEIGHT)
+      .max(REQUEST_DECISION_VIEW_MAX_HEIGHT)
+      .nullable()
+      .optional(),
+    supersedeOnUserComment: z.boolean().optional(),
+    target: requestConfirmationTargetSchema.nullable().optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.data != null) {
+      const dataBytes = decisionViewJsonBytes(value.data);
+      if (dataBytes === null) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Decision view data must be JSON-serializable",
+          path: ["data"],
+        });
+      } else if (dataBytes > REQUEST_DECISION_VIEW_MAX_DATA_BYTES) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Decision view data exceeds ${REQUEST_DECISION_VIEW_MAX_DATA_BYTES} bytes`,
+          path: ["data"],
+        });
+      }
+    }
+
+    if (value.media != null) {
+      const entries = Object.entries(value.media);
+      if (entries.length > REQUEST_DECISION_VIEW_MAX_MEDIA_COUNT) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Decision view media supports at most ${REQUEST_DECISION_VIEW_MAX_MEDIA_COUNT} entries`,
+          path: ["media"],
+        });
+      }
+      let totalBytes = 0;
+      for (const [key, src] of entries) {
+        if (!DECISION_VIEW_MEDIA_KEY_REGEX.test(key)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "Decision view media keys must match /^[a-zA-Z0-9_.-]{1,120}$/",
+            path: ["media", key],
+          });
+          continue;
+        }
+        if (!DECISION_VIEW_SAFE_DATA_IMAGE_REGEX.test(src)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "Decision view media entries must be data:image/* URIs",
+            path: ["media", key],
+          });
+          continue;
+        }
+        const entryBytes = decisionViewUtf8Bytes(src);
+        if (entryBytes > REQUEST_DECISION_VIEW_MAX_MEDIA_VALUE_BYTES) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `Decision view media entry exceeds ${REQUEST_DECISION_VIEW_MAX_MEDIA_VALUE_BYTES} bytes`,
+            path: ["media", key],
+          });
+        }
+        totalBytes += entryBytes;
+      }
+      if (totalBytes > REQUEST_DECISION_VIEW_MAX_TOTAL_MEDIA_BYTES) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Decision view media exceeds ${REQUEST_DECISION_VIEW_MAX_TOTAL_MEDIA_BYTES} bytes total`,
+          path: ["media"],
+        });
+      }
+    }
+  });
+
+export const requestDecisionViewResultSchema = z
+  .object({
+    version: z.literal(1),
+    outcome: z.enum([
+      "submitted",
+      "cancelled",
+      "superseded_by_comment",
+      "superseded_by_newer_request",
+      "stale_target",
+      "skipped",
+      "withdrawn",
+      "issue_closed",
+      "addressee_deleted",
+    ]),
+    value: z.unknown().optional(),
+    summary: z.string().trim().max(REQUEST_DECISION_VIEW_MAX_SUMMARY_CHARS).nullable().optional(),
+    reason: z.string().trim().max(4000).nullable().optional(),
+    commentId: z.string().guid().nullable().optional(),
+    supersededByInteractionId: z.string().guid().nullable().optional(),
+    staleTarget: requestConfirmationTargetSchema.nullable().optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.value !== undefined) {
+      const valueBytes = decisionViewJsonBytes(value.value);
+      if (valueBytes === null) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Decision view result value must be JSON-serializable",
+          path: ["value"],
+        });
+      } else if (valueBytes > REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Decision view result value exceeds ${REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES} bytes`,
+          path: ["value"],
+        });
+      }
+    }
+  });
+
 const createIssueThreadInteractionCommon = {
   resolverPolicy: issueThreadInteractionResolverPolicySchema.optional(),
   addresseeAgentId: z.string().guid().nullable().optional(),
@@ -2335,6 +2591,19 @@ export const createIssueThreadInteractionSchema = z.discriminatedUnion("kind", [
       .optional()
       .default("wake_assignee"),
     payload: requestItemVerdictsPayloadSchema,
+  }),
+  z.object({
+    ...createIssueThreadInteractionCommon,
+    kind: z.literal("request_decision_view"),
+    idempotencyKey: z.string().trim().max(255).nullable().optional(),
+    sourceCommentId: z.string().guid().nullable().optional(),
+    sourceRunId: z.string().guid().nullable().optional(),
+    title: z.string().trim().max(240).nullable().optional(),
+    summary: z.string().trim().max(1000).nullable().optional(),
+    continuationPolicy: issueThreadInteractionContinuationPolicySchema
+      .optional()
+      .default("wake_assignee"),
+    payload: requestDecisionViewPayloadSchema,
   }),
 ]);
 
@@ -2475,6 +2744,32 @@ export const submitIssueThreadInteractionVerdictsSchema = z
   });
 export type SubmitIssueThreadInteractionVerdicts = z.infer<
   typeof submitIssueThreadInteractionVerdictsSchema
+>;
+
+export const submitIssueThreadInteractionDecisionSchema = z
+  .object({
+    value: z.unknown(),
+    summary: z.string().trim().min(1).max(REQUEST_DECISION_VIEW_MAX_SUMMARY_CHARS),
+  })
+  .strict()
+  .superRefine((body, ctx) => {
+    const valueBytes = decisionViewJsonBytes(body.value);
+    if (valueBytes === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Decision value must be JSON-serializable",
+        path: ["value"],
+      });
+    } else if (valueBytes > REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Decision value exceeds ${REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES} bytes`,
+        path: ["value"],
+      });
+    }
+  });
+export type SubmitIssueThreadInteractionDecision = z.infer<
+  typeof submitIssueThreadInteractionDecisionSchema
 >;
 
 export const linkIssueApprovalSchema = z.object({

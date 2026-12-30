@@ -10,6 +10,19 @@ projections, audit and applicable receipt together. `skill-execution-content.ts`
 owns disposable filesystem bindings. Do not write managed installed directories
 or infer missing content from an absent cache. Keep linked-local behavior explicit.
 
+If a referenced skill cannot be prepared, the run records its key, selected
+version and preparation error in `resultJson.configurationIncomplete`. These
+diagnostics pass through run redaction. The task notice names the skill without
+copying raw preparation errors. Its recovery action uses the same next step.
+Recorded storage outages keep their storage failure identity during skill
+preparation and use the existing bounded storage retry policy.
+Unknown configuration failures direct the operator to run details. Secret-binding
+failures name the affected setting and its scope when those fields are available.
+Personal-secret repairs follow the binding's error code: the responsible user
+supplies a missing or inactive value under Secrets → My secrets, a task without
+a responsible user needs one, and definition or declaration failures retain
+their own repair guidance.
+
 The [conversion and qualification guide](skill-ephemeral-web-servers.md) documents
 bounded eligibility/verification commands and the one-time writer maintenance
 boundary. `managed-skill-content.test.ts` covers the focused domain behavior;
@@ -57,11 +70,14 @@ Plugin environment drivers can declare `skillKeys` that reference their own
 manifest-managed skills. Selecting that environment adds those skills to the
 normal authorized skill selection, including an explicitly empty optional
 selection. Core installs a missing managed skill in the current company's
-library during lifecycle reconciliation or new-run admission and preserves existing
-skill edits and explicit version pins. When a person creates a setup draft, Core
-also starts this installation once in the background. The draft does not wait for
-it. A failure is logged, and the next run installs the missing skills. One
-installation checks Core's bundled skills once, for all missing keys. New managed skills use
+library during lifecycle reconciliation and during agent creation, direct hire,
+or environment updates, preserving existing skill edits and explicit version
+pins. When a person creates or updates a setup draft, Core starts this
+installation in the background so draft creation stays fast. Direct agent
+creation, agent hire (`POST /api/companies/:companyId/agent-hires`), and
+non-draft environment updates await the best-effort installation before
+returning so the first run does not fail with a missing environment skill. New
+managed skills use
 `plugin-<short-plugin-id>-<skill-slug>` for both the library slug and SKILL.md name.
 The short ID is the final dot-separated plugin ID component, without a leading
 `plugin-`. An unrelated skill can keep the same slug in a separate canonical
@@ -155,61 +171,21 @@ catalog change.
 
 ## Skill Version Snapshot Retention
 
-A run uses a skill version from a directory on disk:
-`<instance>/skills/<companyId>/__versions__/<skillId>/<versionId>/`. The server
-writes this directory from the stored files of the `company_skill_versions` row.
-The directory is a cache. When the server removes it and the row stays, the next
-run that selects the version writes it again.
+Directory adapters, the native Runner and installed skill audits share the
+[content-addressed runtime bundle](skill-package-storage.md). Access checks
+and version ownership apply even when another installation has already
+published the same bytes. Agent settings can inspect the expected location
+without installing the bundle or extending its lifetime.
 
-Agent skill settings read version-cache locations without projecting repository
-snapshots, checking every cached file, or updating cache access records. An absent
-cache is reported as awaiting materialization on the next run. Run preparation
-still restores and validates the complete selected snapshot, including supporting
-files, before delivery. `snapshotLatest` retains this execution behavior even
-when upstream materialization is disabled.
 Skill-list and skill-sync responses report stored assignment pins in
 `desiredSkillEntries`. A resolved runtime `versionId` does not turn a selection
 that follows Latest into a pin when the UI saves another assignment.
 
-The server starts scanning one minute after startup, then hourly, in batches of
-50 inspected directories with one-second continuations. Current versions,
-explicit agent pins, active runs, and unresolved recovery pins stay. A company
-with an active or unsettled run whose pins are unknown is skipped. Optional
-`PAPERCLIP_SKILL_VERSION_RETENTION_KEEP` retains additional newest versions
-(default `0`). Idle versions expire after `PAPERCLIP_SKILL_VERSION_RETENTION_GRACE_MINUTES`
-(default `60`). Separate `__version_access__` records track use; existing caches
-without records receive a full observation period before expiration.
-
-Finished interrupted runs release their pins only after controller ownership,
-native finalization, and environment cleanup have settled. Older native runs
-without a pin map can supply their complete selection from the saved execution
-input. The recovery parser validates its digests, and its company, run, agent,
-and issue binding must match. Captured version IDs remain protected; unversioned
-skills use separate runtime asset bundles. Missing or invalid evidence still
-blocks cleanup. This fallback does not write pins or change recovery records.
-
-Preparation, durable run pins, audits, and eviction share a company-scoped
-PostgreSQL lock across processes. Eligible directories are atomically renamed
-to unique managed `.trash-<UUID>` names. Deletion runs outside the preparation
-lock and resumes after a crash. Saved version and repository snapshot rows are
-retained, and normal runtime use restores missing caches without upstream access.
-
-Paperclip Runner preparation skips this lock when the effective selection has no
-skills or a saved selection is explicitly empty. It still records the empty
-version snapshot. Explicit skill references, selected versions, and the legacy
-operational skill keep their existing authorization and cache-lock requirements.
-
-The sweep also handles orphan version directories after explicit skill deletion,
-preserving captured run pins until they settle. Only recognized staging/trash
-names are eligible; unknown directories and symlinked paths are retained.
-
-Set `PAPERCLIP_SKILL_VERSION_RETENTION_DRY_RUN=true` before rollout to inspect
-candidate bytes and skip reasons without deleting or changing access records.
-Set `PAPERCLIP_SKILL_VERSION_RETENTION_ENABLED=false` to disable sweeps while
-leaving restoration available. Internal `skillVersionRetentionService` methods
-support company-scoped diagnosis and bounded instance-wide continuations.
-Server logs report candidates, allocated bytes reclaimed, and skip reasons.
-Compare volume usage separately because concurrent writes affect net savings.
+The runtime asset worker expires unused bundles after 30 days. Active runs
+and unsettled recovery keep their pins. A missing copy can be restored from
+the exact version, including references and executable scripts.
+See [recoverable disk cleanup](recoverable-disk-cleanup.md#skill-version-caches)
+for retention and rolling upgrades.
 
 ## App-Shipped Teams Catalog
 

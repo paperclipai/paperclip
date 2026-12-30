@@ -21,7 +21,7 @@ describe("project repository access", () => {
     expect(allowed(shared, "alice", true, ["alice"])).toBe(true);
     expect(allowed(shared, "alice", true, ["bob"])).toBe(false);
     expect(allowed(shared, "alice", false)).toBe(false);
-    expect(allowed(shared, null, false)).toBe(true); // local trusted board
+    expect(allowed(shared, null, false)).toBe(true); // local trusted user
     expect(allowed(shared, null, false, ["alice"])).toBe(false);
   });
   it("deduplicates by provider id across personal and shared connections", () => {

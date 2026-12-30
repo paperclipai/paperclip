@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "slug": "better-stack",
+  "name": "Better Stack",
+  "description": "Monitor uptime, inspect SLA availability, browse status pages, and triage incidents in Better Stack Uptime.",
+  "categories": [
+    "developer",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/better-stack.svg",
+    "darkLogoUrl": "/brands/apps/better-stack-dark.svg"
+  },
+  "urlPatterns": [
+    "https://uptime.betterstack.com/*",
+    "https://betterstack.com/*"
+  ],
+  "docsUrl": "https://betterstack.com/docs/uptime/api/getting-started-with-uptime-api/",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect with Uptime API token",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Better Stack Uptime directly with a vaulted Bearer API token.",
+      "defaults": {
+        "serverUrl": "https://uptime.betterstack.com/api/v2"
+      },
+      "guidanceMd": "Open Better Stack Uptime -> Integrations -> API tokens (https://uptime.betterstack.com/api-tokens), create a Uptime API token, and paste it here. Paperclip stores the token in its encrypted vault and sends it as `Authorization: Bearer <token>`.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Better Stack Uptime API token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Your Better Stack Uptime API token",
+          "secret": true,
+          "helperMd": "Create an Uptime API token in Better Stack under Integrations -> API tokens. Paperclip invokes only reviewed monitor/incident/status-page reads and incident acknowledge/resolve writes; destructive deletions are excluded in v1."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://uptime.betterstack.com/api-tokens",
+        "docs": "https://betterstack.com/docs/uptime/api/getting-started-with-uptime-api/"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "better-stack-default-v1",
+    "version": 1,
+    "text": "Use Better Stack to inspect uptime monitors, SLA availability, status pages, and incidents, or acknowledge/resolve active incidents:\n- Start with read-only tools (`better_stack_list_monitors`, `better_stack_get_monitor`, `better_stack_get_monitor_sla`, `better_stack_list_incidents`, `better_stack_get_incident`, `better_stack_list_status_pages`) before mutating incident state.\n- Always inspect an incident with `better_stack_get_incident` before calling `better_stack_acknowledge_incident` or `better_stack_resolve_incident`.\n- If `better_stack_acknowledge_incident` or `better_stack_resolve_incident` fails or returns `better_stack_outcome_unknown`, re-check `better_stack_get_incident` before retrying."
+  }
+}

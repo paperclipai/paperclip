@@ -3,9 +3,9 @@ import { describe, expect, it } from "vitest";
 import { runCapabilityEvalSuite } from "./capability-eval-suite.js";
 
 describe("Capability offline eval conformance", () => {
-  it("executes all 106 checked-in cases against the deterministic mock adapter", async () => {
+  it("executes all 103 checked-in cases against the deterministic mock adapter", async () => {
     const report = await runCapabilityEvalSuite();
-    expect(report.cases).toBe(106);
+    expect(report.cases).toBe(103);
     expect(report.groups).toHaveLength(16);
     expect(report.assertionClasses).toEqual([
       "agent_tool_contract",

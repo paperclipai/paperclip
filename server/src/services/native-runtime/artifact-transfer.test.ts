@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { SemanticToolOutcomeUnknownError } from "../../vendor/paperclip-runner/index.js";
-import { createArtifactInstaller } from "./artifact-transfer.js";
+import { createArtifactInstaller, createPluginArtifactInstaller } from "./artifact-transfer.js";
 
 type Runner = Pick<CommandManagedRuntimeRunner, "execute">;
 // Executes the actual wire command on a real Linux filesystem. This simulates
@@ -122,5 +122,94 @@ describe.skipIf(process.platform !== "linux")("artifact filesystem installation"
     expect(await readdir(root)).toEqual([]);
     await install(request());
     expect((await readFile(join(root, "result.bin"))).equals(bytes)).toBe(true);
+  });
+});
+
+describe("artifact installer host commands", () => {
+  const bytes = Buffer.from("Synthetic cases\n");
+  const identity = { byteSize: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+  // Records each host command and authority check in order; the host always succeeds.
+  const harness = () => {
+    const steps: string[] = [];
+    const runner = { execute: vi.fn<Runner["execute"]>(async input => {
+      steps.push(JSON.parse(input.args!.at(-1)!).phase);
+      return { exitCode: 0, signal: null, stdout: "ok", stderr: "", timedOut: false, pid: null, startedAt: null };
+    }) };
+    return { steps, install: createArtifactInstaller("/remote/workspace", runner) };
+  };
+
+  it("runs no cleanup command after a committed install and ends with an authority check", async () => {
+    const { steps, install } = harness();
+    await install({ bytes, ...identity, destination: "cases.json", authorize: async () => { steps.push("authorize"); } });
+    expect(steps).toEqual(["authorize", "prepare", "authorize", "commit", "authorize"]);
+  });
+
+  it("runs only the verify command for a recovery check", async () => {
+    const { steps, install } = harness();
+    await install({ bytes, ...identity, destination: "cases.json", verifyOnly: true, authorize: async () => { steps.push("authorize"); } });
+    expect(steps).toEqual(["authorize", "verify", "authorize"]);
+  });
+
+  it("cleans up staged content when authority is revoked before commit", async () => {
+    const { steps, install } = harness();
+    let checks = 0;
+    await expect(install({ bytes, ...identity, destination: "cases.json", authorize: async () => {
+      steps.push("authorize"); if (++checks === 2) throw new Error("revoked");
+    } })).rejects.toThrow("revoked");
+    expect(steps).toEqual(["authorize", "prepare", "authorize", "cleanup"]);
+  });
+
+  it("runs no host command when authority is revoked before staging", async () => {
+    const { steps, install } = harness();
+    await expect(install({ bytes, ...identity, destination: "cases.json", authorize: async () => { throw new Error("revoked"); } }))
+      .rejects.toThrow("revoked");
+    expect(steps).toEqual([]);
+  });
+});
+
+describe("plugin workspace artifact installation", () => {
+  const bytes = Buffer.from("Synthetic cases\n");
+  const identity = { byteSize: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+  const request = () => ({ bytes, ...identity, destination: "cases.json", authorize: vi.fn(async () => {}) });
+
+  it("creates through the plugin channel with the same identity and authorization checks", async () => {
+    const write = vi.fn(async () => "created" as const);
+    const input = request();
+    await createPluginArtifactInstaller(write)(input);
+    expect(write).toHaveBeenCalledWith({ path: "cases.json", bytes, ...identity, mode: "create" });
+    expect(input.authorize).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["../escape", "/tmp/escape", "a/../escape", "a//escape", "a\\escape", ".paperclip/state", ".git/config", ".paperclip-artifact-owned"])("rejects destination %s before dispatch", async destination => {
+    const write = vi.fn(async () => "created" as const);
+    await expect(createPluginArtifactInstaller(write)({ ...request(), destination })).rejects.toThrow("path_denied");
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("rejects mismatched bytes before dispatch and never authorizes them", async () => {
+    const write = vi.fn(async () => "created" as const);
+    const input = { ...request(), sha256: "f".repeat(64) };
+    await expect(createPluginArtifactInstaller(write)(input)).rejects.toThrow("identity_mismatch");
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("reports conflicts and missing destinations as definite and other failures as unconfirmed", async () => {
+    await expect(createPluginArtifactInstaller(async () => "conflict")(request())).rejects.toThrow("artifact_install_conflict");
+    const missing = await createPluginArtifactInstaller(async () => "missing")(request()).catch(error => error);
+    expect(missing).not.toBeInstanceOf(SemanticToolOutcomeUnknownError);
+    expect((missing as Error).message).toBe("artifact_install_missing");
+    await expect(createPluginArtifactInstaller(async () => { throw new Error("plugin detail"); })(request()))
+      .rejects.toBeInstanceOf(SemanticToolOutcomeUnknownError);
+    const lateDenial = request();
+    lateDenial.authorize.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("revoked"));
+    await expect(createPluginArtifactInstaller(async () => "created")(lateDenial)).rejects.toBeInstanceOf(SemanticToolOutcomeUnknownError);
+  });
+
+  it("verifies a retry without creating", async () => {
+    const write = vi.fn(async (file: { mode: string }) => file.mode === "verify" ? "identical" as const : "created" as const);
+    await createPluginArtifactInstaller(write)({ ...request(), verifyOnly: true });
+    expect(write).toHaveBeenCalledOnce();
+    expect(write.mock.calls[0]![0]).toMatchObject({ mode: "verify" });
+    await expect(createPluginArtifactInstaller(async () => "missing")({ ...request(), verifyOnly: true })).rejects.toThrow("artifact_install_missing");
   });
 });

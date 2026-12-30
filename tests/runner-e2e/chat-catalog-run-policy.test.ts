@@ -19,16 +19,6 @@ it("admits declared separate active work while rejecting active CEO, wrong scope
     expect(gradeChatCatalogRuns({ ...scope, implementation, runs: [succeeded, bad] }).passed).toBe(false);
   expect(gradeChatCatalogRuns({ ...scope, implementation, runs: [succeeded, worker, { ...worker, id: "extra" }] }).passed).toBe(false);
 });
-it("admits a lead run outside the source only as a declared case handback", () => {
-  const handback: ChatRun = { id: "handback", companyId: "company", agentId: "ceo", status: "running", runtimeMode: "native", contextSnapshot: { issueId: "task", wakeReason: "case_handoff" } };
-  const done = { ...worker, status: "succeeded" };
-  const declared = { expectedRunCount: 3, runPolicy: { kind: "source-settled-with-active-work" as const, maximumActiveWorkerRuns: 1, maximumLeadCaseHandbackRuns: 1 } };
-  expect(gradeChatCatalogRuns({ ...scope, implementation: declared, runs: [succeeded, done, handback] }).passed).toBe(true);
-  // Undeclared (default 0), a lead run woken another way, and a second handback all stay rejected.
-  expect(gradeChatCatalogRuns({ ...scope, implementation: { ...declared, runPolicy: { kind: "source-settled-with-active-work" as const, maximumActiveWorkerRuns: 1 } }, runs: [succeeded, done, handback] }).passed).toBe(false);
-  expect(gradeChatCatalogRuns({ ...scope, implementation: declared, runs: [succeeded, done, { ...handback, contextSnapshot: { issueId: "task", wakeReason: "issue_commented" } }] }).passed).toBe(false);
-  expect(gradeChatCatalogRuns({ ...scope, implementation: { ...declared, expectedRunCount: 4 }, runs: [succeeded, done, handback, { ...handback, id: "again" }] }).passed).toBe(false);
-});
 it("admits at most one in-flight product completion follow-up on a settled source, and nothing else active there", () => {
   const implementation = { expectedRunCount: 3, minimumRunCount: 2, runPolicy: { kind: "source-settled-with-active-work" as const, maximumActiveWorkerRuns: 1 } };
   const done = { ...worker, status: "succeeded" };
@@ -216,5 +206,23 @@ describe("queued run retired by reassignment before it started (full cohort 3)",
     const second = { ...staleGate, contextSnapshot: { issueId: "task-2" } }, morgan2 = { ...morgan, id: "morgan-2", status: "succeeded", contextSnapshot: { issueId: "task-2" } };
     const churn = gradeChatCatalogRuns({ ...scope, implementation: { ...implementation, expectedRunCount: 3 }, runs: [succeeded, reassigned, morgan, second, morgan2] });
     expect(churn.checks.find(check => check.id === "catalog-superseded-queued-runs")?.passed).toBe(false);
+  });
+});
+
+describe("lead-owned tasks under the settled-source policy", () => {
+  const run = (id: string, issueId: string, extra: Record<string, unknown> = {}) => ({ id, companyId: "company", agentId: "ceo", status: "succeeded", runtimeMode: "native", contextSnapshot: { issueId, ...extra } }) as never;
+  const grade = (runs: never[], leadOwnedTasks?: true) => gradeChatCatalogRuns({ ...scope, source: scope.source as never, runs,
+    implementation: { expectedRunCount: 4, minimumRunCount: 2, runPolicy: { kind: "source-settled-with-active-work", maximumActiveWorkerRuns: 1, ...(leadOwnedTasks ? { leadOwnedTasks } : {}) } } }).passed;
+  const report = run("report", "source", { wakeReason: "chat_task_completed", wakeSource: "automation", chatCompletionDeliveryIds: ["d"], chatCompletionUpdates: [{ id: "page" }] });
+  it("admits the lead's own separate task only where a case declares it", () => {
+    const runs = [run("reply", "source"), run("answer", "source"), run("build", "page")];
+    expect(grade(runs, true)).toBe(true); expect(grade(runs)).toBe(false); expect(grade([...runs, report], true)).toBe(true);
+  });
+  it("still bounds active work, total runs and unsettled chat turns", () => {
+    const active = (id: string, issueId: string) => ({ ...(run(id, issueId) as object), status: "running" }) as never;
+    expect(grade([run("reply", "source"), active("build", "page")], true)).toBe(true);
+    expect(grade([run("reply", "source"), active("build", "page"), active("other", "second")], true)).toBe(false);
+    expect(grade([run("reply", "source"), active("answer", "source")], true)).toBe(false);
+    expect(grade([run("reply", "source"), run("answer", "source"), run("a", "page"), run("b", "page"), run("c", "page")], true)).toBe(false);
   });
 });

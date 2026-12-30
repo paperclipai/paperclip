@@ -18,6 +18,7 @@ import {
   respondIssueThreadInteractionSchema,
   stalledReviewDecisionSchema,
   suggestedTaskDraftSchema,
+  updateIssueRequestSchema,
   updateIssueSchema,
   upsertIssueDocumentSchema,
 } from "./issue.js";
@@ -933,5 +934,120 @@ describe("structured parity fields on canonical issue and comment validators", (
       }),
     );
     expect(jsonSchema).toMatchObject({ type: "object" });
+  });
+
+  it("validates expectedExecutionStageId and expectedExecutionStageAttemptId on updateIssueSchema and updateIssueRequestSchema", () => {
+    const stageId = "11111111-1111-4111-8111-111111111111";
+    const attemptId = "22222222-2222-4222-8222-222222222222";
+    const parsed = updateIssueSchema.parse({
+      status: "done",
+      comment: "Approved",
+      expectedExecutionStageId: stageId,
+      expectedExecutionStageAttemptId: attemptId,
+    });
+    expect(parsed.expectedExecutionStageId).toBe(stageId);
+    expect(parsed.expectedExecutionStageAttemptId).toBe(attemptId);
+    expect(
+      updateIssueRequestSchema.parse({
+        status: "done",
+        comment: "Approved",
+        expectedExecutionStageId: stageId,
+        expectedExecutionStageAttemptId: null,
+      }),
+    ).toMatchObject({ expectedExecutionStageId: stageId, expectedExecutionStageAttemptId: null });
+    expect(updateIssueSchema.parse({}).expectedExecutionStageId).toBeUndefined();
+    expect(updateIssueSchema.parse({}).expectedExecutionStageAttemptId).toBeUndefined();
+    expect(
+      updateIssueSchema.safeParse({ expectedExecutionStageId: "not-a-guid" }).success,
+    ).toBe(false);
+    expect(
+      updateIssueSchema.safeParse({ expectedExecutionStageAttemptId: "not-a-guid" }).success,
+    ).toBe(false);
+    expect(
+      updateIssueRequestSchema.safeParse({
+        status: "todo",
+        expectedStatusVersion: 1,
+        expectedExecutionStageId: stageId,
+      }).success,
+    ).toBe(false);
+    expect(
+      updateIssueRequestSchema.safeParse({
+        status: "todo",
+        expectedStatusVersion: 1,
+        expectedExecutionStageAttemptId: attemptId,
+      }).success,
+    ).toBe(false);
+  });
+
+  it("accepts strictly optional summary and output on updateIssueSchema and updateIssueRequestSchema", () => {
+    const empty = updateIssueSchema.parse({});
+    expect(empty.summary).toBeUndefined();
+    expect(empty.output).toBeUndefined();
+
+    const parsed = updateIssueSchema.parse({
+      status: "done",
+      summary: "Finished structured check",
+      output: { severity: "low", title: "All checks green" },
+    });
+    expect(parsed.summary).toBe("Finished structured check");
+    expect(parsed.output).toEqual({ severity: "low", title: "All checks green" });
+
+    const reqParsed = updateIssueRequestSchema.parse({
+      status: "done",
+      summary: "Completed",
+      output: { passed: true, total: 3, failed: 0 },
+    });
+    expect(reqParsed).toMatchObject({
+      status: "done",
+      summary: "Completed",
+      output: { passed: true, total: 3, failed: 0 },
+    });
+
+    expect(updateIssueSchema.safeParse({ summary: "" }).success).toBe(false);
+    expect(updateIssueSchema.safeParse({ output: ["not", "an", "object"] }).success).toBe(false);
+    expect(updateIssueSchema.safeParse({ output: null }).success).toBe(false);
+  });
+
+  it("validates optional Minichat pageContext on addIssueCommentSchema and issueCommentMetadataSchema", () => {
+    const validPageContext = {
+      kind: "record" as const,
+      kindLabel: "Record",
+      entityTitle: "Acme Corp — Enterprise Renewal",
+      entityId: "rec_01j9x4k8m2",
+      pageUrl: "/PAP/records/crm/accounts?record=rec_01j9x4k8m2",
+      params: [
+        { label: "Database", value: "crm/accounts", mono: true },
+        { label: "Stage", value: "Negotiation" },
+      ],
+    };
+
+    const parsedComment = addIssueCommentSchema.parse({
+      body: "Check renewal blockers",
+      pageContext: validPageContext,
+    });
+    expect(parsedComment.pageContext).toEqual(validPageContext);
+
+    // Rejects non-relative pageUrl, protocol-relative URLs, newlines, and >8 params
+    expect(
+      addIssueCommentSchema.safeParse({
+        body: "Bad url",
+        pageContext: { ...validPageContext, pageUrl: "https://example.com/record" },
+      }).success,
+    ).toBe(false);
+    expect(
+      addIssueCommentSchema.safeParse({
+        body: "Protocol relative",
+        pageContext: { ...validPageContext, pageUrl: "//evil.example/record" },
+      }).success,
+    ).toBe(false);
+    expect(
+      addIssueCommentSchema.safeParse({
+        body: "Too many params",
+        pageContext: {
+          ...validPageContext,
+          params: Array.from({ length: 9 }, (_, i) => ({ label: `K${i}`, value: `V${i}` })),
+        },
+      }).success,
+    ).toBe(false);
   });
 });

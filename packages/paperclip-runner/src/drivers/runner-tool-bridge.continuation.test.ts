@@ -36,7 +36,7 @@ it("advertises readable continuation fields and rejects malformed waits before d
     missingKey,
     { ...report.continuation, idempotencyKey: "" },
     { ...report.continuation, idempotencyKey: 42 },
-    { ...report.continuation, kind: "case_handoff" },
+    { ...report.continuation, kind: "invented" },
   ].entries()) {
     expect((await call(`invalid-${index}`, { ...report, continuation: invalid })).isError).toBe(true);
   }
@@ -52,12 +52,11 @@ it("advertises readable continuation fields and rejects malformed waits before d
   expect(handler).toHaveBeenCalledOnce();
   for (const [index, valid] of [
     { ...report.continuation, kind: "response_wake" },
-    { ...report.continuation, kind: "case_handoff", handoffId: "server-issued-handoff" },
     null,
   ].entries()) {
     expect((await call(`valid-${index}`, { ...report, continuation: valid })).isError).not.toBe(true);
   }
   const { continuation: _continuation, ...omitted } = report;
   expect((await call("omitted", omitted)).isError).not.toBe(true);
-  expect(handler).toHaveBeenCalledTimes(5);
+  expect(handler).toHaveBeenCalledTimes(4);
 });

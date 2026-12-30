@@ -11,6 +11,7 @@ export interface FixtureRequest {
   url: URL;
   method: string;
   body: Record<string, unknown>;
+  formData?: FormData | null;
 }
 export interface FixtureRoute {
   path: string | RegExp;
@@ -60,13 +61,21 @@ export function installFixtureApi(
       return previous(input, init);
     }
     const routeState = route.state ?? state;
-    const rawBody =
-      init?.body ??
-      (request && method !== "GET" ? await request.clone().text() : null);
-    const body = rawBody
-      ? (JSON.parse(String(rawBody)) as Record<string, unknown>)
-      : {};
-    const fixtureRequest = { url, method, body };
+    const initBody = init?.body;
+    const formData =
+      typeof FormData !== "undefined" && initBody instanceof FormData
+        ? initBody
+        : null;
+    const rawBody = formData
+      ? null
+      : (initBody ??
+        (request && method !== "GET" ? await request.clone().text() : null));
+    const body = formData
+      ? Object.fromEntries(Array.from(formData.entries()))
+      : rawBody
+        ? (JSON.parse(String(rawBody)) as Record<string, unknown>)
+        : {};
+    const fixtureRequest: FixtureRequest = { url, method, body, formData };
     requests.push(fixtureRequest);
     if (
       (routeState === "loading" && method === "GET") ||

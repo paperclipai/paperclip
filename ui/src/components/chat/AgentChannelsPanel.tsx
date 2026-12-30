@@ -11,10 +11,10 @@ import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 const providerNames: Record<ChatProvider, string> = {
   speko: "Speko",
-  slack: "Slack",
+  slack: "Slackbot",
   github: "GitHub Code Review Bot",
   discord: "Discord",
-  "microsoft-teams": "Microsoft Teams",
+  "microsoft-teams": "Microsoft Teams Bot",
   telegram: "Telegram",
   "imessage-photon": "iMessage Photon",
   agentmail: "AgentMail",
@@ -27,7 +27,7 @@ export function AgentChannelsPanel({
   companyId: string;
   agentId: string;
 }) {
-  const { enabled } = useChatConnectorsEnabled();
+  const { enabled, microsoftTeamsBotEnabled } = useChatConnectorsEnabled();
   const query = useQuery({
     queryKey: queryKeys.chatEndpoints.list(companyId),
     queryFn: () => chatEndpointsApi.list(companyId),
@@ -35,7 +35,9 @@ export function AgentChannelsPanel({
   });
   const endpoints = (query.data ?? []).filter(
     (endpoint) =>
-      endpoint.assignedAgentId === agentId && endpoint.status !== "archived" && chatProviderVisible(endpoint.provider, enabled),
+      endpoint.assignedAgentId === agentId &&
+      endpoint.status !== "archived" &&
+      chatProviderVisible(endpoint.provider, enabled, microsoftTeamsBotEnabled),
   );
   return (
     <section className="max-w-3xl space-y-5">

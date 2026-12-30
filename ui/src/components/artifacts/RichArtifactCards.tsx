@@ -631,7 +631,7 @@ export function VideoCard(props: VideoCardProps) {
         src={props.videoUrl || undefined}
         poster={props.posterUrl || undefined}
         controls
-        preload="metadata"
+        preload="none"
         aria-label={props.title}
         className="aspect-video w-full border-b border-border bg-muted"
       />

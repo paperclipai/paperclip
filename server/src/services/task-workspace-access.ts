@@ -3,7 +3,11 @@ import { agents, executionWorkspaces, heartbeatRuns, issues, projects, projectWo
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { forbidden } from "../errors.js";
 import { accessService } from "./access.js";
-import { executionWorkspaceReadSqlCondition, type AuthorizationActor } from "./authorization.js";
+import {
+  clearSeededActorAuthorizationContext,
+  seedActorAuthorizationContext,
+} from "./authorization-read-scope.js";
+import { authorizationService, executionWorkspaceReadSqlCondition, type AuthorizationActor, type AuthorizationDecision } from "./authorization.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { assertSelectedWorkspaceTrust, runRetainsIssueIdentity, taskRepositoryRunColumns, taskRepositoryResponsibleUserMatches } from "./task-repository-acquisition.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
@@ -63,14 +67,14 @@ export async function taskWorkspaceProjectRequirements(db: Db, companyId: string
   return result;
 }
 
-export async function assertTaskWorkspaceSourceProjectAccess(
-  db: Db | DbTransaction, actor: AuthorizationActor, companyId: string, projectId: string | null,
+async function assertProjectReadDecision(
+  db: Db | DbTransaction,
+  actor: AuthorizationActor,
+  companyId: string,
+  projectId: string,
+  decision: AuthorizationDecision,
   options: { taskContainerOnly?: boolean } = {},
 ) {
-  if (!projectId) return;
-  const decision = await measureRunPhase("workspace.access.authorization", () => accessService(db as Db).decide({
-    actor, action: "project:read", resource: { type: "project", companyId, projectId },
-  }));
   if (!decision.allowed) {
     // A person's "My private tasks" project only parks their private tasks. An
     // issue-level grant exposes the task without its project, so when that
@@ -80,8 +84,22 @@ export async function assertTaskWorkspaceSourceProjectAccess(
     if (actor.type === "agent" && decision.reason === "deny_low_trust_boundary") {
       throw new ProjectAccessDeniedError(projectId);
     }
+    if (actor.type === "agent" && decision.reason === "deny_project_private") {
+      throw new ProjectAccessDeniedError(projectId, decision.explanation, "private_project");
+    }
     throw forbidden(decision.explanation);
   }
+}
+
+export async function assertTaskWorkspaceSourceProjectAccess(
+  db: Db | DbTransaction, actor: AuthorizationActor, companyId: string, projectId: string | null,
+  options: { taskContainerOnly?: boolean } = {},
+) {
+  if (!projectId) return;
+  const decision = await measureRunPhase("workspace.access.authorization", () => accessService(db as Db).decide({
+    actor, action: "project:read", resource: { type: "project", companyId, projectId },
+  }));
+  await assertProjectReadDecision(db, actor, companyId, projectId, decision, options);
 }
 
 async function personalProjectHasNoWorkspaceFiles(db: Db | DbTransaction, companyId: string, projectId: string) {
@@ -101,7 +119,6 @@ export async function assertExecutionWorkspaceRecordAccess(
     await measureRunPhase("workspace.access.privacy", () => executionWorkspaceReadSqlCondition(db, actor)),
   )));
   if (!workspace) throw forbidden("Task workspace access is no longer available");
-  await assertTaskWorkspaceSourceProjectAccess(db, actor, companyId, workspace.projectId);
   const retainedIssueIds = Object.keys(workspace.metadata?._issuePrivacySources ?? {});
   if (workspace.sourceIssueId) retainedIssueIds.push(workspace.sourceIssueId);
   const sources = await measureRunPhase("workspace.access.inventory", async () => db.select({ id: issues.id }).from(issues).where(and(
@@ -109,42 +126,169 @@ export async function assertExecutionWorkspaceRecordAccess(
     or(eq(issues.executionWorkspaceId, workspaceId), retainedIssueIds.length > 0
       ? inArray(sql`${issues.id}`, retainedIssueIds.map(id => canonicalExecutionUuid(sql`${id}::text`))) : undefined),
   )));
+  const resources: Array<
+    | { type: "project"; companyId: string; projectId: string }
+    | { type: "company"; companyId: string }
+    | { type: "issue"; companyId: string; issueId: string }
+  > = [];
+  if (workspace.projectId) resources.push({ type: "project", companyId, projectId: workspace.projectId });
+  if (sources.length === 0 && !workspace.projectId) resources.push({ type: "company", companyId });
+  for (const source of sources) resources.push({ type: "issue", companyId, issueId: source.id });
+  const decisions = resources.length
+    ? await measureRunPhase("workspace.access.authorization", () => authorizationService(db).decideReads(actor, resources))
+    : [];
+  let cursor = 0;
+  if (workspace.projectId) {
+    await assertProjectReadDecision(db, actor, companyId, workspace.projectId, decisions[cursor++]!);
+  }
   const sourceIds = new Set(sources.map(source => source.id));
   if (retainedIssueIds.some(id => !sourceIds.has(id))) throw forbidden("Task workspace source is no longer accessible");
-  const access = accessService(db as Db);
   if (sources.length === 0 && !workspace.projectId) {
-    const decision = await measureRunPhase("workspace.access.authorization", () => access.decide({ actor, action: "company_scope:read", resource: { type: "company", companyId } }));
+    const decision = decisions[cursor++]!;
     if (!decision.allowed) throw forbidden("An unscoped workspace is outside this actor's authorization boundary");
   }
-  for (const source of sources) {
-    const decision = await measureRunPhase("workspace.access.authorization", () => access.decide({ actor, action: "issue:read", resource: { type: "issue", companyId, issueId: source.id } }));
+  for (let i = 0; i < sources.length; i += 1) {
+    const decision = decisions[cursor + i]!;
     if (!decision.allowed) throw forbidden("Workspace record contains task data outside this actor's authorization boundary");
   }
 }
 
 /** Authorize this task's selected execution inputs without classifying disk contents. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(value: string | null | undefined): value is string {
+  return typeof value === "string" && UUID_RE.test(value);
+}
+
+export interface PreloadedTaskWorkspaceExecutionAccess {
+  task?: {
+    id: string;
+    companyId: string;
+    projectId: string | null;
+    executionPolicy: typeof issues.$inferSelect["executionPolicy"];
+    executionWorkspaceId: string | null;
+    projectWorkspaceId: string | null;
+    workspaceSelection: typeof issues.$inferSelect["workspaceSelection"];
+    workspacePendingSelection: typeof issues.$inferSelect["workspacePendingSelection"];
+    workspaceBindingRevision: number;
+  } | null;
+  agent?: {
+    id: string;
+    companyId: string;
+    role?: string;
+    status?: string;
+    reportsTo?: string | null;
+    permissions: typeof agents.$inferSelect["permissions"];
+  } | null;
+  run?: {
+    id: string;
+    companyId: string;
+    agentId: string;
+    responsibleUserId: string | null;
+    nativeIssueId: string | null;
+    issueId: string | null;
+    contextSnapshot: Record<string, unknown> | null;
+  } | null;
+  workspace?: {
+    id: string;
+    companyId: string;
+    sourceIssueId: string | null;
+    projectId: string | null;
+    projectWorkspaceId: string | null;
+  } | null;
+  selectedProjects?: ReadonlyArray<{
+    id: string;
+    companyId: string;
+    executionWorkspacePolicy: typeof projects.$inferSelect["executionWorkspacePolicy"];
+  }>;
+  readDecisions?: {
+    issueId: string;
+    projectIds: readonly string[];
+    onBehalfOfUserId: string | null | undefined;
+    promise: Promise<AuthorizationDecision[]>;
+  };
+  onBehalfOfMemberships?: AuthorizationActor["onBehalfOfMemberships"];
+}
+
 export async function assertTaskWorkspaceExecutionAccess(
   db: Db | DbTransaction,
   actor: AuthorizationActor,
   companyId: string,
-  input: { issueId: string; workspaceId?: string | null; projectWorkspaceId?: string | null; persistedSelection?: TaskWorkspaceSelection },
+  input: {
+    issueId: string;
+    workspaceId?: string | null;
+    projectWorkspaceId?: string | null;
+    persistedSelection?: TaskWorkspaceSelection;
+    /** Detached review task directories only require task ownership/project container checks. */
+    detachedTaskDirectory?: boolean;
+  },
+  preloaded?: PreloadedTaskWorkspaceExecutionAccess,
 ) {
   return measureRunPhase("workspace.access.execution", async () => {
     if (actor.companyId && actor.companyId !== companyId) throw forbidden("Task workspace belongs to another company");
-    const [task] = await measureRunPhase("workspace.access.task_read", async () => db.select({
-      id: issues.id, companyId: issues.companyId, projectId: issues.projectId,
-      executionPolicy: issues.executionPolicy, executionWorkspaceId: issues.executionWorkspaceId,
-      projectWorkspaceId: issues.projectWorkspaceId, workspaceSelection: issues.workspaceSelection,
-      workspacePendingSelection: issues.workspacePendingSelection, workspaceBindingRevision: issues.workspaceBindingRevision,
-    }).from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, companyId))));
+    const parsedSelection = input.persistedSelection !== undefined
+      ? taskWorkspaceSelectionSchema.safeParse(input.persistedSelection) : null;
+    const rawPrefetchedWorkspaceId = parsedSelection
+      ? parsedSelection.success && parsedSelection.data.kind === "existing" ? parsedSelection.data.workspaceId : null
+      : input.workspaceId ?? null;
+    const prefetchedWorkspaceId = isUuid(rawPrefetchedWorkspaceId) ? rawPrefetchedWorkspaceId : null;
+
+    const canReuseTask =
+      preloaded?.task !== undefined &&
+      (preloaded.task === null ||
+        (preloaded.task.id === input.issueId && preloaded.task.companyId === companyId));
+    const canReuseAgent =
+      actor.type === "agent" &&
+      actor.agentId &&
+      preloaded?.agent !== undefined &&
+      (preloaded.agent === null ||
+        (preloaded.agent.id === actor.agentId && preloaded.agent.companyId === companyId));
+    const canReuseRun =
+      actor.runId &&
+      preloaded?.run !== undefined &&
+      (preloaded.run === null ||
+        (preloaded.run.id === actor.runId && preloaded.run.companyId === companyId));
+    const canReuseWorkspace =
+      prefetchedWorkspaceId &&
+      preloaded?.workspace !== undefined &&
+      (preloaded.workspace === null ||
+        (preloaded.workspace.id === prefetchedWorkspaceId &&
+          preloaded.workspace.companyId === companyId));
+
+    const [[task], [agent], [run], [workspace]] = await Promise.all([
+      canReuseTask
+        ? Promise.resolve(preloaded!.task ? [preloaded!.task] : [])
+        : measureRunPhase("workspace.access.task_read", async () => db.select({
+            id: issues.id, companyId: issues.companyId, projectId: issues.projectId,
+            executionPolicy: issues.executionPolicy, executionWorkspaceId: issues.executionWorkspaceId,
+            projectWorkspaceId: issues.projectWorkspaceId, workspaceSelection: issues.workspaceSelection,
+            workspacePendingSelection: issues.workspacePendingSelection, workspaceBindingRevision: issues.workspaceBindingRevision,
+          }).from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, companyId)))),
+      actor.type === "agent" && actor.agentId
+        ? canReuseAgent
+          ? Promise.resolve(preloaded!.agent ? [preloaded!.agent] : [])
+          : measureRunPhase("workspace.access.agent_read", async () => db.select({ id: agents.id, companyId: agents.companyId, permissions: agents.permissions })
+              .from(agents).where(and(eq(agents.id, actor.agentId!), eq(agents.companyId, companyId))))
+        : Promise.resolve([]),
+      actor.runId
+        ? canReuseRun
+          ? Promise.resolve(preloaded!.run ? [preloaded!.run] : [])
+          : measureRunPhase("workspace.access.run_read", async () => db.select(taskRepositoryRunColumns).from(heartbeatRuns)
+              .where(and(eq(heartbeatRuns.id, actor.runId!), eq(heartbeatRuns.companyId, companyId))))
+        : Promise.resolve([]),
+      prefetchedWorkspaceId
+        ? canReuseWorkspace
+          ? Promise.resolve(preloaded!.workspace ? [preloaded!.workspace] : [])
+          : measureRunPhase("workspace.access.workspace_read", async () => db.select({
+              id: executionWorkspaces.id, companyId: executionWorkspaces.companyId,
+              sourceIssueId: executionWorkspaces.sourceIssueId,
+              projectId: executionWorkspaces.projectId, projectWorkspaceId: executionWorkspaces.projectWorkspaceId,
+            }).from(executionWorkspaces).where(and(eq(executionWorkspaces.id, prefetchedWorkspaceId), eq(executionWorkspaces.companyId, companyId))))
+        : Promise.resolve([]),
+    ]);
+
     if (!task) throw forbidden("Task workspace task is unavailable");
-    const access = accessService(db as Db);
-    const [agent] = actor.type === "agent" && actor.agentId
-      ? await measureRunPhase("workspace.access.agent_read", async () => db.select({ id: agents.id, companyId: agents.companyId, permissions: agents.permissions })
-        .from(agents).where(and(eq(agents.id, actor.agentId!), eq(agents.companyId, companyId)))) : [];
     if (actor.type === "agent" && !agent) throw forbidden("Task workspace agent is unavailable");
-    const [run] = actor.runId ? await measureRunPhase("workspace.access.run_read", async () => db.select(taskRepositoryRunColumns).from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.id, actor.runId!), eq(heartbeatRuns.companyId, companyId)))) : [];
     if ((actor.source === "agent_jwt" && !actor.runId) || (actor.runId && (!run
       || run.agentId !== actor.agentId || !runRetainsIssueIdentity(run, task.id)))) {
       throw forbidden("Task workspace run identity is unavailable");
@@ -152,8 +296,113 @@ export async function assertTaskWorkspaceExecutionAccess(
     if (run && !taskRepositoryResponsibleUserMatches(actor.onBehalfOfUserId, run.responsibleUserId)) {
       throw forbidden("Task workspace responsible user changed");
     }
-    const decision = await measureRunPhase("workspace.access.task_authorization", () => access.decide({ actor, action: "issue:read", resource: { type: "issue", companyId, issueId: task.id } }));
-    if (!decision.allowed) throw forbidden(decision.explanation);
+
+    const preliminarySelection = parsedSelection?.success ? parsedSelection.data : undefined;
+    const selectedSourceId = input.detachedTaskDirectory
+      ? null
+      : preliminarySelection
+        ? preliminarySelection.kind === "configured_source" ? preliminarySelection.projectWorkspaceId : workspace?.projectWorkspaceId ?? null
+        : input.projectWorkspaceId ?? workspace?.projectWorkspaceId ?? task.projectWorkspaceId;
+
+    const [source] = isUuid(selectedSourceId) ? await measureRunPhase("workspace.access.source_read", async () => db.select({ id: projectWorkspaces.id, projectId: projectWorkspaces.projectId })
+      .from(projectWorkspaces).where(and(eq(projectWorkspaces.id, selectedSourceId), eq(projectWorkspaces.companyId, companyId)))) : [];
+
+    const projectIds = [...new Set([task.projectId, workspace?.projectId, source?.projectId].filter((id): id is string => Boolean(id)))];
+    const preloadedProjectMap = new Map(
+      (preloaded?.selectedProjects ?? [])
+        .filter((proj) => proj.companyId === companyId)
+        .map((proj) => [proj.id, proj] as const),
+    );
+    const hasAllPreloadedProjects =
+      projectIds.length === 0 || projectIds.every((id) => preloadedProjectMap.has(id));
+    const seededAuthActor =
+      actor.type === "agent" &&
+      preloaded?.agent?.role &&
+      preloaded?.agent?.status
+        ? (() => {
+            seedActorAuthorizationContext(actor, {
+              db,
+              agent: {
+                id: preloaded.agent.id,
+                companyId: preloaded.agent.companyId,
+                role: preloaded.agent.role,
+                status: preloaded.agent.status,
+                reportsTo: preloaded.agent.reportsTo ?? null,
+                permissions: preloaded.agent.permissions ?? null,
+              },
+              ...(run
+                ? {
+                    runPolicy: {
+                      runId: run.id,
+                      companyId: run.companyId,
+                      agentId: run.agentId,
+                      executionPolicy: run.contextSnapshot?.executionPolicy,
+                    },
+                  }
+                : {}),
+            });
+            return true;
+          })()
+        : false;
+    let decisions: AuthorizationDecision[];
+    let selectedProjects: Array<{
+      id: string;
+      companyId: string;
+      executionWorkspacePolicy: typeof projects.$inferSelect["executionWorkspacePolicy"];
+    }>;
+    const canUsePreloadedReadDecisions = Boolean(
+      preloaded?.readDecisions &&
+        preloaded.readDecisions.issueId === task.id &&
+        (preloaded.readDecisions.onBehalfOfUserId ?? null) === (actor.onBehalfOfUserId ?? null) &&
+        preloaded.readDecisions.projectIds.length === projectIds.length &&
+        preloaded.readDecisions.projectIds.every((id, index) => id === projectIds[index]),
+    );
+    try {
+      [decisions, selectedProjects] = await Promise.all([
+        canUsePreloadedReadDecisions
+          ? preloaded!.readDecisions!.promise
+          : authorizationService(db).decideReads(
+              actor,
+              [
+                { type: "issue", companyId, issueId: task.id },
+                ...projectIds.map(projectId => ({ type: "project" as const, companyId, projectId })),
+              ],
+              {
+                wrapDecision: (resource, runDecision) =>
+                  measureRunPhase(
+                    resource.type === "issue" ? "workspace.access.task_authorization" : "workspace.access.authorization",
+                    runDecision,
+                  ),
+              },
+            ),
+        projectIds.length
+          ? hasAllPreloadedProjects
+            ? Promise.resolve(projectIds.map((id) => preloadedProjectMap.get(id)!))
+            : measureRunPhase("workspace.access.projects_read", async () => db.select({ id: projects.id, companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy })
+                .from(projects).where(and(eq(projects.companyId, companyId), inArray(projects.id, projectIds))))
+          : Promise.resolve([]),
+      ]);
+    } finally {
+      if (seededAuthActor) {
+        clearSeededActorAuthorizationContext(actor);
+      }
+    }
+
+    const [issueDecision, ...projectDecisions] = decisions;
+    if (!issueDecision?.allowed) {
+      if (issueDecision?.reason === "deny_low_trust_boundary") {
+        throw forbidden(issueDecision.explanation, { code: "low_trust_boundary_mismatch" });
+      }
+      if (issueDecision?.reason === "deny_policy_restricted") {
+        // Match authorization's issue:read inputs (no workspaceSourceProject) so a
+        // boundary on an external workspace source does not mask a missing-scope denial.
+        const issueTrust = resolveCoreTrustPreset({ companyId, agent, issue: task,
+          project: selectedProjects.find(project => project.id === task.projectId),
+          run: run ? { companyId: run.companyId, executionPolicy: run.contextSnapshot?.executionPolicy } : null });
+        if (issueTrust.kind === "denied") throw forbidden(issueTrust.detail, { code: issueTrust.reason });
+      }
+      throw forbidden(issueDecision?.explanation ?? "Access denied");
+    }
     const selection = task.workspaceSelection?.selection;
     const pending = task.workspacePendingSelection;
     const pendingSelection = pending?.expectedBindingRevision === task.workspaceBindingRevision ? pending.intent.selection : undefined;
@@ -166,43 +415,53 @@ export async function assertTaskWorkspaceExecutionAccess(
     const workspaceId = effectiveSelection
       ? effectiveSelection.kind === "existing" ? effectiveSelection.workspaceId : null
       : input.workspaceId;
-    const [workspace] = workspaceId ? await measureRunPhase("workspace.access.workspace_read", async () => db.select({
-      id: executionWorkspaces.id, companyId: executionWorkspaces.companyId,
-      projectId: executionWorkspaces.projectId, projectWorkspaceId: executionWorkspaces.projectWorkspaceId,
-    }).from(executionWorkspaces).where(and(eq(executionWorkspaces.id, workspaceId), eq(executionWorkspaces.companyId, companyId)))) : [];
-    if (workspaceId && (!workspace || (task.executionWorkspaceId !== workspace.id
+    const allowedDetachedReviewWorkspace = Boolean(
+      input.detachedTaskDirectory &&
+      workspace &&
+      workspace.sourceIssueId === task.id &&
+      workspace.projectWorkspaceId === null,
+    );
+    if (workspaceId && (!workspace || (!allowedDetachedReviewWorkspace && task.executionWorkspaceId !== workspace.id
       && !(selection?.kind === "existing" && selection.workspaceId === workspace.id)
       && !(pendingSelection?.kind === "existing" && pendingSelection.workspaceId === workspace.id)))) {
-      throw forbidden("Task workspace binding is unavailable");
+      throw forbidden("Task workspace binding is unavailable", { code: "task_workspace_binding_unavailable" });
     }
-    const selectedSourceId = effectiveSelection
-      ? effectiveSelection.kind === "configured_source" ? effectiveSelection.projectWorkspaceId : workspace?.projectWorkspaceId ?? null
-      : input.projectWorkspaceId ?? workspace?.projectWorkspaceId ?? task.projectWorkspaceId;
     if (input.projectWorkspaceId && input.projectWorkspaceId !== task.projectWorkspaceId
       && input.projectWorkspaceId !== workspace?.projectWorkspaceId
       && !(selection?.kind === "configured_source" && selection.projectWorkspaceId === input.projectWorkspaceId)
       && !(pendingSelection?.kind === "configured_source" && pendingSelection.projectWorkspaceId === input.projectWorkspaceId)) {
-      throw forbidden("Task workspace source binding is unavailable");
+      throw forbidden("Task workspace source binding is unavailable", { code: "task_workspace_binding_unavailable" });
     }
-    const [source] = selectedSourceId ? await measureRunPhase("workspace.access.source_read", async () => db.select({ id: projectWorkspaces.id, projectId: projectWorkspaces.projectId })
-      .from(projectWorkspaces).where(and(eq(projectWorkspaces.id, selectedSourceId), eq(projectWorkspaces.companyId, companyId)))) : [];
     if (selectedSourceId && !source) throw forbidden("Task workspace source is unavailable");
-    const projectIds = [...new Set([task.projectId, workspace?.projectId, source?.projectId].filter((id): id is string => Boolean(id)))];
-    const selectedProjects = projectIds.length ? await measureRunPhase("workspace.access.projects_read", async () => db.select({ id: projects.id, companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy })
-      .from(projects).where(and(eq(projects.companyId, companyId), inArray(projects.id, projectIds)))) : [];
     if (selectedProjects.length !== projectIds.length) throw forbidden("Task workspace project is unavailable");
-    for (const projectId of projectIds) await assertTaskWorkspaceSourceProjectAccess(db, actor, companyId, projectId, {
-      // issue:read was authorized above; the containing project gives no files.
-      taskContainerOnly: projectId === task.projectId && projectId !== workspace?.projectId && projectId !== source?.projectId,
-    });
+    for (let i = 0; i < projectIds.length; i += 1) {
+      const projectId = projectIds[i]!;
+      await assertProjectReadDecision(db, actor, companyId, projectId, projectDecisions[i]!, {
+        // issue:read was authorized above; the containing project gives no files.
+        taskContainerOnly: projectId === task.projectId && projectId !== workspace?.projectId && projectId !== source?.projectId,
+      });
+    }
     const sourceProjectId = source?.projectId ?? workspace?.projectId;
+    const workspaceSourceProject = selectedProjects.find(project => project.id === sourceProjectId);
     const trust = resolveCoreTrustPreset({ companyId, agent, issue: task,
       project: selectedProjects.find(project => project.id === task.projectId),
-      workspaceSourceProject: selectedProjects.find(project => project.id === sourceProjectId),
+      workspaceSourceProject,
       run: run ? { companyId: run.companyId, executionPolicy: run.contextSnapshot?.executionPolicy } : null });
-    if (trust.kind === "denied") throw forbidden(trust.detail);
-    await measureRunPhase("workspace.access.trust", () => assertSelectedWorkspaceTrust(db, { companyId, actor, issueId: task.id,
-      sourceProjectId: sourceProjectId ?? null, sourceWorkspaceId: effectiveSelection ? workspace?.id ?? null : workspace?.id }));
+    if (trust.kind === "denied") throw forbidden(trust.detail, { code: trust.reason });
+    const canSkipWorkspaceSourceTrustQuery =
+      !sourceProjectId ||
+      (workspaceSourceProject !== undefined &&
+        resolveCoreTrustPreset({ companyId, workspaceSourceProject }).kind === "standard");
+    await measureRunPhase("workspace.access.trust", async () => {
+      if (canSkipWorkspaceSourceTrustQuery) return;
+      return assertSelectedWorkspaceTrust(db, {
+        companyId,
+        actor,
+        issueId: task.id,
+        sourceProjectId: sourceProjectId ?? null,
+        sourceWorkspaceId: effectiveSelection ? workspace?.id ?? null : workspace?.id,
+      });
+    });
     return { task, workspace, source };
   });
 }

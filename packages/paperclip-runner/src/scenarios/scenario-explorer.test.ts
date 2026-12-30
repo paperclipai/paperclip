@@ -45,10 +45,10 @@ function entryFor(id: string): CapabilityScenarioIndexEntry {
 }
 
 describe("capability scenario index", () => {
-  it("covers all 106 eval cases across the 16 groups", () => {
-    expect(index.entries).toHaveLength(106);
+  it("covers all 103 eval cases across the 16 groups", () => {
+    expect(index.entries).toHaveLength(103);
     expect(index.groups).toHaveLength(16);
-    expect(index.groups.reduce((total, group) => total + group.count, 0)).toBe(106);
+    expect(index.groups.reduce((total, group) => total + group.count, 0)).toBe(103);
   });
 
   it("declares an actor role, task mode, and seed for every scenario", () => {

@@ -8,11 +8,15 @@ use crate::acpx_provider_state::{
     is_reserved_terminal_operation, AcpxProviderState, AcpxProviderStateEvent, PRP_BLOCK_TOOL_NAME,
     PRP_COMPLETION_TOOL_NAME,
 };
-use crate::acpx_sidecar_transport::{AcpxSidecarTransport, AcpxSidecarTransportConfig};
+use crate::acpx_sidecar_transport::{
+    AcpxSidecarTransport, AcpxSidecarTransportConfig, ObservationOutcome,
+    ACPX_SIDECAR_MAX_FRAME_BYTES,
+};
 use crate::acpx_tool_failure_feedback::{semantic_failure_feedback, GENERIC_SEMANTIC_FAILURE};
 use crate::generated_acpx_sidecar_contract::{
     GeneratedAcpxSidecarCommand, GeneratedAcpxSidecarEventType,
-    GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
+    GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS, GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
+    GENERATED_ACPX_STEERING_AGENTS,
 };
 use crate::local_runner::LocalRunnerError;
 use crate::provider_bridge::{
@@ -260,6 +264,27 @@ impl AcpxProviderSessionConfig {
                 ));
             }
         }
+        validate_session_open_frame_budget(&AcpxSessionOpenFrameParams {
+            runtime_directory: &self.runtime_directory,
+            harness_state_directory: self.harness_state_directory.as_deref(),
+            normalized_session_id: &self.normalized_session_id,
+            working_directory: &self.working_directory,
+            agent: &self.agent,
+            model: &self.model,
+            permission_mode: self.permission_mode,
+            permission_mode_pinned: self.permission_mode_pinned,
+            provider_policy: self.provider_policy.as_ref(),
+            system_instructions: &self.system_instructions,
+            runtime_context: &self.runtime_context,
+            tool_set: &self.tool_set,
+            expected_identity: self.expected_identity.as_ref(),
+            candidate_admission: self.candidate_admission.as_ref(),
+            claude_effort: self.claude_effort.as_deref(),
+            grok_effort: self.grok_effort.as_deref(),
+            grok_disable_web_search: self.grok_disable_web_search,
+            pi_thinking_level: self.pi_thinking_level,
+            mode: self.mode.as_deref(),
+        })?;
         Ok(())
     }
 }
@@ -346,12 +371,11 @@ fn verified_turn_controls(
     };
     let controls: AcpxTurnControlCapabilities = serde_json::from_value(value.clone())
         .map_err(|_| LocalRunnerError::invalid("ACPX negotiated turn controls are malformed"))?;
-    if agent != "pi" && (controls.steering || controls.queued_follow_up) {
-        return Err(LocalRunnerError::invalid(
-            "ACPX profile cannot advertise these turn controls",
-        ));
-    }
-    Ok(controls)
+    Ok(AcpxTurnControlCapabilities {
+        steering: controls.steering && GENERATED_ACPX_STEERING_AGENTS.contains(&agent),
+        queued_follow_up: controls.queued_follow_up
+            && GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS.contains(&agent),
+    })
 }
 
 pub struct AcpxProviderSession {
@@ -362,6 +386,7 @@ pub struct AcpxProviderSession {
     reserved_tool_bridge: ProviderToolBridge,
     identity: AcpxProviderSessionIdentity,
     turn_controls: AcpxTurnControlCapabilities,
+    initial_goal: Option<Value>,
     catalog_revision: u64,
     working_directory: PathBuf,
     closed: bool,
@@ -404,20 +429,44 @@ pub(crate) fn goal_is_dormant(projection: &Value) -> bool {
             ))
 }
 
+pub(crate) enum LiveRequestSnapshot {
+    Requests(std::collections::BTreeMap<String, String>),
+    TurnChanged,
+    TimedOut(LocalRunnerError),
+}
+
 impl AcpxProviderSession {
     pub fn start(config: &AcpxProviderSessionConfig) -> Result<Self, LocalRunnerError> {
         config.validate()?;
+        let transport = AcpxSidecarTransport::start_for_agent(&config.transport, &config.agent)?;
+        Self::start_with_transport(config, transport)
+    }
+
+    pub fn start_with_transport(
+        config: &AcpxProviderSessionConfig,
+        mut transport: AcpxSidecarTransport,
+    ) -> Result<Self, LocalRunnerError> {
+        if let Err(error) = config.validate() {
+            let cleanup = transport.shutdown();
+            return Err(with_cleanup_error(error, cleanup));
+        }
         let mut tool_bridge = ProviderToolBridge::default();
-        tool_bridge
-            .prepare(config.tool_set.clone())
-            .map_err(|error| {
-                LocalRunnerError::invalid(format!("ACPX authorized tools are invalid: {error}"))
-            })?;
-        let reserved_tool_bridge = reserved_terminal_tool_bridge()?;
-        let mut transport =
-            AcpxSidecarTransport::start_for_agent(&config.transport, &config.agent)?;
+        if let Err(error) = tool_bridge.prepare(config.tool_set.clone()) {
+            let cleanup = transport.shutdown();
+            return Err(with_cleanup_error(
+                LocalRunnerError::invalid(format!("ACPX authorized tools are invalid: {error}")),
+                cleanup,
+            ));
+        }
+        let reserved_tool_bridge = match reserved_terminal_tool_bridge() {
+            Ok(bridge) => bridge,
+            Err(error) => {
+                let cleanup = transport.shutdown();
+                return Err(with_cleanup_error(error, cleanup));
+            }
+        };
         let bootstrap = bootstrap(&mut transport, config);
-        let (identity, state, turn_controls) = match bootstrap {
+        let (identity, state, turn_controls, initial_goal) = match bootstrap {
             Ok(value) => value,
             Err(error) => {
                 let cleanup = transport.shutdown();
@@ -432,6 +481,7 @@ impl AcpxProviderSession {
             reserved_tool_bridge,
             identity,
             turn_controls,
+            initial_goal,
             catalog_revision: config.catalog_revision,
             working_directory: config.working_directory.clone(),
             closed: false,
@@ -457,6 +507,14 @@ impl AcpxProviderSession {
         self.runtime_retired
     }
 
+    pub(crate) fn can_continue(&mut self) -> bool {
+        !self.closed
+            && self.failure.is_none()
+            && !self.transport_terminated
+            && !self.runtime_retired
+            && self.transport.is_usable()
+    }
+
     pub fn process_id(&self) -> u32 {
         self.transport.process_id()
     }
@@ -471,6 +529,10 @@ impl AcpxProviderSession {
 
     pub fn turn_control_capabilities(&self) -> AcpxTurnControlCapabilities {
         self.turn_controls
+    }
+
+    pub fn take_initial_goal(&mut self) -> Option<Value> {
+        self.initial_goal.take()
     }
 
     pub fn state(&self) -> &AcpxProviderState {
@@ -576,32 +638,64 @@ impl AcpxProviderSession {
     pub fn verify_live_request_snapshot(
         &mut self,
     ) -> Result<std::collections::BTreeMap<String, String>, LocalRunnerError> {
+        match self.read_live_request_snapshot(None)? {
+            LiveRequestSnapshot::Requests(requests) => Ok(requests),
+            LiveRequestSnapshot::TurnChanged => Err(LocalRunnerError::invalid(
+                "ACPX request snapshot changed session or turn",
+            )),
+            LiveRequestSnapshot::TimedOut(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn read_live_request_snapshot(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<LiveRequestSnapshot, LocalRunnerError> {
         self.ensure_open()?;
         if self.runtime_retired || self.transport_terminated {
             return Err(LocalRunnerError::invalid(
                 "ACPX request snapshot requires a live provider",
             ));
         }
-        let snapshot = self
-            .transport
-            .request(GeneratedAcpxSidecarCommand::SessionSnapshot, json!({}))?;
+        let snapshot = match deadline {
+            Some(deadline) => match self
+                .transport
+                .observe_within(GeneratedAcpxSidecarCommand::SessionSnapshot, deadline)?
+            {
+                ObservationOutcome::Success(snapshot) => snapshot,
+                ObservationOutcome::Rejected(error) => return Err(error),
+                ObservationOutcome::TimedOut(error) => {
+                    return Ok(LiveRequestSnapshot::TimedOut(error))
+                }
+            },
+            None => self
+                .transport
+                .request(GeneratedAcpxSidecarCommand::SessionSnapshot, json!({}))?,
+        };
         let identity: AcpxProviderSessionIdentity =
             serde_json::from_value(snapshot["identity"].clone()).map_err(|_| {
                 LocalRunnerError::invalid("ACPX request snapshot identity is invalid")
             })?;
         if identity != self.identity
             || snapshot["runId"].as_str() != Some(self.config.run_id.as_str())
-            || snapshot["turnId"].as_str() != self.state.active_turn_id()
         {
             return Err(LocalRunnerError::invalid(
                 "ACPX request snapshot changed session or turn",
             ));
         }
+        if snapshot["turnId"].as_str() != self.state.active_turn_id() {
+            return Ok(LiveRequestSnapshot::TurnChanged);
+        }
         live_snapshot_requests(&snapshot, self.state.active_turn_id())
+            .map(LiveRequestSnapshot::Requests)
     }
 
     pub fn catalog_revision(&self) -> u64 {
         self.catalog_revision
+    }
+
+    pub(crate) fn bound_requests_by(&mut self, deadline: Option<Instant>) -> Option<Instant> {
+        self.transport.bound_requests_by(deadline)
     }
 
     /// Session controls are independent of a prompt's receipt epoch.
@@ -610,6 +704,7 @@ impl AcpxProviderSession {
         command: GeneratedAcpxSidecarCommand,
         payload: Value,
     ) -> Result<Value, LocalRunnerError> {
+        self.initial_goal = None;
         self.ensure_open()?;
         if !matches!(
             command,
@@ -618,6 +713,16 @@ impl AcpxProviderSession {
                 | GeneratedAcpxSidecarCommand::SessionGoalClear
         ) {
             return Err(LocalRunnerError::invalid("not an ACPX goal control"));
+        }
+        if command == GeneratedAcpxSidecarCommand::SessionGoalGet {
+            if let Some(deadline) = self.transport.request_deadline() {
+                return match self.transport.observe_within(command, deadline)? {
+                    ObservationOutcome::Success(value) => Ok(value),
+                    ObservationOutcome::Rejected(error) | ObservationOutcome::TimedOut(error) => {
+                        Err(error)
+                    }
+                };
+            }
         }
         self.transport.request(command, payload)
     }
@@ -642,6 +747,7 @@ impl AcpxProviderSession {
         working_directory: &Path,
         performance: bool,
     ) -> Result<Value, LocalRunnerError> {
+        self.initial_goal = None;
         self.rejected_start_resumable = false;
         self.ensure_open()?;
         if self.runtime_retired {
@@ -1136,7 +1242,7 @@ impl AcpxProviderSession {
                     && self.state.active_turn_id() == Some(turn_id.as_str());
                 self.quiet_turn_observed = self.completed_turn_observed
                     && terminal_quiet
-                    && self.config.agent == "claude"
+                    && self.config.mode.as_deref() != Some("swarm")
                     && self.cancelled_turn_id.as_deref() != Some(turn_id.as_str());
             }
         }
@@ -1519,7 +1625,7 @@ impl AcpxProviderSession {
             &restart_config.agent,
         )?;
         replacement.bound_requests_by(deadline);
-        let (replacement_identity, _, turn_controls) =
+        let (replacement_identity, _, turn_controls, _initial_goal) =
             match bootstrap(&mut replacement, &restart_config) {
                 Ok(value) => value,
                 Err(error) => {
@@ -1536,6 +1642,7 @@ impl AcpxProviderSession {
         }
         self.transport = replacement;
         self.turn_controls = turn_controls;
+        self.initial_goal = None;
         self.transport_terminated = false;
         self.generation_has_run_turn = false;
         self.quiet_turn_observed = false;
@@ -1779,43 +1886,120 @@ impl Drop for AcpxProviderSession {
     }
 }
 
-fn session_open_params(config: &AcpxProviderSessionConfig, sidecar_tools: &[Value]) -> Value {
+pub(crate) struct AcpxSessionOpenFrameParams<'a> {
+    pub runtime_directory: &'a Path,
+    pub harness_state_directory: Option<&'a Path>,
+    pub normalized_session_id: &'a str,
+    pub working_directory: &'a Path,
+    pub agent: &'a str,
+    pub model: &'a str,
+    pub permission_mode: AcpxPermissionMode,
+    pub permission_mode_pinned: bool,
+    pub provider_policy: Option<&'a AcpxProviderRuntimePolicy>,
+    pub system_instructions: &'a str,
+    pub runtime_context: &'a Value,
+    pub tool_set: &'a AuthorizedToolSet,
+    pub expected_identity: Option<&'a AcpxProviderSessionIdentity>,
+    pub candidate_admission: Option<&'a crate::acpx_candidate_admission::AcpxCandidateAdmission>,
+    pub claude_effort: Option<&'a str>,
+    pub grok_effort: Option<&'a str>,
+    pub grok_disable_web_search: Option<bool>,
+    pub pi_thinking_level: Option<PiThinkingLevel>,
+    pub mode: Option<&'a str>,
+}
+
+fn build_session_open_params(
+    input: &AcpxSessionOpenFrameParams<'_>,
+    sidecar_tools: &[Value],
+) -> Value {
     let mut params = json!({
-        "runtimeDirectory": config.runtime_directory,
-        "normalizedSessionId": config.normalized_session_id,
-        "workingDirectory": config.working_directory,
-        "agent": config.agent,
-        "model": config.model,
-        "permissionMode": config.permission_mode,
-        "permissionModePinned": config.permission_mode_pinned,
-        "providerPolicy": config.provider_policy,
-        "systemInstructions": config.system_instructions,
-        "runtimeContext": config.runtime_context,
-        "tools": &sidecar_tools,
-        "expectedIdentity": config.expected_identity,
+        "runtimeDirectory": input.runtime_directory,
+        "normalizedSessionId": input.normalized_session_id,
+        "workingDirectory": input.working_directory,
+        "agent": input.agent,
+        "model": input.model,
+        "permissionMode": input.permission_mode,
+        "permissionModePinned": input.permission_mode_pinned,
+        "providerPolicy": input.provider_policy,
+        "systemInstructions": input.system_instructions,
+        "runtimeContext": input.runtime_context,
+        "tools": sidecar_tools,
+        "expectedIdentity": input.expected_identity,
     });
-    if let Some(admission) = &config.candidate_admission {
+    if let Some(admission) = input.candidate_admission {
         params["candidateAdmission"] = json!(admission);
     }
-    if let Some(effort) = &config.claude_effort {
+    if let Some(effort) = input.claude_effort {
         params["claudeEffort"] = json!(effort);
     }
-    if let Some(effort) = &config.grok_effort {
+    if let Some(effort) = input.grok_effort {
         params["grokEffort"] = json!(effort);
     }
-    if let Some(disabled) = config.grok_disable_web_search {
+    if let Some(disabled) = input.grok_disable_web_search {
         params["grokDisableWebSearch"] = json!(disabled);
     }
-    if let Some(level) = config.pi_thinking_level {
+    if let Some(level) = input.pi_thinking_level {
         params["piThinkingLevel"] = json!(level);
     }
-    if let Some(mode) = config.mode.as_deref() {
+    if let Some(mode) = input.mode {
         params["mode"] = json!(mode);
     }
-    if let Some(directory) = &config.harness_state_directory {
+    if let Some(directory) = input.harness_state_directory {
         params["harnessStateDirectory"] = json!(directory);
     }
     params
+}
+
+pub(crate) fn validate_session_open_frame_budget(
+    input: &AcpxSessionOpenFrameParams<'_>,
+) -> Result<usize, LocalRunnerError> {
+    let sidecar_tools = sidecar_run_tool_operations(input.tool_set);
+    let params = build_session_open_params(input, &sidecar_tools);
+    let frame = json!({
+        "protocolVersion": GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
+        "id": 2u64,
+        "command": GeneratedAcpxSidecarCommand::SessionOpen.as_str(),
+        "params": params,
+    });
+    let frame_bytes = serde_json::to_vec(&frame).map_err(|error| {
+        LocalRunnerError::invalid(format!(
+            "ACPX session.open request is not serializable: {error}"
+        ))
+    })?;
+    if frame_bytes.len() > ACPX_SIDECAR_MAX_FRAME_BYTES {
+        return Err(LocalRunnerError::invalid(format!(
+            "ACPX session.open request exceeds the {ACPX_SIDECAR_MAX_FRAME_BYTES}-byte frame limit ({} bytes across systemInstructions, runtimeContext, and authorized tools)",
+            frame_bytes.len()
+        )));
+    }
+    Ok(frame_bytes.len())
+}
+
+fn session_open_params(config: &AcpxProviderSessionConfig, sidecar_tools: &[Value]) -> Value {
+    build_session_open_params(
+        &AcpxSessionOpenFrameParams {
+            runtime_directory: &config.runtime_directory,
+            harness_state_directory: config.harness_state_directory.as_deref(),
+            normalized_session_id: &config.normalized_session_id,
+            working_directory: &config.working_directory,
+            agent: &config.agent,
+            model: &config.model,
+            permission_mode: config.permission_mode,
+            permission_mode_pinned: config.permission_mode_pinned,
+            provider_policy: config.provider_policy.as_ref(),
+            system_instructions: &config.system_instructions,
+            runtime_context: &config.runtime_context,
+            tool_set: &config.tool_set,
+            expected_identity: config.expected_identity.as_ref(),
+            candidate_admission: config.candidate_admission.as_ref(),
+            claude_effort: config.claude_effort.as_deref(),
+            grok_effort: config.grok_effort.as_deref(),
+            grok_disable_web_search: config.grok_disable_web_search,
+            pi_thinking_level: config.pi_thinking_level,
+            mode: config.mode.as_deref(),
+        },
+        sidecar_tools,
+    )
 }
 
 fn initialize_params(config: &AcpxProviderSessionConfig) -> Value {
@@ -1834,6 +2018,7 @@ fn bootstrap(
         AcpxProviderSessionIdentity,
         AcpxProviderState,
         AcpxTurnControlCapabilities,
+        Option<Value>,
     ),
     LocalRunnerError,
 > {
@@ -1850,6 +2035,13 @@ fn bootstrap(
     )?;
     let identity = verify_open_response(&opened, transport.process_id(), config)?;
     let turn_controls = verified_turn_controls(opened.get("turnControls"), &config.agent)?;
+    let initial_goal = opened
+        .get("goal")
+        .filter(|value| {
+            value.get("schema").and_then(Value::as_str)
+                == Some("paperclip.session_goal.snapshot.v1")
+        })
+        .cloned();
 
     let attached = transport.request(
         GeneratedAcpxSidecarCommand::RunAttach,
@@ -1870,6 +2062,7 @@ fn bootstrap(
         identity,
         AcpxProviderState::new(&config.run_id)?,
         turn_controls,
+        initial_goal,
     ))
 }
 
@@ -2116,12 +2309,14 @@ impl AcpxProviderSession {
         identity: AcpxProviderSessionIdentity,
         script: &Path,
         turn_id: &str,
+        ready_events: usize,
     ) -> Self {
         config.transport.command = PathBuf::from("/bin/sh");
         config.transport.args = vec![script.to_string_lossy().into_owned()];
         config.transport.verified_launch = None;
-        let transport =
+        let mut transport =
             AcpxSidecarTransport::start_for_agent(&config.transport, &config.agent).unwrap();
+        transport.buffer_events_for_test(ready_events).unwrap();
         let mut state = AcpxProviderState::new(&config.run_id).unwrap();
         state.begin_turn(turn_id).unwrap();
         let mut tool_bridge = ProviderToolBridge::default();
@@ -2133,6 +2328,7 @@ impl AcpxProviderSession {
             tool_bridge,
             reserved_tool_bridge: reserved_terminal_tool_bridge().unwrap(),
             turn_controls: AcpxTurnControlCapabilities::default(),
+            initial_goal: None,
             catalog_revision: config.catalog_revision,
             working_directory: config.working_directory.clone(),
             config,
@@ -2265,7 +2461,7 @@ mod tests {
     }
 
     #[test]
-    fn turn_controls_require_exact_live_pi_capability_fields() {
+    fn turn_controls_require_an_admitted_agent_and_exact_live_capability_fields() {
         use super::*;
         assert_eq!(
             verified_turn_controls(None, "pi").unwrap(),
@@ -2284,12 +2480,62 @@ mod tests {
         ] {
             assert!(verified_turn_controls(Some(&value), "pi").is_err());
         }
-        for agent in ["codex", "claude", "cursor", "copilot"] {
-            assert!(verified_turn_controls(
+        assert_eq!(
+            verified_turn_controls(
                 Some(&json!({"steering":true,"queuedFollowUp":false})),
-                agent
+                "claude"
             )
-            .is_err());
+            .unwrap(),
+            AcpxTurnControlCapabilities {
+                steering: true,
+                queued_follow_up: false,
+            }
+        );
+        assert_eq!(
+            verified_turn_controls(
+                Some(&json!({"steering":true,"queuedFollowUp":true})),
+                "claude"
+            )
+            .unwrap(),
+            AcpxTurnControlCapabilities {
+                steering: true,
+                queued_follow_up: false,
+            }
+        );
+        assert_eq!(
+            verified_turn_controls(
+                Some(&json!({"steering":true,"queuedFollowUp":true})),
+                "grok"
+            )
+            .unwrap(),
+            AcpxTurnControlCapabilities {
+                steering: true,
+                queued_follow_up: false,
+            }
+        );
+        assert_eq!(
+            verified_turn_controls(
+                Some(&json!({"steering":true,"queuedFollowUp":false})),
+                "grok"
+            )
+            .unwrap(),
+            AcpxTurnControlCapabilities {
+                steering: true,
+                queued_follow_up: false,
+            }
+        );
+        for agent in ["codex", "cursor", "copilot"] {
+            assert_eq!(
+                verified_turn_controls(
+                    Some(&json!({"steering":true,"queuedFollowUp":true})),
+                    agent
+                )
+                .unwrap(),
+                AcpxTurnControlCapabilities {
+                    steering: false,
+                    queued_follow_up: false,
+                }
+            );
         }
     }
 
@@ -2491,6 +2737,7 @@ mod mode_tests {
             tool_bridge: ProviderToolBridge::default(),
             reserved_tool_bridge: ProviderToolBridge::default(),
             turn_controls: AcpxTurnControlCapabilities::default(),
+            initial_goal: None,
             catalog_revision: cfg.catalog_revision,
             working_directory: cfg.working_directory.clone(),
             config: cfg,
@@ -2949,5 +3196,39 @@ mod mode_tests {
         config.expected_identity = Some(identity.clone());
         config.pi_thinking_level = Some(PiThinkingLevel::High);
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_session_open_payload_exceeding_frame_limit() {
+        let mut config = self::config();
+        config.system_instructions = "x".repeat(950 * 1024);
+        let skills = (0..300)
+            .map(|index| {
+                json!({
+                    "key": format!("company/skill-{index:03}"),
+                    "slug": format!("skill-{index:03}"),
+                    "runtimeName": format!("skill-{index:03}"),
+                    "bundle": {
+                        "rootPath": format!("/var/lib/paperclip/runtime-assets/bundles/{index:064x}"),
+                        "entryPath": "SKILL.md",
+                        "digest": format!("sha256:{index:064x}"),
+                        "fileCount": 4,
+                        "byteSize": 2048
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        config.runtime_context = json!({
+            "schema": "paperclip.native-runtime-context.v1",
+            "skills": skills,
+        });
+        let error = config
+            .validate()
+            .expect_err("950 KiB instructions + 300 skills must fail session.open frame budget")
+            .to_string();
+        assert!(
+            error.contains("frame limit"),
+            "expected frame limit error, got: {error}"
+        );
     }
 }

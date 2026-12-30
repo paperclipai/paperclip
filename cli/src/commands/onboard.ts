@@ -7,7 +7,7 @@ import {
   DEPLOYMENT_EXPOSURES,
   DEPLOYMENT_MODES,
   SECRET_PROVIDERS,
-  STORAGE_PROVIDERS,
+  INSTANCE_STORAGE_PROVIDERS,
   inferBindModeFromHost,
   resolveRuntimeBind,
   type BindMode,
@@ -15,7 +15,7 @@ import {
   type DeploymentExposure,
   type DeploymentMode,
   type SecretProvider,
-  type StorageProvider,
+  type InstanceStorageProvider,
 } from "@paperclipai/shared";
 import {
   backupInvalidConfig,
@@ -238,7 +238,7 @@ function quickstartDefaultsFromEnv(opts?: { preferTrustedLocal?: boolean }): {
     })()
     : null;
   const storageProvider =
-    parseEnumFromEnv<StorageProvider>(process.env.PAPERCLIP_STORAGE_PROVIDER, STORAGE_PROVIDERS) ??
+    parseEnumFromEnv<InstanceStorageProvider>(process.env.PAPERCLIP_STORAGE_PROVIDER, INSTANCE_STORAGE_PROVIDERS) ??
     defaultStorage.provider;
   const secretsProvider =
     parseEnumFromEnv<SecretProvider>(process.env.PAPERCLIP_SECRETS_PROVIDER, SECRET_PROVIDERS) ??

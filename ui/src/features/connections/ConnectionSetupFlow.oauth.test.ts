@@ -513,3 +513,4 @@ describe("detached dialog OAuth completion proof", () => {
     expect(hasDialogOAuthCompleted(existing, baseline, true)).toBe(true);
   });
 });
+

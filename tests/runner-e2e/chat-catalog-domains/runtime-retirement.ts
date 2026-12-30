@@ -80,6 +80,8 @@ export const runtimeRetirementCases = [runtimeDefinition("agents.retire-agent", 
     const source = ctx.input.page.url(); await openRuntimeAgentProfile(ctx, worker, o);
     await ctx.input.page.getByRole("button", { name: "Open actions for Morgan", exact: true }).click();
     await ctx.input.page.getByRole("button", { name: "Terminate", exact: true }).click();
+    // Terminating asks for confirmation (#23646).
+    await ctx.input.page.getByRole("alertdialog", { name: "Terminate Morgan?", exact: true }).getByRole("button", { name: "Terminate agent", exact: true }).click();
     const after = await pollUntil({ label: "Human retirement and original process cleanup", deadlineAt: Date.now() + 90_000,
       load: async () => ({ worker: await ctx.input.api.get<RuntimeAgent>(`/api/agents/${worker.id}`), runs: await ctx.allRuns() }),
       accept: value => value.worker.status === "terminated" && value.worker.lifecycleState === "terminated"

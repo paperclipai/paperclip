@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "slug": "deepgram",
+  "name": "Deepgram",
+  "description": "Transcribe audio URLs, run text intelligence (summaries, sentiment, topics, intents), and inspect Deepgram projects, models, usage, and balances.",
+  "categories": [
+    "ai",
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/deepgram.svg"
+  },
+  "urlPatterns": [
+    "https://api.deepgram.com/*",
+    "https://console.deepgram.com/*"
+  ],
+  "docsUrl": "https://developers.deepgram.com/reference/deepgram-api-overview",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "deepgram-default-v1",
+    "version": 1,
+    "text": "Use the connected Deepgram REST tools to inspect projects and models, analyze text with Deepgram Read (deepgram_analyze_text), transcribe public HTTPS audio URLs (deepgram_transcribe_url), and inspect project usage, requests, or balances (Admin/Owner key scope). Start with deepgram_list_projects or deepgram_list_models to verify project IDs and model names, and avoid blindly retrying billable transcription requests after a timeout."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Use a Deepgram API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect with a vaulted Deepgram project API key from the Deepgram Console.",
+      "defaults": {
+        "serverUrl": "https://api.deepgram.com/v1"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Deepgram API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Deepgram API key",
+          "secret": true,
+          "helperMd": "Create an API key in the Deepgram Console under API Keys. Member keys support transcription, text intelligence, projects, and models; Admin/Owner keys unlock balances, usage, and request logs."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Token "
+      },
+      "guidanceMd": "Paste your Deepgram API key below. Paperclip validates the key against `https://api.deepgram.com/v1/projects` using `Authorization: Token <key>`.",
+      "riskTier": "S3",
+      "consoleLinks": {
+        "keys": "https://console.deepgram.com/",
+        "docs": "https://developers.deepgram.com/reference/deepgram-api-overview"
+      }
+    }
+  ]
+}

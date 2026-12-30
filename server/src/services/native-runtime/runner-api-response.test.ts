@@ -3,7 +3,7 @@ import { access, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { describe, expect, it, vi } from "vitest";
 import { captureRunnerApiResponse } from "./runner-api-response.js";
-import { acquireRunnerApiResponseSlot, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES } from "./runner-api-response-limits.js";
+import { acquireRunnerApiResponseSlot, runnerApiCompanyCaptureMaxBytes, RUNNER_API_CAPTURE_WAIT_MS, RUNNER_API_RESPONSE_MAX_BYTES, waitForRunnerApiResponseSlot } from "./runner-api-response-limits.js";
 
 const controller = () => new AbortController();
 describe("streamed API response capture", () => {
@@ -138,5 +138,53 @@ describe("large response concurrency", () => {
       expect(() => acquireRunnerApiResponseSlot("d")).toThrow("busy");
     } finally { for (const release of releases) release(); }
     acquireRunnerApiResponseSlot("a")();
+  });
+
+  it("admits the oldest eligible read without blocking a different company", async () => {
+    const a = [acquireRunnerApiResponseSlot("a"), acquireRunnerApiResponseSlot("a")];
+    const b = [acquireRunnerApiResponseSlot("b"), acquireRunnerApiResponseSlot("b")];
+    const abort = controller();
+    const first = waitForRunnerApiResponseSlot("a", abort.signal);
+    const second = waitForRunnerApiResponseSlot("c", abort.signal);
+    try {
+      b[0]();
+      b.push(await second);
+      expect(() => acquireRunnerApiResponseSlot("c")).toThrow("busy");
+      a[0]();
+      a.push(await first);
+      expect(() => acquireRunnerApiResponseSlot("a")).toThrow("busy");
+    } finally {
+      abort.abort();
+      for (const release of [...a, ...b]) release();
+      for (const result of await Promise.allSettled([first, second])) {
+        if (result.status === "fulfilled") result.value();
+      }
+    }
+  });
+
+  it("bounds the queue and removes cancelled and expired reads before admitting another", async () => {
+    vi.useFakeTimers();
+    const releases = [acquireRunnerApiResponseSlot("a"), acquireRunnerApiResponseSlot("a")];
+    const abort = controller();
+    const cancelled = waitForRunnerApiResponseSlot("a", abort.signal);
+    const expired = waitForRunnerApiResponseSlot("a", controller().signal);
+    const expectCancelled = expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
+    const expectExpired = expect(expired).rejects.toMatchObject({ code: "api_response_capture_busy" });
+    try {
+      await expect(waitForRunnerApiResponseSlot("a", controller().signal)).rejects.toMatchObject({ code: "api_response_capture_busy" });
+      abort.abort();
+      await expectCancelled;
+      await vi.advanceTimersByTimeAsync(RUNNER_API_CAPTURE_WAIT_MS);
+      await expectExpired;
+      const next = waitForRunnerApiResponseSlot("a", controller().signal);
+      releases[0]();
+      releases.push(await next);
+      expect(() => acquireRunnerApiResponseSlot("a")).toThrow("busy");
+    } finally {
+      abort.abort();
+      await vi.advanceTimersByTimeAsync(RUNNER_API_CAPTURE_WAIT_MS);
+      for (const release of releases) release();
+      vi.useRealTimers();
+    }
   });
 });

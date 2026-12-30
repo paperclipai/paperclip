@@ -1,12 +1,13 @@
-import { Archive, CodeXml, File, FileText, Film, Globe, Image, Monitor, Music, Presentation, Table2, type LucideIcon } from "lucide-react";
+import { Archive, CodeXml, File, FileText, Film, GitPullRequest, Globe, Image, Monitor, Music, Presentation, Table2, type LucideIcon } from "lucide-react";
 import type { CompanyArtifact } from "@paperclipai/shared";
+import type { ArtifactKindFilter } from "@/api/artifacts";
 
 /**
  * What the V1 artwork knows about an artifact. Each surface adapts its own
  * payload (company artifacts, work products, documents, attachments) into
  * this; the artwork never reads an API type directly.
  */
-export type ArtifactKind = "document" | "pdf" | "slides" | "sheet" | "archive" | "code" | "file" | "link" | "image" | "video";
+export type ArtifactKind = "document" | "pdf" | "slides" | "sheet" | "archive" | "code" | "file" | "link" | "pull_request" | "image" | "video";
 
 export interface ArtifactSubject {
   kind: ArtifactKind;
@@ -24,6 +25,7 @@ export interface ArtifactSubject {
   /** A versioned task document, as opposed to an attached Markdown file. */
   isTaskDocument?: boolean;
   sizeLabel?: string | null;
+  stateLabel?: string | null;
   /** ISO timestamp; a thread attachment has none of its own. */
   updatedAt?: string | null;
   taskIdentifier?: string | null;
@@ -74,13 +76,14 @@ const FALLBACK_LABEL: Record<ArtifactKind, string> = {
   code: "CODE",
   file: "FILE",
   link: "URL",
+  pull_request: "PR",
   image: "IMG",
   video: "VIDEO",
 };
 
 /** The type in caps, from the real extension when there is one. */
 export function labelOf(subject: ArtifactSubject): string {
-  if (subject.kind === "link") return "URL";
+  if (subject.kind === "link" || subject.kind === "pull_request") return FALLBACK_LABEL[subject.kind];
   return (extOf(subject) ?? FALLBACK_LABEL[subject.kind]).toUpperCase();
 }
 
@@ -96,6 +99,7 @@ const ICON: Record<ArtifactKind, Glyph> = {
   code: CodeXml,
   file: File,
   link: Globe,
+  pull_request: GitPullRequest,
   image: Image,
   video: Film,
 };
@@ -165,6 +169,15 @@ const filenameOf = (artifact: CompanyArtifact): string | null => {
 
 /** A company artifact (the Artifacts page) as the artwork sees it. */
 export function subjectFromCompanyArtifact(artifact: CompanyArtifact): ArtifactSubject {
+  if (artifact.mediaKind === "pull_request" || artifact.mediaKind === "preview") {
+    return {
+      kind: artifact.mediaKind === "preview" ? "link" : "pull_request",
+      title: artifact.title,
+      stateLabel: artifact.status?.replaceAll("_", " ") ?? null,
+      updatedAt: artifact.updatedAt,
+      taskIdentifier: artifact.issue.identifier,
+    };
+  }
   const isTaskDocument = artifact.source === "document";
   const filename = isTaskDocument ? null : filenameOf(artifact) ?? (/\.[a-z0-9]+$/i.test(artifact.title) ? artifact.title : null);
   const ext = extOf({ filename });
@@ -184,3 +197,34 @@ export function subjectFromCompanyArtifact(artifact: CompanyArtifact): ArtifactS
     taskIdentifier: artifact.issue.identifier,
   };
 }
+
+const EXT_BY_TYPE: Record<string, string> = {
+  "image/jpeg": "jpg", "image/svg+xml": "svg", "video/quicktime": "mov", "text/markdown": "md", "text/plain": "txt",
+  "text/javascript": "js", "application/javascript": "js", "application/x-zip-compressed": "zip", "application/gzip": "gz",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+};
+
+export function extForContentType(contentType: string | null | undefined): string | undefined {
+  const type = (contentType ?? "").split(";")[0].trim().toLowerCase();
+  if (!type) return undefined;
+  if (EXT_BY_TYPE[type]) return EXT_BY_TYPE[type];
+  const subtype = type.split("/")[1];
+  return subtype && /^[a-z0-9]{1,5}$/.test(subtype) ? subtype : undefined;
+}
+
+export function displayNameOf(subject: ArtifactSubject): string {
+  if (subject.kind === "pull_request" || subject.kind === "link") return subject.title;
+  if (subject.filename && /\.[a-z0-9]+$/i.test(subject.filename)) return subject.filename;
+  if (/\.[a-z0-9]{1,5}$/i.test(subject.title)) return subject.title;
+  const ext = extOf(subject) ?? extForContentType(subject.contentType) ?? (subject.kind === "document" ? "md" : undefined);
+  return ext ? `${subject.title}.${ext}` : subject.title;
+}
+
+export const EMPTY_GRAPHIC_KIND: Record<ArtifactKindFilter, ArtifactKind> = {
+  all: "file", upload: "file", file: "file", text: "code", preview: "link",
+  pull_request: "pull_request", image: "image", video: "video", document: "document",
+};
+
+export const sourceLabel = (identifier: string) => /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(identifier) ? "Chat" : identifier;

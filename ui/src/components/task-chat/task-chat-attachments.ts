@@ -163,7 +163,7 @@ export function attachmentIdFromUrl(url: string): string | null {
 
 export function hydrateAttachmentRefs(
   refs: AttachmentRef[],
-  attachments: AttachmentRecord[],
+  attachments: readonly AttachmentRecord[],
 ): AttachmentRef[] {
   const byId = new Map(attachments.map((attachment) => [attachment.id, attachment]));
   const byPath = new Map(
@@ -239,6 +239,65 @@ export function stripStandaloneImageEmbeds(body: string): string {
     .trim();
 }
 
+function extractAllImageEmbeds(body: string): AttachmentRef[] {
+  const refs: AttachmentRef[] = [];
+  const seen = new Set<string>();
+  for (const match of body.matchAll(IMAGE_EMBED_RE)) {
+    const [, name, url] = match;
+    if (seen.has(url)) continue;
+    seen.add(url);
+    refs.push({ name: name.replace(/\\([[\]])/g, "$1"), url });
+  }
+  return refs;
+}
+
+export interface PartitionedMessageImages {
+  /** Body text passed to MarkdownBody (preserves interleaved inline images). */
+  bodyText: string;
+  /** Images rendered inline inside MarkdownBody (for lightbox gallery navigation). */
+  inlineImageRefs: AttachmentRef[];
+  /** Trailing-only standalone image embeds promoted to the footer media strip/row. */
+  promotedImageRefs: AttachmentRef[];
+}
+
+/**
+ * Distinguishes trailing-only standalone image embeds (like composer-appended
+ * attachments at the end of a message) from images interleaved between text.
+ *
+ * When a message places any standalone image before later prose (e.g.
+ * `Before:\n\n![a](...)\n\nAfter:`), every image in the message stays inline in
+ * `bodyText` so visual explanations remain in document order instead of being
+ * stripped to the footer.
+ */
+export function partitionMessageImageEmbeds(body: string): PartitionedMessageImages {
+  const lines = body.split("\n");
+  let sawStandaloneImage = false;
+  let hasInterleavedStandaloneImage = false;
+  for (const line of lines) {
+    if (line.trim().length === 0) continue;
+    if (isStandaloneImageEmbedLine(line)) {
+      sawStandaloneImage = true;
+    } else if (sawStandaloneImage) {
+      hasInterleavedStandaloneImage = true;
+      break;
+    }
+  }
+  if (hasInterleavedStandaloneImage) {
+    return {
+      bodyText: body.trim(),
+      inlineImageRefs: extractAllImageEmbeds(body),
+      promotedImageRefs: [],
+    };
+  }
+  const promotedImageRefs = extractImageRefs(body);
+  const bodyText = stripStandaloneImageEmbeds(body);
+  return {
+    bodyText,
+    inlineImageRefs: extractAllImageEmbeds(bodyText),
+    promotedImageRefs,
+  };
+}
+
 export interface ExtractedAttachmentRefs {
   refs: AttachmentRef[];
   /** Body with lines that were nothing but extracted links removed. */
@@ -251,6 +310,14 @@ export interface ExtractedAttachmentRefs {
  * contains nothing but extracted links (the shape the composer inserts), so
  * links woven into prose keep their sentence.
  */
+function cleanAttachmentLinkLabel(raw: string): string {
+  return raw
+    .replace(/\\([[\]])/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .trim();
+}
+
 export function extractAttachmentRefs(body: string): ExtractedAttachmentRefs {
   const refs: AttachmentRef[] = [];
   const seen = new Set<string>();
@@ -258,7 +325,7 @@ export function extractAttachmentRefs(body: string): ExtractedAttachmentRefs {
     const [, name, url] = match;
     if (seen.has(url)) continue;
     seen.add(url);
-    refs.push({ name: name.replace(/\\([[\]])/g, "$1"), url });
+    refs.push({ name: cleanAttachmentLinkLabel(name), url });
   }
   if (refs.length === 0) return { refs, text: body };
 

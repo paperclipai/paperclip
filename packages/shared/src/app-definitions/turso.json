@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "slug": "turso",
+  "name": "Turso",
+  "description": "Inspect Turso organizations, groups, libSQL databases, usage metrics, and edge locations, and create or delete databases via the Turso Platform API.",
+  "categories": [
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/turso.svg",
+    "darkLogoUrl": "/brands/apps/turso-dark.svg"
+  },
+  "urlPatterns": [
+    "https://turso.tech/*",
+    "https://app.turso.tech/*",
+    "https://api.turso.tech/*"
+  ],
+  "docsUrl": "https://docs.turso.tech/api-reference/introduction",
+  "agentInstructions": {
+    "id": "turso-default-v1",
+    "version": 1,
+    "summary": "Guide agents on discovering Turso organizations, groups, and databases before creating or deleting databases.",
+    "text": "Use Turso to inspect organizations, database groups, libSQL databases, database usage metrics, and edge locations, and to create or delete databases.\n\n- Start with `turso_list_organizations` to obtain the exact `orgSlug`, then use `turso_list_groups` and `turso_list_databases` before calling detail or write tools.\n- Never delete a database (`turso_delete_database`) unless the user explicitly asks.\n- If `turso_create_database` fails or times out, call `turso_list_databases` before retrying to avoid duplicate databases."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Use a Platform API token",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Turso using a vaulted Platform API token from your Turso Dashboard.",
+      "defaults": {
+        "serverUrl": "https://api.turso.tech/v1"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Turso Platform API Token",
+          "type": "password",
+          "secret": true,
+          "required": true,
+          "placeholder": "Paste your Turso Platform API token",
+          "helperMd": "Create a Platform API token in the Turso Dashboard under Settings -> API Tokens. Paperclip stores it in the vault and sends it as a Bearer token."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "In Turso, open your Dashboard -> Settings -> API Tokens, create a Platform API token for Paperclip, and paste it below.",
+      "riskTier": "S3",
+      "consoleLinks": {
+        "keys": "https://app.turso.tech/",
+        "docs": "https://docs.turso.tech/api-reference/introduction"
+      }
+    }
+  ]
+}

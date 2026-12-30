@@ -55,13 +55,19 @@ describe("human blocker request admission", () => {
     const call = { tool: "request_human_input", callId: randomUUID(), arguments: {
       idempotencyKey: "release-path", interactionKind: "questions", title: "Choose release path",
       prompt: "Upgrade changes the deployment. Defer keeps the current version. Choose one path.",
-      resolverPolicy: "human_only", continuationPolicy: "wake_assignee",
+      continuationPolicy: "wake_assignee",
       payload: { questionSet: { schema: "paperclip.question_set.v1", questions: [{ id: "path",
         prompt: "Which release path should I use?", answerMode: "single_select", required: true,
         options: [{ id: "upgrade", label: "Upgrade" }, { id: "defer", label: "Defer" }],
       }] } },
     } };
-    const saved = await authority.execute(call) as { interaction: { id: string } };
+    await expect(authority.execute({
+      ...call,
+      callId: randomUUID(),
+      arguments: { ...call.arguments, resolverPolicy: "human_only" },
+    })).rejects.toMatchObject({ status: 422, details: { code: "interaction_agent_human_only_disallowed" } });
+    const saved = await authority.execute(call) as { interaction: { id: string; effectiveResolverPolicy: string } };
+    expect(saved.interaction.effectiveResolverPolicy).toBe("anyone");
     await expect(assertNativeHumanBlockerRequest(db, binding, cited("interaction", saved.interaction.id))).resolves.toBeUndefined();
     await expect(nativeCompletionFeedback(db, binding.runId, cited("interaction", saved.interaction.id))).resolves.toContain(`Pending request: ${saved.interaction.id}`);
     await expect(authority.execute({ ...call, callId: randomUUID() })).resolves.toMatchObject({ interaction: { id: saved.interaction.id } });
@@ -78,9 +84,10 @@ describe("human blocker request admission", () => {
 
   it.each([
     { status: "answered" }, { status: "rejected" }, { status: "cancelled" },
-    { dismissedAt: new Date("2020-01-01") }, { effectiveResolverPolicy: "anyone" as const },
+    { dismissedAt: new Date("2020-01-01") },
     { continuationPolicy: "none" }, { continuationPolicy: "wake_assignee_on_accept" },
     { addresseeUserId: "another-user" }, { kind: "suggest_tasks" },
+    { kind: "request_confirmation", effectiveResolverPolicy: "anyone" as const },
   ])("rejects a request that cannot answer and resume this human blocker: %j", async patch => {
     const binding = await fixture(), saved = await question(binding);
     await db.update(issueThreadInteractions).set(patch).where(eq(issueThreadInteractions.id, saved.id));
@@ -126,6 +133,24 @@ describe("human blocker request admission", () => {
     await expect(assertNativeHumanBlockerRequest(db, binding, cited("approval", saved!.id))).resolves.toBeUndefined();
     await db.update(approvals).set({ status: "approved" }).where(eq(approvals.id, saved!.id));
     await expect(assertNativeHumanBlockerRequest(db, binding, cited("approval", saved!.id))).rejects.toThrow("request_human_input");
+  });
+
+  it("lets any chat agent wait on the budget approval that Paperclip filed, but not a task that needs a wake", async () => {
+    const binding = await fixture(), other = await fixture();
+    await db.update(issues).set({ conversationAgentId: binding.agentId, conversationUserId: "release-owner", conversationState: "active" })
+      .where(eq(issues.id, binding.issueId));
+    const chat = { ...binding, conversationMode: true };
+    const [saved] = await db.insert(approvals).values({ companyId: binding.companyId, type: "budget_override_required",
+      requestedByAgentId: null, status: "pending", payload: {} }).returning();
+    const result = cited("approval", saved!.id);
+    await expect(assertNativeHumanBlockerRequest(db, chat, result)).resolves.toBe(saved!.id);
+    await expect(nativeCompletionFeedback(db, binding.runId, result)).resolves.toContain(`/approvals/${saved!.id}`);
+    await expect(assertNativeHumanBlockerRequest(db, binding, result)).rejects.toThrow("request_human_input");
+    await expect(assertNativeHumanBlockerRequest(db, { ...other, conversationMode: true }, result)).rejects.toThrow("request_human_input");
+    for (const patch of [{ type: "release" }, { status: "approved" }, { requestedByAgentId: other.agentId }]) {
+      await db.update(approvals).set({ type: "budget_override_required", status: "pending", requestedByAgentId: null, ...patch }).where(eq(approvals.id, saved!.id));
+      await expect(assertNativeHumanBlockerRequest(db, chat, result)).rejects.toThrow("request_human_input");
+    }
   });
 
   it("accepts an open decision with continuation, then rejects expiry or a completed decision", async () => {

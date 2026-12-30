@@ -10,6 +10,7 @@ import type {
   RoutineTriggerSigningMode,
   RoutineVariableType,
 } from "../constants.js";
+import type { IssueAssigneeAdapterOverrides } from "./issue.js";
 import type { EnvBinding } from "./secrets.js";
 import type { ExecutionWorkspaceMode, IssueExecutionWorkspaceSettings } from "./workspace-runtime.js";
 
@@ -73,6 +74,8 @@ export interface Routine {
   id: string;
   companyId: string;
   projectId: string | null;
+  ownerTeamId?: string | null;
+  visibility?: "open" | "private";
   configurationWarnings?: import("../runner-configuration-warnings.js").AgentConfigurationWarning[];
   folderId?: string | null;
   goalId: string | null;
@@ -80,6 +83,7 @@ export interface Routine {
   title: string;
   description: string | null;
   assigneeAgentId: string | null;
+  assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
   priority: string;
   status: string;
   concurrencyPolicy: string;
@@ -120,11 +124,14 @@ export interface RoutineRevisionSnapshotRoutineV1 {
   id: string;
   companyId: string;
   projectId: string | null;
+  ownerTeamId?: string | null;
+  visibility?: "open" | "private";
   goalId: string | null;
   parentIssueId: string | null;
   title: string;
   description: string | null;
   assigneeAgentId: string | null;
+  assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
   priority: IssuePriority;
   status: RoutineStatus;
   concurrencyPolicy: RoutineConcurrencyPolicy;
@@ -238,6 +245,21 @@ export interface RoutineTriggerSecretMaterial {
   webhookSecret: string;
 }
 
+export type RoutineAccessMemberSubjectType = "user" | "agent" | "team";
+
+export interface RoutineAccessMember {
+  id: string;
+  companyId: string;
+  routineId: string;
+  subjectType: RoutineAccessMemberSubjectType;
+  subjectId: string;
+  displayName: string;
+  avatarUrl?: string | null;
+  memberCount?: number | null;
+  isLowTrustPod?: boolean;
+  createdAt: Date;
+}
+
 export interface RoutineDetail extends Routine {
   /** Actor-specific affordance. The update route remains authoritative. */
   canChangeResponsibleUser?: boolean;
@@ -273,4 +295,26 @@ export interface RoutineListItem extends Routine {
   triggers: Pick<RoutineTrigger, "id" | "kind" | "label" | "enabled" | "cronExpression" | "timezone" | "nextRunAt" | "lastFiredAt" | "lastResult">[];
   lastRun: RoutineRunSummary | null;
   activeIssue: RoutineIssueSummary | null;
+}
+
+export type RoutineAutocompleteItem = Pick<Routine, "id" | "title" | "status">;
+
+export interface RoutineRevisionDiffResponse {
+  routine: {
+    id: string;
+    companyId: string;
+    title: string;
+    status: RoutineStatus;
+    latestRevisionId: string | null;
+    latestRevisionNumber: number;
+    canRestore: boolean;
+  };
+  baseRevision: RoutineRevision | null;
+  targetRevision: RoutineRevision;
+  /** Sanitized display names for entities referenced by either revision snapshot (never secret values). */
+  lookups: {
+    agents: Record<string, string>;
+    projects: Record<string, string>;
+    secrets: Record<string, string>;
+  };
 }

@@ -69,7 +69,7 @@ export function DashboardExceptions({ companyId, overview, onAddResponsibility, 
       {exceptions.length > 0 ? (
         <section aria-labelledby="exceptions-needs-a-look-heading" className="flex flex-col gap-2">
           <h2 id="exceptions-needs-a-look-heading" className="text-sm font-semibold text-foreground">
-            Needs a look <span className="font-normal tabular-nums text-muted-foreground">{exceptions.length}</span>
+            Needs a look <span className="count-badge font-normal tabular-nums text-muted-foreground">{exceptions.length}</span>
           </h2>
           <Card elevation="low" className="gap-0 py-0">
             <ul className="flex flex-col divide-y divide-border">

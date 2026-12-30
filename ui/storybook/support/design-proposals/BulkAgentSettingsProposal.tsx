@@ -6,7 +6,7 @@ import { PageTabBar } from "@/components/PageTabBar";
 import { ModelDropdown } from "@/components/AgentConfigForm";
 import { AiConnectionSelect } from "@/components/ai-connections/AiConnectionSelect";
 import { bindingProblem, type AiConnectionBinding } from "@/components/ai-connections/model";
-import { DesignPageShell } from "@/components/DesignPageShell";
+import { DesignPageShell } from "../DesignPageShell";
 import { DesignSidebar } from "@/components/DesignSidebar";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { Button } from "@/components/ui/button";

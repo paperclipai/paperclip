@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { AlertCircle } from "lucide-react";
 import type { IssueRecoveryAction, WorkspaceSourceInspection } from "@paperclipai/shared";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { isTransientError } from "../api/errors";
@@ -7,7 +8,14 @@ import { useQueryView } from "./QueryView";
 import { accessApi } from "../api/access";
 import { issuesApi } from "../api/issues";
 import { useDraftOwner, useDraftOwnerReader } from "../hooks/useDraftOwner";
-import { canBoardConfirmOwnerStop, canBoardResolveRecoveryAction, isRetainedWorkspaceExportCause } from "../lib/recovery-reconcile";
+import {
+  canBoardConfirmOwnerStop,
+  canBoardResolveRecoveryAction,
+  isRetainedWorkspaceExportCause,
+  isWorkspaceExportRecoverySuperseded,
+} from "../lib/recovery-reconcile";
+
+export { isWorkspaceExportRecoverySuperseded };
 import { queryKeys } from "../lib/queryKeys";
 import { classifySendFailure, pendingSendKeyFor, readPendingSend, writePendingSend } from "../lib/pending-send";
 import { asObject, cn } from "../lib/utils";
@@ -112,9 +120,22 @@ export function WorkspaceExportRecovery({ action, className, issueId, companyId,
   const queued = !!action.evidence.workspaceOwnerStop || action.wakePolicy?.kind === "resume_native_run";
   const automatic = queued || (ownerRecovery && asObject(action.evidence.workspaceOwnerRecovery).state === "resuming");
   return <><ReportRecoveryControl owns={false} onChange={onRecoveryControlChange} />
-    <p role="status" className={cn("text-sm text-muted-foreground", className)}>
-      {automatic ? "Restoring saved work…" : "Saved work is not recovered yet. The agent’s result is saved."}
-    </p></>;
+    <div className={cn("pt-4", className)}>
+      <div
+        role="status"
+        className={cn(
+          "flex items-center gap-3 rounded-lg border p-4 text-sm",
+          automatic
+            ? "border-border bg-muted/50 text-muted-foreground"
+            : "border-destructive/25 bg-destructive/10 text-foreground",
+        )}
+      >
+        {!automatic && <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />}
+        <span className="min-w-0 flex-1">
+          {automatic ? "Restoring saved work…" : "Saved work is not recovered yet. The agent’s result is saved."}
+        </span>
+      </div>
+    </div></>;
 }
 
 function isRetainedExport(action: IssueRecoveryAction, issueId: string, companyId: string) {
@@ -190,28 +211,43 @@ export function PreviousServerStopConfirmation({ action, runId: givenRunId, form
       void client.invalidateQueries({ queryKey: queryKeys.runDetail(runId) });
     } });
   const ready = evidence.trim().length >= 20;
-  return <div className={cn("flex flex-col gap-2 text-sm", className)} data-testid="previous-server-stop">
-    <p role="status">{confirm.isSuccess ? copy?.resuming ?? "Restoring saved work…"
-      : copy?.waiting ?? "The previous server stopped while it was saving this task’s files, and Paperclip can’t verify that it stopped. The agent’s result is saved."}</p>
-    {confirm.isSuccess ? null : !canConfirm
-      ? <p className="text-xs text-muted-foreground">{accessView.kind === "loading" || accessView.kind === "reconnecting"
-        ? "Checking access…" : "Paperclip is waiting to confirm that the previous server stopped."}</p>
-      : !open ? <Button variant="outline" size="sm" className="self-start" onClick={() => setOpen(true)}>
-        {copy?.confirm ?? "Confirm the previous server stopped"}</Button>
-      : <form className="flex flex-col gap-2" onSubmit={event => { event.preventDefault(); if (ready && !confirm.isPending) confirm.mutate(); }}>
-        <label htmlFor={`previous-server-stop-${formId}`} className="text-xs text-muted-foreground">
-          {copy?.question ?? "How did you confirm that the previous server and its file copy stopped?"}</label>
-        <Textarea id={`previous-server-stop-${formId}`} value={evidence} onChange={event => setEvidence(event.target.value)}
-          placeholder={copy?.placeholder ?? "For example: the old server process exited and was not restarted."} maxLength={12000} rows={3} />
-        <div className="flex items-center justify-between gap-2">
-          <Button type="button" variant="ghost" size="sm" disabled={confirm.isPending} onClick={() => setOpen(false)}>Cancel</Button>
-          <Button type="submit" size="sm" disabled={!ready || confirm.isPending}>
-            {confirm.isPending ? "Confirming…" : "Confirm and resume"}</Button>
+  return (
+    <div className={cn("pt-4", className)}>
+      <div
+        className={cn(
+          "flex items-start gap-3 rounded-lg border p-4 text-sm text-foreground",
+          confirm.isSuccess
+            ? "border-border bg-muted/50"
+            : "border-destructive/25 bg-destructive/10",
+        )}
+        data-testid="previous-server-stop"
+      >
+        {!confirm.isSuccess && <AlertCircle className="mt-0.5 size-5 shrink-0 text-destructive" aria-hidden="true" />}
+        <div className="flex min-w-0 flex-1 flex-col gap-2">
+          <p role="status">{confirm.isSuccess ? copy?.resuming ?? "Restoring saved work…"
+            : copy?.waiting ?? "The previous server stopped while it was saving this task’s files, and Paperclip can’t verify that it stopped. The agent’s result is saved."}</p>
+          {confirm.isSuccess ? null : !canConfirm
+            ? <p className="text-xs text-muted-foreground">{accessView.kind === "loading" || accessView.kind === "reconnecting"
+              ? "Checking access…" : "Paperclip is waiting to confirm that the previous server stopped."}</p>
+            : !open ? <Button variant="outline" size="sm" className="self-start" onClick={() => setOpen(true)}>
+              {copy?.confirm ?? "Confirm the previous server stopped"}</Button>
+            : <form className="flex flex-col gap-2" onSubmit={event => { event.preventDefault(); if (ready && !confirm.isPending) confirm.mutate(); }}>
+              <label htmlFor={`previous-server-stop-${formId}`} className="text-xs text-muted-foreground">
+                {copy?.question ?? "How did you confirm that the previous server and its file copy stopped?"}</label>
+              <Textarea id={`previous-server-stop-${formId}`} value={evidence} onChange={event => setEvidence(event.target.value)}
+                placeholder={copy?.placeholder ?? "For example: the old server process exited and was not restarted."} maxLength={12000} rows={3} />
+              <div className="flex items-center justify-between gap-2">
+                <Button type="button" variant="ghost" size="sm" disabled={confirm.isPending} onClick={() => setOpen(false)}>Cancel</Button>
+                <Button type="submit" size="sm" disabled={!ready || confirm.isPending}>
+                  {confirm.isPending ? "Confirming…" : "Confirm and resume"}</Button>
+              </div>
+            </form>}
+          {confirm.error ? <p role="alert" className="text-sm text-destructive">
+            {confirm.error instanceof Error ? confirm.error.message : "The confirmation was not accepted. Refresh the task and try again."}</p> : null}
         </div>
-      </form>}
-    {confirm.error ? <p role="alert" className="text-sm text-destructive">
-      {confirm.error instanceof Error ? confirm.error.message : "The confirmation was not accepted. Refresh the task and try again."}</p> : null}
-  </div>;
+      </div>
+    </div>
+  );
 }
 
 type RecoveryInput = { actionId: string; runId: string };
@@ -363,38 +399,54 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
   // `waiting` already excludes a failed accepted request, so the reason stays
   // visible after a failed attempt and hides only while recovery is running.
   const unverified = Boolean(current && !verified && !saved && !waiting);
-  return <div className={cn("flex flex-col gap-2 text-sm", className)} data-testid="retained-file-recovery">
-    <ReportRecoveryControl owns={ownsRecoveryControl} onChange={onRecoveryControlChange} />
-    <p role="status">{saved ? "Saved files recovered. Task recovery is still being checked."
-      : userActionSaveRest === "sandbox_disk_full" && !waiting
-        ? "The sandbox disk was full when Paperclip saved the files. Free space, then use Retry to save them and finish the task."
-      : userActionSaveRest === "git_operation_in_progress" && !waiting
-        ? "A Git operation was still in progress when Paperclip saved the files. Finish or abort it, then use Retry to save them and finish the task."
-      : failedReceipt ? "File recovery has not finished. The saved source remains protected."
-      : restoring ? "Recovering saved files. Work remains paused until recovery is verified."
-        : waiting ? "File recovery is queued. Waiting for verified saved files."
-          : "The saved files need recovery before work can continue."}</p>
-    {canMutate ? <>
-      {current && verified && retryable && !waiting && !userActionSaveRest && (!pending || unconfirmed && checkedUnconfirmed || confirmedFailedAttempt) ? <Button variant="outline" size="sm"
-        className="self-start" disabled={request.isPending || check.isPending}
-        onClick={() => request.mutate(confirmedFailedAttempt)}>{request.isPending ? "Requesting file recovery…"
-          : confirmedFailedAttempt ? "Try file recovery again" : "Recover saved files"}</Button> : null}
-      {waiting || unconfirmed || failedReceipt || source.error || sourceReady && !current ? <Button variant="ghost" size="sm" className="self-start"
-        disabled={request.isPending || check.isPending} onClick={() => check.mutate()}>
-        {check.isPending ? "Checking file recovery…" : "Check file recovery status"}
-      </Button> : null}
-      {sourceView.kind === "loading" || sourceView.kind === "reconnecting" ? <p className="text-xs text-muted-foreground">Inspecting the recorded file source…</p> : null}
-      {sourceView.kind === "error" || checkError || notice ? <p role="alert" className="text-sm text-destructive">
-        {notice ?? (checkError instanceof Error ? checkError.message : "File recovery could not be inspected. Check its status again.")}
-      </p> : null}
-      {current && recovery.status === "blocked" && (serverAcknowledged || recovery.retryable !== true)
-        ? <p role="alert">File recovery has not finished. The saved files remain protected and are not applied.</p> : null}
-      {unverified ? <p role="status" className="text-muted-foreground">
-        {unverifiedSourceText(source.data?.sourceInspection)} Paperclip does not apply files it can’t verify.
-      </p> : null}
-      {sourceReady && !current ? <p role="alert">This file recovery was replaced. Check its status to show the task’s current recovery.</p> : null}
-    </> : accessView.kind === "error" ? <p role="alert" className="text-sm text-destructive">Task access could not be checked. Refresh before requesting file recovery.</p>
-      : accessView.kind === "loading" || accessView.kind === "reconnecting" || !owner ? <p role="status" className="text-xs text-muted-foreground">Checking file recovery access…</p>
-        : <p className="text-xs text-muted-foreground">A board member with task access can request file recovery.</p>}
-  </div>;
+  const calmState = saved || waiting;
+  return (
+    <div className={cn("pt-4", className)}>
+      <div
+        className={cn(
+          "flex items-start gap-3 rounded-lg border p-4 text-sm text-foreground",
+          calmState
+            ? "border-border bg-muted/50"
+            : "border-destructive/25 bg-destructive/10",
+        )}
+        data-testid="retained-file-recovery"
+      >
+        <ReportRecoveryControl owns={ownsRecoveryControl} onChange={onRecoveryControlChange} />
+        {!calmState && <AlertCircle className="mt-0.5 size-5 shrink-0 text-destructive" aria-hidden="true" />}
+        <div className="flex min-w-0 flex-1 flex-col gap-2">
+          <p role="status">{saved ? "Saved files recovered. Task recovery is still being checked."
+            : userActionSaveRest === "sandbox_disk_full" && !waiting
+              ? "The sandbox disk filled up while Paperclip was saving the files. Use Retry to reclaim caches and save them without repeating the agent’s work."
+            : userActionSaveRest === "git_operation_in_progress" && !waiting
+              ? "A Git operation was still in progress when Paperclip saved the files. Finish or abort it, then use Retry to save them and finish the task."
+            : failedReceipt ? "File recovery has not finished. The saved source remains protected."
+            : restoring ? "Recovering saved files. Work remains paused until recovery is verified."
+              : waiting ? "File recovery is queued. Waiting for verified saved files."
+                : "The saved files need recovery before work can continue."}</p>
+          {canMutate ? <>
+            {current && verified && retryable && !waiting && !userActionSaveRest && (!pending || unconfirmed && checkedUnconfirmed || confirmedFailedAttempt) ? <Button variant="outline" size="sm"
+              className="self-start" disabled={request.isPending || check.isPending}
+              onClick={() => request.mutate(confirmedFailedAttempt)}>{request.isPending ? "Requesting file recovery…"
+                : confirmedFailedAttempt ? "Try file recovery again" : "Recover saved files"}</Button> : null}
+            {waiting || unconfirmed || failedReceipt || source.error || sourceReady && !current ? <Button variant="ghost" size="sm" className="self-start"
+              disabled={request.isPending || check.isPending} onClick={() => check.mutate()}>
+              {check.isPending ? "Checking file recovery…" : "Check file recovery status"}
+            </Button> : null}
+            {sourceView.kind === "loading" || sourceView.kind === "reconnecting" ? <p className="text-xs text-muted-foreground">Inspecting the recorded file source…</p> : null}
+            {sourceView.kind === "error" || checkError || notice ? <p role="alert" className="text-sm text-destructive">
+              {notice ?? (checkError instanceof Error ? checkError.message : "File recovery could not be inspected. Check its status again.")}
+            </p> : null}
+            {current && recovery.status === "blocked" && (serverAcknowledged || recovery.retryable !== true)
+              ? <p role="alert">File recovery has not finished. The saved files remain protected and are not applied.</p> : null}
+            {unverified ? <p role="status" className="text-muted-foreground">
+              {unverifiedSourceText(source.data?.sourceInspection)} Paperclip does not apply files it can’t verify.
+            </p> : null}
+            {sourceReady && !current ? <p role="alert">This file recovery was replaced. Check its status to show the task’s current recovery.</p> : null}
+          </> : accessView.kind === "error" ? <p role="alert" className="text-sm text-destructive">Task access could not be checked. Refresh before requesting file recovery.</p>
+            : accessView.kind === "loading" || accessView.kind === "reconnecting" || !owner ? <p role="status" className="text-xs text-muted-foreground">Checking file recovery access…</p>
+              : <p className="text-xs text-muted-foreground">A user with task access can request file recovery.</p>}
+        </div>
+      </div>
+    </div>
+  );
 }

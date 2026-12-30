@@ -288,8 +288,228 @@ export interface PluginOrganizationSwitcherProps {
     /** Host-owned logout preserves its session/cache invalidation behavior. */
     onSignOut(): void;
     signingOut: boolean;
+    /** Render the resolved name inside a width-constrained trigger button.
+     * The host handles overflow, hover, keyboard focus, and menu resets. */
+    renderTriggerLabel?(name: string): ReactNode;
     renderIcon(name: string, logoUrl: string | null, inMenu: boolean): ReactNode;
   };
+}
+
+/**
+ * Props passed to a plugin action rendered in the Organization Members page
+ * header (e.g., an external workspace invitation action).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginCompanyMembersHeaderActionProps {
+  context: PluginHostContext;
+}
+
+/**
+ * Props passed to a plugin icon/action rendered in the sidebar footer beside
+ * the account menu trigger (e.g., a feedback or channel launcher).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginSidebarFooterActionProps {
+  context: PluginHostContext;
+  sidebarFooterAction: {
+    variant: "sidebar" | "production";
+  };
+}
+
+/**
+ * Props passed to a plugin menu action rendered inside the sidebar account
+ * popover menu (e.g., an external workspace invitation link).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginSidebarAccountMenuActionProps {
+  context: PluginHostContext;
+  sidebarAccountMenuAction: {
+    variant: "compact" | "production";
+    onNavigate(): void;
+  };
+}
+
+/**
+ * Props passed to a plugin metadata element rendered inside the sidebar
+ * account popover header beneath the user's name and email (e.g., a build
+ * or deployment badge).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginSidebarAccountMenuHeaderMetaProps {
+  context: PluginHostContext;
+  sidebarAccountMenuHeaderMeta: {
+    menuOpen: boolean;
+  };
+}
+
+/**
+ * Props passed to a plugin component that provides a chat channel setup flow
+ * inside the chat endpoint setup wizard.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginChatSetupMethodProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic channel setup state and callbacks provided by the host wizard. */
+  chatSetupMethod: {
+    /** Chat channel identifier (e.g. `"slack"`). */
+    channel: string;
+    /** Setup method requested by the host (e.g. `"managed"`). */
+    method: string;
+    /** Active company ID for the chat endpoint, if any. */
+    companyId: string | null;
+    /** Chat endpoint currently being configured. */
+    endpoint: {
+      id: string;
+      companyId: string;
+      provider: string;
+      status: string;
+      assignedAgentId: string;
+      assignedAgentName: string;
+      setup?: Record<string, unknown>;
+    };
+    /** Optional assigned agent display metadata. */
+    agent?: {
+      id?: string;
+      name?: string;
+      avatarUrl?: string | null;
+    } | null;
+    /** Whether continuing setup is currently disabled by host validation. */
+    disabled: boolean;
+    /** Whether the setup step may auto-start initial authorization when eligible. */
+    autoStart?: boolean;
+    /** Whether this flow is reconnecting an existing endpoint. */
+    reconnect?: boolean;
+    /** Persist any pending host-side setup details before provisioning. */
+    saveDetails(): Promise<void>;
+    /** Notify the host with an updated chat endpoint snapshot. */
+    onSaved(endpoint: unknown): void;
+    /** Report whether an asynchronous setup operation is in progress. */
+    onBusy(busy: boolean): void;
+    /** Exit setup after saving progress. */
+    onSaveExit(): void;
+    /** Optional callback invoked when the channel connection finishes. */
+    onConnected?: () => void;
+    /** Optional callback invoked to navigate back in the setup flow. */
+    onBack?: () => void;
+  };
+}
+
+/**
+ * Props passed to a plugin banner component rendered inside an onboarding wizard step.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginOnboardingStepBannerProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic onboarding step state and dismiss callback provided by the host wizard. */
+  onboardingStepBanner: {
+    /** Current onboarding wizard step identifier. */
+    step: number;
+    /** Active company ID created during onboarding, if any. */
+    companyId: string | null;
+    /** Whether the host viewport is currently in mobile layout. */
+    isMobile: boolean;
+    /** Whether the user has already picked a model source on the current step. */
+    hasSelectedSource: boolean;
+    /** Whether a provisional setup agent has been created for this onboarding flow. */
+    hasSetupAgent: boolean;
+    /** Whether the agent has already been created in this onboarding flow. */
+    hasCreatedAgent: boolean;
+    /** Whether the banner has been dismissed for the current company. */
+    dismissed: boolean;
+    /** Notify the host when the user dismisses the banner. */
+    onDismiss(): void;
+    /**
+     * Optional callback for the plugin banner to report whether it is actively
+     * presenting a handoff/blocking state for the current onboarding step.
+     */
+    onActiveChange?: (active: boolean) => void;
+  };
+}
+
+/**
+ * Trial-blocked banner payload passed inside the `trialBlockedBanner` UI slot.
+ */
+export interface PluginTrialBlockedBannerProps {
+  companyId: string;
+  reason: "exhausted" | "work_requires_model" | string;
+  canMigrate: boolean;
+  onConnectModel: () => void;
+  className?: string;
+}
+
+/**
+ * Props passed to a plugin component registered for the `trialBlockedBanner` UI slot.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginTrialBlockedBannerSlotProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic trial-blocked banner state and callback provided by the host. */
+  trialBlockedBanner: PluginTrialBlockedBannerProps;
+}
+
+/**
+ * Trial gate overlay payload passed inside the `trialGateOverlay` UI slot.
+ */
+export interface PluginTrialGateOverlayProps {
+  companyId: string | null;
+  open: boolean;
+  reason: "exhausted" | "work_requires_model" | string | null;
+  canMigrate: boolean;
+  onClose: () => void;
+  /**
+   * Optional callback invoked before a migration request starts so the host
+   * holds the overlay open across racing status updates until the user closes
+   * the confirmation screen.
+   */
+  onMigrationStart?: () => void;
+  onMigrated: () => void;
+}
+
+/**
+ * Props passed to a plugin component registered for the `trialGateOverlay` UI slot.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginTrialGateOverlaySlotProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic trial gate overlay state and callbacks provided by the host. */
+  trialGateOverlay: PluginTrialGateOverlayProps;
+}
+
+/**
+ * Mapping of typed UI extension slot names to their React component prop shapes.
+ */
+export interface PluginSlotComponentPropsMap {
+  page: PluginPageProps;
+  companySettingsPage: PluginCompanySettingsPageProps;
+  dashboardWidget: PluginWidgetProps;
+  detailTab: PluginDetailTabProps;
+  sidebar: PluginSidebarProps;
+  routeSidebar: PluginRouteSidebarProps;
+  projectSidebarItem: PluginProjectSidebarItemProps;
+  organizationSwitcher: PluginOrganizationSwitcherProps;
+  companyMembersHeaderAction: PluginCompanyMembersHeaderActionProps;
+  sidebarFooterAction: PluginSidebarFooterActionProps;
+  sidebarAccountMenuAction: PluginSidebarAccountMenuActionProps;
+  sidebarAccountMenuHeaderMeta: PluginSidebarAccountMenuHeaderMetaProps;
+  chatSetupMethod: PluginChatSetupMethodProps;
+  onboardingStepBanner: PluginOnboardingStepBannerProps;
+  trialBlockedBanner: PluginTrialBlockedBannerSlotProps;
+  trialGateOverlay: PluginTrialGateOverlaySlotProps;
+  commentAnnotation: PluginCommentAnnotationProps;
+  commentContextMenuItem: PluginCommentContextMenuItemProps;
+  settingsPage: PluginSettingsPageProps;
 }
 
 /**

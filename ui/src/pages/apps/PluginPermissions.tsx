@@ -15,10 +15,11 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { installStateFrom } from "@/lib/tool-installs";
 import { queryKeys } from "@/lib/queryKeys";
+import { toolCatalogQuery } from "@/lib/tools-queries";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import { actionLabel, actionPermissionMutation } from "./app-detail/action-permissions";
-import { accessFrom, askFirstCatalogIds, enabledCatalogIds, formattedExtraApprovalsByCatalogId, type FormattedActionExtraApproval } from "./app-detail/saved-permissions";
+import { accessFrom, askFirstCatalogIds, connectionRequiresInstall, enabledCatalogIds, formattedExtraApprovalsByCatalogId, type FormattedActionExtraApproval } from "./app-detail/saved-permissions";
 import { useConnectionPermissionSave } from "./app-detail/useConnectionPermissionSave";
 
 export type ActionPolicy = "allowed" | "ask" | "off";
@@ -101,7 +102,7 @@ function ActionBlock({
         >
           <Chevron className="size-4 text-muted-foreground" aria-hidden />
           {title}
-          <span className="font-normal text-muted-foreground tabular-nums">{entries.length}</span>
+          <span className="count-badge font-normal text-muted-foreground tabular-nums">{entries.length}</span>
         </button>
         <PolicyMenu value={groupPolicy(ids, enabledIds, askFirstIds)} label={`All ${title.toLowerCase()}`} disabled={disabled} onChange={(next) => onChange(ids, next)} />
       </div>
@@ -135,7 +136,7 @@ const NOTE = "rounded-2xl bg-muted/50 px-4 py-3 text-sm text-muted-foreground";
 function ConnectionPermissions({ companyId, connection }: { companyId: string; connection: ToolConnection }) {
   const connectionId = connection.id;
   const [saveError, setSaveError] = useState<string | null>(null);
-  const catalogQuery = useQuery({ queryKey: queryKeys.tools.catalog(connectionId), queryFn: () => toolsApi.listCatalog(connectionId) });
+  const catalogQuery = useQuery(toolCatalogQuery(connectionId));
   const profilesQuery = useQuery({
     queryKey: queryKeys.tools.connectionProfileConfiguration(companyId, connectionId),
     queryFn: ({ signal }) => toolsApi.listConnectionProfileConfiguration(connectionId, { signal, fresh: true }),
@@ -175,7 +176,10 @@ function ConnectionPermissions({ companyId, connection }: { companyId: string; c
     }),
     [connectionId, connection.applicationId, active, profilesQuery.data?.profiles, policiesQuery.data?.policies],
   );
-  const savedAccess = useMemo(() => accessFrom(profile, installStateFrom(installsQuery.data?.installs ?? connection.installs)), [profile, installsQuery.data, connection.installs]);
+  const savedAccess = useMemo(() => {
+    const install = installStateFrom(installsQuery.data?.installs ?? connection.installs);
+    return accessFrom(profile, install, { requiresInstall: connectionRequiresInstall(connection, install) });
+  }, [profile, installsQuery.data, connection]);
   const enabledIds = draft?.enabled ?? savedEnabled;
   const askFirstIds = draft?.askFirst ?? savedAskFirst;
 

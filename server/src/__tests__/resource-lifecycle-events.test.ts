@@ -607,10 +607,10 @@ describePostgres("Resource lifecycle events", () => {
     const [gapCursor] = await db.select().from(pluginLifecycleResourceCursors)
       .where(and(eq(pluginLifecycleResourceCursors.pluginId, plugin.id), eq(pluginLifecycleResourceCursors.resourceId, gapId)));
     expect(gapCursor.acknowledgedThroughId).toBe(gap[2].id);
-    // An earlier release that reads only acknowledgment rows sees the same progress after a rollback.
+    // Settled acknowledgment rows at or below the cursor are pruned so the table stays bounded.
     const rows = await db.select({ eventId: pluginLifecycleAcknowledgments.eventId }).from(pluginLifecycleAcknowledgments)
       .where(and(eq(pluginLifecycleAcknowledgments.pluginId, plugin.id), inArray(pluginLifecycleAcknowledgments.eventId, gap.map(e => e.id))));
-    expect(rows.map(r => r.eventId).sort((a, b) => a - b)).toEqual(gap.map(e => e.id));
+    expect(rows).toEqual([]);
 
     // A new transition after the cursor is delivered, and a later one waits behind it.
     const [late, later] = await insert([{ companyId, resourceType: "agent_runtime", resourceId: runtimeId, action: "update" }, { companyId, resourceType: "agent_runtime", resourceId: runtimeId, action: "delete" }]);
@@ -738,5 +738,68 @@ describePostgres("Resource lifecycle events", () => {
     } finally {
       services.dispose();
     }
+  });
+
+  it("acknowledges single and batched events in minimal SQL while preserving cursors, ordering, idempotency, and availability checks", async () => {
+    const plugin = await createPlugin();
+    const inbox = pluginLifecycleInbox(db, plugin.id);
+    const r1 = randomUUID(), r2 = randomUUID(), r3 = randomUUID(), lateId = randomUUID();
+    const [e1] = await db.insert(resourceLifecycleEvents).values({ companyId, resourceType: "agent_runtime", resourceId: r1, action: "update" }).returning();
+    const [e2, e2Next] = await db.insert(resourceLifecycleEvents).values([
+      { companyId, resourceType: "agent_runtime", resourceId: r2, action: "update" },
+      { companyId, resourceType: "agent_runtime", resourceId: r2, action: "update" },
+    ]).returning();
+    const [e3] = await db.insert(resourceLifecycleEvents).values({ companyId, resourceType: "agent_runtime", resourceId: r3, action: "update" }).returning();
+    const [latePause, lateCreate] = await db.insert(resourceLifecycleEvents).values([
+      { companyId, resourceType: "agent", resourceId: lateId, action: "pause" },
+      { companyId, resourceType: "agent", resourceId: lateId, action: "create" },
+    ]).returning();
+
+    const clientOptions = (db.$client as unknown as { options: { debug?: (conn: unknown, query: string) => void } }).options;
+    const prevDebug = clientOptions.debug;
+    let queryCount = 0;
+    clientOptions.debug = () => { queryCount++; };
+    try {
+      await inbox.acknowledge(companyId, String(e1.id));
+      expect(queryCount).toBe(1);
+
+      queryCount = 0;
+      const ackedCount = await inbox.acknowledgeMany(companyId, [
+        String(e1.id),
+        String(e2.id),
+        String(e2.id),
+        String(e2Next.id),
+        String(e3.id),
+        String(lateCreate.id),
+      ]);
+      expect(queryCount).toBe(1);
+      expect(ackedCount).toBe(3);
+    } finally {
+      clientOptions.debug = prevDebug;
+    }
+
+    const cursors = await db.select().from(pluginLifecycleResourceCursors)
+      .where(and(eq(pluginLifecycleResourceCursors.pluginId, plugin.id), eq(pluginLifecycleResourceCursors.companyId, companyId)));
+    const cursorByResource = new Map(cursors.map(c => [`${c.resourceType}:${c.resourceId}`, c.acknowledgedThroughId]));
+    expect(cursorByResource.get(`agent_runtime:${r1}`)).toBe(e1.id);
+    expect(cursorByResource.get(`agent_runtime:${r2}`)).toBe(e2.id);
+    expect(cursorByResource.get(`agent_runtime:${r3}`)).toBe(e3.id);
+    expect(cursorByResource.get(`agent:${lateId}`)).toBeUndefined();
+
+    expect((await inbox.list(companyId, 100, undefined, ["agent", "agent_runtime"])).map(e => Number(e.id))).toEqual(
+      [e2Next.id, latePause.id].sort((a, b) => a - b),
+    );
+
+    expect(await inbox.acknowledgeMany(companyId, [])).toBe(0);
+    await expect(inbox.acknowledgeMany("not-a-uuid", [String(e2Next.id)])).rejects.toMatchObject({ status: 400 });
+    await expect(inbox.acknowledgeMany(companyId, ["bad"])).rejects.toMatchObject({ status: 400 });
+
+    await db.insert(pluginCompanySettings).values({ pluginId: plugin.id, companyId, enabled: false });
+    await expect(inbox.acknowledgeMany(companyId, [String(e2Next.id)])).rejects.toMatchObject({ status: 403 });
+    await expect(inbox.acknowledge(companyId, String(e2Next.id))).rejects.toMatchObject({ status: 403 });
+
+    await db.update(pluginCompanySettings).set({ enabled: true }).where(eq(pluginCompanySettings.pluginId, plugin.id));
+    await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.id, plugin.id));
+    await expect(inbox.acknowledgeMany(companyId, [String(e2Next.id)])).rejects.toMatchObject({ status: 403 });
   });
 });

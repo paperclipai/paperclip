@@ -1248,9 +1248,11 @@ export const providerDescriptorSchema = {
         "opencode",
         "claude_managed",
         "aws_agentcore",
+        "azure_foundry",
         "acpx",
         "openai_dot",
         "grok_bot",
+        "claude_duet",
         "muse",
         "cursor_cloud"
       ]
@@ -1261,9 +1263,11 @@ export const providerDescriptorSchema = {
         "opencode_server",
         "claude_managed_agents_api",
         "aws_agentcore_harness_api",
+        "azure_foundry_agent_api",
         "acpx_runtime",
         "openai_dot_mcp",
         "grok_bot_mcp",
+        "claude_duet_mcp",
         "muse_external",
         "cursor_cloud_api"
       ]
@@ -1290,8 +1294,10 @@ export const providerDescriptorSchema = {
       "enum": [
         "anthropic_managed_agents",
         "aws_bedrock_agentcore_harness",
+        "azure_foundry_agent",
         "openai_dot",
         "grok_bot",
+        "claude_duet",
         "muse"
       ]
     },
@@ -1513,6 +1519,19 @@ export const providerDescriptorSchema = {
         {
           "properties": {
             "provider": {
+              "const": "azure_foundry"
+            },
+            "driver": {
+              "const": "azure_foundry_agent_api"
+            },
+            "executionKind": {
+              "const": "remote_service"
+            }
+          }
+        },
+        {
+          "properties": {
+            "provider": {
               "const": "acpx"
             },
             "driver": {
@@ -1543,6 +1562,19 @@ export const providerDescriptorSchema = {
             },
             "driver": {
               "const": "grok_bot_mcp"
+            },
+            "executionKind": {
+              "const": "remote_service"
+            }
+          }
+        },
+        {
+          "properties": {
+            "provider": {
+              "const": "claude_duet"
+            },
+            "driver": {
+              "const": "claude_duet_mcp"
             },
             "executionKind": {
               "const": "remote_service"
@@ -1662,6 +1694,28 @@ export const providerDescriptorSchema = {
       "if": {
         "properties": {
           "provider": {
+            "const": "azure_foundry"
+          }
+        },
+        "required": [
+          "provider"
+        ]
+      },
+      "then": {
+        "properties": {
+          "service": {
+            "const": "azure_foundry_agent"
+          }
+        },
+        "required": [
+          "service"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "provider": {
             "const": "acpx"
           }
         },
@@ -1732,6 +1786,38 @@ export const providerDescriptorSchema = {
         "properties": {
           "service": {
             "const": "grok_bot"
+          },
+          "model": {
+            "const": null
+          },
+          "providerSessionId": {
+            "const": null
+          },
+          "agentProcessId": {
+            "const": null
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "provider": {
+            "const": "claude_duet"
+          }
+        },
+        "required": [
+          "provider"
+        ]
+      },
+      "then": {
+        "required": [
+          "service",
+          "providerSessionId"
+        ],
+        "properties": {
+          "service": {
+            "const": "claude_duet"
           },
           "model": {
             "const": null
@@ -4001,7 +4087,7 @@ export const questionSetSchema = {
       ],
       "properties": {
         "enabled": {
-          "const": true
+          "type": "boolean"
         },
         "label": {
           "type": "string",
@@ -4887,8 +4973,7 @@ export const resultSchema = {
             "retry",
             "delegated_issue",
             "response_wake",
-            "monitor",
-            "case_handoff"
+            "monitor"
           ]
         },
         "summary": {
@@ -4898,31 +4983,8 @@ export const resultSchema = {
         "idempotencyKey": {
           "type": "string",
           "minLength": 1
-        },
-        "handoffId": {
-          "type": "string",
-          "minLength": 1
         }
       },
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "const": "case_handoff"
-              }
-            },
-            "required": [
-              "kind"
-            ]
-          },
-          "then": {
-            "required": [
-              "handoffId"
-            ]
-          }
-        }
-      ],
       "additionalProperties": true
     }
   },
