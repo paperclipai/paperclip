@@ -5,8 +5,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Agent, AgentInstructionsBundle, AgentInstructionsFileDetail } from "@paperclipai/shared";
-import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { agentDetailQueryKey } from "@/lib/agent-detail-query";
+import { createConnectivityStore } from "@/lib/connectivity";
+import { createAppQueryClient } from "@/lib/query-client";
 import { queryKeys } from "@/lib/queryKeys";
 import {
   readPageContentGates,
@@ -36,6 +39,8 @@ const mockAdaptersApi = vi.hoisted(() => ({
 
 const mockHeartbeatsApi = vi.hoisted(() => ({
   list: vi.fn(),
+  get: vi.fn(),
+  providerTraceMetadata: vi.fn(async () => []),
 }));
 
 const mockIssuesApi = vi.hoisted(() => ({
@@ -74,6 +79,12 @@ vi.mock("@/api/adapters", () => ({
 vi.mock("@/api/heartbeats", () => ({
   heartbeatsApi: mockHeartbeatsApi,
 }));
+
+vi.mock("@/api/activity", () => ({
+  activityApi: { issuesForRun: async () => [] },
+}));
+
+vi.mock("@/components/run-log/LogViewer", () => ({ LogViewer: () => null }));
 
 vi.mock("@/api/issues", () => ({
   issuesApi: mockIssuesApi,
@@ -272,6 +283,16 @@ describe("AgentDetail Identity readiness, parallel entry fetch, and agents dedup
     });
   }
 
+  function RunPage() {
+    const { pathname } = useLocation();
+    return (
+      <>
+        <output>{pathname}</output>
+        <AgentDetail />
+      </>
+    );
+  }
+
   function renderAt(path: string, queryClient: QueryClient) {
     const container = document.createElement("div");
     document.body.appendChild(container);
@@ -283,6 +304,7 @@ describe("AgentDetail Identity readiness, parallel entry fetch, and agents dedup
           <TooltipProvider>
             <MemoryRouter initialEntries={[path]}>
               <Routes>
+                <Route path=":companyPrefix/agents/:agentId/runs/:runId" element={<RunPage />} />
                 <Route path="agents/:agentId/:tab" element={<AgentDetail />} />
               </Routes>
             </MemoryRouter>
@@ -292,6 +314,55 @@ describe("AgentDetail Identity readiness, parallel entry fetch, and agents dedup
     });
     return container;
   }
+
+  it.each(["terminated", "idle"] as const)("keeps the %s agent's run reachable across a cold reload", async status => {
+    const agent = makeAgent({ status });
+    const slugOwner = status === "terminated" ? makeAgent({ id: "00000000-0000-4000-8000-0000000000b2" }) : agent;
+    const runId = "00000000-0000-4000-8000-0000000000c3";
+    const path = (ref: string) => `/PAP/agents/${ref}/runs/${runId}`;
+    setupCommonMocks(agent);
+    mockAgentsApi.get.mockImplementation(async (ref: string, companyId: string) => {
+      if (companyId === COMPANY_ID && ref === agent.id) return agent;
+      if (companyId === COMPANY_ID && ref === slugOwner.urlKey) return slugOwner;
+      throw new Error("Unexpected agent lookup");
+    });
+    mockAgentsApi.list.mockResolvedValue([slugOwner]);
+    mockHeartbeatsApi.get.mockResolvedValue({
+      id: runId,
+      companyId: COMPANY_ID,
+      agentId: agent.id,
+      status: "succeeded",
+      invocationSource: "on_demand",
+      createdAt: "2026-01-01T00:00:00Z",
+      startedAt: "2026-01-01T00:00:00Z",
+      finishedAt: "2026-01-01T00:00:01Z",
+    });
+    const mount = async (url: string) => {
+      const connectivity = createConnectivityStore({ browserOnline: true });
+      const client = createAppQueryClient({ connectivity });
+      const container = renderAt(url, client);
+      try {
+        await flushReact();
+        return {
+          pathname: container.querySelector("output")?.textContent,
+          body: container.textContent,
+          slugOwner: client.getQueryData<Agent>(agentDetailQueryKey(agent.urlKey, COMPANY_ID))?.id,
+        };
+      } finally {
+        act(() => roots.pop()!.unmount());
+        container.remove();
+        client.clear();
+        connectivity.dispose();
+      }
+    };
+    const first = await mount(path(agent.id));
+    expect(first.body).toContain("succeeded");
+    const reload = await mount(first.pathname!);
+    expect(first.pathname).toBe(path(status === "terminated" ? agent.id : agent.urlKey));
+    expect(first.slugOwner).toBe(status === "terminated" ? undefined : agent.id);
+    expect(reload.body).toContain("succeeded");
+    expect(reload.pathname).toBe(first.pathname);
+  });
 
   it("wires usePageContentReady on Identity without waiting for secondary queries and fires bundle + AGENTS.md in parallel with zero /agents refetch", async () => {
     const fry = makeAgent();

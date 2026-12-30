@@ -83,12 +83,30 @@ function getPendingSlugInvalidationMap(queryClient: QueryClient) {
   return map;
 }
 
+function resetTerminatedAgentSlugs(queryClient: QueryClient, agent: AgentDetail) {
+  const aliasMap = agentSlugAliases.get(queryClient);
+  const slugs = new Set(aliasMap?.get(agent.id)?.slugs);
+  if (agent.urlKey && agent.urlKey !== agent.id) slugs.add(agent.urlKey);
+  aliasMap?.delete(agent.id);
+  const pending = pendingSlugInvalidationGen.get(queryClient);
+  for (const slug of slugs) {
+    if (pending?.get(slug)?.uuid === agent.id) pending.delete(slug);
+    for (const scope of [agent.companyId, null]) {
+      const queryKey = agentDetailQueryKey(slug, scope);
+      const cached = queryClient.getQueryData<AgentDetail>(queryKey);
+      if (cached?.id !== agent.id || cached.companyId !== agent.companyId) continue;
+      void queryClient.resetQueries({ queryKey, exact: true });
+    }
+  }
+}
+
 function registerAgentSlugAlias(
   queryClient: QueryClient,
-  agentId: string,
-  urlKey: string,
+  agent: AgentDetail,
   companyId?: string | null,
 ) {
+  if (agent.status === "terminated") return resetTerminatedAgentSlugs(queryClient, agent);
+  const { id: agentId, urlKey } = agent;
   if (!agentId || !urlKey || agentId === urlKey) return;
   let aliasMap = agentSlugAliases.get(queryClient);
   if (!aliasMap) {
@@ -97,11 +115,21 @@ function registerAgentSlugAlias(
   }
   // If another agent in the same company previously held this slug, detach it so
   // live invalidations for the previous owner never target the new owner's query.
-  const normalizedCompanyId = companyId ?? null;
+  const normalizedCompanyId = agent.companyId ?? companyId ?? null;
+  const pending = pendingSlugInvalidationGen.get(queryClient);
   for (const [otherId, otherEntry] of aliasMap.entries()) {
     if (otherId === agentId) continue;
     if (normalizedCompanyId && otherEntry.companyId && otherEntry.companyId !== normalizedCompanyId) continue;
-    otherEntry.slugs.delete(urlKey);
+    if (otherEntry.slugs.delete(urlKey) && pending?.get(urlKey)?.uuid === otherId) {
+      pending.delete(urlKey);
+      void queryClient.cancelQueries({
+        queryKey: queryKeys.agents.detail(urlKey),
+        predicate: query => {
+          const cached = query.state.data as AgentDetail | undefined;
+          return cached?.id === otherId && cached.companyId === normalizedCompanyId;
+        },
+      });
+    }
   }
   let entry = aliasMap.get(agentId);
   if (!entry) {
@@ -267,6 +295,7 @@ function matchesRequestedAgentRef(
     return false;
   }
   if (data.id === requestedRef) return true;
+  if (data.status === "terminated") return false;
   if (data.urlKey && data.urlKey.toLowerCase() === requestedRef.toLowerCase()) return true;
   return false;
 }
@@ -283,7 +312,7 @@ function collectRosterAliasRefs(
   const cachedForRef = getCachedDetailForCompany(queryClient, agentRef, companyId);
   const slugOwner = !isUuidLike(agentRef) ? knownSlugOwnerId(queryClient, agentRef, companyId) : undefined;
   for (const item of rosterState.data) {
-    if (item.companyId !== companyId) continue;
+    if (item.companyId !== companyId || item.status === "terminated") continue;
     if (item.id !== agentRef && item.urlKey !== agentRef) continue;
     if (cachedForRef && cachedForRef.id !== item.id) continue;
     if (slugOwner && slugOwner !== item.id) continue;
@@ -493,8 +522,8 @@ export function fetchAgentDetailWithAliases(
     const lifecycleMap = getInFlightLifecycleMap(queryClient);
     let trackedLifecycle!: Promise<AgentDetail>;
     const lifecycleRequest = agentsApi.get(agentRef, companyId ?? undefined).then((data) => {
-      if (isQueryOwnerCurrent(queryClient, owner) && data.id && data.urlKey) {
-        registerAgentSlugAlias(queryClient, data.id, data.urlKey, data.companyId ?? companyId ?? null);
+      if (isQueryOwnerCurrent(queryClient, owner)) {
+        registerAgentSlugAlias(queryClient, data, companyId);
       }
       return data;
     });
@@ -529,20 +558,15 @@ export function fetchAgentDetailWithAliases(
     let tracked!: Promise<AgentDetail>;
     const request = baseRequest.then((data) => {
       const isLatest = inFlightMap.get(key) === tracked;
-      if (!isQueryOwnerCurrent(queryClient, owner)) {
+      if (!isLatest || !isQueryOwnerCurrent(queryClient, owner)) {
         return data;
       }
-      if (data.id && data.urlKey) {
-        registerAgentSlugAlias(queryClient, data.id, data.urlKey, data.companyId ?? companyId ?? null);
-      }
-      if (!isLatest) {
-        return data;
-      }
+      registerAgentSlugAlias(queryClient, data, companyId);
       const updatedAt = Date.now();
       const companyKey = companyId ?? data.companyId ?? null;
       const requestedCompanyKey = companyId ?? null;
       const seedCompanyKeys = companyKey !== null ? [companyKey, null] : [null];
-      const seedRefs = [data.id, data.urlKey].filter((ref): ref is string => Boolean(ref));
+      const seedRefs = data.status === "terminated" ? [data.id] : [data.id, data.urlKey].filter(Boolean);
       for (const ref of seedRefs) {
         for (const cKey of seedCompanyKeys) {
           if (ref === agentRef && cKey === requestedCompanyKey) continue;

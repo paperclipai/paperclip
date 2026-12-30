@@ -1,8 +1,9 @@
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Agent } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
 import {
+  AGENT_DETAIL_STALE_TIME_MS,
   agentDetailQueryKey,
   fetchAgentDetailWithAliases,
 } from "@/lib/agent-detail-query";
@@ -36,8 +37,90 @@ function makeAgent(overrides: Partial<Agent> = {}): Agent {
 }
 
 describe("Agent detail lifecycle-first rename coalescing", () => {
+  const previous = makeAgent();
+  const retired = makeAgent({ status: "terminated" });
+  const active = makeAgent({ id: "00000000-0000-4000-8000-000000000002" });
+  const slugKey = agentDetailQueryKey(active.urlKey, COMPANY_ID);
+
   afterEach(() => {
-    vi.clearAllMocks();
+    mockAgentsApi.get.mockReset();
+  });
+
+  it("drops a fresh slug cached before termination without evicting another company", async () => {
+    const client = new QueryClient();
+    const other = makeAgent({ id: "00000000-0000-4000-8000-000000000003", companyId: "other" });
+    const otherKey = agentDetailQueryKey(other.urlKey, other.companyId);
+    client.setQueryData(otherKey, other);
+    mockAgentsApi.get.mockResolvedValueOnce(previous).mockResolvedValueOnce(retired).mockResolvedValueOnce(active);
+    await fetchAgentDetailWithAliases(client, previous.id, COMPANY_ID);
+    expect(client.getQueryData(slugKey)).toEqual(previous);
+    await fetchAgentDetailWithAliases(client, previous.id, COMPANY_ID);
+    expect(client.getQueryData(slugKey)).toBeUndefined();
+    expect(client.getQueryData(agentDetailQueryKey(previous.urlKey))).toBeUndefined();
+    expect(client.getQueryData(otherKey)).toEqual(other);
+    await expect(client.fetchQuery({
+      queryKey: slugKey,
+      queryFn: () => fetchAgentDetailWithAliases(client, previous.urlKey, COMPANY_ID),
+      staleTime: AGENT_DETAIL_STALE_TIME_MS,
+    })).resolves.toEqual(active);
+  });
+
+  it.each([false, true])("protects a reused slug during an old UUID refresh (successor already loaded: %s)", async loaded => {
+    const client = new QueryClient();
+    let finish!: (agent: Agent) => void;
+    mockAgentsApi.get
+      .mockResolvedValueOnce(previous)
+      .mockImplementationOnce(() => new Promise<Agent>(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(active);
+    await fetchAgentDetailWithAliases(client, previous.id, COMPANY_ID);
+    const observer = new QueryObserver(client, {
+      queryKey: slugKey,
+      queryFn: () => fetchAgentDetailWithAliases(client, previous.urlKey, COMPANY_ID),
+      staleTime: AGENT_DETAIL_STALE_TIME_MS,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      await client.invalidateQueries({ queryKey: queryKeys.agents.detail(previous.id) });
+      expect(mockAgentsApi.get).toHaveBeenNthCalledWith(2, previous.id, COMPANY_ID);
+      if (loaded) await fetchAgentDetailWithAliases(client, active.id, COMPANY_ID);
+      finish(retired);
+      await vi.waitFor(() => {
+        expect(client.getQueryData(agentDetailQueryKey(previous.id, COMPANY_ID))).toEqual(retired);
+        expect(client.isFetching()).toBe(0);
+      });
+      expect(mockAgentsApi.get).toHaveBeenCalledTimes(3);
+      expect(mockAgentsApi.get).toHaveBeenLastCalledWith(loaded ? active.id : active.urlKey, COMPANY_ID);
+      expect(observer.getCurrentResult().data).toEqual(active);
+      expect(client.getQueryData(slugKey)).toEqual(active);
+    } finally {
+      unsubscribe();
+      client.clear();
+    }
+  });
+
+  it("keeps the active agent's reused slug when fetching a terminated agent by ID", async () => {
+    const client = new QueryClient();
+    mockAgentsApi.get.mockResolvedValueOnce(active).mockResolvedValueOnce(retired).mockResolvedValueOnce(retired);
+    await fetchAgentDetailWithAliases(client, active.id, COMPANY_ID);
+    await fetchAgentDetailWithAliases(client, retired.id, COMPANY_ID);
+    await fetchAgentDetailWithAliases(client, retired.id, COMPANY_ID, { seedDetailCache: false });
+
+    expect(client.getQueryData(slugKey)).toEqual(active);
+    expect(client.getQueryData(agentDetailQueryKey(active.urlKey))).toEqual(active);
+    await client.invalidateQueries({ queryKey: queryKeys.agents.detail(active.id), refetchType: "none" });
+    expect(client.getQueryState(slugKey)?.isInvalidated).toBe(true);
+  });
+
+  it("rechecks a reused slug when an in-flight ID lookup returns a terminated agent", async () => {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.agents.list(COMPANY_ID), [previous]);
+    mockAgentsApi.get.mockResolvedValueOnce(retired).mockResolvedValueOnce(active);
+    const byId = fetchAgentDetailWithAliases(client, retired.id, COMPANY_ID);
+    const bySlug = fetchAgentDetailWithAliases(client, active.urlKey, COMPANY_ID);
+
+    await expect(byId).resolves.toEqual(retired);
+    await expect(bySlug).resolves.toEqual(active);
+    expect(mockAgentsApi.get).toHaveBeenLastCalledWith(active.urlKey, COMPANY_ID);
   });
 
   it("recovers UUID lifecycle, UUID detail, and renamed-slug detail fetches when an in-flight old-slug lifecycle fetch rejects with 404", async () => {
