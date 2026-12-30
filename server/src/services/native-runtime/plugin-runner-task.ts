@@ -210,6 +210,7 @@ export function createPluginRunnerTaskOwner(input: {
   let relaunchProgress: "none" | "sent" | "refused" = "none";
   let activeOutbound: ReturnType<typeof connectRunnerPrpIngress> | null = null;
   let activeOutboundAuthority: DurablePrpControlPlane | null = null;
+  let activeOutboundCanRecord: (() => boolean) | null = null;
   let markActiveOutboundHandedOff: (() => void) | null = null;
   let preparedLaunchId: string | undefined;
   let lastPreparedHostInputsJson: string | null = null;
@@ -684,6 +685,7 @@ export function createPluginRunnerTaskOwner(input: {
     let activation: Promise<void> | null = null;
     let prefetchedEndpoint: Promise<RunnerIngressEndpoint> | null = null;
     let quiesceExitProbe: Promise<void> | null = null;
+    const canRecord = () => !released && !registrationReleased && !detached && generation === registrationGeneration;
     const canReuseLiveActiveOutbound = () =>
       launched &&
       !released &&
@@ -762,6 +764,7 @@ export function createPluginRunnerTaskOwner(input: {
           if (pendingEndpoint === null && canReuseLiveActiveOutbound()) {
             markActiveOutboundHandedOff?.();
             outbound = activeOutbound;
+            activeOutboundCanRecord = canRecord;
             markActiveOutboundHandedOff = () => {
               outboundHandedOff = true;
             };
@@ -830,7 +833,9 @@ export function createPluginRunnerTaskOwner(input: {
           const previousClose = activeOutbound ? activeOutbound.close() : null;
           let authenticatedOnce = false;
           let reconnectStatusCheckInFlight = false;
-          const canRecord = () => !released && !registrationReleased && !detached && generation === registrationGeneration;
+          activeOutboundCanRecord = canRecord;
+          const currentOutboundCanRecord = () =>
+            activeOutbound === outbound && activeOutboundCanRecord ? activeOutboundCanRecord() : canRecord();
           outbound = connectRunnerPrpIngress({
             authority,
             endpoint: ingress,
@@ -841,13 +846,14 @@ export function createPluginRunnerTaskOwner(input: {
                 return;
               }
               const isReconnectAttempt = state === "reconnecting" || (state === "connecting" && authenticatedOnce);
-              if (!isReconnectAttempt || reconnectStatusCheckInFlight || stoppedState || stopRequested || !canRecord()) return;
+              if (!isReconnectAttempt || reconnectStatusCheckInFlight || stoppedState || stopRequested || !currentOutboundCanRecord()) return;
               reconnectStatusCheckInFlight = true;
-              void probeStatusOnce(canRecord).finally(() => { reconnectStatusCheckInFlight = false; });
+              void probeStatusOnce(currentOutboundCanRecord).finally(() => { reconnectStatusCheckInFlight = false; });
             },
           });
           activeOutbound = outbound;
           activeOutboundAuthority = authority;
+          activeOutboundCanRecord = canRecord;
           markActiveOutboundHandedOff = () => {
             outboundHandedOff = true;
           };
@@ -908,6 +914,7 @@ export function createPluginRunnerTaskOwner(input: {
           if (activeOutbound === outbound) {
             activeOutbound = null;
             activeOutboundAuthority = null;
+            activeOutboundCanRecord = null;
             markActiveOutboundHandedOff = null;
           }
           await outbound?.close();

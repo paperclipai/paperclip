@@ -953,7 +953,7 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
       runnerProcessLauncher: localRunnerLauncher(binary),
       stateDirectory: root,
       prpIdentity: identity,
-      authorizeRunnerAdoption: async () => true,
+      authorizeRunnerAdoption: async () => undefined,
       controlPlaneRegistration: async (authority) => {
         if (attachPhase) throw registrationError;
         if (!registered.has(authority)) {
