@@ -3291,11 +3291,11 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       try {
         const channel = makeThread({
           channelId:
-            provider === "slack" ? "C-PARTIAL-FILES" : "333333333333332811",
+            provider === "slack" ? "C-PARTIAL-FILES" : "333333333333333333",
           id:
             provider === "slack"
               ? "slack:C-PARTIAL-FILES:4400.81"
-              : "discord:1457808928258658549:333333333333332811:555555555555552811",
+              : "discord:1457808928258658549:333333333333333333:555555555555552811",
           name: "partial-files-restart",
         });
         await deliverMessage({

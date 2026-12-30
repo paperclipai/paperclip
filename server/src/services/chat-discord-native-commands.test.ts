@@ -159,6 +159,47 @@ describe("Discord native command service authority parser", () => {
     });
   });
 
+  it("parses /paperclip connect in guild channels and DMs", () => {
+    const guildConnect = callback({
+      data: {
+        id: commandId,
+        type: 1,
+        name: "paperclip",
+        options: [{ type: 1, name: "connect" }],
+      },
+    });
+    guildConnect.event.command = "/paperclip connect";
+    expect(parseDiscordNativeCommand(guildConnect, scope)).toMatchObject({
+      command: "connect",
+      actorExternalId: userId,
+      sourceKind: "native_thread",
+      guildId: scope.guildId,
+    });
+
+    const dmConnect = callback({
+      channel: { id: parentId, type: 1 },
+      channel_id: parentId,
+      guild_id: "@me",
+      context: 1,
+      authorizing_integration_owners: { "0": "0" },
+      data: {
+        id: commandId,
+        type: 1,
+        name: "paperclip",
+        options: [{ type: 1, name: "connect" }],
+      },
+    });
+    dmConnect.event.command = "/paperclip connect";
+    dmConnect.event.channelId = `discord:@me:${parentId}`;
+    Object.assign(dmConnect.event.channel, { id: dmConnect.event.channelId });
+    expect(parseDiscordNativeCommand(dmConnect, scope)).toMatchObject({
+      command: "connect",
+      actorExternalId: userId,
+      sourceKind: "direct_message",
+      guildId: null,
+    });
+  });
+
   it.each([
     ["token-bearing raw", { token: "never-persist-this" }],
     ["foreign application", { application_id: "123456789012345679" }],

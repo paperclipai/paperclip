@@ -207,6 +207,7 @@ export function TaskChatRunnerHeader({
   reportedTasks,
   replyTo,
   fromTasks,
+  compactBottom = false,
   ...props
 }: RunnerHeaderProps & {
   statusContent?: ReactNode;
@@ -214,6 +215,7 @@ export function TaskChatRunnerHeader({
   reportedTasks?: readonly TaskChatLinkedTask[];
   replyTo?: TaskChatReplyTarget;
   fromTasks?: readonly TaskChatLinkedTask[];
+  compactBottom?: boolean;
 }) {
   const coordinator = useCoordinatorPresentation();
   const waitingToStart = useRunnerWaitingToStart(props);
@@ -248,7 +250,7 @@ export function TaskChatRunnerHeader({
   return (
     <>
       {replySlot}
-      <div className={cn("flex min-h-6 min-w-0 items-center gap-2 pb-1", !props.agentName && "px-1", waitingAction && "flex-wrap")} data-testid="task-chat-runner-identity-row">
+      <div className={cn("flex min-h-6 min-w-0 items-center gap-2", !compactBottom && "pb-1", !props.agentName && "px-1", waitingAction && "flex-wrap")} data-testid="task-chat-runner-identity-row">
         {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
         {(museOfferHeld ? null : statusContent) ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={providerPickupWait ? pickupStartedAtMs : props.startedAtMs}
           finishedAtMs={props.finishedAtMs} continuedAfterSteering={props.continuedAfterSteering}

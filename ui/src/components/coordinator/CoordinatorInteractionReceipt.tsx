@@ -1,4 +1,5 @@
-import { ArrowUpRight, Check, MessageSquare, X } from "lucide-react";
+import { ArrowUpRight, Check, ChevronRight, MessageSquare, X } from "lucide-react";
+import { useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
 import type { IssueThreadInteraction } from "@/lib/issue-thread-interactions";
 import { Link } from "@/lib/router";
 import { CoordinatorRelativeTime } from "./CoordinatorRelativeTime";
@@ -6,6 +7,7 @@ import { decisionReceiptHref } from "@/lib/decision-receipt-navigation";
 
 /** Compact notification; the original request and its full result stay in the task. */
 export function CoordinatorInteractionReceipt({ interaction }: { interaction: IssueThreadInteraction }) {
+  const peek = useTaskPanelPeek();
   const target = "target" in interaction.payload ? interaction.payload.target : null;
   const accepted = interaction.status === "accepted";
   const answered = interaction.status === "answered";
@@ -13,6 +15,8 @@ export function CoordinatorInteractionReceipt({ interaction }: { interaction: Is
   const Icon = answered ? MessageSquare : accepted ? Check : X;
   const answerAnchor = `comment-interaction-response:${interaction.id}`;
   const href = answered ? `#${answerAnchor}` : decisionReceiptHref({ issueHref: `/issues/${interaction.issueId}`, interactionId: interaction.id, target });
+  const opensInSidePanel = !answered && Boolean(peek?.opensOnClick && !peek.currentTaskRefs.includes(interaction.issueId));
+  const OpenIcon = opensInSidePanel ? ChevronRight : ArrowUpRight;
   return <Link to={href} disableIssueQuicklook onClick={answered ? (event) => {
     const answer = document.getElementById(answerAnchor);
     if (answer) {
@@ -26,6 +30,6 @@ export function CoordinatorInteractionReceipt({ interaction }: { interaction: Is
       <span className="block truncate text-xs text-muted-foreground">{interaction.title ?? target?.label ?? "View decision in task"}</span>
     </span>
     {interaction.resolvedAt ? <CoordinatorRelativeTime value={interaction.resolvedAt} className="shrink-0 text-xs text-muted-foreground" /> : null}
-    <ArrowUpRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+    <OpenIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
   </Link>;
 }

@@ -12,6 +12,21 @@ export const TaskChatScrollNavigation = createContext<{
 } | null>(null);
 export const TaskChatScrollReady = createContext(true);
 
+/**
+ * Find an element by ID within a specific root container. Falls back to a scoped
+ * search when another pane (such as a coordinator chat beside a right-hand task
+ * drawer) renders an element with the same ID earlier in DOM order.
+ */
+export function findElementByIdWithin(root: Element | null, id: string): HTMLElement | null {
+  if (!root || !id) return null;
+  const direct = document.getElementById(id);
+  if (direct && root.contains(direct)) return direct;
+  for (const candidate of root.querySelectorAll<HTMLElement>("[id]")) {
+    if (candidate.id === id) return candidate;
+  }
+  return null;
+}
+
 /** Decision links name the conversation anchor separately from the artifact. */
 export function taskChatHashAnchor(hash: string): string | null {
   const documentTarget = parseDocumentAnnotationHash(hash);
@@ -92,8 +107,8 @@ export function useTaskChatScrollNavigation() {
       }
       if (navigation.hash) {
         const id = taskChatHashAnchor(navigation.hash);
-        const target = id ? document.getElementById(id) : null;
-        if (target && root.contains(target)) return scrollTop + target.getBoundingClientRect().top - viewportTop;
+        const target = id ? findElementByIdWithin(root, id) : null;
+        if (target) return scrollTop + target.getBoundingClientRect().top - viewportTop;
       }
       return startAtTitle ? 0 : null;
     },
