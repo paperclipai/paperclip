@@ -263,7 +263,8 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
   }, 150_000);
 
   it.each(["workspace_selection", "run_output"])("stays stopped when a person stops it while it prepares (%s)", async (phase) => {
-    const f = await interruptedRetry(`SAME-RUN-RETRY-STOP-${phase.replace("_", "-").toUpperCase()}`);
+    // Vitest retries share the suite database, including the first attempt’s issue.
+    const f = await interruptedRetry(`SAME-RUN-RETRY-STOP-${phase.replace("_", "-").toUpperCase()}-${randomUUID()}`);
     const workspace = await leasedWorkspace(f);
     if (phase === "workspace_selection") await workspace.prepare();
     const opened: string[] = [];
@@ -277,11 +278,13 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
         if (phase === "run_output") await workspace.prepare();
         stop = heartbeat.cancelRun(f.runId, "Cancelled by a user", { cancellationRequestId: randomUUID(),
           cancellationRequestedByUserId: f.userId, resultJson: { cancelledByActorType: "user", cancelledByUserId: f.userId } });
-        await vi.waitFor(async () => expect((await readOutcome(f)).run.resultJson?.executionCancellation)
-          .toMatchObject({ state: expect.any(String) }), { timeout: 15_000, interval: 20 });
+        // A requested Stop is not yet a stopped run. Keep preparation paused until
+        // Stop commits, before the synthetic retry can fail binding validation.
+        await stop;
       } };
       await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
       await heartbeat.drainActiveRunExecutions();
+      expect(stop).not.toBeNull();
       await stop;
       await recover(f, heartbeat, workspace.environmentRuntime, 4);
       const stopped = await readOutcome(f);
