@@ -7,6 +7,7 @@ import { resolveAggregatorApp, type AppCatalogAggregator } from "@paperclipai/sh
 import { AggregatorDiscoveryUnavailableError, discoverArcadeApps, discoverExecutorApps, type DiscoveredApp } from "../../aggregator-app-discovery.js";
 import { COMPOSIO_APP_TOOLKITS, findComposioCatalogApp } from "@paperclipai/shared/aggregator-app-catalog";
 import { COMPOSIO_SIGN_IN_LINK_MISSING, type ComposioAppAccount, type ComposioAppAccountInput, type ComposioAppSetupInput, type ComposioAppSetupResult, type ComposioAppSnapshot, type ComposioAppsResponse } from "@paperclipai/shared";
+import { isAggregatorGoogleToolkit } from "@paperclipai/shared";
 import { composioAddAccountLink, composioAppAccounts, composioAppSetupResult } from "../../composio-app-setup.js";
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
@@ -102,13 +103,17 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
     sync: typeof toolConnectionAppSyncs.$inferSelect | null | undefined,
   ): ComposioAppsResponse {
     const interrupted = sync?.status === "syncing" && sync.updatedAt.getTime() < Date.now() - composioSyncLeaseMs;
-    return { apps, sync: {
-      status: interrupted || sync?.status === "unsupported" ? "error" : sync?.status ?? "idle", coverage: "supported_catalog",
-      checked: sync?.checked ?? 0, total: sync?.total ?? 0, failed: sync?.failed ?? 0,
-      lastCompletedAt: sync?.lastCompletedAt?.toISOString() ?? null,
-      error: interrupted ? "App checks were interrupted. Refresh to try again."
-        : (sync?.status === "error" || sync?.status === "unsupported") ? "Couldn’t finish checking Composio apps. Refresh to try again." : null,
-    } };
+    return {
+      // Remediation G-1: legacy Composio observations never offer Google apps.
+      apps: apps.filter(snapshot => !isAggregatorGoogleToolkit(snapshot.toolkit)),
+      sync: {
+        status: interrupted || sync?.status === "unsupported" ? "error" : sync?.status ?? "idle", coverage: "supported_catalog",
+        checked: sync?.checked ?? 0, total: sync?.total ?? 0, failed: sync?.failed ?? 0,
+        lastCompletedAt: sync?.lastCompletedAt?.toISOString() ?? null,
+        error: interrupted ? "App checks were interrupted. Refresh to try again."
+          : (sync?.status === "error" || sync?.status === "unsupported") ? "Couldn’t finish checking Composio apps. Refresh to try again." : null,
+      },
+    };
   }
 
   function isSyncLeaseActiveOrFresh(
@@ -305,8 +310,10 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
     }
     const { credentialKey } = loaded;
     const existing = loaded.response.apps;
-    const catalog = options.composioAppToolkits ?? COMPOSIO_APP_TOOLKITS;
-    const toolkits = [...new Set([...existing.filter(app => app.accounts.length > 0).map(app => app.toolkit), ...catalog])];
+    // Remediation G-1: Google toolkits are neither offered nor synced through
+    // an aggregator, including accounts observed before the block.
+    const catalog = (options.composioAppToolkits ?? COMPOSIO_APP_TOOLKITS).filter(toolkit => !isAggregatorGoogleToolkit(toolkit));
+    const toolkits = [...new Set([...existing.filter(app => app.accounts.length > 0 && !isAggregatorGoogleToolkit(app.toolkit)).map(app => app.toolkit), ...catalog])];
     const leaseId = randomUUID();
     const startedAt = new Date();
     const [lease] = await db.insert(toolConnectionAppSyncs).values({ companyId: connection.companyId, connectionId,
@@ -478,7 +485,7 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
     discovery: AggregatorAppsResponse["discovery"],
     result: ComposioAppsResponse,
   ): AggregatorAppsResponse {
-    return { provider, discovery, apps: result.apps.map(snapshot => {
+    return { provider, discovery, apps: result.apps.filter(snapshot => !isAggregatorGoogleToolkit(snapshot.toolkit)).map(snapshot => {
       const app = resolveAggregatorApp(provider, snapshot.toolkit, snapshot.accounts[0]?.appName);
       return { ...snapshot, provider, freshness: discovery.availability !== "available" || snapshot.errorAt || result.sync.status === "error" || connection.status !== "active" || !connection.enabled || Date.now() - new Date(snapshot.checkedAt).getTime() > composioSyncTtlMs ? "stale" as const : "fresh" as const, appSlug: app.slug.startsWith(`${provider}:`) ? `${provider}:${connection.id}:${snapshot.toolkit}` : snapshot.accounts[0]?.appSlug ?? app.slug, appName: snapshot.accounts[0]?.appName ?? app.name };
     }), sync: { ...result.sync, coverage: provider === "composio" ? "supported_catalog" : provider === "arcade" ? "gateway_tools" : "visible_accounts",
@@ -581,7 +588,10 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
     if (lease) {
       const job = (async () => {
         try {
-          const apps = await discoverAggregatorInventory(connection, actor);
+          const apps = (await discoverAggregatorInventory(connection, actor))
+            // Remediation G-1: Google toolkit accounts never join the snapshot
+            // inventory or its linked-app telemetry.
+            .filter(app => !isAggregatorGoogleToolkit(app.toolkit));
           let linked: string[] = [];
           await db.transaction(async tx => {
             const [current] = await tx.select().from(toolConnections).where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, connection.companyId))).for("update");
@@ -645,7 +655,8 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
   return {
     syncAggregatorApps, configureArcadeDiscovery,
     async setupComposioApp(connectionId: string, toolkit: string, input: ComposioAppSetupInput, actor: ActorInfo): Promise<ComposioAppSetupResult> {
-      if (!findComposioCatalogApp(toolkit)) throw notFound("This Composio app is not in the catalog");
+      // Remediation G-1: Google toolkits are refused before the gateway opens.
+      if (!findComposioCatalogApp(toolkit) || isAggregatorGoogleToolkit(toolkit)) throw notFound("This Composio app is not in the catalog");
       const companyId = input.action === "start" ? (await getConnectionRow(connectionId)).companyId : null;
       const requested = (outcome: "succeeded" | "failed" | "needs_auth") => {
         if (companyId) emitAggregatorAppsRequested(companyId, { provider: "composio", toolkits: [toolkit], origin: "user", outcome });
@@ -695,7 +706,7 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
       const connection = await getConnectionRow(connectionId);
       if (aggregatorProvider(connection) === "composio" && requested.length) {
         const { manage } = await openComposioGateway(connectionId, actor);
-        if (requested.some(toolkit => !findComposioCatalogApp(toolkit))) throw notFound("This Composio app is not in the catalog");
+        if (requested.some(toolkit => !findComposioCatalogApp(toolkit) || isAggregatorGoogleToolkit(toolkit))) throw notFound("This Composio app is not in the catalog");
         await manage(requested.map(name => ({ name, action: "list" })));
         return aggregatorAppsResponse(connection, actor, { alreadyAuthorized: true });
       }
@@ -720,7 +731,8 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
     },
     async refreshComposioApps(connectionId: string, requested: string[], actor: ActorInfo) {
       await actor.managementContext?.reauthorize();
-      if (requested.some(toolkit => !findComposioCatalogApp(toolkit))) throw notFound("This Composio app is not in the catalog");
+      // Remediation G-1: the legacy direct flow refuses Google toolkits too.
+      if (requested.some(toolkit => !findComposioCatalogApp(toolkit) || isAggregatorGoogleToolkit(toolkit))) throw notFound("This Composio app is not in the catalog");
       const { connection, manage } = await openComposioGateway(connectionId, actor);
       const existing = await cachedComposioApps(connection, actor);
       // Migrate observations from the original direct setup flow on the first visit.
@@ -728,8 +740,8 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
         eq(toolAccessAuditEvents.companyId, connection.companyId), eq(toolAccessAuditEvents.connectionId, connectionId),
         eq(toolAccessAuditEvents.actorId, actor.actorId!), eq(toolAccessAuditEvents.action, "tool_connection.upstream_app_setup"),
       )).orderBy(desc(toolAccessAuditEvents.createdAt)).limit(128);
-      const known = [...existing.filter(app => app.accounts.length > 0).map(app => app.toolkit),
-        ...history.map(row => row.details.toolkit).filter((toolkit): toolkit is string => typeof toolkit === "string" && Boolean(findComposioCatalogApp(toolkit)))];
+      const known = [...existing.filter(app => app.accounts.length > 0 && !isAggregatorGoogleToolkit(app.toolkit)).map(app => app.toolkit),
+        ...history.map(row => row.details.toolkit).filter((toolkit): toolkit is string => typeof toolkit === "string" && Boolean(findComposioCatalogApp(toolkit)) && !isAggregatorGoogleToolkit(toolkit))];
       const toolkits = [...new Set([...requested, ...known])];
       for (let start = 0; start < toolkits.length; start += 32) {
         await manage(toolkits.slice(start, start + 32).map(name => ({ name, action: "list" })));
@@ -737,7 +749,8 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
       return composioAppsResponse(connection, actor);
     },
     async manageComposioAppAccount(connectionId: string, toolkit: string, input: ComposioAppAccountInput, actor: ActorInfo) {
-      if (!findComposioCatalogApp(toolkit)) throw notFound("This Composio app is not in the catalog");
+      // Remediation G-1: Google toolkits are refused before the gateway opens.
+      if (!findComposioCatalogApp(toolkit) || isAggregatorGoogleToolkit(toolkit)) throw notFound("This Composio app is not in the catalog");
       const { connection, manage } = await openComposioGateway(connectionId, actor);
       if (input.action !== "add") {
         const before = composioAppAccounts(await manage([{ name: toolkit, action: "list" }]), toolkit);

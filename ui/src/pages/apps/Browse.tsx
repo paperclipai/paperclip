@@ -110,6 +110,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AGGREGATOR_APP_CATALOG, aggregatorAppIdentity, findComposioCatalogApp, type AggregatorAppCatalogEntry, type AppCatalogAggregator } from "@paperclipai/shared/aggregator-app-catalog";
+import { isAggregatorGoogleToolkit } from "@paperclipai/shared/aggregator-google-block";
 import { AggregatorConnectDialog, aggregatorAppConnectHref } from "./AggregatorConnectDialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
@@ -679,9 +680,13 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       upstreamAppsBySlug.set(snapshot.appSlug, [...(upstreamAppsBySlug.get(snapshot.appSlug) ?? []), snapshot]);
     }
     // Custom Executor integrations join discovery only after an observed account exists.
-    const managedCatalog: AggregatorAppCatalogEntry[] = AGGREGATOR_APP_CATALOG.map(app => ({ ...app, routes: [...app.routes] }));
+    // Remediation G-1: Google apps are native-only, so they neither form rows
+    // nor aggregator identities in the Browse catalog.
+    const managedCatalog: AggregatorAppCatalogEntry[] = AGGREGATOR_APP_CATALOG
+      .filter(app => ![app.name, app.slug, ...app.aliases].some(alias => isAggregatorGoogleToolkit(alias)))
+      .map(app => ({ ...app, routes: [...app.routes] }));
     for (const snapshot of upstreamApps) {
-      if (!snapshot.accounts.length) continue;
+      if (!snapshot.accounts.length || isAggregatorGoogleToolkit(snapshot.toolkit)) continue;
       let app = managedCatalog.find(app => app.slug === snapshot.appSlug);
       const route = { provider: snapshot.provider, toolkit: snapshot.toolkit, logoUrl: "", docsUrl: "" };
       if (!app) { app = { slug: snapshot.appSlug, name: snapshot.appName, aliases: [snapshot.toolkit], routes: [] }; managedCatalog.push(app); }

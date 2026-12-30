@@ -528,7 +528,7 @@ export function InstanceExperimentalSettings() {
         <ExperimentalToggleCard
           title="Google Workspace connector (Paperclip)"
           description="Show the built-in Google Workspace connector for Gmail, Drive, and Calendar while Google verification is pending."
-          footnote="Off by default. While off, Google apps are offered through Composio and Arcade instead, and the built-in connector cannot be set up or run."
+          footnote="Off by default. While off, the built-in connector cannot be set up or run."
           checked={experimentalQuery.data?.enableGoogleWorkspaceConnector === true}
           onCheckedChange={(checked) => toggleMutation.mutate({ enableGoogleWorkspaceConnector: checked })}
           disabled={toggleMutation.isPending}

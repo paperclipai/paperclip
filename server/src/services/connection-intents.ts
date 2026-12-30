@@ -60,7 +60,7 @@ import {
   isConnectorFeatureEnabled,
   getAppDefinitionForApplicationKey,
   AGGREGATOR_PRIORITY, AGGREGATOR_NAMES, AGGREGATOR_CATALOG_SOURCES,
-  findAggregatorService, searchAggregatorServices, prepareConnectionSearch, scoreConnectionSearch, explicitAggregatorQuery, normalizeConnectionQuery, parseAggregatorRoute, aggregatorProviderQuestion, aggregatorProviderQuestionSet,
+  findAggregatorService, searchAggregatorServices, prepareConnectionSearch, scoreConnectionSearch, explicitAggregatorQuery, normalizeConnectionQuery, parseAggregatorRoute, aggregatorProviderQuestion, aggregatorProviderQuestionSet, isAggregatorGoogleToolkit,
   aggregatorContinuationInstruction, isRemoteMcpConnectorId, askUserQuestionsPayloadSchema, askUserQuestionsResultSchema,
   CONNECTABLE_APP_DEFINITIONS,
   connectionIntentPayloadSchema,
@@ -1207,6 +1207,9 @@ function createConnectionIntentService(db: Db) {
     }
     async function aggregatorAlternatives(targetService: string, targetName: string, publicService?: AggregatorServiceDefinition) {
       const alternatives: ConnectionSearchResultItem[] = [];
+      // Remediation G-1: Google apps are native-only. An aggregator never
+      // offers them, not even from a stale indexed catalog entry.
+      if (isAggregatorGoogleToolkit(targetService)) return alternatives;
       if (/^[a-z0-9][a-z0-9-]{0,79}$/.test(targetService)) {
         for (const provider of AGGREGATOR_PRIORITY) {
           // Broad execute/search descriptions are not evidence of app support. Only a

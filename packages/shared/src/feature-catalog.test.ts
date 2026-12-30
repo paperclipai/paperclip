@@ -191,3 +191,14 @@ describe("renderFeatureCatalogArtifact", () => {
     expect(parsed).toEqual(buildFeatureCatalogArtifact("2026.720.0"));
   });
 });
+
+describe("Google Workspace connector fallback text (G-1)", () => {
+  it("no longer offers Google apps through Composio and Arcade when the connector is off", () => {
+    const entry = INSTANCE_FEATURE_CATALOG.enableGoogleWorkspaceConnector;
+    expect(entry.title).toBe("Google Workspace connector (Paperclip)");
+    expect(entry.description).toContain("Google Workspace connector");
+    // The removed fallback sentence named both aggregators; nothing may.
+    expect(entry.description).not.toMatch(/composio|arcade/i);
+    expect(entry.description).not.toMatch(/off, google apps are offered/i);
+  });
+});

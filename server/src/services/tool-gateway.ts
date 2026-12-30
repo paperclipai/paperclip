@@ -325,6 +325,10 @@ import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
 import { unresolvedRecoveryToolInvocation } from "./recovery-effect-receipts.js";
 import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
 import {
+  isAggregatorGoogleCatalogTool, isAggregatorGoogleToolName, isRemoteMcpConnectorId,
+  GOOGLE_AGGREGATOR_TOOLKIT_BLOCKED_MESSAGE, GOOGLE_AGGREGATOR_TOOLKIT_BLOCKED_REASON_CODE,
+} from "@paperclipai/shared";
+import {
   isPaperclipCloudConnectorStrategy,
   PaperclipCloudConnectorError,
   type PaperclipCloudConnector,
@@ -4691,7 +4695,14 @@ export function createToolGatewayService(
         let connectedTools = catalogResult.tools
           .filter(tool => !wanted || (tool.catalogEntryId && wanted.has(tool.catalogEntryId)))
           .filter(isModelVisibleTool)
-          .filter(tool => !guestBotConnection || !tool.connectionId || (tool.connectionId === guestBotConnection && tool.providerType === "paperclip_github_chat"));
+          .filter(tool => !guestBotConnection || !tool.connectionId || (tool.connectionId === guestBotConnection && tool.providerType === "paperclip_github_chat"))
+          // Remediation G-1: an aggregator connection never lists Google
+          // toolkit tools; the call path refuses them with a structured error.
+          .filter(tool => !(tool.connectionId && isAggregatorGoogleCatalogTool(
+            catalogResult.connectionsById.get(tool.connectionId),
+            tool.upstreamToolName,
+            tool.applicationId ? catalogResult.applicationsById.get(tool.applicationId) : null,
+          )));
         const connectionIds = [...new Set(connectedTools.flatMap((tool) => tool.connectionId ? [tool.connectionId] : []))];
         if (connectionIds.length) {
           const connectionIdSet = new Set(connectionIds);
@@ -7623,6 +7634,25 @@ export function createToolGatewayService(
           connectionId: connection.id,
         },
       );
+    }
+    // Remediation G-1: a Google toolkit tool reached through an aggregator
+    // connection (stale catalog entry, pinned assignment, or direct name) is
+    // refused before dispatch, with a structured error and an audit record.
+    const aggregatorSource = connected?.sourceTemplateKey ?? null;
+    if (isRemoteMcpConnectorId(aggregatorSource) && isAggregatorGoogleToolName(entry.toolName)) {
+      await writeAudit({
+        session, companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId,
+        action: "tool_gateway.call_denied",
+        details: {
+          tool: tool.name, upstreamToolName: entry.toolName, connectionId: connection.id,
+          aggregator: aggregatorSource, reasonCode: GOOGLE_AGGREGATOR_TOOLKIT_BLOCKED_REASON_CODE,
+        },
+      });
+      throw new ToolGatewayHttpError(403, GOOGLE_AGGREGATOR_TOOLKIT_BLOCKED_MESSAGE, GOOGLE_AGGREGATOR_TOOLKIT_BLOCKED_REASON_CODE, {
+        connectionId: connection.id,
+        aggregator: aggregatorSource,
+        upstreamToolName: entry.toolName,
+      });
     }
     if (isRailwayEndpoint(connection.config.url) && isRailwayToolBlocked(entry.toolName)) {
       throw new ToolGatewayHttpError(403, "This Railway action cannot bind its effects to an approved target. Use redeploy, restart, or rollback for an existing deployment.", "railway_action_blocked");

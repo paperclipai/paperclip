@@ -10,6 +10,7 @@ import {
 import composioCatalog from "./composio-search-catalog.json" with { type: "json" };
 import arcadeCatalog from "./arcade-app-catalog.json" with { type: "json" };
 import { aggregatorAppIdentity } from "./aggregator-app-catalog.js";
+import { isAggregatorGoogleToolkitIdentity } from "./aggregator-google-block.js";
 import { prepareConnectionSearch, scoreConnectionSearch } from "./connection-search.js";
 
 export const AGGREGATOR_PRIORITY = [
@@ -197,18 +198,18 @@ export interface AggregatorServiceDefinition {
 
 // Keep the other providers' reviewed support claims, and cover the complete
 // public Composio catalog instead of maintaining a tiny app-name allowlist.
-export const AGGREGATOR_SUPPORT_INDEX: AggregatorServiceDefinition[] = REVIEWED_AGGREGATOR_SUPPORT.map(entry => ({ ...entry }));
+const supportIndexEntries: AggregatorServiceDefinition[] = REVIEWED_AGGREGATOR_SUPPORT.map(entry => ({ ...entry }));
 for (const [toolkit, name] of composioCatalog.toolkits as Array<[string, string]>) {
   const slug = toolkit.replaceAll("_", "-").replace(/^-+/, "");
   const evidenceUrl = `https://docs.composio.dev/toolkits/${toolkit}`;
-  const existing = AGGREGATOR_SUPPORT_INDEX.find(entry => entry.slug === slug
+  const existing = supportIndexEntries.find(entry => entry.slug === slug
     || (toolkit.endsWith("_mcp") && entry.slug === slug.slice(0, -4)));
   if (existing) {
     existing.aliases = [...new Set([...existing.aliases, toolkit, name])];
     existing.providers = { ...existing.providers, composio: composioCatalog.verifiedAt };
     existing.evidenceUrls ??= { composio: evidenceUrl };
   } else {
-    AGGREGATOR_SUPPORT_INDEX.push({ slug, name,
+    supportIndexEntries.push({ slug, name,
       aliases: [toolkit, name.replace(/ MCP$/i, "")],
       providers: { composio: composioCatalog.verifiedAt },
       evidenceUrls: { composio: evidenceUrl },
@@ -227,17 +228,25 @@ function supportIdentity(entry: AggregatorServiceDefinition) {
 }
 for (const app of arcadeCatalog.apps) {
   const appIdentity = aggregatorAppIdentity(app.name);
-  const existing = AGGREGATOR_SUPPORT_INDEX.find((entry) =>
+  const existing = supportIndexEntries.find((entry) =>
     entry.slug === app.slug || supportIdentity(entry) === appIdentity);
   if (existing) {
     existing.aliases = [...new Set([...existing.aliases, app.slug, ...app.aliases])];
     existing.providers = { ...existing.providers, arcade: arcadeCatalog.verifiedAt };
     existing.evidenceUrls = { ...existing.evidenceUrls, arcade: app.docsUrl };
   } else {
-    AGGREGATOR_SUPPORT_INDEX.push({ slug: app.slug, name: app.name, aliases: app.aliases,
+    supportIndexEntries.push({ slug: app.slug, name: app.name, aliases: app.aliases,
       providers: { arcade: arcadeCatalog.verifiedAt }, evidenceUrls: { arcade: app.docsUrl } });
   }
 }
+
+// Remediation G-1: Google apps are served by the native Google Workspace
+// connector, never offered through an aggregator. Default-deny on the Google
+// identity, so every catalog-derived Google row (and the reviewed Gmail entry)
+// leaves the routing index before any search or lookup can serve it.
+export const AGGREGATOR_SUPPORT_INDEX: AggregatorServiceDefinition[] = supportIndexEntries.filter(entry =>
+  !isAggregatorGoogleToolkitIdentity(aggregatorAppIdentity(entry.slug)) &&
+  !isAggregatorGoogleToolkitIdentity(aggregatorAppIdentity(entry.name)));
 
 export function searchAggregatorServices(query: string | ReturnType<typeof prepareConnectionSearch>) {
   const prepared = typeof query === "string" ? prepareConnectionSearch(query) : query;

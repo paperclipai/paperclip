@@ -245,6 +245,21 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     expect(serialized).not.toContain(claims.sub);
   });
 
+  it("never offers Google apps through aggregator alternatives (G-1)", async () => {
+    const service = connectionIntentService(db);
+    for (const query of ["gmail", "google sheets", "google calendar", "google tasks", "google drive", "youtube"]) {
+      const result = await service.search(claims, query);
+      for (const item of result.results) {
+        expect(item.source, `${query}: ${item.service}`).not.toBe("aggregator");
+        expect(item.service.startsWith("via:"), `${query}: ${item.service}`).toBe(false);
+      }
+    }
+    // Control: a non-Google service with no native catalog app still receives
+    // aggregator alternatives.
+    const control = await service.search(claims, "gong");
+    expect(control.results.some(item => item.service === "via:composio:gong" && item.aggregator)).toBe(true);
+  });
+
   it("tells the agent to configure a single match only when the person asked to set it up", async () => {
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     const issueId = String(run!.contextSnapshot?.issueId);

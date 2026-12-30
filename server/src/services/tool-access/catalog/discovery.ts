@@ -23,6 +23,7 @@ import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrants, toolConnections } from "@paperclipai/db";
 import { GOOGLE_WORKSPACE_CONNECTOR_PROFILES, getConnectableAppDefinition } from "@paperclipai/shared";
+import { connectionSourceSlug, isRemoteMcpConnectorId, isAggregatorGoogleToolName } from "@paperclipai/shared";
 import { badRequest, HttpError, unprocessable } from "../../../errors.js";
 import { isSlackMcpAccessDisabledResponse } from "../../slack-mcp-error.js";
 import {
@@ -520,6 +521,9 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     }
     const descriptors: McpToolDescriptor[] = [];
     const seenCursors = new Set<string>();
+    // Remediation G-1: an aggregator connection never publishes Google toolkit
+    // tools, so a refresh cannot persist them into the catalog.
+    const aggregatorConnection = isRemoteMcpConnectorId(connectionSourceSlug(connection));
     // Each page carries its own freshness hint; the list is fresh while all are.
     let cacheHint: { ttlMs: number; scope: "public" | "private" } | null = null;
     for (let page = 0; ; page += 1) {
@@ -534,6 +538,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
         : null;
       descriptors.push(...result.tools.map((tool) => normalizeToolDescriptor(tool)).filter((tool): tool is McpToolDescriptor => {
         if (!tool) return false;
+        if (aggregatorConnection && isAggregatorGoogleToolName(tool.name)) return false;
         // Header-mirrored parameters must be well formed; a bad tool is dropped
         // so it cannot block the rest of the catalog.
         const headerParameters = mcpToolHeaderParameters(tool.inputSchema);

@@ -5,9 +5,11 @@ import {
   explicitAggregatorQuery,
   findAggregatorService,
   parseAggregatorRoute,
+  searchAggregatorServices,
   aggregatorProviderQuestion,
   aggregatorContinuationInstruction,
 } from "./connection-routing.js";
+import { isAggregatorGoogleToolkit } from "./aggregator-google-block.js";
 import type { ConnectionSearchResultItem } from "./types/connection-intent.js";
 
 describe("aggregator routing contract", () => {
@@ -98,4 +100,27 @@ it("keeps dates per app/provider claim and parses only an unambiguous explicit p
     serviceQuery: "Jira",
   });
   expect(explicitAggregatorQuery("Jira via Arcade, not Arcade")).toBeNull();
+});
+
+it("does not offer Google apps through aggregator routing (G-1)", () => {
+  // Every reviewed and catalog-derived Google row leaves the index.
+  for (const app of AGGREGATOR_SUPPORT_INDEX) {
+    expect(isAggregatorGoogleToolkit(app.slug)).toBe(false);
+    expect(isAggregatorGoogleToolkit(app.name)).toBe(false);
+    for (const alias of app.aliases) expect(isAggregatorGoogleToolkit(alias)).toBe(false);
+  }
+  expect(findAggregatorService("gmail")).toBeUndefined();
+  expect(findAggregatorService("Google Mail")).toBeUndefined();
+  expect(findAggregatorService("Google Calendar")).toBeUndefined();
+  expect(findAggregatorService("google-sheets")).toBeUndefined();
+  expect(findAggregatorService("Google Tasks")).toBeUndefined();
+  expect(findAggregatorService("YouTube")).toBeUndefined();
+  for (const match of searchAggregatorServices("gmail")) {
+    expect(isAggregatorGoogleToolkit(match.service.slug)).toBe(false);
+  }
+  // Non-Google rows survive the filter.
+  expect(findAggregatorService("github")?.slug).toBe("github");
+  expect(findAggregatorService("Slack")?.slug).toBe("slack");
+  expect(findAggregatorService("HubSpot")?.slug).toBe("hubspot");
+  expect(findAggregatorService("Notion")?.slug).toBe("notion");
 });
