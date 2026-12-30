@@ -1,4 +1,5 @@
 import { mapWithConcurrency } from "../lib/map-with-concurrency.js";
+import { inUuidArray } from "../database-id-filter.js";
 import type { LocalSkillSource } from "./local-skill-work.js";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -7308,7 +7309,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         .from(companySkillTestRuns)
         .where(and(
           eq(companySkillTestRuns.companyId, companyId),
-          inArray(companySkillTestRuns.skillId, ids),
+          inUuidArray(companySkillTestRuns.skillId, ids),
           inArray(companySkillTestRuns.status, ["queued", "running"]),
           isNull(companySkillTestRuns.deletedAt),
           isNull(companySkillTestRuns.supersededAt),

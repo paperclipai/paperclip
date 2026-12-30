@@ -821,18 +821,23 @@ describeEmbeddedPostgres("companySkillService skill test runs", () => {
     });
 
     let deleteSettled = false;
-    let createPromise!: ReturnType<typeof svc.createTestRun>;
-    let deleteResult!: Promise<{ ok: true } | { ok: false; error: unknown }>;
+    let createResult:
+      | Promise<{ ok: true; value: Awaited<ReturnType<typeof svc.createTestRun>> } | { ok: false; error: unknown }>
+      | undefined;
+    let deleteResult: Promise<{ ok: true } | { ok: false; error: unknown }> | undefined;
 
     try {
       await priorRunLocked;
 
-      createPromise = svc.createTestRun(
+      createResult = svc.createTestRun(
         companyId,
         skill.id,
         { content: "active skill test", agentId },
         { type: "user", userId: "local-board" },
         runDeps(companyId),
+      ).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
       );
 
       await vi.waitFor(async () => {
@@ -872,12 +877,15 @@ describeEmbeddedPostgres("companySkillService skill test runs", () => {
       expect(deleteSettled).toBe(false);
     } finally {
       releasePriorRun();
-      await holdPriorRunTx;
+      await Promise.allSettled([holdPriorRunTx, createResult, deleteResult]);
     }
 
-    const startedRun = await createPromise;
-    expect(startedRun.status).toBe("queued");
-    const deletion = await deleteResult;
+    const created = await createResult!;
+    expect(created.ok).toBe(true);
+    if (created.ok) {
+      expect(created.value.status).toBe("queued");
+    }
+    const deletion = await deleteResult!;
     expect(deletion.ok).toBe(false);
     if (!deletion.ok) {
       expect(deletion.error).toMatchObject({
