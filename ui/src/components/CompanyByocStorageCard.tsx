@@ -1,0 +1,521 @@
+import { useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type {
+  CompanyStorageAzureAuthMode,
+  CompanyStorageBackendProbeResult,
+  CompanyStorageBackendSummary,
+  CompanyStorageProvider,
+  UpsertCompanyStorageBackendInput,
+} from "@paperclipai/shared";
+import { experimentalSettingsQueryOptions } from "@/api/companies-query";
+import { describeError } from "@/api/errors";
+import { storageBackendsApi } from "@/api/storage-backends";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Field, ToggleField } from "./agent-config-primitives";
+
+function isS3Config(
+  backend: CompanyStorageBackendSummary | null,
+): backend is CompanyStorageBackendSummary & {
+  config: {
+    bucket: string;
+    region: string;
+    endpoint: string | null;
+    forcePathStyle: boolean;
+    keyPrefix: string;
+  };
+} {
+  return backend?.provider === "s3" && "bucket" in backend.config;
+}
+
+function isAzureConfig(
+  backend: CompanyStorageBackendSummary | null,
+): backend is CompanyStorageBackendSummary & {
+  config: {
+    authMode: CompanyStorageAzureAuthMode;
+    containerUrl: string;
+    accountName: string;
+    containerName: string;
+    tenantId: string | null;
+    clientId: string | null;
+    keyPrefix: string;
+  };
+} {
+  return backend?.provider === "azure_blob" && "containerUrl" in backend.config;
+}
+
+export function CompanyByocStorageCard({ companyId }: { companyId: string }) {
+  const queryClient = useQueryClient();
+  const experimentalQuery = useQuery(experimentalSettingsQueryOptions);
+  const byocStorageEnabled = experimentalQuery.data?.enableByocStorage === true;
+
+  const statusQuery = useQuery({
+    queryKey: ["company-storage-backend", companyId],
+    queryFn: ({ signal }) => storageBackendsApi.getStatus(companyId, { signal }),
+    enabled: Boolean(companyId) && byocStorageEnabled,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+
+  const [provider, setProvider] = useState<CompanyStorageProvider>("s3");
+  const [fallbackReadDefault, setFallbackReadDefault] = useState(true);
+  // S3 fields
+  const [s3Bucket, setS3Bucket] = useState("");
+  const [s3Region, setS3Region] = useState("us-east-1");
+  const [s3Endpoint, setS3Endpoint] = useState("");
+  const [s3KeyPrefix, setS3KeyPrefix] = useState("");
+  const [s3ForcePathStyle, setS3ForcePathStyle] = useState(false);
+  const [s3AccessKeyId, setS3AccessKeyId] = useState("");
+  const [s3SecretAccessKey, setS3SecretAccessKey] = useState("");
+  const [s3SessionToken, setS3SessionToken] = useState("");
+  // Azure Blob fields
+  const [azureAuthMode, setAzureAuthMode] =
+    useState<CompanyStorageAzureAuthMode>("shared_key");
+  const [azureContainerUrl, setAzureContainerUrl] = useState("");
+  const [azureTenantId, setAzureTenantId] = useState("");
+  const [azureClientId, setAzureClientId] = useState("");
+  const [azureKeyPrefix, setAzureKeyPrefix] = useState("");
+  const [azureAccountKey, setAzureAccountKey] = useState("");
+  const [azureClientSecret, setAzureClientSecret] = useState("");
+
+  const savedBackend = statusQuery.data?.backend ?? null;
+
+  useEffect(() => {
+    if (!savedBackend) return;
+    setProvider(savedBackend.provider);
+    setFallbackReadDefault(savedBackend.fallbackReadDefault);
+    if (isS3Config(savedBackend)) {
+      setS3Bucket(savedBackend.config.bucket);
+      setS3Region(savedBackend.config.region || "us-east-1");
+      setS3Endpoint(savedBackend.config.endpoint ?? "");
+      setS3KeyPrefix(savedBackend.config.keyPrefix ?? "");
+      setS3ForcePathStyle(savedBackend.config.forcePathStyle);
+    } else if (isAzureConfig(savedBackend)) {
+      setAzureAuthMode(savedBackend.config.authMode);
+      setAzureContainerUrl(savedBackend.config.containerUrl);
+      setAzureTenantId(savedBackend.config.tenantId ?? "");
+      setAzureClientId(savedBackend.config.clientId ?? "");
+      setAzureKeyPrefix(savedBackend.config.keyPrefix ?? "");
+    }
+  }, [savedBackend]);
+
+  function buildPayload(): UpsertCompanyStorageBackendInput {
+    if (provider === "s3") {
+      const hasInlineCreds =
+        s3AccessKeyId.trim().length > 0 && s3SecretAccessKey.trim().length > 0;
+      return {
+        provider: "s3",
+        status: "active",
+        fallbackReadDefault,
+        config: {
+          bucket: s3Bucket.trim(),
+          region: s3Region.trim() || "us-east-1",
+          ...(s3Endpoint.trim() ? { endpoint: s3Endpoint.trim() } : {}),
+          forcePathStyle: s3ForcePathStyle,
+          keyPrefix: s3KeyPrefix.trim(),
+        },
+        ...(hasInlineCreds
+          ? {
+              credentials: {
+                accessKeyId: s3AccessKeyId.trim(),
+                secretAccessKey: s3SecretAccessKey.trim(),
+                ...(s3SessionToken.trim()
+                  ? { sessionToken: s3SessionToken.trim() }
+                  : {}),
+              },
+            }
+          : {}),
+      };
+    }
+
+    const hasAzureCred =
+      azureAuthMode === "shared_key"
+        ? azureAccountKey.trim().length > 0
+        : azureClientSecret.trim().length > 0;
+
+    return {
+      provider: "azure_blob",
+      status: "active",
+      fallbackReadDefault,
+      config: {
+        authMode: azureAuthMode,
+        containerUrl: azureContainerUrl.trim(),
+        ...(azureAuthMode === "entra_service_principal"
+          ? {
+              tenantId: azureTenantId.trim(),
+              clientId: azureClientId.trim(),
+            }
+          : {}),
+        keyPrefix: azureKeyPrefix.trim(),
+      },
+      ...(hasAzureCred
+        ? {
+            credentials:
+              azureAuthMode === "shared_key"
+                ? { accountKey: azureAccountKey.trim() }
+                : { clientSecret: azureClientSecret.trim() },
+          }
+        : {}),
+    };
+  }
+
+  const probeMutation = useMutation<CompanyStorageBackendProbeResult, Error>({
+    mutationFn: () => {
+      const hasDraft =
+        provider === "s3"
+          ? Boolean(s3Bucket.trim()) &&
+            (Boolean(savedBackend && savedBackend.provider === "s3") ||
+              (Boolean(s3AccessKeyId.trim()) &&
+                Boolean(s3SecretAccessKey.trim())))
+          : Boolean(azureContainerUrl.trim());
+      if (
+        savedBackend &&
+        savedBackend.provider === provider &&
+        !s3AccessKeyId.trim() &&
+        !s3SecretAccessKey.trim() &&
+        !azureAccountKey.trim() &&
+        !azureClientSecret.trim()
+      ) {
+        return storageBackendsApi.probe(companyId, {});
+      }
+      if (!hasDraft) {
+        throw new Error(
+          "Enter bucket/container settings and credentials before probing.",
+        );
+      }
+      return storageBackendsApi.probe(companyId, buildPayload());
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ["company-storage-backend", companyId],
+      });
+    },
+  });
+
+  const saveMutation = useMutation({
+    mutationFn: () => storageBackendsApi.upsert(companyId, buildPayload()),
+    onSuccess: () => {
+      setS3AccessKeyId("");
+      setS3SecretAccessKey("");
+      setS3SessionToken("");
+      setAzureAccountKey("");
+      setAzureClientSecret("");
+      void queryClient.invalidateQueries({
+        queryKey: ["company-storage-backend", companyId],
+      });
+    },
+  });
+
+  const removeMutation = useMutation({
+    mutationFn: () => storageBackendsApi.remove(companyId),
+    onSuccess: () => {
+      probeMutation.reset();
+      void queryClient.invalidateQueries({
+        queryKey: ["company-storage-backend", companyId],
+      });
+    },
+  });
+
+  // Hide entirely when flag is off or when non-instance-admin gets 403.
+  if (!byocStorageEnabled || statusQuery.isError) {
+    return null;
+  }
+
+  const canSave =
+    provider === "s3"
+      ? Boolean(s3Bucket.trim()) &&
+        Boolean(s3Region.trim()) &&
+        (Boolean(savedBackend?.provider === "s3") ||
+          (Boolean(s3AccessKeyId.trim()) && Boolean(s3SecretAccessKey.trim())))
+      : Boolean(azureContainerUrl.trim()) &&
+        (azureAuthMode === "shared_key"
+          ? Boolean(savedBackend?.provider === "azure_blob") ||
+            Boolean(azureAccountKey.trim())
+          : Boolean(azureTenantId.trim()) &&
+            Boolean(azureClientId.trim()) &&
+            (Boolean(savedBackend?.provider === "azure_blob") ||
+              Boolean(azureClientSecret.trim())));
+
+  return (
+    <Card
+      className="max-w-2xl border-border"
+      data-testid="company-byoc-storage-card"
+    >
+      <CardHeader className="px-5 pt-5 pb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-foreground">
+                Company BYO Object Storage
+              </h2>
+              <Badge variant={savedBackend ? "secondary" : "outline"}>
+                {savedBackend
+                  ? savedBackend.provider === "s3"
+                    ? "AWS S3 active"
+                    : "Azure Blob active"
+                  : "Default storage"}
+              </Badge>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Route attachments, run logs, skill packages, and BYOC computer
+              snapshots into your own AWS S3 bucket or Azure Blob container.
+            </p>
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-4 px-5 pb-5">
+        <Field label="Storage provider">
+          <Select
+            value={provider}
+            onValueChange={(val) => {
+              probeMutation.reset();
+              saveMutation.reset();
+              setProvider(val as CompanyStorageProvider);
+            }}
+          >
+            <SelectTrigger aria-label="Storage provider" className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="s3">AWS S3 / S3-compatible</SelectItem>
+              <SelectItem value="azure_blob">Azure Blob Storage</SelectItem>
+            </SelectContent>
+          </Select>
+        </Field>
+
+        {provider === "s3" ? (
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="S3 bucket">
+              <Input
+                aria-label="S3 bucket"
+                placeholder="my-company-paperclip-storage"
+                value={s3Bucket}
+                onChange={(e) => setS3Bucket(e.target.value)}
+              />
+            </Field>
+            <Field label="AWS region">
+              <Input
+                aria-label="S3 AWS region"
+                placeholder="us-east-1"
+                value={s3Region}
+                onChange={(e) => setS3Region(e.target.value)}
+              />
+            </Field>
+            <Field label="Key prefix (optional)">
+              <Input
+                aria-label="S3 key prefix"
+                placeholder="paperclip"
+                value={s3KeyPrefix}
+                onChange={(e) => setS3KeyPrefix(e.target.value)}
+              />
+            </Field>
+            <Field label="Custom S3 endpoint (optional)">
+              <Input
+                aria-label="Custom S3 endpoint"
+                placeholder="https://s3.us-east-1.amazonaws.com"
+                value={s3Endpoint}
+                onChange={(e) => setS3Endpoint(e.target.value)}
+              />
+            </Field>
+            <Field
+              label="Access Key ID"
+              hint={
+                savedBackend?.provider === "s3" &&
+                savedBackend.configuredCredentials.hasAccessKeyId
+                  ? "Stored in encrypted company secrets. Leave blank to keep existing key."
+                  : undefined
+              }
+            >
+              <Input
+                aria-label="S3 Access Key ID"
+                placeholder={
+                  savedBackend?.provider === "s3" ? "Leave blank to keep saved" : "AKIA..."
+                }
+                value={s3AccessKeyId}
+                onChange={(e) => setS3AccessKeyId(e.target.value)}
+              />
+            </Field>
+            <Field label="Secret Access Key">
+              <Input
+                aria-label="S3 Secret Access Key"
+                type="password"
+                autoComplete="new-password"
+                placeholder={
+                  savedBackend?.provider === "s3"
+                    ? "Leave blank to keep saved"
+                    : "Secret key"
+                }
+                value={s3SecretAccessKey}
+                onChange={(e) => setS3SecretAccessKey(e.target.value)}
+              />
+            </Field>
+            <div className="sm:col-span-2">
+              <Field label="Session Token (optional, for temporary STS credentials)">
+                <Input
+                  aria-label="S3 Session Token"
+                  type="password"
+                  autoComplete="new-password"
+                  value={s3SessionToken}
+                  onChange={(e) => setS3SessionToken(e.target.value)}
+                />
+              </Field>
+            </div>
+          </div>
+        ) : (
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="sm:col-span-2">
+              <Field label="Container URL">
+                <Input
+                  aria-label="Azure Blob Container URL"
+                  placeholder="https://<account>.blob.core.windows.net/<container>"
+                  value={azureContainerUrl}
+                  onChange={(e) => setAzureContainerUrl(e.target.value)}
+                />
+              </Field>
+            </div>
+            <Field label="Authentication">
+              <Select
+                value={azureAuthMode}
+                onValueChange={(val) =>
+                  setAzureAuthMode(val as CompanyStorageAzureAuthMode)
+                }
+              >
+                <SelectTrigger aria-label="Azure Blob Authentication" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="shared_key">Storage Account Key</SelectItem>
+                  <SelectItem value="entra_service_principal">
+                    Entra Service Principal
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </Field>
+            <Field label="Key prefix (optional)">
+              <Input
+                aria-label="Azure key prefix"
+                placeholder="paperclip"
+                value={azureKeyPrefix}
+                onChange={(e) => setAzureKeyPrefix(e.target.value)}
+              />
+            </Field>
+            {azureAuthMode === "entra_service_principal" ? (
+              <>
+                <Field label="Tenant ID">
+                  <Input
+                    aria-label="Azure Storage Tenant ID"
+                    value={azureTenantId}
+                    onChange={(e) => setAzureTenantId(e.target.value)}
+                  />
+                </Field>
+                <Field label="Client ID">
+                  <Input
+                    aria-label="Azure Storage Client ID"
+                    value={azureClientId}
+                    onChange={(e) => setAzureClientId(e.target.value)}
+                  />
+                </Field>
+                <div className="sm:col-span-2">
+                  <Field label="Client Secret">
+                    <Input
+                      aria-label="Azure Storage Client Secret"
+                      type="password"
+                      autoComplete="new-password"
+                      value={azureClientSecret}
+                      onChange={(e) => setAzureClientSecret(e.target.value)}
+                    />
+                  </Field>
+                </div>
+              </>
+            ) : (
+              <div className="sm:col-span-2">
+                <Field label="Storage Account Key">
+                  <Input
+                    aria-label="Azure Storage Account Key"
+                    type="password"
+                    autoComplete="new-password"
+                    value={azureAccountKey}
+                    onChange={(e) => setAzureAccountKey(e.target.value)}
+                  />
+                </Field>
+              </div>
+            )}
+          </div>
+        )}
+
+        <ToggleField
+          label="Read historical objects from default storage"
+          hint="Allow reading older attachments and logs created before BYO object storage was enabled."
+          checked={fallbackReadDefault}
+          onChange={setFallbackReadDefault}
+        />
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            disabled={
+              !canSave ||
+              saveMutation.isPending ||
+              probeMutation.isPending ||
+              removeMutation.isPending
+            }
+            onClick={() => saveMutation.mutate()}
+          >
+            {saveMutation.isPending ? "Saving storage…" : "Save storage"}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={
+              (!canSave && !savedBackend) ||
+              probeMutation.isPending ||
+              saveMutation.isPending
+            }
+            onClick={() => probeMutation.mutate()}
+          >
+            {probeMutation.isPending ? "Testing storage…" : "Test storage"}
+          </Button>
+          {savedBackend && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={removeMutation.isPending || saveMutation.isPending}
+              onClick={() => removeMutation.mutate()}
+            >
+              {removeMutation.isPending
+                ? "Removing…"
+                : "Reset to default storage"}
+            </Button>
+          )}
+        </div>
+
+        {probeMutation.isSuccess && (
+          <p role="status" className="text-xs text-foreground">
+            Verified read/write round-trip ({probeMutation.data.latencyMs}ms · SHA-256{" "}
+            {probeMutation.data.verifiedSha256.slice(0, 12)}…)
+          </p>
+        )}
+
+        {(saveMutation.error || probeMutation.error || removeMutation.error) && (
+          <p role="alert" className="text-xs text-destructive">
+            {describeError(
+              saveMutation.error ?? probeMutation.error ?? removeMutation.error,
+            ).body}
+          </p>
+        )}
+      </CardContent>
+    </Card>
+  );
+}

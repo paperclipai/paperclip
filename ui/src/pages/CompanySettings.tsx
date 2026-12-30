@@ -42,6 +42,7 @@ import {
 } from "../components/agent-config-primitives";
 import { InstanceGeneralSettings } from "./InstanceGeneralSettings";
 import { CompanyAiBillingPolicyCard } from "../components/CompanyAiBillingPolicyCard";
+import { CompanyByocStorageCard } from "../components/CompanyByocStorageCard";
 import { CompanyEmergencyStopCard } from "../components/CompanyEmergencyStopCard";
 
 export function CompanySettings() {
@@ -513,6 +514,8 @@ export function CompanySettings() {
         isSaving={aiBillingPolicyMutation.isPending}
         error={aiBillingPolicyMutation.error ? describeError(aiBillingPolicyMutation.error).body : null}
       />
+
+      <CompanyByocStorageCard companyId={selectedCompanyId!} />
 
       {stopStatusQuery.data ? (
         <CompanyEmergencyStopCard

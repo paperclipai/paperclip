@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { agentHarnessType } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { ExternalAgentInviteDialog } from "@/components/new-agent/ExternalAgentInviteDialog";
+import { HireFromAwsAgentCoreDialog } from "@/components/aws-agentcore/HireFromAwsAgentCoreDialog";
 import { HireFromFoundryDialog } from "@/components/foundry/HireFromFoundryDialog";
 import {
   AgentBasicsDialog,
@@ -11,6 +12,7 @@ import {
 } from "@/components/new-agent/AgentBasicsDialog";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
+import { useAwsAgentcoreEnabled } from "@/hooks/useAwsAgentcoreEnabled";
 import { useAzureFoundryEnabled } from "@/hooks/useAzureFoundryEnabled";
 import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { pendingAgentSetupChoice } from "@/lib/agent-setup-choice";
@@ -45,6 +47,7 @@ export function NewAgent() {
   const navigate = useNavigate();
   const harnessPolicy = useHarnessPolicy();
   const { enabled: azureFoundryEnabled } = useAzureFoundryEnabled();
+  const { enabled: awsAgentcoreEnabled } = useAwsAgentcoreEnabled();
 
   useEffect(() => {
     setBreadcrumbs([
@@ -64,6 +67,17 @@ export function NewAgent() {
       paramAdapterType === "azure_foundry" ||
       paramRunnerProvider === "azure_foundry",
   );
+  const [hireAwsAgentcore, setHireAwsAgentcore] = useState<{
+    open: boolean;
+    setupAgentId?: string;
+    initialName?: string;
+  }>(() => ({
+    open:
+      paramAdapterType === "aws_agentcore" ||
+      paramRunnerProvider === "aws_agentcore",
+    setupAgentId,
+    initialName: paramName,
+  }));
 
   const existingQuery = useQuery({
     queryKey: queryKeys.agents.detail(targetAgentId ?? "new"),
@@ -154,6 +168,20 @@ export function NewAgent() {
     );
   }
 
+  if (hireAwsAgentcore.open && awsAgentcoreEnabled) {
+    return (
+      <HireFromAwsAgentCoreDialog
+        open
+        companyId={selectedCompanyId}
+        setupAgentId={hireAwsAgentcore.setupAgentId}
+        initialName={hireAwsAgentcore.initialName}
+        onClose={() => navigate("/agents/all")}
+        onBack={() => setHireAwsAgentcore({ open: false })}
+        onHired={(agent) => navigate(`${agentUrl(agent)}/runtime`, { replace: true })}
+      />
+    );
+  }
+
   return (
     <AgentBasicsDialog
       key={`${selectedCompanyId}:${setupAgentId ?? "new"}`}
@@ -162,6 +190,16 @@ export function NewAgent() {
       initialName={initialName}
       initialAdapter={initialAdapter}
       initialStep={initialStep}
+      onHireAwsAgentCore={
+        awsAgentcoreEnabled
+          ? (draft) =>
+              setHireAwsAgentcore({
+                open: true,
+                setupAgentId: draft.setupAgentId,
+                initialName: draft.name,
+              })
+          : undefined
+      }
       onClose={() => navigate("/agents/all")}
       onComplete={(agent) => navigate(`${agentUrl(agent)}/runtime`, { replace: true })}
     />
