@@ -2019,7 +2019,8 @@ fn write_padded_event(output: &mut impl Write, sequence: u64, padding: usize) ->
 }
 
 fn write_json(output: &mut impl Write, value: &Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *output, value)?;
-    output.write_all(b"\n")?;
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    output.write_all(&line)?;
     output.flush()
 }

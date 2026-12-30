@@ -44,6 +44,7 @@ export interface ExternalProviderCodec {
   checkpointFile: string;
   checkpointSchema: string;
   commandPrefix: "dot" | "muse";
+  combinedStartup?: boolean;
   completionGuidance: string;
   acceptedReportInstructions?: string;
   runtimeRequestResolution: boolean;
@@ -56,7 +57,7 @@ export const DOT_EXTERNAL_CODEC: ExternalProviderCodec = {
 export const GROK_EXTERNAL_CODEC: ExternalProviderCodec = {
   provider: "grok_bot", driverKind: "grok_bot_mcp", displayName: "Grok Bot", revision: "grok-bot-mcp-v1",
   checkpointFile: "dot-provider-state.json", checkpointSchema: "paperclip.runner.dot-provider-state.v1", commandPrefix: "dot",
-  completionGuidance: "paperclip_grok_finish", runtimeRequestResolution: false,
+  completionGuidance: "paperclip_grok_finish", runtimeRequestResolution: false, combinedStartup: true,
   acceptedReportInstructions: "Before replying, call paperclip_grok_finish. Set reportRequestId to the accepted report tool requestId when supported, or pass the exact completionReport as result. Use one stable finish requestId distinct from the report requestId. If you already sent the finish, check paperclip_grok_operation_status with that finish requestId before retrying.",
 };
 export const DUET_EXTERNAL_CODEC: ExternalProviderCodec = {
@@ -67,7 +68,7 @@ export const DUET_EXTERNAL_CODEC: ExternalProviderCodec = {
 export const MUSE_EXTERNAL_CODEC: ExternalProviderCodec = {
   provider: "muse", driverKind: "muse_external", displayName: "Muse", revision: "muse-v1",
   checkpointFile: "muse-provider-state.json", checkpointSchema: "paperclip.runner.muse-provider-state.v1", commandPrefix: "muse",
-  completionGuidance: "the private client's finish command", runtimeRequestResolution: true,
+  completionGuidance: "the private client's finish command", runtimeRequestResolution: true, combinedStartup: true,
 };
 const capabilities = {
   resume: false, typedEvents: true, steering: false, interruption: false,
@@ -296,14 +297,25 @@ class RunnerdExternalSession implements HarnessSession {
     this.#detachPort = await o.port.attach(async operation => {
       await this.#command("external_provider.operation", { ...operation }, `${this.codec.commandPrefix}_operation_${operation.requestId}`);
     }, () => this.interrupt(), !!checkpoint, () => !this.#closed && !this.#failure && core.activeRunnerConnectionCount() > 0);
-    await this.#command("run.prepare", {
+    const preparation = {
       provider: { kind: this.codec.provider, ...o.execution.provider.binding,
         instructions: `${nativeSystemInstructions(o.execution)}\n\nAccept the assignment before calling tools. Invoke paperclip_finish or paperclip_block, then submit the same structured result with ${this.codec.completionGuidance}. Keep request IDs stable across retries.` },
       authorizedTools: authorizedToolSetForProvider(undefined, [...o.dynamicTools ?? [], ...codexSemanticToolSpecs()]),
       completionContract: { revision: o.execution.completionContract.contract.revision,
         criterionIds: o.execution.completionContract.contract.criteria.map(c => c.id) },
-    }, `${this.codec.commandPrefix}_prepare`);
-    await this.#command("session.open", {}, `${this.codec.commandPrefix}_open`);
+    };
+    const prefix = this.codec.commandPrefix;
+    const attachId = `${prefix}_attach`;
+    const prepareId = `${prefix}_prepare`;
+    const openId = `${prefix}_open`;
+    const useAttach = this.codec.combinedStartup && (core.getCommand(attachId) !== undefined
+      || (!checkpoint && !o.adoptExistingRunner && !core.getCommand(prepareId) && !core.getCommand(openId)));
+    if (useAttach) {
+      await this.#command("run.attach", preparation, attachId);
+    } else {
+      await this.#command("run.prepare", preparation, prepareId);
+      await this.#command("session.open", {}, openId);
+    }
     await core.recoverPendingSemanticInputs();
     signal?.throwIfAborted();
   }

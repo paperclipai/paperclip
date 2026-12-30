@@ -502,7 +502,6 @@ function SortableAgentGridTile({
           data-working={item.isRunning ? "true" : undefined}
           className={cn(
             "relative flex w-full min-w-0 flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 text-center text-muted-foreground transition-colors outline-none hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:ring-1 aria-[current=page]:ring-border",
-            item.isRunning && "pinned-agent-tile-working",
             canDrag && isAnyDragging && "cursor-grabbing",
           )}
         >
@@ -510,28 +509,29 @@ function SortableAgentGridTile({
             className="relative inline-flex items-center justify-center"
             data-working-animated={useLiveWorkingCharacter ? "true" : undefined}
           >
-            {item.isRunning && (
-              <span
-                data-slot="pinned-agent-working-glow"
-                aria-hidden
-                className="pinned-agent-working-aura pointer-events-none absolute -inset-1 rounded-full"
-              />
-            )}
-            {useLiveWorkingCharacter ? (
-              <AgentCharacter
-                agent={item.agent}
-                size={48}
-                state={item.isRunning ? "working" : "idle"}
-                workingSeed={item.agent.id}
-                animationGroup="sidebar-grid"
-                facing="right"
-                transitionStates={true}
-                followCursor={false}
-                followRotation={false}
-              />
-            ) : (
-              <AgentAvatar agent={item.agent} size={48} />
-            )}
+            <span
+              data-slot={item.isRunning ? "pinned-agent-working-glow" : undefined}
+              className={cn(
+                "inline-flex items-center justify-center",
+                item.isRunning && "pinned-agent-working-character",
+              )}
+            >
+              {useLiveWorkingCharacter ? (
+                <AgentCharacter
+                  agent={item.agent}
+                  size={48}
+                  state={item.isRunning ? "working" : "idle"}
+                  workingSeed={item.agent.id}
+                  animationGroup="sidebar-grid"
+                  facing="right"
+                  transitionStates={true}
+                  followCursor={false}
+                  followRotation={false}
+                />
+              ) : (
+                <AgentAvatar agent={item.agent} size={48} />
+              )}
+            </span>
             <AgentTileStatusDot item={item} />
           </span>
           <span className="w-full truncate text-(length:--text-micro) font-medium leading-tight">

@@ -1980,6 +1980,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     it.each([
       ["08P01", "server login has been failing, cached error: server conn crashed? (server_login_retry)"],
       ["EPIPE", "write EPIPE"],
+      ["40P01", "deadlock detected"],
     ] as const)("re-queues a setup failure on wrapped Database query failed (%s) before dispatch", async (causeCode, detail) => {
       const f = await nativeFixture();
       const driver = Object.assign(new Error(detail), { code: causeCode });
@@ -1991,6 +1992,30 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         error: `Database query failed (${causeCode})`,
         resultJson: {
           failureCause: causeCode,
+          nativePreDispatchFailure: { version: 1, providerWorkStarted: false },
+        },
+      });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
+        expect.objectContaining({ id: f.run.id }),
+        f.agent,
+        { retryReason: "interrupted_preparation" },
+      );
+      expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+        expect.objectContaining({ id: f.run.id }),
+        expect.objectContaining({ suppressImmediateRecovery: true }),
+      );
+    });
+
+    it("re-queues a setup failure on Database query failed (40P01) message error without code property", async () => {
+      const f = await nativeFixture();
+      const deadlockErr = new Error("Database query failed (40P01)");
+      await f.completion.failRunSetup({ ...f.setup(deadlockErr), nativeDispatchMayHaveStarted: false });
+      expect(await read(f.run.id)).toMatchObject({
+        status: "failed",
+        errorCode: "setup_failed",
+        error: "Database query failed (40P01)",
+        resultJson: {
+          failureCause: "40P01",
           nativePreDispatchFailure: { version: 1, providerWorkStarted: false },
         },
       });
