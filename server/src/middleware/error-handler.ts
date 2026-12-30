@@ -7,7 +7,7 @@ import { trackErrorHandlerCrash } from "@paperclipai/shared/telemetry";
 import { getTelemetryClient } from "../telemetry.js";
 import { reportServerError } from "../error-reporter.js";
 import { COMPANY_IMPORT_API_PATH } from "../routes/company-import-paths.js";
-import { logger } from "./logger.js";
+import { logger, recordHttpRefusal } from "./logger.js";
 import {
   isSecretSensitiveHttpRequest,
   secretSensitiveRouteFamily,
@@ -238,7 +238,7 @@ export function errorHandler(
       !Array.isArray(responseDetailsValue)
         ? (responseDetailsValue as Record<string, unknown>)
         : null;
-    recordResponsibleUserDenialFromHttpError(req, details);
+    const responseMessage = sanitizeSecretSensitiveResponse(req, err.message); if (err.status >= 400 && err.status < 500) recordHttpRefusal(req, { status: err.status, code: typeof responseDetails?.code === "string" ? responseDetails.code : undefined, message: typeof responseMessage === "string" ? responseMessage : err.message }); recordResponsibleUserDenialFromHttpError(req, details);
     if (err.status >= 500) {
       const reportableError = sanitizeSecretSensitiveError(req, err);
       attachErrorContext(
@@ -274,7 +274,7 @@ export function errorHandler(
       secretSensitiveServerError
         ? { error: "Internal server error" }
         : {
-            error: sanitizeSecretSensitiveResponse(req, err.message),
+            error: responseMessage,
             ...(typeof responseDetails?.code === "string"
               ? { code: responseDetails.code }
               : {}),
