@@ -6654,10 +6654,16 @@ describe("cold process admission budget", () => {
   });
   it("applies the 60s Codex admission budget when createCapabilityRunnerdCodexTransport omits provider", async () => {
     const directory = await mkdtemp(join(tmpdir(), "runnerd-default-codex-budget-"));
-    let core!: DurablePrpControlPlane;
+    const realSetTimeout = globalThis.setTimeout;
+    let core: DurablePrpControlPlane | undefined;
     let resolveStop!: () => void;
     const stopPromise = new Promise<void>((resolveDone) => { resolveStop = resolveDone; });
-    const completion = stopPromise.then(() => ({ exitCode: 0, signal: null, stderr: "", stdout: "" }));
+    const completion = stopPromise.then((): durableControlPlane.RunnerProcessResult => ({
+      code: 0,
+      signal: null,
+      stderr: "",
+      stdout: "",
+    }));
     const { transport } = createCapabilityRunnerdCodexTransport({
       runnerBinary: resolve(import.meta.dirname, "../../package.json"),
       codexCommand: resolve(import.meta.dirname, "../../package.json"),
@@ -6670,10 +6676,17 @@ describe("cold process admission budget", () => {
         return { release: () => undefined };
       },
       runnerProcessLauncher: () => ({
-        child: { pid: 99999, exitCode: null, signalCode: null, kill: () => true } as unknown as ReturnType<typeof spawn>,
+        child: {
+          pid: 99999,
+          exitCode: null,
+          signalCode: null,
+          kill: () => {
+            resolveStop();
+            return true;
+          },
+        },
         processGroupId: null,
         completion,
-        stop: async () => { resolveStop(); await completion; },
       }),
     });
     vi.useFakeTimers();
@@ -6685,13 +6698,20 @@ describe("cold process admission budget", () => {
       (error: unknown) => { settled = true; failure = error; },
     );
     try {
-      for (let i = 0; i < 50 && !settled && !core?.store.state.commands.some((c) => c.type === "run.prepare"); i += 1) {
-        await vi.advanceTimersByTimeAsync(10);
+      for (let i = 0; i < 500 && !settled && !core?.store.state.commands.some((c) => c.type === "run.prepare"); i += 1) {
+        await new Promise<void>((resolveTick) => { realSetTimeout(resolveTick, 10); });
+        await vi.advanceTimersByTimeAsync(0);
       }
       expect(failure).toBeUndefined();
-      const prepare = core.store.state.commands.find((c) => c.type === "run.prepare");
+      expect(core).toBeDefined();
+      const prepare = core!.store.state.commands.find((c) => c.type === "run.prepare");
       expect(prepare).toBeDefined();
       prepare!.status = "completed";
+      for (let i = 0; i < 200 && !settled && !core!.store.state.commands.some((c) => c.type === "session.open"); i += 1) {
+        await new Promise<void>((resolveTick) => { realSetTimeout(resolveTick, 10); });
+        await vi.advanceTimersByTimeAsync(25);
+      }
+      expect(core!.store.state.commands.some((c) => c.type === "session.open")).toBe(true);
       for (let sec = 0; sec < 35; sec += 1) {
         await vi.advanceTimersByTimeAsync(1_000);
       }
