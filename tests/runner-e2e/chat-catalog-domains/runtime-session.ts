@@ -42,7 +42,7 @@ export const runtimeSessionCases = [runtimeDefinition("runs-adapters.reset-sessi
   for (const doc of documents) revisions.push(...await ctx.input.api.get<Entity[]>(`/api/issues/${state.task.id}/documents/${encodeURIComponent(doc.key!)}/revisions`));
   return { ...state, priorComments: comments, priorDocuments: documents, priorRevisions: revisions };
 }, gradeSessionReset, {
-  oracleVersion: "paperclip.chat-catalog.runtime.reset-session.v3",
+  oracleVersion: "paperclip.chat-catalog.runtime.reset-session.v4",
   sourceFiles: ["chat-catalog-domains/runtime-session.ts", "chat-catalog-domains/runtime-workspaces.ts", "chat-catalog-domains/runtime-support.ts", "chat-question-card-links.ts", "chat-scenarios/runs-adapters.yaml", "../../ui/src/components/AgentActionButtons.tsx", "../../ui/src/pages/AgentDetail.tsx"],
   expectedRunCount: 3, attemptTimeoutMs: 720_000,
   async act(ctx, state) {

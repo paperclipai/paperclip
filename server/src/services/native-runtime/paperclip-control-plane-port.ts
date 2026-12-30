@@ -1,21 +1,21 @@
-import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { checkpointProfileForRun } from "../tool-access/connections/content-cleaning.js";
 import { RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
-import { applyNativeAcceptedOutcome, deriveNativeAcceptedOutcome, NATIVE_ACCEPTED_OUTCOME_KEY } from "./native-accepted-outcome.js";
-import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
-import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
-import { and, asc, eq, gt, or, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { getUnsafeSqlClient } from "../prepared-statements.js";
 import {
-  heartbeatRunEvents,
   heartbeatRuns,
+  issueThreadInteractions,
   issues,
   nativeRunFinalizations,
-  nativeRunResults,
   nativeRunnerCheckpoints,
-  toolInvocations,
 } from "@paperclipai/db";
+import { noteRunConfirmedNoQuestionInteractions } from "./native-question-bridge.js";
+import {
+  hasPendingNativeProviderPackAdmission,
+  settlePendingNativeProviderPackAdmission,
+} from "./native-provider-pack-admission.js";
 import type {
   CompleteControlPlaneRunInput,
   ControlPlanePort,
@@ -24,34 +24,34 @@ import type {
   OpenControlPlaneRunInput,
   PersistedNativeSession,
   PrpEvent,
-  PrpTerminalState,
   ReplayControlPlaneEventsInput,
 } from "../../vendor/paperclip-runner/index.js";
 import {
   nativeRunnerCheckpointError,
-  normalizePrpResultSignals,
   validatePrpEvent,
-  validatePrpStructuredRunResult,
 } from "../../vendor/paperclip-runner/index.js";
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch, type AppendHeartbeatRunEventInput,
   type AppendHeartbeatRunEventResult } from "../heartbeat-run-events.js";
 import { publishLiveEvent } from "../live-events.js";
 import { nativeSha256 } from "./canonical.js";
 import { redactRunnerApiEvent, redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
-import { assertNoRetiredCaseHandoffResult } from "./native-session-resume.js";
 import { createNativeControllerRecovery, NATIVE_CONTROLLER_RECOVERY_MAX_BYTES, type NativeControllerCompatibility } from "./native-controller-recovery.js";
 import { eligibleNativeTaskSessionPublication, publishNativeTaskSessionInTransaction, NATIVE_TASK_SESSION_PUBLICATION_KEY,
   type NativeTaskSessionPublicationContext, type NativeTaskSessionPublicationIssue } from "./native-task-session-publication.js";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
-import { lockNativeRunnerCheckpointOwner, nativeRunnerCheckpointOwnerLock, validateNativeRunnerCheckpointOwner, inspectNativeRunnerUpgradeHeader, type NativeRunnerCheckpointOwner } from "./native-runner-checkpoint.js";
+import { nativeRunnerCheckpointOwnerLock, validateNativeRunnerCheckpointOwner, inspectNativeRunnerUpgradeHeader, type NativeRunnerCheckpointOwner } from "./native-runner-checkpoint.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
-import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES } from "./native-retired-backup-source.js";
 import { recordRunEventCommitted } from "../server-metrics.js";
 import {
   extractRunPlatformDiagnosticsFromEvent,
   recordRunPlatformDiagnostics,
 } from "../run-platform-diagnostics.js";
-import { applyDeferredFoundryMcpCompletion } from "./foundry-mcp-completion.js";
+import {
+  persistCompletedNativeRunResult,
+  provesNoRunProviderWorkInDb,
+  replayPersistedPrpEvents,
+} from "./paperclip-control-plane-completion.js";
+import { tryFastCheckpointNativeSession } from "./paperclip-control-plane-checkpoint-fast.js";
 
 export interface PaperclipControlPlaneBinding {
   companyId: string;
@@ -91,26 +91,10 @@ function isPrpEvent(value: NativeRunEvent | PrpEvent): value is PrpEvent {
   ].includes(value.schema);
 }
 
-function isCompleteInput(value: NativeRunResult | CompleteControlPlaneRunInput): value is CompleteControlPlaneRunInput {
-  return "result" in value && "terminal" in value;
-}
-
 function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {};
-}
-
-function assertTerminal(value: unknown): asserts value is PrpTerminalState {
-  const terminal = value as Partial<PrpTerminalState> | null;
-  if (
-    terminal?.schema !== "paperclip.prp.terminal.v1"
-    || !["completed", "failed", "interrupted", "cancelled"].includes(String(terminal.turnTerminalState))
-    || !["succeeded", "failed", "cancelled"].includes(String(terminal.runTerminalState))
-    || !["done", "blocked", "needs_review", "yielded"].includes(String(terminal.reportedWorkDisposition))
-  ) {
-    throw new Error("native_terminal_schema_invalid");
-  }
 }
 
 /** Production implementation of the runner package's deliberately narrow persistence port. */
@@ -121,6 +105,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   #redactedDeltaBytes = 0;
   readonly #binding: PaperclipControlPlaneBinding;
   #sessionId: string | null = null;
+  #verifiedPersistedBinding = false;
+  #bindingVerificationPromise: Promise<void> | null = null;
   readonly #assertControllerActive?: () => void;
   readonly #assertRunAdmissionActive?: () => void;
   readonly #onResultCommitted?: () => Promise<void>;
@@ -140,7 +126,11 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
    * a delta's receipt settles; the receipt settles after its batch commits.
    */
   readonly pipelinesStreamingEvents = true;
-  readonly pipelinedEventTypes: ReadonlySet<PrpEvent["eventType"]> = new Set(["item.delta", "tool.execution.progressed"]);
+  readonly pipelinedEventTypes: ReadonlySet<PrpEvent["eventType"]> = new Set([
+    "item.delta",
+    "tool.execution.progressed",
+    "run.attached",
+  ]);
   readonly #streamingBatchMs: number;
   #streamingBatch: PendingStreamingEvent[] = [];
   #streamingTimer: ReturnType<typeof setTimeout> | null = null;
@@ -270,19 +260,74 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     ) {
       throw new Error("native_open_run_binding_mismatch");
     }
-    const run = await this.#db.select().from(heartbeatRuns)
-      .where(and(
-        eq(heartbeatRuns.id, this.#binding.runId),
-        eq(heartbeatRuns.companyId, this.#binding.companyId),
-        eq(heartbeatRuns.agentId, this.#binding.agentId),
-      ))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
-    if (!run || !this.#matchesPersistedBinding(run)) {
-      throw new Error("native_open_run_not_authorized");
-    }
+    await this.#verifyPersistedBinding();
     this.#assertRunAdmissionActive?.();
     this.#sessionId = identity.sessionId;
+  }
+
+  async #verifyPersistedBinding(): Promise<void> {
+    if (this.#verifiedPersistedBinding) return;
+    if (!this.#bindingVerificationPromise) {
+      const work = (async () => {
+        const hasSqlClient = getUnsafeSqlClient(this.#db) !== null;
+        if (hasSqlClient) {
+          const row = await this.#db
+            .select({
+              run: heartbeatRuns,
+              hasQuestionInteractions: sql<boolean>`exists (
+                select 1 from ${issueThreadInteractions}
+                where ${issueThreadInteractions.companyId} = ${heartbeatRuns.companyId}
+                  and ${issueThreadInteractions.issueId} = ${heartbeatRuns.nativeIssueId}
+                  and ${issueThreadInteractions.sourceRunId} = ${heartbeatRuns.id}
+                  and ${issueThreadInteractions.kind} = 'ask_user_questions'
+              )`,
+            })
+            .from(heartbeatRuns)
+            .where(
+              and(
+                eq(heartbeatRuns.id, this.#binding.runId),
+                eq(heartbeatRuns.companyId, this.#binding.companyId),
+                eq(heartbeatRuns.agentId, this.#binding.agentId),
+              ),
+            )
+            .limit(1)
+            .then((rows) => rows[0] ?? null);
+          if (!row || !this.#matchesPersistedBinding(row.run)) {
+            throw new Error("native_open_run_not_authorized");
+          }
+          if (!row.hasQuestionInteractions) {
+            noteRunConfirmedNoQuestionInteractions(this.#binding.runId);
+          }
+        } else {
+          const run = await this.#db
+            .select()
+            .from(heartbeatRuns)
+            .where(
+              and(
+                eq(heartbeatRuns.id, this.#binding.runId),
+                eq(heartbeatRuns.companyId, this.#binding.companyId),
+                eq(heartbeatRuns.agentId, this.#binding.agentId),
+              ),
+            )
+            .limit(1)
+            .then((rows) => rows[0] ?? null);
+          if (!run || !this.#matchesPersistedBinding(run)) {
+            throw new Error("native_open_run_not_authorized");
+          }
+        }
+        this.#verifiedPersistedBinding = true;
+      })().finally(() => {
+        if (this.#bindingVerificationPromise === work) {
+          this.#bindingVerificationPromise = null;
+        }
+      });
+      this.#bindingVerificationPromise = work;
+    }
+    await this.#bindingVerificationPromise;
+  }
+
+  async prefetchRunAdmission(): Promise<void> {
+    await this.#verifyPersistedBinding();
   }
 
   async loadSessionCheckpoint(): Promise<PersistedNativeSession | null> {
@@ -293,6 +338,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       !run
       || !this.#matchesPersistedBinding(run)
     ) throw new Error("native_session_checkpoint_binding_mismatch");
+    this.#verifiedPersistedBinding = true;
     const candidate = record(run.runnerProfileJson).sessionCheckpoint;
     if (candidate === undefined || candidate === null) return null;
     const snapshot = record(candidate) as Partial<PersistedNativeSession>;
@@ -316,6 +362,9 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#assertActive(options);
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
+    if ((snapshot.semanticResult || snapshot.terminal) && hasPendingNativeProviderPackAdmission(this.#binding.runId)) {
+      await settlePendingNativeProviderPackAdmission(this.#binding.runId);
+    }
     snapshot = redactRunnerApiPayloads(this.#identityRedactor.redact(snapshot));
     const identity = snapshot.identity;
     if (
@@ -328,6 +377,20 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     const publication = this.#taskSessionPublication && eligibleNativeTaskSessionPublication(snapshot)
       ? this.#taskSessionPublication : null;
     if (publication && !this.#taskSessionPublicationOwner) throw new Error("native_task_session_publication_owner_required");
+    if (
+      !publication &&
+      !snapshot.semanticResult &&
+      (await tryFastCheckpointNativeSession({
+        db: this.#db,
+        binding: this.#binding,
+        snapshot,
+        nativeRecovery: this.#nativeRecovery,
+        signal: options?.signal,
+        assertActive: () => this.#assertActive(options),
+      }))
+    ) {
+      return;
+    }
     await this.#db.transaction(async (tx) => {
       const recovery = this.#nativeRecovery;
       const owner = recovery?.owner ?? (publication ? this.#taskSessionPublicationOwner : undefined);
@@ -516,6 +579,20 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       return this.#appendStreamingEvent({ event, input, options, startedAtMs: persistenceStartedAt, startedClock: persistenceClock },
         options?.streaming === true);
     }
+    const canCoalesceWithQueuedBatch =
+      !options?.deferPostCommitObservers &&
+      this.#streamingBatch.length > 0 &&
+      !this.#streamingFlushQueued &&
+      event.eventType === "turn.submitted" &&
+      this.#streamingBatch.at(-1)!.event.sourceInstanceId === event.sourceInstanceId &&
+      this.#streamingBatch.at(-1)!.event.sourceSeq + 1 === event.sourceSeq &&
+      this.#streamingBatch.every((entry) => entry.event.sourceInstanceId === event.sourceInstanceId);
+    if (canCoalesceWithQueuedBatch) {
+      return this.#appendStreamingEvent(
+        { event, input, options, startedAtMs: persistenceStartedAt, startedClock: persistenceClock },
+        false,
+      );
+    }
     // Every other event commits after each delta appended before it.
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     this.#streamedSinceBoundary = false;
@@ -639,6 +716,14 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       this.#streamingBatch.push({ ...pending, resolve, reject });
       this.#streamingEventsPending += 1;
       if (pending.event.eventType !== "item.delta") this.#streamedSinceBoundary = false;
+      if (streaming && pending.event.eventType === "run.attached" && this.#streamingBatch.length < STREAMING_EVENT_BATCH_MAX) {
+        queueMicrotask(() => {
+          if (this.#streamingBatch.length > 0 && !this.#streamingFlushQueued) {
+            void this.#flushStreamingEvents();
+          }
+        });
+        return;
+      }
       const flushNow = !streaming || !this.#streamedSinceBoundary || this.#streamingBatch.length >= STREAMING_EVENT_BATCH_MAX;
       if (typeof pending.event.payload.text === "string" && pending.event.payload.text.length > 0) {
         this.#streamedSinceBoundary = true;
@@ -743,27 +828,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       throw new Error("native_replay_binding_mismatch");
     }
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
-    const rows = await this.#db
-      .select({ payload: heartbeatRunEvents.payload, sourceSeq: heartbeatRunEvents.sourceSeq })
-      .from(heartbeatRunEvents)
-      .where(and(
-        eq(heartbeatRunEvents.runId, this.#binding.runId),
-        eq(heartbeatRunEvents.sourceInstanceId, input.sourceInstanceId),
-        gt(heartbeatRunEvents.sourceSeq, input.afterSourceSeq),
-      ))
-      .orderBy(asc(heartbeatRunEvents.sourceSeq))
-      .limit(Math.max(1, Math.min(input.limit, 1_000)));
-    const events = rows.flatMap((row) => {
-      const candidate = row.payload?.prpEvent;
-      const parsed = validatePrpEvent(candidate);
-      return parsed.ok ? [parsed.event] : [];
-    });
-    let cursor = input.afterSourceSeq;
-    for (const event of events) {
-      if (event.sourceSeq === cursor + 1) cursor += 1;
-      else if (event.sourceSeq > cursor + 1) break;
-    }
-    return { events, highestContiguousSourceSeq: cursor };
+    return replayPersistedPrpEvents(this.#db, this.#binding, input);
   }
 
   /**
@@ -774,25 +839,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   async provesNoRunProviderWork(options: { signal: AbortSignal }): Promise<boolean> {
     options.signal.throwIfAborted();
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
-    const { companyId, runId } = this.#binding;
-    const providerEvents = sql.join([...NATIVE_PROVIDER_DURABLE_EVENT_TYPES].map(value => sql`${value}`), sql`, `);
-    const result = await this.#db.execute(sql`select
-      exists (select 1 from ${heartbeatRunEvents} event where event.company_id = ${companyId} and event.run_id = ${runId}
-        and (event.source_event_id is not null or event.source_instance_id is not null
-          or event.event_type in (${providerEvents})
-          or event.event_type ~ '^(turn|item|tool|semantic_tool|run[.]result)[.]')) as "providerEvent",
-      exists (select 1 from ${toolInvocations} invocation where invocation.company_id = ${companyId}
-        and invocation.run_id = ${runId}) as "toolInvocation",
-      exists (select 1 from ${nativeRunResults} result where result.company_id = ${companyId}
-        and result.run_id = ${runId}) as "acceptedResult",
-      exists (select 1 from ${nativeRunFinalizations} coordinator where coordinator.run_id = ${runId}
-        and coordinator.result_id is not null) as "finalizedResult"`);
-    options.signal.throwIfAborted();
-    const rows = (Array.isArray(result) ? result : (result as { rows?: unknown[] }).rows ?? []) as Array<Record<string, unknown>>;
-    const row = rows[0];
-    if (!row) return false;
-    return row.providerEvent === false && row.toolInvocation === false
-      && row.acceptedResult === false && row.finalizedResult === false;
+    return provesNoRunProviderWorkInDb(this.#db, this.#binding, options.signal);
   }
 
   async completeRun(value: NativeRunResult | CompleteControlPlaneRunInput, options?: { signal: AbortSignal }): Promise<void> {
@@ -800,149 +847,17 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
     if (this.#pendingEventPersistenceCount > 0) await this.flushEventPersistenceObservers(options);
-    value = redactRunnerApiPayloads(this.#identityRedactor.redact(value));
-    if (!isCompleteInput(value)) throw new Error("native_structured_result_required");
-    // Capture compatibility diagnostics before canonical validation removes
-    // legacy/non-actionable attention payloads. They are operator evidence,
-    // not part of the authoritative semantic result.
-    assertNoRetiredCaseHandoffResult(value.result);
-    const normalizationDiagnostics = normalizePrpResultSignals(value.result);
-    const validated = validatePrpStructuredRunResult(value.result);
-    if (!validated.ok) throw new Error(`native_result_schema_invalid:${validated.issues[0]?.message ?? "unknown"}`);
-    assertTerminal(value.terminal);
-    if (validated.result.reportedWorkDisposition !== value.terminal.reportedWorkDisposition) {
-      throw new Error("native_result_terminal_disposition_mismatch");
+    if (hasPendingNativeProviderPackAdmission(this.#binding.runId)) {
+      await settlePendingNativeProviderPackAdmission(this.#binding.runId);
     }
-
-    const insertedResult = await this.#db.transaction(async (tx) => {
-      // Status commit and snapshot publication lock coordinator → issue → run.
-      // A replay must follow that order too: holding the issue while waiting
-      // for the coordinator deadlocks a status commit's issue UPDATE lock.
-      const recovery = this.#nativeRecovery;
-      const owner = recovery ? await lockNativeRunnerCheckpointOwner(tx, recovery.owner) : null;
-      // Result insertion checks the task FK. Keep its parent lock before run.
-      await tx.select({ id: issues.id }).from(issues)
-        .where(and(eq(issues.id, this.#binding.issueId), eq(issues.companyId, this.#binding.companyId)))
-        .for("key share");
-      const run = await tx.select().from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, this.#binding.runId)).for("update").limit(1)
-        .then((rows) => rows[0] ?? null);
-      this.#assertActive(options);
-      if (!run || !this.#matchesPersistedBinding(run)) {
-        throw new Error("native_result_binding_mismatch");
-      }
-      if (recovery && owner) {
-        const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
-        await validateNativeRunnerCheckpointOwner(tx, recovery.owner, { ...owner, now: clock.now }, false);
-      }
-
-      const deferredCompletion = applyDeferredFoundryMcpCompletion(run.resultJson, {
-        result: validated.result,
-        terminal: value.terminal,
-      });
-      let committedResult = validated.result;
-      let committedTerminal = value.terminal;
-      if (deferredCompletion.changed) {
-        const revalidated = validatePrpStructuredRunResult(deferredCompletion.result);
-        if (!revalidated.ok) {
-          throw new Error(`native_result_schema_invalid:${revalidated.issues[0]?.message ?? "unknown"}`);
-        }
-        assertTerminal(deferredCompletion.terminal);
-        if (revalidated.result.reportedWorkDisposition !== deferredCompletion.terminal.reportedWorkDisposition) {
-          throw new Error("native_result_terminal_disposition_mismatch");
-        }
-        committedResult = revalidated.result;
-        committedTerminal = deferredCompletion.terminal;
-      }
-      const canonical = {
-        binding: this.#binding,
-        result: committedResult,
-        terminal: committedTerminal,
-        turnId: value.turnId ?? null,
-      };
-      const canonicalSha256 = nativeSha256(canonical);
-      const serverFingerprint = nativeSha256({
-        runId: this.#binding.runId,
-        completionContractSha256: this.#binding.completionContractSha256,
-        canonicalSha256,
-      });
-
-      const callerConditions = [eq(nativeRunResults.serverFingerprint, serverFingerprint)];
-      if (value.callerResultId) callerConditions.push(eq(nativeRunResults.callerResultId, value.callerResultId));
-      if (value.callerDedupeKey) callerConditions.push(eq(nativeRunResults.callerDedupeKey, value.callerDedupeKey));
-      const existing = await tx.select().from(nativeRunResults)
-        .where(and(eq(nativeRunResults.runId, this.#binding.runId), or(...callerConditions)))
-        .limit(1).then((rows) => rows[0] ?? null);
-      if (existing) {
-        this.#assertActive(options);
-        if (existing.canonicalSha256 !== canonicalSha256) throw new Error("structured_result_replay_conflict");
-        return false;
-      }
-      if (owner?.resultId) throw new Error("structured_result_replay_conflict");
-      const acceptedOutcome = committedTerminal.runTerminalState === "failed" && committedTerminal.reportedWorkDisposition === "done"
-        ? deriveNativeAcceptedOutcome({ terminal: committedTerminal,
-          ...await readPersistedNativeFailureEvidence(tx as unknown as Db, run, value.turnId ?? null, committedTerminal) })
-        : null;
-      const effectiveTerminal = applyNativeAcceptedOutcome(acceptedOutcome, committedTerminal);
-      const resultJson = {
-        result: committedResult,
-        terminal: committedTerminal,
-        ...(acceptedOutcome ? { [NATIVE_ACCEPTED_OUTCOME_KEY]: acceptedOutcome } : {}),
-        normalizationDiagnostics: {
-          ignoredAttentionRequests: normalizationDiagnostics.ignoredAttentionRequests,
-        },
-      } as unknown as Record<string, unknown>;
-      await notifyNativeResultCommit(tx, this.#binding);
-      await notifyNativeWorkspaceFinalization(tx, this.#binding);
-      const inserted = await tx.insert(nativeRunResults).values({
-        companyId: this.#binding.companyId,
-        issueId: this.#binding.issueId,
-        runId: this.#binding.runId,
-        turnId: value.turnId ?? null,
-        completionContractId: this.#binding.completionContractId,
-        callerResultId: value.callerResultId ?? null,
-        callerDedupeKey: value.callerDedupeKey ?? null,
-        serverFingerprint,
-        schemaStatus: "accepted",
-        resultJson,
-        canonicalSha256,
-      }).returning().then((rows) => rows[0]);
-      if (!inserted) throw new Error("native_result_not_persisted");
-      await tx.insert(nativeRunFinalizations).values({
-        runId: this.#binding.runId,
-        companyId: this.#binding.companyId,
-        issueId: this.#binding.issueId,
-        phase: "workspace_finalizing",
-        resultId: inserted.id,
-      }).onConflictDoUpdate({
-        target: nativeRunFinalizations.runId,
-        set: {
-          phase: "workspace_finalizing",
-          resultId: inserted.id,
-          recoveryState: null,
-          recoveryRequestId: null,
-          failureCode: null,
-          failureDetail: null,
-          nextAttemptAt: null,
-          updatedAt: new Date(),
-        },
-      });
-      await tx.update(heartbeatRuns).set({
-        nativePhase: "workspace_finalizing",
-        nativePhaseUpdatedAt: new Date(),
-        resultJson: {
-          ...record(run.resultJson),
-          // Publish the accepted contract with its durable receipt. Recovery
-          // may settle this run without the original adapter ever returning.
-          nativeTerminal: committedTerminal,
-          prpTurnTerminalState: effectiveTerminal.turnTerminalState,
-          prpRunTerminalState: effectiveTerminal.runTerminalState,
-          prpReportedWorkDisposition: committedTerminal.reportedWorkDisposition,
-        },
-        updatedAt: new Date(),
-      }).where(eq(heartbeatRuns.id, this.#binding.runId));
-      this.#assertActive(options);
-      return true;
+    value = redactRunnerApiPayloads(this.#identityRedactor.redact(value));
+    const insertedResult = await persistCompletedNativeRunResult({
+      db: this.#db,
+      binding: this.#binding,
+      value,
+      nativeRecovery: this.#nativeRecovery,
+      assertActive: () => this.#assertActive(options),
+      matchesPersistedBinding: (run) => this.#matchesPersistedBinding(run),
     });
     if (insertedResult) crashPoint("native.result.after_accept_before_finalize");
     if (insertedResult) { try { await this.#onResultCommitted?.(); } catch {} }

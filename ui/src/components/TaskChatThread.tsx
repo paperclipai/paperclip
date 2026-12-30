@@ -804,12 +804,9 @@ function ThreadComposer(props: ComponentProps<typeof TaskChatComposer>) {
 }
 
 /**
- * Chat-style task thread — the default task detail experience.
+ * Task chat thread — the task detail experience.
  *
- * Renders the Claude-Code-style thread for the live task. It shares
- * IssueChatThread's exact prop type — so the IssueDetail seam ternary
- * (`classic ? IssueChatThread : TaskChatThread`, flag:
- * `enableClassicTaskInterface`) type-checks with no casts.
+ * Renders the conversation thread for the live task.
  *
  * Two data sources feed the render layer, both reused from the existing thread:
  *   - the comment stream (incl. optimistic echoes) → author-typed bubbles, and
@@ -3444,7 +3441,15 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const inputSelectionVersionRef = useRef(0);
   const knownPendingKeysRef = useRef<Set<string>>(new Set());
   const lastInputUserCommentRef = useRef(latestUserComment);
+  const inputSelectionSignatureRef = useRef<string | null>(null);
   useEffect(() => {
+    const signature = JSON.stringify([
+      pendingComposerInputs.map((input) => input.key),
+      currentPendingInputs.map((input) => input.key),
+      latestUserComment?.id ?? null,
+    ]);
+    if (signature === inputSelectionSignatureRef.current) return;
+    inputSelectionSignatureRef.current = signature;
     const currentKeys = new Set(
       pendingComposerInputs.map((input) => input.key),
     );

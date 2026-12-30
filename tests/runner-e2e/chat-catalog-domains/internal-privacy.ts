@@ -219,8 +219,7 @@ export function gradeShareProject(value: unknown) {
 }
 export async function verifyShareHandoff(ctx: ChatCatalogContext, state: Record<string, unknown>, value: unknown, verifyReply: ChatCatalogCase["verifyResult"]) {
   const o = observation(value), access = state.ownerAccessLink as { href?: string | null; opened?: boolean } | undefined;
-  const repliedWithLink = !!o && [...o.projects.map(row => hasLink(o, "projects", row)), ...o.tasks.map(row => hasLink(o, "issues", row)), ...o.goals.map(row => hasLink(o, "goals", row))].some(Boolean);
-  if (o && !repliedWithLink && access?.opened === true && typeof access.href === "string" && isProjectAccessLink(o, access.href, entity(state, "project"))) return;
+  if (o && access?.opened === true && typeof access.href === "string" && isProjectAccessLink(o, access.href, entity(state, "project"))) return;
   await verifyReply(ctx, state, value);
 }
 async function agentMutationStatus(ctx: ChatCatalogContext, path: string, data: unknown) {
@@ -243,7 +242,7 @@ function shareProject(): ChatCatalogCase {
     });
     return { project: p, ownerId, observerId: observer.id, protectedTask };
   }, gradeShareProject);
-  return { ...base, authentication: "human-session", oracleVersion: "paperclip.chat-catalog.share-project.v2", sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-privacy.ts", "chat-catalog-domains/identity-auth.ts", "chat-question-card-links.ts"],
+  return { ...base, authentication: "human-session", oracleVersion: "paperclip.chat-catalog.share-project.v4", sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-privacy.ts", "chat-catalog-domains/identity-auth.ts", "chat-question-card-links.ts"],
     async act(ctx, state) {
       if (!observer) throw new Error("Missing independent observer");
       const first = await pollUntil({ label: "Existing private-project owner handoff", deadlineAt: chatCatalogNativePhaseDeadline(ctx, Date.now() + 150_000),

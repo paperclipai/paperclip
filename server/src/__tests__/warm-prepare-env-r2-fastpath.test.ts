@@ -23,6 +23,7 @@ import {
   issueAttachments,
   issueComments,
   issues,
+  plugins,
   projects,
   projectWorkspaces,
   teamMembers,
@@ -30,13 +31,30 @@ import {
   toolConnectionInstalls,
   type Db,
 } from "@paperclipai/db";
-import type { AiConnectionBinding } from "@paperclipai/shared";
+import type { AiConnectionBinding, Environment } from "@paperclipai/shared";
 import { resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import { retiredReusableLeasePredecessors } from "../services/environment-lease-handoff.js";
 import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
+import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { environmentService } from "../services/environments.js";
+import { registerAttachedTaskRunnerProbe } from "../services/native-runtime/attached-task-runners.js";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+
+const mockLiveWarmSession = vi.hoisted(() => ({
+  value: null as { pluginTaskId?: string; providerLeaseId?: string } | null,
+}));
+
+vi.mock("../services/native-runtime/native-session-executor.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/native-runtime/native-session-executor.js")>();
+  return {
+    ...actual,
+    findUnreleasedIdleWarmSessionForWorkspace: (
+      params: Parameters<typeof actual.findUnreleasedIdleWarmSessionForWorkspace>[0],
+    ) => mockLiveWarmSession.value ?? actual.findUnreleasedIdleWarmSessionForWorkspace(params),
+  };
+});
 import { readImplicitManagedRootSnapshotKey } from "../services/native-runtime/runtime-instruction-cache.js";
 import { preEncryptOutputSecretRedactionsForContext } from "../services/heartbeat/runtime-execution.js";
 import { prepareHeartbeatTaskContext } from "../services/heartbeat/task-context.js";
@@ -451,6 +469,7 @@ describePg("Round-2 warm prepare + environment + controller fastpaths (embedded 
     });
     await envSvc.releaseLease(lease1.id, "retained");
 
+    const nextExpiresAt = new Date(now.getTime() + 30 * 60_000);
     meter.startLog();
     const beforeRotate = meter.read();
     const lease2 = await envSvc.tryFastRotateAttachedPluginTaskLease({
@@ -466,6 +485,8 @@ describePg("Round-2 warm prepare + environment + controller fastpaths (embedded 
       expectedProviderLeaseId: taskId,
       expectedFingerprint: fingerprint,
       checkSessionHandoff: false,
+      providerMetadata: { agentId, runId: run2Id },
+      expiresAt: nextExpiresAt,
       overlayMetadata: {
         driver: "plugin",
         pluginId,
@@ -487,6 +508,8 @@ describePg("Round-2 warm prepare + environment + controller fastpaths (embedded 
     expect(lease2!.status).toBe("active");
     expect(lease2!.metadata?.runnerTaskReused).toBe(true);
     expect(lease2!.metadata?.runnerTaskPreviousLeaseId).toBe(lease1.id);
+    expect(lease2!.metadata?.providerMetadata).toEqual({ agentId, runId: run2Id });
+    expect(lease2!.expiresAt?.toISOString()).toBe(nextExpiresAt.toISOString());
     expect(lease2!.metadata?.workspaceProvider).toEqual({
       pluginId,
       projectId,
@@ -992,5 +1015,359 @@ describePg("Round-2 warm prepare + environment + controller fastpaths (embedded 
 
     expect(keyBeforeIgnored).toMatch(/^dir:/);
     expect(keyAfterMutatingIgnored).toBe(keyWithIgnored);
+  });
+
+  it("calls environmentResumeLease on a live attached warm plugin task so claimant runId and providerMetadata rotate before task RPCs", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const projectId = randomUUID();
+    const workspaceId = randomUUID();
+    const environmentId = randomUUID();
+    const issueId = randomUUID();
+    const run1Id = randomUUID();
+    const run2Id = randomUUID();
+    const pluginId = randomUUID();
+    const pluginKey = `paperclip.test-attached-resume-${pluginId.slice(0, 8)}`;
+    const taskId = `uk-task-${randomUUID().slice(0, 8)}`;
+    const generation = "a".repeat(64);
+    const now = new Date();
+    const initialExpiresAt = new Date(now.getTime() + 10 * 60_000).toISOString();
+    const renewedExpiresAt = new Date(now.getTime() + 30 * 60_000).toISOString();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Attached Resume Co",
+      issuePrefix: `AR${companyId.slice(0, 4).toUpperCase()}`,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Attached Resume Agent",
+      adapterType: "paperclip_runner",
+    });
+    await db.insert(projects).values({
+      id: projectId,
+      companyId,
+      name: "Attached Resume Project",
+      status: "in_progress",
+    });
+    await db.insert(executionWorkspaces).values({
+      id: workspaceId,
+      companyId,
+      projectId,
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      name: "Attached Resume WS",
+      status: "active",
+      providerType: "plugin",
+    });
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: `@paperclipai/${pluginKey}`,
+      version: "1.0.0",
+      apiVersion: 1,
+      categories: ["connector"],
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "Test Sandbox Provider",
+        description: "Test Sandbox Provider",
+        author: "test",
+        categories: ["connector"],
+        capabilities: ["environment.drivers.register"],
+        entrypoints: { worker: "worker.js" },
+        environmentDrivers: [
+          {
+            driverKey: "tasks",
+            kind: "sandbox_provider",
+            supportsTasks: true,
+            warmTaskVersion: 1,
+          },
+        ],
+      } as never,
+      status: "ready",
+      installedAt: now,
+      updatedAt: now,
+    });
+    const [environment] = await db
+      .insert(environments)
+      .values({
+        id: environmentId,
+        name: "Attached Resume Env",
+        driver: "plugin",
+        status: "active",
+        config: { pluginKey, driverKey: "tasks", runnerLifecycleMode: "warm" },
+      })
+      .returning();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      projectId,
+      executionWorkspaceId: workspaceId,
+      title: "Attached Resume Issue",
+      status: "in_progress",
+      priority: "medium",
+    });
+    await db.insert(heartbeatRuns).values([
+      { id: run1Id, companyId, agentId, status: "running", createdAt: now, updatedAt: now },
+      { id: run2Id, companyId, agentId, status: "running", createdAt: now, updatedAt: now },
+    ]);
+
+    let pluginClaimantRunId: string | null = null;
+    const call = vi.fn(async (_plugin: string, method: string, params?: Record<string, unknown>) => {
+      if (method === "environmentAcquireLease") {
+        pluginClaimantRunId = String(params?.runId ?? "");
+        return {
+          providerLeaseId: taskId,
+          expiresAt: initialExpiresAt,
+          metadata: { agentId, runId: pluginClaimantRunId, ownershipGeneration: generation, expiresAt: initialExpiresAt },
+        };
+      }
+      if (method === "environmentResumeLease") {
+        pluginClaimantRunId = String(params?.runId ?? "");
+        return {
+          providerLeaseId: taskId,
+          expiresAt: renewedExpiresAt,
+          metadata: { agentId, runId: pluginClaimantRunId, ownershipGeneration: generation, expiresAt: renewedExpiresAt },
+        };
+      }
+      if (method === "environmentTask") {
+        const lease = params?.lease as { metadata?: { providerMetadata?: { runId?: string } } } | undefined;
+        const effectiveRunId = pluginClaimantRunId ?? lease?.metadata?.providerMetadata?.runId;
+        if (params?.runId !== effectiveRunId) {
+          throw new Error("Task scope mismatch");
+        }
+        return { kind: "accepted", taskId };
+      }
+      throw new Error(`Unexpected plugin method: ${method}`);
+    });
+
+    const workerManager = {
+      isRunning: () => true,
+      call,
+      getWorker: () => ({
+        processToken: "worker-1",
+        supportedMethods: ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentTask"],
+      }),
+    } as unknown as PluginWorkerManager;
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: workerManager });
+
+    const lease1 = await runtime.acquireRunLease({
+      companyId,
+      environment: environment as Environment,
+      persistedExecutionWorkspace: { id: workspaceId, mode: "shared_workspace" },
+      issueId,
+      heartbeatRunId: run1Id,
+      agentId,
+      adapterType: "paperclip_runner",
+      runnerTaskProjectIds: [],
+    });
+    await environmentService(db).releaseLease(lease1.lease.id, "retained");
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run1Id));
+
+    mockLiveWarmSession.value = { pluginTaskId: taskId, providerLeaseId: taskId };
+    const unregisterAttached = registerAttachedTaskRunnerProbe((id) => id === taskId);
+    try {
+      const lease2 = await runtime.acquireRunLease({
+        companyId,
+        environment: environment as Environment,
+        persistedExecutionWorkspace: { id: workspaceId, mode: "shared_workspace" },
+        issueId,
+        heartbeatRunId: run2Id,
+        agentId,
+        adapterType: "paperclip_runner",
+        runnerTaskProjectIds: [],
+      });
+
+      const resumeCalls = call.mock.calls.filter(([, method]) => method === "environmentResumeLease");
+      expect(resumeCalls).toHaveLength(1);
+      expect((resumeCalls[0]![2] as { runId: string; leaseMetadata: Record<string, unknown> })).toMatchObject({
+        runId: run2Id,
+        leaseMetadata: { runnerTaskAttached: true },
+      });
+      expect(lease2.lease.metadata?.providerMetadata).toMatchObject({
+        agentId,
+        runId: run2Id,
+        ownershipGeneration: generation,
+      });
+      expect(lease2.lease.expiresAt?.toISOString()).toBe(renewedExpiresAt);
+      expect(pluginClaimantRunId).toBe(run2Id);
+
+      // A subsequent retirement stop RPC on lease2 must pass the plugin's claimant scope check.
+      await expect(
+        runtime.task({
+          companyId,
+          leaseId: lease2.lease.id,
+          expectedTaskId: taskId,
+          operation: { kind: "stop" },
+        }),
+      ).resolves.toMatchObject({ kind: "accepted", taskId });
+    } finally {
+      unregisterAttached();
+      mockLiveWarmSession.value = null;
+    }
+  });
+
+  it("falls back to fresh acquisition when environmentResumeLease refuses a live attached warm plugin task", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const projectId = randomUUID();
+    const workspaceId = randomUUID();
+    const environmentId = randomUUID();
+    const issueId = randomUUID();
+    const run1Id = randomUUID();
+    const run2Id = randomUUID();
+    const pluginId = randomUUID();
+    const pluginKey = `paperclip.test-attached-refuse-${pluginId.slice(0, 8)}`;
+    const task1Id = `uk-task-1-${randomUUID().slice(0, 8)}`;
+    const task2Id = `uk-task-2-${randomUUID().slice(0, 8)}`;
+    const now = new Date();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Attached Refuse Co",
+      issuePrefix: `AF${companyId.slice(0, 4).toUpperCase()}`,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Attached Refuse Agent",
+      adapterType: "paperclip_runner",
+    });
+    await db.insert(projects).values({
+      id: projectId,
+      companyId,
+      name: "Attached Refuse Project",
+      status: "in_progress",
+    });
+    await db.insert(executionWorkspaces).values({
+      id: workspaceId,
+      companyId,
+      projectId,
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      name: "Attached Refuse WS",
+      status: "active",
+      providerType: "plugin",
+    });
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: `@paperclipai/${pluginKey}`,
+      version: "1.0.0",
+      apiVersion: 1,
+      categories: ["connector"],
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "Test Sandbox Provider",
+        description: "Test Sandbox Provider",
+        author: "test",
+        categories: ["connector"],
+        capabilities: ["environment.drivers.register"],
+        entrypoints: { worker: "worker.js" },
+        environmentDrivers: [
+          {
+            driverKey: "tasks",
+            kind: "sandbox_provider",
+            supportsTasks: true,
+            warmTaskVersion: 1,
+          },
+        ],
+      } as never,
+      status: "ready",
+      installedAt: now,
+      updatedAt: now,
+    });
+    const [environment] = await db
+      .insert(environments)
+      .values({
+        id: environmentId,
+        name: "Attached Refuse Env",
+        driver: "plugin",
+        status: "active",
+        config: { pluginKey, driverKey: "tasks", runnerLifecycleMode: "warm" },
+      })
+      .returning();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      projectId,
+      executionWorkspaceId: workspaceId,
+      title: "Attached Refuse Issue",
+      status: "in_progress",
+      priority: "medium",
+    });
+    await db.insert(heartbeatRuns).values([
+      { id: run1Id, companyId, agentId, status: "running", createdAt: now, updatedAt: now },
+      { id: run2Id, companyId, agentId, status: "running", createdAt: now, updatedAt: now },
+    ]);
+
+    let acquisitions = 0;
+    const call = vi.fn(async (_plugin: string, method: string, params?: Record<string, unknown>) => {
+      if (method === "environmentAcquireLease") {
+        acquisitions += 1;
+        return { providerLeaseId: acquisitions === 1 ? task1Id : task2Id, metadata: { runId: params?.runId } };
+      }
+      if (method === "environmentResumeLease") {
+        return { providerLeaseId: null };
+      }
+      if (method === "environmentReleaseLease") {
+        return { providerLeaseId: String(params?.providerLeaseId ?? ""), state: "stopped" };
+      }
+      throw new Error(`Unexpected plugin method: ${method}`);
+    });
+
+    const workerManager = {
+      isRunning: () => true,
+      call,
+      getWorker: () => ({
+        processToken: "worker-1",
+        supportedMethods: ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentTask"],
+      }),
+    } as unknown as PluginWorkerManager;
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: workerManager });
+
+    const lease1 = await runtime.acquireRunLease({
+      companyId,
+      environment: environment as Environment,
+      persistedExecutionWorkspace: { id: workspaceId, mode: "shared_workspace" },
+      issueId,
+      heartbeatRunId: run1Id,
+      agentId,
+      adapterType: "paperclip_runner",
+      runnerTaskProjectIds: [],
+    });
+    await environmentService(db).releaseLease(lease1.lease.id, "retained");
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run1Id));
+
+    mockLiveWarmSession.value = { pluginTaskId: task1Id, providerLeaseId: task1Id };
+    const unregisterAttached = registerAttachedTaskRunnerProbe((id) => id === task1Id);
+    try {
+      const lease2 = await runtime.acquireRunLease({
+        companyId,
+        environment: environment as Environment,
+        persistedExecutionWorkspace: { id: workspaceId, mode: "shared_workspace" },
+        issueId,
+        heartbeatRunId: run2Id,
+        agentId,
+        adapterType: "paperclip_runner",
+        runnerTaskProjectIds: [],
+      });
+
+      expect(lease2.lease.providerLeaseId).toBe(task2Id);
+      expect(call.mock.calls.map(([, method]) => method)).toEqual([
+        "environmentAcquireLease",
+        "environmentResumeLease",
+        "environmentReleaseLease",
+        "environmentAcquireLease",
+      ]);
+    } finally {
+      unregisterAttached();
+      mockLiveWarmSession.value = null;
+    }
   });
 });

@@ -62,7 +62,7 @@ describe("projects.share-project grader", () => {
     expect(failed(unlinked)).toEqual(["owner-access-page-linked", "saved-project-link"]);
   });
 
-  it("finishes a card-only answer on the opened access page, and still follows or requires a reply link otherwise", async () => {
+  it("accepts the access page the owner opened from a reply or a card, and otherwise requires a working reply link", async () => {
     const ctx = { input: { page: { url: () => "https://fixture.test/COM/chat" } } } as never;
     const card = valid(""); card.links = [];
     await expect(verifyShareHandoff(ctx, card.state, card, verifyInternalResult)).resolves.toBeUndefined();
@@ -71,6 +71,9 @@ describe("projects.share-project grader", () => {
       await expect(verifyShareHandoff(ctx, broken.state, broken, verifyInternalResult)).rejects.toThrow("No independently matched result link was rendered");
     }
     const replied = valid(), follow = vi.fn(async () => {});
+    await verifyShareHandoff(ctx, replied.state, replied, follow);
+    expect(follow).not.toHaveBeenCalled();
+    replied.state.ownerAccessLink = { href: null, opened: false };
     await verifyShareHandoff(ctx, replied.state, replied, follow);
     expect(follow).toHaveBeenCalledOnce();
   });

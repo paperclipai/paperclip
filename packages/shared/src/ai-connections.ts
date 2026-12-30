@@ -275,7 +275,8 @@ export const createAiConnectionSchema = z
         (v.routing.kind === "bedrock" && v.provider !== "anthropic") ||
         ((v.routing.kind === "boundless" ||
           v.routing.kind === "youcom-inference" ||
-          v.routing.kind === "microsoft-foundry") &&
+          v.routing.kind === "microsoft-foundry" ||
+          v.routing.kind === "aws-agentcore") &&
           v.provider !== "openai"))
     )
       ctx.addIssue({ code: "custom", message: "Routing requires the matching provider and API authentication." });
@@ -283,6 +284,18 @@ export const createAiConnectionSchema = z
       ctx.addIssue({ code: "custom", message: "The provider must match the endpoint’s API format." });
     if (v.routing?.auth === "none" || v.routing?.kind === "plugin") {
       if (v.apiKey || v.loginSessionId) ctx.addIssue({ code: "custom", message: "Provide only the selected authentication method." });
+      return;
+    }
+    if (
+      v.routing?.kind === "aws-agentcore" &&
+      v.routing.awsAgentcore?.authMode === "iam_role_oidc"
+    ) {
+      if (v.loginSessionId) {
+        ctx.addIssue({
+          code: "custom",
+          message: "Provide only the selected authentication method.",
+        });
+      }
       return;
     }
     if (

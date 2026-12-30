@@ -343,8 +343,11 @@ launcher also removes Playwright's default cache in the shared temporary
 directory.
 
 Landlock hides a path by leaving its ancestors ungranted, and an ungranted
-directory accepts no new entries. Agents must keep creating files in `/tmp`, so
-a sandboxed attempt creates its root in `/var/tmp` instead of `/tmp`. The
+directory accepts no new entries. Agents must keep creating files in `/tmp` and
+`/var/tmp` (Codex's SQLite puts temporary files in `/var/tmp` and cannot start
+without it), so a sandboxed attempt creates its root in the highest writable
+directory above the checkout, such as `/home/runner` in CI. Hiding the checkout
+already leaves that directory ungranted. `/var/tmp` is the fallback. The
 agent's workspace, home and Paperclip home stay readable inside that root. If
 harness material would stay under the shared temporary directory or contain the
 agent's state, the launcher fails the attempt in CI and warns elsewhere. The E2E server entry starts each `paperclip-runnerd` (through `spawn`,

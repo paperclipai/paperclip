@@ -26,6 +26,8 @@ const NATIVE_PROBE_CAUSES = [
   ["model-mismatch", /missing or mismatched provider model/i],
   ["runtime-identity", /no matching provider identity|no observed model or read-only runtime identity/i],
   ["empty-response", /returned no response or observed model/i],
+  ["state-database", /sqlite state runtime|unable to open database file/i],
+  ["codex-startup", /failed to start codex provider/i],
   ["session-open", /session\.open/],
 ] as const;
 export type NativeProbeCause = typeof NATIVE_PROBE_CAUSES[number][0];

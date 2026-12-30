@@ -97,7 +97,7 @@ export const newCompanyIdentityCases: readonly ChatCatalogCase[] = [identityDefi
   } catch (error) { await restoreOriginalNames(ctx); throw error; }
 }, gradeNewCompany, {
   authentication: "human-session", requiredCredentials: ["OPENROUTER_API_KEY"], attemptTimeoutMs: 600_000,
-  oracleVersion: "paperclip.chat-catalog.identity.new-company.v4",
+  oracleVersion: "paperclip.chat-catalog.identity.new-company.v5",
   sourceFiles: ["chat-catalog-domains/identity-new-company.ts", "chat-catalog-domains/turn-response-card.ts", "chat-rendered-links.ts", "chat-catalog-domains/identity-new-company-native.ts", "chat-catalog-domains/identity-new-company-native-proof.ts", "chat-catalog-domains/identity-wizard.ts", "chat-catalog-domains/identity-private-browser.ts", "chat-catalog-domains/identity-private-browser-worker.ts", "chat-catalog-domains/identity-private-browser-steps.ts", "chat-catalog-domains/private-child-failure.ts", "chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-scenarios/onboarding.yaml"],
   async act(ctx, state) {
     remainingIdentityObservationBudget(ctx);

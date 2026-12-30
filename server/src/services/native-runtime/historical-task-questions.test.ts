@@ -450,6 +450,10 @@ describe("historical task questions", () => {
     const feedback = await nativeCompletionFeedback(db, f.runId, done);
     expect(feedback).toContain("withdraw");
     expect(feedback).not.toContain("Tell the user to accept or decline");
+    expect(feedback).toContain(`POST /api/issues/${f.issueId}/interactions/${f.question.id}/withdraw`);
+    expect(feedback).toContain("even if another agent created it");
+    await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, f.issueId));
+    expect(await nativeCompletionFeedback(db, f.runId, done)).not.toContain("even if another agent created it");
   });
 
   it.each([

@@ -3,6 +3,7 @@ import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 
 import { unresolvedSlackPublicationCondition } from "../../connectors/slack-publication.js";
 import { unresolvedMicrosoftTeamsPublicationCondition } from "../../connectors/microsoft-teams-publication.js";
+import { unresolvedDiscordPublicationCondition } from "../../connectors/discord-publication.js";
 
 import { settleExternalConversation } from "../../slack-conversation-lifecycle.js";
 
@@ -74,6 +75,7 @@ export function createChatPublicationQueue(db: Db, options: PublicationQueueOpti
       )`,
       sql`not (${unresolvedSlackPublicationCondition()})`,
       sql`not (${unresolvedMicrosoftTeamsPublicationCondition()})`,
+      sql`not (${unresolvedDiscordPublicationCondition()})`,
       // An explicit Board send promises both delivery and work. Keep
       // its text/files pending until the durable wake has been accepted.
       sql`not exists (select 1 from chat_actions a where a.company_id = ${chatPublications.companyId} and a.endpoint_id = ${chatPublications.endpointId} and a.provider_action_id = 'board-comment:' || ${chatPublications.commentId}::text and a.conversation_id = ${chatPublications.conversationId} and a.kind in ('slack_board_message', 'teams_board_message') and a.status = 'received' and a.payload->>'commentId' = ${chatPublications.commentId}::text)`,

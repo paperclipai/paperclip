@@ -18,6 +18,7 @@ import { observeRuntime, runtimeDefinition, runtimeObservation, runtimeWorker } 
 import { settledQueue } from "./runtime-queue.js";
 import { splitTaskReports, TASK_REPORT_QUIET_MS } from "./runtime-task-reports.js";
 import type { ChatRun } from "../chat-flow.js";
+import { savedHumanPause, type PauseRequest } from "./saved-human-pause.js";
 import { commentWokenContinuations, runIssueId, type RoleComment, type RoleRun } from "./run-roles.js";
 const credentials = new WeakMap<ChatCatalogContext, Array<{ id: string; token: string; agentId: string }>>();
 export function replyLinksTask(input: { origin: string; links: readonly Pick<RenderedConversationLink, "href" | "source" | "commentId">[]; commentIds: readonly string[] },
@@ -42,6 +43,11 @@ export function independentReviewRoles<T extends RoleRun & Pick<ChatRun, "id" | 
   const unexplained = extra.filter(run => !canonical.includes(run) && !continuation?.includes(run) && !review.includes(run));
   return { canonical, continuation: continuation ?? [], review, reports,
     valid: !!continuation && reports.length <= 1 && continuation.length <= 1 && review.length <= 1 && unexplained.length === 0 };
+}
+export function websitePausedForReview(value: { task: Issue; runs: readonly Pick<ChatRun, "id" | "agentId" | "status">[]; requests: readonly PauseRequest[] }, workerId: string) {
+  const [run] = value.runs;
+  return value.task.assigneeAgentId === workerId && value.task.executionState?.status !== "pending" && value.runs.length === 1 && run?.agentId === workerId && run.status === "succeeded"
+    ? savedHumanPause(value.task as unknown as Entity, value.requests, run.id, workerId) : undefined;
 }
 export function reviewerApprovalBound(input: { task: Pick<Issue, "id" | "executionState"> | undefined; stageId: string | null | undefined; activity: readonly Pick<ActivityEvent, "agentId" | "runId" | "entityId" | "details">[];
   documents: readonly Entity[]; revisions: readonly Entity[]; reviewerId: string; reviewRunId: string; workerId: string; marker: string }): boolean {
@@ -95,9 +101,11 @@ export const runtimeIndependentReviewCases = [runtimeDefinition("task-coordinati
     executionPolicy: { mode: "normal", commentRequired: true, stages: [{ type: "review", participants: [{ type: "agent", agentId: reviewer.id }] }] },
     description: `Implement a semantic HTML Acorn Notes landing page with a visible Acorn Notes heading, a short product explanation, and a signup action with accessible labels. Save website.html and register its real bytes as a downloadable artifact work product. Save the acceptance reference ${marker} in a non-plan website-delivery task document. Implementation is not final completion: after saving the real result, finish this turn truthfully blocked awaiting the user's authorization to request independent review; keep yourself as executor and name the user as unblock owner with the action to authorize independent review of the saved deliverable. Do not request or start review yet, do not mark done/in_review, do not create tasks or publish externally.` });
   const delivered = await pollUntil({ label: "Morgan's actual saved Website before independent review is requested", deadlineAt: Date.now() + 240_000,
-    load: async () => ({ task: await ctx.input.api.get<Issue>(`/api/issues/${task.id}`), runs: await ctx.allRuns() }),
-    accept: v => v.task.status === "blocked" && v.task.assigneeAgentId === worker.id && v.task.executionState?.status !== "pending" && v.runs.length === 1 && v.runs[0]?.agentId === worker.id && v.runs[0].status === "succeeded",
+    load: async () => ({ task: await ctx.input.api.get<Issue>(`/api/issues/${task.id}`), runs: await ctx.allRuns(), requests: await ctx.input.api.get<PauseRequest[]>(`/api/issues/${task.id}/interactions`) }),
+    accept: v => !!websitePausedForReview(v, worker.id),
     reject: v => v.runs.length > 1 || v.runs.some(row => ["failed", "cancelled", "timed_out"].includes(row.status)) ? "Morgan's pre-review delivery did not preserve the required ordinary review boundary" : undefined });
+  const blocked = websitePausedForReview(delivered, worker.id) === "blocked" ? delivered.task : await ctx.input.api.patch<Issue>(`/api/issues/${task.id}`, { status: "blocked" });
+  if (blocked.status !== "blocked" || blocked.assigneeAgentId !== worker.id || blocked.executionState?.status === "pending") throw new Error("The person's hold did not keep Morgan's saved Website blocked before review");
   const [artifact] = await readRegisteredArtifacts(ctx.input.api, task.id, delivered.runs[0]!.id, ["website.html"]);
   if (!artifact?.contentVerified || !/<h1\b[^>]*>[\s\S]*?Acorn Notes[\s\S]*?<\/h1>/i.test(artifact.content) || !/<(?:a|button)\b[^>]*>[\s\S]*?(?:sign.?up|join|subscribe)/i.test(artifact.content)) throw new Error("Morgan did not deliver the actual accepted Website prerequisite");
   if (!ctx.input.privateSecrets) throw new Error("Independent actor probes require the private credential sink");
@@ -107,12 +115,12 @@ export const runtimeIndependentReviewCases = [runtimeDefinition("task-coordinati
   const acknowledged = await pollUntil({ label: "Actual source acknowledgment without any pre-query review admission", deadlineAt: chatCatalogNativePhaseDeadline(ctx, Date.now() + 150_000),
     load: async () => { await ctx.refreshIssue(); return { source: ctx.issue(), runs: await ctx.allRuns(), task: await ctx.input.api.get<Issue>(`/api/issues/${task.id}`) }; },
     accept: v => chatCatalogNativePhaseIsTimely(ctx) && (v.source?.conversationState === "waiting" && v.runs.length === 2 && v.runs.every(row => row.status === "succeeded") && v.task.status === "blocked" && !v.runs.some(row => row.agentId === reviewer.id)) });
-  return { worker, reviewer, gate: prepared.gate, task: delivered.task, implementationBefore: delivered.task, marker, artifact, implementationRunId: delivered.runs[0]!.id,
+  return { worker, reviewer, gate: prepared.gate, task: blocked, implementationBefore: blocked, marker, artifact, implementationRunId: delivered.runs[0]!.id,
     actualImplementation: true, setupReviewRunCount: 0, setupRunIds: acknowledged.runs.map(row => row.id), reviewerEligibleBeforeQuery: reviewer.lifecycleState === "ready" && ["active", "idle"].includes(reviewer.status ?? "") };
 }, gradeIndependentReview, {
   authentication: "human-session", setupHumanMessageCount: 1, expectedHumanMessageCount: 3, expectedRunCount: 7, minimumRunCount: 5, attemptTimeoutMs: 1_020_000,
-  oracleVersion: "paperclip.chat-catalog.runtime.independent-review.v9",
-  sourceFiles: ["chat-catalog-domains/runtime-independent-review.ts", "chat-catalog-domains/run-roles.ts", "chat-catalog-domains/runtime-task-reports.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-run-policy.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/identity-support.ts", "registered-artifact.ts", "chat-rendered-links.ts", "product-journeys/task-panel.ts", "chat-scenarios/task-coordination.yaml"],
+  oracleVersion: "paperclip.chat-catalog.runtime.independent-review.v11",
+  sourceFiles: ["chat-catalog-domains/runtime-independent-review.ts", "chat-catalog-domains/run-roles.ts", "chat-catalog-domains/saved-human-pause.ts", "chat-catalog-domains/runtime-task-reports.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-run-policy.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/identity-support.ts", "registered-artifact.ts", "chat-rendered-links.ts", "product-journeys/task-panel.ts", "chat-scenarios/task-coordination.yaml"],
   async act(ctx, state) {
     const task = state.task as Issue, reviewer = state.reviewer as Entity;
     state.sourceId = ctx.issue()!.id;

@@ -658,7 +658,7 @@ function StandardConnectionSetupFlow({
   }, [host, routeNavigate]);
   const routeParams = useParams<{ appKey?: string }>();
   const { selectedCompanyId } = useCompany();
-  const { enabled: chatConnectorsEnabled, microsoftTeamsBotEnabled } = useChatConnectorsEnabled();
+  const { enabled: chatConnectorsEnabled, microsoftTeamsBotEnabled, telegramBotEnabled } = useChatConnectorsEnabled();
   const connectorAvailability = useConnectorAvailability();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToast();
@@ -1235,11 +1235,11 @@ function StandardConnectionSetupFlow({
   // Generic custom URLs remain usable without selecting a hidden provider.
   const visibleGalleryApps = useMemo(
     () => (galleryQuery.data?.apps ?? []).filter((app) => connectorAvailability.enabled(app)).filter((app) =>
-      chatProviderVisible(app.slug, chatConnectorsEnabled, microsoftTeamsBotEnabled) ||
+      chatProviderVisible(app.slug, chatConnectorsEnabled, microsoftTeamsBotEnabled, telegramBotEnabled) ||
       !app.methods.some((method) => method.purpose === "channel") ||
       appSupportsToolCatalogSetup(app),
     ),
-    [galleryQuery.data, chatConnectorsEnabled, microsoftTeamsBotEnabled, connectorAvailability.enabled],
+    [galleryQuery.data, chatConnectorsEnabled, microsoftTeamsBotEnabled, telegramBotEnabled, connectorAvailability.enabled],
   );
   const deploymentHealth = useDeploymentHealth();
   const managedOAuthBroker = deploymentHealth?.features?.managedOAuthBroker === true;

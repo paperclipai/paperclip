@@ -14,12 +14,13 @@ import {
   readCachedPermissionGrant,
 } from "./membership-read-cache.js";
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { inUuidArray } from "../database-id-filter.js";
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import { withHumanDirectedWork } from "./human-directed-work.js";
+import { humanDirectedRunIssueSql, withHumanDirectedWork } from "./human-directed-work.js";
 import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-authority.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import {
@@ -681,7 +682,7 @@ function issuePrivacyPrincipal(actor: AuthorizationActor) {
   return null;
 }
 
-type PrivacyPrincipalIdValue = ReturnType<typeof sql.placeholder> | string | typeof heartbeatRuns.responsibleUserId;
+type PrivacyPrincipalIdValue = ReturnType<typeof sql.placeholder> | string | typeof heartbeatRuns.responsibleUserId | SQL;
 type PrivacyPrincipalSpec = { type: "user" | "agent"; id: PrivacyPrincipalIdValue };
 type SingleActorPrivacyShape = "none" | "user" | "agent:0" | "agent:1" | "agent:2";
 
@@ -1445,7 +1446,11 @@ type ReadAuthorizationSnapshot = {
   issues: Map<string, IssueAuthorizationRow & IssuePrivacyRow & { readable?: boolean }>;
   projects: Map<string, ProjectAuthorizationRow & Partial<ProjectPrivacyRow> & { readable?: boolean }>;
   agents: Map<string, AgentAuthorizationRow | null>;
-  runs: Map<string, { companyId: string; agentId: string; contextSnapshot: Record<string, unknown> } | null>;
+  runs: Map<string, {
+    companyId: string; agentId: string; contextSnapshot: Record<string, unknown>;
+    /** Null means no human direction. Omit when the query did not check. */
+    humanDirectedIssueId?: string | null;
+  } | null>;
   memo: Map<string, Promise<unknown>>;
   /** Whether a user row exists, read in the same request. */
   users?: Map<string, boolean>;
@@ -1579,19 +1584,24 @@ export function authorizationService(db: Db | DbTransaction) {
   return createAuthorizationService(db);
 }
 
-/** Select each run's responsible person, privacy and policy together.
- * Reuse the normal decision for trust
- * boundaries, dashboard conversations and both delegated identities. */
+/** Check each run with its own agent, authorizing user and responsible person.
+ * The caller supplies current delegations, never an agent/user cross product.
+ * The normal decision still checks trust boundaries and personal conversations. */
 export async function readableAgentRunIds(
-  db: Db | DbTransaction, actor: AuthorizationActor, runIds: readonly string[],
+  db: Db | DbTransaction, companyId: string, authorizingUsers: ReadonlyMap<string, string>, runIds: readonly string[],
 ) {
-  if (!runIds.length || actor.type !== "agent" || !actor.agentId || !actor.companyId || !actor.authorizingUserId) {
-    return new Set<string>();
-  }
-  const { companyId, agentId } = actor;
+  if (!runIds.length || !authorizingUsers.size) return new Set<string>();
+  const operator = alias(authUsers, "run_operator");
+  const membership = alias(companyMemberships, "operator_membership");
+  const delegations = sql`unnest(${sql.param([...authorizingUsers.keys()])}::uuid[],
+    ${sql.param([...authorizingUsers.values()])}::text[]) as delegated(agent_id, user_id)`;
   const responsible = heartbeatRuns.responsibleUserId;
   const rows = await db.select({
     runId: heartbeatRuns.id, responsible, userId: authUsers.id, membership: companyMemberships,
+    humanDirectedIssueId: humanDirectedRunIssueSql(),
+    operatorId: operator.id, operatorMembership: membership,
+    agent: { id: agents.id, companyId: agents.companyId, role: agents.role, status: agents.status,
+      reportsTo: agents.reportsTo, permissions: agents.permissions },
     policy: sql<Record<string, unknown>>`jsonb_build_object('executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy')`,
     issue: {
       id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
@@ -1604,35 +1614,44 @@ export async function readableAgentRunIds(
     },
     project: { id: projects.id, companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy },
   }).from(heartbeatRuns)
+    .innerJoin(delegations, sql`delegated.agent_id = ${heartbeatRuns.agentId}`)
+    .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
+    .innerJoin(operator, sql`${operator.id} = delegated.user_id and delegated.user_id <> ''`)
+    .innerJoin(membership, and(eq(membership.companyId, heartbeatRuns.companyId),
+      eq(membership.principalType, "user"), eq(membership.principalId, operator.id), eq(membership.status, "active")))
     .innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
       eq(issues.id, sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId})`)))
     .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, issues.companyId)))
     .leftJoin(authUsers, eq(authUsers.id, responsible))
     .leftJoin(companyMemberships, and(eq(companyMemberships.companyId, heartbeatRuns.companyId),
       eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, responsible), eq(companyMemberships.status, "active")))
-    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), inUuidArray(heartbeatRuns.id, runIds),
+    .where(and(eq(heartbeatRuns.companyId, companyId), inUuidArray(heartbeatRuns.id, runIds),
       isNull(issues.hiddenAt), isNull(issues.harnessKind),
-      await issueReadSqlCondition(db, actor),
+      issuePrivacyPrincipalConditionForPrincipal({ type: "agent", id: sql`${heartbeatRuns.agentId}` }, { joinedProject: true }),
+      issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: sql`${operator.id}` }, { joinedProject: true }),
       or(isNull(responsible), and(sql`${companyMemberships.id} is not null`,
         issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: responsible }, { joinedProject: true })))));
 
   const memo: ReadAuthorizationSnapshot["memo"] = new Map();
   const users = new Map<string, boolean>();
   for (const row of rows) {
+    users.set(row.operatorId, true);
+    memo.set(`membership:${companyId}:user:${row.operatorId}`, Promise.resolve(row.operatorMembership));
     if (!row.responsible) continue;
     users.set(row.responsible, !!row.userId);
     memo.set(`membership:${companyId}:user:${row.responsible}`, Promise.resolve(row.membership));
   }
   const decisions = await mapWithConcurrency(rows, READ_DECISION_CONCURRENCY, async row => {
-    const { runId, issue, project } = row;
+    const { runId, issue, project, agent, operatorId } = row;
+    const agentId = agent.id;
     const authorization = createAuthorizationService(db, {
-      memo, users, agents: new Map(), projects: project ? new Map([[project.id, project]]) : new Map(),
-      runs: new Map([[runId, { companyId, agentId, contextSnapshot: row.policy }]]),
-      // Both privacy predicates were applied in the SQL above for this exact pair.
+      memo, users, agents: new Map([[agentId, agent]]), projects: project ? new Map([[project.id, project]]) : new Map(),
+      runs: new Map([[runId, { companyId, agentId, contextSnapshot: row.policy, humanDirectedIssueId: row.humanDirectedIssueId }]]),
+      // All three privacy predicates were applied for this exact run.
       issues: new Map([[issue.id, { ...issue, readable: true }]]),
     });
     return authorization.decide({
-      actor: { ...actor, runId, onBehalfOfUserId: row.responsible, onBehalfOfMemberships: undefined },
+      actor: { type: "agent", companyId, agentId, runId, authorizingUserId: operatorId, onBehalfOfUserId: row.responsible },
       action: "issue:read", resource: { type: "issue", companyId, issueId: issue.id },
     });
   });
@@ -2415,6 +2434,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       teamBoundary,
     });
     if (!input.actor.runId || resolution.kind !== "low_trust_review") return resolution;
+    const retained = readSnapshot?.runs.get(input.actor.runId);
+    if (retained?.humanDirectedIssueId !== undefined && retained.companyId === input.companyId &&
+      retained.agentId === input.actorAgent.id && resolution.boundary.companyId === input.companyId) {
+      return retained.humanDirectedIssueId ? { ...resolution, humanDirectedIssueId: retained.humanDirectedIssueId } : resolution;
+    }
     return withHumanDirectedWork(db, resolution, {
       companyId: input.companyId, agentId: input.actorAgent.id, runId: input.actor.runId,
     });

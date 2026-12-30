@@ -380,7 +380,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     expect(off.definitions().map(tool => tool.name)).not.toEqual(expect.arrayContaining([tools[0]]));
     // A hidden tool called by name says the feature is off, so the agent does not report an empty list.
     await expect(off.execute({ tool: "list_responsibilities", callId: randomUUID(), arguments: {} }))
-      .rejects.toThrow("Areas and responsibilities are turned off");
+      .rejects.toThrow(/Areas and responsibilities are turned off(?!.*<prefix>).*\/company\/settings\/instance\/experimental/);
 
     const on = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, responsibilitiesEnabled: true });
     expect(on.definitions()).toHaveLength(off.definitions().length + tools.length);
@@ -482,7 +482,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     expect(questions.description).toContain("resolve-from-comment");
     expect(questions.description).toContain("Existing resolver permissions still apply");
     expect(questions.description).toContain("Do not fabricate answer links");
-    expect(questions.description).toContain("put a Markdown link to that page in the card's description");
+    expect(questions.description).toContain("put a Markdown link to that page in prompt or, for questions, in payload.questionSet.description");
     expect(JSON.stringify(questions.inputSchema)).toContain("at least two meaningful options");
     expect(questions.inputSchema).toMatchObject({ properties: { payload: { properties: { questionSet: {
       properties: { questions: { items: { properties: { answerMode: { enum: ["single_select", "multi_select", "text"] } } } } },
@@ -1318,7 +1318,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     }
   });
 
-  it("dispatches hire_agent with fixed caller context and replays its API receipt", async () => {
+  it.each(["idle", "pending_approval"])("dispatches hire_agent with fixed caller context and replays its %s receipt", async status => {
     const previousEnabled = process.env.PAPERCLIP_RUNNER_API_TOOLS_ENABLED;
     const previousCompanies = process.env.PAPERCLIP_RUNNER_API_TOOLS_COMPANY_IDS;
     const previousSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
@@ -1326,7 +1326,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     process.env.PAPERCLIP_RUNNER_API_TOOLS_ENABLED = "true";
     process.env.PAPERCLIP_RUNNER_API_TOOLS_COMPANY_IDS = companyId;
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ id: randomUUID(), status: "active" }), {
+      new Response(JSON.stringify({ agent: { id: randomUUID(), status }, approval: status === "idle" ? null : { id: randomUUID() } }), {
         status: 201,
         headers: { "content-type": "application/json" },
       }),
@@ -1341,7 +1341,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       });
       const call = {
         tool: "hire_agent",
-        callId: "hire-agent-receipt",
+        callId: `hire-agent-receipt-${status}`,
         arguments: {
           name: "QA teammate",
           role: "qa",
@@ -1352,6 +1352,11 @@ describe("PaperclipRunnerToolAuthority", () => {
       } as const;
       const first = await authority.execute(call);
       expect(first).toMatchObject({ ok: true, status: 201, apiOperationId: "POST /api/companies/{companyId}/agent-hires" });
+      if (status === "idle") {
+        expect(first).toMatchObject({ hireGuidance: expect.stringContaining("does not need activation") });
+      } else {
+        expect(first).not.toHaveProperty("hireGuidance");
+      }
       expect(fetchMock).toHaveBeenCalledTimes(1);
       const [url, request] = fetchMock.mock.calls[0] as [string, RequestInit];
       expect(String(url)).toBe(`http://runner-test.invalid/api/companies/${companyId}/agent-hires`);
@@ -1618,6 +1623,39 @@ describe("PaperclipRunnerToolAuthority", () => {
         (entry) => entry.action === "issue.thread_interaction_created",
       ),
     ).toHaveLength(1);
+  });
+
+  it("keeps the description of a question card wherever the agent sends it", async () => {
+    const binding = { companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID(), runId: randomUUID() };
+    await db.insert(companies).values({ id: binding.companyId, name: "Card text", issuePrefix: "QCD" });
+    await db.insert(agents).values({ id: binding.agentId, companyId: binding.companyId, name: "Lead", role: "ceo", adapterType: "paperclip_runner", status: "active" });
+    await db.insert(issues).values({ id: binding.issueId, companyId: binding.companyId, title: "Hire Morgan", status: "in_progress", assigneeAgentId: binding.agentId });
+    await db.insert(heartbeatRuns).values({ id: binding.runId, companyId: binding.companyId, agentId: binding.agentId, status: "running",
+      runtimeMode: "native", nativeIssueId: binding.issueId, invocationSource: "assignment", contextSnapshot: { issueId: binding.issueId } });
+    await db.update(issues).set({ executionRunId: binding.runId }).where(eq(issues.id, binding.issueId));
+    const authority = new PaperclipRunnerToolAuthority(db, binding);
+    const prompt = "I can't hire Morgan because hiring is turned off for me.";
+    const description = "Use the [hire form](/COM/agents/new).";
+    const options = [{ id: "enable", label: "Turn on hiring" }, { id: "self", label: "I'll hire Morgan" }];
+    const flat = { questions: [{ id: "proceed", prompt: "How should we proceed?", required: true, selectionMode: "single", options }] };
+    const questionSet = { schema: "paperclip.question_set.v1", questions: [
+      { id: "proceed", prompt: "How should we proceed?", required: true, answerMode: "single_select", options },
+    ] };
+    const ask = async (key: string, payload: Record<string, unknown>) => (await authority.execute({
+      tool: "request_human_input", callId: randomUUID(), arguments: { idempotencyKey: key, interactionKind: "questions",
+        title: "Hire Morgan", prompt, continuationPolicy: "wake_assignee", payload },
+    }) as { interaction: { id: string; summary: string; payload: { questionSet?: { description?: string } } } }).interaction;
+
+    const card = await ask("flat", { ...flat, description });
+    expect(card.summary).toBe(`${prompt}\n\n${description}`);
+    expect((await ask("flat", { ...flat, description })).id).toBe(card.id);
+    expect((await ask("flat-repeat", { ...flat, description: prompt })).summary).toBe(prompt);
+    const inSet = await ask("set", { questionSet, description });
+    expect(inSet).toMatchObject({ summary: prompt, payload: { questionSet: { description } } });
+    expect((await ask("set-both", { questionSet: { ...questionSet, description: "Hiring needs a person." }, description })).payload.questionSet?.description)
+      .toBe(`Hiring needs a person.\n\n${description}`);
+    expect((await ask("set-same", { questionSet: { ...questionSet, description }, description })).payload.questionSet?.description).toBe(description);
+    await expect(ask("too-long", { ...flat, description: "d".repeat(1000) })).rejects.toThrow(/questionSet\.description/);
   });
 
   it("does not project a foreign-company task through approval context", async () => {
