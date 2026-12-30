@@ -6,9 +6,16 @@ import type { IdleMcpBrokerIdentitySnapshot } from "./public-mcp/idle-wake-proof
 import { idleMcpWorkQuery } from "./public-mcp/idle-work-query.js";
 import { idleExternalAgentIncomingWorkQuery } from "../modules/external-agents/index.js";
 import { apiWakeFingerprint, createApiWakeAdmission, type ApiWakeAdmission } from "./idle-api-wake-admission.js";
+import {
+  createTelegramWakeAdmission,
+  telegramWakeFingerprint,
+  type TelegramWakeAdmission,
+} from "./idle-telegram-wake-admission.js";
+import { credentialFingerprint } from "./chat-channels/credential-fingerprint.js";
 import { createHash } from "node:crypto";
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import {
+  chatActions,
   chatEndpoints,
   chatGitHubRegistrations,
   connectionGrants,
@@ -66,6 +73,7 @@ export interface IdleWebhookBrokerIdentities {
 export interface IdleIncomingWakeProof {
   capability: IdleIncomingWakeCapability;
   apiWakeAdmission?: ApiWakeAdmission;
+  telegramWakeAdmission?: TelegramWakeAdmission;
   completedActionIds?: readonly string[];
   mcp?: IdleMcpSleepProof;
   connectionIds: string[];
@@ -147,6 +155,147 @@ export async function readIdleIncomingWakeProof(
       keys: rows.map(row => ({ fingerprint: apiWakeFingerprint({ stackId, ownerId: input.ownerId,
         challenge: capability.apiKeyProof!.challenge, keyHash: row.keyHash }),
         expiresAt: row.expiresAt === null ? null : new Date(row.expiresAt).toISOString() })),
+    });
+  }
+  if (capability.routes.includes("telegram-webhook-http-v1")) {
+    const stackId = process.env.PAPERCLIP_CLOUD_STACK_ID;
+    if (!stackId || !capability.telegramWebhookProof) {
+      throw new Error("Telegram webhook wake challenge is missing");
+    }
+    await beforeRead();
+    const telegramRows = await tx
+      .select({ endpoint: chatEndpoints, connection: toolConnections })
+      .from(chatEndpoints)
+      .innerJoin(
+        toolConnections,
+        and(
+          eq(toolConnections.id, chatEndpoints.connectionId),
+          eq(toolConnections.companyId, chatEndpoints.companyId),
+        ),
+      )
+      .where(
+        and(
+          eq(chatEndpoints.provider, "telegram"),
+          eq(chatEndpoints.status, "active"),
+          eq(toolConnections.status, "active"),
+          eq(toolConnections.enabled, true),
+          eq(toolConnections.transport, "chat_sdk"),
+          eq(toolConnections.connectionPurpose, "channel"),
+          sql`exists (select 1 from companies where id=${chatEndpoints.companyId} and status <> 'archived')`,
+        ),
+      )
+      .limit(1001);
+    remaining();
+    if (telegramRows.length > 1000) {
+      throw new Error("Too many Telegram endpoints to certify wake admission");
+    }
+    const stopReceiptsByEndpoint = new Map<
+      string,
+      Array<{
+        companyId: string;
+        providerActionId: string;
+        payload: Record<string, unknown>;
+      }>
+    >();
+    if (telegramRows.length > 0) {
+      await beforeRead();
+      const receipts = await tx
+        .select({
+          companyId: chatActions.companyId,
+          endpointId: chatActions.endpointId,
+          providerActionId: chatActions.providerActionId,
+          payload: chatActions.payload,
+        })
+        .from(chatActions)
+        .where(
+          and(
+            inArray(
+              chatActions.endpointId,
+              telegramRows.map((row) => row.endpoint.id),
+            ),
+            eq(chatActions.kind, "telegram_stop_subscription"),
+            eq(chatActions.status, "processed"),
+            sql`${chatActions.result}->>'code' = 'telegram_stop_subscription_confirmed'`,
+          ),
+        )
+        .limit(10001);
+      remaining();
+      if (receipts.length > 10000) {
+        throw new Error("Too many Telegram stop receipts to inspect");
+      }
+      for (const receipt of receipts) {
+        const list = stopReceiptsByEndpoint.get(receipt.endpointId) ?? [];
+        list.push({
+          companyId: receipt.companyId,
+          providerActionId: receipt.providerActionId,
+          payload: receipt.payload,
+        });
+        stopReceiptsByEndpoint.set(receipt.endpointId, list);
+      }
+    }
+    const certifiedEndpoints: { publicId: string; fingerprint: string }[] = [];
+    for (const { endpoint, connection } of telegramRows) {
+      const setup = endpoint.setup as unknown as Record<string, unknown>;
+      const transport = setup.telegramTransport;
+      const webhookVerifiedAt = setup.webhookVerifiedAt;
+      const webhookSecretSha256 = setup.webhookSecretSha256;
+      const runtimeGeneration = setup.runtimeGeneration;
+      if (
+        transport === "long_polling" ||
+        transport !== "webhook" ||
+        typeof webhookVerifiedAt !== "string" ||
+        webhookVerifiedAt.length === 0 ||
+        typeof webhookSecretSha256 !== "string" ||
+        !/^[a-f0-9]{64}$/.test(webhookSecretSha256) ||
+        !/^[A-Za-z0-9_-]{43}$/.test(endpoint.publicId) ||
+        typeof runtimeGeneration !== "number" ||
+        !Number.isSafeInteger(runtimeGeneration) ||
+        runtimeGeneration < 1 ||
+        typeof endpoint.botExternalId !== "string" ||
+        !/^[1-9][0-9]{0,15}$/.test(endpoint.botExternalId)
+      ) {
+        continue;
+      }
+      const credFp = credentialFingerprint(connection.credentialSecretRefs);
+      const receipts = stopReceiptsByEndpoint.get(endpoint.id) ?? [];
+      const hasStopReceipt = receipts.some((receipt) => {
+        if (receipt.companyId !== endpoint.companyId) return false;
+        const p = receipt.payload;
+        if (
+          p.version !== 1 ||
+          p.runtimeGeneration !== runtimeGeneration ||
+          p.credentialFingerprint !== credFp ||
+          p.botUserId !== endpoint.botExternalId ||
+          typeof p.webhookUrlSha256 !== "string" ||
+          !/^[a-f0-9]{64}$/.test(p.webhookUrlSha256)
+        ) {
+          return false;
+        }
+        return (
+          receipt.providerActionId ===
+          `telegram-stop-subscription:${runtimeGeneration}:${credFp}:${p.webhookUrlSha256}`
+        );
+      });
+      if (!hasStopReceipt) continue;
+      certifiedEndpoints.push({
+        publicId: endpoint.publicId,
+        fingerprint: telegramWakeFingerprint({
+          stackId,
+          ownerId: input.ownerId,
+          challenge: capability.telegramWebhookProof.challenge,
+          publicId: endpoint.publicId,
+          secretHash: webhookSecretSha256,
+        }),
+      });
+      proof.endpointIds.push(endpoint.id);
+      proof.connectionIds.push(connection.id);
+    }
+    proof.telegramWakeAdmission = createTelegramWakeAdmission({
+      stackId,
+      ownerId: input.ownerId,
+      capabilityGeneration: capability.generation,
+      challenge: capability.telegramWebhookProof.challenge,
+      endpoints: certifiedEndpoints,
     });
   }
   const hostBrokerIdentity = readHostWebhookBrokerIdentity();
@@ -430,7 +579,35 @@ export function incomingWakeWorkQuery(
     AND EXISTS (SELECT 1 FROM tool_connections draft_connection
       WHERE draft_connection.id = endpoint.connection_id AND draft_connection.company_id = endpoint.company_id
         AND draft_connection.connection_purpose = 'channel' AND draft_connection.transport = 'chat_sdk'
-        AND draft_connection.status = 'draft' AND draft_connection.enabled = false))) IS NOT TRUE) AND ${
+        AND draft_connection.status = 'draft' AND draft_connection.enabled = false))
+    OR (endpoint.provider = 'telegram'
+    AND endpoint.status = 'draft'
+    AND endpoint.activated_at IS NULL AND endpoint.provider_account_id IS NULL
+    AND endpoint.bot_external_id IS NULL AND endpoint.bot_username IS NULL
+    AND endpoint.last_event_at IS NULL AND endpoint.last_publication_at IS NULL
+    AND endpoint.health_message IS NULL AND endpoint.last_error IS NULL
+    AND EXISTS (SELECT 1 FROM tool_connections draft_connection
+      WHERE draft_connection.id = endpoint.connection_id AND draft_connection.company_id = endpoint.company_id
+        AND draft_connection.connection_purpose = 'channel' AND draft_connection.transport = 'chat_sdk'
+        AND draft_connection.status = 'draft' AND draft_connection.enabled = false))
+    OR (endpoint.provider = 'telegram'
+    AND endpoint.status = 'archived' AND endpoint.archived_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM tool_connections removed_connection
+      WHERE removed_connection.id = endpoint.connection_id AND removed_connection.company_id = endpoint.company_id
+        AND removed_connection.connection_purpose = 'channel' AND removed_connection.transport = 'chat_sdk'
+        AND removed_connection.status = 'archived' AND removed_connection.enabled = false
+        AND removed_connection.credential_secret_refs = '[]'::jsonb)
+    AND NOT EXISTS (SELECT 1 FROM chat_endpoint_leases lease WHERE lease.endpoint_id = endpoint.id)
+    AND NOT EXISTS (SELECT 1 FROM chat_actions action
+      WHERE action.endpoint_id = endpoint.id
+        AND action.kind = 'telegram_maintenance'
+        AND (
+          (action.status = 'processed' AND (action.result->>'providerConfirmed' = 'true'
+            OR action.result->>'code' = 'telegram_stop_subscription_confirmed'))
+          OR (action.status = 'cancelled' AND action.result->>'code' = 'telegram_maintenance_credentials_superseded')
+          OR (action.status = 'failed' AND action.result->>'retryable' = 'false'
+            AND action.result->>'code' = 'telegram_maintenance_failed')
+        ) IS NOT TRUE))) IS NOT TRUE) AND ${
           ids.length
             ? sql`endpoint.id NOT IN (${sql.join(
                 ids.map((id) => sql`${id}::uuid`),
