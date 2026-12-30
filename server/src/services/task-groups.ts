@@ -13,6 +13,32 @@ export function personRequestKindCondition() {
   return sql<boolean>`${issueThreadInteractions.kind} in (${sql.join(PERSON_REQUEST_KINDS.map(kind => sql`${kind}`), sql`, `)})`;
 }
 
+function pendingRequestCondition(viewerUserId: string | null) {
+  return sql<boolean>`(${issueThreadInteractions.status} = 'pending' and ${personRequestKindCondition()}
+    and ${issueThreadInteractions.addresseeAgentId} is null
+    and (${viewerUserId}::text is null or ${issueThreadInteractions.addresseeUserId} is null
+      or ${issueThreadInteractions.addresseeUserId} = ${viewerUserId})
+    and ${activeIssueInteractionCondition()})`;
+}
+
+/** The task waits for an answer from this person right now. */
+export function taskAsksPersonCondition(companyId: string, userId: string) {
+  return sql<boolean>`exists (select 1 from ${issueThreadInteractions}
+    where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${issues.id}
+      and ${pendingRequestCondition(userId)})`;
+}
+
+/** The task waits for this person, or has asked them something since a point in time, answered or not. */
+export function taskAskedPersonCondition(companyId: string, userId: string, since: Date | null = null) {
+  const after = since?.toISOString() ?? "-infinity";
+  return sql<boolean>`exists (select 1 from ${issueThreadInteractions}
+    where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${issues.id}
+      and (${pendingRequestCondition(userId)} or (${personRequestKindCondition()}
+        and ${issueThreadInteractions.addresseeAgentId} is null
+        and (${issueThreadInteractions.addresseeUserId} is null or ${issueThreadInteractions.addresseeUserId} = ${userId})
+        and greatest(${issueThreadInteractions.createdAt}, ${issueThreadInteractions.resolvedAt}) >= ${after}::timestamptz)))`;
+}
+
 type FactRow = {
   id: string; parent_id: string | null; status: string; request_kind: string | null; run_status: string | null;
   stopped: boolean; retrying: boolean; next_check_at: string | Date | null; agent_review: boolean;
@@ -25,11 +51,7 @@ async function loadFacts(db: Connection, companyId: string, taskIds: readonly st
     select task.id, task.parent_id, task.status,
       (select ${issueThreadInteractions.kind} from ${issueThreadInteractions}
         where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = task.id
-          and ${issueThreadInteractions.status} = 'pending' and ${personRequestKindCondition()}
-          and ${issueThreadInteractions.addresseeAgentId} is null
-          and (${viewerUserId}::text is null or ${issueThreadInteractions.addresseeUserId} is null
-            or ${issueThreadInteractions.addresseeUserId} = ${viewerUserId})
-          and ${activeIssueInteractionCondition()}
+          and ${pendingRequestCondition(viewerUserId)}
         order by ${issueThreadInteractions.kind} = 'ask_user_questions' limit 1) as request_kind,
       (select run.status from heartbeat_runs run
         where run.company_id = ${companyId} and run.issue_id = task.id and run.status in ('running', 'queued')

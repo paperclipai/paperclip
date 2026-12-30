@@ -57,11 +57,13 @@ export function useCoordinatorChatTaskHandoffs(issueId: string | null, conversat
     getNextPageParam: page => page.nextCursor,
     });
   const accessUnavailable = !!query.error && "status" in query.error && [401, 403, 404].includes(Number(query.error.status));
-  const handoffs = useMemo(() => {
+  const tasks = useMemo(() => {
     if (!enabled || !conversationMode || accessUnavailable) return [];
     return [...new Map((query.data?.pages ?? []).flatMap(page => page.items).map(item => [item.id, item])).values()];
   }, [enabled, conversationMode, query.data, accessUnavailable]);
-  return { ...query, handoffs, enabled: active };
+  // The chat's messages show only the work it started or sent. The Tasks list also has the tasks that asked something here.
+  const handoffs = useMemo(() => tasks.some(task => task.origin === "asked") ? tasks.filter(task => task.origin !== "asked") : tasks, [tasks]);
+  return { ...query, tasks, handoffs, enabled: active };
 }
 
 export function standaloneChatHandoffs(handoffs: ConversationTaskHandoff[], interactions: IssueThreadInteraction[]) {

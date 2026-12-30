@@ -6,6 +6,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
   authUsers,
+  chatTaskFollows,
+  chatTaskHandoffs,
   companies,
   companyMemberships,
   createDb,
@@ -17,7 +19,7 @@ import {
   issueThreadInteractions,
   projects,
 } from "@paperclipai/db";
-import type { ProjectChatTaskPage, ProjectChatTimelinePage } from "@paperclipai/shared";
+import type { ConversationTaskHandoffPage, ProjectChatTaskPage, ProjectChatTimelinePage } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
 import { projectChatConversationGuard } from "../middleware/project-chat-conversation-guard.js";
@@ -223,14 +225,14 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(byIdentifier.get("PCT-1")?.assigneeAgentId).toBe(agentId);
   });
 
-  it("paginates older project tasks with cursor without duplicates or gaps and searches across all pages", async () => {
+  it("puts a waiting task on the first page too, paginates older project tasks without gaps and searches across all pages", async () => {
     const app = createApp();
     const page1 = await request(app)
       .get(`/api/projects/${projectId}/chat-tasks`)
       .query({ companyId, limit: 2 })
       .expect(200);
     const body1 = page1.body as ProjectChatTaskPage;
-    expect(body1.items.map((item) => item.identifier)).toEqual(["PCT-1", "PCT-2"]);
+    expect(body1.items.map((item) => item.identifier)).toEqual(["PCT-1", "PCT-2", "PCT-3"]);
     expect(body1.nextCursor).toBeTruthy();
 
     const page2 = await request(app)
@@ -404,6 +406,8 @@ const support = await getEmbeddedPostgresTestSupport();
           issueId, nativeIssueId: issueId, contextSnapshot: { issueId, conversationSessionGeneration: 0 } }).returning();
         return createApp({ type: "agent", agentId: mayerId, companyId, runId: run!.id, userId: undefined, source: "agent_jwt" } as Partial<Express.Request["actor"]>);
       };
+      const handoffs = async (chatId: string, query: Record<string, unknown> = {}) =>
+        (await request(as(dana)).get(`/api/issues/${chatId}/chat-handoffs`).query(query).expect(200)).body as ConversationTaskHandoffPage;
       const listed = async (user: string) => ((await request(as(user)).get(`/api/projects/${roomId}/chat-tasks`).expect(200)).body as ProjectChatTaskPage).items;
 
       beforeAll(async () => {
@@ -468,6 +472,77 @@ const support = await getEmbeddedPostgresTestSupport();
         expect(await shown(lanes.danaMayer!)).toEqual(both(["PCT-70", "PCT-72", "PCT-74"]));
         expect(await shown(lanes.danaCliptoon!)).toEqual(both(["PCT-74"]));
         expect(await shown(own!.id)).toEqual(both(["PCT-70", "PCT-71", "PCT-72", "PCT-73"]));
+        const inOwnChat = (await handoffs(own!.id)).items.map((item) => [item.identifier, item.group, item.origin]).sort();
+        expect(inOwnChat).toEqual(["PCT-70", "PCT-71", "PCT-72", "PCT-73"].map((identifier) => [identifier, "waiting_on_you", "asked"]));
+        expect((await listed(dana)).filter((item) => item.identifier?.startsWith("PCT-7")).map((item) => [item.identifier, item.group]).sort())
+          .toEqual(["PCT-70", "PCT-72", "PCT-74"].map((identifier) => [identifier, "waiting_on_you"]));
+      });
+
+      describe("tasks that ask something in the agent's own chat", () => {
+        let own: string;
+        const question = { version: 1 as const, questions: [{ id: "logo", prompt: "Which logo?", selectionMode: "single" as const, required: true, options: [{ id: "new", label: "New" }] }] };
+        const makeTask = async (identifier: string, extra: Partial<typeof issues.$inferInsert> = {}) => (await db.insert(issues).values({ companyId,
+          identifier, title: identifier, status: "in_progress", assigneeAgentId: cliptoonId, createdByUserId: dana, ...extra }).returning())[0]!.id;
+        const ask = async (issueId: string, extra: Partial<typeof issueThreadInteractions.$inferInsert> = {}) => (await db.insert(issueThreadInteractions)
+          .values({ companyId, issueId, kind: "ask_user_questions", status: "pending", createdByAgentId: cliptoonId, payload: question, ...extra }).returning())[0]!.id;
+        const groups = async (query = {}) => Object.fromEntries((await handoffs(own, query)).items.filter((item) => item.identifier?.startsWith("PCT-8")).map((item) => [item.identifier, item.group]));
+
+        beforeAll(async () => {
+          own = (await db.insert(issues).values({ companyId, title: "Chat with Cliptoon", status: "in_review", conversationState: "waiting", createdAt: at(0),
+            assigneeAgentId: cliptoonId, conversationAgentId: cliptoonId, conversationUserId: dana }).returning())[0]!.id;
+        });
+
+        it("keeps a task in the list after its question is answered, withdrawn or passed over in a comment", async () => {
+          const quiet = await makeTask("PCT-80");
+          const [answered, withdrawn, passedOver, finished] = await Promise.all(["PCT-81", "PCT-82", "PCT-83", "PCT-84"].map((name) => makeTask(name)));
+          const asked = await Promise.all([answered!, withdrawn!, passedOver!, finished!].map((id) => ask(id)));
+          await db.update(issues).set({ status: "done" }).where(eq(issues.id, finished!));
+          expect(await groups()).toEqual({ "PCT-81": "waiting_on_you", "PCT-82": "waiting_on_you", "PCT-83": "waiting_on_you", "PCT-84": "waiting_on_you" });
+          const resolved = { resolvedAt: new Date(), resolvedByUserId: dana };
+          await db.update(issueThreadInteractions).set({ ...resolved, status: "answered" }).where(eq(issueThreadInteractions.id, asked[0]!));
+          await db.update(issueThreadInteractions).set({ ...resolved, status: "withdrawn" }).where(eq(issueThreadInteractions.id, asked[1]!));
+          await db.insert(issueComments).values({ companyId, issueId: passedOver!, body: "Never mind, use the old one", authorType: "user", authorUserId: dana,
+            createdAt: new Date(Date.now() + 1000) });
+          await db.update(issueThreadInteractions).set({ ...resolved, status: "answered" }).where(eq(issueThreadInteractions.id, asked[3]!));
+          const after = await groups();
+          expect(Object.keys(after).sort()).toEqual(["PCT-81", "PCT-82", "PCT-83", "PCT-84"]);
+          expect(after["PCT-84"]).toBe("resolved");
+          expect(Object.values(after)).not.toContain("waiting_on_you");
+          expect(quiet).toBeTruthy();
+        });
+
+        it("lists a subtask that asks, and leaves out questions for someone else", async () => {
+          const parent = await makeTask("PCT-85", { createdByUserId: null });
+          await db.insert(chatTaskHandoffs).values({ companyId, taskId: parent, conversationId: own, agentId: cliptoonId, sessionGeneration: 0 });
+          const child = await makeTask("PCT-86", { createdByUserId: null, parentId: parent });
+          await makeTask("PCT-87", { createdByUserId: null, parentId: parent });
+          await ask(child);
+          await ask(await makeTask("PCT-88"), { addresseeUserId: sam });
+          const listedNow = await groups();
+          expect(listedNow).toMatchObject({ "PCT-85": "waiting_on_you", "PCT-86": "waiting_on_you" });
+          expect(listedNow).not.toHaveProperty("PCT-87");
+          expect(listedNow).not.toHaveProperty("PCT-88");
+          await db.insert(chatTaskFollows).values({ companyId, taskId: parent, conversationId: lanes.danaCliptoon!, agentId: cliptoonId });
+          const inProject = (await listed(dana)).map((item) => item.identifier);
+          expect(inProject).toContain("PCT-86");
+          expect(inProject).not.toContain("PCT-87");
+        });
+
+        it("puts a task that waits for an answer on the first page, however old it is", async () => {
+          const old = await makeTask("PCT-89", { projectId: roomId, updatedAt: at(0) });
+          await ask(old, { createdAt: at(1), updatedAt: at(1) });
+          const first = await handoffs(own, { limit: 1 });
+          expect(first.items.map((item) => item.identifier)).toContain("PCT-89");
+          const seen = new Set(first.items.map((item) => item.identifier));
+          for (let cursor = first.nextCursor; cursor;) {
+            const page = await handoffs(own, { limit: 1, cursor });
+            for (const item of page.items) seen.add(item.identifier);
+            cursor = page.nextCursor;
+          }
+          expect([...seen]).toEqual(expect.arrayContaining(Object.keys(await groups())));
+          const project = (await request(as(dana)).get(`/api/projects/${roomId}/chat-tasks`).query({ limit: 1 }).expect(200)).body as ProjectChatTaskPage;
+          expect(project.items.map((item) => item.identifier)).toContain("PCT-89");
+        });
       });
 
       it("leaves the project name out for tasks of this project", async () => {

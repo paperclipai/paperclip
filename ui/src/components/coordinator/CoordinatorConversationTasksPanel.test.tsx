@@ -83,6 +83,7 @@ const fetchNextPageMock = vi.fn();
 
 vi.mock("./CoordinatorChatTaskHandoffs", () => ({
   useCoordinatorChatTaskHandoffs: () => ({
+    tasks: currentHandoffs,
     handoffs: currentHandoffs,
     status: "success",
     fetchStatus: "idle",

@@ -1495,7 +1495,8 @@ export interface ConversationTaskHandoff {
   reportCommentIds?: string[];
   checkInCommentIds?: string[];
   reportingRunId?: string | null;
-  origin?: "created" | "followed";
+  /** "asked": this chat did not start the task or send it work, but the task asked the person something here. */
+  origin?: "created" | "followed" | "asked";
   sentMessages?: { commentId: string; runId: string }[];
   sourceCommentId?: string | null;
   group?: TaskGroup;

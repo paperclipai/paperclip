@@ -99,6 +99,17 @@ describe("CoordinatorChat hooks deduplication and viewer isolation", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
+  it("lists a task that only asked something here, without showing it as work the chat started", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input).includes("/pending-questions") ? jsonResponse([])
+      : jsonResponse({ items: String(input).includes("/chat-handoffs") ? [{ id: "started", origin: "created" }, { id: "asked", origin: "asked" }] : [], nextCursor: null })));
+    function Lists() {
+      const { tasks, handoffs } = useCoordinatorChatTaskHandoffs("chat-1", true);
+      return <p>{`${tasks.map((task) => task.id)} | ${handoffs.map((task) => task.id)}`}</p>;
+    }
+    await act(async () => root.render(<QueryClientProvider client={client}><Lists /></QueryClientProvider>));
+    await vi.waitFor(() => expect(container.textContent).toBe("started,asked | started"));
+  });
+
   it("detaches in-flight URL fetches when the viewer changes so a new account never joins an older account's request", async () => {
     const resolvers: Array<() => void> = [];
     const fetchMock = vi.fn((input: RequestInfo | URL) => {
