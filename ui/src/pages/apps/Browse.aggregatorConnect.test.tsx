@@ -39,10 +39,13 @@ vi.mock("@/context/CompanyContext", () => ({
   }),
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => ({
-    managed: true,
-    nativeConnectorYieldOverrides: fixtures.nativeConnectorYieldOverrides,
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => ({
+    status: "ok",
+    connectorPolicy: {
+      yieldCustomerOAuthToAggregators: true,
+      yieldOverrides: fixtures.nativeConnectorYieldOverrides,
+    },
   }),
 }));
 

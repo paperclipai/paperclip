@@ -1,3 +1,5 @@
+import { trace } from "@opentelemetry/api";
+import { runParent } from "../../task-run-trace.js";
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
@@ -8,11 +10,10 @@ const startActiveSpan = vi.hoisted(() => vi.fn((_name, _options, _context, callb
   handles.spans.push(span);
   return callback(span);
 }));
-vi.mock("@opentelemetry/api", () => ({
-  SpanStatusCode: { ERROR: 2 },
-  ROOT_CONTEXT: "root-context",
-  trace: { getTracer: () => ({ startActiveSpan }), getActiveSpan: () => undefined },
-}));
+vi.mock("@opentelemetry/api", async importOriginal => {
+  const api = await importOriginal<typeof import("@opentelemetry/api")>();
+  return { ...api, trace: { ...api.trace, getTracer: () => ({ startActiveSpan }), getActiveSpan: () => undefined } };
+});
 
 describe("heartbeat preparation timing", () => {
   beforeEach(() => { vi.clearAllMocks(); handles.spans.length = 0; vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.test"); });
@@ -25,7 +26,8 @@ describe("heartbeat preparation timing", () => {
     await expect(time("instructions", async () => result)).resolves.toBe(result);
     expect(startActiveSpan).toHaveBeenCalledExactlyOnceWith("heartbeat.prepare.instructions", {
       attributes: { "paperclip.task.run.run_id": createHash("sha256").update(runId).digest("hex").slice(0, 12) },
-    }, "root-context", expect.any(Function));
+    }, expect.anything(), expect.any(Function));
+    expect(trace.getSpanContext(startActiveSpan.mock.calls[0][2])).toEqual(trace.getSpanContext(runParent(runId)));
     expect(handles.spans[0].end).toHaveBeenCalledOnce();
     expect(handles.spans[0].setStatus).not.toHaveBeenCalled();
   });

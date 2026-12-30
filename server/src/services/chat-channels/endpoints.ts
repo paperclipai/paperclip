@@ -5,6 +5,10 @@ import type { ConnectionManagementContext } from "../connection-management.js";
 import { resolveUpdatedMicrosoftTeamsSetup } from "./microsoft-teams/app-package.js";
 import { slackSetupState } from "./slack/setup.js";
 import {
+  isSupportedTelegramWebhookBaseUrl,
+  resolveTelegramTransportMode,
+} from "./telegram/setup.js";
+import {
   assertChatExecutionDefaultsAccess,
   normalizeChatExecutionDefaultsForProvider,
 } from "../chat-execution-defaults.js";
@@ -73,6 +77,7 @@ type ChatEndpointsOptions = {
   withCredentialMutationLease: ReturnType<typeof chatCredentialMutationLease>;
   getPublicBaseUrl: () => string | null;
   getWebhookPublicBaseUrl: () => string | null;
+  hasExplicitWebhookPublicBaseUrl?: () => boolean;
   slackRegistration: Pick<ReturnType<typeof slackChatRegistrationService>, "cleanup" | "managerGrants">;
 };
 const listActiveEndpointsStatement = preparedStatement((db) =>
@@ -141,6 +146,7 @@ function providerSetupState(
   >,
   publicBaseUrl: string | null,
   assignedAgentName?: string | null,
+  hasExplicitWebhookPublicBaseUrl = true,
 ) {
   const path = endpoint.provider === "speko" ? `/api/voice-webhooks/${endpoint.publicId}/tools` : `/api/chat-webhooks/${endpoint.publicId}/${endpoint.provider}`;
   const webhookUrl = publicBaseUrl ? `${publicBaseUrl}${path}` : null;
@@ -188,7 +194,15 @@ function providerSetupState(
         providerUrl: "https://teams.microsoft.com/",
         messagingEndpoint: webhookUrl,
       } as const;
-    case "telegram":
+    case "telegram": {
+      const telegramWebhookUrl =
+        resolveTelegramTransportMode(
+          publicBaseUrl,
+          isSupportedTelegramWebhookBaseUrl,
+          hasExplicitWebhookPublicBaseUrl,
+        ) === "long_polling"
+          ? null
+          : webhookUrl;
       return {
         step,
         testStartedAt: endpoint.setup.testStartedAt ?? null,
@@ -198,8 +212,9 @@ function providerSetupState(
         providerUrl: endpoint.botUsername
           ? `https://t.me/${encodeURIComponent(endpoint.botUsername)}`
           : "https://t.me/BotFather",
-        webhookUrl,
+        webhookUrl: telegramWebhookUrl,
       } as const;
+    }
   }
 }
 
@@ -242,6 +257,7 @@ function providerSetupState(
           endpoint,
           getWebhookPublicBaseUrl(),
           row.assignedAgentName,
+          options.hasExplicitWebhookPublicBaseUrl?.() ?? true,
         ),
         ...(endpoint.provider === "github"
           ? {
@@ -252,6 +268,10 @@ function providerSetupState(
           : endpoint.provider === "speko" ? {
               webhookSecretConfigured: row.credentialSecretRefs.some(
                 (ref) => ref.configPath === "credentials.signingSecret",
+              ),
+            } : endpoint.provider === "telegram" ? {
+              botTokenConfigured: row.credentialSecretRefs.some(
+                (ref) => ref.configPath === "credentials.botToken",
               ),
             } : {}),
       },
@@ -404,7 +424,7 @@ function providerSetupState(
         // database created before the column default was hardened.
         requireAtMention: input.provider === "slack",
         allowGroupChats: !["microsoft-teams", "speko"].includes(input.provider),
-        allowUnlinkedPeople: !["slack", "imessage-photon", "speko"].includes(input.provider),
+        allowUnlinkedPeople: !["slack", "telegram", "imessage-photon", "speko"].includes(input.provider),
         capabilities: CAPABILITIES[input.provider],
         setup: {
           step: "provider_setup",

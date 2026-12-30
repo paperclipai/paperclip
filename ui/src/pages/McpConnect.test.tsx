@@ -327,14 +327,17 @@ it.each([
 
 
 it.each([
-  { providerKind: "grok_bot", offlineAccess: false },
-  { providerKind: "grok_bot", offlineAccess: true },
-  { providerKind: "openai_dot", offlineAccess: false },
-] as const)("offers the right approval for $providerKind (ongoing access=$offlineAccess)", async ({ providerKind, offlineAccess }) => {
-  Object.assign(route, { agentConnection: true, requiresSignIn: false });
+  { providerKind: "claude_duet", offlineAccess: false, requiresSignIn: false },
+  { providerKind: "claude_duet", offlineAccess: true, requiresSignIn: false },
+  { providerKind: "claude_duet", offlineAccess: true, requiresSignIn: true },
+  { providerKind: "grok_bot", offlineAccess: false, requiresSignIn: false },
+  { providerKind: "grok_bot", offlineAccess: true, requiresSignIn: false },
+  { providerKind: "openai_dot", offlineAccess: false, requiresSignIn: false },
+] as const)("offers the right approval for $providerKind (ongoing access=$offlineAccess, signed out=$requiresSignIn)", async ({ providerKind, offlineAccess, requiresSignIn }) => {
+  Object.assign(route, { agentConnection: true, requiresSignIn });
   vi.mocked(api.get).mockResolvedValueOnce({
-    id: route.id, clientName: "Test client", redirectOrigin: "https://assistant.example.test", agentConnection: true,
-    requiresSignIn: false, companies: [{ id: "company-one", name: "Test Company", canWrite: true }],
+    id: route.id, clientName: "Test client", redirectOrigin: providerKind === "claude_duet" ? "https://claude.ai" : "https://assistant.example.test", agentConnection: true,
+    requiresSignIn, companies: requiresSignIn ? [] : [{ id: "company-one", name: "Test Company", canWrite: true }],
     offlineAccess, requestedWrite: false, requestedCompanyId: "company-one", setupUrl: null,
   } as never);
   const accessDuration = offlineAccess ? "Ongoing until revoked" : "15 minutes";
@@ -349,17 +352,24 @@ it.each([
     await vi.waitFor(() => expect(page.container.querySelector("#dot-pairing-code")).not.toBeNull());
     const input = page.container.querySelector<HTMLInputElement>("#dot-pairing-code")!;
     const pairingCode = "x".repeat(32);
+    if (providerKind === "claude_duet") {
+      expect(page.container.querySelector('a[href*="/auth"]')).toBeNull();
+      expect(button("Connect Dot agent")).toBeUndefined();
+      expect(button("Allow agent connection")?.disabled).toBe(true);
+    }
     flushSync(() => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, pairingCode);
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await vi.waitFor(() => expect(page.container.textContent).toContain(accessDuration));
-    const needsOngoingAccess = providerKind === "grok_bot" && !offlineAccess;
+    const needsOngoingAccess = providerKind !== "openai_dot" && !offlineAccess;
     expect(button("Allow agent connection")?.disabled).toBe(needsOngoingAccess);
-    if (providerKind === "grok_bot") {
+    if (providerKind === "claude_duet") expect(page.container.textContent).toContain("Claude account");
+    if (providerKind !== "openai_dot") {
       expect(button("Connect Dot agent")).toBeUndefined();
       expect(button("Connect organization")).toBeUndefined();
-      expect(button("Cancel")?.disabled).toBe(false);
+      if (requiresSignIn) expect(page.container.textContent).toContain("Close this tab to cancel");
+      else expect(button("Cancel")?.disabled).toBe(false);
     } else {
       expect(button("Connect Dot agent")?.disabled).toBe(false);
     }

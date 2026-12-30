@@ -11,10 +11,6 @@ import type { McpRevocationIndexReceipt, McpRevocationIndexRequest } from "./rev
 
 const managed=vi.hoisted(()=>({value:null as {stackId:string;canonicalOrigin:string}|null}));
 vi.mock("../cloud-runtime-identity.js",()=>({getCloudRuntimeIdentity:()=>managed.value}));
-vi.mock("../cloud-stack-jws.js",async importOriginal=>{
-  const actual=await importOriginal<typeof import("../cloud-stack-jws.js")>();
-  return{...actual,cloudStackAuthConfigFromEnv:()=>undefined,createCloudStackJwsClient:vi.fn()};
-});
 beforeEach(()=>{managed.value=null;});
 afterEach(()=>{vi.useRealTimers();});
 function unitOwner(db:Db){

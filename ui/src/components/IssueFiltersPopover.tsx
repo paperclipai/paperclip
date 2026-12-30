@@ -122,6 +122,7 @@ export function IssueFiltersPopover({
   enableLiveRunsFilter = true,
   enableAgentCreatedVisibilityFilter = false,
   enableRoutineTasksFilter = false,
+  hideProjectFilter = false,
   buttonVariant = "ghost",
   iconOnly = false,
   creators,
@@ -139,6 +140,7 @@ export function IssueFiltersPopover({
   enableLiveRunsFilter?: boolean;
   enableAgentCreatedVisibilityFilter?: boolean;
   enableRoutineTasksFilter?: boolean;
+  hideProjectFilter?: boolean;
   buttonVariant?: "ghost" | "outline";
   iconOnly?: boolean;
   creators?: CreatorOption[];
@@ -234,7 +236,7 @@ export function IssueFiltersPopover({
           ? "w-(--sz-calc-10) max-h-(--sz-calc-9) overflow-y-auto overscroll-contain p-0"
           : "w-(--sz-calc-10) p-0"}
       >
-        {refreshed ? <IssueFilterPanel enableLiveRunsFilter={enableLiveRunsFilter} enableAgentCreatedVisibilityFilter={enableAgentCreatedVisibilityFilter} enableRoutineTasksFilter={enableRoutineTasksFilter} state={state} onChange={onChange} activeFilterCount={activeFilterCount} agents={agents} projects={projects} labels={labels} creators={creators} currentUserId={currentUserId} onClear={clearFilters} /> : <div className="space-y-3 p-3">
+        {refreshed ? <IssueFilterPanel enableLiveRunsFilter={enableLiveRunsFilter} enableAgentCreatedVisibilityFilter={enableAgentCreatedVisibilityFilter} enableRoutineTasksFilter={enableRoutineTasksFilter} hideProjectFilter={hideProjectFilter} state={state} onChange={onChange} activeFilterCount={activeFilterCount} agents={agents} projects={projects} labels={labels} creators={creators} currentUserId={currentUserId} onClear={clearFilters} /> : <div className="space-y-3 p-3">
           <div className="flex items-center justify-between">
             <span className="text-sm font-medium">Filters</span>
             {activeFilterCount > 0 ? (

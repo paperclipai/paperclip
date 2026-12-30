@@ -10,6 +10,7 @@ All environment variables that Paperclip uses for server configuration.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | `3100` | Server port |
+| `PAPERCLIP_HTTP_LISTENERS` | `8` on Linux | Listening sockets that share the server port, from 1 to 64. Node accepts one connection per socket and event loop turn, so more sockets shorten the wait when many connections arrive at a busy server. `1` uses one plain socket. Other platforms always use one. |
 | `PAPERCLIP_BIND` | `loopback` | Reachability preset: `loopback`, `lan`, `tailnet`, or `custom` |
 | `PAPERCLIP_BIND_HOST` | (unset) | Required when `PAPERCLIP_BIND=custom` |
 | `HOST` | `127.0.0.1` | Legacy host override; prefer `PAPERCLIP_BIND` for new setups |
@@ -20,14 +21,17 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_DEPLOYMENT_EXPOSURE` | `private` | Exposure policy when deployment mode is `authenticated` |
 | `PAPERCLIP_API_URL` | (auto-derived) | Paperclip API base URL. When set externally (e.g., via Kubernetes ConfigMap, load balancer, or reverse proxy), the server preserves the value instead of deriving it from the listen host and port. Useful for deployments where the public-facing URL differs from the local bind address. |
 | `PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL` | (Paperclip public origin) | Optional HTTPS origin for native chat provider webhooks when ingress and Paperclip use different hosts. Must have no credentials, path, query, or fragment; invalid configuration refuses startup. Used only for provider callback URLs, not app links, authentication, trusted hosts, or identity confirmation. In `authenticated` mode with `private` exposure, also add the ingress hostname to `PAPERCLIP_ALLOWED_HOSTNAMES`. Otherwise the private-hostname guard rejects provider callbacks with 403 before they reach the webhook route. The guard reads `X-Forwarded-Host` before `Host`, so a reverse proxy that rewrites `Host` but forwards the original `X-Forwarded-Host` still gets 403. |
-| `PAPERCLIP_RUNNER_PUBLIC_URL` | (unset) | Explicit `wss://` base URL used only when a remote `paperclip_runner` target dials Paperclip directly. Paperclip appends `/api/runner/v1/connect/<runId>`; the reverse proxy must forward WebSocket upgrades for that route. This value is never inferred from request headers. Daytona ignores it and uses provider ingress. |
+| `PAPERCLIP_RUNNER_PUBLIC_URL` | (unset; falls back to `PAPERCLIP_PUBLIC_URL` as `wss://` for non-ingress remote sandboxes) | Explicit `wss://` base URL used when a remote `paperclip_runner` target dials Paperclip directly. When unset, remote sandbox targets without provider WebSocket ingress derive a `wss://` base URL from an HTTPS `PAPERCLIP_PUBLIC_URL` (SSH targets do not use that fallback). Paperclip appends `/api/runner/v1/connect/<runId>`; the reverse proxy must forward WebSocket upgrades for that route. This value is never inferred from request headers. Daytona ignores it and uses provider ingress. |
 | `PAPERCLIP_RUNNER_CA_BUNDLE_PATH` | (unset) | Optional PEM CA bundle for direct runner WSS. Platform roots remain enabled. There is no insecure TLS bypass. |
 | `PAPERCLIP_RUNNER_REMOTE_BINARY_PATH` | (host build) | Host-local path to a `paperclip-runnerd` artifact built for the remote target OS and architecture. Required when Paperclip and the remote sandbox do not share a compatible platform; build metadata and the required transport mode are verified before launch. When the sandbox image already has a `paperclip-runnerd` with the same SHA-256, Paperclip uses that copy and does not upload this file. |
 | `PAPERCLIP_RUNNER_REMOTE_CODEX_PATH` | (unset) | Optional host-local path to a Codex executable built for the remote target OS and architecture. For remote Codex-backed runners, Paperclip stages and verifies this executable beside `paperclip-runnerd`. |
 | `PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC` | (unset) | Optional pinned npm package spec (for example, `@openai/codex@0.177.4`) installed inside each fresh remote lease when its Codex harness is not baked into the sandbox image. Mutually exclusive with `PAPERCLIP_RUNNER_REMOTE_CODEX_PATH`; Paperclip verifies the installed executable before starting `runnerd`. |
 | `PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH` | `/opt/paperclip-runner/provider-pack` in Docker; otherwise unset | Host-local path to the immutable provider pack built by `pnpm --filter @paperclipai/paperclip-runner build:provider-pack`. Stamped standard Docker images include the pack; downstream compositions and the `cloud` target inherit it. Unstamped local Docker builds skip pack generation. The pack includes its target-built Node 24.11+ runtime, locked production dependencies, OpenCode proxy/executable, and ACPX sidecar. Remote OpenCode and ACPX fail closed without it. A preinstalled pack is accepted only when its complete digested manifest matches this build-owned pack; otherwise Paperclip stages this pack into the sandbox. |
 | `PAPERCLIP_HIDDEN_SETTINGS` | (unset) | Comma-separated settings surfaces to hide from the UI and floor at the API, for operators hosting Paperclip for others (managed cloud, internal shared server). See [Hiding settings surfaces](#hiding-settings-surfaces). |
+| `PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS` | (unset) | Comma-separated experimental feature keys to expose even when `instance.experimental` or `instance.experimental.*` is hidden, and whose `false` defaults in `PAPERCLIP_MANAGED_CONFIG` remain editable by instance admins. |
 | `PAPERCLIP_SETTING_DEFAULTS` | (unset) | JSON object replacing the schema default of selected instance settings, for hosting operators. See [Operator setting defaults](#operator-setting-defaults). |
+| `PAPERCLIP_HOST_HEALTH_CONFIG` | (unset) | JSON object configuring host-neutral `/api/health` contracts (`auth`, `features`, `connectorPolicy`) for externally managed or multi-tenant deployments. See [Host health contracts](#host-health-contracts). |
+| `PAPERCLIP_EXTERNAL_SIGN_OUT_URL` | (unset) | Optional standalone override for `health.auth.externalSignOutUrl` (a same-origin relative `/` path or `http:`/`https:` URL). Takes effect when `auth.externalSignOutUrl` is not explicitly set in `PAPERCLIP_HOST_HEALTH_CONFIG`. |
 | `PAPERCLIP_DEBUG_WORK_SIGNALS` | (unset) | Diagnostic only. Comma-separated allowlist of work-signal topics, each optionally followed by `:N` (for example `stranded-assignments:10,run-dispatch`). For each listed topic the server writes JSON lines to stderr: every work signal (topic and hint), with the caller stack on one signal in N (default 20); remote and reconnect notifications; direct settled publishes; and the recovery queues' loads, checks and direct wakes (direct wakes always carry the caller stack). Logged values are internal ids only (company, issue, run), never secrets or user identifiers. Stack frames keep their raw file and line positions, so bundled builds map them offline with that build's source map. Each topic and event pair is capped at 10 lines per second; a `suppressed` line names the dropped event and its count. The value is read once at startup, so enabling or changing it requires a restart. Unset or empty disables it completely. |
 | `PAPERCLIP_MANAGED_CONFIG` | (unset) | Trusted deployment configuration for managed features, plugins and environments. See [Managed sandbox reconciliation](#managed-sandbox-reconciliation). |
 
@@ -100,7 +104,7 @@ Daytona snapshot for future leases.
   value-changing writes via `PATCH /api/instance/settings/general`), plus the
   UI-only `instance.general.deploymentStatus` and `instance.general.signOut`.
 - Any experimental toggle: `instance.experimental.<flagKey>` (e.g.
-  `instance.experimental.enableSmokeLab`) — the card disappears and
+  `instance.experimental.enableIsolatedWorkspaces`) — the card disappears and
   value-changing writes are rejected.
 - All current and future experimental toggles: `instance.experimental.*`.
   Add `!instance.experimental.<flagKey>` entries to leave specific controls
@@ -118,10 +122,12 @@ Daytona snapshot for future leases.
   every company-import route with `403 settings_operator_managed`. On
   cloud-managed instances import is floored unconditionally with
   `403 cloud_managed`, independent of this variable.
-- A single tab of the Secrets page: `company.secrets.vaults` (Provider
-  vaults) and `company.secrets.proposals` (Proposals) — the tab disappears
-  while the rest of the page stays up. UI-visibility only; the secret
-  provider-config and proposal APIs stay live for agents and integrations.
+- A single tab or section of a company settings page: `company.secrets.vaults`
+  (Provider vaults) and `company.secrets.proposals` (Proposals) are UI-visibility
+  only so the secret provider-config and proposal APIs stay live for agents and
+  integrations. `company.connections.fastResponses` hides the Fast response
+  configuration section and Costs tab and floors the company fast-response
+  configuration endpoints with `403 settings_operator_managed`.
 
 - `workspaces.isolation` hides project execution-workspace policy, task and
   routine workspace selectors, pipeline workspace overrides, isolated re-issue
@@ -180,6 +186,68 @@ also hides the control and floors value-changing writes.
 Unknown field names are logged and ignored (mixed-version fleet safe).
 Malformed JSON or an invalid value for a known field refuses startup — policy
 configuration fails closed.
+
+### Host health contracts
+
+`PAPERCLIP_HOST_HEALTH_CONFIG` takes a JSON object that lets any hosting
+deployment configure the host-neutral `GET /api/health` contracts consumed by
+the board UI without vendor-specific code in Core:
+
+- `auth`:
+  - `externalSignInUrl`: `http:`/`https:` sign-in handoff URL (the UI appends
+    `?returnTo=...`), or `null` to require external auth without a reachable URL
+    (fails closed instead of showing the local email/password form).
+  - `externalSignOutUrl`: same-origin relative `/` path or `http:`/`https:` URL
+    for top-level host sign-out navigation, or `null`.
+  - `providerLabel`: optional display name shown on external sign-in prompts.
+- `features`:
+  - `companyCreation`: `{ "mode": "local" | "external" | "unavailable", "externalUrl"?: string | null, "unavailableMessage"?: string | null }`.
+  - `organizationPortfolioUrl`: optional `http:`/`https:` URL to navigate to
+    after archiving the last active organization, or `null`.
+  - `companyRenameRenumbersPrefix`: boolean indicating whether renaming an
+    organization renumbers existing task ID prefixes.
+  - `managedByLabel`: optional operator display name for locked experimental
+    setting badges (defaults to `"Managed by deployment"` when omitted).
+  - `managedRuntime`, `managedOAuthBroker`, `trialInferenceAvailable`: optional
+    booleans advertising hosted runtime, managed OAuth broker, and starter
+    trial inference capabilities.
+- `connectorPolicy`:
+  - `yieldCustomerOAuthToAggregators`: boolean controlling whether native
+    connectors that require customer-owned OAuth apps yield to MCP aggregators.
+  - `yieldOverrides`: map of connector slug to `"native"` or `"yield"`.
+
+Example:
+
+```sh
+PAPERCLIP_HOST_HEALTH_CONFIG='{
+  "auth": {
+    "externalSignInUrl": "https://auth.example.com/sign-in",
+    "externalSignOutUrl": "/host/logout",
+    "providerLabel": "Acme Workspace"
+  },
+  "features": {
+    "companyCreation": {
+      "mode": "external",
+      "externalUrl": "https://portal.example.com/orgs/new"
+    },
+    "organizationPortfolioUrl": "https://portal.example.com/orgs",
+    "managedByLabel": "Acme Workspace",
+    "managedRuntime": true
+  },
+  "connectorPolicy": {
+    "yieldCustomerOAuthToAggregators": true
+  }
+}'
+```
+
+Unsafe URLs (such as `javascript:`, `file:`, or protocol-relative `//...`
+values) are rejected and logged without printing the raw config value:
+an unsafe `auth.externalSignInUrl` fails closed to `null`, an unsafe
+`features.companyCreation.externalUrl` downgrades `mode` to `"unavailable"`,
+and other unsafe URLs are ignored. When `PAPERCLIP_HOST_HEALTH_CONFIG` is
+unset, self-hosted `/api/health` responses remain byte-identical. Explicit
+fields in `PAPERCLIP_HOST_HEALTH_CONFIG` always take precedence over legacy
+compatibility defaults.
 
 ### Managed sandbox reconciliation
 

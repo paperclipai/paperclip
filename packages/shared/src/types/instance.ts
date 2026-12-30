@@ -69,36 +69,32 @@ export interface InstanceExperimentalSettings {
   enableChatConnectors: boolean;
   /** Exposes Microsoft Teams Bot setup and Board surfaces independently of other chat connectors; existing delivery continues when hidden. */
   enableMicrosoftTeamsBot: boolean;
-  /** @deprecated Compatibility key only. GitHub review bots are always enabled. */
-  enableGitHubReviewBots: boolean;
   /** @deprecated Compatibility key only. Assistant connections (MCP) are always enabled. */
   enablePublicMcp: boolean;
   /** Enable the standalone Dot choice and dedicated agent MCP connection independently of the general Runner rollout. */
   enableOpenAiDot: boolean;
   /** Allow Grok Bot agents on this instance. Requires Paperclip Runner. */
   enableGrokBot: boolean;
+  enableClaudeDuet: boolean;
   enableMuse: boolean;
   /** @deprecated Compatibility key only. MCP aggregators are always enabled. */
   enableMcpAggregators: boolean;
-  /** @deprecated Compatibility key only. Memory connectors are always enabled. */
-  enableMemoryConnectors: boolean;
   enablePaperclipNotebook: boolean;
   /** Show and allow the built-in Google Workspace connector while its Google verification is pending. */
   enableGoogleWorkspaceConnector: boolean;
-  /** @deprecated Compatibility key only. The Dreamdata connector is always enabled. */
-  enableDreamdataConnector: boolean;
   /** Show and allow the self-managed Google Workspace Paperclip Closed Beta connector. */
   enableGoogleWorkspaceSelfManagedConnector: boolean;
   /** Show and allow the AWS connector (minted per-connection AWS credentials). */
   enableAwsConnector: boolean;
   /** Show and allow Microsoft Foundry project connections, hired custom Foundry agents, and Azure Foundry Hosted Agents / BYO AKS environments. */
   enableAzureFoundry: boolean;
+  /** Route company object storage and run logs to a company-configured BYO S3 or Azure Blob backend. */
+  enableByocStorage: boolean;
   enableAgentChat: boolean;
   /** Reorganized left nav, Inbox-as-Tasks-views, and the chat agent rail + task cards. */
   enableCombinedInboxTasks: boolean;
   /** The artifact presentation from the artifact directions lab (MVP V1) on the Artifacts page, the panel's Artifacts tab and the task thread. */
   enableArtifactsV1: boolean;
-  enableConferenceRoomChat: boolean;
   enableClassicTaskInterface: boolean;
   /** Require Cmd/Ctrl+Enter to submit task replies and new tasks. */
   enableLegacyComposerSubmit: boolean;
@@ -106,19 +102,17 @@ export interface InstanceExperimentalSettings {
   enableExperimentalFileViewer: boolean;
   /** @deprecated Compatibility key only. External objects are always enabled. */
   enableExternalObjects: boolean;
-  enableSmokeLab: boolean;
   enableBuiltInAgents: boolean;
   enableBetaSkills: boolean;
-  /** @deprecated Compatibility key only. Summaries have been removed. */
-  enableSummaries: boolean;
   /** @deprecated Compatibility key only. Status Cards have been removed. */
   enableStatusCards: boolean;
   /** Areas of responsibility: per-user areas with the projects, tasks and routines under them. */
   enableResponsibilities: boolean;
-  /** Structured company Record Databases, views, bidirectional relations, and row-backed documents. */
+  /** @deprecated Compatibility key only. Record Databases are always enabled. */
   enableRecords: boolean;
-  /** @deprecated Compatibility key only. The Decisions sidebar link is retired; /decisions remains reachable directly. */
-  enableDecisions: boolean;
+  enableThreeColumnDecisionInbox: boolean;
+  /** Browse and install ready-made routine templates in the Routines Directory and let agents recommend them inline. */
+  enableInstallableRoutines: boolean;
   /** @deprecated Compatibility key only. Fast responses are always enabled. */
   enableFastResponses: boolean;
   /** Personalized /decisions prioritization using a daily learned textual profile and the Decision Model. */
@@ -135,10 +129,10 @@ export interface InstanceExperimentalSettings {
    */
   enableSimplifiedEnglishInteractions: boolean;
   /**
-   * Experimental Paperclip Cloud onboarding starter inference: provides a
-   * Cloud-funded $1 OpenRouter allowance (defaulting to OpenCode / Luna) via
-   * the tenant server proxy so the user's first agent works out of the box,
-   * then prompts to connect their own subscription when exhausted.
+   * Experimental starter inference: provides a hosted starter allowance
+   * supplied by an authorized `ai.trial.provide` plugin via the tenant server
+   * proxy so the user's first agent works out of the box, then prompts to
+   * connect their own model provider when exhausted.
    */
   enableCloudTrialInference: boolean;
   autoRestartDevServerWhenIdle: boolean;
@@ -191,6 +185,18 @@ export interface InstanceExperimentalSettings {
    */
   enableCodeMode: boolean;
   /**
+   * Render tasks opened in the right side panel using the full task view
+   * (header, conversation thread, bottom-aligned composer) with a top Open task
+   * link and breadcrumb drill-down for nested side-panel views.
+   */
+  enableDottasRightTask: boolean;
+  /**
+   * Show the experimental Teams management UI (/company/settings/teams) and
+   * unified Person, Agent, or Team sharing controls across private resources.
+   * Core Teams APIs and security boundary enforcement remain active when hidden.
+   */
+  enableTeams: boolean;
+  /**
    * Server-managed cutoff recorded when worktree run execution is enabled in
    * this instance. Client PATCH payloads must not control this value.
    */
@@ -227,6 +233,7 @@ export interface ManagedSettingMetadata {
  * whose value is overlaid by the harness; self-hosted responses omit it.
  */
 export interface InstanceExperimentalSettingsWithManaged extends InstanceExperimentalSettings {
+  canUseThreeColumnDecisionInbox?: true;
   managedKeys?: Partial<Record<ManagedExperimentalFeatureKey, ManagedSettingMetadata>>;
 }
 

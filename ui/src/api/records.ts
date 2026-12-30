@@ -16,6 +16,7 @@ import type {
   ListRecordDocumentRevisionsResponse,
   ListRecordHistoryResponse,
   ModifyRecordRelationsDto,
+  PutRecordDatabaseFolderPermissionsDto,
   PutRecordDatabasePermissionsDto,
   PutRecordDocumentBodyDto,
   PutRecordDocumentBodyResponse,
@@ -25,6 +26,7 @@ import type {
   RecordChangeEventKind,
   RecordColumn,
   RecordDatabaseDetail,
+  RecordDatabaseFolderPermissionsResponse,
   RecordDatabasePermissionsResponse,
   RecordDocumentRevisionSummary,
   RecordHydratedAttachment,
@@ -113,7 +115,7 @@ function pickRequestOptions(options?: RequestOptions): RequestOptions | undefine
 }
 
 /**
- * REST client for Paperclip Record Databases & Records (Web UI routes gated by `enableRecords`;
+ * REST client for Paperclip Record Databases & Records.
  * backend REST APIs remain active for agents even when the experimental UI toggle is off).
  * Always encodes `dbRef`, `colRef`, and `recordId` path segments so slash-path
  * database identifiers like `aeo/competitors` travel safely in URL segments.
@@ -142,6 +144,20 @@ export const recordsApi = {
   renameFolder: (companyId: string, body: RenameRecordDatabaseFolderDto) =>
     api.post<RenameRecordDatabaseFolderResponse>(
       `/companies/${encodeURIComponent(companyId)}/record-databases/folders/rename`,
+      body,
+    ),
+
+  getFolderPermissions: (companyId: string, prefix: string) =>
+    api.get<RecordDatabaseFolderPermissionsResponse>(
+      `/companies/${encodeURIComponent(companyId)}/record-databases/folders/permissions${buildQueryString([["prefix", prefix]])}`,
+    ),
+
+  putFolderPermissions: (
+    companyId: string,
+    body: PutRecordDatabaseFolderPermissionsDto,
+  ) =>
+    api.put<RecordDatabaseFolderPermissionsResponse>(
+      `/companies/${encodeURIComponent(companyId)}/record-databases/folders/permissions`,
       body,
     ),
 
@@ -298,12 +314,6 @@ export const recordsApi = {
     api.post<UpsertCompanyRecordResponse>(
       `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}/records/upsert`,
       body,
-    ),
-
-  promoteRecord: (companyId: string, recordId: string, expectedGeneration: number) =>
-    api.post<CompanyRecordDetail>(
-      `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}/promote`,
-      { expectedGeneration },
     ),
 
   getRecordByRef: (
@@ -679,12 +689,6 @@ export function useRecordDetailMutations({
     onError: handleMutationError,
   });
 
-  const promoteRecordMutation = useMutation({
-    mutationFn: () => recordsApi.promoteRecord(companyId, record!.id, record!.generation),
-    onSuccess: syncUpdatedRecord,
-    onError: handleMutationError,
-  });
-
   const reloadConflict = async () => {
     setError(null);
     setConflictError(false);
@@ -706,8 +710,7 @@ export function useRecordDetailMutations({
     putDocumentMutation.isPending ||
     restoreDocumentRevisionMutation.isPending ||
     uploadPropertyFilesMutation.isPending ||
-    removeAttachmentMutation.isPending ||
-    promoteRecordMutation.isPending;
+    removeAttachmentMutation.isPending;
 
   return {
     pending,
@@ -738,7 +741,6 @@ export function useRecordDetailMutations({
     unlinkTask: (issueId: string) => unlinkTaskMutation.mutate(issueId),
     saveDocumentBody: (body: string, changeSummary: string | null) =>
       putDocumentMutation.mutateAsync({ body, changeSummary }).then(() => undefined),
-    promoteRecord: () => promoteRecordMutation.mutate(),
     restoreDocumentRevision: (revisionId: string) =>
       restoreDocumentRevisionMutation.mutateAsync(revisionId).then(() => undefined),
     toggleArchive: (archived: boolean) =>

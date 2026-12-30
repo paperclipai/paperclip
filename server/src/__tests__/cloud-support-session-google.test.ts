@@ -8,8 +8,6 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { SUPPORT_SESSION_GOOGLE_DATA_CODE, withoutGoogleActivityDetailsForSupportSession } from "../services/cloud-support-session.js";
 import { connectManagedGmail, deleteManagedGoogleTestRows } from "./helpers/managed-google-connection.js";
 
-vi.mock("../services/google-sign-in-availability.js", () => ({ paperclipGoogleSignInAvailable: () => true }));
-
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 

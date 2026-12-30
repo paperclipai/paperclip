@@ -142,8 +142,8 @@ vi.mock("../context/ToastContext", () => ({
   useOptionalToastActions: () => ({ pushToast: vi.fn() }),
 }));
 
-vi.mock("../hooks/useCloudInstance", () => ({
-  useCloudInstance: () => null,
+vi.mock("../hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => null,
 }));
 
 vi.mock("../hooks/useCompanyLifecycleAccess", () => ({
@@ -413,6 +413,16 @@ describe("Settings pages content readiness", () => {
     expect(container.querySelector<HTMLButtonElement>('[aria-label="Allow Grok Bot agents"]')?.disabled).toBe(true);
   });
 
+  it.each([false, true])("shows the inbox switch only with employee access (%s)", async allowed => {
+    state.getExperimental.mockResolvedValue({
+      ...instanceExperimentalSettingsSchema.parse({ enableThreeColumnDecisionInbox: true }),
+      ...(allowed ? { canUseThreeColumnDecisionInbox: true } : {}),
+    });
+    await renderElement(<InstanceExperimentalSettings />);
+    await vi.waitFor(() => expect(readPageContentGates().pendingContentCount).toBe(0));
+    expect(!!container.querySelector("#experimental-enableThreeColumnDecisionInbox")).toBe(allowed);
+  });
+
   it("InstanceExperimentalSettings signals ready on settle and preserves production 5-minute cache default beyond 30s", async () => {
     let now = 1_700_000_000_000;
     vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -481,6 +491,39 @@ describe("Settings pages content readiness", () => {
     await vi.waitFor(() => {
       expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
       expect(readPageContentGates().pendingContentCount).toBe(0);
+    });
+  });
+
+  it("reserves emergency stop card space while stopStatus is loading to prevent settings layout shift", async () => {
+    let resolveStopStatus!: (value: unknown) => void;
+    state.listMembers.mockResolvedValue([]);
+    state.stopStatus.mockReturnValue(new Promise((resolve) => { resolveStopStatus = resolve; }));
+    state.getGeneral.mockResolvedValue(sampleGeneral);
+    state.getHealth.mockResolvedValue(sampleHealth);
+
+    await renderElement(<CompanySettings />);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="company-emergency-stop-skeleton"]')).not.toBeNull();
+      expect(container.querySelectorAll('[data-testid="company-emergency-stop-skeleton-row"]')).toHaveLength(5);
+    });
+
+    await act(async () => {
+      resolveStopStatus({
+        emergencyStopped: false,
+        admissionBlocked: false,
+        verifiedStopped: false,
+        stopReason: null,
+        stoppedAt: null,
+        activeRuns: 0,
+        queuedRuns: 0,
+        scheduledRetryRuns: 0,
+        activeBrowserSessions: 0,
+        unconfirmedLeaseCount: 0,
+        unconfirmedLeases: [],
+      });
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="company-emergency-stop-skeleton"]')).toBeNull();
     });
   });
 });

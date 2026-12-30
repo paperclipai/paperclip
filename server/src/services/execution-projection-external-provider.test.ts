@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, companies, createDb, dotAgentBindings, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns,
-  issues, museAgentBindings, museRunnerAssignments, museRunnerOperations, nativeRunFinalizations,
+  agents, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns,
+  authUsers, issues, mcpOauthClients, mcpOauthGrants, museAgentBindings, museRunnerAssignments, museRunnerOperations, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
+import { meterDatabaseStatements } from "../__tests__/helpers/database-statement-meter.js";
+import { instanceSettingsService } from "./instance-settings.js";
+import { accessService } from "./access.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const now = new Date("2026-10-13T18:36:00Z");
@@ -18,25 +21,32 @@ const now = new Date("2026-10-13T18:36:00Z");
     database = await startEmbeddedPostgresTestDatabase("external-provider-projection-");
     db = createDb(database.connectionString);
   }, 60_000);
-  afterAll(async () => { await database?.cleanup(); }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
+    await database?.cleanup();
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
-  async function fixture(provider: "muse" | "openai_dot" | "grok_bot", options: {
+  async function fixture(provider: "muse" | "openai_dot" | "grok_bot" | "claude_duet", options: {
     companyId?: string; generation?: number; revoked?: boolean;
     claimed?: boolean; nativeAccepted?: boolean; assignmentCompanyId?: string; offeredAt?: Date; coordinator?: boolean;
   } = {}) {
     const companyId = options.companyId ?? randomUUID(), agentId = randomUUID();
     const issueId = randomUUID(), runId = randomUUID(), bindingId = randomUUID(), assignmentId = randomUUID();
+    const normalizedSessionId = randomUUID();
     if (!options.companyId) await db.insert(companies).values({ id: companyId, name: "Projection test", issuePrefix: `W${companyId.slice(0, 8)}` });
-    await db.insert(agents).values({ id: agentId, companyId, name: "External agent", adapterType: "paperclip_runner" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "External agent", adapterType: "paperclip_runner",
+      ...(provider === "claude_duet" ? { adapterConfig: { provider, externalBindingId: bindingId } } : {}) });
     await db.insert(issues).values({ id: issueId, companyId, title: "Assigned work", assigneeAgentId: agentId });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId,
-      runtimeMode: "native", status: "running", driverKind: provider === "muse" ? "muse_external" : provider === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp", startedAt: now });
+      runtimeMode: "native", status: "running", nativeSessionId: normalizedSessionId,
+      driverKind: provider === "muse" ? "muse_external" : `${provider}_mcp`, startedAt: now });
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
     if (options.coordinator !== false) await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed",
       leaseExpiresAt: new Date(now.getTime() + 60_000), controllerGeneration: 1 });
     const binding = { id: bindingId, companyId, agentId, operatorId: "projection-operator", generation: 1,
       status: "ready" as const, revokedAt: options.revoked ? now : null };
     const assignment = { id: assignmentId, companyId: options.assignmentCompanyId ?? companyId, agentId, bindingId,
-      bindingGeneration: options.generation ?? 1, runId, normalizedSessionId: randomUUID(), turnId: randomUUID(),
+      bindingGeneration: options.generation ?? 1, runId, normalizedSessionId, turnId: randomUUID(),
       controllerGeneration: 1, catalogDigest: "projection-test", projection: {},
       createdAt: options.offeredAt ?? now,
       acceptBy: new Date(now.getTime() + 60_000), expiresAt: new Date(now.getTime() + 120_000) };
@@ -50,33 +60,150 @@ const now = new Date("2026-10-13T18:36:00Z");
       await db.insert(dotAgentBindings).values({ ...binding, providerKind: provider });
       await db.insert(dotRunnerAssignments).values({ ...assignment, status: "offered", acceptedAt: options.nativeAccepted ? now : null });
     }
-    return { companyId, runId, assignmentId, project: () => executionProjectionsForRuns(db, companyId, [runId], now) };
+    return { companyId, agentId, bindingId, issueId, runId, assignmentId, project: () => executionProjectionsForRuns(db, companyId, [runId], now) };
   }
+
+  it("distinguishes a Duet offer and two uncollected runs after reload, including the busy agent's queue", async () => {
+    const { agentId, companyId, bindingId, runId } = await fixture("claude_duet");
+    const userId = randomUUID(), clientId = randomUUID(), grantId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: "Operator", email: userId + "@example.test", createdAt: now, updatedAt: now });
+    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", membershipRole: "owner", status: "active" });
+    const permission = (allowed: boolean) => accessService(db).setPrincipalPermission(companyId, "user", userId, "agents:create", allowed, userId);
+    await permission(true);
+    await db.insert(mcpOauthClients).values({ id: clientId, name: "Test connector", redirectUris: ["https://claude.ai/api/mcp/auth_callback"] });
+    await db.insert(mcpOauthGrants).values({ id: grantId, clientId, userId, companyId, agentId,
+      purpose: "agent", scopes: ["paperclip:agent", "offline_access"], resource: "https://example.test/mcp/runner" });
+    await db.update(dotAgentBindings).set({ operatorId: userId, grantId, readyAt: now }).where(eq(dotAgentBindings.id, bindingId));
+    const queue = [randomUUID(), randomUUID()];
+    for (const [i, id] of queue.entries()) {
+      const issueId = randomUUID();
+      await db.insert(issues).values({ id: issueId, companyId, title: "Waiting for Duet", assigneeAgentId: agentId, status: "in_progress" });
+      await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, status: "queued",
+        contextSnapshot: { issueId }, createdAt: new Date(now.getTime() - 2000 + i) });
+    }
+    const project = () => executionProjectionsForRuns(db, companyId, [runId, ...queue], now);
+    const expectUnavailable = async () => {
+      const projected = await project();
+      for (const id of [runId, ...queue]) {
+        expect(projected.get(id)?.manualPickup).toBeUndefined();
+        expect(projected.get(id)).toMatchObject({ phase: "recovery_needed", label: "Claude Duet connection unavailable",
+          recoveryOwner: "board", nextAction: expect.stringContaining("reconnect") });
+      }
+    };
+    await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: false });
+    await expectUnavailable();
+    await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true });
+    await permission(false);
+    await expectUnavailable();
+    await permission(true);
+    const first = await project();
+    expect(first.get(runId)).toMatchObject({ phase: "waiting_for_provider", manualPickup: "claude_duet" });
+    for (const [i, id] of queue.entries()) {
+      expect(first.get(id)).toMatchObject({ phase: "queued", manualPickup: "claude_duet", cause: "agent_at_capacity",
+        agentQueue: { position: i + 1, queuedCount: 2 }, nextAction: expect.stringContaining("ask Claude Duet") });
+    }
+    await db.insert(dotMailboxItems).values({ bindingId, bindingGeneration: 1, companyId,
+      kind: "pickup", sourceEventId: `duet-pickup:${queue[1]}`, references: { runId: queue[1] } });
+    const updated = await project();
+    expect(updated.get(queue[0]!)?.manualPickup).toBe("claude_duet");
+    expect(updated.get(queue[1]!)?.manualPickup).toBeUndefined();
+  });
 
   it("batches Muse offered/claimed, Dot offered, and Grok Bot offered runs without calling them working", async () => {
     const offeredAt = new Date(now.getTime() + 15_000);
     const muse = await fixture("muse", { offeredAt });
     const claimed = await fixture("muse", { companyId: muse.companyId, claimed: true, offeredAt });
-    const dot = await fixture("openai_dot", { companyId: muse.companyId });
+    const dot = await fixture("openai_dot", { companyId: muse.companyId, offeredAt });
     const grok = await fixture("grok_bot", { companyId: muse.companyId, offeredAt });
     // Reservation/claim is not the Runner's native acceptance receipt.
     for (const [table, assignmentId] of [[museRunnerOperations, claimed.assignmentId], [dotRunnerOperations, dot.assignmentId], [dotRunnerOperations, grok.assignmentId]] as const) {
       await db.insert(table).values({ companyId: muse.companyId, assignmentId, requestId: randomUUID(),
         digest: "reserved-accept", command: { action: "accept" }, status: "reserved" });
     }
-    const select = vi.spyOn(db, "select");
+    // Count statements sent to Postgres, including cached prepared queries.
+    const reader = createDb(database.connectionString);
+    const meter = meterDatabaseStatements(reader, database.connectionString);
     try {
-      const projections = await executionProjectionsForRuns(db, muse.companyId, [muse.runId, claimed.runId, dot.runId, grok.runId], offeredAt);
+      const before = meter.read();
+      const projections = await executionProjectionsForRuns(reader, muse.companyId, [muse.runId, claimed.runId, dot.runId, grok.runId], offeredAt);
       expect(projections.get(muse.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", lastConfirmedActivityAt: offeredAt.toISOString() });
       expect(projections.get(claimed.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", lastConfirmedActivityAt: offeredAt.toISOString() });
-      expect(projections.get(dot.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Dot" });
+      expect(projections.get(dot.runId)).toMatchObject({
+        phase: "waiting_for_provider", label: "Waiting for Dot", canStop: true,
+        lastConfirmedActivityAt: offeredAt.toISOString(),
+      });
       expect(projections.get(grok.runId)).toMatchObject({
         phase: "waiting_for_provider", label: "Waiting for Grok Bot", canStop: true,
         lastConfirmedActivityAt: offeredAt.toISOString(),
       });
       // Runs, coordinators, recoveries, and one read per assignment journal.
-      expect(select).toHaveBeenCalledTimes(5);
-    } finally { select.mockRestore(); }
+      expect(meter.read().statements - before.statements).toBe(5);
+    } finally {
+      meter.uninstall();
+      await reader.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("batches direct Muse receiver waits only for exact queued agents and bindings", async () => {
+    const companyId = randomUUID(), foreignCompanyId = randomUUID();
+    await db.insert(companies).values([companyId, foreignCompanyId].map(id => ({
+      id, name: "Muse wait projection", issuePrefix: `W${id.slice(0, 8)}`,
+    })));
+    const stale = randomUUID(), fresh = randomUUID(), router = randomUUID(), foreign = randomUUID(), expired = randomUUID();
+    const staleContact = new Date(now.getTime() - 120_000);
+    const queued = async (input: {
+      companyId?: string; bindingId?: string; receiverContactAt?: Date; router?: boolean; expired?: boolean; resume?: boolean;
+    } = {}) => {
+      const tenant = input.companyId ?? companyId;
+      const agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+      await db.insert(agents).values({ id: agentId, companyId: tenant, name: "Queued agent", adapterType: "paperclip_runner",
+        adapterConfig: input.bindingId ? { provider: "muse", museBindingId: input.bindingId } : { provider: "grok_bot" },
+        runtimeConfig: input.router ? { aiConnection: { mode: "router", connectionId: randomUUID() } } : {},
+      });
+      if (input.bindingId && input.receiverContactAt) await db.insert(museAgentBindings).values({
+        id: input.bindingId, companyId: tenant, agentId, operatorId: "projection-operator", status: "ready",
+        receiverContactAt: input.receiverContactAt, qualificationExpiresAt: input.expired ? staleContact : null,
+      });
+      await db.insert(issues).values({ id: issueId, companyId: tenant, title: "Queued task", assigneeAgentId: agentId });
+      await db.insert(heartbeatRuns).values({ id: runId, companyId: tenant, agentId, issueId,
+        status: "queued", contextSnapshot: { issueId }, startedAt: input.resume ? staleContact : null,
+      });
+      return runId;
+    };
+    const staleRun = await queued({ bindingId: stale, receiverContactAt: staleContact });
+    const freshRun = await queued({ bindingId: fresh, receiverContactAt: now });
+    const routerRun = await queued({ bindingId: router, receiverContactAt: staleContact, router: true });
+    const foreignRun = await queued({ companyId: foreignCompanyId, bindingId: foreign, receiverContactAt: staleContact });
+    const wrongAgent = await queued({ bindingId: stale });
+    const wrongCompany = await queued({ bindingId: foreign });
+    const expiredRun = await queued({ bindingId: expired, receiverContactAt: staleContact, expired: true });
+    const resumedRun = await queued({ bindingId: randomUUID(), receiverContactAt: staleContact, resume: true });
+    const grokRun = await queued();
+    const reader = createDb(database.connectionString);
+    const meter = meterDatabaseStatements(reader, database.connectionString);
+    const museReceiverReads = () => meter.stopLog().filter(({ sql }) => /\bfrom\s+"?muse_agent_bindings"?(?:\s|$)/i.test(sql));
+    try {
+      meter.startLog();
+      await executionProjectionsForRuns(reader, companyId, [grokRun, routerRun, resumedRun], now);
+      expect(museReceiverReads()).toHaveLength(0);
+
+      meter.startLog();
+      const unchanged = [freshRun, routerRun, wrongAgent, wrongCompany, expiredRun, resumedRun, grokRun];
+      const projections = await executionProjectionsForRuns(reader, companyId, [staleRun, foreignRun, ...unchanged], now);
+      expect(museReceiverReads()).toHaveLength(1);
+      expect(projections.get(staleRun)).toMatchObject({
+        phase: "queued", cause: "muse_receiver_wait", label: "Waiting for Muse connection", canStop: true,
+      });
+      expect(projections.has(foreignRun)).toBe(false);
+      for (const id of unchanged) expect(projections.get(id)).toMatchObject({ phase: "queued", cause: null, canStop: true });
+
+      await db.update(heartbeatRuns).set({ errorCode: "test_existing_wait" }).where(eq(heartbeatRuns.id, staleRun));
+      expect((await executionProjectionsForRuns(reader, companyId, [staleRun], now)).get(staleRun))
+        .toMatchObject({ phase: "queued", cause: "test_existing_wait", canStop: true });
+    } finally {
+      meter.uninstall();
+      await reader.$client.end({ timeout: 1 });
+    }
   });
 
   it.each(["muse", "openai_dot", "grok_bot"] as const)("uses the %s native acceptance timestamp, then respects terminal status", async provider => {
@@ -88,6 +215,45 @@ const now = new Date("2026-10-13T18:36:00Z");
     await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_provider_terminal_failed", finishedAt: now }).where(eq(heartbeatRuns.id, f.runId));
     expect((await f.project()).get(f.runId)).toMatchObject({ phase: "failed", label: "Failed" });
   });
+
+  it.each(["offered", "accepted"] as const)("shows Reconnecting for a Grok %s assignment during a controller handoff", async status => {
+    const f = await fixture("grok_bot");
+    if (status === "accepted") await db.update(dotRunnerAssignments).set({ status, acceptedAt: now }).where(eq(dotRunnerAssignments.id, f.assignmentId));
+    const recoveryState = "awaiting_runner_reattach";
+    await db.update(nativeRunFinalizations).set({
+      recoveryState, leaseExpiresAt: new Date(now.getTime() - 1),
+      recoveryHistory: [{ disposition: "restart_suspended", at: now.toISOString() }],
+    }).where(eq(nativeRunFinalizations.runId, f.runId));
+    expect((await f.project()).get(f.runId)).toMatchObject({ phase: "reconnecting", label: "Reconnecting", canStop: true });
+
+    await db.update(nativeRunFinalizations).set({
+      recoveryState, controllerGeneration: 2, leaseExpiresAt: new Date(now.getTime() + 60_000),
+      recoveryHistory: [{ disposition: "reattach_remote_runner", at: now.toISOString() }],
+    }).where(eq(nativeRunFinalizations.runId, f.runId));
+    expect((await f.project()).get(f.runId)).toMatchObject({ phase: "reconnecting", label: "Reconnecting", canStop: true });
+
+    await db.update(dotRunnerAssignments).set({ controllerGeneration: 2 }).where(eq(dotRunnerAssignments.id, f.assignmentId));
+    expect((await f.project()).get(f.runId)?.phase).toBe(status === "offered" ? "waiting_for_provider" : "working");
+  });
+
+  it.each(["revoked", "stopped", "expired", "different session", "malformed session", "lost task", "stale handoff", "no handoff", "Dot"] as const)(
+    "does not claim that an accepted run is reconnecting with %s", async scenario => {
+      const f = await fixture(scenario === "Dot" ? "openai_dot" : "grok_bot", { revoked: scenario === "revoked" });
+      await db.update(dotRunnerAssignments).set({ status: "accepted", acceptedAt: now,
+        ...(scenario === "expired" ? { expiresAt: new Date(now.getTime() - 1) } : {}),
+        ...(scenario === "different session" ? { normalizedSessionId: randomUUID() } : {}),
+        ...(scenario === "malformed session" ? { normalizedSessionId: "invalid-session-id" } : {}),
+      }).where(eq(dotRunnerAssignments.id, f.assignmentId));
+      if (scenario === "stopped") await db.update(heartbeatRuns).set({ nativePhase: "turn_stopped" }).where(eq(heartbeatRuns.id, f.runId));
+      if (scenario === "lost task") await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+      await db.update(nativeRunFinalizations).set({
+        controllerGeneration: 2, recoveryState: scenario === "no handoff" ? null : "awaiting_runner_reattach",
+        recoveryHistory: [{ disposition: "reattach_remote_runner",
+          at: scenario === "stale handoff" ? new Date(now.getTime() - 60 * 60_000).toISOString() : now.toISOString() }],
+      }).where(eq(nativeRunFinalizations.runId, f.runId));
+      expect((await f.project()).get(f.runId)).toMatchObject({ phase: "working", label: "Working" });
+    },
+  );
 
   it("does not treat an expired controller lease as confirmed provider waiting", async () => {
     const f = await fixture("muse");

@@ -64,6 +64,12 @@ interface TaskMessageScrollerProps {
  * the glide cancels it and treats the user as unpinned. Content-driven follow
  * while pinned stays instant, so no reflow/jump happens during streaming.
  */
+const HISTORY_PREFETCH_VIEWPORTS = 1.5;
+
+function isNearHistoryStart(el: HTMLElement): boolean {
+  return el.scrollTop <= Math.max(192, el.clientHeight * HISTORY_PREFETCH_VIEWPORTS);
+}
+
 export function TaskMessageScroller({ children, contentKey, className, scrollingHistory, transcriptKind, entryFocusBlocked = false }: TaskMessageScrollerProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const navigation = useTaskChatScrollNavigation();
@@ -217,7 +223,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       hidePill();
       return;
     }
-    if ((scrollingUp || upwardIntent.current) && top <= 192 && !easingRef.current) requestEarlierHistory();
+    if ((scrollingUp || upwardIntent.current) && isNearHistoryStart(ref.current) && !easingRef.current) requestEarlierHistory();
     showScrollbarWhileScrolling();
     // A growing composer shrinks this viewport. Some browsers dispatch the
     // resulting scroll event before ResizeObserver, so preserve the previous
@@ -377,13 +383,13 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
         onKeyDown={event => {
           if (keyboardTranscript && (event.defaultPrevented || event.target !== event.currentTarget)) return;
           if (SCROLL_KEYS.has(event.key)) pendingHashTarget.current = null;
-          if (EARLIER_HISTORY_KEYS.has(event.key) && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
+          if (EARLIER_HISTORY_KEYS.has(event.key) && ref.current && isNearHistoryStart(ref.current)) requestEarlierHistory();
         }}
         onTouchStart={event => { pendingHashTarget.current = null; touchStartY.current = event.touches.length === 1 ? event.touches[0]!.clientY : null; }}
         onTouchMove={event => {
           const start = touchStartY.current;
           if (start !== null && event.touches.length === 1 && event.touches[0]!.clientY > start + 16
-            && ref.current && ref.current.scrollTop <= 192) {
+            && ref.current && isNearHistoryStart(ref.current)) {
             touchStartY.current = null;
             requestEarlierHistory();
           }
@@ -392,7 +398,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
         onWheel={event => {
           pendingHashTarget.current = null;
           upwardIntent.current = event.deltaY < 0;
-          if (event.deltaY < 0 && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
+          if (event.deltaY < 0 && ref.current && isNearHistoryStart(ref.current)) requestEarlierHistory();
         }}
         // Keep the viewport tied to the flex-sized wrapper vertically —
         // percentage heights don't reliably resolve against flex-determined
@@ -435,7 +441,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
           // The tc-scroll-pill-* keyframes carry the translate(-50%) X-centering
           // (fill: both keeps it after the animation) — no -translate-x-1/2 here.
           className={cn(
-            "absolute left-1/2 flex size-8 items-center justify-center rounded-full border border-border bg-background shadow-sm hover:bg-muted",
+            "absolute left-1/2 z-20 flex size-8 items-center justify-center rounded-full border border-border bg-background shadow-sm hover:bg-muted",
             streamlined ? "bottom-7" : "bottom-3",
             pillPhase === "out" ? "tc-scroll-pill-out" : "tc-scroll-pill-in",
           )}

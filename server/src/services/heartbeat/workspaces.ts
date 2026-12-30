@@ -2233,6 +2233,8 @@ export type EffectiveRunWorkspaceConfigMetadata = {
   categoryFingerprints: Record<EffectiveRunWorkspaceConfigCategory, string>;
   fingerprints: EffectiveRunConfigFingerprints;
   evaluatedAt: string;
+  /** Unnormalized environment category fingerprint for backward-compatible matching of workspaces persisted before run-scoped lifecycle fields were stripped. */
+  legacyEnvironmentCategoryFingerprint?: string | null;
 };
 
 type WorkspaceConfigFreshnessDecisionAction =
@@ -2982,6 +2984,52 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   };
 }
 
+const NON_WORKSPACE_ENVIRONMENT_TOP_LEVEL_KEYS = [
+  "selectionSource",
+  "configRevisionAt",
+] as const;
+
+const NON_WORKSPACE_ENVIRONMENT_CONFIG_KEYS = [
+  "runnerLifecycleMode",
+  "runnerIdleTimeoutMs",
+  "reuseLease",
+  "archiveOnRelease",
+  "streamRunLogs",
+  "timeoutMs",
+] as const;
+
+function normalizeWorkspaceEnvironmentForFingerprint(environment: unknown): {
+  normalized: unknown;
+  hadStrippedFields: boolean;
+} {
+  if (!environment || typeof environment !== "object" || Array.isArray(environment)) {
+    return { normalized: environment ?? null, hadStrippedFields: false };
+  }
+  const envRecord = { ...(environment as Record<string, unknown>) };
+  let hadStrippedFields = false;
+  for (const key of NON_WORKSPACE_ENVIRONMENT_TOP_LEVEL_KEYS) {
+    if (key in envRecord) {
+      delete envRecord[key];
+      hadStrippedFields = true;
+    }
+  }
+  if (
+    envRecord.config &&
+    typeof envRecord.config === "object" &&
+    !Array.isArray(envRecord.config)
+  ) {
+    const configRecord = { ...(envRecord.config as Record<string, unknown>) };
+    for (const key of NON_WORKSPACE_ENVIRONMENT_CONFIG_KEYS) {
+      if (key in configRecord) {
+        delete configRecord[key];
+        hadStrippedFields = true;
+      }
+    }
+    envRecord.config = configRecord;
+  }
+  return { normalized: envRecord, hadStrippedFields };
+}
+
 function buildWorkspaceConfigCategoryValues(input: {
   mode: unknown;
   projectId: unknown;
@@ -3045,6 +3093,8 @@ export function buildEffectiveRunWorkspaceConfigMetadata(input: {
   evaluatedAt?: string | Date | null;
 }): EffectiveRunWorkspaceConfigMetadata {
   const secretManifest = input.secretManifest ?? [];
+  const { normalized: normalizedEnvironment, hadStrippedFields } =
+    normalizeWorkspaceEnvironmentForFingerprint(input.environment);
   const categoryValues = buildWorkspaceConfigCategoryValues({
     mode: input.mode,
     projectId: input.projectId,
@@ -3055,7 +3105,7 @@ export function buildEffectiveRunWorkspaceConfigMetadata(input: {
     repoRef: input.repoRef,
     branchName: input.branchName ?? null,
     configSnapshot: input.configSnapshot,
-    environment: input.environment,
+    environment: normalizedEnvironment,
     realization: input.realization,
   });
   const fingerprints = createEffectiveRunConfigFingerprints({
@@ -3068,6 +3118,14 @@ export function buildEffectiveRunWorkspaceConfigMetadata(input: {
     subcategories: EFFECTIVE_RUN_WORKSPACE_CONFIG_CATEGORIES,
     secretManifest,
   });
+  const legacyEnvironmentCategoryFingerprint = hadStrippedFields
+    ? createEffectiveRunConfigSubcategoryFingerprints({
+        category: "workspace",
+        value: { ...categoryValues, environment: input.environment ?? null },
+        subcategories: ["environment"] as const,
+        secretManifest,
+      }).environment
+    : null;
   const evaluatedAt =
     input.evaluatedAt instanceof Date
       ? input.evaluatedAt.toISOString()
@@ -3079,6 +3137,9 @@ export function buildEffectiveRunWorkspaceConfigMetadata(input: {
     categoryFingerprints,
     fingerprints,
     evaluatedAt,
+    ...(legacyEnvironmentCategoryFingerprint
+      ? { legacyEnvironmentCategoryFingerprint }
+      : {}),
   };
 }
 
@@ -3188,10 +3249,33 @@ export function resolveExecutionWorkspaceConfigFreshness(input: {
     };
   }
 
-  const changedCategories = changedEffectiveRunWorkspaceConfigCategories({
+  const rawChangedCategories = changedEffectiveRunWorkspaceConfigCategories({
     previous: previous.categoryFingerprints,
     next: input.nextMetadata.categoryFingerprints,
   });
+  const changedCategories =
+    input.nextMetadata.legacyEnvironmentCategoryFingerprint &&
+    previous.categoryFingerprints?.environment ===
+      input.nextMetadata.legacyEnvironmentCategoryFingerprint
+      ? rawChangedCategories.filter((category) => category !== "environment")
+      : rawChangedCategories;
+  if (changedCategories.length === 0) {
+    return {
+      action: "reuse",
+      shouldReuseExisting: true,
+      shouldRefreshConfigSnapshot: !stored,
+      reasons: stored
+        ? []
+        : ["execution workspace configuration fingerprint metadata is missing"],
+      changedCategories: [],
+      storedFingerprint: stored?.fingerprint ?? null,
+      inferredFingerprint: stored
+        ? null
+        : (input.inferredMetadata?.fingerprint ?? null),
+      nextFingerprint: input.nextMetadata.fingerprint,
+      storedFingerprintPresent: Boolean(stored),
+    };
+  }
   const replacementRequired = changedCategories.some(
     (category) =>
       WORKSPACE_REPLACEMENT_CONFIG_CATEGORIES.has(category) &&
@@ -3828,6 +3912,8 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       anchorWorkspace?: ResolvedAnchorWorkspaceForRun;
       skipAdditionalWorkspaces?: boolean;
       ignoreIssueWorkspaceSelection?: boolean;
+      /** Precomputed DB proof that neither the issue nor any non-deleted comment mentions `project://`. */
+      hasProjectMentions?: boolean;
     },
   ): Promise<ResolvedWorkspaceForRun> {
     const anchor = opts?.anchorWorkspace ?? await resolveAnchorWorkspaceForRun(
@@ -3844,12 +3930,19 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
         referencedProjectFailures: [],
       };
     }
-
-    // Derive the remote-transport facts from the selected environment driver. `executionTargetIsRemote`
-    // decides whether the referenced set needs the remote path at all; `targetStagesConfined` decides
-    // whether that remote target confines each staged tree (only the sandbox driver does). The remote
-    // flag is the targeted kill switch; with it off, a remote run fails closed.
     const executionEnvironmentDriver = opts?.executionEnvironmentDriver ?? null;
+    if (opts?.hasProjectMentions === false) {
+      return {
+        ...anchor,
+        additionalWorkspaces: [],
+        ...(executionEnvironmentDriver === "plugin" &&
+        agent.adapterType === "paperclip_runner" &&
+        isMultiProjectWorkspaceSyncRemoteEnabled()
+          ? { runnerTaskProjectIds: anchor.projectId ? [anchor.projectId] : [] }
+          : {}),
+        referencedProjectFailures: [],
+      };
+    }
     const issueId =
       readNonEmptyString(context.issueId) ?? readNonEmptyString(context.taskId);
     const responsibleUserId = readNonEmptyString(context.responsibleUserId)

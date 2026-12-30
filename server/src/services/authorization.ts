@@ -15,6 +15,7 @@ import {
 } from "./membership-read-cache.js";
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { inUuidArray } from "../database-id-filter.js";
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -32,6 +33,8 @@ import {
   chatConversations,
   chatDeliveries,
   chatIdentityLinks,
+  recordDatabasePermissions,
+  recordDatabases,
   heartbeatRuns,
   executionWorkspaces,
   instanceUserRoles,
@@ -62,7 +65,6 @@ import {
   type LowTrustBoundary,
   type SourceTrustMetadata,
 } from "@paperclipai/shared";
-import { isLowTrustQuarantined } from "./source-trust.js";
 import {
   LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH,
   isAgentLowTrustPreset,
@@ -71,6 +73,7 @@ import {
   resolveCoreTrustPreset,
   type TrustPresetResolution,
 } from "./trust-preset-resolver.js";
+import { resolveAgentTrustForRecords } from "./records/trust-policy.js";
 import { logger } from "../middleware/logger.js";
 import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
@@ -201,7 +204,6 @@ export type AuthorizationDecision = {
     | "deny_policy_restricted"
     | "deny_agent_interaction"
     | "deny_low_trust_boundary"
-    | "deny_low_trust_quarantined"
     | "deny_issue_private"
     | "deny_dashboard_conversation_private"
     | "deny_project_private"
@@ -258,7 +260,6 @@ const PLAIN_DELEGATED_USER_DENIALS: Record<AuthorizationDenialReason, (subject: 
   deny_missing_consent: (subject) => `${subject} can propose this change, but it needs approval before it is applied.`,
   deny_policy_restricted: (subject, action) => `This company's access policy does not let ${lowerFirst(subject)} ${action}.`,
   deny_low_trust_boundary: (subject, action) => `This company's limits for this agent do not let ${lowerFirst(subject)} ${action}.`,
-  deny_low_trust_quarantined: (subject) => `${subject} cannot see this quarantined low-trust task until a human promotes it.`,
   deny_agent_interaction: (_subject, action) => `Agents are not allowed to ${action} in this company; a person who manages permissions can change this.`,
   deny_issue_private: (subject) => `${subject} cannot see this private task.`,
   deny_dashboard_conversation_private: (subject) => `${subject} cannot see this personal dashboard conversation.`,
@@ -680,7 +681,7 @@ function issuePrivacyPrincipal(actor: AuthorizationActor) {
   return null;
 }
 
-type PrivacyPrincipalIdValue = ReturnType<typeof sql.placeholder> | string;
+type PrivacyPrincipalIdValue = ReturnType<typeof sql.placeholder> | string | typeof heartbeatRuns.responsibleUserId;
 type PrivacyPrincipalSpec = { type: "user" | "agent"; id: PrivacyPrincipalIdValue };
 type SingleActorPrivacyShape = "none" | "user" | "agent:0" | "agent:1" | "agent:2";
 
@@ -1326,118 +1327,6 @@ export async function readInstanceAdmin(db: Db | DbTransaction, userId: string):
     ).then((rows) => rows.length > 0));
 }
 
-const issueNotQuarantinedCondition = sql<boolean>`not coalesce(
-  ${issues.sourceTrust}->>'preset' = ${LOW_TRUST_REVIEW_PRESET}
-  and ${issues.sourceTrust}->>'disposition' = 'quarantined',
-  false
-)`;
-
-function isActorLowTrustFromCoreResolution(resolution: TrustPresetResolution): boolean {
-  return (
-    resolution.kind === "low_trust_review" ||
-    resolution.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET ||
-    resolution.sourcePresets.run === LOW_TRUST_REVIEW_PRESET
-  );
-}
-
-async function resolveQuarantineSqlFilterForActor(
-  db: Db | DbTransaction,
-  actor: AuthorizationActor,
-): Promise<{ hideQuarantined: boolean; allowedTaskScopedIssueId: string | null }> {
-  if (actor.type !== "agent" || !actor.agentId) {
-    return { hideQuarantined: false, allowedTaskScopedIssueId: null };
-  }
-  const agentId = actor.agentId;
-  const runId = actor.runId ?? null;
-  return readOncePerRequest(`quarantine_higher_trust:${agentId}:${runId ?? ""}`, async () => {
-    const [agent] = await (supportsPreparedStatements(db)
-      ? authorizationLoadAgentStatement(db).execute({ agentId })
-      : db
-          .select({
-            id: agents.id,
-            companyId: agents.companyId,
-            role: agents.role,
-            status: agents.status,
-            reportsTo: agents.reportsTo,
-            permissions: agents.permissions,
-          })
-          .from(agents)
-          .where(eq(agents.id, agentId)));
-    if (!agent) return { hideQuarantined: true, allowedTaskScopedIssueId: null };
-    const companyId = actor.companyId ?? agent.companyId;
-    let run: { companyId: string; executionPolicy: unknown } | null = null;
-    let boundRunIssueId: string | null = null;
-    if (runId) {
-      const [runRow] = await (supportsPreparedStatements(db)
-        ? authorizationLoadRunIssueIdStatement(db).execute({ runId })
-        : db
-            .select({
-              issueId: heartbeatRuns.issueId,
-              companyId: heartbeatRuns.companyId,
-              agentId: heartbeatRuns.agentId,
-              contextSnapshot: heartbeatRuns.contextSnapshot,
-            })
-            .from(heartbeatRuns)
-            .where(eq(heartbeatRuns.id, runId)));
-      if (runRow && runRow.companyId === companyId && runRow.agentId === agent.id) {
-        const snapshot = runRow.contextSnapshot as Record<string, unknown> | null;
-        boundRunIssueId =
-          runRow.issueId ??
-          (typeof snapshot?.issueId === "string" ? snapshot.issueId : null) ??
-          (typeof snapshot?.taskId === "string" ? snapshot.taskId : null);
-      }
-      const [runPolicyRow] = await (supportsPreparedStatements(db)
-        ? authorizationLoadRunPolicyStatement(db).execute({ runId })
-        : db
-            .select({
-              id: heartbeatRuns.id,
-              companyId: heartbeatRuns.companyId,
-              agentId: heartbeatRuns.agentId,
-              contextSnapshot: heartbeatRuns.contextSnapshot,
-            })
-            .from(heartbeatRuns)
-            .where(eq(heartbeatRuns.id, runId)));
-      if (runPolicyRow && runPolicyRow.companyId === companyId && runPolicyRow.agentId === agent.id) {
-        const snapshot = runPolicyRow.contextSnapshot as Record<string, unknown> | null;
-        run = { companyId: runPolicyRow.companyId, executionPolicy: snapshot?.executionPolicy ?? null };
-      }
-    }
-    const resolution = resolveCoreTrustPreset({
-      companyId,
-      agent,
-      run,
-    });
-    if (isActorLowTrustFromCoreResolution(resolution)) {
-      return { hideQuarantined: false, allowedTaskScopedIssueId: null };
-    }
-    if (boundRunIssueId) {
-      const [boundIssue] = await (supportsPreparedStatements(db)
-        ? authorizationLoadIssueStatement(db).execute({ issueId: boundRunIssueId })
-        : db
-            .select({
-              id: issues.id,
-              companyId: issues.companyId,
-              assigneeAgentId: issues.assigneeAgentId,
-              executionPolicy: issues.executionPolicy,
-            })
-            .from(issues)
-            .where(eq(issues.id, boundRunIssueId)));
-      if (
-        boundIssue &&
-        boundIssue.companyId === companyId &&
-        boundIssue.assigneeAgentId === agent.id &&
-        resolveCoreTrustPreset({
-          companyId,
-          issue: { companyId: boundIssue.companyId, executionPolicy: boundIssue.executionPolicy },
-        }).kind === "low_trust_review"
-      ) {
-        return { hideQuarantined: true, allowedTaskScopedIssueId: boundIssue.id };
-      }
-    }
-    return { hideQuarantined: true, allowedTaskScopedIssueId: null };
-  });
-}
-
 export type BoardIssueReadShape =
   | "board:bypass"
   | "board:bypass:support"
@@ -1445,7 +1334,7 @@ export type BoardIssueReadShape =
   | "board:user:support";
 
 export async function resolveBoardIssueReadShape(
-  db: Db | DbTransaction,
+  _db: Db | DbTransaction,
   actor: AuthorizationActor,
 ): Promise<BoardIssueReadShape | null> {
   if (actor.type !== "board" || !actor.userId || actor.authorizingUserId) return null;
@@ -1453,9 +1342,6 @@ export async function resolveBoardIssueReadShape(
   if (
     issuePrivacyMode() !== "enforce"
     || actor.source === "local_implicit"
-    || actor.isInstanceAdmin
-    || (!actor.ignoreInstanceAdmin && actor.source !== "cloud_tenant"
-      && await readOncePerRequest(`admin:${actor.userId}`, () => readInstanceAdmin(db, actor.userId!)))
   ) {
     return support ? "board:bypass:support" : "board:bypass";
   }
@@ -1474,34 +1360,19 @@ export function boardIssueReadConditionForShape(
   return sql<boolean>`(${personal} and ${issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: userIdPlaceholder })})`;
 }
 
-export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
-  const personal = dashboardConversationCondition(actor);
-  const { hideQuarantined, allowedTaskScopedIssueId } = await resolveQuarantineSqlFilterForActor(db, actor);
-  const quarantineFilter = hideQuarantined
-    ? allowedTaskScopedIssueId
-      ? sql<boolean>`(${issueNotQuarantinedCondition} or ${issues.id} = ${allowedTaskScopedIssueId})`
-      : issueNotQuarantinedCondition
-    : null;
-  const base = quarantineFilter ? sql<boolean>`(${personal} and ${quarantineFilter})` : personal;
+export async function issueReadSqlCondition(_db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
+  const base = dashboardConversationCondition(actor);
   if (actor.authorizingUserId) return sql<boolean>`(${base} and ${issuePrivacyCondition(actor)})`;
   if (issuePrivacyMode() !== "enforce") return base;
-  if (actor.source === "local_implicit" || actor.isInstanceAdmin) return base;
-  if (actor.type === "board" && !actor.ignoreInstanceAdmin && actor.source !== "cloud_tenant"
-    && await readOncePerRequest(`admin:${actor.userId ?? ""}`, () => readInstanceAdmin(db, actor.userId ?? ""))) return base;
+  if (actor.source === "local_implicit") return base;
   return sql<boolean>`(${base} and ${issuePrivacyCondition(actor)})`;
 }
 
 /** SQL equivalent used for project list/search pushdown. */
-export async function projectReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
+export async function projectReadSqlCondition(_db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
   if (actor.authorizingUserId) return projectPrivacyCondition(actor);
   if (issuePrivacyMode() !== "enforce") return sql<boolean>`true`;
-  if (actor.source === "local_implicit" || actor.isInstanceAdmin) return sql<boolean>`true`;
-  if (
-    actor.type === "board"
-    && !actor.ignoreInstanceAdmin
-    && actor.source !== "cloud_tenant"
-    && await readOncePerRequest(`admin:${actor.userId ?? ""}`, () => readInstanceAdmin(db, actor.userId ?? ""))
-  ) return sql<boolean>`true`;
+  if (actor.source === "local_implicit") return sql<boolean>`true`;
   return projectPrivacyCondition(actor);
 }
 
@@ -1686,7 +1557,7 @@ export function authorizationServiceWithRetainedRows(db: Db | DbTransaction, ret
   return createAuthorizationService(db, snapshot);
 }
 
-type ReadAuthorizationResource = Extract<AuthorizationResource, { type: "issue" | "project" | "company" }>;
+type ReadAuthorizationResource = Extract<AuthorizationResource, { type: "issue" | "project" | "company" | "agent" }>;
 
 /** Per-resource decisions of one batched read that run at the same time. */
 export const READ_DECISION_CONCURRENCY = 8;
@@ -1706,6 +1577,66 @@ async function mapWithConcurrency<T, R>(items: readonly T[], concurrency: number
 
 export function authorizationService(db: Db | DbTransaction) {
   return createAuthorizationService(db);
+}
+
+/** Select each run's responsible person, privacy and policy together.
+ * Reuse the normal decision for trust
+ * boundaries, dashboard conversations and both delegated identities. */
+export async function readableAgentRunIds(
+  db: Db | DbTransaction, actor: AuthorizationActor, runIds: readonly string[],
+) {
+  if (!runIds.length || actor.type !== "agent" || !actor.agentId || !actor.companyId || !actor.authorizingUserId) {
+    return new Set<string>();
+  }
+  const { companyId, agentId } = actor;
+  const responsible = heartbeatRuns.responsibleUserId;
+  const rows = await db.select({
+    runId: heartbeatRuns.id, responsible, userId: authUsers.id, membership: companyMemberships,
+    policy: sql<Record<string, unknown>>`jsonb_build_object('executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy')`,
+    issue: {
+      id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
+      assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, createdByAgentId: issues.createdByAgentId,
+      conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
+      checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
+      status: issues.status, executionPolicy: issues.executionPolicy, sourceTrust: issues.sourceTrust,
+      originKind: issues.originKind, originId: issues.originId, visibility: issues.visibility,
+      privacyRootIssueId: issues.privacyRootIssueId, responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
+    },
+    project: { id: projects.id, companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy },
+  }).from(heartbeatRuns)
+    .innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
+      eq(issues.id, sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId})`)))
+    .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, issues.companyId)))
+    .leftJoin(authUsers, eq(authUsers.id, responsible))
+    .leftJoin(companyMemberships, and(eq(companyMemberships.companyId, heartbeatRuns.companyId),
+      eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, responsible), eq(companyMemberships.status, "active")))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), inUuidArray(heartbeatRuns.id, runIds),
+      isNull(issues.hiddenAt), isNull(issues.harnessKind),
+      await issueReadSqlCondition(db, actor),
+      or(isNull(responsible), and(sql`${companyMemberships.id} is not null`,
+        issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: responsible }, { joinedProject: true })))));
+
+  const memo: ReadAuthorizationSnapshot["memo"] = new Map();
+  const users = new Map<string, boolean>();
+  for (const row of rows) {
+    if (!row.responsible) continue;
+    users.set(row.responsible, !!row.userId);
+    memo.set(`membership:${companyId}:user:${row.responsible}`, Promise.resolve(row.membership));
+  }
+  const decisions = await mapWithConcurrency(rows, READ_DECISION_CONCURRENCY, async row => {
+    const { runId, issue, project } = row;
+    const authorization = createAuthorizationService(db, {
+      memo, users, agents: new Map(), projects: project ? new Map([[project.id, project]]) : new Map(),
+      runs: new Map([[runId, { companyId, agentId, contextSnapshot: row.policy }]]),
+      // Both privacy predicates were applied in the SQL above for this exact pair.
+      issues: new Map([[issue.id, { ...issue, readable: true }]]),
+    });
+    return authorization.decide({
+      actor: { ...actor, runId, onBehalfOfUserId: row.responsible, onBehalfOfMemberships: undefined },
+      action: "issue:read", resource: { type: "issue", companyId, issueId: issue.id },
+    });
+  });
+  return new Set(rows.filter((_, index) => decisions[index]?.allowed).map(row => row.runId));
 }
 
 function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadAuthorizationSnapshot) {
@@ -1730,11 +1661,27 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return (await decideReadsForActors([actor], resources, options))[0];
   }
 
+  async function decideIssueActions(
+    actor: AuthorizationActor,
+    action: "issue:read" | "issue:mutate",
+    resources: ReadAuthorizationResource[],
+    options?: {
+      requireExistingIssues?: boolean;
+      wrapDecision?: (
+        resource: ReadAuthorizationResource,
+        run: () => Promise<AuthorizationDecision>,
+      ) => Promise<AuthorizationDecision>;
+    },
+  ): Promise<AuthorizationDecision[]> {
+    return (await decideReadsForActors([actor], resources, { ...options, issueAction: action }))[0];
+  }
+
   async function decideReadsForActors(
     actors: AuthorizationActor[],
     resources: ReadAuthorizationResource[],
     options?: {
       requireExistingIssues?: boolean;
+      issueAction?: "issue:read" | "issue:mutate";
       wrapDecision?: (
         resource: ReadAuthorizationResource,
         run: () => Promise<AuthorizationDecision>,
@@ -1763,9 +1710,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const runIds = resources.length ? [...new Set(batchActors.flatMap(actor => actor.type === "agent" && actor.runId
       && !runs.has(actor.runId) && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(actor.runId) ? [actor.runId] : []))] : [];
     const allBypassPrivacy = batchActors.every((actor) =>
-      actor.type === "board"
-      && (actor.source === "local_implicit"
-        || (!actor.ignoreInstanceAdmin && actor.source !== "mcp_oauth" && Boolean(actor.isInstanceAdmin))),
+      actor.type === "board" && actor.source === "local_implicit",
     );
     const privacyKey = (actor: AuthorizationActor) => JSON.stringify([actor.type, actor.agentId, actor.userId, actor.onBehalfOfUserId]);
     const privacyActors = [...new Map(batchActors.map(actor => [privacyKey(actor), actor])).values()];
@@ -2027,7 +1972,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           }
           return batch.decide({
             actor: batchActors[index], resource,
-            action: resource.type === "issue" ? "issue:read" : resource.type === "project" ? "project:read" : "company_scope:read",
+            action: resource.type === "issue"
+              ? (options?.issueAction ?? "issue:read")
+              : resource.type === "project"
+                ? "project:read"
+                : resource.type === "agent"
+                  ? "agent:read"
+                  : "company_scope:read",
           });
         };
         return options?.wrapDecision ? options.wrapDecision(resource, runDecision) : runDecision();
@@ -2151,7 +2102,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       return grant?.companyId === companyId && grant.principalType === principalType &&
         grant.principalId === principalId && grant.permissionKey === permissionKey ? grant : null;
     }
-    return readOncePerAuthorizationCheck(`grant:${companyId}:${principalType}:${principalId}:${permissionKey}`, () =>
+    const grantKey = `grant:${companyId}:${principalType}:${principalId}:${permissionKey}`;
+    return batchRead(grantKey, () => readOncePerAuthorizationCheck(grantKey, () =>
       readCachedPermissionGrant(db, { companyId, principalType, principalId, permissionKey }, () =>
         (supportsPreparedStatements(db)
           ? authorizationPrincipalGrantStatement(db).execute({ companyId, principalType, principalId, permissionKey })
@@ -2166,7 +2118,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
                 eq(principalPermissionGrants.permissionKey, permissionKey),
               ),
             )
-        ).then((rows) => rows[0] ?? null)));
+        ).then((rows) => rows[0] ?? null))));
   }
 
   async function decidePrincipalGrant(input: {
@@ -2447,10 +2399,12 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       : input.resource);
     const run = await loadRunPolicy(input.actor.runId, input.companyId, input.actorAgent.id, input.actor);
     const teamBoundary = isAgentLowTrustPreset(input.companyId, input.actorAgent.permissions)
-      ? await loadTeamDerivedLowTrustBoundary(db, {
-          companyId: input.companyId,
-          agentId: input.actorAgent.id,
-        })
+      ? await batchRead(`team_boundary:${input.companyId}:${input.actorAgent.id}`, () =>
+          loadTeamDerivedLowTrustBoundary(db, {
+            companyId: input.companyId,
+            agentId: input.actorAgent.id,
+          }),
+        )
       : null;
     const resolution = resolveCoreTrustPreset({
       companyId: input.companyId,
@@ -2490,6 +2444,42 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     );
   }
 
+  async function issueIdIsPrivateDescendantOfAny(
+    issueId: string,
+    ancestorIds: readonly string[],
+    companyId: string,
+  ) {
+    const uniqueAncestorIds = [...new Set(ancestorIds.filter(Boolean))];
+    if (uniqueAncestorIds.length === 0) return false;
+    const rows = await db.execute(sql`
+      WITH RECURSIVE ancestors(id, parent_id, privacy_parent_issue_id, depth) AS (
+        SELECT id, parent_id, privacy_parent_issue_id, 0
+        FROM issues
+        WHERE company_id = ${companyId}
+          AND id = ${issueId}
+          AND (visibility = 'private' OR privacy_root_issue_id IS NOT NULL)
+        UNION ALL
+        SELECT parent.id, parent.parent_id, parent.privacy_parent_issue_id, ancestors.depth + 1
+        FROM issues parent
+        JOIN ancestors
+          ON parent.id = COALESCE(ancestors.privacy_parent_issue_id, ancestors.parent_id)
+        WHERE parent.company_id = ${companyId}
+          AND (parent.visibility = 'private' OR parent.privacy_root_issue_id IS NOT NULL)
+          AND ancestors.depth < ${LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH - 1}
+      )
+      SELECT EXISTS(
+        SELECT 1 FROM ancestors
+        WHERE id = ANY(${sql.param(uniqueAncestorIds)}::uuid[])
+      ) AS is_descendant
+    `);
+    const first = Array.isArray(rows) ? rows[0] : null;
+    return Boolean(
+      first &&
+        typeof first === "object" &&
+        (first as Record<string, unknown>).is_descendant === true,
+    );
+  }
+
   async function issueResourceWithinLowTrustBoundary(
     boundary: LowTrustBoundaryWithCompany,
     resource: Extract<AuthorizationResource, { type: "issue" }>,
@@ -2502,18 +2492,43 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     };
     if (isIssueWithinLowTrustBoundary(boundary, candidate)) return true;
     if (candidate.id && boundary.rootIssueId) {
-      return issueIdIsDescendantOf(candidate.id, boundary.rootIssueId, boundary.companyId);
+      if (await issueIdIsDescendantOf(candidate.id, boundary.rootIssueId, boundary.companyId)) {
+        return true;
+      }
     }
-    // Only an explicit root scope includes descendants. A parent in a permitted
-    // project (or an exact issue-id scope) cannot authorize a child elsewhere.
-    if (!resource.parentIssueId || !boundary.rootIssueId) return false;
+    if (candidate.id && boundary.issueIds?.length) {
+      if (await issueIdIsPrivateDescendantOfAny(candidate.id, boundary.issueIds, boundary.companyId)) {
+        return true;
+      }
+    }
+    if (!resource.parentIssueId) return false;
     const parent = await loadIssue(resource.parentIssueId);
     if (!parent || parent.companyId !== boundary.companyId) return false;
-    // Root ancestry permits decomposition, not selection of an unrelated
-    // project. Projectless children remain possible for projectless roots.
-    if (candidate.projectId && !await projectWithinLowTrustBoundary(boundary, candidate.projectId)) return false;
-    return parent.id === boundary.rootIssueId ||
-      issueIdIsDescendantOf(parent.id, boundary.rootIssueId, boundary.companyId);
+    if (boundary.rootIssueId) {
+      // Root ancestry permits decomposition, not selection of an unrelated
+      // project. Projectless children remain possible for projectless roots.
+      if (candidate.projectId && !await projectWithinLowTrustBoundary(boundary, candidate.projectId)) return false;
+      if (
+        parent.id === boundary.rootIssueId ||
+        await issueIdIsDescendantOf(parent.id, boundary.rootIssueId, boundary.companyId)
+      ) {
+        return true;
+      }
+    }
+    if (boundary.issueIds?.length) {
+      if (
+        candidate.projectId &&
+        candidate.projectId !== parent.projectId &&
+        !(await projectWithinLowTrustBoundary(boundary, candidate.projectId))
+      ) {
+        return false;
+      }
+      return (
+        boundary.issueIds.includes(parent.id) ||
+        issueIdIsPrivateDescendantOfAny(parent.id, boundary.issueIds, boundary.companyId)
+      );
+    }
+    return false;
   }
 
   async function projectWithinLowTrustBoundary(
@@ -3584,48 +3599,6 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       });
     }
 
-    if (
-      input.resource.type === "issue" &&
-      (input.action === "issue:read" ||
-        input.action === "issue:comment" ||
-        input.action === "issue:mutate" ||
-        input.action === "tasks:assign")
-    ) {
-      const targetIssueId = input.resource.issueId ?? input.resource.parentIssueId ?? null;
-      const targetIssue = targetIssueId ? await loadIssue(targetIssueId) : null;
-      if (targetIssue && targetIssue.companyId === companyId && isLowTrustQuarantined(targetIssue.sourceTrust)) {
-        const actorRun = await loadRunPolicy(input.actor.runId, companyId, actorAgent.id, input.actor);
-        const actorOnlyTrust = resolveCoreTrustPreset({
-          companyId,
-          agent: actorAgent,
-          run: actorRun,
-        });
-        if (!isActorLowTrustFromCoreResolution(actorOnlyTrust)) {
-          const boundRunIssueId = input.actor.runId
-            ? await loadRunIssueId(input.actor.runId, companyId, actorAgent.id)
-            : null;
-          const isBoundActiveRun =
-            Boolean(input.actor.runId) &&
-            targetIssue.assigneeAgentId === actorAgent.id &&
-            (targetIssue.executionRunId === input.actor.runId ||
-              targetIssue.checkoutRunId === input.actor.runId ||
-              (boundRunIssueId === targetIssue.id &&
-                resolveCoreTrustPreset({
-                  companyId,
-                  issue: { companyId: targetIssue.companyId, executionPolicy: targetIssue.executionPolicy },
-                }).kind === "low_trust_review"));
-          if (!isBoundActiveRun) {
-            return deny({
-              action: input.action,
-              reason: "deny_low_trust_quarantined",
-              explanation:
-                "This task is quarantined low-trust output and is hidden from standard agents until a human promotes it.",
-            });
-          }
-        }
-      }
-    }
-
     if (isConnectionManagementAction(input.action) &&
         (input.actor.keyScope?.kind === "skill_test" || input.actor.keyScope?.kind === "task_bridge")) {
       return deny({ action: input.action, reason: "deny_scope", explanation: "Scoped test and task bridge credentials cannot administer connections." });
@@ -4260,7 +4233,6 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       && input.resource.type === "project"
       && input.resource.projectId
       && intersectedDecision.allowed
-      && intersectedDecision.reason !== "allow_instance_admin"
       && intersectedDecision.reason !== "allow_local_board"
       && (input.actor.authorizingUserId || issuePrivacyMode() !== "off")
     ) {
@@ -4330,8 +4302,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return measureWorkspaceAuthorization("authorization.task_privacy", async () => {
       const retainedIssue = readSnapshot?.issues.get(resource.issueId!);
       const bypassesIssuePrivacy =
-        intersectedDecision.reason === "allow_instance_admin"
-        || intersectedDecision.reason === "allow_local_board"
+        intersectedDecision.reason === "allow_local_board"
         || (!input.actor.authorizingUserId && issuePrivacyMode() === "off");
       if (bypassesIssuePrivacy) {
         const dashboardIssue = retainedIssue?.companyId === resource.companyId
@@ -4458,6 +4429,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   return {
     decide,
     decideReads,
+    decideIssueActions,
     decideReadsForActors,
     projectDiscoveryCandidateIds,
     decidePrincipalGrant,
@@ -4525,7 +4497,396 @@ export async function approvalReadSqlCondition(
     or ${approvals.payload}->>'scopeId' is null
     or ${teamBudgetAllowed}
   )`;
-  return sql<boolean>`${teamBudgetGate} and not exists (
+  const recordDatabaseIdExpr = canonicalExecutionUuid(sql`${approvals.payload}->>'databaseId'`);
+  let recordDatabaseReadAllowed: SQL<boolean>;
+  const isBoardAdminBypass =
+    actor.type === "board" &&
+    (actor.source === "local_implicit" ||
+      Boolean(actor.isInstanceAdmin) ||
+      (!actor.ignoreInstanceAdmin &&
+        actor.source !== "cloud_tenant" &&
+        Boolean(actor.userId) &&
+        (await readOncePerRequest(`admin:${actor.userId}`, () => readInstanceAdmin(db, actor.userId!)))));
+  if (isBoardAdminBypass) {
+    recordDatabaseReadAllowed = sql<boolean>`true`;
+  } else if (!principal) {
+    recordDatabaseReadAllowed = sql<boolean>`false`;
+  } else if (principal.type === "agent") {
+    const agentCompanyId =
+      (actor.type === "agent" ? actor.companyId : null) ??
+      (await readOncePerRequest(`approvalAgentCompany:${principal.id}`, async () => {
+        const [row] = await db
+          .select({ companyId: agents.companyId })
+          .from(agents)
+          .where(eq(agents.id, principal.id))
+          .limit(1);
+        return row?.companyId ?? null;
+      }));
+    const resolvedTrust =
+      actor.type === "agent" && actor.keyScope && actor.keyScope.kind !== "standard"
+        ? null
+        : agentCompanyId
+          ? await readOncePerRequest(
+              `approvalAgentTrust:${principal.id}:${actor.type === "agent" ? (actor.runId ?? "") : ""}:${agentCompanyId}`,
+              () => resolveAgentTrustForRecords(db as Db, actor, agentCompanyId),
+            )
+          : null;
+    const isLowTrustAgent = resolvedTrust ? resolvedTrust.trustPreset === "low_trust_review" : true;
+    const isRecordTrustDenied = !resolvedTrust || Boolean(resolvedTrust.trustDeniedDetail);
+    const responsibleUserIds = [
+      ...new Set(
+        [actor.onBehalfOfUserId, actor.authorizingUserId].filter(
+          (id): id is string => typeof id === "string" && id.length > 0,
+        ),
+      ),
+    ];
+    const isTeamScopedSql = sql<boolean>`(
+      rdb.owner_team_id is not null
+      or exists (
+        select 1 from ${recordDatabasePermissions} rdp_ts
+        where rdp_ts.company_id = rdb.company_id
+          and rdp_ts.database_id = rdb.id
+          and rdp_ts.principal_type = 'team'
+      )
+    )`;
+    const responsibleUserReadSql = (uid: string) => sql<boolean>`(
+      (
+        rdb.owner_team_id is not null
+        and exists (
+          select 1 from ${teamMembers} tm
+          join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+          where tm.company_id = rdb.company_id
+            and tm.team_id = rdb.owner_team_id
+            and tm.subject_type = 'user'
+            and tm.subject_id = ${uid}
+            and t.archived_at is null
+        )
+      )
+      or (
+        not (rdb.owner_team_id is not null and rdb.access_mode = 'restricted')
+        and rdb.created_by_user_id = ${uid}
+      )
+      or exists (
+        select 1 from ${recordDatabasePermissions} rdp_u
+        where rdp_u.company_id = rdb.company_id
+          and rdp_u.database_id = rdb.id
+          and rdp_u.can_read = true
+          and (
+            (rdp_u.principal_type = 'user' and rdp_u.principal_id = ${uid})
+            or (
+              rdp_u.principal_type = 'team'
+              and exists (
+                select 1 from ${teamMembers} tm
+                join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+                where tm.company_id = rdb.company_id
+                  and tm.team_id = ${safeTeamUuidSql(sql`rdp_u.principal_id`)}
+                  and tm.subject_type = 'user'
+                  and tm.subject_id = ${uid}
+                  and t.archived_at is null
+              )
+            )
+            or (
+              rdp_u.principal_type = 'role'
+              and lower(rdp_u.principal_id) in ('*', 'user')
+            )
+          )
+      )
+    )`;
+    const allResponsibleUsersCanReadSql =
+      responsibleUserIds.length > 0
+        ? responsibleUserIds.reduce<SQL<boolean>>(
+            (acc, uid) => sql<boolean>`(${acc} and ${responsibleUserReadSql(uid)})`,
+            sql<boolean>`true`,
+          )
+        : sql<boolean>`true`;
+
+    if (isRecordTrustDenied) {
+      recordDatabaseReadAllowed = sql<boolean>`false`;
+    } else if (isLowTrustAgent) {
+      const lowTrustTeamScopeGate =
+        responsibleUserIds.length > 0
+          ? sql<boolean>`(not ${isTeamScopedSql} or ${allResponsibleUsersCanReadSql})`
+          : sql<boolean>`true`;
+      recordDatabaseReadAllowed = sql<boolean>`exists (
+        select 1 from ${recordDatabases} rdb
+        where rdb.id = ${recordDatabaseIdExpr}
+          and rdb.company_id = ${approvals.companyId}
+          and (
+            exists (
+              select 1 from ${recordDatabasePermissions} rdp
+              where rdp.company_id = rdb.company_id
+                and rdp.database_id = rdb.id
+                and rdp.principal_type = 'agent'
+                and rdp.principal_id = ${principal.id}
+                and rdp.can_read = true
+            )
+            or (
+              rdb.owner_team_id is not null
+              and exists (
+                select 1 from ${teamMembers} tm
+                join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+                where tm.company_id = rdb.company_id
+                  and tm.team_id = rdb.owner_team_id
+                  and tm.subject_type = 'agent'
+                  and tm.subject_id = ${principal.id}
+                  and t.archived_at is null
+              )
+            )
+            or exists (
+              select 1 from ${recordDatabasePermissions} rdp
+              join ${teamMembers} tm
+                on tm.company_id = rdb.company_id
+                and tm.team_id = ${safeTeamUuidSql(sql`rdp.principal_id`)}
+                and tm.subject_type = 'agent'
+                and tm.subject_id = ${principal.id}
+              join ${teams} t
+                on t.id = tm.team_id
+                and t.company_id = tm.company_id
+                and t.archived_at is null
+              where rdp.company_id = rdb.company_id
+                and rdp.database_id = rdb.id
+                and rdp.principal_type = 'team'
+                and rdp.can_read = true
+            )
+          )
+          and ${lowTrustTeamScopeGate}
+      )`;
+    } else {
+      const standardTeamScopedRestrictedGate =
+        responsibleUserIds.length > 0
+          ? sql<boolean>`(
+              not (rdb.access_mode = 'restricted' and ${isTeamScopedSql})
+              or ${allResponsibleUsersCanReadSql}
+            )`
+          : sql<boolean>`true`;
+      const candidateRoles = [
+        "*",
+        "agent",
+        ...(resolvedTrust?.agentRole ? [resolvedTrust.agentRole.toLowerCase()] : []),
+      ];
+      const candidateRolesSql = sql.join(
+        [...new Set(candidateRoles)].map((role) => sql`${role}`),
+        sql`, `,
+      );
+      recordDatabaseReadAllowed = sql<boolean>`exists (
+        select 1 from ${recordDatabases} rdb
+        where rdb.id = ${recordDatabaseIdExpr}
+          and rdb.company_id = ${approvals.companyId}
+          and (
+            case
+              when exists (
+                select 1 from ${recordDatabasePermissions} rdp
+                where rdp.company_id = rdb.company_id
+                  and rdp.database_id = rdb.id
+                  and rdp.principal_type = 'agent'
+                  and rdp.principal_id = ${principal.id}
+              ) then exists (
+                select 1 from ${recordDatabasePermissions} rdp
+                where rdp.company_id = rdb.company_id
+                  and rdp.database_id = rdb.id
+                  and rdp.principal_type = 'agent'
+                  and rdp.principal_id = ${principal.id}
+                  and rdp.can_read = true
+              )
+              when rdb.owner_team_id is not null and exists (
+                select 1 from ${teamMembers} tm
+                join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+                where tm.company_id = rdb.company_id
+                  and tm.team_id = rdb.owner_team_id
+                  and tm.subject_type = 'agent'
+                  and tm.subject_id = ${principal.id}
+                  and t.archived_at is null
+              ) then true
+              when exists (
+                select 1 from ${recordDatabasePermissions} rdp
+                join ${teamMembers} tm
+                  on tm.company_id = rdb.company_id
+                  and tm.team_id = ${safeTeamUuidSql(sql`rdp.principal_id`)}
+                  and tm.subject_type = 'agent'
+                  and tm.subject_id = ${principal.id}
+                join ${teams} t
+                  on t.id = tm.team_id
+                  and t.company_id = tm.company_id
+                  and t.archived_at is null
+                where rdp.company_id = rdb.company_id
+                  and rdp.database_id = rdb.id
+                  and rdp.principal_type = 'team'
+              ) then exists (
+                select 1 from ${recordDatabasePermissions} rdp
+                join ${teamMembers} tm
+                  on tm.company_id = rdb.company_id
+                  and tm.team_id = ${safeTeamUuidSql(sql`rdp.principal_id`)}
+                  and tm.subject_type = 'agent'
+                  and tm.subject_id = ${principal.id}
+                join ${teams} t
+                  on t.id = tm.team_id
+                  and t.company_id = tm.company_id
+                  and t.archived_at is null
+                where rdp.company_id = rdb.company_id
+                  and rdp.database_id = rdb.id
+                  and rdp.principal_type = 'team'
+                  and rdp.can_read = true
+              )
+              when exists (
+                select 1 from ${recordDatabasePermissions} rdp
+                where rdp.company_id = rdb.company_id
+                  and rdp.database_id = rdb.id
+                  and rdp.principal_type = 'role'
+                  and lower(rdp.principal_id) in (${candidateRolesSql})
+              ) then (
+                (
+                  rdb.access_mode = 'restricted'
+                  and exists (
+                    select 1 from ${recordDatabasePermissions} rdp
+                    where rdp.company_id = rdb.company_id
+                      and rdp.database_id = rdb.id
+                      and rdp.principal_type = 'role'
+                      and lower(rdp.principal_id) in (${candidateRolesSql})
+                      and rdp.can_read = true
+                  )
+                )
+                or (
+                  rdb.access_mode = 'company_open'
+                  and not exists (
+                    select 1 from ${recordDatabasePermissions} rdp
+                    where rdp.company_id = rdb.company_id
+                      and rdp.database_id = rdb.id
+                      and rdp.principal_type = 'role'
+                      and lower(rdp.principal_id) in (${candidateRolesSql})
+                      and rdp.can_read = false
+                  )
+                )
+              )
+              else rdb.access_mode = 'company_open'
+            end
+          )
+          and ${standardTeamScopedRestrictedGate}
+      )`;
+    }
+  } else {
+    const userRoleMatchesSql = sql<boolean>`(
+      lower(rdp.principal_id) in ('*', 'user')
+      or exists (
+        select 1 from ${companyMemberships} cm
+        where cm.company_id = rdb.company_id
+          and cm.principal_type = 'user'
+          and cm.principal_id = ${principal.id}
+          and cm.status = 'active'
+          and lower(cm.membership_role) = lower(rdp.principal_id)
+      )
+    )`;
+    recordDatabaseReadAllowed = sql<boolean>`exists (
+      select 1 from ${recordDatabases} rdb
+      where rdb.id = ${recordDatabaseIdExpr}
+        and rdb.company_id = ${approvals.companyId}
+        and (
+          case
+            when rdb.access_mode = 'restricted'
+              and rdb.owner_team_id is null
+              and (
+                rdb.created_by_user_id = ${principal.id}
+                or exists (
+                  select 1 from ${companyMemberships} cm
+                  where cm.company_id = rdb.company_id
+                    and cm.principal_type = 'user'
+                    and cm.principal_id = ${principal.id}
+                    and cm.status = 'active'
+                    and cm.membership_role = 'owner'
+                )
+              ) then true
+            when exists (
+              select 1 from ${recordDatabasePermissions} rdp
+              where rdp.company_id = rdb.company_id
+                and rdp.database_id = rdb.id
+                and rdp.principal_type = 'user'
+                and rdp.principal_id = ${principal.id}
+            ) then exists (
+              select 1 from ${recordDatabasePermissions} rdp
+              where rdp.company_id = rdb.company_id
+                and rdp.database_id = rdb.id
+                and rdp.principal_type = 'user'
+                and rdp.principal_id = ${principal.id}
+                and rdp.can_read = true
+            )
+            when rdb.owner_team_id is not null and exists (
+              select 1 from ${teamMembers} tm
+              join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+              where tm.company_id = rdb.company_id
+                and tm.team_id = rdb.owner_team_id
+                and tm.subject_type = 'user'
+                and tm.subject_id = ${principal.id}
+                and t.archived_at is null
+            ) then true
+            when exists (
+              select 1 from ${recordDatabasePermissions} rdp
+              join ${teamMembers} tm
+                on tm.company_id = rdb.company_id
+                and tm.team_id = ${safeTeamUuidSql(sql`rdp.principal_id`)}
+                and tm.subject_type = 'user'
+                and tm.subject_id = ${principal.id}
+              join ${teams} t
+                on t.id = tm.team_id
+                and t.company_id = tm.company_id
+                and t.archived_at is null
+              where rdp.company_id = rdb.company_id
+                and rdp.database_id = rdb.id
+                and rdp.principal_type = 'team'
+            ) then exists (
+              select 1 from ${recordDatabasePermissions} rdp
+              join ${teamMembers} tm
+                on tm.company_id = rdb.company_id
+                and tm.team_id = ${safeTeamUuidSql(sql`rdp.principal_id`)}
+                and tm.subject_type = 'user'
+                and tm.subject_id = ${principal.id}
+              join ${teams} t
+                on t.id = tm.team_id
+                and t.company_id = tm.company_id
+                and t.archived_at is null
+              where rdp.company_id = rdb.company_id
+                and rdp.database_id = rdb.id
+                and rdp.principal_type = 'team'
+                and rdp.can_read = true
+            )
+            when exists (
+              select 1 from ${recordDatabasePermissions} rdp
+              where rdp.company_id = rdb.company_id
+                and rdp.database_id = rdb.id
+                and rdp.principal_type = 'role'
+                and ${userRoleMatchesSql}
+            ) then (
+              (
+                rdb.access_mode = 'restricted'
+                and exists (
+                  select 1 from ${recordDatabasePermissions} rdp
+                  where rdp.company_id = rdb.company_id
+                    and rdp.database_id = rdb.id
+                    and rdp.principal_type = 'role'
+                    and ${userRoleMatchesSql}
+                    and rdp.can_read = true
+                )
+              )
+              or (
+                rdb.access_mode = 'company_open'
+                and not exists (
+                  select 1 from ${recordDatabasePermissions} rdp
+                  where rdp.company_id = rdb.company_id
+                    and rdp.database_id = rdb.id
+                    and rdp.principal_type = 'role'
+                    and ${userRoleMatchesSql}
+                    and rdp.can_read = false
+                )
+              )
+            )
+            else rdb.access_mode = 'company_open'
+          end
+        )
+    )`;
+  }
+  const recordDatabaseGate = sql<boolean>`(
+    ${approvals.payload}->>'databaseId' is null
+    or ${recordDatabaseReadAllowed}
+  )`;
+  return sql<boolean>`${teamBudgetGate} and ${recordDatabaseGate} and not exists (
     select 1 from (values (${approvals.payload}->>'issueId'), (${approvals.payload}->>'sourceIssueId')) claimed(id)
       where claimed.id is not null and not exists (
         select 1 from ${issues}
@@ -4565,9 +4926,45 @@ export async function canPublishIssueToChatAudience(
       const [conversation] = await tx.select().from(chatConversations).where(and(
         eq(chatConversations.id, publication.conversationId), eq(chatConversations.companyId, publication.companyId),
         eq(chatConversations.endpointId, publication.endpointId)));
+      if (!conversation) return false;
+      // An external-chat task that was born private solely for low_trust_review
+      // agent containment (not a private team endpoint or human-private task)
+      // may still reply back to the exact originating chat conversation.
+      if (
+        privacyIssue.originKind === "chat_channel" &&
+        (privacyIssue.originId === publication.endpointId || Boolean(privacyIssue.originId?.startsWith(`${publication.endpointId}:`))) &&
+        privacyIssue.visibility === "private" &&
+        privacyIssue.privacyParentIssueId === null &&
+        resolveCoreTrustPreset({ companyId: privacyIssue.companyId, issue: privacyIssue }).kind === "low_trust_review"
+      ) {
+        const [projectRow, channelRow] = await Promise.all([
+          privacyIssue.projectId
+            ? tx
+                .select({ visibility: projects.visibility })
+                .from(projects)
+                .where(and(eq(projects.id, privacyIssue.projectId), eq(projects.companyId, publication.companyId)))
+                .limit(1)
+                .then((rows) => rows[0] ?? null)
+            : Promise.resolve(null),
+          privacyIssue.channelId
+            ? tx
+                .select({ visibility: channels.visibility })
+                .from(channels)
+                .where(and(eq(channels.id, privacyIssue.channelId), eq(channels.companyId, publication.companyId)))
+                .limit(1)
+                .then((rows) => rows[0] ?? null)
+            : Promise.resolve(null),
+        ]);
+        if (
+          projectRow?.visibility !== "private" &&
+          channelRow?.visibility !== "private"
+        ) {
+          return true;
+        }
+      }
       // Shared channels have no bounded, authenticated recipient set. Private
       // output may leave only through a DM whose known recipients still qualify.
-      if (!conversation?.isDirectMessage) return false;
+      if (!conversation.isDirectMessage) return false;
       const recipients = await tx.selectDistinct({ principalId: chatDeliveries.principalId }).from(chatDeliveries)
         .where(and(eq(chatDeliveries.conversationId, conversation.id), eq(chatDeliveries.companyId, publication.companyId),
           inArray(chatDeliveries.eventKind, ["message", "mention", "direct_message"])));

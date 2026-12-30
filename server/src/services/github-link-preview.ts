@@ -111,6 +111,7 @@ async function resolveLinkPreviewGitHubCredentialUncached(
     const managed = await resolveManagedGitHubCredential(db, secretService(db), scope.companyId, {
       responsibleUserId: scope.userId,
       allowStandingDelegation: false,
+      viewerPersonalLookup: true,
     });
     if (managed.configured) {
       if (!managed.credential) throw new Error("GitHub connection unavailable");

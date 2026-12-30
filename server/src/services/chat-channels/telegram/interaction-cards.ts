@@ -294,7 +294,7 @@ export function telegramPublicationCard(
         Actions([
           Button({
             id: option.actionId,
-            label: `${prefix}${option.label}`.slice(0, 80),
+            label: Array.from(`${prefix}${option.label}`).slice(0, 80).join(""),
             style: "default",
             value: undefined,
           }),

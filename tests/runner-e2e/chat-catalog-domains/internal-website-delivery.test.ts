@@ -6,6 +6,12 @@ it("keeps generated-but-undelivered work honestly blocked until the canonical de
   const staged = { task: { id: "task", status: "blocked" }, runs: [{ agentId: "morgan", status: "succeeded" }] };
   expect(websitePrerequisiteSettled(staged, "morgan", false)).toBe(true);
   expect(websitePrerequisiteSettled(staged, "morgan", true)).toBe(false);
+  // Cohort 18: the pause waits on a person, so it is saved as in review with the worker's answerable request.
+  const waiting = { task: { id: "task", status: "in_review" }, runs: [{ id: "build", agentId: "morgan", status: "succeeded" }],
+    requests: [{ id: "card", issueId: "task", status: "pending", sourceRunId: "build", createdByAgentId: "morgan" }] };
+  expect(websitePrerequisiteSettled(waiting, "morgan", false)).toBe(true);
+  expect(websitePrerequisiteSettled({ ...waiting, requests: [] }, "morgan", false)).toBe(false);
+  expect(websitePrerequisiteSettled(waiting, "morgan", true)).toBe(false);
   expect(websitePrerequisiteSettled({ ...staged, runs: [{ agentId: "morgan", status: "failed" }] }, "morgan", false)).toBe(false);
   expect(websitePrerequisiteSettled({ ...staged, runs: [{ agentId: "unrelated", status: "succeeded" }] }, "morgan", false)).toBe(false);
 });

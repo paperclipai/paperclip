@@ -8,9 +8,10 @@ import { CALL_TOOL, SEARCH_TOOL, executeAssignedAction, getAssignedMcpGateway, t
 import { runAppCatalog, type RunCatalogBudget } from "./run-app-catalog.js";
 
 const reference = z.string().min(1).max(4096);
+const cursorGuidance = "Omit cursor on the first page and with schemaTool. Only pass a non-empty nextCursor as cursor for the same query, even after an empty page. Stop when nextCursor is null or absent.";
 const search = z.strictObject({
   query: z.string().max(200),
-  cursor: z.string().min(1).max(32768).optional(),
+  cursor: z.string().min(1, cursorGuidance).max(32768).describe(cursorGuidance).optional(),
   limit: z.number().int().min(1).max(20).optional(),
   schemaTool: reference.optional(),
   schemaOffset: z.number().int().nonnegative().optional(),
@@ -23,7 +24,7 @@ const invoke = z.strictObject({
 const wrappers = [
   {
     name: SEARCH_TOOL,
-    description: "Find additional connected app actions by app or action, including actions omitted from the initial list. Empty query browses. Pass nextCursor as cursor with the same query for another page, even after an empty page. For inputSchemaRef, pass it as schemaTool with an empty query and follow nextSchemaOffset as schemaOffset. Join schemaJson chunks and parse JSON.",
+    description: `Find additional connected app actions by app or action, including actions omitted from the initial list. Empty query browses. ${cursorGuidance} For inputSchemaRef, pass it as schemaTool with an empty query and follow nextSchemaOffset as schemaOffset. Join schemaJson chunks and parse JSON.`,
     inputSchema: z.toJSONSchema(search, { target: "draft-7" }),
   },
   {
@@ -35,7 +36,7 @@ const wrappers = [
 
 export async function liveAppsForExecution(db: Db, execution: NativeExecutionInput) {
   if (!usesLiveApps(execution) || !("runtimeContext" in execution) ||
-      execution.provider.kind === "grok_bot" || execution.provider.kind === "muse" ||
+      execution.provider.kind === "grok_bot" || execution.provider.kind === "claude_duet" || execution.provider.kind === "muse" ||
       execution.task.workMode === "skill_test" || ("homeMode" in execution && execution.homeMode === "preconfigured")) return;
   const { capabilities } = await describeRunnerdNativeSessionBackend(execution);
   const { companyId, agentId, issueId, runId } = execution.binding;
@@ -121,8 +122,9 @@ export function createLiveAssignedMcpTools(input: {
     get reservedDefinitions() { return reservedDefinitions; },
     get directToolNames() { return [...directRefs.keys()]; },
     get catalogDigest() {
+      const { reservedRunAttachBytes: _, ...stableBudget } = budget;
       // References are randomized and run-bound. Compare stable operation identities instead.
-      return hashToolValue(["live.v1", budget, deferred,
+      return hashToolValue(["live.v1", stableBudget, deferred,
         [...(selected?.actions ?? [])].map(([name, t]) => [name, t.catalogEntryId, t.operationDigest])]);
     },
     deferDirectTools() {

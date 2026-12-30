@@ -9,7 +9,6 @@ import type {
 } from "@paperclipai/shared";
 import { coordinationApi } from "@/api/coordination";
 import { describeError } from "@/api/errors";
-import { instanceSettingsApi } from "@/api/instanceSettings";
 import { PageSkeleton } from "@/components/PageSkeleton";
 import { QueryErrorState, QueryView, useQueryView } from "@/components/QueryView";
 import { IssueStatusBadge } from "@/components/StatusBadge";
@@ -248,30 +247,24 @@ export function RecordRequirementsSection({
   const [reviewNoteForId, setReviewNoteForId] = useState<string | null>(null);
   const [reviewNoteText, setReviewNoteText] = useState("");
 
-  const experimentalQuery = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
-  const recordsEnabled = experimentalQuery.data?.enableRecords === true;
-
   const requirementsQuery = useQuery({
     queryKey: queryKeys.coordination.recordRequirements(companyId, recordId),
     queryFn: () => coordinationApi.listRecordRequirements(companyId, recordId),
-    enabled: Boolean(recordsEnabled && companyId && recordId),
+    enabled: Boolean(companyId && recordId),
   });
   const requirementsView = useQueryView(requirementsQuery);
 
   const versionToken = `${recordId}:${recordGeneration ?? ""}:${documentRevision ?? ""}`;
   const prevVersionRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!recordsEnabled || !companyId || !recordId) return;
+    if (!companyId || !recordId) return;
     if (prevVersionRef.current !== null && prevVersionRef.current !== versionToken) {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.coordination.recordRequirements(companyId, recordId),
       });
     }
     prevVersionRef.current = versionToken;
-  }, [recordsEnabled, companyId, recordId, versionToken, queryClient]);
+  }, [companyId, recordId, versionToken, queryClient]);
 
   const refreshAll = () => {
     void queryClient.invalidateQueries({
@@ -323,7 +316,6 @@ export function RecordRequirementsSection({
   });
 
   const items = requirementsQuery.data?.requirements ?? [];
-  if (!recordsEnabled) return null;
   if (requirementsView.kind === "error" && items.length === 0) {
     return (
       <section
@@ -644,36 +636,38 @@ export function RequirementDetail() {
               </span>
             </div>
 
-            {editingTitle ? (
-              <Input
-                value={titleDraft}
-                autoFocus
-                onChange={(event) => setTitleDraft(event.target.value)}
-                onBlur={() => {
-                  const trimmed = titleDraft.trim();
-                  setEditingTitle(false);
-                  if (trimmed && trimmed !== req.title) {
-                    updateMutation.mutate({ title: trimmed });
-                  }
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") event.currentTarget.blur();
-                  if (event.key === "Escape") setEditingTitle(false);
-                }}
-                aria-label="Requirement title"
-                className="h-10 text-xl font-semibold"
-              />
-            ) : (
-              <h1
-                className="cursor-text text-2xl font-semibold tracking-tight text-foreground"
-                onClick={() => {
-                  setTitleDraft(req.title);
-                  setEditingTitle(true);
-                }}
-              >
-                {req.title}
-              </h1>
-            )}
+            <div className="-mx-1.5">
+              {editingTitle ? (
+                <Input
+                  value={titleDraft}
+                  autoFocus
+                  onChange={(event) => setTitleDraft(event.target.value)}
+                  onBlur={() => {
+                    const trimmed = titleDraft.trim();
+                    setEditingTitle(false);
+                    if (trimmed && trimmed !== req.title) {
+                      updateMutation.mutate({ title: trimmed });
+                    }
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") event.currentTarget.blur();
+                    if (event.key === "Escape") setEditingTitle(false);
+                  }}
+                  aria-label="Requirement title"
+                  className="h-10 px-1.5 py-0.5 text-2xl md:text-2xl font-semibold tracking-tight"
+                />
+              ) : (
+                <h1
+                  className="flex min-h-10 cursor-text items-center rounded-md border border-transparent px-1.5 py-0.5 text-2xl font-semibold tracking-tight text-foreground pointer-coarse:min-h-11"
+                  onClick={() => {
+                    setTitleDraft(req.title);
+                    setEditingTitle(true);
+                  }}
+                >
+                  {req.title}
+                </h1>
+              )}
+            </div>
           </header>
 
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">

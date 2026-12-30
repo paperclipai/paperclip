@@ -2,6 +2,13 @@ interface MobileNavScrollOptions {
   topZone: number;
   hideDistance: number;
   showDistance: number;
+  /**
+   * Whether a reverse scroll outside `topZone` reveals the chrome. Defaults to
+   * `true` for top-anchored document pages; bottom-anchored chat threads pass
+   * `false` so the overlaid composer and nav never rise back up over text
+   * while the reader scrolls down through earlier messages.
+   */
+  revealOnReverse?: boolean;
 }
 
 /** Accumulate deliberate scrolling, independent of scroll-event frequency. */
@@ -37,9 +44,13 @@ export class MobileNavScrollTracker {
       if (direction !== this.direction) this.distance = 0;
       this.direction = direction;
       this.distance += Math.abs(delta);
-      const threshold = direction > 0 ? this.options.hideDistance : this.options.showDistance;
-      if (this.distance >= threshold) {
-        this.visible = direction < 0;
+      if (direction > 0) {
+        if (this.distance >= this.options.hideDistance) {
+          this.visible = false;
+          this.distance = 0;
+        }
+      } else if (this.options.revealOnReverse !== false && this.distance >= this.options.showDistance) {
+        this.visible = true;
         this.distance = 0;
       }
     }

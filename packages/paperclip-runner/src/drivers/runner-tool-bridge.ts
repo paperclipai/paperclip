@@ -131,6 +131,7 @@ const DEFAULT_REQUEST_BODY_TIMEOUT_MS = 30_000;
 const MAX_CALLS = 2_048;
 const MAX_RESULT_CHUNK_BYTES = 64 * 1024;
 const PROVIDER_TOOL_USE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const CLIENT_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const RESERVED_TOOLS: readonly RunnerToolDefinition[] = [
   {
     name: PRP_COMPLETION_TOOL_NAME,
@@ -269,8 +270,9 @@ export async function startRunnerToolBridge(
     : [...RESERVED_TOOLS];
   const visibleTools = [...tools.filter((tool) => validators.has(tool.name)), ...reservedTools];
   if (options.preloadClaudeTaskTools) {
+    const chat = visibleTools.some((tool) => tool.name === "react_to_message");
     for (const tool of visibleTools) {
-      if (tool.name === "set_task_title" || tool.name === PRP_COMPLETION_TOOL_NAME || tool.name === PRP_BLOCK_TOOL_NAME) {
+      if ((chat && (tool.name === "react_to_message" || tool.name === "create_task")) || tool.name === "set_task_title" || tool.name === PRP_COMPLETION_TOOL_NAME || tool.name === PRP_BLOCK_TOOL_NAME) {
         tool._meta = { "anthropic/alwaysLoad": true };
       }
     }
@@ -312,6 +314,8 @@ export async function startRunnerToolBridge(
     sessionScope: options.sessionScope,
     scopeToken: options.scopeToken,
     sessions: new Map<string, string>(),
+    clientCounter: 0,
+    latestClientPrefix: "",
     activeScope: null as string | null,
     handler: options.handler,
     captureSemanticReceipt: options.captureSemanticReceipt,
@@ -392,6 +396,8 @@ async function handleRequest(
     sessionScope?: () => string | null;
     scopeToken?: () => string | null;
     sessions: Map<string, string>;
+    clientCounter: number;
+    latestClientPrefix: string;
     activeScope: string | null;
     preserveToolNames: boolean;
     visibleTools: RunnerToolDefinition[];
@@ -472,6 +478,20 @@ async function handleRequest(
       }
       sessionKey = supplied + ":";
     }
+  } else if (method !== "initialize") {
+    const rawSupplied = request.headers["mcp-session-id"];
+    if (Array.isArray(rawSupplied)) {
+      response.statusCode = 400; response.end(); return;
+    }
+    const supplied = typeof rawSupplied === "string" ? rawSupplied.trim() : "";
+    if (supplied.length > 0) {
+      if (!CLIENT_SESSION_ID.test(supplied)) {
+        response.statusCode = 400; response.end(); return;
+      }
+      sessionKey = clientSessionPrefix(supplied);
+    } else {
+      sessionKey = context.latestClientPrefix;
+    }
   }
   if (method === "notifications/cancelled") {
     const params = isRecord(message.params) ? message.params : {};
@@ -494,6 +514,8 @@ async function handleRequest(
     if (context.sessionScope) {
       if (context.sessions.size >= 64) { response.statusCode = 429; response.end(); return; }
       context.sessions.set(sessionId, context.activeScope!);
+    } else {
+      context.latestClientPrefix = `mi.${++context.clientCounter}:`;
     }
     response.setHeader("Mcp-Session-Id", sessionId);
     writeRpc(response, id, {
@@ -544,7 +566,7 @@ async function handleRequest(
       providerToolUseId = supplied;
     }
   }
-  const callId = context.sessionScope ? sessionKey + rpcIdKey(id) : String(id);
+  const callId = context.sessionScope ? sessionKey + rpcIdKey(id) : sessionKey + String(id);
   const requestKey = sessionKey + rpcIdKey(id);
   const callKey = providerToolUseId === undefined ? requestKey : `tool-use:${providerToolUseId}`;
   const cancelKey = mcpSessionKey(request) + requestKey;
@@ -666,6 +688,10 @@ async function handleRequest(
 function mcpSessionKey(request: IncomingMessage): string {
   const session = request.headers["mcp-session-id"];
   return typeof session === "string" ? `${session}\u0000` : "";
+}
+
+function clientSessionPrefix(sessionId: string): string {
+  return `ms.${createHash("sha256").update(sessionId).digest("hex").slice(0, 24)}:`;
 }
 
 function normalizeTools(

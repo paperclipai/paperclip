@@ -350,18 +350,12 @@ describe("oauth-broker-plugin hardening", () => {
       throw new Error(`unexpected RPC ${method}`);
     });
 
-    const getLegacyConnector = vi.fn(() => {
-      throw new PaperclipCloudConnectorError("Legacy connector misconfigured", "CONNECTOR_CONFIG_INCOMPLETE");
-    });
-
-    // Unpinned plugin selection succeeds without evaluating legacy connector settings.
+    // Unpinned plugin selection succeeds for an authorized company.
     const connector = await resolveOAuthBrokerConnector(db, {
       companyId: COMPANY_A,
       pluginWorkerManager: manager,
-      getLegacyConnector,
     });
     expect(connector?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
-    expect(getLegacyConnector).not.toHaveBeenCalled();
 
     const started = await connector!.startAuthorization({
       subject: "user-1",
@@ -379,35 +373,30 @@ describe("oauth-broker-plugin hardening", () => {
       refreshToken: "refresh-token-1",
     });
     expect(refreshed.accessToken).toBe("plugin-refreshed-token");
-    expect(getLegacyConnector).not.toHaveBeenCalled();
 
-    // Pinned plugin selection also never touches broken legacy settings.
+    // Pinned plugin selection resolves the authorized plugin directly.
     const pinnedPlugin = await resolveOAuthBrokerConnector(db, {
       companyId: COMPANY_A,
       pinnedBrokerId: pluginOAuthBrokerId(PLUGIN_KEY),
       pluginWorkerManager: manager,
-      getLegacyConnector,
     });
     expect(pinnedPlugin?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
-    expect(getLegacyConnector).not.toHaveBeenCalled();
 
-    // Fallback (company without plugin) and pinned legacy still surface the incomplete legacy config error.
+    // Unconfigured company returns null, and historical pinned legacy fails closed.
     await expect(
       resolveOAuthBrokerConnector(db, {
         companyId: COMPANY_B,
         pluginWorkerManager: manager,
-        getLegacyConnector,
       }),
-    ).rejects.toMatchObject({ code: "CONNECTOR_CONFIG_INCOMPLETE" });
+    ).resolves.toBeNull();
 
     await expect(
       resolveOAuthBrokerConnector(db, {
         companyId: COMPANY_A,
         pinnedBrokerId: LEGACY_OAUTH_BROKER_ID,
         pluginWorkerManager: manager,
-        getLegacyConnector,
       }),
-    ).rejects.toMatchObject({ code: "CONNECTOR_CONFIG_INCOMPLETE" });
+    ).rejects.toMatchObject({ code: "CONNECTOR_UNAVAILABLE" });
   });
 
   it("rejects wrong instanceId or environment against advertised instanceIdentity on claim, refresh, and MCP relay callbacks", async () => {
@@ -495,7 +484,6 @@ describe("oauth-broker-plugin hardening", () => {
     const connector = await resolveOAuthBrokerConnector(db, {
       companyId: COMPANY_A,
       pluginWorkerManager: manager,
-      skipEnvLegacyFallback: true,
     });
     expect(connector).not.toBeNull();
 
@@ -752,8 +740,7 @@ describe("oauth-broker-plugin hardening", () => {
         await resolveOAuthBrokerConnector(dbNoConfig, {
           companyId: COMPANY_A,
           pluginWorkerManager: manager,
-          skipEnvLegacyFallback: true,
-          env: autoInstallOnlyEnv,
+              env: autoInstallOnlyEnv,
         }),
       ).toBeNull();
       expect(
@@ -777,16 +764,14 @@ describe("oauth-broker-plugin hardening", () => {
       const connA = await resolveOAuthBrokerConnector(dbWithConfigA, {
         companyId: COMPANY_A,
         pluginWorkerManager: manager,
-        skipEnvLegacyFallback: true,
-        env: autoInstallOnlyEnv,
+          env: autoInstallOnlyEnv,
       });
       expect(connA?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
       expect(
         await resolveOAuthBrokerConnector(dbWithConfigA, {
           companyId: COMPANY_B,
           pluginWorkerManager: manager,
-          skipEnvLegacyFallback: true,
-          env: autoInstallOnlyEnv,
+              env: autoInstallOnlyEnv,
         }),
       ).toBeNull();
 
@@ -807,16 +792,14 @@ describe("oauth-broker-plugin hardening", () => {
       const grantedA = await resolveOAuthBrokerConnector(dbNoConfig, {
         companyId: COMPANY_A,
         pluginWorkerManager: manager,
-        skipEnvLegacyFallback: true,
-        env: enabledCompaniesEnv,
+          env: enabledCompaniesEnv,
       });
       expect(grantedA?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
       expect(
         await resolveOAuthBrokerConnector(dbNoConfig, {
           companyId: COMPANY_B,
           pluginWorkerManager: manager,
-          skipEnvLegacyFallback: true,
-          env: enabledCompaniesEnv,
+              env: enabledCompaniesEnv,
         }),
       ).toBeNull();
 
@@ -836,8 +819,7 @@ describe("oauth-broker-plugin hardening", () => {
         await resolveOAuthBrokerConnector(dbDisabledA, {
           companyId: COMPANY_A,
           pluginWorkerManager: manager,
-          skipEnvLegacyFallback: true,
-          env: enabledCompaniesEnv,
+              env: enabledCompaniesEnv,
         }),
       ).toBeNull();
     } finally {
@@ -886,8 +868,7 @@ describe("oauth-broker-plugin hardening", () => {
       const first = await resolveOAuthBrokerConnector(db, {
         companyId: COMPANY_A,
         pluginWorkerManager: manager,
-        skipEnvLegacyFallback: true,
-        env: envA,
+          env: envA,
       });
       expect(first?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
       expect(readFileSpy).toHaveBeenCalled();
@@ -898,8 +879,7 @@ describe("oauth-broker-plugin hardening", () => {
         const next = await resolveOAuthBrokerConnector(db, {
           companyId: COMPANY_A,
           pluginWorkerManager: manager,
-          skipEnvLegacyFallback: true,
-          env: { ...envA },
+              env: { ...envA },
         });
         expect(next?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
         expect(
@@ -923,8 +903,7 @@ describe("oauth-broker-plugin hardening", () => {
       const switched = await resolveOAuthBrokerConnector(db, {
         companyId: COMPANY_A,
         pluginWorkerManager: manager,
-        skipEnvLegacyFallback: true,
-        env: { [BUNDLED_CATALOG_ROOT_ENV_VAR]: rootB, PAPERCLIP_MANAGED_CONFIG: managedConfigRaw },
+          env: { [BUNDLED_CATALOG_ROOT_ENV_VAR]: rootB, PAPERCLIP_MANAGED_CONFIG: managedConfigRaw },
       });
       expect(switched?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
       expect(readFileSpy).toHaveBeenCalled();
@@ -959,7 +938,6 @@ describe("oauth-broker-plugin hardening", () => {
     const pluginAdapter = await resolveOAuthBrokerConnector(db, {
       companyId: COMPANY_A,
       pluginWorkerManager: manager,
-      legacyConnector,
       env: {},
     });
     expect(pluginAdapter?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));

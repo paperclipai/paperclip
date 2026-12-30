@@ -110,11 +110,19 @@ export interface ConnectionIntentSetupOptions {
     connection: import("../ai-connections.js").AiManagedConnectionSummary;
     canReconnect: boolean;
   };
+  /** Present when the agent's pinned AI connection is not shared with the addressed user. */
+  aiAccessMismatch?: {
+    configuredConnectionName?: string;
+    availableConnections: import("../ai-connections.js").AiManagedConnectionSummary[];
+    canSwitchToResponsibleUserDefault: boolean;
+  };
   version: 1;
   interaction: ConnectionIntentInteraction;
   service: ConnectionSearchResultItem;
   existingConnections: ConnectionIntentSetupConnection[];
   requestedAgentId: string;
+  /** True when the requesting agent or task runs under a low-trust policy and needs a dedicated per-agent connection. */
+  requestedAgentLowTrust?: boolean;
 }
 
 export interface CompleteConnectionIntentInput {

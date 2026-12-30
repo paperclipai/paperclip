@@ -198,7 +198,7 @@ describeDatabase("goals and teams-catalog authorization", () => {
     expect(remaining[0]!.title).toBe("Existing Goal");
   });
 
-  it("allows viewers to read goals but blocks goal mutations, while standard active agents and members succeed", async () => {
+  it("allows viewers to read goals but blocks goal mutations, while standard active agents and members create and edit", async () => {
     const company = await seedCompany();
     const viewerId = await seedUser(company.id, "viewer");
     const memberId = await seedUser(company.id, "member");
@@ -241,7 +241,8 @@ describeDatabase("goals and teams-catalog authorization", () => {
       .send({ title: "Agent Goal", level: "team" });
     expect(createdByAgent.status, JSON.stringify(createdByAgent.body)).toBe(201);
     expect((await request(agentApp).patch(`/api/goals/${createdByAgent.body.id}`).send({ title: "Updated" })).status).toBe(200);
-    expect((await request(agentApp).delete(`/api/goals/${createdByAgent.body.id}`)).status).toBe(200);
+    const refusedDelete = await request(agentApp).delete(`/api/goals/${createdByAgent.body.id}`);
+    expect([refusedDelete.status, refusedDelete.body.error]).toEqual([403, expect.stringContaining("Nothing was deleted")]);
 
     const memberApp = createApp({
       type: "board",

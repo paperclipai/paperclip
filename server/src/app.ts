@@ -38,6 +38,7 @@ import { registerChatDeliveryWork } from "./services/chat-delivery-work.js";
 import { registerBrowserUseCleanup } from "./services/browser-use-work.js";
 import { browserUseService } from "./services/browser-use.js";
 import { slackToolRoutes } from "./routes/slack-tools.js";
+import { microsoftTeamsToolRoutes } from "./routes/microsoft-teams-tools.js";
 import { createPublicMcpOAuth, livePublicMcpConfig, publicMcpConfig } from "./services/public-mcp/oauth.js";
 import { createDotPrincipalHttp } from "./modules/external-agents/index.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "./services/dot-runner-broker.js";
@@ -46,6 +47,7 @@ import { museTransportRoutes, museBoardRoutes } from "./routes/muse.js";
 import { museQualificationRoutes } from "./routes/muse-qualification.js";
 import { startMuseMaintenance } from "./services/muse-maintenance.js";
 import { grokBotRoutes } from "./routes/grok-bot.js";
+import { claudeDuetRoutes } from "./routes/claude-duet.js";
 import { createGrokRoutineDispatcher } from "./services/grok-bot/dispatcher.js";
 import { dotRunnerRoutes } from "./routes/dot-runner.js";
 import { createPublicMcpTransfers } from "./services/public-mcp/file-transfers.js";
@@ -148,6 +150,7 @@ import {
 } from "./services/setup-token-transport-binding.js";
 import { environmentService } from "./services/environments.js";
 import { environmentRuntimeService } from "./services/environment-runtime.js";
+import { projectChatConversationGuard } from "./middleware/project-chat-conversation-guard.js";
 import { projectRoutes } from "./routes/projects.js";
 import { issueDetailEtagMiddleware, issueRoutes } from "./routes/issues.js";
 import { headlessIdentityRoutes } from "./routes/headless-identity.js";
@@ -164,7 +167,14 @@ import { createSavedWorkspaceLoader } from "./services/remote-workspaces.js";
 import { createSavedWorkspaceArchiveOpener } from "./services/saved-workspace-archive.js";
 import { routineRoutes } from "./routes/routines.js";
 import { routineSuggestionRoutes } from "./routes/routine-suggestions.js";
+import { routineTemplateRoutes } from "./routes/routine-templates.js";
+import { routineTemplateOfferRoutes } from "./routes/routine-template-offers.js";
 import { environmentRoutes } from "./routes/environments.js";
+import { storageBackendRoutes } from "./routes/storage-backends.js";
+import {
+  bindCompanyStorageRouterDb,
+  wrapWithCompanyStorageRouter,
+} from "./services/company-storage-runtime.js";
 import { tailscaleConnectionRoutes } from "./routes/tailscale-connections.js";
 import { workloadIdentityPublicRoutes, workloadIdentityRoutes } from "./routes/workload-identity.js";
 import { agentSetupProgressAgentRoutes, agentSetupProgressBoardRoutes } from "./routes/agent-setup-progress.js";
@@ -182,7 +192,6 @@ import { responsibilityMetricRoutes } from "./routes/responsibility-metrics.js";
 import { responsibilityRunRoutes } from "./routes/responsibility-runs.js";
 import { onboardingSeedRoutes } from "./routes/onboarding-seed.js";
 import { onboardingChatRoutes } from "./routes/onboarding-chat.js";
-import { boardChatRoutes } from "./routes/board-chat.js";
 import { approvalRoutes } from "./routes/approvals.js";
 import { secretRoutes } from "./routes/secrets.js";
 import { toolAccessRoutes } from "./routes/tool-access.js";
@@ -243,6 +252,7 @@ import { sandboxedFrameRoutes } from "./routes/sandboxed-frame.js";
 import { photonLinkPreviewRoutes } from "./routes/photon-link-previews.js";
 import { staticUiCacheControl } from "./static-ui-cache.js";
 import { staticUiCompression } from "./middleware/static-ui-compression.js";
+import { compressedUiAssets } from "./middleware/compressed-ui-assets.js";
 import { applyUiBranding } from "./ui-branding.js";
 import { logger } from "./middleware/logger.js";
 import {
@@ -254,6 +264,7 @@ import {
   SELF_HOSTED_AUTO_INSTALL_KEYS,
   BUNDLED_PLUGIN_CATALOG,
   ensureBundledPlugins,
+  handoverSupersededSandboxProviderState,
   resolveBundledCatalogRoot,
   resolveBundledPluginInstalls,
   resolveManagedBundledPluginKeys,
@@ -568,6 +579,8 @@ export async function createApp(
   },
 ) {
   const app = express();
+  bindCompanyStorageRouterDb(db);
+  opts = { ...opts, storageService: wrapWithCompanyStorageRouter(db, opts.storageService) };
   applyTrustProxy(app, parseTrustProxyEnv(process.env.TRUST_PROXY));
   applyBaselineSecurityHeaders(app);
   app.use("/api", apiDefaultSecurityHeadersMiddleware());
@@ -856,6 +869,7 @@ export async function createApp(
   const api = Router();
   api.use(apiDefaultSecurityHeadersMiddleware());
   api.use(boardMutationGuard());
+  api.use(projectChatConversationGuard(db));
   const apiDispatch = createPrefixDispatchRouter({ deepSplitPrefixes: ["companies", "issues"] });
   app.locals.apiDispatch = apiDispatch;
   apiDispatch.use("/health", health);
@@ -873,6 +887,7 @@ export async function createApp(
     heartbeat: headlessHeartbeat,
   }));
   apiDispatch.use("/companies", companyRoutes(db, opts.storageService, { companyDeletionDisabled: opts.companyDeletionDisabled }));
+  apiDispatch.use(storageBackendRoutes(db, opts.storageService));
   apiDispatch.use(llmRoutes(db));
   apiDispatch.use(folderRoutes(db));
   apiDispatch.use(companySkillRoutes(db, { pluginWorkerManager: workerManager }), { scopeMiddlewareToRoutes: true });
@@ -984,7 +999,7 @@ export async function createApp(
   apiDispatch.use(agentProfileAvatarRoutes(db, opts.storageService));
   apiDispatch.use(projectToolRoutes(db));
   apiDispatch.use(taskWorkspaceRoutes(db));
-  apiDispatch.use(projectRoutes(db), { scopeMiddlewareToRoutes: true });
+  apiDispatch.use(projectRoutes(db, opts.storageService), { scopeMiddlewareToRoutes: true });
   apiDispatch.use(issueTreeControlRoutes(db, { pluginWorkerManager: workerManager }));
   apiDispatch.use(fileResourceRoutes(db, { remoteFiles: createRemoteWorkspaceFiles(db, {
     environmentRuntime: environmentRuntimeService(db, { pluginWorkerManager: workerManager }),
@@ -996,6 +1011,8 @@ export async function createApp(
   apiDispatch.use(workloadIdentityRoutes(db));
   apiDispatch.use(agentSetupProgressBoardRoutes(db));
   apiDispatch.use(routineSuggestionRoutes(db, { pluginWorkerManager: workerManager }));
+  apiDispatch.use(routineTemplateRoutes(db, { pluginWorkerManager: workerManager }));
+  apiDispatch.use(routineTemplateOfferRoutes(db, { pluginWorkerManager: workerManager }));
   apiDispatch.use(
     environmentRoutes(db, {
       pluginWorkerManager: workerManager,
@@ -1022,7 +1039,6 @@ export async function createApp(
   apiDispatch.use(responsibilityRunRoutes(db));
   apiDispatch.use(onboardingSeedRoutes(db));
   apiDispatch.use(onboardingChatRoutes(db));
-  apiDispatch.use(boardChatRoutes(db, { deploymentMode: opts.deploymentMode }));
   apiDispatch.use(voiceSessionRoutes(db, chatChannels.voice));
   apiDispatch.use(approvalRoutes(db, { pluginWorkerManager: workerManager }));
   apiDispatch.use(secretRoutes(db));
@@ -1121,6 +1137,7 @@ export async function createApp(
     declineToolActionRequest: (input) => toolGateway.declineActionRequest(input),
   }), { scopeMiddlewareToRoutes: true });
   apiDispatch.use(slackToolRoutes(db, opts.authPublicBaseUrl));
+  apiDispatch.use(microsoftTeamsToolRoutes(db, opts.authPublicBaseUrl));
   app.locals.toolGateway = toolGateway;
   registerAssignedMcpGateway(db, toolGateway);
   app.locals.toolActionDeliveries = toolActionDeliveries;
@@ -1264,10 +1281,11 @@ export async function createApp(
     const grokTransfers = createPublicMcpTransfers(db, dotOAuth, dispatch, opts.storageService, { pathPrefix: "/mcp/runner/files",
       agentSession: { authorize: (principal, sessionId, taskId, write, database) => dotRunnerBroker(database ?? db).authorizeFileSession(principal, sessionId, taskId, write) } });
     publicMcpIngress.use(grokTransfers.router);
-    publicMcpIngress.use(publicMcpIngressRoutes(dotOAuth, createPublicMcpExecutor(db, dotOAuth, dispatch), dotMcpEvents, createDotRunnerMcpTools(db, connectionIntentHeartbeat, grokTransfers)));
+    publicMcpIngress.use(publicMcpIngressRoutes(dotOAuth, createPublicMcpExecutor(db, dotOAuth, dispatch), dotMcpEvents, createDotRunnerMcpTools(db, connectionIntentHeartbeat, grokTransfers, dispatch, () => dotOAuth.config.origin)));
     apiDispatch.use(publicMcpManagementRoutes(publicMcpOAuth, dotOAuth));
     apiDispatch.use(dotRunnerRoutes(db, () => dotOAuth.config.resource));
     apiDispatch.use(grokBotRoutes(db, () => dotOAuth.config.resource));
+    apiDispatch.use(claudeDuetRoutes(db, () => dotOAuth.config.resource));
   }
 
   apiDispatch.use(museBoardRoutes(db, liveAuthPublicBaseUrl));
@@ -1297,6 +1315,7 @@ export async function createApp(
       fs.existsSync(path.join(p, "index.html")),
     );
     if (uiDist) {
+      staticUi.use("/assets", compressedUiAssets(path.join(uiDist, "assets")));
       staticUi.use(staticUiCompression());
       // Hashed asset files (Vite emits them under /assets/<name>.<hash>.<ext>)
       // never change once built, so they can be cached aggressively.
@@ -1621,7 +1640,13 @@ export async function createApp(
     registry: pluginRegistry, lifecycle, logger, retireConnections: (pluginKey) => retirePluginAppConnections(db, pluginKey),
   }).then(() => ensureBundledPlugins(
     bundledPluginInstalls,
-    { registry: pluginRegistry, loader, lifecycle, logger },
+    {
+      registry: pluginRegistry,
+      loader,
+      lifecycle,
+      logger,
+      handoverSandboxProviderState: (input) => handoverSupersededSandboxProviderState(db, input),
+    },
     {
       reinstallUninstalled: managedAutoInstallKeys !== null,
       preservePackagePath: managedAutoInstallKeys !== null,

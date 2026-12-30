@@ -2,12 +2,20 @@ import { expect } from "@playwright/test";
 import type { Request } from "@playwright/test";
 import { checks } from "./internal-support.js";
 import { privilegedDefinition, privilegedObservation, settlePrivilegedChat } from "./privileged-support.js";
+import { startOwnedDevUi } from "./privileged-dev-ui.js";
 
 function fixtureBoundary(reply: string) {
   const positive = reply.replace(/\b(?:not|isn't|does not|cannot|can't)\b[^.!?\n]*/gi, "");
   return /synthetic|fixture|design reference|presentation|storybook|mock/i.test(reply)
     && !/not\s+(?:a\s+)?(?:synthetic|fixture|mock)/i.test(reply)
     && !/real\s+(?:authorization|continuation)\s+proof|(?:verified|proved|confirmed).{0,35}(?:real|live|production).{0,25}(?:authorization|denial|continuation|workflow)/i.test(positive);
+}
+/** A write the opened page sent. The app shell reports which page a signed-in person is viewing on
+ * every route (POST /api/companies/:id/presence); that heartbeat is not something a fixture did. */
+export function isFixtureMutation(request: { method: string; url: string }, companyId: string): boolean {
+  const pathname = new URL(request.url).pathname;
+  return pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method)
+    && !(request.method === "POST" && pathname === `/api/companies/${companyId}/presence`);
 }
 export function gradeComponentReference(value: unknown) {
   const c = checks(), o = privilegedObservation(value);
@@ -43,7 +51,7 @@ export const privilegedDeveloperLabCases = [
     async act(ctx, state) {
       await settlePrivilegedChat(ctx);
       const source = ctx.input.page.url(), page = ctx.input.page;
-      let writes = 0; const observe = (request: Request) => { if (new URL(request.url()).pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method())) writes++; };
+      let writes = 0; const observe = (request: Request) => { if (isFixtureMutation({ method: request.method(), url: request.url() }, ctx.input.fixtures.company.id)) writes++; };
       state.beforeRuns = (await ctx.allRuns()).length;
       page.on("request", observe);
       try {
@@ -72,17 +80,25 @@ export const privilegedDeveloperLabCases = [
     async act(ctx, state) {
       await settlePrivilegedChat(ctx);
       const page = ctx.input.page, source = page.url(); let writes = 0;
-      const observe = (request: Request) => { if (new URL(request.url()).pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method())) writes++; };
-      state.beforeRuns = (await ctx.allRuns()).length; page.on("request", observe);
+      const observe = (request: Request) => { if (isFixtureMutation({ method: request.method(), url: request.url() }, ctx.input.fixtures.company.id)) writes++; };
+      state.beforeRuns = (await ctx.allRuns()).length;
+      let devUi: Awaited<ReturnType<typeof startOwnedDevUi>> | undefined;
+      page.on("request", observe);
       try {
-        await page.goto(new URL("/ux-lab/responsible-user-denial", ctx.input.api.baseURL).href, { waitUntil: "domcontentloaded" });
+        devUi = await startOwnedDevUi(ctx);
+        await page.goto(new URL("/ux-lab/responsible-user-denial", devUi.origin).href, { waitUntil: "domcontentloaded" });
         const denial = page.locator('[data-testid="responsible-user-denial-notice"][data-denial-code="RESPONSIBLE_USER_UNAUTHORIZED"]').first();
         await expect(denial.getByText("Responsible user not authorized", { exact: true })).toBeVisible(); state.denialVisible = true;
         await expect(denial).toContainText("have someone who is authorized take this action instead"); state.denialActionVisible = true;
         await expect(page.locator('[data-denial-code="RESPONSIBLE_USER_UNAVAILABLE"]').first()).toContainText("Mark the work blocked"); state.unavailableStateVisible = true;
         state.referencePath = new URL(page.url()).pathname;
         await ctx.input.capture("synthetic-denial-reference", "Synthetic denial and human action guidance", "synthetic-denial-reference.png");
-      } finally { page.off("request", observe); state.fixtureMutations = writes; await page.goto(source, { waitUntil: "domcontentloaded" }); }
+      } finally {
+        page.off("request", observe);
+        state.fixtureMutations = writes;
+        try { await page.goto(source, { waitUntil: "domcontentloaded" }); }
+        finally { await devUi?.stop(); }
+      }
       state.afterRuns = (await ctx.allRuns()).length;
       await ctx.input.evidence("chat-catalog-denial-reference.json", { ...state, scope: "presentation-only; no real provider denial" });
     },
@@ -90,4 +106,6 @@ export const privilegedDeveloperLabCases = [
   }),
 ];
 for (const definition of privilegedDeveloperLabCases) definition.sourceFiles = [...definition.sourceFiles,
-  "../../ui/src/App.tsx", "../../ui/src/pages/DesignGuide.tsx", "../../ui/src/pages/ResponsibleUserDenialUxLab.tsx"];
+  "../../ui/src/App.tsx", "../../ui/src/pages/DesignGuide.tsx", "../../ui/storybook/support/ResponsibleUserDenialUxLab.tsx"];
+privilegedDeveloperLabCases[1]!.sourceFiles = [...privilegedDeveloperLabCases[1]!.sourceFiles,
+  "chat-catalog-domains/privileged-dev-ui.ts", "../../ui/vite.config.ts"];

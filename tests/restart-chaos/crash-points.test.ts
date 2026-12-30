@@ -2,18 +2,18 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import type { CrashPointDefinition, CrashPointName } from "../../packages/shared/src/crash-point-registry.js";
+import type { CrashPointDefinition, CrashPointEnvironment, CrashPointName } from "../../packages/shared/src/crash-point-registry.js";
 import { summarizeViolations } from "./invariants.js";
 import { classifyPoint, globToRegExp, parseSuiteArgs, renderSummary, selectPoints, type CrashPointEntry } from "./crash-points.js";
 import { parseCommand } from "./config.js";
 import { readCrashPointReceipt } from "./supervisor.js";
 
-const definition = (kinds: string[], environments: Array<"local" | "daytona"> = ["local", "daytona"]): CrashPointDefinition => ({
+const definition = (kinds: string[], environments: CrashPointEnvironment[] = ["local", "sandbox"]): CrashPointDefinition => ({
   description: "test point description long enough", kinds, invariants: ["I2"], environments,
 });
 const registry: Record<string, CrashPointDefinition> = {
   "runner.startup.after_spawn": definition(["native_startup_context"]),
-  "sandbox.create.after_provider_before_lease": definition(["sandbox_creation_intent"], ["daytona"]),
+  "sandbox.create.after_provider_before_lease": definition(["sandbox_creation_intent"], ["sandbox"]),
   "wake.request.after_claim_before_run": definition(["wake_request_claimed"]),
 };
 const point = "runner.startup.after_spawn" as CrashPointName;

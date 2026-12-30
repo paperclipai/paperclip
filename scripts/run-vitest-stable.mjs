@@ -17,7 +17,7 @@ import {
 } from "./ci/nightly-only-suites.mjs";
 import { runUnderSharedPostgres, shouldWrapWithSharedPostgres } from "./ci/vitest-shared-postgres.mjs";
 import { resolveServerParallelWorkers, resolveWorkspaceParallelWorkers } from "./ci/vitest-workers.mjs";
-import { selectWorkspaceProjectsShard } from "./ci/workspaces-b-shard.mjs";
+import { selectWorkspacesBShardPlan } from "./ci/workspaces-b-shard.mjs";
 import { loadSelection, selectedShard } from "./ci/test-selection-manifest.mjs";
 
 const repoRoot = process.cwd();
@@ -35,6 +35,7 @@ const serverTestsDir = path.join(repoRoot, "server", "src", "__tests__");
 const serverScriptsDir = path.join(repoRoot, "server", "scripts");
 const nonServerProjects = [
   "@paperclipai/shared",
+  "@paperclipai/routines-catalog",
   "@paperclipai/skills-catalog",
   "@paperclipai/db",
   "@paperclipai/adapter-utils",
@@ -120,6 +121,7 @@ const nativeRunnerSuites = [
   "server/src/services/native-runtime/native-ingress-bootstrap-retry.integration.test.ts",
   "server/src/services/native-runtime/native-ingress-bootstrap-retry-opencode.integration.test.ts",
   "server/src/__tests__/dot-runner.test.ts",
+  "server/src/__tests__/dot-runner-part-2.test.ts",
   // These process cases otherwise skip in server shards without Runner binaries.
   "server/src/services/native-runtime/native-runner-restart-recovery.integration.test.ts",
   "server/src/services/native-runtime/native-runner-restart-lease-renewal.integration.test.ts",
@@ -701,12 +703,15 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
   }
 
   if (groupName === generalWorkspacesBGroupName) {
-    const projects = selectWorkspaceProjectsShard(generalWorkspacesBProjects, shardIndex, shardCount);
-    if (projects.length === 0) {
-      console.log(`\n[test:run] ${groupName} shard ${shardIndex + 1}/${shardCount}: 0 projects; skipping`);
+    const plan = selectWorkspacesBShardPlan(generalWorkspacesBProjects, shardIndex, shardCount, repoRoot);
+    if (plan.runs.length === 0) {
+      console.log(`\n[test:run] ${groupName} shard ${shardIndex + 1}/${shardCount}: 0 suites; skipping`);
       return;
     }
-    await runProjectGroup(projects, groupName);
+    const maxWorkersArgs = shardCount !== null && shardCount > 1 ? [`--maxWorkers=${resolveWorkspaceParallelWorkers()}`] : [];
+    for (const step of plan.runs) {
+      await runProjectGroup(step.projects, groupName, null, null, step.excludedFiles, maxWorkersArgs);
+    }
     return;
   }
 
@@ -924,7 +929,7 @@ if (options.dryRun) {
           options.group === generalWorkspacesAGroupName
             ? generalWorkspacesAProjects
             : options.group === generalWorkspacesBGroupName
-              ? selectWorkspaceProjectsShard(generalWorkspacesBProjects, options.shardIndex, options.shardCount)
+              ? selectWorkspacesBShardPlan(generalWorkspacesBProjects, options.shardIndex, options.shardCount, repoRoot).projects
               : options.group === generalWorkspacesCGroupName
                 ? generalWorkspacesCProjects
                 : null,

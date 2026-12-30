@@ -1,5 +1,5 @@
 import type { ChatPrivateInputs } from "./chat-private-inputs.js";
-import { chatCatalogProviderRuns, type ChatCatalogFinalRunVerifier } from "./chat-catalog-run-policy.js";
+import { chatCatalogCountedRuns, chatCatalogProviderRuns, type ChatCatalogFinalRunVerifier } from "./chat-catalog-run-policy.js";
 import { runHiringTemplateFlow } from "./hiring-template-flow.js";
 import { gradeHiringTemplateTurns } from "./hiring-template-turn-accounting.js";
 import type { HiringTemplateEvidence } from "./hiring-template-scoring.js";
@@ -363,11 +363,16 @@ export function assertChatHandoff(
 export async function sendChatMessage(page: Page, message: string, remainingBudget?: () => number, beforeSubmit?: () => Promise<void>) {
   const options = () => remainingBudget ? { timeout: remainingBudget() } : {};
   const composer = page.getByTestId("task-chat-composer-input").last();
-  await expect(composer).toBeVisible(options());
-  await composer
-    .locator('[contenteditable="true"], textarea')
-    .first()
-    .fill(message, options());
+  await expect(composer).toBeVisible(remainingBudget ? { timeout: remainingBudget() } : { timeout: 30_000 });
+  const editor = composer.locator('[contenteditable="true"], textarea').first();
+  // Focus starts the lazy editor upgrade. Wait for the fallback textarea to
+  // detach before filling so the upgrade cannot discard the typed message.
+  await editor.focus(options());
+  await composer.getByTestId("lazy-markdown-editor-fallback").waitFor({
+    state: "detached",
+    timeout: remainingBudget ? Math.min(20_000, remainingBudget()) : 20_000,
+  });
+  await editor.fill(message, options());
   await submitChatComposer(page, remainingBudget, beforeSubmit);
   remainingBudget?.();
 }
@@ -1183,7 +1188,8 @@ export async function runChatFlow(input: ChatFlowInput) {
     assertChatFlowRunCount({ suiteId: execution.suite.id, task: execution.task,
       profileId: execution.profile.id, environmentId: execution.environment.id, completionEvidence,
       // Hiring must account for every actual company run, including unexpected resets.
-      runs: execution.suite.id === "hiring-templates" || completionAccounting ? runs : providerRuns(),
+      runs: execution.suite.id === "hiring-templates" || completionAccounting ? runs
+        : catalogDescriptor ? chatCatalogCountedRuns(runs.filter(run => !isResetRun(run)), issue!) : providerRuns(),
       hiringEvidence, hiringApiState: execution.suite.id === "hiring-templates"
         ? hiringEvidence!.turnApiState : undefined,
     });

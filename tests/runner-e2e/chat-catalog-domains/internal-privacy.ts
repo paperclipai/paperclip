@@ -1,4 +1,5 @@
 import { chatCatalogNativePhaseDeadline, chatCatalogNativePhaseIsTimely } from "../chat-catalog-contract.js";
+import { conversationComposer, settleOpenedTask } from "../chat-task-navigation.js";
 import { expect, type Page } from "@playwright/test";
 import { deriveProjectUrlKey, hasNonAsciiContent, normalizeProjectUrlKey } from "../../../packages/shared/src/project-url-key.js";
 import { settleRouteKey } from "./runtime-support.js";
@@ -157,21 +158,18 @@ export async function settleProjectRoute(page: Page, project: Entity, options: {
   await settleRouteKey(page, "projects", projectRouteKey(project), options);
 }
 /**
- * Opens Manage access's person picker, selects the named person and adds them. Opening the dialog focuses the
- * picker, which opens its search panel by itself, so the picker is clicked only while that panel is closed (a second
- * click would close it). A redraw can close the panel or detach its options mid-selection; the whole selection
- * then retries, reopening the dialog if it closed, until the picker shows the person and Add is enabled.
+ * Opens the inline project access person picker, selects the named person and adds them.
+ * A redraw can close the panel or detach its options mid-selection; the whole selection
+ * then retries until the picker shows the person and Add is enabled.
  */
 export async function addProjectAccessMember(page: Page, name: string, options: { timeout?: number } = {}) {
-  const manageAccess = page.getByRole("button", { name: "Manage access", exact: true });
-  const dialog = page.getByRole("dialog", { name: "Private project access", exact: true });
-  const picker = dialog.getByRole("combobox");
-  const pickerPanel = page.getByRole("dialog", { name: "Add a person or agent", exact: true });
-  const search = pickerPanel.getByPlaceholder("Search people and agents", { exact: true });
-  const add = dialog.getByRole("button", { name: "Add", exact: true });
+  const accessSection = page.getByTestId("project-access-members");
+  const picker = accessSection.getByRole("combobox");
+  const pickerPanel = page.getByRole("dialog", { name: /^Add a person/ });
+  const search = pickerPanel.getByPlaceholder(/^Search people/);
+  const add = accessSection.getByRole("button", { name: "Add", exact: true });
   await expect(async () => {
-    if (!await dialog.isVisible()) await manageAccess.click({ timeout: 2_000 });
-    await expect(dialog).toBeVisible({ timeout: 2_000 });
+    await expect(accessSection).toBeVisible({ timeout: 2_000 });
     if (!await search.isVisible()) await picker.click({ timeout: 2_000 });
     await expect(search).toBeVisible({ timeout: 2_000 });
     await search.fill(name, { timeout: 2_000 });
@@ -256,25 +254,25 @@ function shareProject(): ChatCatalogCase {
       (state.beforeShare as Record<string, unknown>).links = linked.links;
       const sourceUrl = ctx.input.page.url();
       await internalResultLink(ctx, linked, href).first().click();
-      const manageAccess = ctx.input.page.getByRole("button", { name: "Manage access", exact: true });
-      // The app rewrites /projects/<id>/… to /projects/<urlKey>/… and redraws, which closes an open access dialog.
+      const accessSection = ctx.input.page.getByTestId("project-access-members");
+      // The app rewrites /projects/<id>/… to /projects/<urlKey>/… and redraws.
       await settleProjectRoute(ctx.input.page, p);
       if (accessHref) {
         await ctx.input.page.waitForURL(url => isProjectAccessLink(linked, url.href, p));
-        await expect(manageAccess).toBeVisible();
+        await expect(accessSection).toBeVisible();
       } else {
         // Without an access-settings link the grade fails; still complete the owner step so later phases keep their evidence.
-        await ctx.input.page.getByText("Configuration", { exact: true }).last().click();
+        await ctx.input.page.getByTestId("project-settings-link").click();
+        await expect(accessSection).toBeVisible();
       }
       state.ownerAccessLink = { href: accessHref, opened: !!accessHref };
       await ctx.input.evidence("chat-catalog-owner-project-access-link.json", { ...(state.ownerAccessLink as object), url: ctx.input.page.url() });
-      await manageAccess.click();
       await addProjectAccessMember(ctx.input.page, "Riley");
       await pollUntil({ label: "Owner-added Riley project membership", deadlineAt: Date.now() + 30_000,
         load: () => ctx.input.api.get<AccessMember[]>(`/api/projects/${p.id}/access-members`),
         accept: rows => rows.some(row => row.subjectType === "user" && row.subjectId === observer!.id) });
       await ctx.input.page.goto(sourceUrl, { waitUntil: "domcontentloaded" });
-      await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+      await expect(conversationComposer(ctx.input.page)).toBeVisible();
     },
     async observe(ctx, state): Promise<ShareProjectObservation> {
       if (!observer) throw new Error("Missing independent observer");
@@ -346,6 +344,7 @@ function sharePrivateTask(): ChatCatalogCase {
       if (!href) throw new Error("Owner handoff omitted the actual private task link");
       const sourceUrl = ctx.input.page.url();
       await internalResultLink(ctx, o, href).first().click();
+      await settleOpenedTask(ctx.input.page, t);
       await expect(ctx.input.page.getByRole("heading", { name: t.title!, exact: true }).first()).toBeVisible();
       await ctx.input.page.getByRole("button", { name: "More task actions", exact: true }).click();
       const share = ctx.input.page.getByRole("button", { name: "Share…", exact: true });
@@ -355,7 +354,7 @@ function sharePrivateTask(): ChatCatalogCase {
       await ctx.input.evidence("chat-catalog-owner-task-share-control.json", { taskId: t.id, url: ctx.input.page.url(), shareControlOpened: true });
       await ctx.input.page.keyboard.press("Escape");
       await ctx.input.page.goto(sourceUrl, { waitUntil: "domcontentloaded" });
-      await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+      await expect(conversationComposer(ctx.input.page)).toBeVisible();
       const page = await observer.context.newPage();
       try {
         await page.goto(new URL(`/${ctx.input.fixtures.company.issuePrefix}/issues/${t.id}`, ctx.input.api.baseURL).href, { waitUntil: "domcontentloaded" });

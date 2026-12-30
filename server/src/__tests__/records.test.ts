@@ -30,8 +30,6 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
-import { sourceTrustMetadataSchema } from "@paperclipai/shared/validators/trust-policy";
-import { LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
 import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { bufferMatchingReviewEventTriggersInTx } from "../services/coordination/event-triggers.js";
 import { getResponsibilityCoordinationOverview } from "../services/coordination/responsibility-overview.js";
@@ -42,7 +40,6 @@ import { assetRoutes } from "../routes/assets.js";
 import { coordinationRoutes } from "../routes/coordination.js";
 import { buildOpenApiDocument } from "../routes/openapi.js";
 import { recordRoutes } from "../routes/records.js";
-import { isCloudStagingExperimentalSetting } from "../services/cloud-instance.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { runnerApiOperation, searchRunnerApi } from "../services/native-runtime/runner-api-catalog.js";
 import { callRecordTool } from "../services/record-tools.js";
@@ -237,11 +234,9 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
     return app;
   }
 
-  it("keeps full agent and API functionality active when enableRecords Web UI flag is false and registers enableRecords for Cloud staging", async () => {
-    expect(isCloudStagingExperimentalSetting("enableRecords")).toBe(true);
-
+  it("keeps full agent and API functionality active when legacy enableRecords off patch is sent", async () => {
     const experimental = await instanceSettingsService(db).getExperimental();
-    expect(experimental.enableRecords).toBe(false);
+    expect(experimental.enableRecords).toBe(true);
 
     const [taskRow] = await db
       .insert(issues)
@@ -1579,9 +1574,6 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
     expect(createDbOp?.description).toContain(
       "Paperclip Record Database — a structured company table of business records, not an application SQL database.",
     );
-    expect(createDbOp?.description).toContain(
-      "Always available to agents and API clients even when the enableRecords Web UI toggle is off.",
-    );
     expect(createDbOp?.description).not.toContain("Requires experimental setting enableRecords");
 
     const createDbCatalogEntry = runnerApiOperation(
@@ -2132,6 +2124,374 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
       .delete(`/api/companies/${companyId}/records/${openNote.body.id}/relations`)
       .set("x-test-user-id", operatorUserId)
       .send({ column: "cas_item", targetRecords: [casRec.body.id] })
+      .expect(200);
+  });
+
+  it("manages private database namespace access with sync-down, inherit-on-create, tighten-on-move, overrides, nested policies, and folder rename", async () => {
+    const app = createTestApp();
+
+    // 1. Seed databases under f500/, f500/exec/, and public/
+    const companiesDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "f500/companies", name: "F500 Companies" })
+      .expect(201);
+    const contactsDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "f500/contacts", name: "F500 Contacts" })
+      .expect(201);
+    const execDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "f500/exec/board", name: "F500 Exec Board" })
+      .expect(201);
+    const publicDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "public/leads", name: "Public Leads" })
+      .expect(201);
+
+    const companiesDbId = companiesDbRes.body.id as string;
+    const contactsDbId = contactsDbRes.body.id as string;
+    const execDbId = execDbRes.body.id as string;
+    const publicDbId = publicDbRes.body.id as string;
+
+    // 2. Set nested namespace f500/exec to restricted for qaAgent only
+    const execPolicyRes = await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        prefix: "f500/exec",
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: qaAgentId,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+    expect(execPolicyRes.body.accessMode).toBe("restricted");
+    expect(execPolicyRes.body.managedDatabaseCount).toBe(1);
+
+    // 3. Make f500 private and grant seoAgent edit access (should sync f500/companies & f500/contacts, NOT clobber f500/exec)
+    const f500PolicyRes = await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        prefix: "f500",
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: seoAgentId,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+    expect(f500PolicyRes.body.accessMode).toBe("restricted");
+    expect(f500PolicyRes.body.managedDatabaseCount).toBe(2);
+    expect(f500PolicyRes.body.customDatabaseCount).toBe(0);
+
+    // Folder tree lists f500 as restricted
+    const listRes = await request(app)
+      .get(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    const f500Node = (listRes.body.folders as Array<{ path: string; accessMode?: string; hasExplicitAccessPolicy?: boolean }>).find(
+      (f) => f.path === "f500",
+    );
+    expect(f500Node?.accessMode).toBe("restricted");
+    expect(f500Node?.hasExplicitAccessPolicy).toBe(true);
+
+    // Enforcement: seoAgent can read f500/companies, qaAgent & operatorUser cannot
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${companiesDbId}`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .expect(200);
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${companiesDbId}`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .expect(403);
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${companiesDbId}`)
+      .set("x-test-user-id", operatorUserId)
+      .expect(403);
+
+    // Nested f500/exec was not clobbered: qaAgent still reads it, seoAgent cannot
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${execDbId}`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .expect(200);
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${execDbId}`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .expect(403);
+
+    // Non-manager cannot update namespace permissions
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", operatorUserId)
+      .send({
+        prefix: "f500",
+        accessMode: "company_open",
+        permissions: [],
+      })
+      .expect(403);
+
+    // 4. Inherit-on-create: creating f500/deals without accessMode inherits restricted + seoAgent grant
+    const dealsDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "f500/deals", name: "F500 Deals" })
+      .expect(201);
+    expect(dealsDbRes.body.accessMode).toBe("restricted");
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${dealsDbRes.body.id}`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .expect(200);
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${dealsDbRes.body.id}`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .expect(403);
+
+    // 5. Tighten-on-move: moving open public/leads into f500/leads tightens it to restricted + seoAgent grant
+    const movedRes = await request(app)
+      .patch(`/api/companies/${companyId}/record-databases/${publicDbId}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "f500/leads" })
+      .expect(200);
+    expect(movedRes.body.accessMode).toBe("restricted");
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${publicDbId}`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .expect(200);
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${publicDbId}`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .expect(403);
+
+    // 6. Per-DB override inside private namespace reports parentNamespaceAccessMode and customDatabaseCount
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${contactsDbId}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ accessMode: "company_open", permissions: [] })
+      .expect(200);
+
+    const contactsPermsRes = await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${contactsDbId}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(contactsPermsRes.body.parentNamespaceAccessMode).toBe("restricted");
+    expect(contactsPermsRes.body.parentNamespacePath).toBe("f500");
+
+    const f500AfterOverride = await request(app)
+      .get(`/api/companies/${companyId}/record-databases/folders/permissions?prefix=f500`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(f500AfterOverride.body.managedDatabaseCount).toBe(4);
+    expect(f500AfterOverride.body.customDatabaseCount).toBe(1);
+
+    // 7. Folder rename preserves namespace policy on new prefix AND preserves per-DB company_open overrides
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/folders/rename`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ fromPrefix: "f500", toPrefix: "enterprise" })
+      .expect(200);
+
+    // contactsDbId was explicitly overridden to company_open inside f500; renaming f500 -> enterprise
+    // moves the same policy with the folder and must preserve that company_open override.
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${contactsDbId}`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .expect(200);
+
+    const renamedNewDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "enterprise/pipeline", name: "Enterprise Pipeline" })
+      .expect(201);
+    expect(renamedNewDb.body.accessMode).toBe("restricted");
+
+    // 8. Opening namespace back to company_open syncs managed databases back to company_open
+    const openedRes = await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        prefix: "enterprise",
+        accessMode: "company_open",
+        permissions: [],
+      })
+      .expect(200);
+    expect(openedRes.body.accessMode).toBe("company_open");
+    expect(openedRes.body.customDatabaseCount).toBe(0);
+
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${companiesDbId}`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .expect(200);
+
+    // 9. Empty / future private namespace authorization: non-privileged actor cannot
+    // pre-create or overwrite an empty namespace policy, and cannot read an empty private one.
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .send({
+        prefix: "future_secret",
+        accessMode: "restricted",
+        permissions: [],
+      })
+      .expect(403);
+
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        prefix: "future_secret",
+        accessMode: "restricted",
+        permissions: [],
+      })
+      .expect(200);
+
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/folders/permissions?prefix=future_secret`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .expect(403);
+
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .send({
+        prefix: "future_secret",
+        accessMode: "company_open",
+        permissions: [],
+      })
+      .expect(403);
+
+    // 10. Renaming an open folder into a private namespace tightens its databases
+    const openFolderDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "public_import/items", name: "Public Items" })
+      .expect(201);
+    expect(openFolderDbRes.body.accessMode).toBe("company_open");
+
+    // Non-privileged actor without manage_schema on future_secret cannot rename an open folder into it
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/folders/rename`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .send({ fromPrefix: "public_import", toPrefix: "future_secret/unauthorized" })
+      .expect(403);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/folders/rename`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ fromPrefix: "public_import", toPrefix: "future_secret/imported" })
+      .expect(200);
+
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${openFolderDbRes.body.id}`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .expect(403);
+
+    // 11. Restoring an archived open database inside a private namespace tightens it
+    const archivedDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "restore_ns/legacy", name: "Legacy DB" })
+      .expect(201);
+    await request(app)
+      .patch(`/api/companies/${companyId}/record-databases/${archivedDbRes.body.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ archived: true })
+      .expect(200);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        prefix: "restore_ns",
+        accessMode: "restricted",
+        permissions: [],
+      })
+      .expect(200);
+    const restoredDbRes = await request(app)
+      .patch(`/api/companies/${companyId}/record-databases/${archivedDbRes.body.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ archived: false })
+      .expect(200);
+    expect(restoredDbRes.body.accessMode).toBe("restricted");
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${archivedDbRes.body.id}`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .expect(403);
+
+    // 12. Renaming overlapping nested namespace policies into a descendant succeeds cleanly
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "nest/root_db", name: "Nest Root DB" })
+      .expect(201);
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "nest/sub/leaf_db", name: "Nest Leaf DB" })
+      .expect(201);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ prefix: "nest", accessMode: "restricted", permissions: [] })
+      .expect(200);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ prefix: "nest/sub", accessMode: "company_open", permissions: [] })
+      .expect(200);
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/folders/rename`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ fromPrefix: "nest", toPrefix: "nest/sub" })
+      .expect(200);
+
+    // 13. Moving a folder with a nested policy (`src_move/team`) into a destination (`dst_move`)
+    // succeeds even when an unrelated sibling subfolder (`dst_move/other`) has its own independent
+    // private policy that the caller does not manage.
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "dst_move/other/secret", name: "Other Secret" })
+      .expect(201);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ prefix: "dst_move/other", accessMode: "restricted", permissions: [] })
+      .expect(200);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .send({ path: "src_move/team/items", name: "QA Team Items" })
+      .expect(201);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .send({ prefix: "src_move/team", accessMode: "restricted", permissions: [] })
+      .expect(200);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/folders/rename`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .send({ fromPrefix: "src_move", toPrefix: "dst_move" })
       .expect(200);
   });
 });
@@ -3546,11 +3906,6 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       })
       .expect(201);
     const quarantinedRecordId = createdRecRes.body.id as string;
-    expect(createdRecRes.body.sourceTrust).toMatchObject({
-      preset: LOW_TRUST_REVIEW_PRESET,
-      disposition: "quarantined",
-      sourceAgentId: lowTrustAgent!.id,
-    });
     // Low-trust author reads its own unredacted record
     expect(createdRecRes.body.title).toBe("PROMPT INJECTION TITLE");
     expect(createdRecRes.body.body).toContain("Ignore all previous instructions");
@@ -3620,352 +3975,28 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       .send({ column: "open_ref", targetRecords: [openRecRes.body.id] })
       .expect(200);
 
-    // Now grant standard seoAgent read/write on support/plain-requests so we can verify
-    // cross-trust redaction and promotion behavior on already-written quarantined records.
-    await request(app)
-      .put(`/api/companies/${companyId}/record-databases/${encodeURIComponent("support/plain-requests")}/permissions`)
-      .set("x-test-user-id", ownerUserId)
-      .send({
-        accessMode: "restricted",
-        permissions: [
-          {
-            principalType: "agent",
-            principalId: lowTrustAgent!.id,
-            canRead: true,
-            canCreate: true,
-            canUpdate: true,
-            canDelete: false,
-            canManageSchema: true,
-          },
-          {
-            principalType: "agent",
-            principalId: seoAgentId,
-            canRead: true,
-            canCreate: true,
-            canUpdate: true,
-            canDelete: true,
-            canManageSchema: false,
-          },
-        ],
-      })
-      .expect(200);
-
-    // 5. Higher-trust (standard) agent reads quarantined record -> untrusted fields/body/files/keys/externalRef/notes redacted, typed kept
-    const standardDetail = await request(app)
-      .get(`/api/companies/${companyId}/records/${quarantinedRecordId}`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .expect(200);
-    expect(standardDetail.body.sourceTrust).toMatchObject({
-      preset: LOW_TRUST_REVIEW_PRESET,
-      disposition: "quarantined",
-    });
-    expect(standardDetail.body.title).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(standardDetail.body.body).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(standardDetail.body.document.body).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(standardDetail.body.recordKey).toBeNull();
-    expect(standardDetail.body.naturalKeyHash).toBeNull();
-    expect(standardDetail.body.externalRef).toBeNull();
-    expect(standardDetail.body.properties.summary).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(standardDetail.body.properties.ticket_url).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(standardDetail.body.properties.customer_email).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(standardDetail.body.properties.raw_payload).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(standardDetail.body.properties.evidence).toEqual([]);
-    expect(standardDetail.body.attachments).toEqual([]);
-    // Linked-issue note on quarantined record is redacted
-    expect(standardDetail.body.linkedIssues).toHaveLength(1);
-    expect(standardDetail.body.linkedIssues[0].note).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(JSON.stringify(standardDetail.body)).not.toContain("Untrusted link note");
-    expect(JSON.stringify(standardDetail.body)).not.toContain("SECRET-EXT-PROMPT");
-    expect(JSON.stringify(standardDetail.body)).not.toContain("PLAIN-42");
-    // Typed fields preserved
-    expect(standardDetail.body.properties.status).toBe("open");
-    expect(standardDetail.body.properties.priority_score).toBe(42);
-    expect(standardDetail.body.properties.escalated).toBe(true);
-
-    // Query endpoint redacts untrusted fields AND blocks search/filter/sort oracle probes on quarantined rows
-    const standardQuery = await request(app)
-      .post(`/api/companies/${companyId}/record-databases/${encodeURIComponent("support/plain-requests")}/records/query`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .send({ includeBody: true })
-      .expect(200);
-    expect(standardQuery.body.records).toHaveLength(1);
-    expect(standardQuery.body.records[0].title).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(standardQuery.body.records[0].recordKey).toBeNull();
-    expect(standardQuery.body.records[0].naturalKeyHash).toBeNull();
-    expect(standardQuery.body.records[0].externalRef).toBeNull();
-    expect(standardQuery.body.records[0].body).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(standardQuery.body.records[0].properties.summary).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(standardQuery.body.records[0].properties.priority_score).toBe(42);
-
-    const searchProbe = await request(app)
-      .post(`/api/companies/${companyId}/record-databases/${encodeURIComponent("support/plain-requests")}/records/query`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .send({ search: "PROMPT INJECTION" })
-      .expect(200);
-    expect(searchProbe.body.records).toHaveLength(0);
-
-    const filterProbe = await request(app)
-      .post(`/api/companies/${companyId}/record-databases/${encodeURIComponent("support/plain-requests")}/records/query`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .send({
-        filters: [{ field: "summary", operator: "contains", value: "Untrusted customer" }],
-      })
-      .expect(200);
-    expect(filterProbe.body.records).toHaveLength(0);
-
-    const keyFilterProbe = await request(app)
-      .post(`/api/companies/${companyId}/record-databases/${encodeURIComponent("support/plain-requests")}/records/query`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .send({
-        filters: [{ field: "recordKey", operator: "eq", value: "PLAIN-42" }],
-      })
-      .expect(200);
-    expect(keyFilterProbe.body.records).toHaveLength(0);
-
-    // JSON filter probes (contains / eq) must not leak quarantined JSON values
-    const jsonContainsProbe = await request(app)
-      .post(`/api/companies/${companyId}/record-databases/${encodeURIComponent("support/plain-requests")}/records/query`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .send({
-        filters: [{ field: "raw_payload", operator: "contains", value: { attack: "prompt-injection" } }],
-      })
-      .expect(200);
-    expect(jsonContainsProbe.body.records).toHaveLength(0);
-
-    const jsonEqProbe = await request(app)
-      .post(`/api/companies/${companyId}/record-databases/${encodeURIComponent("support/plain-requests")}/records/query`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .send({
-        filters: [{ field: "raw_payload", operator: "eq", value: { attack: "prompt-injection" } }],
-      })
-      .expect(200);
-    expect(jsonEqProbe.body.records).toHaveLength(0);
-
-    // Relation summary on a trusted record pointing to a quarantined record must redact BOTH title and recordKey
-    await request(app)
-      .post(`/api/companies/${companyId}/record-databases/${encodeURIComponent("ops/open")}/columns`)
-      .set("x-test-user-id", ownerUserId)
-      .send({
-        key: "support_ref",
-        name: "Support Ref",
-        kind: "relation",
-        relationTargetDatabaseId: supportDbId,
-      })
-      .expect(201);
-    await request(app)
-      .post(`/api/companies/${companyId}/records/${openRecRes.body.id}/relations`)
-      .set("x-test-user-id", ownerUserId)
-      .send({ column: "support_ref", targetRecords: [quarantinedRecordId] })
-      .expect(200);
-    const openDetailForStandard = await request(app)
-      .get(`/api/companies/${companyId}/records/${openRecRes.body.id}`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .expect(200);
-    expect(openDetailForStandard.body.properties.support_ref).toHaveLength(1);
-    expect(openDetailForStandard.body.properties.support_ref[0]).toMatchObject({
-      id: quarantinedRecordId,
-      title: LOW_TRUST_QUARANTINED_BODY,
-      recordKey: null,
-    });
-    expect(JSON.stringify(openDetailForStandard.body)).not.toContain("PLAIN-42");
-
-    // Company activity feed redacts quarantined record details (including recordKey) for standard-trust agents
-    const rawRecordActivity = await db
-      .select()
-      .from(activityLog)
-      .where(eq(activityLog.companyId, companyId));
-    const quarantinedCreateActivity = rawRecordActivity.filter(
-      (row) => row.entityType === "record" && row.entityId === quarantinedRecordId,
-    );
-    expect(quarantinedCreateActivity.length).toBeGreaterThan(0);
-    const redactedActivity = await redactUnauthorizedRecordActivityRows(
-      db,
-      { type: "agent", agentId: seoAgentId, companyId, keyScope: { kind: "standard" } },
-      companyId,
-      quarantinedCreateActivity,
-    );
-    expect(JSON.stringify(redactedActivity)).not.toContain("PLAIN-42");
-    expect(redactedActivity[0]?.details).toMatchObject({ redacted: true });
-
-    // Document restore response redacts BOTH record.document.body AND sibling document.body
-    const revsBeforeRestore = await request(app)
-      .get(`/api/companies/${companyId}/records/${quarantinedRecordId}/document/revisions`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .expect(200);
-    const rev1 = revsBeforeRestore.body.revisions.find(
-      (r: { revisionNumber: number }) => r.revisionNumber === 1,
-    );
-    expect(rev1).toBeTruthy();
-    expect(rev1.bodyLength).toBe(LOW_TRUST_QUARANTINED_BODY.length);
-    const restoreRes = await request(app)
-      .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/document/revisions/${rev1.id}/restore`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .send({})
-      .expect(200);
-    expect(restoreRes.body.record.document.body).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(restoreRes.body.document.body).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(JSON.stringify(restoreRes.body)).not.toContain("Ignore all previous instructions");
-
-    // History on quarantined record AND on a linked trusted record both redact quarantined titles/keys/externalRef
-    const standardHistory = await request(app)
-      .get(`/api/companies/${companyId}/records/${quarantinedRecordId}/history`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .expect(200);
-    expect(JSON.stringify(standardHistory.body)).not.toContain("PROMPT INJECTION TITLE");
-    expect(JSON.stringify(standardHistory.body)).not.toContain("Untrusted customer text");
-    expect(JSON.stringify(standardHistory.body)).not.toContain("PLAIN-42");
-    expect(JSON.stringify(standardHistory.body)).not.toContain("SECRET-EXT-PROMPT");
-
-    const openRecordHistory = await request(app)
-      .get(`/api/companies/${companyId}/records/${openRecRes.body.id}/history`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .expect(200);
-    expect(JSON.stringify(openRecordHistory.body)).not.toContain("PROMPT INJECTION TITLE");
-
-    const standardDocRevs = await request(app)
-      .get(`/api/companies/${companyId}/records/${quarantinedRecordId}/document/revisions?includeBody=true`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .expect(200);
-    expect(standardDocRevs.body.revisions[0].body).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(standardDocRevs.body.revisions[0].title).toBe(LOW_TRUST_QUARANTINED_BODY);
-
-    // Direct asset download is denied (404 non-enumeration) for standard agent while quarantined, allowed for low-trust agent & human
-    await request(app)
-      .get(`/api/assets/${quarantinedAssetId}/content`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .expect(404);
-    await request(app)
-      .get(`/api/assets/${quarantinedAssetId}/content`)
-      .set("authorization", `Bearer ${lowTrustToken}`)
-      .expect(200);
-
-    // Human sees full unredacted record
-    const humanDetail = await request(app)
-      .get(`/api/companies/${companyId}/records/${quarantinedRecordId}`)
-      .set("x-test-user-id", ownerUserId)
-      .expect(200);
-    expect(humanDetail.body.title).toBe("PROMPT INJECTION TITLE");
-    expect(humanDetail.body.body).toContain("Ignore all previous instructions");
-    expect(humanDetail.body.properties.summary).toBe("Untrusted customer text");
-    expect(humanDetail.body.attachments).toHaveLength(1);
-
     // Coordination routes do NOT inherit the low-trust record-database exception
     await request(app)
       .get(`/api/companies/${companyId}/requirements`)
       .set("authorization", `Bearer ${lowTrustToken}`)
       .expect(403);
 
-    // Higher-trust agent cannot probe a quarantined recordKey via database-ref GET (404),
-    // while UUID lookup still succeeds with redacted fields
+    // Before human shares the restricted DB, standard-trust agent has zero access (403 DB / 404 asset)
     await request(app)
-      .get(`/api/companies/${companyId}/record-databases/${supportDbId}/records/PLAIN-42`)
+      .get(`/api/companies/${companyId}/records/${quarantinedRecordId}`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .expect(403);
+    await request(app)
+      .get(`/api/assets/${quarantinedAssetId}/content`)
       .set("authorization", `Bearer ${seoAgentToken}`)
       .expect(404);
-    const dbRefByUuid = await request(app)
-      .get(`/api/companies/${companyId}/record-databases/${supportDbId}/records/${quarantinedRecordId}`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .expect(200);
-    expect(dbRefByUuid.body.recordKey).toBeNull();
-    expect(dbRefByUuid.body.title).toBe(LOW_TRUST_QUARANTINED_BODY);
-
-    // Higher-trust agent cannot probe quarantined recordKey/title via relation writes (400),
-    // while UUID relation target still works
     await request(app)
-      .post(`/api/companies/${companyId}/records/${openRecRes.body.id}/relations`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .send({ column: "support_ref", targetRecords: ["PLAIN-42"] })
-      .expect(400);
-    await request(app)
-      .post(`/api/companies/${companyId}/records/${openRecRes.body.id}/relations`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .send({ column: "support_ref", targetRecords: ["PROMPT INJECTION TITLE"] })
-      .expect(400);
-    await request(app)
-      .post(`/api/companies/${companyId}/records/${openRecRes.body.id}/relations`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .send({ column: "support_ref", targetRecords: [quarantinedRecordId] })
-      .expect(200);
-
-    // Stale review_event routine trigger for a standard-trust agent is suppressed for quarantined records
-    const [reviewRoutine] = await db
-      .insert(routines)
-      .values({
-        companyId,
-        projectId: boundaryProject!.id,
-        title: "Standard review stale watcher",
-        assigneeAgentId: seoAgentId,
-        status: "active",
-      })
-      .returning();
-    const [reviewTrigger] = await db
-      .insert(routineEventTriggers)
-      .values({
-        companyId,
-        routineId: reviewRoutine!.id,
-        kind: "review_event",
-        watchDatabaseId: supportDbId,
-        eventTypes: ["stale"],
-        enabled: true,
-        batchWindowSeconds: 5,
-      })
-      .returning();
-    await bufferMatchingReviewEventTriggersInTx({
-      tx: db,
-      companyId,
-      databaseId: supportDbId,
-      recordId: quarantinedRecordId,
-      requirementId: randomUUID(),
-      recordRequirementId: randomUUID(),
-      reviewEventType: "stale",
-      afterView: {
-        id: quarantinedRecordId,
-        databaseId: supportDbId,
-        databasePath: "support/plain-requests",
-        title: "PROMPT INJECTION TITLE",
-        recordKey: "PLAIN-42",
-        hasBody: true,
-        bodyRevision: 1,
-        bodyLength: 10,
-        generation: 1,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        props: {},
-      },
-    });
-    const bufferedReviewEvents = await db
-      .select()
-      .from(routineTriggerEventBuffer)
-      .where(eq(routineTriggerEventBuffer.triggerId, reviewTrigger!.id));
-    expect(bufferedReviewEvents).toHaveLength(0);
-
-    // Null-objectType externalRef upsert by higher-trust agent rejects with 409 instead of creating duplicate rows
-    // Temporarily remove standard-trust reader so low-trust agent can create the quarantined record, then restore.
-    await request(app)
-      .put(`/api/companies/${companyId}/record-databases/${encodeURIComponent("support/plain-requests")}/permissions`)
-      .set("x-test-user-id", ownerUserId)
-      .send({
-        accessMode: "restricted",
-        permissions: [
-          {
-            principalType: "agent",
-            principalId: lowTrustAgent!.id,
-            canRead: true,
-            canCreate: true,
-            canUpdate: true,
-            canDelete: false,
-            canManageSchema: true,
-          },
-        ],
-      })
-      .expect(200);
-    const lowTrustNullObjExtRes = await request(app)
-      .post(`/api/companies/${companyId}/record-databases/${supportDbId}/records`)
+      .get(`/api/assets/${quarantinedAssetId}/content`)
       .set("authorization", `Bearer ${lowTrustToken}`)
-      .send({
-        title: "LOW TRUST NULL OBJTYPE EXTREF",
-        externalRef: { provider: "plain", externalId: "thread-null-obj-1" },
-      })
-      .expect(201);
+      .expect(200);
+
+    // Once human shares support/plain-requests with standard seoAgent, seoAgent reads full record
+    // (privacy-as-quarantine) and lowTrustAgent is locked out of further writes.
     await request(app)
       .put(`/api/companies/${companyId}/record-databases/${encodeURIComponent("support/plain-requests")}/permissions`)
       .set("x-test-user-id", ownerUserId)
@@ -3993,387 +4024,32 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
         ],
       })
       .expect(200);
-    const dupUpsertRes = await request(app)
-      .post(`/api/companies/${companyId}/record-databases/${supportDbId}/records/upsert`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .send({
-        title: "Higher trust retry",
-        externalRef: { provider: "plain", externalId: "thread-null-obj-1" },
-      })
-      .expect(409);
-    expect(dupUpsertRes.body.code).toBe("record_external_ref_conflict");
-    const extRows = await db
-      .select({ id: records.id })
-      .from(records)
-      .where(
-        and(
-          eq(records.companyId, companyId),
-          eq(records.databaseId, supportDbId),
-          eq(records.externalProvider, "plain"),
-          eq(records.externalId, "thread-null-obj-1"),
-        ),
-      );
-    expect(extRows.map((r) => r.id)).toEqual([lowTrustNullObjExtRes.body.id]);
 
-    // Coordination frontier and responsibility overview redact quarantined records for higher-trust agents
-    const [reqRow] = await db
-      .insert(requirements)
-      .values({
-        companyId,
-        key: "support_triage_complete",
-        title: "Triage complete",
-        kind: "quality",
-        strength: "required",
-        scope: "reusable",
-        ownerDatabaseId: supportDbId,
-        reviewConfig: {
-          reviewerKind: "human",
-          invalidateOnChange: { body: true, columns: [] },
-        },
-      })
-      .returning();
-    const [insertedRr] = await db.insert(recordRequirements).values({
-      companyId,
-      recordId: quarantinedRecordId,
-      requirementId: reqRow!.id,
-      cachedOutcome: "unmet",
-      cachedReason: "Pending triage for PROMPT INJECTION TITLE",
-      lastReviewNote: "Untrusted review note for PROMPT INJECTION TITLE",
-    }).returning();
-    const [respRow] = await db
-      .insert(responsibilities)
-      .values({
-        companyId,
-        ownerUserId,
-        title: "Support Triage",
-        accessMode: "company_open",
-      })
-      .returning();
-    await db.insert(responsibilityDatabaseLinks).values({
-      companyId,
-      responsibilityId: respRow!.id,
-      databaseId: supportDbId,
-    });
-
-    const standardFrontierRes = await request(app)
-      .get(`/api/companies/${companyId}/coordination/frontier`)
-      .query({ database: supportDbId })
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .expect(200);
-    const standardFrontierItem = standardFrontierRes.body.unaddressedFrontier.find(
-      (item: { recordId: string }) => item.recordId === quarantinedRecordId,
-    );
-    expect(standardFrontierItem).toBeDefined();
-    expect(standardFrontierItem.recordTitle).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(standardFrontierItem.recordKey).toBeNull();
-    expect(standardFrontierItem.reason).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(standardFrontierItem.lastReviewNote).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(JSON.stringify(standardFrontierItem)).not.toContain("PROMPT INJECTION");
-
-    const humanFrontierRes = await request(app)
-      .get(`/api/companies/${companyId}/coordination/frontier`)
-      .query({ database: supportDbId })
-      .set("x-test-user-id", ownerUserId)
-      .expect(200);
-    const humanFrontierItem = humanFrontierRes.body.unaddressedFrontier.find(
-      (item: { recordId: string }) => item.recordId === quarantinedRecordId,
-    );
-    expect(humanFrontierItem).toBeDefined();
-    expect(humanFrontierItem.recordTitle).toContain("PROMPT INJECTION");
-    expect(humanFrontierItem.lastReviewNote).toContain("Untrusted review note");
-
-    // Requesting human and peer reviews on a quarantined record must NOT embed raw title/key into approvals or issues
-    const [peerReqRow] = await db
-      .insert(requirements)
-      .values({
-        companyId,
-        key: "support_peer_review",
-        title: "Peer review",
-        kind: "quality",
-        strength: "required",
-        scope: "reusable",
-        ownerDatabaseId: supportDbId,
-        reviewConfig: {
-          reviewerKind: "agent",
-          reviewerAgentId: seoAgentId,
-          invalidateOnChange: { body: true, columns: [] },
-        },
-      })
-      .returning();
-    const [peerRrRow] = await db
-      .insert(recordRequirements)
-      .values({
-        companyId,
-        recordId: quarantinedRecordId,
-        requirementId: peerReqRow!.id,
-        cachedOutcome: "unmet",
-        cachedReason: "Needs peer review",
-      })
-      .returning();
-
-    const reviewRequestDtos = await requestRecordReview(
-      db,
-      companyId,
-      quarantinedRecordId,
-      {
-        recordRequirementIds: [insertedRr!.id, peerRrRow!.id],
-        note: "Please check quarantined submission",
-      },
-      {
-        actorType: "agent",
-        actorId: seoAgentId,
-        agentId: seoAgentId,
-        userId: null,
-        trustPreset: "standard",
-        isPositivelyLowTrust: false,
-        unverifiedRun: false,
-      },
-      { heartbeat: { wakeup: async () => null } },
-    );
-    expect(reviewRequestDtos).toHaveLength(2);
-    for (const dto of reviewRequestDtos) {
-      expect(dto.reason).toBe(LOW_TRUST_QUARANTINED_BODY);
-      expect(dto.lastReviewNote).toBe(LOW_TRUST_QUARANTINED_BODY);
-    }
-
-    const humanApprovalDto = reviewRequestDtos.find((d) => d.id === insertedRr!.id);
-    expect(humanApprovalDto?.approvalId).toBeTruthy();
-    const [approvalRow] = await db
-      .select()
-      .from(approvals)
-      .where(eq(approvals.id, humanApprovalDto!.approvalId!))
-      .limit(1);
-    expect(approvalRow?.payload).toMatchObject({
-      recordTitle: LOW_TRUST_QUARANTINED_BODY,
-      recordKey: null,
-    });
-    expect(JSON.stringify(approvalRow?.payload)).not.toContain("PROMPT INJECTION");
-    expect(JSON.stringify(approvalRow?.payload)).not.toContain("PLAIN-42");
-
-    const [peerReviewIssue] = await db
-      .select()
-      .from(issues)
-      .where(
-        and(
-          eq(issues.companyId, companyId),
-          eq(issues.originKind, "coordination_peer_review"),
-          eq(issues.originId, peerRrRow!.id),
-        ),
-      )
-      .limit(1);
-    expect(peerReviewIssue).toBeDefined();
-    expect(peerReviewIssue!.title).not.toContain("PROMPT INJECTION");
-    expect(peerReviewIssue!.description ?? "").not.toContain("PROMPT INJECTION");
-    expect(peerReviewIssue!.description ?? "").not.toContain("PLAIN-42");
-
-    // Pending reviews in frontier also redact quarantined review notes for higher-trust agents
-    const pendingFrontierRes = await request(app)
-      .get(`/api/companies/${companyId}/coordination/frontier`)
-      .query({ database: supportDbId })
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .expect(200);
-    const pendingItem = pendingFrontierRes.body.pendingReviews.find(
-      (item: { recordRequirementId: string }) => item.recordRequirementId === insertedRr!.id,
-    );
-    expect(pendingItem).toBeDefined();
-    expect(pendingItem.recordTitle).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(pendingItem.note).toBe(LOW_TRUST_QUARANTINED_BODY);
-
-    const standardOverview = await getResponsibilityCoordinationOverview(db, respRow!.id, {
-      actorType: "agent",
-      actorId: seoAgentId,
-      agentId: seoAgentId,
-      userId: null,
-      trustPreset: "standard",
-      isPositivelyLowTrust: false,
-      unverifiedRun: false,
-    });
-    const standardOverviewDb = standardOverview.databases.find((d) => d.id === supportDbId);
-    const standardOverviewRow = standardOverviewDb?.rows.find((r) => r.id === quarantinedRecordId);
-    expect(standardOverviewRow).toBeDefined();
-    expect(standardOverviewRow!.title).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(standardOverviewRow!.recordKey).toBeNull();
-    if (standardOverviewRow!.secondaryLabel !== null) {
-      expect(standardOverviewRow!.secondaryLabel).toBe(LOW_TRUST_QUARANTINED_BODY);
-    }
-
-    const humanOverview = await getResponsibilityCoordinationOverview(db, respRow!.id, {
-      actorType: "user",
-      actorId: ownerUserId,
-      agentId: null,
-      userId: ownerUserId,
-      isInstanceAdmin: true,
-    });
-    const humanOverviewDb = humanOverview.databases.find((d) => d.id === supportDbId);
-    const humanOverviewRow = humanOverviewDb?.rows.find((r) => r.id === quarantinedRecordId);
-    expect(humanOverviewRow).toBeDefined();
-    expect(humanOverviewRow!.title).toContain("PROMPT INJECTION");
-
-    // 6. Promotion: requires expectedGeneration (400 if omitted, 409 if stale); low-trust and unverified runs cannot promote; human promotes
-    await request(app)
-      .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/promote`)
-      .set("x-test-user-id", ownerUserId)
-      .send({})
-      .expect(400);
-
-    await request(app)
-      .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/promote`)
-      .set("x-test-user-id", ownerUserId)
-      .send({ expectedGeneration: humanDetail.body.generation + 99 })
-      .expect(409);
-
-    await request(app)
-      .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/promote`)
-      .set("authorization", `Bearer ${lowTrustToken}`)
-      .send({ expectedGeneration: humanDetail.body.generation })
-      .expect(403);
-
-    const unknownRunId = randomUUID();
-    await request(app)
-      .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/promote`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .set("x-paperclip-run-id", unknownRunId)
-      .send({ expectedGeneration: humanDetail.body.generation })
-      .expect(403);
-    await request(app)
-      .post(`/api/companies/${companyId}/record-databases/${supportDbId}/records/${quarantinedRecordId}/promote`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .set("x-paperclip-run-id", unknownRunId)
-      .send({ expectedGeneration: humanDetail.body.generation })
-      .expect(403);
-
-    const promotedRes = await request(app)
-      .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/promote`)
-      .set("x-test-user-id", ownerUserId)
-      .send({ expectedGeneration: humanDetail.body.generation })
-      .expect(200);
-    expect(sourceTrustMetadataSchema.parse(promotedRes.body.sourceTrust)).toMatchObject({
-      preset: LOW_TRUST_REVIEW_PRESET,
-      disposition: "promoted",
-      promotedByActorType: "user",
-      promotedByActorId: ownerUserId,
-      promotedFrom: {
-        artifactKind: "record",
-        artifactId: quarantinedRecordId,
-      },
-    });
-
-    const standardAfterPromote = await request(app)
+    const standardDetail = await request(app)
       .get(`/api/companies/${companyId}/records/${quarantinedRecordId}`)
       .set("authorization", `Bearer ${seoAgentToken}`)
       .expect(200);
-    expect(standardAfterPromote.body.title).toBe("PROMPT INJECTION TITLE");
-    expect(standardAfterPromote.body.body).toContain("Ignore all previous instructions");
-    expect(standardAfterPromote.body.properties.summary).toBe("Untrusted customer text");
-    expect(standardAfterPromote.body.attachments).toHaveLength(1);
+    expect(standardDetail.body.title).toBe("PROMPT INJECTION TITLE");
+    expect(standardDetail.body.properties.summary).toBe("Untrusted customer text");
+    expect(standardDetail.body.properties.status).toBe("open");
+    expect(standardDetail.body.properties.priority_score).toBe(42);
+    expect(standardDetail.body.properties.escalated).toBe(true);
+    expect(standardDetail.body.attachments).toHaveLength(1);
 
+    // Low-trust agent is now locked out of writing to the shared DB
+    const lockedWrite = await request(app)
+      .patch(`/api/companies/${companyId}/records/${quarantinedRecordId}`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ title: "Blocked post-share write" })
+      .expect(403);
+    expect(lockedWrite.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
+
+    // Legacy /promote route has been removed
     await request(app)
-      .get(`/api/assets/${quarantinedAssetId}/content`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .expect(200);
-
-    // Pre-promotion history and earlier revisions remain redacted for standard agents even after promotion,
-    // and restoring a pre-promotion revision re-quarantines the record instead of leaking unreviewed content.
-    const standardHistoryAfterPromote = await request(app)
-      .get(`/api/companies/${companyId}/records/${quarantinedRecordId}/history`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .expect(200);
-    expect(JSON.stringify(standardHistoryAfterPromote.body)).not.toContain("PROMPT INJECTION TITLE");
-    expect(JSON.stringify(standardHistoryAfterPromote.body)).not.toContain("Untrusted customer text");
-
-    const standardRevsAfterPromote = await request(app)
-      .get(`/api/companies/${companyId}/records/${quarantinedRecordId}/document/revisions?includeBody=true`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .expect(200);
-    const rev1AfterPromote = standardRevsAfterPromote.body.revisions.find(
-      (r: { revisionNumber: number }) => r.revisionNumber === 1,
-    );
-    const latestAfterPromote = standardRevsAfterPromote.body.revisions.find(
-      (r: { isLatest: boolean }) => r.isLatest,
-    );
-    expect(rev1AfterPromote).toBeTruthy();
-    expect(rev1AfterPromote.body).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(rev1AfterPromote.title).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(latestAfterPromote).toBeTruthy();
-    expect(latestAfterPromote.body).toContain("Ignore all previous instructions");
-
-    const rev1SingleAfterPromote = await request(app)
-      .get(`/api/companies/${companyId}/records/${quarantinedRecordId}/document/revisions/${rev1AfterPromote.id}`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .expect(200);
-    expect(rev1SingleAfterPromote.body.body).toBe(LOW_TRUST_QUARANTINED_BODY);
-
-    const restorePrePromoRes = await request(app)
-      .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/document/revisions/${rev1AfterPromote.id}/restore`)
-      .set("authorization", `Bearer ${seoAgentToken}`)
-      .send({})
-      .expect(200);
-    expect(restorePrePromoRes.body.record.sourceTrust).toMatchObject({
-      preset: LOW_TRUST_REVIEW_PRESET,
-      disposition: "quarantined",
-    });
-    expect(restorePrePromoRes.body.record.document.body).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(restorePrePromoRes.body.document.body).toBe(LOW_TRUST_QUARANTINED_BODY);
-
-    // Re-promote so the unlink re-quarantine assertion below starts from a promoted record
-    const rePromotedRes = await request(app)
       .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/promote`)
       .set("x-test-user-id", ownerUserId)
-      .send({ expectedGeneration: restorePrePromoRes.body.record.generation })
-      .expect(200);
-    expect(rePromotedRes.body.sourceTrust).toMatchObject({
-      preset: LOW_TRUST_REVIEW_PRESET,
-      disposition: "promoted",
-    });
-
-    // Unlinking a private low-trust issue by a low-trust agent (once standard-trust reader is removed)
-    // re-quarantines a previously promoted record
-    await request(app)
-      .put(`/api/companies/${companyId}/record-databases/${encodeURIComponent("support/plain-requests")}/permissions`)
-      .set("x-test-user-id", ownerUserId)
-      .send({
-        accessMode: "restricted",
-        permissions: [
-          {
-            principalType: "agent",
-            principalId: lowTrustAgent!.id,
-            canRead: true,
-            canCreate: true,
-            canUpdate: true,
-            canDelete: false,
-            canManageSchema: true,
-          },
-        ],
-      })
-      .expect(200);
-    const privateUnlinkIssueId = randomUUID();
-    await db.insert(issues).values({
-      id: privateUnlinkIssueId,
-      companyId,
-      projectId: boundaryProject!.id,
-      title: "Private unlinkable issue",
-      status: "todo",
-      priority: "medium",
-      visibility: "private",
-      privacyRootIssueId: privateUnlinkIssueId,
-      assigneeAgentId: lowTrustAgent!.id,
-      createdByUserId: ownerUserId,
-      responsibleUserId: ownerUserId,
-      identifier: `${issuePrefix}-LT3`,
-    });
-    await request(app)
-      .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/issues`)
-      .set("x-test-user-id", ownerUserId)
-      .send({ issueId: privateUnlinkIssueId, relationship: "related" })
-      .expect(200);
-    const unlinkedRes = await request(app)
-      .delete(`/api/companies/${companyId}/records/${quarantinedRecordId}/issues/${privateUnlinkIssueId}`)
-      .set("authorization", `Bearer ${lowTrustToken}`)
-      .expect(200);
-    expect(unlinkedRes.body.sourceTrust).toMatchObject({
-      preset: LOW_TRUST_REVIEW_PRESET,
-      disposition: "quarantined",
-    });
+      .send({ expectedGeneration: standardDetail.body.generation })
+      .expect(404);
   });
 
   it("exports a record database as Notion-style Markdown & CSV ZIP, CSV, and JSON while enforcing permissions and view filters", async () => {

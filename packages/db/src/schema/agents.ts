@@ -42,6 +42,8 @@ export const agents = pgTable(
     runtimeConfig: jsonb("runtime_config").$type<Record<string, unknown>>().notNull().default({}),
     defaultEnvironmentId: uuid("default_environment_id").references(() => environments.id, { onDelete: "set null" }),
     ownerTeamId: uuid("owner_team_id").references(() => teams.id, { onDelete: "set null" }),
+    visibility: text("visibility").notNull().default("open"),
+    privacyOwnerUserId: text("privacy_owner_user_id"),
     budgetMonthlyCents: integer("budget_monthly_cents").notNull().default(0),
     spendMonthUtc: text("spend_month_utc"),
     spentMonthlyCents: numeric("spent_monthly_cents", { precision: 24, scale: 7, mode: "number" }).notNull().default(0),

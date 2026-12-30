@@ -80,14 +80,15 @@ export function telegramLifecycleEventFromPayload(
     (typeof chatId !== "string" && typeof chatId !== "number") ||
     typeof messageId !== "number" ||
     !Number.isSafeInteger(messageId) ||
-    messageId < 0 ||
+    messageId <= 0 ||
     typeof editDate !== "number" ||
     !Number.isSafeInteger(editDate) ||
     editDate <= 0
   )
     return null;
-  const topicId = message.message_thread_id;
-  if (topicId !== undefined && typeof topicId !== "number") return null;
+  const rawTopicId = message.message_thread_id;
+  if (rawTopicId !== undefined && typeof rawTopicId !== "number") return null;
+  const topicId = rawTopicId === 1 ? undefined : rawTopicId;
   const rich = normalizeTelegramRichMessage(message);
   const body =
     rich?.text ??
@@ -223,6 +224,16 @@ export function telegramMessageSentAt(raw: unknown): Date | null {
   return Number.isFinite(sentAt.getTime()) ? sentAt : null;
 }
 
+export function telegramMessageMatchesThread(
+  threadId: string,
+  providerMessageId: string,
+): boolean {
+  const threadMatch = /^telegram:(-?\d+)(?::\d+)?$/.exec(threadId);
+  const messageMatch = /^(-?\d+):\d+$/.exec(providerMessageId);
+  if (!threadMatch || !messageMatch) return true;
+  return threadMatch[1] === messageMatch[1];
+}
+
 export function telegramMarkdownAttachment(text: string): Attachment {
     const data = Buffer.from(text, "utf8");
     return {
@@ -234,9 +245,49 @@ export function telegramMarkdownAttachment(text: string): Attachment {
     };
   }
 
+const TELEGRAM_SERVICE_MESSAGE_FIELDS = [
+  "pinned_message",
+  "message_auto_delete_timer_changed",
+  "chat_background_set",
+  "forum_topic_created",
+  "forum_topic_edited",
+  "forum_topic_closed",
+  "forum_topic_reopened",
+  "general_forum_topic_hidden",
+  "general_forum_topic_unhidden",
+  "video_chat_started",
+  "video_chat_ended",
+  "video_chat_scheduled",
+  "video_chat_participants_invited",
+  "new_chat_members",
+  "left_chat_member",
+  "new_chat_title",
+  "new_chat_photo",
+  "delete_chat_photo",
+  "group_chat_created",
+  "supergroup_chat_created",
+  "channel_chat_created",
+] as const;
+
+export function isTelegramServiceMessageRaw(raw: unknown): boolean {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const record = raw as Record<string, unknown>;
+  if (
+    typeof record.text === "string" && record.text.trim().length > 0 ||
+    typeof record.caption === "string" && record.caption.trim().length > 0
+  ) {
+    return false;
+  }
+  return TELEGRAM_SERVICE_MESSAGE_FIELDS.some(
+    (field) => record[field] !== undefined,
+  );
+}
+
 export function telegramIgnoresInboundMessage(message: { id: string; raw: unknown }): boolean {
   return telegramZeroMessageId(message.id) ||
     (message.raw !== null && typeof message.raw === "object" &&
       (message.raw as { message_id?: unknown }).message_id === 0) ||
-    isTelegramEditedMessageRaw(message.raw) || isTelegramMigrationRaw(message.raw);
+    isTelegramEditedMessageRaw(message.raw) ||
+    isTelegramMigrationRaw(message.raw) ||
+    isTelegramServiceMessageRaw(message.raw);
 }
