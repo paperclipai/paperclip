@@ -811,7 +811,7 @@ describe("service shutdown failure isolation", () => {
 });
 
 describe("settleStartedShutdownStop", () => {
-  it("logs a rejected pre-drain stop and lets database teardown run once", async () => {
+  it("settles a rejected pre-drain stop without duplicate error logs and runs teardown once", async () => {
     const log = stubLogger();
     const stopError = new Error("workspace recovery stop failed");
     const workspaceRecoveryStop = Promise.reject(stopError);
@@ -821,21 +821,57 @@ describe("settleStartedShutdownStop", () => {
     const bounded = await preDrain.run("workspace_recovery_stop", () => workspaceRecoveryStop);
     expect(bounded).toMatchObject({ outcome: "failed", error: stopError });
 
-    log.error.mockClear();
     await settleStartedShutdownStop({
       step: "workspace_recovery_stop",
       signal: "SIGTERM",
       stop: workspaceRecoveryStop,
       log,
+      priorResult: bounded,
     });
     await closeDatabase();
 
     expect(log.error).toHaveBeenCalledTimes(1);
     expect(log.error).toHaveBeenCalledWith(
-      { signal: "SIGTERM", step: "workspace_recovery_stop", err: stopError },
-      "shutdown stop failed; continuing shutdown",
+      expect.objectContaining({ signal: "SIGTERM", step: "workspace_recovery_stop", err: stopError }),
+      "shutdown step failed; continuing shutdown",
     );
     expect(closeDatabase).toHaveBeenCalledOnce();
+  });
+
+  it("logs once when a stop rejects after outliving its pre-drain budget", async () => {
+    vi.useFakeTimers();
+    try {
+      const log = stubLogger();
+      const gate = deferred();
+      const stopError = new Error("late workspace recovery stop failure");
+      const closeDatabase = vi.fn(async () => undefined);
+      const preDrain = createPreDrainShutdownBudget({ signal: "SIGTERM", budgetMs: 100, log });
+
+      const bounded = preDrain.run("workspace_recovery_stop", () => gate.promise);
+      await vi.advanceTimersByTimeAsync(100);
+      const priorResult = await bounded;
+      expect(priorResult).toMatchObject({ outcome: "timed_out" });
+
+      const settling = settleStartedShutdownStop({
+        step: "workspace_recovery_stop",
+        signal: "SIGTERM",
+        stop: gate.promise,
+        log,
+        priorResult,
+      }).then(() => closeDatabase());
+
+      gate.reject(stopError);
+      await settling;
+
+      expect(log.error).toHaveBeenCalledTimes(1);
+      expect(log.error).toHaveBeenCalledWith(
+        { signal: "SIGTERM", step: "workspace_recovery_stop", err: stopError },
+        "shutdown stop failed; continuing shutdown",
+      );
+      expect(closeDatabase).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("logs nothing when the started stop resolves", async () => {
@@ -861,13 +897,15 @@ describe("settleStartedShutdownStop", () => {
 
       const pendingBudget = preDrain.run("workspace_recovery_stop", () => gate.promise);
       await vi.advanceTimersByTimeAsync(100);
-      await expect(pendingBudget).resolves.toMatchObject({ outcome: "timed_out" });
+      const priorResult = await pendingBudget;
+      expect(priorResult).toMatchObject({ outcome: "timed_out" });
 
       const settling = settleStartedShutdownStop({
         step: "workspace_recovery_stop",
         signal: "SIGTERM",
         stop: gate.promise,
         log,
+        priorResult,
       }).then(() => closeDatabase());
 
       await Promise.resolve();

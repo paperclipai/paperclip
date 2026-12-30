@@ -2472,8 +2472,10 @@ async function startServerWithDatabaseTeardown(
     await preDrain.run("skill_version_retention_dispose", async () => {
     });
     const workspaceRecoveryStop = workspaceRecoveryWork.stop();
-    await afterStalledShutdownStep(await preDrain.run("workspace_recovery_stop", () => workspaceRecoveryStop),
-      () => abortStuckMultipartUploads(signal));
+    const workspaceRecoveryStopResult = await afterStalledShutdownStep(
+      await preDrain.run("workspace_recovery_stop", () => workspaceRecoveryStop),
+      () => abortStuckMultipartUploads(signal),
+    );
     unregisterTerminalWorkspaceProbe?.();
     unsubscribeNativeWorkspaceSyncRetention?.();
 
@@ -2541,6 +2543,7 @@ async function startServerWithDatabaseTeardown(
       signal,
       stop: workspaceRecoveryStop,
       log: logger,
+      priorResult: workspaceRecoveryStopResult,
     });
 
     const releaseSettledNativeProcesses = releaseSettledNativeProcessesForShutdown;
