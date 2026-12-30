@@ -89,3 +89,43 @@ describe("workspace compaction config parsing", () => {
     expect(loadConfig().workspaceCompactionDelayHours).toBe(1);
   });
 });
+
+// The terminal-workspace reaper's git status scan reads
+// PAPERCLIP_WORKSPACE_REAPER_GIT_SCAN_TIMEOUT_MS. The default is 60 s so a
+// large closed worktree can be proven clean; interactive scans keep the
+// process-wide 8 s default. Values clamp to the scheduler's 100-120000 ms
+// range, and empty, negative, or non-numeric values fall back to the default.
+describe("workspace reaper git scan timeout config parsing", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("uses the 60 second default when the variable is not set", () => {
+    vi.stubEnv("PAPERCLIP_WORKSPACE_REAPER_GIT_SCAN_TIMEOUT_MS", undefined);
+    expect(loadConfig().workspaceReaperGitScanTimeoutMs).toBe(60_000);
+  });
+
+  it("reads a positive whole millisecond value", () => {
+    vi.stubEnv("PAPERCLIP_WORKSPACE_REAPER_GIT_SCAN_TIMEOUT_MS", "90000");
+    expect(loadConfig().workspaceReaperGitScanTimeoutMs).toBe(90_000);
+  });
+
+  it("trims surrounding whitespace before it reads the number", () => {
+    vi.stubEnv("PAPERCLIP_WORKSPACE_REAPER_GIT_SCAN_TIMEOUT_MS", "  45000  ");
+    expect(loadConfig().workspaceReaperGitScanTimeoutMs).toBe(45_000);
+  });
+
+  it("clamps values below 100 ms and above 120000 ms to the scheduler range", () => {
+    vi.stubEnv("PAPERCLIP_WORKSPACE_REAPER_GIT_SCAN_TIMEOUT_MS", "50");
+    expect(loadConfig().workspaceReaperGitScanTimeoutMs).toBe(100);
+    vi.stubEnv("PAPERCLIP_WORKSPACE_REAPER_GIT_SCAN_TIMEOUT_MS", "500000");
+    expect(loadConfig().workspaceReaperGitScanTimeoutMs).toBe(120_000);
+  });
+
+  it("uses the 60 second default for empty, negative, or non-numeric values", () => {
+    for (const value of ["", "   ", "-10", "soon"]) {
+      vi.stubEnv("PAPERCLIP_WORKSPACE_REAPER_GIT_SCAN_TIMEOUT_MS", value);
+      expect(loadConfig().workspaceReaperGitScanTimeoutMs).toBe(60_000);
+    }
+  });
+});

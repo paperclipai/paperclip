@@ -91,6 +91,7 @@ export interface Config extends StorageConfig {
   nestedCloneMigrationEnabled: boolean;
   nestedCloneMigrationDryRun: boolean;
   workspaceReaperCooldownDays: number;
+  workspaceReaperGitScanTimeoutMs: number;
   workspaceCompactionDelayHours: number | null;
   nativeHarnessBackupExpirationEnabled: boolean;
   nativeHarnessBackupExpirationDryRun: boolean;
@@ -312,6 +313,21 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
       && workspaceReaperCooldownDaysRaw >= 0
       ? workspaceReaperCooldownDaysRaw
       : 1;
+  // The terminal-workspace reaper's git status scan runs in the background, so
+  // it may wait longer than an interactive read for a large worktree. This
+  // setting changes only the reaper's scan deadline; the process-wide
+  // PAPERCLIP_WORKSPACE_GIT_SCAN_TIMEOUT_MS (default 8 s) still applies to
+  // interactive reads. Values clamp to the scheduler's 100-120000 ms range;
+  // empty, negative, or non-numeric values fall back to the default of 60 s.
+  const workspaceReaperGitScanTimeoutMsEnv =
+    process.env.PAPERCLIP_WORKSPACE_REAPER_GIT_SCAN_TIMEOUT_MS?.trim();
+  const workspaceReaperGitScanTimeoutMsRaw = Number(workspaceReaperGitScanTimeoutMsEnv);
+  const workspaceReaperGitScanTimeoutMs =
+    workspaceReaperGitScanTimeoutMsEnv
+      && Number.isFinite(workspaceReaperGitScanTimeoutMsRaw)
+      && workspaceReaperGitScanTimeoutMsRaw > 0
+      ? Math.min(120_000, Math.max(100, Math.floor(workspaceReaperGitScanTimeoutMsRaw)))
+      : 60_000;
   // The terminal-workspace reaper removes regenerable files (installed
   // dependencies, build output, tool caches) from a terminal workspace this
   // many hours after its issue tree becomes terminal. The worktree and every
@@ -395,6 +411,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     nestedCloneMigrationEnabled: process.env.PAPERCLIP_NESTED_CLONE_MIGRATION_ENABLED === "true",
     nestedCloneMigrationDryRun: process.env.PAPERCLIP_NESTED_CLONE_MIGRATION_DRY_RUN === "true",
     workspaceReaperCooldownDays,
+    workspaceReaperGitScanTimeoutMs,
     workspaceCompactionDelayHours,
     nativeHarnessBackupExpirationEnabled: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED !== "false",
     nativeHarnessBackupExpirationDryRun: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DRY_RUN === "true",

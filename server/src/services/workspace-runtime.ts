@@ -4473,6 +4473,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
   teardownCommand?: string | null;
   recorder?: WorkspaceOperationRecorder | null;
   assertSafeToCleanup?: (() => Promise<void>) | null;
+  signal?: AbortSignal;
   beforeBranchDelete?: (() => Promise<void>) | null;
   expectedBranchHeadSha?: string | null;
   runCleanupCommands?: boolean;
@@ -4618,6 +4619,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
             failureLabel: `git worktree remove ${workspacePath}`,
           });
         } catch (err) {
+          input.signal?.throwIfAborted();
           warnings.push(err instanceof Error ? err.message : String(err));
         }
       }

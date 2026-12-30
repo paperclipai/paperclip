@@ -614,6 +614,132 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     }
   });
 
+  it("gives the reaper's close-readiness git status scan a longer deadline than an interactive read", async () => {
+    const seed = await seedTerminalWorkspace({ mergedPr: true });
+    const scan = vi.spyOn(workspaceGitOperationScheduler, "run");
+    try {
+      await svc.getCloseReadiness(seed.executionWorkspaceId);
+      const interactive = scan.mock.calls
+        .map(([input]) => input)
+        .filter((input) => input.operation === "execution_workspaces.close_readiness_status");
+      expect(interactive.length).toBeGreaterThan(0);
+      expect(interactive.every((input) => input.timeoutMs === undefined)).toBe(true);
+
+      scan.mockClear();
+      expect(await svc.sweepTerminalWorkspaces()).toMatchObject({ archived: 1 });
+      const reaper = scan.mock.calls
+        .map(([input]) => input)
+        .filter((input) => input.operation === "execution_workspaces.close_readiness_status");
+      expect(reaper.length).toBeGreaterThan(0);
+      expect(reaper.every((input) => input.timeoutMs === 60_000)).toBe(true);
+    } finally {
+      scan.mockRestore();
+    }
+  }, 20_000);
+
+  it("honors a configured reaper git scan deadline", async () => {
+    const seed = await seedTerminalWorkspace({ mergedPr: true });
+    const service = executionWorkspaceService(db, {
+      resolvePullRequestDetails: async (companyId, reference) =>
+        pullRequestDetailsByKey.get(`${companyId}:${reference.number}`)
+        ?? { state: "unknown" as const, headRef: null, headSha: null },
+      workspaceReaperCooldownDays: 0,
+      workspaceReaperGitScanTimeoutMs: 90_000,
+    });
+    const scan = vi.spyOn(workspaceGitOperationScheduler, "run");
+    try {
+      expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 1 });
+      const reaper = scan.mock.calls
+        .map(([input]) => input)
+        .filter((input) => input.operation === "execution_workspaces.close_readiness_status");
+      expect(reaper.length).toBeGreaterThan(0);
+      expect(reaper.every((input) => input.timeoutMs === 90_000)).toBe(true);
+    } finally {
+      scan.mockRestore();
+    }
+  }, 20_000);
+
+  it("passes the sweep abort signal to the reaper's git status scan", async () => {
+    await seedTerminalWorkspace({ mergedPr: true });
+    const controller = new AbortController();
+    const scan = vi.spyOn(workspaceGitOperationScheduler, "run");
+    try {
+      expect(await svc.sweepTerminalWorkspaces(50, controller.signal)).toMatchObject({ archived: 1 });
+      const reaper = scan.mock.calls
+        .map(([input]) => input)
+        .filter((input) => input.operation === "execution_workspaces.close_readiness_status");
+      expect(reaper.length).toBeGreaterThan(0);
+      expect(reaper.every((input) => input.signal === controller.signal)).toBe(true);
+    } finally {
+      scan.mockRestore();
+    }
+  }, 20_000);
+
+  it("stops a sweep before cleanup when the scan aborts the sweep signal", async () => {
+    const seed = await seedTerminalWorkspace({ mergedPr: true });
+    const controller = new AbortController();
+    let seenSignal: AbortSignal | undefined;
+    const service = executionWorkspaceService(db, {
+      resolvePullRequestDetails: async (companyId, reference) =>
+        pullRequestDetailsByKey.get(`${companyId}:${reference.number}`)
+        ?? { state: "unknown" as const, headRef: null, headSha: null },
+      workspaceReaperCooldownDays: 0,
+      inspectGitCloseReadiness: async (workspace, _timeoutMs, signal) => {
+        seenSignal = signal;
+        controller.abort();
+        return {
+          statusInspectionSucceeded: true,
+          warnings: [],
+          git: {
+            headSha: seed.headSha,
+            repoRoot: seed.repoRoot,
+            workspacePath: seed.worktreePath,
+            branchName: workspace.branchName,
+            baseRef: workspace.baseRef,
+            hasDirtyTrackedFiles: false,
+            hasUntrackedFiles: false,
+            dirtyEntryCount: 0,
+            untrackedEntryCount: 0,
+            aheadCount: 1,
+            behindCount: 0,
+            isMergedIntoBase: false,
+            createdByRuntime: false,
+          },
+        };
+      },
+    });
+    await expect(service.sweepTerminalWorkspaces(50, controller.signal)).rejects.toThrow();
+    expect(seenSignal).toBe(controller.signal);
+    const [row] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, seed.executionWorkspaceId));
+    expect(row?.status).toBe("active");
+    expect(row?.closedAt).toBeNull();
+  }, 20_000);
+
+  it("records cleanup_failed when the sweep aborts after the archive write", async () => {
+    // Shutdown cancels a reaper pass after the archive write and before the
+    // cleanup finishes. The row must not stay archived with its worktree on
+    // disk: the sweep records the pending cleanup before the abort propagates.
+    const seed = await seedTerminalWorkspace({ mergedPr: true });
+    const controller = new AbortController();
+    const service = executionWorkspaceService(db, {
+      resolvePullRequestDetails: async (companyId, reference) =>
+        pullRequestDetailsByKey.get(`${companyId}:${reference.number}`)
+        ?? { state: "unknown" as const, headRef: null, headSha: null },
+      workspaceReaperCooldownDays: 0,
+      beforeTerminalWorkspaceCleanup: async () => {
+        controller.abort();
+      },
+    });
+    await expect(service.sweepTerminalWorkspaces(50, controller.signal)).rejects.toThrow();
+    const [row] = await db
+      .select({ status: executionWorkspaces.status, cleanupReason: executionWorkspaces.cleanupReason })
+      .from(executionWorkspaces)
+      .where(eq(executionWorkspaces.id, seed.executionWorkspaceId));
+    expect(row?.status).toBe("cleanup_failed");
+    expect(row?.cleanupReason).toContain("issue_terminal");
+    await expect(fs.access(seed.worktreePath)).resolves.toBeUndefined();
+  }, 20_000);
+
   it("backs off unchanged terminal candidates while unrelated commits wake the worker", async () => {
     await seedTerminalWorkspace();
     let clock = Date.now();
