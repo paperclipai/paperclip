@@ -6,7 +6,10 @@ import {
 import type { AppDefinition, ConnectionMethodDef } from "./types/app-definition.js";
 import type { InstanceExperimentalSettings } from "./types/instance.js";
 
-export type ExperimentalChatFeatureKey = "enableChatConnectors" | "enableMicrosoftTeamsBot";
+export type ExperimentalChatFeatureKey =
+  | "enableChatConnectors"
+  | "enableMicrosoftTeamsBot"
+  | "enableTelegramBot";
 
 const ALWAYS_ENABLED_CHAT_PROVIDERS = new Set([
   "agentmail",
@@ -18,6 +21,7 @@ const ALWAYS_ENABLED_CHAT_PROVIDERS = new Set([
 const DEDICATED_CHAT_PROVIDER_FEATURES: Readonly<Record<string, ExperimentalChatFeatureKey>> = {
   "microsoft-teams": "enableMicrosoftTeamsBot",
   "microsoft-teams-bot": "enableMicrosoftTeamsBot",
+  telegram: "enableTelegramBot",
 };
 
 export function chatProviderExperimentalFeatureKey(
@@ -33,7 +37,14 @@ export function isChatProviderEnabled(
   settings: Partial<InstanceExperimentalSettings> | null | undefined,
 ): boolean {
   const featureKey = chatProviderExperimentalFeatureKey(providerOrSlug);
-  return featureKey === null || settings?.[featureKey] === true;
+  if (featureKey === null) return true;
+  if (featureKey === "enableTelegramBot") {
+    return (
+      settings?.enableTelegramBot === true ||
+      (settings?.enableTelegramBot === undefined && settings?.enableChatConnectors === true)
+    );
+  }
+  return settings?.[featureKey] === true;
 }
 
 export function isConnectorFeatureEnabled(

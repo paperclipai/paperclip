@@ -5,9 +5,10 @@ export interface IdleIncomingWakeCapability {
   version: 1;
   ownerId: string;
   generation: string;
-  routes: ("tenant-api-http-v2" | "github-broker-events-v1" | "slack-broker-events-v1" | "mcp-oauth-http-v1" | "photon-broker-events-v1")[];
+  routes: ("tenant-api-http-v2" | "github-broker-events-v1" | "slack-broker-events-v1" | "mcp-oauth-http-v1" | "photon-broker-events-v1" | "telegram-webhook-http-v1")[];
   apiKeyProof?: { version: 1; challenge: string };
   mcpOAuthProof?: { version: 1; challenge: string };
+  telegramWebhookProof?: { version: 1; challenge: string };
   githubBroker?: { instanceId: string; bindingsFingerprint: string };
   slackBroker?: SlackConfiguredCoverage;
   photonBroker?: PhotonConfiguredCoverage;
@@ -48,6 +49,7 @@ export function parseIdleCapabilities(value: unknown): IdleCapabilities {
         "photonBroker",
         "apiKeyProof",
         "mcpOAuthProof",
+        "telegramWebhookProof",
       ]) ||
       v.version !== 1 ||
       typeof v.ownerId !== "string" ||
@@ -57,9 +59,9 @@ export function parseIdleCapabilities(value: unknown): IdleCapabilities {
       !digest(v.generation) ||
       !Array.isArray(v.routes) ||
       v.routes.length < 1 ||
-      v.routes.length > 5 ||
+      v.routes.length > 6 ||
       v.routes.some(
-        (r) => !["photon-broker-events-v1", "tenant-api-http-v2", "github-broker-events-v1", "slack-broker-events-v1", "mcp-oauth-http-v1"].includes(r),
+        (r) => !["photon-broker-events-v1", "tenant-api-http-v2", "github-broker-events-v1", "slack-broker-events-v1", "mcp-oauth-http-v1", "telegram-webhook-http-v1"].includes(r),
       ) ||
       new Set(v.routes).size !== v.routes.length ||
       [...v.routes].sort().join() !== v.routes.join()
@@ -75,6 +77,11 @@ export function parseIdleCapabilities(value: unknown): IdleCapabilities {
       if (!object(proof) || Object.keys(proof).length !== 2 || !exact(proof, ["version", "challenge"])
         || proof.version !== 1 || !digest(proof.challenge)) throw new Error("Invalid MCP OAuth wake challenge");
     } else if (v.mcpOAuthProof !== undefined) throw new Error("Unexpected MCP OAuth wake challenge");
+    if (v.routes.includes("telegram-webhook-http-v1")) {
+      const proof = v.telegramWebhookProof;
+      if (!object(proof) || Object.keys(proof).length !== 2 || !exact(proof, ["version", "challenge"])
+        || proof.version !== 1 || !digest(proof.challenge)) throw new Error("Invalid Telegram webhook wake challenge");
+    } else if (v.telegramWebhookProof !== undefined) throw new Error("Unexpected Telegram webhook wake challenge");
     if (v.routes.includes("photon-broker-events-v1")) {
       const coverage = parsePhotonConfiguredCoverage(v.photonBroker);
       if (coverage.generation !== v.generation) throw new Error("Photon capability generation changed");
@@ -107,6 +114,7 @@ export function parseIdleCapabilities(value: unknown): IdleCapabilities {
     if (parsed.incomingWake.slackBroker) parsed.incomingWake.slackBroker = parseSlackConfiguredCoverage(parsed.incomingWake.slackBroker);
     if (parsed.incomingWake.apiKeyProof) Object.freeze(parsed.incomingWake.apiKeyProof);
     if (parsed.incomingWake.mcpOAuthProof) Object.freeze(parsed.incomingWake.mcpOAuthProof);
+    if (parsed.incomingWake.telegramWebhookProof) Object.freeze(parsed.incomingWake.telegramWebhookProof);
     if (parsed.incomingWake.githubBroker)
       Object.freeze(parsed.incomingWake.githubBroker);
     Object.freeze(parsed.incomingWake);

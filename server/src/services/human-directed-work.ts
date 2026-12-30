@@ -1,5 +1,5 @@
-import { and, eq, sql } from "drizzle-orm";
-import { agentWakeupRequests, issues } from "@paperclipai/db";
+import { and, eq, sql, type SQL } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRuns, issues } from "@paperclipai/db";
 import type { Db } from "@paperclipai/db";
 import { textAsUuid } from "../database-id-filter.js";
 import type { TrustPresetResolution } from "./trust-preset-resolver.js";
@@ -17,12 +17,25 @@ export async function withHumanDirectedWork(
   if (resolution.kind !== "low_trust_review" ||
       resolution.boundary.companyId !== input.companyId) return resolution;
 
+  const [issue] = await db.execute<{ id: string }>(humanDirectedIssueQuery(input));
+  return issue ? { ...resolution, humanDirectedIssueId: issue.id } : resolution;
+}
+
+/** Correlate the same check with each live run in a batched read. */
+export function humanDirectedRunIssueSql() {
+  const query = humanDirectedIssueQuery({
+    runId: sql`${heartbeatRuns.id}`, companyId: sql`${heartbeatRuns.companyId}`, agentId: sql`${heartbeatRuns.agentId}`,
+  });
+  return sql<string | null>`case when ${heartbeatRuns.status} = 'running' then (${query}) end`;
+}
+
+function humanDirectedIssueQuery(input: { companyId: string | SQL; agentId: string | SQL; runId: string | SQL }) {
   // One snapshot binds the live run, current assignee, and authenticated wake.
   // Reassignment cancels the old request records in the assignment transaction.
   // Neither those records nor cancelled executions can lend authority to retries.
   // UNION deduplicates rows so a malformed retry cycle terminates without a cap.
   const runIssueId = textAsUuid(sql`coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId')`);
-  const [issue] = await db.execute<{ id: string }>(sql`
+  return sql`
     WITH RECURSIVE current_task AS (
       SELECT i.id, i.conversation_agent_id, i.conversation_user_id, r.id AS run_id
       FROM heartbeat_runs r
@@ -72,8 +85,7 @@ export async function withHumanDirectedWork(
           -- inbound receipts are not authenticated board instructions.
           AND (w.idempotency_key IS NULL OR w.idempotency_key NOT LIKE 'chat-inbound:%')
       )
-  `);
-  return issue ? { ...resolution, humanDirectedIssueId: issue.id } : resolution;
+  `;
 }
 
 /** Preserve a board assignment made before a task is runnable, without starting it.

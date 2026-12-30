@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Inbox, Boxes, CircleCheck, Compass, Database, Folder, History, LayoutDashboard, MessageCircle, MoreHorizontal, Network, Plus, Repeat, Search, Settings, SquarePen, Unplug, type LucideIcon } from "lucide-react";
 import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
@@ -13,9 +13,13 @@ import { useRecentTaskOpenWarmup } from "@/hooks/useRecentTaskOpenWarmup";
 import { projectPinKey, usePinnedNavigation } from "@/hooks/usePinnedNavigation";
 import { useDialogActions } from "@/context/DialogContext";
 import { useSidebar } from "@/context/SidebarContext";
+import { useCoarsePointer } from "@/hooks/useCoarsePointer";
 import {
   buildCoordinatorRecents,
-  recordProjectRecentVisit,
+  getCoordinatorProjectVisitsScope,
+  persistCoordinatorProjectVisit,
+  readCoordinatorProjectVisits,
+  subscribeCoordinatorProjectVisits,
   type CoordinatorProjectVisits,
 } from "@/lib/coordinator-recents";
 import type { RecentTaskEntry } from "@/lib/recent-tasks";
@@ -50,6 +54,7 @@ const NO_AGENTS: readonly Agent[] = [];
 const NO_CHATS: readonly Issue[] = [];
 const NO_PROJECTS: readonly Project[] = [];
 const NO_RECENT_TASKS: never[] = [];
+const EMPTY_PROJECT_VISITS: CoordinatorProjectVisits = { scope: "", entries: {} };
 const TASK_PIN_ID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 const moreDestinations = [
@@ -206,6 +211,16 @@ function parseActiveChatAgentRef(pathname: string): string | null {
   }
 }
 
+function parseActiveProjectRef(pathname: string): string | null {
+  const match = pathname.match(/\/projects\/([^/]+)/);
+  if (!match?.[1]) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
 /** The navigation is a view of the existing records; it never creates a chat
  * or task just because someone visits or switches agents. */
 export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
@@ -246,7 +261,15 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     hasMore: hasMoreRecentTasks,
     loadMore: loadMoreRecentTasks,
   } = useRecentTasks({ companyId: session.isSuccess ? companyId : null, userId, pinnedTaskIds });
-  const { isMobile, setSidebarOpen } = useSidebar();
+  const { isMobile, sidebarOpen, setSidebarOpen } = useSidebar();
+  const isCoarsePointer = useCoarsePointer();
+  const isTouchOrMobile = isMobile || isCoarsePointer;
+  const [editMode, setEditMode] = useState(false);
+  useEffect(() => {
+    if (!isTouchOrMobile || (isMobile && !sidebarOpen)) {
+      setEditMode(false);
+    }
+  }, [isTouchOrMobile, isMobile, sidebarOpen]);
   // Warm opens only while the Recents list is on screen. Switching between
   // agent chat threads keeps a stable navigation key so it does not tear down
   // and re-fire a background recent-task warmup.
@@ -366,16 +389,29 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       ?? primaryNavRef.current?.querySelector<HTMLAnchorElement>("a");
     pinnedLink?.focus();
   }, [unpinnedDestinations, orderedPins]);
-  // Only project IDs and activity timestamps are kept in memory. Labels and task lists
-  // always come from the authorized API, scoped to the current person/company.
-  const scope = `${companyId}:${userId}`;
-  const [projectVisits, setProjectVisits] = useState<CoordinatorProjectVisits>({ scope, entries: {} });
+  const scope = companyId ? getCoordinatorProjectVisitsScope(companyId, userId) : "";
+  const subscribeProjectVisits = useCallback(
+    (onStoreChange: () => void) =>
+      scope && session.isSuccess ? subscribeCoordinatorProjectVisits(scope, onStoreChange) : () => {},
+    [scope, session.isSuccess],
+  );
+  const getProjectVisitsSnapshot = useCallback(
+    () => (scope && session.isSuccess ? readCoordinatorProjectVisits(scope) : EMPTY_PROJECT_VISITS),
+    [scope, session.isSuccess],
+  );
+  const projectVisits = useSyncExternalStore(
+    subscribeProjectVisits,
+    getProjectVisitsSnapshot,
+    () => EMPTY_PROJECT_VISITS,
+  );
   useEffect(() => {
-    const ref = location.pathname.match(/\/projects\/([^/]+)/)?.[1];
-    const project = projectList.find(item => item.id === ref || projectRouteRef(item) === ref);
+    if (!companyId || !session.isSuccess) return;
+    const ref = parseActiveProjectRef(location.pathname);
+    if (!ref) return;
+    const project = projectList.find(item => item.companyId === companyId && (item.id === ref || projectRouteRef(item) === ref));
     if (!project) return;
-    setProjectVisits(previous => recordProjectRecentVisit(previous, scope, project));
-  }, [location.pathname, projectList, scope]);
+    persistCoordinatorProjectVisit(companyId, userId, project);
+  }, [companyId, location.pathname, projectList, session.isSuccess, userId]);
   const recents = useMemo(() => buildCoordinatorRecents({
     agents: agentList,
     chats: chatList,
@@ -389,9 +425,27 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     <SquarePen aria-hidden />
     <span className="truncate">New task</span>
   </Button>;
-  return <FlyoutAppearanceProvider><TruncatedTextMarqueeProvider><aside className="coordinator-sidebar design-sidebar w-full min-w-0">
+  const showEditToggle = isTouchOrMobile && pinnedNavigation.canPin;
+  return <FlyoutAppearanceProvider><TruncatedTextMarqueeProvider><aside
+    data-sidebar-edit={editMode ? "true" : undefined}
+    data-touch-sidebar={isTouchOrMobile ? "true" : undefined}
+    className="coordinator-sidebar design-sidebar w-full min-w-0"
+  >
     <div className="design-sidebar-brand">
       <SidebarCompanyMenu />
+      {showEditToggle && (
+        <Button
+          type="button"
+          variant={editMode ? "secondary" : "ghost"}
+          size="sm"
+          data-slot="sidebar-edit-toggle"
+          aria-pressed={editMode}
+          onClick={() => setEditMode((prev) => !prev)}
+          className="h-7 shrink-0 px-2 text-xs font-medium"
+        >
+          {editMode ? "Done" : "Edit"}
+        </Button>
+      )}
       <Tooltip><TooltipTrigger asChild><Button variant="ghost" size="icon-sm" className="design-sidebar-search" aria-label="Global search" onClick={() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }))}><Search aria-hidden /></Button></TooltipTrigger><TooltipContent side="right">Search tasks, agents, projects</TooltipContent></Tooltip>
     </div>
     <nav ref={primaryNavRef} className="design-sidebar-navigation" aria-label="Workspace navigation">
@@ -400,6 +454,8 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
           items={pinnedAgentGridItems}
           availableAgents={unpinnedGridAgents}
           canPin={pinnedNavigation.canPin}
+          touchMode={isTouchOrMobile}
+          editMode={editMode}
           onPin={pinnedNavigation.toggle}
           onUnpin={pinnedNavigation.toggle}
           onReorder={(orderedAgentKeys) => {
@@ -423,7 +479,15 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
         onLoadMore={loadMoreRecentTasks}
       >
         <div className="design-sidebar-primary">
-          {orderedPins.length > 0 && <PinnedNavigationList key={`${companyId}:${userId}`} items={orderedPins} onReorder={pinnedNavigation.reorder} onUnpin={pinnedNavigation.toggle} />}
+          {orderedPins.length > 0 && <PinnedNavigationList
+            key={`${companyId}:${userId}`}
+            items={orderedPins}
+            onReorder={pinnedNavigation.reorder}
+            onUnpin={pinnedNavigation.toggle}
+            editMode={editMode}
+            touchMode={isTouchOrMobile}
+            onEnterEditMode={showEditToggle ? () => setEditMode(true) : undefined}
+          />}
           {unpinnedDestinations.length > 0 && <Flyout open={moreOpen} onOpenChange={setMoreOpen}>
             <FlyoutTrigger asChild><button type="button" aria-label="More workspace pages" className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring"><MoreHorizontal className="size-4 shrink-0" /><span>More</span></button></FlyoutTrigger>
             <FlyoutContent ref={moreContentRef} tabIndex={-1} onOpenAutoFocus={(event) => { event.preventDefault(); moreContentRef.current?.focus(); }} side={isMobile ? "bottom" : "right"} align="start" className="w-56 p-1" aria-label="More workspace pages">

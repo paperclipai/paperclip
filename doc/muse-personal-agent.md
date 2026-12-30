@@ -80,7 +80,7 @@ If setup shows **Review previous Muse work**, choose **Review in Runtime setting
 
 If you see **Confirm earlier Muse worker stopped**, choose **View Muse connection**. The previous worker can report that it stopped. Paperclip still needs an operator to verify the exact assignment and run in Muse. Check for any review notice before proceeding. Cancel any queued request you no longer want. After independent verification, choose **Attest this worker stopped**, compare the assignment and run, then confirm. Leave the hold in place if you cannot verify the stop.
 
-If you see **Review unresolved Muse effects**, check the earlier run and the saved changes before taking any further action. Confirming that the worker stopped leaves unresolved operations blocked. Once the stop hold clears, Paperclip rechecks the original queued message under the usual admission rules. Do not send it again.
+If you see **Review unresolved Muse effects**, open **Original run** in Runtime settings and compare it with the saved changes. The assignment ID and run link remain available after worker confirmation while effects are unresolved. A cancelled Paperclip run cannot confirm that the private worker stopped. Once the stop hold clears, Paperclip rechecks the original queued message under the usual admission rules. Do not send it again.
 
 Paperclip cannot restart a suspended detector. A public check alone cannot accept work. If Muse goes offline after a run starts, its existing offer can still expire. Check the original run and any pending effects before retrying. Paperclip does not replay an expired offer on the next check.
 
