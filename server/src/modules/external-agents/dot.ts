@@ -64,9 +64,9 @@ import { HttpError } from "../../errors.js";
 import type { PublicMcpToolExtension } from "../../services/public-mcp/dot-runner.js";
 import { timeGrokPhase, withAgentMcpSpan } from "../../services/public-mcp/agent-mcp-timing.js";
 import { boardAuthService } from "../../services/board-auth.js";
-import { logActivity } from "../../services/activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
 import { authorizationService } from "../../services/authorization.js";
-import { canConfigureAgentConnection } from "../agent-lifecycle/index.js";
+import { canConfigureAgentConnection, requestAgentLifecycleRecheckInTransaction } from "../agent-lifecycle/index.js";
 import { issueService } from "../../services/issues.js";
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage, isOperatorChatTurn } from "./direct-chat.js";
 import { directChatReplyReportSchema, matchesDirectChatReplyContract } from "./direct-chat-reply.js";
@@ -1505,14 +1505,33 @@ function createBroker(db: Db) {
     async confirmChallenge(principal: McpPrincipal, nonce: string) {
       const b = await principalBinding(principal, false);
       if (b.providerKind !== "openai_dot") throw fail("This provider uses routine wake verification, not MCP Events.");
-      const connection = await this.bindingForAgent(b.companyId, b.agentId);
-      if (!connection?.subscriptionVerified) throw fail("The event subscription is no longer verified.");
-      const [updated] = await db.update(bindings).set({ status: "ready", readyAt: new Date(), challengeHash: null, challengeExpiresAt: null, updatedAt: new Date() })
-        .where(and(eq(bindings.id, b.id), eq(bindings.generation, b.generation), isNull(bindings.revokedAt), eq(bindings.grantId, principal.grant.id), eq(bindings.challengeHash, hash(nonce)), gt(bindings.challengeExpiresAt, new Date()))).returning();
-      if (!updated) throw fail("Event test expired or does not match.");
-      await logActivity(db, { companyId: b.companyId, actorType: "agent", actorId: b.agentId,
-        action: "dot.event_test_completed", entityType: "agent", entityId: b.agentId, details: { bindingId: b.id } });
-      if (b.readyAt) return { status: "ready" };
+      const publications: ActivityPublication[] = [];
+      const firstConfirmation = await db.transaction(tx => withExternalAdmissionGuard(tx, b.companyId, b.agentId, async () => {
+        const query = tx as unknown as Db;
+        const current = await principalBinding(principal, false, false, query);
+        if (current.id !== b.id || current.generation !== b.generation) throw fail("Binding authority changed.");
+        const now = new Date();
+        const [subscription] = await dotActiveSubscriptionStatement(query).execute({
+          grantId: principal.grant.id, bindingId: b.id, now,
+        });
+        if (!subscription) throw fail("The event subscription is no longer verified.");
+        const [updated] = await tx.update(bindings).set({
+          status: "ready", readyAt: now, challengeHash: null, challengeExpiresAt: null, updatedAt: now,
+        }).where(and(eq(bindings.id, b.id), eq(bindings.generation, b.generation),
+          isNull(bindings.revokedAt), eq(bindings.grantId, principal.grant.id),
+          eq(bindings.challengeHash, hash(nonce)), gt(bindings.challengeExpiresAt, now),
+        )).returning({ id: bindings.id });
+        if (!updated) throw fail("Event test expired or does not match.");
+        if (!current.readyAt) {
+          await requestAgentLifecycleRecheckInTransaction(tx, { companyId: b.companyId, agentId: b.agentId },
+            () => notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle));
+        }
+        await logActivity(query, { companyId: b.companyId, actorType: "agent", actorId: b.agentId,
+          action: "dot.event_test_completed", entityType: "agent", entityId: b.agentId, details: { bindingId: b.id } }, publications);
+        return !current.readyAt;
+      }));
+      publications.forEach(publishActivity);
+      if (!firstConfirmation) return { status: "ready" };
 
       return {
         status: "ready",
