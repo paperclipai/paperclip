@@ -498,11 +498,11 @@ describe("openapi routes", () => {
     expect(spec.paths["/api/issues/{id}/interactions/{interactionId}/withdraw"].post["x-paperclip-authorization"]).toEqual({ actor: "board_or_agent" });
   });
 
-  it("points agents to resolve-from-comment to record a person's decline and keeps withdraw for their own obsolete card", () => {
+  it("points agents to resolve-from-comment to record a person's decline and keeps withdraw for an obsolete card they created or own the task of", () => {
     const spec = buildOpenApiSpec() as any;
     const interaction = "/api/issues/{id}/interactions/{interactionId}";
     for (const summary of [spec.paths[`${interaction}/cancel`].post.summary, spec.paths[`${interaction}/withdraw`].post.summary]) {
-      expect(summary).toContain("only for the agent's own obsolete card");
+      expect(summary).toContain("only for an obsolete card that the agent created or that is on a task assigned to it");
       expect(summary).toContain(`POST ${interaction}/resolve-from-comment`);
       expect(summary).toContain("when the card's resolver policy allows");
       expect(summary).toContain("to accept or decline a confirmation card on the person's explicit instruction");
