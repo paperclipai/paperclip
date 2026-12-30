@@ -253,6 +253,7 @@ describeEmbeddedPostgres("GET /companies/:companyId/users/:userSlug/profile", ()
         name: "Secret Budgets",
         singularName: "Budget",
         accessMode: "restricted",
+        createdByUserId: userId,
       },
       {
         id: openDbId,

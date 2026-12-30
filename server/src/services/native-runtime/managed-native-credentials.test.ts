@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
-import { bindManagedNativeCredentialTurn, completeManagedNativeCredentialTurn } from "./managed-native-credentials.js";
+import { bindManagedNativeCredentialTurn, completeManagedNativeCredentialTurn, removeLaunchCredentialsOnClose } from "./managed-native-credentials.js";
 
 function fixture() {
   const close = vi.fn(async () => {});
@@ -123,4 +123,38 @@ it("defers the durable final export until retirement and retains it for retry", 
   await session.close({ reason: "already retired" });
   expect(retire).toHaveBeenCalledTimes(2);
   expect(remove).toHaveBeenCalledOnce();
+});
+
+describe("launch credentials without a managed home", () => {
+  function launch(close = vi.fn(async () => {})) {
+    const detach = vi.fn(async () => {});
+    const session = { close, detachControllerForRestart: detach } as unknown as NativeSession;
+    const remove = vi.fn(async () => {});
+    removeLaunchCredentialsOnClose(session, remove);
+    return { session, close, remove };
+  }
+
+  it("removes them once, after the provider stopped, however many turns the session served", async () => {
+    let stopped = false;
+    const { session, remove } = launch(vi.fn(async () => { stopped = true; }));
+    remove.mockImplementation(async () => { expect(stopped).toBe(true); });
+    removeLaunchCredentialsOnClose(session, remove);
+    expect(remove).not.toHaveBeenCalled();
+    await session.close({ reason: "idle timeout" });
+    await session.close({ reason: "repeated cleanup" });
+    expect(remove).toHaveBeenCalledOnce();
+  });
+
+  it("keeps them for the controller that takes over after a restart", async () => {
+    const { session, remove } = launch();
+    await session.detachControllerForRestart!();
+    await session.close({ reason: "late old-owner cleanup" });
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it("keeps them while the provider could not be stopped", async () => {
+    const { session, remove } = launch(vi.fn(async () => { throw new Error("still running"); }));
+    await expect(session.close({ reason: "idle timeout" })).rejects.toThrow("still running");
+    expect(remove).not.toHaveBeenCalled();
+  });
 });

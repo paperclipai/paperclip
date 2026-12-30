@@ -1,3 +1,4 @@
+import { captureRunSpans } from "./helpers/capture-run-spans.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
@@ -108,6 +109,22 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     });
     return { companyId, agentId };
   }
+
+  it("keeps one root through a terminal repair and closes a pending retry", async () => {
+    await seedCompanyAndAgent();
+    const spans = captureRunSpans();
+    const [failed] = await db.insert(heartbeatRuns).values({
+      companyId, agentId, status: "failed", runtimeMode: "native", nativePhase: "terminal_failure",
+      createdAt: new Date(1000), finishedAt: new Date(2000),
+    }).returning();
+    await emitAgentTaskRun(db, failed);
+    await emitAgentTaskRun(db, { ...failed, status: "succeeded" }, failed);
+    await emitAgentTaskRun(db, { ...failed, id: randomUUID(), status: "succeeded" },
+      { ...failed, nativePhase: "retryable_failure" });
+    expect(spans().filter(span => span.name === "Process task run")
+      .map(span => span.attributes["paperclip.task.run.outcome"])).toEqual(["failed", "succeeded"]);
+    expect(mockTrackAgentTaskRun).toHaveBeenCalledTimes(3);
+  });
 
   it("emits one agent.task_run event for each of the five terminal states", async () => {
     await seedCompanyAndAgent();
@@ -796,6 +813,7 @@ describe("Paperclip runner adapter_type coverage", () => {
       claude_managed: "claude_managed",
       aws_agentcore: "aws_agentcore",
       azure_foundry: "azure_foundry",
+      claude_duet: "claude_duet",
       grok_bot: "grok_bot",
       muse: "muse",
       openai_dot: "openai_dot",

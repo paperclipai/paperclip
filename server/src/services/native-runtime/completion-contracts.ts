@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, desc, eq, sql } from "drizzle-orm";
 
 import type { Db } from "@paperclipai/db";
@@ -142,7 +142,7 @@ export function buildNativeCompletionContract(
   };
 }
 
-function nativeCompletionContractLockKey(companyId: string, issueId: string): string {
+export function nativeCompletionContractLockKey(companyId: string, issueId: string): string {
   return `paperclip:native-completion-contract:${companyId}:${issueId}`;
 }
 
@@ -156,6 +156,146 @@ export async function lockCurrentNativeCompletionContract(tx: Db, input: {
     .where(and(eq(completionContracts.companyId, input.companyId), eq(completionContracts.issueId, input.issueId)))
     .orderBy(desc(completionContracts.revision)).limit(1);
   return latest?.id === input.contractId;
+}
+
+export class CompletionContractPrefetchStaleError extends Error {
+  constructor() {
+    super("completion_contract_prefetch_stale");
+    this.name = "CompletionContractPrefetchStaleError";
+  }
+}
+
+export type PrefetchedNativeCompletionContractCandidate = {
+  companyId: string;
+  issueId: string;
+  expectedLatestId: string | null;
+  expectedLatestRevision: number | null;
+  needsInsert: boolean;
+  row: typeof completionContracts.$inferSelect;
+  contract: StrictCompletionContractInput;
+  sources: ReturnType<typeof buildNativeCompletionContractSources>;
+};
+
+/**
+ * Read-only prefetch of the latest completion contract + deterministic candidate
+ * construction (with a pre-generated UUID when a new revision is needed) so
+ * runtime selection can build `nativeExecution` during the parallel read wave
+ * and persist any new contract row inside `runtime_selection.transaction`
+ * without a separate pre-barrier transaction.
+ */
+export async function prefetchNativeCompletionContractCandidate(
+  input: Parameters<typeof ensureNativeCompletionContract>[0],
+): Promise<PrefetchedNativeCompletionContractCandidate> {
+  const [latest] = await input.db
+    .select()
+    .from(completionContracts)
+    .where(
+      and(
+        eq(completionContracts.companyId, input.companyId),
+        eq(completionContracts.issueId, input.issue.id),
+      ),
+    )
+    .orderBy(desc(completionContracts.revision))
+    .limit(1);
+  const policy = resolveNativeCompletionPolicy(input.issue);
+  const sources = buildNativeCompletionContractSources(input);
+  if (latest) {
+    const latestCandidate = buildNativeCompletionContract(input.issue, {
+      revision: latest.revision,
+      immediateRequest: input.immediateRequest,
+      immediateRequests: input.immediateRequests,
+      humanResponseId: input.humanResponseId,
+    });
+    const latestCandidateSha256 = nativeCompletionContractSha256({
+      schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA,
+      policyVersion: NATIVE_COMPLETION_POLICY_VERSION,
+      ...policy,
+      contractJson: latestCandidate as unknown as Record<string, unknown>,
+    });
+    if (latest.canonicalSha256 === latestCandidateSha256) {
+      return {
+        companyId: input.companyId,
+        issueId: input.issue.id,
+        expectedLatestId: latest.id,
+        expectedLatestRevision: latest.revision,
+        needsInsert: false,
+        row: latest,
+        contract: latestCandidate,
+        sources,
+      };
+    }
+  }
+  const nextRevision = latest ? latest.revision + 1 : 1;
+  const contract = buildNativeCompletionContract(input.issue, {
+    revision: nextRevision,
+    immediateRequest: input.immediateRequest,
+    immediateRequests: input.immediateRequests,
+    humanResponseId: input.humanResponseId,
+  });
+  const canonicalSha256 = nativeCompletionContractSha256({
+    schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA,
+    policyVersion: NATIVE_COMPLETION_POLICY_VERSION,
+    ...policy,
+    contractJson: contract as unknown as Record<string, unknown>,
+  });
+  const now = new Date();
+  const row: typeof completionContracts.$inferSelect = {
+    id: randomUUID(),
+    companyId: input.companyId,
+    issueId: input.issue.id,
+    revision: nextRevision,
+    schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA,
+    policyVersion: NATIVE_COMPLETION_POLICY_VERSION,
+    ...policy,
+    incompleteCriteriaPolicy: "preserve_non_terminal",
+    contractJson: contract as unknown as Record<string, unknown>,
+    canonicalSha256,
+    createdByActorType: "system",
+    createdByActorId: input.actorId,
+    supersedesContractId: latest?.id ?? null,
+    createdAt: now,
+  };
+  return {
+    companyId: input.companyId,
+    issueId: input.issue.id,
+    expectedLatestId: latest?.id ?? null,
+    expectedLatestRevision: latest?.revision ?? null,
+    needsInsert: true,
+    row,
+    contract,
+    sources,
+  };
+}
+
+/**
+ * Pipeline-friendly lock + revision check for a prefetched completion contract
+ * inside an existing transaction. Throws `CompletionContractPrefetchStaleError`
+ * if another writer advanced `completion_contracts` since the read-only prefetch.
+ */
+export async function verifyPrefetchedNativeCompletionContractLockInTx(
+  tx: Db,
+  candidate: PrefetchedNativeCompletionContractCandidate,
+): Promise<void> {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(
+    ${nativeCompletionContractLockKey(candidate.companyId, candidate.issueId)}, 0))`);
+  const latestRows = await tx
+    .select({ id: completionContracts.id, revision: completionContracts.revision })
+    .from(completionContracts)
+    .where(
+      and(
+        eq(completionContracts.companyId, candidate.companyId),
+        eq(completionContracts.issueId, candidate.issueId),
+      ),
+    )
+    .orderBy(desc(completionContracts.revision))
+    .limit(1);
+  const latest = latestRows[0] ?? null;
+  if (
+    (latest?.id ?? null) !== candidate.expectedLatestId ||
+    (latest?.revision ?? null) !== candidate.expectedLatestRevision
+  ) {
+    throw new CompletionContractPrefetchStaleError();
+  }
 }
 
 export async function ensureNativeCompletionContract(input: {

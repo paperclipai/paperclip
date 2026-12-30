@@ -1,5 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { beforeAll, expect, it } from "vitest";
-import { agents, approvals, heartbeatRunEvents, heartbeatRuns, type createDb } from "@paperclipai/db";
+import { eq, sql } from "drizzle-orm";
+import { agents, agentWakeupRequests, approvals, assets, heartbeatRunEvents, heartbeatRuns, type createDb } from "@paperclipai/db";
+import { logActivity } from "../services/activity-log.js";
+import { attentionNeutralRunUpdate } from "../services/attention-live-invalidation.js";
 import { attentionService, invalidateAttentionSummaryCache } from "../services/attention.js";
 import { createAttentionReadTiming } from "../services/attention-read-timing.js";
 import { idleWorkSnapshot, subscribeIdleWorkSettled } from "../services/task-admission.js";
@@ -102,6 +106,11 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
       })
       .returning({ id: heartbeatRuns.id });
 
+    const [wakeup] = await db
+      .insert(agentWakeupRequests)
+      .values({ companyId, agentId: agent!.id, source: "on_demand", status: "deferred_issue_execution" })
+      .returning({ id: agentWakeupRequests.id });
+
     let currentNow = Date.parse("2026-09-01T13:00:00.000Z");
     const svc = attentionService(db, { now: () => currentNow });
 
@@ -128,6 +137,35 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
       },
     ]);
 
+    await db.transaction((tx) => tx
+      .update(heartbeatRuns)
+      .set({ nextEventSeq: sql`${heartbeatRuns.nextEventSeq} + 1`, updatedAt: new Date(currentNow) })
+      .where(eq(heartbeatRuns.id, run!.id)));
+    await db
+      .update(agents)
+      .set({ lifecycleOperation: sql`${agents.lifecycleOperation}`, updatedAt: new Date(currentNow) })
+      .where(eq(agents.id, agent!.id));
+    await db
+      .update(agentWakeupRequests)
+      .set({ updatedAt: sql`${sql.placeholder("updatedAt")}` })
+      .where(eq(agentWakeupRequests.id, sql.placeholder("id")))
+      .prepare("attention_summary_wakeup_touch")
+      .execute({ id: wakeup!.id, updatedAt: new Date(currentNow).toISOString() });
+    await db.transaction((tx) => tx
+      .update(heartbeatRuns)
+      .set(attentionNeutralRunUpdate({ resultJson: { apiToolReceipts: {} } }))
+      .where(eq(heartbeatRuns.id, run!.id)));
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, randomUUID()));
+    await db
+      .update(agents)
+      .set({ status: "paused" })
+      .where(eq(agents.id, sql.placeholder("id")))
+      .prepare("attention_summary_empty_write")
+      .execute({ id: randomUUID() });
+    await db.transaction(async (tx) => {
+      await tx.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, randomUUID())).returning();
+    });
+
     currentNow += 500;
     const warmTiming = createAttentionReadTiming();
     await svc.summary(companyId, { userId, timing: warmTiming });
@@ -146,5 +184,77 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
     const invalidatedTiming = createAttentionReadTiming();
     await svc.summary(companyId, { userId, timing: invalidatedTiming });
     expect(invalidatedTiming.header()).toContain("attention_sources;");
+
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, run!.id));
+    currentNow += 100;
+    const settledTiming = createAttentionReadTiming();
+    await svc.summary(companyId, { userId, timing: settledTiming });
+    expect(settledTiming.header()).toContain('attention_cleared;desc="');
+    expect(settledTiming.header()).toContain("heartbeat_runs.update(status):all=1");
+    expect(settledTiming.header()).toContain("attention_sources;");
+  });
+
+  it("preserves warm summary cache across asset.created uploads while invalidating on attention-affecting activity.logged events", async () => {
+    const { companyId } = await h.seedCompany("AST");
+    const userId = "owner-asset-cache";
+
+    let currentNow = Date.parse("2026-09-01T14:00:00.000Z");
+    const svc = attentionService(db, { now: () => currentNow });
+
+    const coldTiming = createAttentionReadTiming();
+    await svc.summary(companyId, { userId, timing: coldTiming });
+    expect(coldTiming.header()).toContain("attention_sources;");
+
+    const [asset] = await db
+      .insert(assets)
+      .values({
+        companyId,
+        provider: "local_disk",
+        objectKey: `${companyId}/assets/general/${randomUUID()}-diagram.png`,
+        contentType: "image/png",
+        byteSize: 256,
+        sha256: "a".repeat(64),
+        originalFilename: "diagram.png",
+        createdByUserId: userId,
+      })
+      .returning({ id: assets.id });
+
+    await logActivity(db, {
+      companyId,
+      actorType: "user",
+      actorId: userId,
+      action: "asset.created",
+      entityType: "asset",
+      entityId: asset!.id,
+      details: {
+        originalFilename: "diagram.png",
+        contentType: "image/png",
+        byteSize: 256,
+      },
+    });
+
+    currentNow += 250;
+    const warmAfterAssetTiming = createAttentionReadTiming();
+    await svc.summary(companyId, { userId, timing: warmAfterAssetTiming });
+    expect(warmAfterAssetTiming.header()).not.toContain("attention_sources;");
+
+    await logActivity(db, {
+      companyId,
+      actorType: "user",
+      actorId: userId,
+      action: "attention.transferred",
+      entityType: "issue",
+      entityId: randomUUID(),
+      details: {
+        sourceId: randomUUID(),
+        transferredToUserId: "other-user",
+      },
+    });
+
+    currentNow += 250;
+    const controlInvalidationTiming = createAttentionReadTiming();
+    await svc.summary(companyId, { userId, timing: controlInvalidationTiming });
+    expect(controlInvalidationTiming.header()).toContain("attention_sources;");
+    expect(controlInvalidationTiming.header()).toContain("event.activity.logged(attention.transferred)=1");
   });
 });

@@ -542,6 +542,14 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
   }
   const inspectIdleDestination = (s: Subscription) => createIdleDestinationInspector()(s);
   return { subscribe, unsubscribe, tick, inspectIdleDestination, createIdleDestinationInspector,
+    async availableTo(principal: McpPrincipal) {
+      if (!options.enableDotRunner || !principal.grant.agentId) return true;
+      const [binding] = await db.select({ provider: dotAgentBindings.providerKind }).from(dotAgentBindings).where(and(
+        eq(dotAgentBindings.grantId, principal.grant.id), eq(dotAgentBindings.companyId, principal.grant.companyId),
+        eq(dotAgentBindings.agentId, principal.grant.agentId), isNull(dotAgentBindings.revokedAt),
+      ));
+      return binding?.provider === "openai_dot" || binding?.provider === "grok_bot";
+    },
     definitions: options.enableDotRunner ? [{ name: names[4], description: "The bound Dot mailbox changed. Drain paperclip_dot_inbox, read and accept current work. Duplicate/out-of-order events do not imply new assignments. Readiness challenges require paperclip_dot_confirm_event.", delivery: ["webhook"],
       inputSchema: z.toJSONSchema(z.object({ companyId: z.uuid(), bindingId: z.uuid() }).strict()),
       payloadSchema: z.toJSONSchema(z.object({ companyId: z.uuid(), bindingId: z.uuid(), bindingGeneration: z.number().int(), mailboxItemId: z.number().int(), kind: z.string() }).passthrough()),

@@ -52,6 +52,25 @@ export function isMacPlatform(): boolean {
   return /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || "");
 }
 
+export const MAX_SIDEBAR_SHORTCUTS = 9;
+
+/**
+ * Zero-based position for Cmd+1 … Cmd+9, or null when the event is another
+ * key. Command only: Ctrl+number and Alt+number switch browser tabs on Windows
+ * and Linux. `code` covers layouts such as AZERTY, where the unshifted number
+ * row types punctuation.
+ */
+export function resolveSidebarShortcutIndex(
+  event: Pick<KeyboardEvent, "key" | "code" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">,
+): number | null {
+  if (!event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return null;
+  const digit = /^[0-9]$/.test(event.key)
+    ? event.key
+    : /^(?:Digit|Numpad)([1-9])$/.exec(event.code)?.[1];
+  const position = Number(digit ?? 0);
+  return position >= 1 ? position - 1 : null;
+}
+
 export function hasOpenShortcutPopoverOrMenu(root: ParentNode = document): boolean {
   return !!root.querySelector(
     "[role='menu'][data-state='open'], [role='listbox'][data-state='open'], [data-radix-popper-content-wrapper]",
@@ -89,6 +108,23 @@ export function isKeyboardShortcutTextInputTarget(target: EventTarget | null): b
 
 export function hasBlockingShortcutDialog(root: ParentNode = document): boolean {
   return !!root.querySelector("[role='dialog'][aria-modal='true']");
+}
+
+/**
+ * Any open modal, including the app's own Dialog, AlertDialog and Sheet, which
+ * Radix renders without `aria-modal`. Popovers do not count.
+ */
+export function hasOpenModal(root: ParentNode = document): boolean {
+  return (
+    hasBlockingShortcutDialog(root) ||
+    !!root.querySelector(
+      "[role='alertdialog'][data-state='open'], [data-slot='dialog-content'][data-state='open'], [data-slot='sheet-content'][data-state='open']",
+    )
+  );
+}
+
+export function isShortcutBlockedByDialog(target: EventTarget | null): boolean {
+  return !isKeyboardShortcutTextInputTarget(target) && hasBlockingShortcutDialog();
 }
 
 function isVisibleShortcutTarget(element: HTMLElement): boolean {

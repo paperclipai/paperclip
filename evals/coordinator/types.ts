@@ -23,7 +23,7 @@ export interface TraceTask {
   statuses: { status: string; at: number }[];
   groups: { group: string; at: number }[];
   documents: { key: string; title: string; body: string; updatedAt?: number; versions?: { at: number; body: string }[] }[];
-  comments: { actor: Actor; body: string; at: number }[];
+  comments: { actor: Actor; body: string; at: number; runId?: string | null }[];
 }
 export interface TraceCard {
   id: string;
@@ -34,6 +34,8 @@ export interface TraceCard {
   prompt: string;
   sourceMessageIds?: string[];
   inChat: boolean;
+  shownAt?: number | null;
+  answer?: { text: string; at: number };
 }
 export interface TraceRun {
   id: string;
@@ -65,12 +67,13 @@ export interface Check {
   passed: boolean;
   detail: string;
 }
-export type WaitFor = "reply" | "task-created" | "task-running" | "task-done" | "tasks-settled" | "chat-idle";
+export type WaitFor = "reply" | "task-created" | "task-running" | "task-done" | "tasks-settled" | "chat-idle" | "task-question";
 export interface Step {
   key: string;
   say: string;
   waitFor?: WaitFor;
   after?: number;
+  answersTaskQuestion?: boolean;
   replyTo?: string;
   replyToAnswerOf?: string;
   file?: { name: string; text: string };
@@ -83,6 +86,7 @@ export interface Scenario {
   projects?: { name: string; description: string }[];
   steps: Step[];
   task?: { title: string; description: string };
+  taskFirst?: boolean;
   maxSeconds: number;
   startWithoutAsking: boolean;
   reportsWithheld?: boolean;

@@ -1159,7 +1159,9 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0592_exotic_mathemanic.sql",
   "0594_greedy_aqueduct.sql",
   "0595_quiet_manta.sql",
-  "0598_yielding_grandmaster.sql",
+  "0601_lying_hairball.sql",
+  "0603_gray_strong_guy.sql",
+  "0604_yielding_grandmaster.sql",
 ]);
 
 async function applyPendingMigrationsManually(

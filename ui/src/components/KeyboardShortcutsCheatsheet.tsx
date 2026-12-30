@@ -14,6 +14,11 @@ interface ShortcutSection {
   shortcuts: ShortcutEntry[];
 }
 
+/** Cmd+number needs macOS and the coordinator sidebar; the classic sidebar has no pinned items. */
+function hasSidebarNumberShortcuts(coordinatorWorkspace: boolean) {
+  return coordinatorWorkspace && isMacPlatform();
+}
+
 function buildSections(coordinatorDecisions: boolean): ShortcutSection[] {
   const modKey = isMacPlatform() ? "⌘" : "Ctrl";
   const decisionsShortcuts: ShortcutEntry[] = coordinatorDecisions
@@ -74,6 +79,9 @@ function buildSections(coordinatorDecisions: boolean): ShortcutSection[] {
       shortcuts: [
         { keys: ["/"], label: "Search current page or quick search" },
         { keys: ["c"], label: "New task" },
+        ...(hasSidebarNumberShortcuts(coordinatorDecisions)
+          ? [{ keys: ["⌘", "1–9"], label: "Open pinned agent, project or task", combo: true }]
+          : []),
         { keys: ["["], label: "Toggle sidebar" },
         { keys: ["]"], label: "Toggle panel" },
         { keys: ["?"], label: "Show keyboard shortcuts" },
@@ -132,6 +140,7 @@ export function KeyboardShortcutsCheatsheetContent({
       <div className="border-t border-border px-5 py-3">
         <p className="text-xs text-muted-foreground">
           Press <KeyCap>Esc</KeyCap> to close &middot; Shortcuts are disabled in text fields
+          {hasSidebarNumberShortcuts(coordinatorDecisions) && ", except ⌘+1–9"}
         </p>
       </div>
     </>

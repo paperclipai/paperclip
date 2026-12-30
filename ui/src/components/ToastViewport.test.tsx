@@ -55,6 +55,73 @@ describe("notification avatars", () => {
       expect(children[1].querySelector('button[aria-label="Dismiss notification"]')).not.toBeNull();
     } finally { act(() => root.unmount()); }
   });
+
+  it("matches the non-avatar leading slot width to the avatar slot so stacked toast text aligns", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    function StackedNotify() {
+      const { pushToast } = useToastActions();
+      useEffect(() => {
+        pushToast({
+          id: "status-toast",
+          title: "Task moved to In Review",
+          body: "PAP-42 · Align toast layout",
+          tone: "info",
+          action: { label: "View task", onClick: vi.fn() },
+          ttlMs: 15000,
+        });
+        pushToast({
+          id: "agent-toast",
+          title: "Coder commented",
+          body: "Updated the toast viewport alignment.",
+          actor: { type: "agent", id: "agent-1", name: "Coder" },
+          action: { label: "View task", onClick: vi.fn() },
+          ttlMs: 15000,
+        });
+        pushToast({
+          id: "user-toast",
+          title: "Alex Example replied",
+          body: "Looks good to me.",
+          actor: { type: "user", id: "user-1", name: "Alex Example" },
+          action: { label: "View task", onClick: vi.fn() },
+          ttlMs: 15000,
+        });
+      }, [pushToast]);
+      return <ToastViewport />;
+    }
+    try {
+      act(() => root.render(
+        <ToastProvider>
+          <StackedNotify />
+        </ToastProvider>,
+      ));
+      const items = Array.from(container.querySelectorAll("ol > li"));
+      expect(items).toHaveLength(3);
+
+      for (const item of items) {
+        const row = item.querySelector(":scope > div");
+        expect(row).not.toBeNull();
+        const leading = row!.children[0] as HTMLElement | undefined;
+        expect(leading?.getAttribute("data-slot")).toBe("toast-leading");
+        const leadingClasses = leading!.className.split(/\s+/);
+        expect(leadingClasses).toContain("w-6");
+        expect(leadingClasses).toContain("shrink-0");
+      }
+
+      const statusToast = items.find((item) => item.textContent?.includes("Task moved to In Review"));
+      expect(statusToast).not.toBeNull();
+      const statusLeading = statusToast!.querySelector('[data-slot="toast-leading"]');
+      expect(statusLeading).not.toBeNull();
+      const statusLeadingClasses = statusLeading!.className.split(/\s+/);
+      expect(statusLeadingClasses).toContain("flex");
+      expect(statusLeadingClasses).toContain("h-5");
+      expect(statusLeadingClasses).toContain("items-center");
+      expect(statusLeadingClasses).toContain("justify-center");
+      const dot = statusLeading!.querySelector("span.rounded-full");
+      expect(dot).not.toBeNull();
+      expect(dot!.className.split(/\s+/)).toEqual(expect.arrayContaining(["h-2", "w-2", "rounded-full"]));
+    } finally { act(() => root.unmount()); }
+  });
 });
 describe("toast session replay", () => {
   it("masks both the title and the body", () => {

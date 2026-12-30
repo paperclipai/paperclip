@@ -9,7 +9,8 @@ completion feedback.
 Dot supports a self-hosted instance with a local Runner controller and a stable
 public HTTPS origin, or a Cloud instance with a managed sandbox Runner and the
 tenant Dot ingress. The feature is off by default. Cloud requires the native
-Runner setting in addition to Dot.
+Runner setting in addition to Dot. See the [personal-agent playbook](PERSONAL-AGENT-PLAYBOOK.md)
+for request routing and qualification across providers.
 
 ## Enable and pair
 
@@ -22,7 +23,8 @@ Runner setting in addition to Dot.
    Approve the agent if company policy requires it. Dot uses the shared Runner
    internally; its own experimental toggle does not require enabling the general
    **Paperclip Runner** option and does not enable other Runner providers.
-3. In the agent configuration, choose **Pair Dot**, then **Set up with Dot**.
+3. Choose **Copy setup prompt** in the Dot invitation, or **Pair Dot** and
+   **Set up with Dot** in the agent’s **Harness / Runtime** settings.
    The shared setup-prompt component copies the MCP URL, one-use pairing code,
    expiry, and event instructions. Paste the prompt into your Dot so it can add
    or reuse the private plugin and finish OAuth in its own browser. Dot enters
@@ -32,13 +34,18 @@ Runner setting in addition to Dot.
    previewing consumes no code and creates no grant. No operator sign-in in Dot’s browser is
    needed. The personal `/mcp/paperclip` connection
    cannot execute as Dot.
+   If Dot cannot add the plugin, expand **Set up the plugin manually** in the
+   invitation or runtime settings. Follow the ChatGPT Plugins and OAuth steps
+   there, then return to your Dot conversation to finish setup.
 4. The OAuth code approval pairs Dot atomically. Attach the connected plugin
    to the Dot conversation if ChatGPT has not exposed its action tools. Dot calls
    `paperclip_dot_inbox` to verify access, then subscribes to
    `paperclip.dot.mailbox_updated` with the setup company and inbox binding IDs.
    Its callback must pass the signed webhook verification. The prompt stays
-   only in page memory and disappears when its code expires; if you leave the
-   page or the code expires, revoke the pending connection and pair again.
+   only in page memory. An open invitation prepares a fresh prompt when the
+   code expires. After leaving the invitation, use **Create a new prompt** in
+   the same agent’s **Harness / Runtime** settings. Reuse any plugin already
+   added for that agent in ChatGPT.
 5. Choose **Test event delivery**. Dot drains `paperclip_dot_inbox` and confirms
    the readiness challenge. Readiness requires this round trip, not just an
    HTTP acknowledgement from the callback.
@@ -136,6 +143,17 @@ reads the assignment, and explicitly accepts it before executing tools. A
 webhook `2xx` does not mean Dot accepted or started the task. Duplicate or
 out-of-order events must not create another assignment.
 
+For a low-risk direct text message from the pairing operator, the offered
+`paperclip_dot_read` response can start with `toolUsageInstructions` before
+the assignment text. In this case, `tools` includes reply, control, and skill
+schemas plus `search_tasks`, `get_task`, `list_task_documents`, and
+`read_task_document` when available. After explicit acceptance, Dot can
+look up a task identifier with `search_tasks` and read its saved report
+without a second catalog read. Search can return similar identifiers.
+Use only the exact match's `id` as `taskId`. For an operation in `deferredToolIds`,
+call `paperclip_dot_read` once after acceptance with the same `assignmentId`
+to get the full catalog. The read preserves the original permissions.
+
 Dot invokes catalogued tools through `paperclip_dot_tool`. Every operation uses
 a UUID request ID. A pending response is reconciled with
 `paperclip_dot_operation_status` or retried with **the same ID and arguments**.
@@ -145,14 +163,29 @@ If admission is still pending, retry `paperclip_dot_request_turn` with the same
 ID and exact prompt to inspect the same intake; no second task or human nudge
 is required. Events also notify work queued behind another active assignment.
 
-Dot calls `paperclip_finish` or `paperclip_block` through the tool bridge, then
-ends the external turn with `paperclip_dot_finish` using exactly the accepted
-structured report. Every accepted assignment, including a chat reply, follows
-this completion exchange. `paperclip_dot_read` includes the steps in
-`completionInstructions` so they remain available when the saved instructions
-reach their display limit. Paperclip's ordinary result and status finalizers
-decide the task disposition. Dot can also discover its assigned tasks and request
-normal admission with `paperclip_dot_tasks` and `paperclip_dot_request_work`.
+Follow `completionInstructions` from the current `paperclip_dot_read` response.
+For an eligible short text reply in the pairing operator's Paperclip chat,
+Dot can call `paperclip_dot_finish` once after explicit acceptance if the
+tool schema supports `report`. Pass the
+`paperclip_finish` name and arguments as `report`, a stable `reportRequestId`,
+and a distinct stable finish `requestId`. Paperclip validates the report and
+passes its canonical result to Runner to finish the turn. Use this path for
+simple replies that require no evidence, files, verification, or continuation.
+
+If the report is pending, read its receipt using `reportRequestId`, then retry
+the same finish call with the same IDs and arguments. If the finish is pending,
+read its receipt using the finish `requestId`. When Paperclip returns
+`feedback_required` before recording the report, incorporate the exact
+corrections and retry both IDs with the revised report and feedback receipts.
+If a correction arrives after the report, Paperclip withholds the stale reply
+and preserves the correction for the next turn.
+
+For other work, or when the client only supports the existing `result` form,
+call `paperclip_finish` or `paperclip_block` through the tool bridge and pass
+the exact accepted report as `result` to `paperclip_dot_finish`.
+Paperclip's ordinary result and status finalizers decide the task disposition.
+Dot can discover its assigned tasks and request normal admission with
+`paperclip_dot_tasks` and `paperclip_dot_request_work`.
 
 The completion tool returns its canonical accepted report. The final turn can
 repeat either that canonical report or the exact original accepted arguments;
@@ -167,6 +200,14 @@ Mailbox writers and cursor reads serialize through the binding row so a cursor
 cannot skip a tool result whose transaction commits later. A paused Dot can
 receive fence notices and acknowledge them, but cannot read tasks or execute
 tools; those narrow inbox reads leave its task cursor unchanged.
+
+For an accepted assignment, Paperclip records each new task comment once in the
+durable mailbox and defers its wake on the existing run. Dot reads it through
+`get_task_history` and incorporates it at a safe point before completing.
+Only a successful history result with the exact comment ID consumes the wake.
+If the assignment finishes first, unread comments remain queued for the next
+turn, including after controller recovery. Fresh-session requests, interactions,
+and task admission while idle follow their usual wake policy.
 
 ## Limits and recovery
 
@@ -344,11 +385,40 @@ responses. These screenshots show preview data, not a qualified Dot account:
 ![Synthetic connected preview](screenshots/openai-dot-runner/connected.jpg)
 
 
-## Starting work from a Dot conversation
+## Using Paperclip from a Dot conversation
 
-Call `paperclip_dot_capabilities` to discover the bound agent, responsible person, permissions, prerequisites and active assignment. An idle Dot can call `paperclip_dot_request_turn` with a prompt and stable UUID. Paperclip creates one visible, agent-authored intake task and admits it through the ordinary heartbeat/Runner path. Retries reuse the task and wake receipt; the same UUID with a different prompt is rejected. Company and agent pause, grants, budgets, task assignment permissions and single-assignment ownership apply. The intake is work attributed to the Dot, not a fabricated operator message or an OAuth permission expansion.
+Call `paperclip_dot_capabilities` to discover the bound agent, responsible person, direct tools and active assignment. A paired Dot with a verified event subscription can use these tools from its own conversation.
 
-Read and accept the resulting assignment, then call its catalog through `paperclip_dot_tool`. Use `get_identity` and paginated `list_people` to identify the owner. `create_task` accepts either `assigneeActorId` for an agent or `assigneeUserId` for an active company person. `reassign_task` also accepts a person and checks the previous agent/person and status version before the ownership change. Human tasks do not wake agents.
+| User request | Tool |
+| --- | --- |
+| List this Dot’s open assigned tasks | `paperclip_dot_tasks` |
+| Find a task by title or text | `paperclip_dot_search_tasks` |
+| Read the assignee, status, recent comments or document keys | `paperclip_dot_get_task` |
+| Verify which files are attached to a task | `paperclip_dot_get_task` with `includeAttachments: true` |
+| Read a task document’s current revision | `paperclip_dot_read_document` |
+| Find a company agent, person or project | `paperclip_dot_list_agents`, `paperclip_dot_list_people`, `paperclip_dot_list_projects` |
+| Create a task, add a comment or edit a task | `paperclip_dot_create_task`, `paperclip_dot_comment_task`, `paperclip_dot_update_task` |
+
+Direct reads leave task and run counts unchanged. Direct changes act as the paired Dot under its own permissions and the current access of the person who paired it. An assignment or comment can schedule work through the ordinary rules. Paperclip checks current checkout ownership and pending approvals before applying a direct edit, including edits to task metadata. Use one stable request ID and identical arguments on retries. Reconcile an unknown result in Paperclip. New direct writes wait for managed work to finish. Independent reads can proceed during ordinary work when the current assignment also exposes the operation. Private chats and tasks outside the connection's authority remain unavailable.
+
+The optional attachment list contains metadata for up to 10 saved files. An
+available empty list means there are no attachments. If the list is unavailable
+or truncated, tell the user that only part or none of the list could be verified.
+
+For delegated work on an existing assignment, call `paperclip_dot_request_work`. For new work that Dot should carry out, call `paperclip_dot_request_turn` with a prompt and stable UUID. Paperclip creates one visible, Dot-authored intake task and admits it through the ordinary heartbeat and Runner path. Retries reuse its task and wake receipt. If a direct tool is unavailable or denies the request, surface that result to the user. Starting managed work does not supply authority to repeat a denied operation.
+
+Both managed entry points use a stable UUID and the same arguments on retry.
+A paused company or agent, a changed grant, budget limits, task permissions and
+an existing assignment can affect admission.
+
+Read and accept the assignment, then use its catalog through `paperclip_dot_tool`.
+Use `get_identity` and paginated `list_people` to identify the owner. `create_task`
+accepts either `assigneeActorId` for an agent or `assigneeUserId` for an active company
+person. `reassign_task` also accepts a person and checks the previous owner and
+status version before changing the assignment. Tasks assigned to people stay
+in their task queue. For a question or approval
+handoff, follow the current catalog's `request_human_input` guidance and resume
+through Paperclip's ordinary admission when the response is available.
 
 The shared catalog adds `get_task`, `comment_on_task`, `list_task_documents`, `read_task_document`, and `write_task_document` through the existing authenticated REST authority. Company boundaries, task visibility, mode restrictions, document revisions, locks and mutation receipts still apply. `call_api` remains the discovery-based route for other authorized control-plane actions.
 
@@ -356,18 +426,22 @@ The shared catalog adds `get_task`, `comment_on_task`, `list_task_documents`, `r
 
 Enable **Workspace files and commands** on the agent to expose `workspace_list`, `workspace_read`, `workspace_write`, and `workspace_run`. The server binds these to the admitted execution workspace. File paths reject absolute paths, traversal and symlinks. Paperclip instance state under `.paperclip` is excluded from file tools, uploads, and sandbox commands. Linux commands mask existing instance directories and the workspace root instance directory with read-only empty mounts. The command protection scan fails closed above 4,096 directories. macOS supports file tools and publishing; `workspace_run` is neither advertised nor executable there because its file sandbox cannot contain detached descendants. New writes require an absent file; overwrites require its observed SHA-256. Commands have bounded output/time and an OS sandbox, use a workspace-local home, and do not inherit credentials. Linux commands run in a private PID namespace. Command completion, timeout, or live authority loss terminates its supervisor and all descendants, including children that start a new session. Register requested files with `register_deliverable` before finishing. Workspace mutation attempts are reserved durably before effects; an interrupted attempt returns an unknown outcome instead of replaying a possible effect. Inspect state before deciding another mutation.
 
-Mailbox `follow_up` entries reference new comments on an accepted assignment. Read `get_task_history` and incorporate them at a safe boundary. This supplies new input without claiming OpenAI steering support. `paperclip_dot_tasks` pages by the last task ID. Each assignment allows up to 4,000 broker operations; lower domain-specific limits still apply. A fenced assignment's control acknowledgement remains available at that limit. `hire_agent` creates a distinct unpaired Paperclip Dot teammate; the operator still pairs a separate OpenAI Dot. No existing binding or workspace permission is inherited.
+Mailbox `follow_up` entries reference new comments on an assignment. For an eligible direct chat, the reply report checks for current corrections. A `feedback_required` response includes bounded text and receipts or the IDs to retrieve with `paperclip_dot_read_feedback`. Follow `nextCursor` until you receive the final receipt for a longer correction. Incorporate the exact corrections and retry the same report with their receipts in `feedbackReceipts`. A reference or a targeted read alone leaves the correction pending. If Paperclip cannot send an exact correction in this assignment, or if it arrives after the report is accepted, the queued wake preserves it for the next turn and Paperclip withholds the superseded reply. Other assignments use `get_task_history` to incorporate new comments at a safe boundary.
+
+If a correction is saved before its chat wake is queued, the report or finish call can return `follow_up_pending`. Retry the same request after Paperclip queues the correction. A pending response leaves the correction unread.
+
+`paperclip_dot_tasks` pages by the last task ID. Each assignment allows up to 4,000 broker operations. Lower domain-specific limits still apply. A fenced assignment's control acknowledgement remains available at that limit. `hire_agent` creates a distinct unpaired Paperclip Dot teammate. The operator pairs a separate OpenAI Dot.
 
 
 ## Tool inventory
 
-The top-level MCP catalog contains these 16 transport, lifecycle, and profile tools:
+Alongside the direct tools above, the top-level MCP catalog contains these transport, lifecycle, and profile tools:
 `paperclip_dot_capabilities`, `paperclip_dot_request_turn`, `paperclip_dot_tasks`,
 `paperclip_dot_request_work`, `paperclip_dot_pair`, `paperclip_dot_inbox`,
 `paperclip_dot_read`, `paperclip_dot_accept`, `paperclip_dot_tool`,
 `paperclip_dot_progress`, `paperclip_dot_finish`, `paperclip_dot_operation_status`,
 `paperclip_dot_confirm_event`, `paperclip_dot_renew`, `paperclip_dot_control_ack`,
-`paperclip_dot_set_avatar`.
+`paperclip_dot_set_avatar`, `paperclip_dot_read_feedback`.
 
 After accepting work, use `paperclip_dot_tool` with a name from the assignment's
 actual catalog. Availability depends on work mode, permissions, assigned apps,
@@ -469,8 +543,6 @@ Remote startup checks `externalProviderCapabilities` for `openai_dot_mcp`, verif
 Recovery reads the checkpoint from the owning execution target and validates run/session/turn authority before retaining a controller copy. Missing state after dispatch fails closed for reconciliation. It never creates a replacement OpenAI Dot thread. See [the cloud Runner plan](plans/2026-10-08-cloud-dot-runner-and-external-invitations.md).
 
 An active managed Dot bridge allows a five-minute controller reconnect gap. Recovery must still prove the same sandbox lease, Runner process generation, durable session, and assignment; it cannot substitute a new process or Dot conversation. A verified shutdown receipt is authoritative even when the remote process monitor has no exit code. Remote process birth comes from the sandbox, never a colliding PID on the controller.
-
-A normal task comment for an accepted Dot assignment is recorded once in its durable mailbox and its wake receipt points to the existing run. The receipt stays deferred until Dot receives a successful `get_task_history` result containing that exact comment ID. A webhook or inbox reference alone does not consume it. If the assignment finishes first, normal queued admission preserves the unread comment for the next turn, including after controller recovery. Comments already read during the assignment do not execute again. Explicit fresh-session requests, interactions, and idle task admission retain their existing wake policy.
 
 ### Managed qualification
 

@@ -107,7 +107,6 @@ describe("PropertiesPanel layout row fitting", () => {
     mockSandbox.enabled = false;
     mockInstanceSettingsApi.getExperimental.mockResolvedValue({
       enableStreamlinedUi: true,
-      enableClassicTaskInterface: false,
     });
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   });
@@ -275,5 +274,16 @@ describe("PropertiesPanel layout row fitting", () => {
     await renderPanel({ taskDetailLayout: true, inLayoutRow: false });
     const aside = container.querySelector("aside")!;
     expect(aside.style.width).toBe("344px");
+  });
+
+  it("renders a bottom separator line on the right-pane tab header matching the left header", async () => {
+    for (const taskDetailLayout of [true, false]) {
+      await renderPanel({ taskDetailLayout, inLayoutRow: true });
+      const header = container.querySelector("aside header");
+      expect(header).not.toBeNull();
+      expect(header?.className).toContain("h-(--side-panel-header-height)");
+      expect(header?.className).toContain("border-b");
+      expect(header?.className).toContain("border-border");
+    }
   });
 });

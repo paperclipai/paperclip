@@ -19,7 +19,10 @@ async function render(value: TaskPanelPeek | null) {
     <MemoryRouter><QueryClientProvider client={client}><TaskPanelPeekContext.Provider value={value}>
       <IssueLinkQuicklook issuePathId="ACM-2" to="/issues/ACM-2">other</IssueLinkQuicklook>
       <IssueLinkQuicklook issuePathId="ACM-1" to="/issues/ACM-1">current</IssueLinkQuicklook>
+      <IssueLinkQuicklook issuePathId="ACM-1" to="/issues/ACM-1#interaction-1">current-decision</IssueLinkQuicklook>
       <IssueLinkQuicklook issuePathId="ACM-3" to="/issues/ACM-3#interaction-9">decision</IssueLinkQuicklook>
+      <IssueLinkQuicklook issuePathId="ACM-4" to="/issues/ACM-4#comment-42">comment-link</IssueLinkQuicklook>
+      <IssueLinkQuicklook issuePathId="ACM-5" to="/issues/ACM-5#document-spec&revision=v2">doc-revision</IssueLinkQuicklook>
     </TaskPanelPeekContext.Provider></QueryClientProvider></MemoryRouter>,
   ));
 }
@@ -54,11 +57,25 @@ it("leaves a plain click, a modified Alt-click and a link to the task on the pag
   expect(open).not.toHaveBeenCalled();
 });
 
-it("follows a link to one part of a task instead of opening the task in the panel", async () => {
+it("opens fragment links to other tasks in the side panel with their hash when opensOnClick is true, while leaving current-task and modified clicks alone", async () => {
   await render({ ...peek, opensOnClick: true });
-  click("decision");
+  expect(click("decision").defaultPrevented).toBe(true);
+  expect(open).toHaveBeenCalledWith({ taskRef: "ACM-3", title: null, hash: "#interaction-9" });
+  open.mockClear();
+
+  expect(click("comment-link").defaultPrevented).toBe(true);
+  expect(open).toHaveBeenCalledWith({ taskRef: "ACM-4", title: null, hash: "#comment-42" });
+  open.mockClear();
+
+  expect(click("doc-revision").defaultPrevented).toBe(true);
+  expect(open).toHaveBeenCalledWith({ taskRef: "ACM-5", title: null, hash: "#document-spec&revision=v2" });
+  open.mockClear();
+
+  expect(click("decision", { metaKey: true }).defaultPrevented).toBe(false);
+  click("current-decision");
   expect(open).not.toHaveBeenCalled();
-  click("other");
+
+  expect(click("other").defaultPrevented).toBe(true);
   expect(open).toHaveBeenCalledExactlyOnceWith({ taskRef: "ACM-2", title: null });
 });
 
@@ -110,4 +127,17 @@ it("omits the side panel button on the hover card and opens in the side panel on
   await act(async () => { titleLink.dispatchEvent(titleClick); });
   expect(titleClick.defaultPrevented).toBe(true);
   expect(open).toHaveBeenCalledWith({ taskRef: "ACM-2", title: "Other task" });
+});
+
+it.each([
+  ["See comment cde9461d-bc3f-4a1b-9c2d-0123456789ab for the request.", "See comment for the request."],
+  ["Write the FAQ (source comment cde9461d-bc3f-4a1b-9c2d-0123456789ab).", "Write the FAQ."],
+  ["Request ID: `cde9461d-bc3f-4a1b-9c2d-0123456789ab`. Keep it short.", "Request ID. Keep it short."],
+  ["Read /files/cde9461d-bc3f-4a1b-9c2d-0123456789ab/notes first.", "Read /files/cde9461d-bc3f-4a1b-9c2d-0123456789ab/notes first."],
+])("leaves record IDs out of the preview text of %s", async (description, shown) => {
+  const issue = { id: "one", title: "FAQ", updatedAt: new Date(0), status: "todo", priority: "medium", identifier: "ACM-2", description };
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={client}><IssueQuicklookCard issue={issue} linkTo="/issues/ACM-2" /></QueryClientProvider></MemoryRouter>,
+  ));
+  expect(container.querySelector('[data-slot="task-preview-description"]')?.textContent).toBe(shown);
 });

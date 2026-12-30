@@ -5,11 +5,20 @@ import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ComposerReplyTarget, createReplyDraft, MessageReplyButton, MessageReplyLine, MessageThreadProvider, useMessageThreadControl, useThreadComposerRef } from "./MessageThreadControls";
+import { ProjectChatRecipientContext } from "@/components/project-chat/project-chat-room";
+import { saveDraft } from "@/lib/composer-draft";
+import { buildMessageDeepLink, ComposerReplyTarget, createReplyDraft, MessageReactions, MessageReplyButton, MessageReplyLine, MessageThreadProvider, useMessageThreadControl, useThreadComposerRef } from "./MessageThreadControls";
+import { TaskChatBubble } from "./TaskChatBubble";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 
+const mockState = vi.hoisted(() => ({ artifactsV1: false }));
+
 vi.mock("@/context/ToastContext", () => ({ useToastActions: () => ({ pushToast: vi.fn() }) }));
-vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ companies: [], selectedCompany: null }) }));
+vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ companies: [], selectedCompany: null }), useOptionalCompany: () => null }));
+vi.mock("@/context/ThemeContext", () => ({ useTheme: () => ({ theme: "dark", resolvedTheme: "dark", setTheme: vi.fn() }) }));
+vi.mock("@/hooks/useArtifactsV1Enabled", () => ({
+  useArtifactsV1Enabled: () => ({ enabled: mockState.artifactsV1, loaded: true }),
+}));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -40,6 +49,7 @@ let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 
 beforeEach(() => {
+  mockState.artifactsV1 = false;
   vi.stubGlobal("requestAnimationFrame", (callback: () => void) => { callback(); return 0; });
   container = document.body.appendChild(document.createElement("div"));
   root = createRoot(container);
@@ -89,4 +99,258 @@ it.each([[undefined, "#comment-old"], ["/issues/PAP-2", "/issues/PAP-2#comment-o
     </MessageThreadProvider></QueryClientProvider></MemoryRouter>,
   ));
   expect(container.querySelector('[data-testid="task-chat-reply-line"]')?.getAttribute("href")).toBe(expected);
+});
+
+it("renders a chat bubble icon instead of literal 'You' for current-user reply references and preserves other authors", async () => {
+  const control = createThreadControl();
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={new QueryClient()}><MessageThreadProvider control={control}>
+      <MessageReplyLine target={{ id: "u1", authorName: "You", isCurrentUser: true, excerpt: "now that we have the connector aligned" }} />
+      <MessageReplyLine target={{ id: "a1", authorName: "Mayer", excerpt: "Started investigating." }} />
+      <MessageReplyLine target={{ id: "u2", authorName: "Alex", excerpt: "Can you check staging?" }} />
+      <MessageReplyLine target={{ id: "d1", authorName: "", excerpt: "Earlier message" }} />
+    </MessageThreadProvider></QueryClientProvider></MemoryRouter>,
+  ));
+
+  const lines = [...container.querySelectorAll<HTMLAnchorElement>('[data-testid="task-chat-reply-line"]')];
+  expect(lines).toHaveLength(4);
+
+  const [selfLine, agentLine, otherHumanLine, deletedLine] = lines;
+  const icon = selfLine.querySelector('[data-testid="task-chat-reply-author-icon"]');
+  expect(icon).not.toBeNull();
+  expect(icon?.tagName.toLowerCase()).toBe("svg");
+  expect(icon?.getAttribute("aria-hidden")).toBe("true");
+  expect(selfLine.textContent).toBe("now that we have the connector aligned");
+  expect(selfLine.textContent).not.toContain("You");
+  expect(selfLine.getAttribute("aria-label")).toBe("Reply to your message: now that we have the connector aligned");
+
+  expect(agentLine.querySelector('[data-testid="task-chat-reply-author-icon"]')).toBeNull();
+  expect(agentLine.textContent).toBe("MayerStarted investigating.");
+  expect(agentLine.getAttribute("aria-label")).toBeNull();
+
+  expect(otherHumanLine.querySelector('[data-testid="task-chat-reply-author-icon"]')).toBeNull();
+  expect(otherHumanLine.textContent).toBe("AlexCan you check staging?");
+
+  expect(deletedLine.querySelector('[data-testid="task-chat-reply-author-icon"]')).toBeNull();
+  expect(deletedLine.textContent).toBe("Earlier message");
+});
+
+it("brings the reply target of an unsent draft back after a reload, and not without a draft or after sending", () => {
+  const key = "paperclip:agent-chat-draft:reload", target = { id: "m", authorName: "Mayer", excerpt: "Friday works." };
+  createReplyDraft(key).set(target);
+  expect(createReplyDraft(key).get()).toBeNull();
+  saveDraft(key, "Make it shorter");
+  expect(createReplyDraft(key).get()).toBeNull();
+  createReplyDraft(key).set(target);
+  expect(createReplyDraft(key).get()).toEqual(target);
+  createReplyDraft(key).begin("attempt");
+  expect(createReplyDraft(key).get()).toBeNull();
+});
+
+it("overlaps enlarged reaction pills with the viewer's blue bubble and enlarges agent reactions without overlap", async () => {
+  const control = { ...createThreadControl(), nameOf: (actor: { type: string; id: string }) => (actor.id === "me" ? "You" : "Mayer") };
+  const createdAt = "2026-12-29T04:00:00.000Z";
+  const userReactions = [{ emoji: "👀", actors: [{ type: "agent" as const, id: "agent-1", createdAt }] }];
+  const agentReactions = [
+    { emoji: "👍", actors: [{ type: "user" as const, id: "me", createdAt }, { type: "agent" as const, id: "agent-1", createdAt }] },
+  ];
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={new QueryClient()}><MessageThreadProvider control={control}>
+      <TaskChatBubble item={{
+        id: "msg-user", kind: "message", author: "human", isCurrentUser: true, text: "Check this out", timestamp: "1m ago", reactions: userReactions,
+      }} />
+      <TaskChatBubble item={{
+        id: "msg-agent", kind: "message", author: "agent", authorName: "Mayer", text: "On it.", timestamp: "Just now", reactions: agentReactions,
+      }} />
+    </MessageThreadProvider></QueryClientProvider></MemoryRouter>,
+  ));
+
+  const reactionBars = [...container.querySelectorAll<HTMLElement>('[data-testid="task-chat-reactions"]')];
+  expect(reactionBars).toHaveLength(2);
+
+  const [userBar, agentBar] = reactionBars;
+  expect(userBar.getAttribute("data-overlap-bubble")).toBe("true");
+  expect(userBar.className).toContain("-mt-3.5");
+  const userPill = userBar.querySelector<HTMLButtonElement>("button")!;
+  expect(userPill.className).toContain("h-7");
+  expect(userPill.className).toContain("bg-background");
+  expect(userPill.className).toContain("ring-2");
+  expect(userPill.querySelector("span")?.className).toContain("text-base");
+
+  expect(agentBar.getAttribute("data-overlap-bubble")).toBeNull();
+  expect(agentBar.className).not.toContain("-mt-3.5");
+  const agentPill = agentBar.querySelector<HTMLButtonElement>("button")!;
+  expect(agentPill.className).toContain("h-7");
+  expect(agentPill.textContent).toBe("👍2");
+  expect(agentPill.querySelector("span")?.className).toContain("text-base");
+
+  act(() => userPill.click());
+  expect(control.react).toHaveBeenCalledWith("msg-user", userReactions, "👀");
+});
+
+it("does not overlap reactions when MessageReactions is rendered standalone without overlapBubble", async () => {
+  const control = createThreadControl();
+  await act(async () => root.render(
+    <MessageThreadProvider control={control}>
+      <MessageReactions messageId="m1" reactions={[{ emoji: "🎉", actors: [{ type: "user", id: "me", createdAt: "2026-12-29T04:00:00.000Z" }] }]} />
+    </MessageThreadProvider>,
+  ));
+  const bar = container.querySelector<HTMLElement>('[data-testid="task-chat-reactions"]')!;
+  expect(bar.getAttribute("data-overlap-bubble")).toBeNull();
+  expect(bar.querySelector("button")?.className).toContain("h-7");
+});
+
+it.each([
+  { label: "text + image with artifactsV1 off", artifactsV1: false, text: "Look at this\n\n![shot](/api/attachments/a1/content)", expectedOverlap: false },
+  { label: "text + file with artifactsV1 off", artifactsV1: false, text: "See attached\n\n[notes.pdf](/api/attachments/a2/content)", expectedOverlap: false },
+  { label: "text + image with artifactsV1 on", artifactsV1: true, text: "Look at this\n\n![shot](/api/attachments/a1/content)", expectedOverlap: true },
+  { label: "text + file with artifactsV1 on", artifactsV1: true, text: "See attached\n\n[notes.pdf](/api/attachments/a2/content)", expectedOverlap: true },
+  { label: "image-only with artifactsV1 off", artifactsV1: false, text: "![shot](/api/attachments/a1/content)", expectedOverlap: false },
+  { label: "image-only with artifactsV1 on", artifactsV1: true, text: "![shot](/api/attachments/a1/content)", expectedOverlap: false },
+])("sets reaction bubble overlap appropriately for own message ($label)", async ({ artifactsV1, text, expectedOverlap }) => {
+  mockState.artifactsV1 = artifactsV1;
+  const control = createThreadControl();
+  const reactions = [{ emoji: "👀", actors: [{ type: "agent" as const, id: "agent-1", createdAt: "2026-12-29T04:00:00.000Z" }] }];
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={new QueryClient()}><MessageThreadProvider control={control}>
+      <TaskChatBubble item={{
+        id: "msg-media", kind: "message", author: "human", isCurrentUser: true, text, timestamp: "1m ago", reactions,
+      }} />
+    </MessageThreadProvider></QueryClientProvider></MemoryRouter>,
+  ));
+
+  const bar = container.querySelector<HTMLElement>('[data-testid="task-chat-reactions"]')!;
+  if (expectedOverlap) {
+    expect(bar.getAttribute("data-overlap-bubble")).toBe("true");
+    expect(bar.className).toContain("-mt-3.5");
+  } else {
+    expect(bar.getAttribute("data-overlap-bubble")).toBeNull();
+    expect(bar.className).not.toContain("-mt-3.5");
+  }
+});
+
+function stubClipboard(writeText: ReturnType<typeof vi.fn>) {
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  return () => {
+    if (original) {
+      Object.defineProperty(navigator, "clipboard", original);
+    } else {
+      delete (navigator as { clipboard?: unknown }).clipboard;
+    }
+  };
+}
+
+it("builds chat, project-chat, and embedded-panel message deep links without duplicating prefixes or hashes", () => {
+  const id = "6f1c1c52-0a5e-4c39-9f0e-0f4b8d1c2a77";
+  expect(buildMessageDeepLink(id, { currentHref: "https://app.paperclip.ing/PAP/chats/mayer" }))
+    .toBe(`https://app.paperclip.ing/PAP/chats/mayer#comment-${id}`);
+  expect(buildMessageDeepLink(id, { currentHref: "https://app.paperclip.ing/PAP/chats/mayer#comment-old" }))
+    .toBe(`https://app.paperclip.ing/PAP/chats/mayer#comment-${id}`);
+  expect(buildMessageDeepLink(id, { currentHref: "https://app.paperclip.ing/PAP/projects/alpha", projectChatAgentId: "agent-2" }))
+    .toBe(`https://app.paperclip.ing/PAP/projects/alpha?chat=agent-2#comment-${id}`);
+  expect(buildMessageDeepLink(id, { currentHref: "https://app.paperclip.ing/PAP/projects/alpha?chat=agent-1", projectChatAgentId: "agent-2" }))
+    .toBe(`https://app.paperclip.ing/PAP/projects/alpha?chat=agent-2#comment-${id}`);
+  expect(buildMessageDeepLink(id, { currentHref: "https://app.paperclip.ing/PAP/chats/mayer", threadHref: "/issues/PAP-42", projectChatAgentId: "agent-2" }))
+    .toBe(`https://app.paperclip.ing/PAP/issues/PAP-42#comment-${id}`);
+});
+
+it("copies the message deep link with inline feedback and resets after the timeout", async () => {
+  vi.useFakeTimers();
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  const restoreClipboard = stubClipboard(writeText);
+  window.history.replaceState(null, "", "/PAP/chats/mayer");
+  try {
+    const id = "6f1c1c52-0a5e-4c39-9f0e-0f4b8d1c2a77";
+    const control = createThreadControl();
+    act(() => root.render(
+      <MessageThreadProvider control={control}>
+        <TaskChatBubbleActions copyText="Hello" message={{ id, text: "Hello", isCurrentUser: true }} />
+      </MessageThreadProvider>,
+    ));
+
+    const button = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-copy-link"]')!;
+    expect(button).not.toBeNull();
+    expect(button.getAttribute("aria-label")).toBe("Copy link");
+
+    await act(async () => {
+      button.click();
+      await Promise.resolve();
+    });
+
+    expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/PAP/chats/mayer#comment-${id}`);
+    expect(button.getAttribute("aria-label")).toBe("Copied link");
+    expect(button.getAttribute("title")).toBe("Copied link");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(button.getAttribute("aria-label")).toBe("Copy link");
+  } finally {
+    restoreClipboard();
+    window.history.replaceState(null, "", "/");
+    vi.useRealTimers();
+  }
+});
+
+it("includes the owning agent chat parameter when copying a link from a project chat lane", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  const restoreClipboard = stubClipboard(writeText);
+  window.history.replaceState(null, "", "/PAP/projects/alpha?chat=agent-1");
+  try {
+    const id = "6f1c1c52-0a5e-4c39-9f0e-0f4b8d1c2a77";
+    const control = createThreadControl();
+    act(() => root.render(
+      <ProjectChatRecipientContext.Provider
+        value={{
+          value: "agent:agent-2",
+          label: "Agent Two",
+          agents: [],
+          draftKey: "draft",
+          select: () => true,
+          registerComposer: () => () => {},
+          flush: () => {},
+        }}
+      >
+        <MessageThreadProvider control={control}>
+          <TaskChatBubbleActions copyText="Hello" message={{ id, text: "Hello" }} />
+        </MessageThreadProvider>
+      </ProjectChatRecipientContext.Provider>,
+    ));
+
+    const button = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-copy-link"]')!;
+    await act(async () => {
+      button.click();
+      await Promise.resolve();
+    });
+
+    expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/PAP/projects/alpha?chat=agent-2#comment-${id}`);
+  } finally {
+    restoreClipboard();
+    window.history.replaceState(null, "", "/");
+  }
+});
+
+it("shows error feedback when copying a message deep link fails", async () => {
+  const writeText = vi.fn().mockRejectedValue(new Error("denied"));
+  const restoreClipboard = stubClipboard(writeText);
+  try {
+    const id = "6f1c1c52-0a5e-4c39-9f0e-0f4b8d1c2a77";
+    const control = createThreadControl();
+    act(() => root.render(
+      <MessageThreadProvider control={control}>
+        <TaskChatBubbleActions copyText="Hello" message={{ id, text: "Hello" }} />
+      </MessageThreadProvider>,
+    ));
+
+    const button = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-copy-link"]')!;
+    await act(async () => {
+      button.click();
+      await Promise.resolve();
+    });
+
+    expect(button.getAttribute("aria-label")).toBe("Couldn’t copy link");
+  } finally {
+    restoreClipboard();
+  }
 });

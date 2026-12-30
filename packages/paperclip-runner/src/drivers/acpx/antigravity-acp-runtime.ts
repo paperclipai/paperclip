@@ -694,6 +694,11 @@ export async function openAntigravityAcpRuntime(
     steeringCapability() {
       return { steering: true, queuedFollowUp: false };
     },
+    backgroundTaskState() {
+      return !closed && active === null && !connection.lost && modeDriftError === null
+        ? { live: 0 }
+        : null;
+    },
     async steerActiveTurn(text: string, requestId: string): Promise<void> {
       const prompts = active?.requestId === requestId ? active.prompts : null;
       if (closed || !prompts) throw new AcpxTurnSettledError();

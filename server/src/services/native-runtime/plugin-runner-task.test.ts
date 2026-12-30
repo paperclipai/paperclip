@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import {
   environmentTaskErrorCodeData,
+  environmentTaskResultSchema,
   PluginEnvironmentTaskError,
   readEnvironmentTaskErrorCode,
 } from "@paperclipai/plugin-sdk";
@@ -11,13 +12,15 @@ import type { RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-ru
 import { QUALIFIED_ACPX_PROFILES, runnerLaunchPreparationDigest, runnerLaunchRunDigest, type RunnerProcessLaunchSpec } from "../../vendor/paperclip-runner/index.js";
 import { buildPluginTaskOperationError, readPluginTaskError } from "../plugin-task-error.js";
 import {
+  PROJECT_AUTH_MAX_ATTEMPTS,
   createPluginRunnerTaskOwner,
+  projectAuthRetryBackoffMs,
   verifyPluginRunnerTaskReattachment,
 } from "./plugin-runner-task.js";
 import { retireResumedPluginRunnerTask } from "./plugin-runner-task-retirement.js";
 import { readSettledPluginRunnerTaskExitState } from "./predecessor-retirement.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
-import { RemoteRunnerRecoveryError, readRemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
+import { RemoteRunnerRecoveryError, formatStoppedPluginTaskCompletionDiagnostic, readRemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
 
 const sockets = vi.hoisted(() => ({ create: null as (() => unknown) | null }));
 vi.mock("ws", async importOriginal => {
@@ -1913,6 +1916,70 @@ describe("verifyPluginRunnerTaskReattachment", () => {
     expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
   });
 
+  it("records the provider's error code when the provider set the stopped Runner's exit code", async () => {
+    const task = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "status") {
+        return {
+          kind: "status",
+          taskId: "task",
+          phase: "failed",
+          exitCode: 1,
+          executionStopped: true,
+          sessionStateAvailable: false,
+          errorCode: "task_root_checkin_failed",
+        };
+      }
+      if (operation.kind === "read_state") {
+        throw new Error("session state unavailable");
+      }
+      throw new Error(`unexpected operation: ${operation.kind}`);
+    });
+
+    const caught = await verifyPluginRunnerTaskReattachment(task, requirements.identity).catch(error => error);
+    expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+      stage: "process_verification",
+      reason: "process_not_running",
+      runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=false\nproviderErrorCode=task_root_checkin_failed\ndurableState=not_retained",
+    });
+  });
+
+  it("includes the provider's error code in the stopped plugin task completion diagnostic", () => {
+    const status = environmentTaskResultSchema.parse({
+      kind: "status",
+      taskId: "task",
+      phase: "failed",
+      exitCode: 1,
+      executionStopped: true,
+      sessionStateAvailable: true,
+      errorCode: "task_root_checkin_failed",
+    });
+    if (status.kind !== "status") throw new Error("expected status");
+    expect(formatStoppedPluginTaskCompletionDiagnostic({
+      status,
+      exitedDiagnostics: {},
+      durableState: "not_retained",
+      redact: text => text,
+    })).toBe("plugin task phase=failed exitCode=1 sessionStateAvailable=true providerErrorCode=task_root_checkin_failed");
+    expect(environmentTaskResultSchema.safeParse({
+      kind: "status", taskId: "task", phase: "failed", errorCode: "bad code with spaces",
+    }).success).toBe(false);
+  });
+
+  it("keeps the plugin task status and provider error code when long saved Runner diagnostics fill the bound", () => {
+    const longDiagnostics = ["a", "b", "c", "d"].map(letter => letter.repeat(500));
+    const diagnostic = formatStoppedPluginTaskCompletionDiagnostic({
+      status: { phase: "failed", exitCode: 1, sessionStateAvailable: true, errorCode: "task_root_checkin_failed" },
+      exitedDiagnostics: { runnerLifecycle: "ready", runnerDiagnostics: longDiagnostics },
+      durableState: "read",
+      redact: text => text,
+    });
+    expect(diagnostic.length).toBeLessThanOrEqual(1_000);
+    expect(diagnostic.startsWith(
+      "plugin task phase=failed exitCode=1 sessionStateAvailable=true providerErrorCode=task_root_checkin_failed lifecycle=ready diagnostics=",
+    )).toBe(true);
+    expect(diagnostic.endsWith("d".repeat(500))).toBe(true);
+  });
+
   it("still throws process_not_running when best-effort read_state fails or mismatches identity", async () => {
     const failingTask = vi.fn(async (operation: any): Promise<unknown> => {
       if (operation.kind === "status") {
@@ -3559,6 +3626,57 @@ describe("plugin runner task error cause preservation", () => {
       }
     });
 
+    it("keeps retrying while the Launcher answers 409 for its whole 20s mount refresh, then adopts the Runner", async () => {
+      const recordedDelays: number[] = [];
+      let clock = 1_000_000;
+      const refreshEndsAt = clock + 20_000;
+      const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+      timerDelays.capture = recordedDelays;
+      timerDelays.onDelay = ms => {
+        clock += ms;
+      };
+      try {
+        const { task } = provider();
+        const perform = task.getMockImplementation()!;
+        let attempts = 0;
+        task.mockImplementation(async op => {
+          if (op.kind === "check_project_auth") {
+            attempts += 1;
+            clock += 1_300;
+            if (clock < refreshEndsAt) throw retryableCheckAuthError();
+          }
+          return perform(op);
+        });
+        const owner = createPluginRunnerTaskOwner({
+          taskId: "task",
+          task,
+          projectIds: ["project-retained"],
+          harness: "antigravity",
+          projectAuthCheckVersion: 1,
+          adoptIdentity: requirements.identity,
+        });
+
+        await expect(
+          owner.driver.authorizeRunnerAdoption!("retained-configuration", requirements.identity),
+        ).resolves.toBeUndefined();
+        expect(clock).toBeGreaterThanOrEqual(refreshEndsAt);
+        expect(attempts).toBeGreaterThan(3);
+        expect(recordedDelays).toEqual(
+          Array.from({ length: attempts - 1 }, (_, attempt) => projectAuthRetryBackoffMs(attempt)),
+        );
+      } finally {
+        now.mockRestore();
+        timerDelays.onDelay = null;
+        timerDelays.capture = null;
+      }
+    });
+
+    it("spreads the default check_project_auth backoff across the Launcher's 20s mount refresh", () => {
+      const delays = Array.from({ length: PROJECT_AUTH_MAX_ATTEMPTS - 1 }, (_, attempt) => projectAuthRetryBackoffMs(attempt));
+      expect(delays.reduce((total, next) => total + next, 0)).toBeGreaterThanOrEqual(20_000);
+      expect(delays.reduce((total, next) => total + next, 0)).toBeLessThan(45_000);
+    });
+
     it("retries transient retryable worker_exception during prepareLaunch check_project_auth", async () => {
       const { task } = provider();
       const perform = task.getMockImplementation()!;
@@ -3676,7 +3794,7 @@ describe("plugin runner task error cause preservation", () => {
       expect(attempts).toBe(1);
     });
 
-    it("stops after bounded attempt exhaustion (3 attempts) on persistent retryable check_project_auth failures", async () => {
+    it("stops after bounded attempt exhaustion on persistent retryable check_project_auth failures", async () => {
       const { task } = provider();
       const perform = task.getMockImplementation()!;
       let attempts = 0;
@@ -3700,7 +3818,7 @@ describe("plugin runner task error cause preservation", () => {
       await expect(
         owner.driver.authorizeRunnerAdoption!("retained-configuration", requirements.identity),
       ).rejects.toThrow("Plugin-provided Runner execution operation unavailable");
-      expect(attempts).toBe(3);
+      expect(attempts).toBe(PROJECT_AUTH_MAX_ATTEMPTS);
     });
 
     it("does not retry once the 45s retry window is exceeded (e.g. a 60s rpc_timeout)", async () => {

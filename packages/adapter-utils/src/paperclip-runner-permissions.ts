@@ -1,5 +1,5 @@
 export type PaperclipRunnerProvider =
-  "codex" | "opencode" | "claude_managed" | "aws_agentcore" | "azure_foundry" | "acpx" | "openai_dot" | "grok_bot" | "muse" | "cursor_cloud";
+  "codex" | "opencode" | "claude_managed" | "aws_agentcore" | "azure_foundry" | "acpx" | "openai_dot" | "grok_bot" | "claude_duet" | "muse" | "cursor_cloud";
 
 export type CodexPermissionMode = "never" | "on-request" | "untrusted";
 export type OpenCodePermissionMode = "allow" | "ask" | "deny";
@@ -111,6 +111,7 @@ export const PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES = {
     description:
       "Microsoft Foundry runs your deployed custom agent over Responses or A2A. Optional scoped Paperclip MCP tools retain company permissions.",
   },
+  claude_duet: { configurable: false, defaultMode: "provider-managed", options: [], description: "Claude Duet uses the assigned Paperclip tools and its own apps. Anthropic manages the model. Usage and remote interruption are unavailable." },
   grok_bot: { configurable: false, defaultMode: "provider-managed", options: [], description: "Grok Bot uses first-party Paperclip tools and retains its native apps. Grok manages its model; spending, live steering, provider transcript streaming and remote interruption are unavailable." },
   muse: { configurable: false, defaultMode: "provider-managed", options: [], description: "Muse uses the admitted Paperclip tool catalog and its own approved tools. Provider usage is unavailable and remote stop is best effort." },
   openai_dot: { configurable: false, defaultMode: "provider-managed", options: [], description: "Dot uses the admitted Paperclip tool catalog. OpenAI manages its model and other tools; provider usage and global interruption are unavailable." },
@@ -160,7 +161,7 @@ export function isPaperclipRunnerProvider(
     value === "claude_managed" ||
     value === "aws_agentcore" ||
     value === "azure_foundry" ||
-    value === "acpx" || value === "openai_dot" || value === "grok_bot" || value === "muse" || value === "cursor_cloud"
+    value === "acpx" || value === "openai_dot" || value === "grok_bot" || value === "claude_duet" || value === "muse" || value === "cursor_cloud"
   );
 }
 

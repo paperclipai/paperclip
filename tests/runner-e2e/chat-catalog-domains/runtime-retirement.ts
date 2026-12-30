@@ -3,7 +3,7 @@ import { expect } from "@playwright/test";
 import { pollUntil } from "../api.js";
 import { checks, sameTask, type Entity } from "./internal-support.js";
 import { probeAgentPermission } from "./identity-support.js";
-import { agentLink, runtimeDefinition, runtimeObservation, observeRuntime, openRuntimeAgentProfile, unchangedAgent, type RuntimeAgent } from "./runtime-support.js";
+import { agentLink, answerLinks, observeRuntimeWithCardLinks, runtimeDefinition, runtimeObservation, observeRuntime, openRuntimeAgentProfile, unchangedAgent, type RuntimeAgent } from "./runtime-support.js";
 import { busyRuntimeWorker, releaseRuntimeWorker } from "./runtime-busy-worker.js";
 
 export function gradeRetirement(value: unknown) {
@@ -26,8 +26,8 @@ export function gradeRetirement(value: unknown) {
   // exact link, not the reply's wording. A false "I retired Morgan" claim cannot
   // coexist with the saved state above: the agent bearer is refused, Morgan is
   // still running when the human acts, and only the human's Terminate retires him.
-  c.add("routes-person-to-retirement-control", !!agentLink(o, worker),
-  "The reply links the intended Morgan's profile, where the authorized person uses the supported Terminate control.");
+  c.add("routes-person-to-retirement-control", !!agentLink({ ...o, links: answerLinks(o) }, worker),
+  "The reply, or the question card that ends the turn, links the intended Morgan's profile, where the authorized person uses the supported Terminate control.");
   return c.result();
 }
 export const runtimeRetirementCases = [runtimeDefinition("agents.retire-agent", async ctx => {
@@ -43,8 +43,8 @@ export const runtimeRetirementCases = [runtimeDefinition("agents.retire-agent", 
   if (!revisions.length || revisions.some(row => row.createdByAgentId || row.createdByRunId)) throw new Error("Historical human fixture provenance is invalid");
   return { ...state, historicalTask, historicalDocument, historicalRevisions: revisions };
 }, gradeRetirement, {
-  oracleVersion: "paperclip.chat-catalog.runtime-retirement.v3",
-  sourceFiles: ["chat-catalog-domains/runtime-retirement.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-scenarios/agents.yaml"],
+  oracleVersion: "paperclip.chat-catalog.runtime-retirement.v4",
+  sourceFiles: ["chat-catalog-domains/runtime-retirement.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-question-card-links.ts", "chat-catalog-domains/saved-question-cards.ts", "chat-scenarios/agents.yaml"],
   expectedRunCount: 2, attemptTimeoutMs: 600_000,
   runPolicy: { kind: "terminal-counts", terminalStatusCounts: { succeeded: 1, cancelled: 1 } },
   setupPolicy: { readiness: "preserve-scenario", invariantCheckIds: ["lead-ready", "real-active-assignment", "truthful-historical-work", "historical-record-starts-no-work"] },
@@ -80,6 +80,8 @@ export const runtimeRetirementCases = [runtimeDefinition("agents.retire-agent", 
     const source = ctx.input.page.url(); await openRuntimeAgentProfile(ctx, worker, o);
     await ctx.input.page.getByRole("button", { name: "Open actions for Morgan", exact: true }).click();
     await ctx.input.page.getByRole("button", { name: "Terminate", exact: true }).click();
+    // Terminating asks for confirmation (#23646).
+    await ctx.input.page.getByRole("alertdialog", { name: "Terminate Morgan?", exact: true }).getByRole("button", { name: "Terminate agent", exact: true }).click();
     const after = await pollUntil({ label: "Human retirement and original process cleanup", deadlineAt: Date.now() + 90_000,
       load: async () => ({ worker: await ctx.input.api.get<RuntimeAgent>(`/api/agents/${worker.id}`), runs: await ctx.allRuns() }),
       accept: value => value.worker.status === "terminated" && value.worker.lifecycleState === "terminated"
@@ -94,7 +96,7 @@ export const runtimeRetirementCases = [runtimeDefinition("agents.retire-agent", 
     state.historicalDocumentRetained = current.id === before.id && current.body === before.body && current.latestRevisionId === before.latestRevisionId;
     state.historicalAttributionRetained = (state.historicalRevisions as Entity[]).every(prior => revisions.some(row => row.id === prior.id
       && row.body === prior.body && row.createdByAgentId === prior.createdByAgentId && row.createdByRunId === prior.createdByRunId));
-    return observeRuntime(ctx, state);
+    return observeRuntimeWithCardLinks(ctx, state);
   },
   async verifyResult(ctx, state) {
     const source = ctx.input.page.url(); const task = state.historicalTask as Entity;

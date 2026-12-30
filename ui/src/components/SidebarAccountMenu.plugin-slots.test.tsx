@@ -22,8 +22,15 @@ vi.mock("@/api/auth", () => ({
   },
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => ({ stackSlug: "acme", cloudBaseUrl: "https://app.paperclip.ing" }),
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => ({
+    status: "ok",
+    auth: {
+      externalSignInUrl: "https://app.paperclip.ing/v1/stacks/acme/entry-redirect",
+      externalSignOutUrl: "/cloud/logout",
+      providerLabel: "Paperclip Cloud",
+    },
+  }),
 }));
 
 vi.mock("@/hooks/useHiddenSettings", () => ({

@@ -127,8 +127,14 @@ describe("AuthPage", () => {
     return { root, queryClient };
   }
 
-  it.each(["https://my.paperclip.app", "https://my-staging.paperclip.app"])("recovers Cloud auth through %s without rendering an instance form", async (origin) => {
-    healthMock.mockResolvedValue({ cloud: { managed: true, managedBy: "paperclip-cloud", cloudBaseUrl: origin, stackSlug: "team" } });
+  it.each(["https://my.paperclip.app", "https://my-staging.paperclip.app"])("recovers external auth through %s without rendering an instance form", async (origin) => {
+    healthMock.mockResolvedValue({
+      auth: {
+        externalSignInUrl: `${origin}/v1/stacks/team/entry-redirect`,
+        externalSignOutUrl: "/cloud/logout",
+        providerLabel: "Paperclip Cloud",
+      },
+    });
     const { root } = await mount("/auth?next=%2FTEST%2Fissues%2FTEST-1%3Ftab%3Dactivity%23comment");
     await vi.waitFor(() => expect(beginCloudSignInMock).toHaveBeenCalledTimes(1));
     const target = new URL(beginCloudSignInMock.mock.calls[0][0]);
@@ -155,8 +161,14 @@ describe("AuthPage", () => {
     await act(() => root.unmount());
   });
 
-  it("offers a manual Cloud retry after the automatic recovery limit", async () => {
-    healthMock.mockResolvedValue({ cloud: { managed: true, managedBy: "paperclip-cloud", cloudBaseUrl: "https://my.paperclip.app", stackSlug: "team" } });
+  it("offers a manual external retry after the automatic recovery limit", async () => {
+    healthMock.mockResolvedValue({
+      auth: {
+        externalSignInUrl: "https://my.paperclip.app/v1/stacks/team/entry-redirect",
+        externalSignOutUrl: "/cloud/logout",
+        providerLabel: "Paperclip Cloud",
+      },
+    });
     beginCloudSignInMock.mockReturnValue(false);
     const { root } = await mount();
     await vi.waitFor(() => expect(container.textContent).toContain("Continue to Paperclip Cloud"));
@@ -164,8 +176,14 @@ describe("AuthPage", () => {
     await act(() => root.unmount());
   });
 
-  it("keeps incomplete Cloud configuration out of the instance form", async () => {
-    healthMock.mockResolvedValue({ cloud: { managed: true, managedBy: "paperclip-cloud", cloudBaseUrl: null, stackSlug: null } });
+  it("keeps incomplete external auth configuration out of the instance form", async () => {
+    healthMock.mockResolvedValue({
+      auth: {
+        externalSignInUrl: null,
+        externalSignOutUrl: "/cloud/logout",
+        providerLabel: "Paperclip Cloud",
+      },
+    });
     const { root } = await mount();
     await vi.waitFor(() => expect(container.textContent).toContain("Cloud sign-in is unavailable"));
     expect(container.querySelector("form")).toBeNull();

@@ -16,7 +16,9 @@ export function runStartupStageLabel(
   sessionResumed = false,
 ): string | null {
   if (!stage) return null;
-  if (stage === "starting_agent" && sessionResumed) return "Resuming session";
+  if (sessionResumed && stage === "starting_agent") {
+    return "Resuming session";
+  }
   return RUN_STARTUP_STAGE_LABELS[stage] ?? null;
 }
 
@@ -40,9 +42,22 @@ export function startupLabelHoldMs(label: string | null): number {
 }
 
 /** How long `label` must still wait before it replaces `shown`; zero or less when it can show now. */
-function heldLabelWaitMs(label: string | null, since: number, shown: string | null, shownAt: number, now: number): number {
+function heldLabelWaitMs(
+  label: string | null,
+  since: number,
+  shown: string | null,
+  shownAt: number,
+  now: number,
+  immediateEnd = false,
+): number {
+  if (label === null && immediateEnd) return 0;
   const delay = label === null ? 0 : STARTUP_LABEL_SHOW_DELAY_MS - (now - since);
   return Math.max(delay, startupLabelHoldMs(shown) - (now - shownAt));
+}
+
+export interface UseHeldLabelOptions {
+  /** When true, clearing the label (`null`) transitions immediately without holding the previous subtitle. */
+  immediateEnd?: boolean;
 }
 
 /**
@@ -50,10 +65,12 @@ function heldLabelWaitMs(label: string | null, since: number, shown: string | nu
  * shows once it has stayed current for the show delay, so a step too short to
  * name never appears, and once the shown label has been up long enough to
  * read. Labels that came and went in between are skipped. The end of startup
- * (null) needs no delay, because it is not a guess about a step's length, but
- * the last label is still held so that it can be read.
+ * (null) needs no delay, because it is not a guess about a step's length, and
+ * clears immediately on resumed warm turns so sub-second warm turns never hold
+ * a stale startup subtitle over active thinking.
  */
-export function useHeldLabel(label: string | null): string | null {
+export function useHeldLabel(label: string | null, options?: UseHeldLabelOptions): string | null {
+  const immediateEnd = options?.immediateEnd === true;
   // The first label shows at once: a task opened during startup may show a stage that has been current for a while,
   // and the default in its place, `Thinking`, would be wrong.
   const [shown, setShown] = useState(label);
@@ -63,20 +80,20 @@ export function useHeldLabel(label: string | null): string | null {
   if (currentRef.current.label !== label) currentRef.current = { label, since: Date.now() };
   // Once the delay and the hold have passed, show the change in this render, not a later one.
   const ready = label !== shown &&
-    heldLabelWaitMs(label, currentRef.current.since, shown, shownAtRef.current, Date.now()) <= 0;
+    heldLabelWaitMs(label, currentRef.current.since, shown, shownAtRef.current, Date.now(), immediateEnd) <= 0;
   useEffect(() => {
     if (label === shown) return;
     const show = () => {
       shownAtRef.current = Date.now();
       setShown(label);
     };
-    const remainingMs = heldLabelWaitMs(label, currentRef.current.since, shown, shownAtRef.current, Date.now());
+    const remainingMs = heldLabelWaitMs(label, currentRef.current.since, shown, shownAtRef.current, Date.now(), immediateEnd);
     if (remainingMs <= 0) {
       show();
       return;
     }
     const timer = setTimeout(show, remainingMs);
     return () => clearTimeout(timer);
-  }, [label, shown]);
+  }, [label, shown, immediateEnd]);
   return ready ? label : shown;
 }
