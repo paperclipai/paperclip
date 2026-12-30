@@ -182,6 +182,7 @@ describe("Telegram chaos & stress regressions (unit)", () => {
     ["```sh\necho $1-$2\n```", "```sh\necho $1-$2\n```"],
     ["https://example.com/?low=$5&high=$9", "https://example.com/?low=$5&high=$9"],
     ["$x + 1$, $2+2$ and $$a^2$$ for $5", "$x + 1$, $2+2$ and $$a^2$$ for \\$5"],
+    ["$$\\text{Cost: \\$5}$$ for $5", "$$\\text{Cost: \\$5}$$ for \\$5"],
     ["One price, $5", "One price, $5"],
   ])("escapes only the prices in %j", (markdown, expected) => {
     expect(formatTelegramRichMessage({ markdown })).toEqual({ markdown: expected });

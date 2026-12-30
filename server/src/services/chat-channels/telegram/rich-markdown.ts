@@ -7,7 +7,7 @@ type MarkdownNode = {
 };
 
 const ESCAPE_FORMULA_OR_DOLLAR =
-  /\\[^]|\$\$[^$]+\$\$|\$(?!\s)(?:\\.|[^\\$\n])+(?<!\s)\$(?!\d)|\$/g;
+  /\\[^]|\$\$(?:\\[^]|[^\\$])+\$\$|\$(?!\s)(?:\\.|[^\\$\n])+(?<!\s)\$(?!\d)|\$/g;
 
 function verbatimRanges(node: MarkdownNode, markdown: string): [number, number][] {
   const start = node.position?.start.offset;
