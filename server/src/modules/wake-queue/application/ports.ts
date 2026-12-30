@@ -22,6 +22,18 @@ export type LockedIssueExecution = {
    * work stays put and no recovery is planned for it.
    */
   handoffAssigneeAgentId?: string;
+  /**
+   * Secondary issues whose execution/checkout lock was released by this finishing run
+   * (for example, an issue checked out while another issue's run was active). Their
+   * deferred wakes are drained once their lock clears, without running primary-issue
+   * recovery on them.
+   */
+  secondaryIssues?: IssueSnapshot[];
+  /**
+   * When set, primary-issue release/recovery was already decided by the lock adapter;
+   * `runReleaseDrain` preserves this outcome while still draining `secondaryIssues`.
+   */
+  primaryOutcome?: ReleaseOutcome;
   primaryIssue: IssueSnapshot;
   run: RunSnapshot;
 };

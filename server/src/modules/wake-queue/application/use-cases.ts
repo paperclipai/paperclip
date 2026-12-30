@@ -127,25 +127,19 @@ export type ReleaseIssueExecutionInput = {
 type PauseHoldFacts = Awaited<ReturnType<WakeQueueTransaction["getPauseHoldFacts"]>>;
 
 /**
- * Drains the deferred-wake queue for the issue a run just released, in
- * `requestedAt` order, promoting at most one wake. When the queue empties
- * without a promotion, decides the release-recovery outcome. Every read and
- * write happens through `ports`, already bound to the module's own
- * transaction by the caller.
+ * Drains the deferred-wake queue for one issue whose lock just cleared, in
+ * `requestedAt` order, promoting at most one wake. Returns the promotion
+ * result if a wake was promoted, or `null` when the queue emptied without a
+ * promotion.
  */
-async function runReleaseDrain(
-  locked: LockedIssueExecution,
+async function drainDeferredWakesForIssue(
+  issue: IssueSnapshot,
+  run: RunSnapshot,
   ports: { host: WakeQueueHost; transaction: WakeQueueTransaction },
   input: ReleaseIssueExecutionInput,
-): Promise<ReleaseTransactionResult> {
-  const { run } = locked;
-  const issue = locked.primaryIssue;
-  const postCommitEffects: PostCommitEffect[] = [];
-
-  if (locked.recoveryOnly) {
-    return runReleaseRecoveryTail(issue, run, ports.host, ports.transaction, input, postCommitEffects);
-  }
-
+  postCommitEffects: PostCommitEffect[],
+  options: { handoffAssigneeAgentId?: string; isSecondaryIssue?: boolean } = {},
+): Promise<ReleaseTransactionResult | null> {
   // Each `continue` path either excludes a pending handoff receipt from
   // this drain or leaves the wake row off the
   // `deferred_issue_execution` status, so the next queue read cannot
@@ -170,7 +164,7 @@ async function runReleaseDrain(
     }
     processedWakeIds.add(candidate.id);
 
-    if (locked.handoffAssigneeAgentId && candidate.agentId !== locked.handoffAssigneeAgentId) {
+    if (options.handoffAssigneeAgentId && candidate.agentId !== options.handoffAssigneeAgentId) {
       preservedWakeIds.push(candidate.id);
       continue;
     }
@@ -214,7 +208,7 @@ async function runReleaseDrain(
       !candidate.preservesIndependentContinuation && candidate.queuedCommentIds.length > 0 &&
       ["issue_commented", "issue_reopened_via_comment"].includes(candidate.wakeReason ?? candidate.reason ?? "");
     if (ordinaryTaskComment && candidate.agentId !== issue.assigneeAgentId) {
-      if (input.resumeStrandedQueue || run.agentId !== issue.assigneeAgentId) {
+      if (options.isSecondaryIssue || input.resumeStrandedQueue || run.agentId !== issue.assigneeAgentId) {
         // The old owner can release before assignment admission adopts these
         // exact IDs. Leave its receipt intact, skip it for this drain, and let
         // a current-assignee wake behind it proceed.
@@ -352,10 +346,62 @@ async function runReleaseDrain(
     return promoted;
   }
 
-  // A stopped run never plans recovery for itself, including after a handoff.
-  if (locked.handoffAssigneeAgentId) return { outcome: { kind: "released" }, postCommitEffects };
+  return null;
+}
 
-  return runReleaseRecoveryTail(issue, run, ports.host, ports.transaction, input, postCommitEffects);
+/**
+ * Drains the deferred-wake queue for the issue a run just released, in
+ * `requestedAt` order, promoting at most one wake. When the queue empties
+ * without a promotion, decides the release-recovery outcome. Also drains any
+ * released secondary issues' deferred queues without running recovery on them.
+ * Every read and write happens through `ports`, already bound to the module's
+ * own transaction by the caller.
+ */
+async function runReleaseDrain(
+  locked: LockedIssueExecution,
+  ports: { host: WakeQueueHost; transaction: WakeQueueTransaction },
+  input: ReleaseIssueExecutionInput,
+): Promise<ReleaseTransactionResult> {
+  const { run } = locked;
+  const issue = locked.primaryIssue;
+  const postCommitEffects: PostCommitEffect[] = [];
+
+  let primaryResult: ReleaseTransactionResult;
+  if (locked.primaryOutcome) {
+    primaryResult = { outcome: locked.primaryOutcome, postCommitEffects };
+  } else if (locked.recoveryOnly) {
+    primaryResult = await runReleaseRecoveryTail(issue, run, ports.host, ports.transaction, input, postCommitEffects);
+  } else {
+    const promoted = await drainDeferredWakesForIssue(
+      issue,
+      run,
+      ports,
+      input,
+      postCommitEffects,
+      { handoffAssigneeAgentId: locked.handoffAssigneeAgentId },
+    );
+    if (promoted) {
+      primaryResult = promoted;
+    } else if (locked.handoffAssigneeAgentId) {
+      // A stopped run never plans recovery for itself, including after a handoff.
+      primaryResult = { outcome: { kind: "released" }, postCommitEffects };
+    } else {
+      primaryResult = await runReleaseRecoveryTail(issue, run, ports.host, ports.transaction, input, postCommitEffects);
+    }
+  }
+
+  for (const secondaryIssue of locked.secondaryIssues ?? []) {
+    await drainDeferredWakesForIssue(
+      secondaryIssue,
+      run,
+      ports,
+      input,
+      postCommitEffects,
+      { isSecondaryIssue: true },
+    );
+  }
+
+  return primaryResult;
 }
 
 /**

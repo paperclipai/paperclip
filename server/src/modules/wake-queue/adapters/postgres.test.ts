@@ -2343,5 +2343,99 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
         unsubscribe();
       }
     });
+
+    it.each([
+      { label: "active primary issue", primaryStatus: "in_progress" as const },
+      { label: "already-done primary issue (early release exit)", primaryStatus: "done" as const },
+    ])("promotes a secondary issue's deferred wake when the primary run finishes ($label)", async ({ primaryStatus }) => {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      const primaryIssueId = randomUUID();
+      const secondaryIssueId = randomUUID();
+      const primaryRunId = randomUUID();
+      const now = new Date();
+
+      await db.insert(companies).values({ id: companyId, name: "Secondary Release Co", issuePrefix: `SR${companyId.slice(0, 4)}` });
+      await db.insert(agents).values({ id: agentId, companyId, name: "Runner Agent", status: "running", adapterType: "paperclip_runner" });
+      await db.insert(heartbeatRuns).values({
+        id: primaryRunId,
+        companyId,
+        agentId,
+        status: "succeeded",
+        finishedAt: now,
+        invocationSource: "assignment",
+        contextSnapshot: { issueId: primaryIssueId, taskId: primaryIssueId },
+      });
+      await db.insert(issues).values([
+        {
+          id: primaryIssueId,
+          companyId,
+          title: "Primary Issue A",
+          status: primaryStatus,
+          assigneeAgentId: agentId,
+          executionRunId: primaryRunId,
+          checkoutRunId: primaryRunId,
+          issueNumber: 1,
+          identifier: `SR-1`,
+        },
+        {
+          id: secondaryIssueId,
+          companyId,
+          title: "Secondary Issue B (no prior B-scoped run)",
+          status: "in_progress",
+          assigneeAgentId: agentId,
+          executionRunId: primaryRunId,
+          checkoutRunId: primaryRunId,
+          issueNumber: 2,
+          identifier: `SR-2`,
+        },
+      ]);
+
+      const [deferredWakeRow] = await db.insert(agentWakeupRequests).values({
+        companyId,
+        agentId,
+        source: "assignment",
+        triggerDetail: "system",
+        reason: "issue_assigned",
+        status: "deferred_issue_execution",
+        payload: {
+          issueId: secondaryIssueId,
+          _paperclipWakeContext: {
+            issueId: secondaryIssueId,
+            taskId: secondaryIssueId,
+            wakeReason: "issue_assigned",
+          },
+        },
+      }).returning();
+
+      const release = createReleaseIssueExecution({
+        issueLock: createPostgresWakeQueueAdapter(db, stubDeps),
+        recovery: {
+          escalateStrandedAssignedIssue: async () => undefined,
+          escalateStrandedRecoveryIssueInPlace: async () => undefined,
+        },
+      });
+      const result = await release({
+        companyId,
+        runId: primaryRunId,
+        now,
+        suppressImmediateRecovery: true,
+      });
+
+      const [updatedSecondary] = await db.select().from(issues).where(eq(issues.id, secondaryIssueId));
+      const [updatedWake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, deferredWakeRow.id));
+      expect(updatedWake?.status).toBe("queued");
+      expect(updatedWake?.runId).toBeTruthy();
+      expect(updatedSecondary?.checkoutRunId).toBeNull();
+      expect(updatedSecondary?.executionRunId).toBe(updatedWake?.runId);
+
+      const [promotedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, updatedWake!.runId!));
+      expect(promotedRun?.status).toBe("queued");
+      expect((promotedRun?.contextSnapshot as Record<string, unknown> | null)?.issueId).toBe(secondaryIssueId);
+      expect(result.postCommitEffects).toContainEqual(expect.objectContaining({
+        kind: "run_queued",
+        run: expect.objectContaining({ id: promotedRun!.id }),
+      }));
+    });
   });
 });

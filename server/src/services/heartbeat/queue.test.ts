@@ -2043,6 +2043,82 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.executeRun).not.toHaveBeenCalled();
   });
 
+  it("resumes a stranded deferred wake for a secondary issue that has never had its own run", async () => {
+    const companyId = randomUUID();
+    const userId = `user-${randomUUID()}`;
+    const agentId = randomUUID();
+    const secondaryIssueId = randomUUID();
+    const now = new Date();
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Owner",
+      email: `${userId}@example.com`,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(companies).values({ id: companyId, name: "No Prior Run Co", issuePrefix: `NR${companyId.slice(0, 4)}` });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "owner",
+    });
+    const [agent] = await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Runner Agent",
+      status: "idle",
+      adapterType: "process",
+      adapterConfig: {},
+    }).returning();
+    await db.insert(issues).values({
+      id: secondaryIssueId,
+      companyId,
+      title: "Secondary Issue Without Prior Run",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+      responsibleUserId: userId,
+      executionRunId: null,
+      issueNumber: 1,
+      identifier: "NR-1",
+    });
+    const [wake] = await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "assignment",
+      triggerDetail: "system",
+      reason: "issue_assigned",
+      status: "deferred_issue_execution",
+      requestedByActorType: "system",
+      payload: {
+        issueId: secondaryIssueId,
+        _paperclipWakeContext: {
+          issueId: secondaryIssueId,
+          taskId: secondaryIssueId,
+          wakeReason: "issue_assigned",
+        },
+      },
+    }).returning();
+
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(agent);
+    await createHeartbeatQueue(db, deps).resumeDeferredExecutionReceipts({
+      companyId,
+      onError: (err) => { throw err; },
+    });
+
+    const [updatedWake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    expect({ updatedWake: { status: updatedWake?.status, runId: updatedWake?.runId, payload: updatedWake?.payload }, runsCount: runs.length }).toMatchObject({
+      updatedWake: { status: "coalesced" },
+      runsCount: 1,
+    });
+    expect(updatedWake?.runId).toBe(runs[0]?.id);
+    expect(["queued", "running"]).toContain(runs[0]?.status);
+    expect((runs[0]?.contextSnapshot as Record<string, unknown> | null)?.issueId).toBe(secondaryIssueId);
+  });
+
   it.each(["claimed", "cancelled"] as const)("releases a running claim while preserving a %s wake", async (wakeStatus) => {
     const { run, issue, wake } = await fixture();
     await db.update(agentWakeupRequests).set({ status: wakeStatus }).where(eq(agentWakeupRequests.id, wake.id));

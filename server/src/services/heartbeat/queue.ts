@@ -3332,7 +3332,88 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ));
         }
       }
-      if (!latest || !latest.finishedAt || !isHeartbeatRunTerminalStatus(latest.status)) continue;
+      if (!latest) {
+        // A wake deferred behind another issue's run (e.g. secondary checkout)
+        // has no prior run scoped to this issue. Once its execution lock is
+        // cleared and no execution blocker or explicit wait holds it, re-admit
+        // the saved wake directly so it does not stall indefinitely.
+        if (wake.payload?.executionWait) continue;
+        if (await getExecutionBlocker(db, wake.companyId, issueIdStr)) continue;
+        if (wake.idempotencyKey?.startsWith("chat-inbound:")) {
+          const chatScope = { companyId: wake.companyId, issueId: issueIdStr, requestId: wake.id };
+          await resumeDeferredChatWake(db, { ...chatScope, agentId: wake.agentId, recoverySweep: true })
+            .then(decline => decline ?? null, err => err instanceof PersistedExecutionWaitRefusal ? null : deferredChatWakeDeclineForError(err))
+            .then(async decline => {
+              if (!decline) {
+                if (wake.payload?.[DEFERRED_CHAT_WAKE_RETRY_KEY]) await clearDeferredChatWakeRetry(db, chatScope);
+                return;
+              }
+              const recorded = await recordDeferredChatWakeDecline(db, chatScope, decline);
+              if (!recorded) return;
+              logger.warn({ requestId: wake.id, reason: recorded.reason, outcome: recorded.outcome, attempts: recorded.attempts,
+                silent: "silent" in recorded ? recorded.silent : undefined }, "saved chat source could not resume after recovery");
+              if (recorded.outcome === "retry") scope.onDeferredDeadline?.(recorded.nextAttemptAt);
+            }).catch(err => {
+              scope.onError?.(err);
+              logger.warn({ err, requestId: wake.id }, "saved chat source could not record its resume outcome");
+            });
+          continue;
+        }
+        const [issueRow] = await db
+          .select({ status: issues.status })
+          .from(issues)
+          .where(and(eq(issues.companyId, wake.companyId), eq(issues.id, issueIdStr)))
+          .limit(1);
+        if (!issueRow) continue;
+        if (issueRow.status === "done" || issueRow.status === "cancelled") {
+          const isUserReopenable =
+            wake.requestedByActorType === "user" &&
+            (queuedCommentIdsFromWakePayload(wake.payload).length > 0 ||
+              wake.payload?.mutation === "interaction" ||
+              wake.reason === "issue_reopened_via_comment");
+          if (!isUserReopenable) {
+            const now = new Date();
+            await db.update(agentWakeupRequests).set({
+              status: "cancelled",
+              finishedAt: now,
+              updatedAt: now,
+              error: "Deferred execution wake no longer applies to a terminal task",
+            }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+            continue;
+          }
+        }
+        const context = parseObject(parseObject(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]);
+        const { executionWait: _wait, [DEFERRED_WAKE_CONTEXT_KEY]: _context, ...payload } = parseObject(wake.payload);
+        const resumedRun = await enqueueWakeup(wake.agentId, {
+          source: wake.source as WakeupOptions["source"],
+          triggerDetail: wake.triggerDetail as WakeupOptions["triggerDetail"],
+          reason: wake.reason ?? undefined,
+          payload,
+          contextSnapshot: context,
+          requestedByActorType: wake.requestedByActorType as WakeupOptions["requestedByActorType"],
+          requestedByActorId: wake.requestedByActorId ?? undefined,
+          ...(payload.mutation === "annotation_reaction" ? { allowRunCoalescing: false } : {}),
+        }, undefined, wake.payload?.interactionOrigin).catch(err => {
+          if (err instanceof PersistedExecutionWaitRefusal) return null;
+          scope.onError?.(err);
+          logger.warn({ err, requestId: wake.id }, "failed to resume deferred wake with no prior issue run");
+          return null;
+        });
+        if (resumedRun) {
+          const now = new Date();
+          await db.update(agentWakeupRequests).set({
+            status: "coalesced",
+            runId: resumedRun.id,
+            finishedAt: now,
+            updatedAt: now,
+          }).where(and(
+            eq(agentWakeupRequests.id, wake.id),
+            eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          ));
+        }
+        continue;
+      }
+      if (!latest.finishedAt || !isHeartbeatRunTerminalStatus(latest.status)) continue;
       if (latest.runtimeMode !== "legacy" && latest.runtimeMode !== "native") continue;
       if (wake.idempotencyKey?.startsWith("chat-inbound:")) {
         const chatScope = { companyId: wake.companyId, issueId: issueIdStr, requestId: wake.id };

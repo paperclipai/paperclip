@@ -1657,6 +1657,43 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         const issueRow =
           (contextIssueId ? candidateIssues.find((candidate) => candidate.id === contextIssueId) : candidateIssues[0]) ?? null;
 
+        const secondaryCandidates = candidateIssues.filter(
+          (candidate) =>
+            candidate.id !== issueRow?.id &&
+            (candidate.executionRunId === run.id || candidate.checkoutRunId === run.id),
+        );
+        const secondaryIssues: IssueSnapshot[] = [];
+        for (const secondary of secondaryCandidates) {
+          const [activeSecondaryRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, input.companyId),
+            sql`${heartbeatRuns.id} <> ${run.id}`,
+            or(eq(heartbeatRuns.nativeIssueId, secondary.id),
+              sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${secondary.id}`),
+            inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+          )).limit(1);
+          if (activeSecondaryRun) continue;
+          if (await getExecutionBlocker(tx, secondary.companyId, secondary.id)) continue;
+          secondaryIssues.push(toIssueSnapshot(secondary));
+        }
+
+        const returnPrimaryOutcome = async (
+          outcome: ReleaseTransactionResult["outcome"],
+        ): Promise<ReleaseTransactionResult & { run: RunSnapshot }> => {
+          if (secondaryIssues.length === 0) {
+            return { outcome, postCommitEffects: [], run: runSnapshot };
+          }
+          const drained = await fn(
+            {
+              primaryIssue: issueRow ? toIssueSnapshot(issueRow) : secondaryIssues[0]!,
+              run: runSnapshot,
+              secondaryIssues,
+              primaryOutcome: outcome,
+            },
+            { host: buildHost(tx, deps), transaction: buildTransaction(tx, deps, db, run) },
+          );
+          return { ...drained, run: runSnapshot };
+        };
+
         // A queue interrupt authorizes only its original pending queue. Replays
         // after dispatch or deleting the final message cannot launch other work.
         const interruptQueueId = run.runtimeMode !== "native"
@@ -1708,7 +1745,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           ? issueRow.assigneeAgentId : undefined;
 
         if (preDrain.kind === "released" && !handoffAssigneeAgentId) {
-          return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+          return returnPrimaryOutcome({ kind: "released" });
         }
 
         // decidePreDrain only returns "blocked" or "proceed" when the issue row is present.
@@ -1732,19 +1769,15 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
               SELECT source.created_at, source.id FROM heartbeat_runs source
               WHERE source.company_id = ${input.companyId} AND source.id = ${run.id})` : undefined),
         )).limit(1);
-        if (successor) return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+        if (successor) return returnPrimaryOutcome({ kind: "released" });
 
         if (preDrain.kind === "blocked") {
-          return {
-            outcome: {
-              kind: "blocked",
-              issue: toIssueSnapshot(issueRow),
-              previousStatus: issueRow.status as "todo" | "in_progress",
-              noticeKind: preDrain.noticeKind,
-            },
-            postCommitEffects: [],
-            run: runSnapshot,
-          };
+          return returnPrimaryOutcome({
+            kind: "blocked",
+            issue: toIssueSnapshot(issueRow),
+            previousStatus: issueRow.status as "todo" | "in_progress",
+            noticeKind: preDrain.noticeKind,
+          });
         }
 
         // The durable external answer owns the sole successor of this retired
@@ -1760,11 +1793,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
             runId: run.id,
           }))
         ) {
-          return {
-            outcome: { kind: "released" },
-            postCommitEffects: [],
-            run: runSnapshot,
-          };
+          return returnPrimaryOutcome({ kind: "released" });
         }
 
         // A native run blocked for a rejected model or incomplete configuration waits for that
@@ -1772,13 +1801,13 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // reconcile; a reconciliation incident would also hide the run's Retry.
         if (!runSnapshot.configurationRestored && !handoffAssigneeAgentId && run.runtimeMode === "native" && isConfigurationIncompleteFailedRun(run)
           && issueRow.status === "blocked" && issueRow.assigneeAgentId === run.agentId) {
-          return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+          return returnPrimaryOutcome({ kind: "released" });
         }
         // The fallback already decided this run's continuation; a reconciliation
         // incident would re-block the task it just released.
         if (!runSnapshot.configurationRestored && !handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run)
           && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now)) {
-          return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+          return returnPrimaryOutcome({ kind: "released" });
         }
 
         // A release must leave deferred messages intact while execution is held.
@@ -1791,18 +1820,23 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // continuation). The follow-up stays deferred and is promoted behind
         // the continuation when that run is released.
         if (isolatedReplacement && isolatedReplacement.continuationPending) {
-          return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+          return returnPrimaryOutcome({ kind: "released" });
         }
         const executionBlocker = await getExecutionBlocker(tx, issueRow.companyId, issueRow.id);
         const recoveryOnly = Boolean(executionBlocker &&
           executionBlocker.cause === "execution_owner_active" && executionBlocker.runId === run.id &&
           runSnapshot.conversationContinuation && ["failed", "timed_out", "interrupted"].includes(run.status));
         if (executionBlocker && !recoveryOnly) {
-          return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+          return returnPrimaryOutcome({ kind: "released" });
         }
 
-        const locked: LockedIssueExecution = { primaryIssue: toIssueSnapshot(issueRow), run: runSnapshot,
-          recoveryOnly: recoveryOnly && !handoffAssigneeAgentId, ...(handoffAssigneeAgentId ? { handoffAssigneeAgentId } : {}) };
+        const locked: LockedIssueExecution = {
+          primaryIssue: toIssueSnapshot(issueRow),
+          run: runSnapshot,
+          recoveryOnly: recoveryOnly && !handoffAssigneeAgentId,
+          ...(handoffAssigneeAgentId ? { handoffAssigneeAgentId } : {}),
+          ...(secondaryIssues.length > 0 ? { secondaryIssues } : {}),
+        };
         const result = await fn(locked, { host: buildHost(tx, deps), transaction: buildTransaction(tx, deps, db, run) });
         // Explicit retry admission requires the exact source's task claim.
         // Preserve it only when the existing queue-first recovery policy
