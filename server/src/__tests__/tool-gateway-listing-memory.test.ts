@@ -740,6 +740,33 @@ describeEmbeddedPostgres("tool gateway listing memory", () => {
     expect(cache.size).toBe(0);
   });
 
+  it("lists a tool behind an argument-conditioned block and still denies the failing call", async () => {
+    const fixture = await createListingFixture(db, 6);
+    const target = fixture.entries[4]!;
+    await db.insert(toolPolicies).values({
+      companyId: fixture.company.id,
+      name: `Block calls without labels ${randomUUID()}`,
+      policyType: "block",
+      priority: 5,
+      selectors: { catalogEntryId: target.id },
+      conditions: { arguments: { fieldAbsent: ["labels"] } },
+    });
+    const service = createToolGatewayService(db);
+    const tools = await service.listToolsForNamedGateway({
+      gatewayId: fixture.namedGateway.id,
+      bearerToken: fixture.token.token,
+    });
+    const listed = tools.find((tool) => tool.catalogEntryId === target.id);
+    expect(listed).toBeDefined();
+
+    await expect(service.executeTool({
+      gatewayPublicId: fixture.namedGateway.gatewayPublicId,
+      sessionToken: fixture.token.token,
+      tool: listed!.name,
+      parameters: {},
+    })).rejects.toMatchObject({ reasonCode: "deny_policy_block" });
+  });
+
   it("batches connection and access-boundary reads across 6 connections and enforces live revocation", async () => {
     const fixture = await createListingFixture(db, 120, { connectionCount: 6 });
     const listing = await measureNamedGatewayListing(fixture);
