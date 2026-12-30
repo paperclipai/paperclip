@@ -22,6 +22,7 @@ import {
 } from "@/components/LazyMarkdownEditor";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
   Select,
@@ -35,11 +36,13 @@ import { AppLogo } from "@/pages/apps/AppLogo";
 import { TemplateIcon } from "./TemplateIcon";
 import {
   buildAppsConnectHref,
+  buildInitialSetupValues,
   buildSchedulePresetsForTemplate,
   formatServiceLabel,
   formatTimezoneShort,
   isRoutineTemplateDetail,
   localTimeZone,
+  renderTemplateInstructions,
   resolveRequiredConnections,
   type RoutineTemplateAgentOption,
   type RoutineTemplateProjectOption,
@@ -86,6 +89,7 @@ export function RoutineTemplateInspectorBody({
   routineHref = (routineId) => `/routines/${routineId}`,
 }: RoutineTemplateInspectorBodyProps) {
   const resolvedDetail = detailProp ?? (isRoutineTemplateDetail(template) ? template : null);
+  const setupFields = resolvedDetail?.setupFields ?? [];
   const editorRef = useRef<MarkdownEditorRef>(null);
 
   const { presets, defaultPresetId } = useMemo(
@@ -127,6 +131,7 @@ export function RoutineTemplateInspectorBody({
   const [agentTouched, setAgentTouched] = useState(false);
   const [projectId, setProjectId] = useState<string>("");
   const [cadenceId, setCadenceId] = useState(defaultPresetId);
+  const [setupValueOverrides, setSetupValueOverrides] = useState<Record<string, string>>({});
   const [editedInstructions, setEditedInstructions] = useState<string | null>(null);
 
   useEffect(() => {
@@ -134,6 +139,11 @@ export function RoutineTemplateInspectorBody({
       setAgentId(defaultAgentId);
     }
   }, [agentTouched, defaultAgentId, agentId]);
+
+  const effectiveSetupValues = useMemo(() => {
+    const base = buildInitialSetupValues(setupFields);
+    return { ...base, ...setupValueOverrides };
+  }, [setupFields, setupValueOverrides]);
 
   const resolvedConnections = useMemo(
     () => resolveRequiredConnections(template.connections, connectedServices),
@@ -165,7 +175,17 @@ export function RoutineTemplateInspectorBody({
   }, [agentById, agentId]);
 
   const existingRoutine = template.installedRoutines[0] ?? null;
-  const baseInstructions = resolvedDetail?.instructions ?? "";
+  const baseInstructions = useMemo(
+    () =>
+      resolvedDetail
+        ? renderTemplateInstructions(
+            resolvedDetail.instructions,
+            effectiveSetupValues,
+            setupFields,
+          )
+        : "",
+    [resolvedDetail, effectiveSetupValues, setupFields],
+  );
   const hasCustomInstructions = editedInstructions !== null;
   const instructionsEmpty = hasCustomInstructions && editedInstructions.trim().length === 0;
   const editorValue = editedInstructions ?? baseInstructions;
@@ -180,7 +200,9 @@ export function RoutineTemplateInspectorBody({
     setInstallError(null);
     try {
       const explicitInstructions =
-        editedInstructions !== null ? editedInstructions.trim() : undefined;
+        editedInstructions !== null
+          ? renderTemplateInstructions(editedInstructions, effectiveSetupValues, setupFields).trim()
+          : undefined;
       if (editedInstructions !== null && !explicitInstructions) {
         setInstallError("Instructions cannot be empty.");
         return;
@@ -191,7 +213,7 @@ export function RoutineTemplateInspectorBody({
         projectId: projectId || null,
         schedule: selectedCadence.schedule,
         timezone,
-        setupValues: {},
+        setupValues: effectiveSetupValues,
         ...(explicitInstructions ? { instructions: explicitInstructions } : {}),
         startPaused: paused,
       };
@@ -465,6 +487,62 @@ export function RoutineTemplateInspectorBody({
                     }}
                   />
                 </div>
+
+                {setupFields.map((field) => (
+                  <div key={field.key} className="space-y-1.5">
+                    <Label
+                      htmlFor={`inspector-field-${field.key}`}
+                      className="text-xs font-medium text-muted-foreground"
+                    >
+                      {field.label}
+                    </Label>
+                    {field.type === "select" && field.options ? (
+                      <Select
+                        value={effectiveSetupValues[field.key] ?? ""}
+                        disabled={hasCustomInstructions}
+                        onValueChange={(value) =>
+                          setSetupValueOverrides((prev) => ({ ...prev, [field.key]: value }))
+                        }
+                      >
+                        <SelectTrigger
+                          id={`inspector-field-${field.key}`}
+                          className="h-9 w-full bg-background text-sm"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {field.options.map((opt) => (
+                            <SelectItem key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    ) : (
+                      <Input
+                        id={`inspector-field-${field.key}`}
+                        value={effectiveSetupValues[field.key] ?? ""}
+                        disabled={hasCustomInstructions}
+                        placeholder={field.placeholder}
+                        onChange={(event) =>
+                          setSetupValueOverrides((prev) => ({
+                            ...prev,
+                            [field.key]: event.target.value,
+                          }))
+                        }
+                        className="h-9 bg-background text-sm"
+                      />
+                    )}
+                    {field.hint ? (
+                      <p className="text-xs text-muted-foreground">{field.hint}</p>
+                    ) : null}
+                  </div>
+                ))}
+                {hasCustomInstructions && setupFields.length > 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    Instructions were edited directly. Reset instructions to re-enable setup fields.
+                  </p>
+                ) : null}
               </section>
             ) : null}
 

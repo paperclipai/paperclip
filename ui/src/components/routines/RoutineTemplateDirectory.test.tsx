@@ -673,11 +673,25 @@ describe("RoutineTemplateDirectory", () => {
     expect(editorB?.value).toBe("Company B PR follow-up instructions.");
   });
 
-  it("omits legacy setupFields, allows customizing and resetting instructions, and rejects empty instructions", async () => {
-    const onInstall = vi.fn();
-    const templateWithLegacySetupFields: RoutineTemplateDetail[] = [
+  it("renders setupFields for company templates, allows customizing and resetting instructions, and rejects empty instructions", async () => {
+    const onInstall = vi.fn(async () => ({
+      routine: {
+        id: "routine-company-custom",
+        title: "Hourly PR follow-up",
+        status: "active",
+        originKind: "catalog_template",
+        originId: "company/hourly-pr-followup",
+      },
+      triggerId: "trigger-company-1",
+      cadenceLabel: "Every hour",
+      timezone: "America/Chicago",
+      startPaused: false,
+    }));
+    const companyTemplateWithSetupFields: RoutineTemplateDetail[] = [
       {
         ...TEMPLATES[1]!,
+        instructions: "Follow open GitHub PRs by {{github_author}}.",
+        setupFieldsCount: 1,
         setupFields: [
           {
             key: "github_author",
@@ -693,7 +707,7 @@ describe("RoutineTemplateDirectory", () => {
     await act(async () => {
       root.render(
         <RoutineTemplateDirectory
-          templates={templateWithLegacySetupFields}
+          templates={companyTemplateWithSetupFields}
           agents={AGENTS}
           projects={PROJECTS}
           initialSelectedSlug="hourly-pr-followup"
@@ -703,17 +717,29 @@ describe("RoutineTemplateDirectory", () => {
     });
 
     const dialog = document.body.querySelector('[role="dialog"]')!;
-    expect(dialog.querySelector('input[id$="field-github_author"]')).toBeNull();
-    expect(dialog.textContent).not.toContain("GitHub username");
+    const authorInput = dialog.querySelector<HTMLInputElement>('input[id="inspector-field-github_author"]');
+    expect(authorInput).not.toBeNull();
+    expect(authorInput!.value).toBe("cryppadotta");
 
     const editor = dialog.querySelector<HTMLTextAreaElement>('[data-testid="template-instructions-editor"]')!;
+    expect(editor.value).toBe("Follow open GitHub PRs by cryppadotta.");
 
+    // Updating the setup field live-updates the rendered instructions preview
+    const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      inputSetter?.call(authorInput, "octocat");
+      authorInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(editor.value).toBe("Follow open GitHub PRs by octocat.");
+
+    // Directly editing instructions disables setup fields until reset
     const textAreaSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
     await act(async () => {
       textAreaSetter?.call(editor, "Custom PR instructions.");
       editor.dispatchEvent(new Event("input", { bubbles: true }));
     });
     expect(dialog.textContent).toContain("Reset instructions");
+    expect(authorInput!.disabled).toBe(true);
 
     // Clear instructions -> shows inline error and blocks install
     await act(async () => {
@@ -730,13 +756,25 @@ describe("RoutineTemplateDirectory", () => {
     });
     expect(onInstall).not.toHaveBeenCalled();
 
-    // Clicking Reset instructions restores original template instructions
+    // Clicking Reset instructions restores rendered template instructions and re-enables setup fields
     const resetBtn = Array.from(dialog.querySelectorAll("button")).find((btn) =>
       btn.textContent?.includes("Reset instructions"),
     )!;
     await act(async () => {
       resetBtn.click();
     });
-    expect(editor.value).toContain("Follow open GitHub PRs authored by the connected GitHub account.");
+    expect(authorInput!.disabled).toBe(false);
+    expect(editor.value).toBe("Follow open GitHub PRs by octocat.");
+
+    // Installing sends the updated setupValues
+    await act(async () => {
+      installBtn.click();
+    });
+    expect(onInstall).toHaveBeenCalledWith(
+      expect.objectContaining({ slug: "hourly-pr-followup" }),
+      expect.objectContaining({
+        setupValues: { github_author: "octocat" },
+      }),
+    );
   });
 });
