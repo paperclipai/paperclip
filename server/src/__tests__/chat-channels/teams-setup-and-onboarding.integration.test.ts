@@ -140,7 +140,7 @@ describeEmbeddedPostgres(
         headers: { "content-type": "application/json" },
       })) as typeof globalThis.fetch;
 
-    it("generates a valid flat .zip package with manifest v1.17, 192x192 RGBA color.png, and 32x32 #FFFFFF silhouette outline.png for preset and custom avatars with strict company authz", async () => {
+    it("generates a valid flat .zip package with manifest v1.25, supportsChannelFeatures tier1, 192x192 RGBA color.png, and 32x32 #FFFFFF silhouette outline.png for preset and custom avatars with strict company authz", async () => {
       const companyA = await seedCompany();
       const companyB = await seedCompany();
       const { storage } = createStorageService();
@@ -295,7 +295,10 @@ describeEmbeddedPostgres(
         entries.get("manifest.json")!.toString("utf8"),
       );
       expect(manifest).toMatchObject({
-        manifestVersion: "1.17",
+        $schema:
+          "https://developer.microsoft.com/en-us/json-schemas/teams/v1.25/MicrosoftTeams.schema.json",
+        manifestVersion: "1.25",
+        supportsChannelFeatures: "tier1",
         id: clientId.toLowerCase(),
         name: {
           short: "Release Bot",

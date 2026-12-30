@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { AiConnectionBinding } from "@paperclipai/shared";
+import { useAwsAgentcoreEnabled } from "@/hooks/useAwsAgentcoreEnabled";
 import { useAzureFoundryEnabled } from "@/hooks/useAzureFoundryEnabled";
 import { AiProviderSetup } from "../ai-connections/AiProviderSetup";
 import { Button } from "../ui/button";
@@ -22,8 +23,9 @@ export function OnboardingGatewaySetup({
   className?: string;
   onComplete: (binding: Exclude<AiConnectionBinding, { mode: "responsible_user" }>) => void;
 }) {
-  const [openMode, setOpenMode] = useState<"gateway" | "microsoft-foundry" | null>(null);
+  const [openMode, setOpenMode] = useState<"gateway" | "microsoft-foundry" | "aws-agentcore" | null>(null);
   const { enabled: azureFoundryEnabled } = useAzureFoundryEnabled();
+  const { enabled: awsAgentcoreEnabled } = useAwsAgentcoreEnabled();
   return <>
     <div className="flex flex-wrap items-center gap-1">
       {adapterType === "codex_local" && azureFoundryEnabled && (
@@ -37,6 +39,17 @@ export function OnboardingGatewaySetup({
           Use Microsoft Foundry
         </Button>
       )}
+      {awsAgentcoreEnabled && (
+        <Button
+          type="button"
+          variant="ghost"
+          className={className}
+          disabled={disabled}
+          onClick={() => setOpenMode("aws-agentcore")}
+        >
+          Use AWS Bedrock &amp; AgentCore
+        </Button>
+      )}
       <Button type="button" variant="ghost" className={className} disabled={disabled} onClick={() => setOpenMode("gateway")}>
         Use a custom gateway
       </Button>
@@ -45,12 +58,18 @@ export function OnboardingGatewaySetup({
       <DialogContent className="max-h-(--sz-85vh) overflow-y-auto sm:max-w-2xl" onKeyDown={event => event.stopPropagation()}>
         <DialogHeader>
           <DialogTitle>
-            {openMode === "microsoft-foundry" ? "Microsoft Foundry connection" : "Custom gateway connection"}
+            {openMode === "microsoft-foundry"
+              ? "Microsoft Foundry connection"
+              : openMode === "aws-agentcore"
+                ? "AWS Bedrock & AgentCore connection"
+                : "Custom gateway connection"}
           </DialogTitle>
           <DialogDescription>
             {openMode === "microsoft-foundry"
               ? "Connect your Azure Microsoft Foundry project, then choose a model deployment and test it with your agent."
-              : "Save the connection, then choose a model and test it with your agent."}
+              : openMode === "aws-agentcore"
+                ? "Connect your AWS account via Workload Identity OIDC or IAM credentials, then choose a Bedrock inference profile and test it with your agent."
+                : "Save the connection, then choose a model and test it with your agent."}
           </DialogDescription>
         </DialogHeader>
         {openMode && (
@@ -58,7 +77,7 @@ export function OnboardingGatewaySetup({
             companyId={companyId}
             agentId={agentId}
             environmentId={environmentId}
-            initialProvider={openMode === "microsoft-foundry" ? "microsoft-foundry" : "gateway"}
+            initialProvider={openMode}
             initialProtocol={adapterType === "codex_local" ? "responses" : "messages"}
             submitLabel="Save connection"
             onCancel={() => setOpenMode(null)}
@@ -85,6 +104,7 @@ export function OnboardingCloudProviderSetup({
 }) {
   const [open, setOpen] = useState(false);
   const { enabled: azureFoundryEnabled } = useAzureFoundryEnabled();
+  const { enabled: awsAgentcoreEnabled } = useAwsAgentcoreEnabled();
   return <>
     <Button
       type="button"
@@ -94,9 +114,13 @@ export function OnboardingCloudProviderSetup({
       disabled={disabled}
       onClick={() => setOpen(true)}
     >
-      {azureFoundryEnabled
-        ? "Use Microsoft Foundry, Bedrock, or another model gateway"
-        : "Use Bedrock or another model gateway"}
+      {azureFoundryEnabled && awsAgentcoreEnabled
+        ? "Use AWS AgentCore, Microsoft Foundry, or another model gateway"
+        : azureFoundryEnabled
+          ? "Use Microsoft Foundry, Bedrock, or another model gateway"
+          : awsAgentcoreEnabled
+            ? "Use AWS Bedrock & AgentCore or another model gateway"
+            : "Use Bedrock or another model gateway"}
     </Button>
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent

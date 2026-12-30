@@ -528,4 +528,51 @@ describe("applyManagedEnvironments plugin entries", () => {
     });
     expect(result).toMatchObject({ ensured: 0, failed: 1 });
   });
+
+  it.each([
+    {
+      label: "retrying an activation timeout",
+      status: "ready",
+      lastError: "Activation timed out; retrying in 5s (retry 1 of 4): Worker initialize failed",
+    },
+    {
+      label: "errored after activation timeouts",
+      status: "error",
+      lastError: "Activation timed out after 4 retries: Worker initialize failed",
+    },
+  ])(
+    "keeps a managed plugin environment active and reconciles on recovery when the plugin is $label",
+    async ({ status, lastError }) => {
+      const environments = environmentsSeam();
+      const readyListeners = new Set<(pluginId: string) => void>();
+      const manager = {
+        ...workerManager(false),
+        onWorkerReady: vi.fn((listener: (pluginId: string) => void) => {
+          readyListeners.add(listener);
+          return () => { readyListeners.delete(listener); };
+        }),
+      };
+      const result = await applyManagedEnvironments(noDb, configWith([pluginEntry()]), {
+        env: {},
+        workerManager: manager,
+        environments,
+        resolveEnvironmentPlugin: vi.fn(async () => ({
+          plugin: { id: "plugin-1", pluginKey: PLUGIN_KEY, status, lastError },
+          declaresDriver: true,
+        })),
+        autoInstalledPluginKeys: [PLUGIN_KEY],
+      });
+
+      expect(result).toMatchObject({ ensured: 0, failed: 1 });
+      expect(environments.archiveManagedPluginEnvironment).not.toHaveBeenCalled();
+      expect(environments.ensureManagedPluginEnvironment).not.toHaveBeenCalled();
+
+      manager.isRunning.mockReturnValue(true);
+      for (const listener of [...readyListeners]) listener("plugin-1");
+      await tick();
+
+      expect(environments.ensureManagedPluginEnvironment).toHaveBeenCalledTimes(1);
+      expect(readyListeners.size).toBe(0);
+    },
+  );
 });

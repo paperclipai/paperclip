@@ -281,11 +281,20 @@ export async function readChatControlRecoveryStop(
               )
               .limit(1)
           )[0]);
+    if (!run) return { kind: "unresolved" };
+    const runSnapshotIssueId =
+      record(run.contextSnapshot).issueId ?? record(run.contextSnapshot).taskId;
+    // A historical native ancestor's immutable nativeIssueId authoritatively
+    // identifies the issue it executed for, even if an earlier cross-issue
+    // coalesce corrupted its mutable contextSnapshot.issueId. Keep checking its
+    // wake, chat actions, and conversation close state rather than permanently
+    // returning unresolved. Depth 0 (the run being claimed) still requires an
+    // exact contextSnapshot issue match.
+    const ancestorMatchesNativeIssue =
+      depth > 0 && run.nativeIssueId !== null && run.nativeIssueId === scope.issueId;
     if (
-      !run ||
       (run.nativeIssueId !== null && run.nativeIssueId !== scope.issueId) ||
-      (record(run.contextSnapshot).issueId ??
-        record(run.contextSnapshot).taskId) !== scope.issueId
+      (!ancestorMatchesNativeIssue && runSnapshotIssueId !== scope.issueId)
     )
       return { kind: "unresolved" };
     if (run.agentId !== scope.agentId)

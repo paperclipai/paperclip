@@ -34,6 +34,7 @@ export function aiConnectionProviderName(
   if (connection.routing?.kind === "boundless") return "Boundless";
   if (connection.routing?.kind === "bedrock") return "Amazon Bedrock";
   if (connection.routing?.kind === "microsoft-foundry") return "Microsoft Foundry";
+  if (connection.routing?.kind === "aws-agentcore") return "AWS Bedrock & AgentCore";
   return AI_PROVIDERS[connection.provider].name;
 }
 

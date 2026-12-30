@@ -11,7 +11,7 @@ import type {
 import { z } from "zod";
 import { HttpError } from "../errors.js";
 import { fetchPaperclipApi } from "./paperclip-api-loopback.js";
-import { RESPONSIBILITIES_DISABLED_CODE, RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
+import { RESPONSIBILITIES_DISABLED_CODE, responsibilitiesOffGuidance } from "./responsibilities-disabled.js";
 
 /**
  * Native agent tools for areas and responsibilities. Every call goes through
@@ -30,9 +30,6 @@ export type ResponsibilityToolName = (typeof RESPONSIBILITY_TOOL_NAMES)[number];
 export function isResponsibilityTool(name: string): name is ResponsibilityToolName {
   return (RESPONSIBILITY_TOOL_NAMES as readonly string[]).includes(name);
 }
-
-/** What the agent says when the instance has the feature off; also used for the prompt note. */
-export const RESPONSIBILITIES_TURNED_OFF_MESSAGE = RESPONSIBILITIES_OFF_GUIDANCE;
 
 const uuid = z.string().guid();
 
@@ -53,15 +50,15 @@ export const findResponsibilitiesForToolInput = z.object({
 }).strict();
 
 /** The tool-facing denial while the instance has the feature off. */
-export function responsibilityToolsDisabledError() {
-  return new HttpError(404, RESPONSIBILITIES_TURNED_OFF_MESSAGE, { code: RESPONSIBILITIES_DISABLED_CODE });
+export function responsibilityToolsDisabledError(companyPrefix?: string | null) {
+  return new HttpError(404, responsibilitiesOffGuidance(companyPrefix), { code: RESPONSIBILITIES_DISABLED_CODE });
 }
 
 /** What a write reports beside its body: the Dashboard version it saved, if any, and whose Dashboard it is. */
 type ApiMeta = { version?: string | null; owner?: string | null };
 type ApiCall = (method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown, meta?: ApiMeta) => Promise<unknown>;
 
-function apiCaller(input: { apiUrl: string; token: string }, fetcher: typeof fetch): ApiCall {
+function apiCaller(input: { apiUrl: string; token: string; companyPrefix?: string | null }, fetcher: typeof fetch): ApiCall {
   return async (method, path, body, meta) => {
     const response = await fetchPaperclipApi({ ...input, method, path, body, fetcher });
     const result = await response.json().catch(() => ({}));
@@ -71,7 +68,7 @@ function apiCaller(input: { apiUrl: string; token: string }, fetcher: typeof fet
     }
     if (!response.ok) {
       if (result?.code === RESPONSIBILITIES_DISABLED_CODE) {
-        throw responsibilityToolsDisabledError();
+        throw responsibilityToolsDisabledError(input.companyPrefix);
       }
       throw new HttpError(response.status, typeof result?.error === "string" ? result.error : `Responsibility tool failed (${response.status})`,
         typeof result?.code === "string" ? { code: result.code } : undefined);

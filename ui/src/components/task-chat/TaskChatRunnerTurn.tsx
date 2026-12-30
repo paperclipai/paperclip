@@ -89,6 +89,12 @@ function terminalStatusFailed(status: string): boolean {
   );
 }
 
+export function runnerTerminalLabel(status: string) {
+  if (status === "failed") return "Failed";
+  if (status === "timed_out") return "Timed out";
+  return terminalStatusFailed(status) ? "Stopped" : "Worked";
+}
+
 function RunnerTurnStatus({
   status,
   startedAtMs,
@@ -116,7 +122,7 @@ function RunnerTurnStatus({
   const elapsed = formatCompactDuration(elapsedMs);
 
   const failed = terminalStatusFailed(status);
-  const label = terminal ? (failed ? "Stopped" : "Worked") : waitingLabel ?? "Working";
+  const label = terminal ? runnerTerminalLabel(status) : waitingLabel ?? "Working";
   const suffix = terminal
     ? elapsed ? ` ${failed ? "after" : "for"} ${elapsed}` : ""
     : elapsed ? `${waitingLabel ? " · " : " for "}${elapsed}` : "";

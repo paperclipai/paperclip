@@ -37,7 +37,12 @@ import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection
 import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { findPluginRunnerTaskCleanupPendingError, isRetryablePluginTaskCleanupReason } from "./plugin-runner-task-cleanup-pending-error.js";
-import { isNonRetryablePluginTaskError, readPluginTaskError } from "./plugin-task-error.js";
+import {
+  classifyPluginTaskRpcError,
+  isNonRetryablePluginTaskError,
+  readPluginRpcErrorCodeName,
+  readPluginTaskError,
+} from "./plugin-task-error.js";
 import { ConfigurationIncompleteFailure } from "./configuration-incomplete.js";
 import { SSH_WORKSPACE_PATH_UNAVAILABLE, SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import { newTaskHostRunHarness } from "./native-runtime/native-warm-capability.js";
@@ -362,6 +367,7 @@ export function environmentRunOrchestrator(
     adapterType: string | null;
     warmRunnerIdleTimeoutMs?: number;
     runnerReconnectGraceMs?: number;
+    onBeforeSlowAcquire?: () => Promise<void>;
   }): Promise<EnvironmentRuntimeLeaseRecord> {
     try {
       // Restart-chaos EP1 only; disarmed (always in production) this is one null check.
@@ -458,7 +464,19 @@ export function environmentRunOrchestrator(
     verifiedAccessProof?: VerifiedEnvironmentAccessProof | null;
     /** Preloaded `resolvedInstanceSettings.general.censorUsernameInLogs` so `logActivity` skips re-querying `instance_settings`. */
     censorUsernameInLogs?: boolean;
+    /** Runs once before any slow/fallback lease acquisition when pre-acquire controller ownership was deferred to fast rotation. */
+    onBeforeSlowAcquire?: () => Promise<void>;
+    /** Optional sidecar work overlapped with attached warm plugin `environmentResumeLease` RPC. */
+    onWarmAttachedResumeRpc?: () => Promise<void>;
+    /** Optional Wave-2 preloaded active/retained/pending_cleanup plugin lease rows for fast rotation before `environmentResumeLease`. */
+    preloadedPluginLeaseRows?: import("./environment-runtime.js").PreloadedPluginTaskLeaseCandidates;
   }): Promise<EnvironmentAcquisitionResult> {
+    let slowAcquireHookSettled = false;
+    const ensureSlowAcquireAuthorized = async () => {
+      if (slowAcquireHookSettled || !input.onBeforeSlowAcquire) return;
+      slowAcquireHookSettled = true;
+      await input.onBeforeSlowAcquire();
+    };
     // Step 1: Resolve environment and overlap actor access check when a concrete
     // non-local environment ID is already specified. Check resolveEnvironment's
     // outcome first so not-found/inactive/company-mismatch error precedence is preserved.
@@ -547,6 +565,7 @@ export function environmentRunOrchestrator(
     );
 
     if (input.recoverPluginTask && environment.driver === "plugin" && input.adapterType === "paperclip_runner") {
+      await ensureSlowAcquireAuthorized();
       const prior = await db.select().from(environmentLeases).where(and(
         eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
       ));
@@ -557,20 +576,40 @@ export function environmentRunOrchestrator(
       }
       const errors: unknown[] = [];
       const nonRetryableFailedLeaseIds = new Set<string>();
-      await environmentRuntime.releaseRunLeases(input.heartbeatRunId, "released", (leaseId, error) => {
+      const isRetryableRecoveryCleanupError = (error: unknown): boolean => {
         const diagnostic = (error as { cleanupDiagnostic?: Record<string, unknown> } | null)?.cleanupDiagnostic;
         const reason = typeof diagnostic?.reason === "string" ? diagnostic.reason : null;
         const pluginTaskError = readPluginTaskError(error);
-        const nonRetryable =
+        const rpcErrorCode = readPluginRpcErrorCodeName(error);
+        const rpcClassification = classifyPluginTaskRpcError(error, rpcErrorCode, null, null);
+        if (
           reason === "termination_unconfirmed" ||
           reason === "cleanup_failed" ||
           (reason !== null && !isRetryablePluginTaskCleanupReason(reason)) ||
-          (pluginTaskError !== null && isNonRetryablePluginTaskError(pluginTaskError));
-        if (nonRetryable) {
+          (pluginTaskError !== null && isNonRetryablePluginTaskError(pluginTaskError)) ||
+          rpcClassification.retryable === false
+        ) {
+          return false;
+        }
+        if (findPluginRunnerTaskCleanupPendingError(error) !== null) return true;
+        if (pluginTaskError !== null && pluginTaskError.retryable === true) return true;
+        if (rpcClassification.retryable === true) return true;
+        if (
+          error instanceof Error &&
+          (error.message === "Pending cleanup plugin worker is unavailable." ||
+            error.message === "Pending cleanup is still in flight.")
+        ) {
+          return true;
+        }
+        return false;
+      };
+      const recordCleanupError = (leaseId: string, error: unknown) => {
+        if (!isRetryableRecoveryCleanupError(error)) {
           nonRetryableFailedLeaseIds.add(leaseId);
         }
         errors.push(error);
-      });
+      };
+      await environmentRuntime.releaseRunLeases(input.heartbeatRunId, "released", recordCleanupError);
       const currentLeases = prior.length > 0
         ? await db.select({ id: environmentLeases.id, status: environmentLeases.status }).from(environmentLeases).where(and(
             eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
@@ -585,7 +624,7 @@ export function environmentRunOrchestrator(
           heartbeatRunId: input.heartbeatRunId,
           environment,
           leaseIds: pendingLeaseIds,
-          onLeaseReleaseError: (_id, error) => { errors.push(error); },
+          onLeaseReleaseError: recordCleanupError,
         });
       }
       // Same-run task resume requires every prior lease released with its receipt;
@@ -594,11 +633,49 @@ export function environmentRunOrchestrator(
         ? errors.length === 0
         : await remoteExecutionHasReleased(db, input.companyId, input.heartbeatRunId);
       if (!allReleased) {
+        const remainingLeases = prior.length > 0
+          ? await db.select({
+              id: environmentLeases.id,
+              status: environmentLeases.status,
+              metadata: environmentLeases.metadata,
+            }).from(environmentLeases).where(and(
+              eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
+            ))
+          : [];
+        const allUnsettledAreRetryablePendingCleanup =
+          remainingLeases.length > 0 &&
+          remainingLeases.some(lease => lease.status === "pending_cleanup") &&
+          remainingLeases.every(lease => {
+            if (lease.status === "pending_cleanup") {
+              const diag = lease.metadata?.runnerTaskCleanupDiagnostic as Record<string, unknown> | undefined;
+              const reason = typeof diag?.reason === "string" ? diag.reason : null;
+              return (
+                reason === null ||
+                (reason !== "termination_unconfirmed" &&
+                  reason !== "cleanup_failed" &&
+                  isRetryablePluginTaskCleanupReason(reason))
+              );
+            }
+            return (
+              (lease.status === "released" || lease.status === "expired") &&
+              Boolean(lease.metadata?.remoteExecutionTermination)
+            );
+          });
+        const retryableCleanupPending =
+          pendingLeaseIds.length > 0 &&
+          nonRetryableFailedLeaseIds.size === 0 &&
+          errors.length > 0 &&
+          errors.every(isRetryableRecoveryCleanupError) &&
+          allUnsettledAreRetryablePendingCleanup;
         throw Object.assign(
           new Error(NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED, { cause: errors[0] }),
           // A plain cleanup error as the cause must not hide this refusal in
           // run-failure reporting's uncoded catch-all group.
-          { code: NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED, groupsUncodedCause: true },
+          {
+            code: NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
+            groupsUncodedCause: true,
+            retryableCleanupPending,
+          },
         );
       }
     }
@@ -627,11 +704,21 @@ export function environmentRunOrchestrator(
       newRunHarness: newTaskHostRunHarness(environment.driver, input),
       warmRunnerIdleTimeoutMs,
       runnerReconnectGraceMs,
+      ...(environment.driver === "plugin" && input.onBeforeSlowAcquire
+        ? { onBeforeSlowAcquire: ensureSlowAcquireAuthorized }
+        : {}),
+      ...(environment.driver === "plugin" && input.onWarmAttachedResumeRpc
+        ? { onWarmAttachedResumeRpc: input.onWarmAttachedResumeRpc }
+        : {}),
+      ...(environment.driver === "plugin" && input.preloadedPluginLeaseRows
+        ? { preloadedPluginLeaseRows: input.preloadedPluginLeaseRows }
+        : {}),
     };
     let leaseRecord: EnvironmentRuntimeLeaseRecord;
     let sandboxLeaseAcquisition: SandboxLeaseAcquisition | undefined;
     const expected = input.reattachRemoteLease;
     if (expected) {
+      await ensureSlowAcquireAuthorized();
       // Reattachment keeps the original lease, including ephemeral leases.
       // Never reacquire: acquisition can replace a non-reusable sandbox.
       const replayPreparation = expected.kind === "plugin_task" && expected.preparation;
@@ -692,6 +779,9 @@ export function environmentRunOrchestrator(
       }
       leaseRecord = { environment, lease, leaseContext: buildEnvironmentLeaseContext(input) };
     } else {
+      if (environment.driver !== "plugin") {
+        await ensureSlowAcquireAuthorized();
+      }
       leaseRecord = await measureRunPhase("environment.acquire.lease", () => acquireLease(acquisitionInput));
     }
 

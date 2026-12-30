@@ -13,7 +13,7 @@ import type {
   TaskChatTurnChildItem,
 } from "./task-chat-model";
 import { TaskChatStatusPill } from "./TaskChatStatusPill";
-import { TaskChatRunnerHeader, TaskChatRunnerReply } from "./TaskChatRunnerTurn";
+import { runnerTerminalLabel, TaskChatRunnerHeader, TaskChatRunnerReply } from "./TaskChatRunnerTurn";
 
 interface TaskChatTurnProps {
   item: TaskChatTurnItem;
@@ -91,6 +91,7 @@ export function TaskChatTurn({
   const streamlined = useStreamlinedTaskChatPresentation();
   const parentRow = !item.settled && item.liveStatus != null;
   if (item.standaloneHeader) {
+    const status = item.runStatus ?? (item.summary.failed ? "cancelled" : "succeeded");
     const continuation = Boolean(item.finalResponse?.fastReplyText);
     const completed = Boolean(item.finalResponse || item.hasSavedReply) && !item.summary.failed;
     const timeline = <TaskChatRunnerTimeline key={item.id} turnId={item.id} rows={item.items} completed={completed} keepText={item.continuedAfterSteering}
@@ -110,15 +111,12 @@ export function TaskChatTurn({
             agent={item.agent}
             reportedTasks={reportedTasks ?? item.finalResponse?.reportedTasks}
             replyTo={replyTo ?? item.finalResponse?.replyTo}
-            status={item.summary.failed ? "failed" : "succeeded"}
+            status={status}
             startedAtMs={null}
             statusContent={!item.historical && !item.runActive && <span className="min-w-0 truncate text-sm text-muted-foreground">
               {item.continuedAfterSteering && (completed ? "Continued after steering" : "Continued after steering · ")}
-              {completed ? null : item.summary.durationLabel
-                ? `${item.summary.failed ? "Stopped" : "Worked"} for ${item.summary.durationLabel}`
-                : item.summary.failed
-                  ? "Stopped"
-                  : "Worked"}
+              {!completed && runnerTerminalLabel(status)}
+              {!completed && item.summary.durationLabel && ` ${item.summary.failed ? "after" : "for"} ${item.summary.durationLabel}`}
             </span>}
           />
         </div> : null}
