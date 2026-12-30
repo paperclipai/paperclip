@@ -32,6 +32,7 @@ import { assertTaskWorkspaceExecutionAccess } from "../task-workspace-access.js"
 import { preparePluginWorkspace, type WorkspaceWorkers } from "../plugin-workspaces.js";
 import { hasAttachedTaskRunner } from "../native-runtime/attached-task-runners.js";
 import { findUnreleasedIdleWarmSessionForWorkspace } from "../native-runtime/native-session-executor.js";
+import { isFastRotatedControllerFencedLease } from "../environments.js";
 import { LEGACY_CONTROLLER_RENEW_MS, legacyControllerBootId } from "../legacy-controller-lease.js";
 import { readWorkspaceProviderBinding } from "@paperclipai/shared";
 import { nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
@@ -2406,6 +2407,9 @@ async function prepareHeartbeatWorkspaceLocked(
           verifiedAccessProof,
         ),
         deferActivityLog: true,
+        ...(canRelyOnFastRotateControllerFence
+          ? { onBeforeSlowAcquire: () => controllerLease.assertOwned() }
+          : {}),
         ...(pluginRecovery ? { reattachRemoteLease: pluginRecovery } : sandboxRecovery && (recoveryWorkspace || remoteRecoveryLocation) ? { reattachRemoteLease: {
           leaseId: (remoteRecoveryLocation ?? recoveryWorkspace)!.leaseId,
           providerLeaseId: sandboxRecovery.providerLeaseId,
@@ -2413,11 +2417,7 @@ async function prepareHeartbeatWorkspaceLocked(
         } } : {}),
       });
     });
-    const fastRotatedAttachedWarmLease =
-      canRelyOnFastRotateControllerFence &&
-      acquiredEnvironment.lease.metadata?.runnerTaskReused === true &&
-      acquiredEnvironment.lease.providerLeaseId === attachedWarmCandidate?.pluginTaskId;
-    if (!fastRotatedAttachedWarmLease) {
+    if (!isFastRotatedControllerFencedLease(acquiredEnvironment.lease)) {
       await controllerLease.assertOwned();
     }
     input.signal?.throwIfAborted();

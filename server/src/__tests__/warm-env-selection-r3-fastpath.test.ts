@@ -1,13 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
+  agentWakeupRequests,
   companies,
   completionContracts,
   createDb,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   environments,
+  environmentLeases,
   heartbeatRuns,
   issues,
   nativeRunFinalizations,
@@ -15,7 +17,16 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
-import { environmentService } from "../services/environments.js";
+import {
+  CHAT_CONTROL_RECOVERY_ADMISSION_KEY,
+  chatControlRecoveryAdmission,
+} from "../services/chat-control-recovery-stop.js";
+import { environmentRuntimeService } from "../services/environment-runtime.js";
+import {
+  environmentService,
+  isFastRotatedControllerFencedLease,
+} from "../services/environments.js";
+import { tryFastClearChatControlRecoveryDispatchGate } from "../services/heartbeat/chat-control-dispatch-fast-gate.js";
 import { tryFastCommitWarmNativeRuntimeSelection } from "../services/heartbeat/runtime-selection-fast-commit.js";
 import { legacyControllerBootId } from "../services/legacy-controller-lease.js";
 import {
@@ -260,10 +271,14 @@ describePg("Round-3 warm environment + runtime_selection single-statement fastpa
     expect(lease2!.metadata?.runnerTaskReused).toBe(true);
     expect(lease2!.metadata?.runnerTaskPreviousLeaseId).toBe(lease1.id);
     expect(lease2!.metadata?.purpose).toBe("run");
+    expect(isFastRotatedControllerFencedLease(lease2)).toBe(true);
+    // Slow-acquired leases (even if metadata carries runnerTaskReused=true) are NEVER marked fast-fenced.
+    expect(isFastRotatedControllerFencedLease(lease1)).toBe(false);
 
     await envSvc.releaseLease(lease2!.id, "retained");
 
-    // Fails closed when run is not running (e.g. cancelled before acquire).
+    // Fails closed when run is not running (e.g. cancelled before acquire), and
+    // onBeforeSlowAcquire aborts slow fallback BEFORE environmentResumeLease RPC or acquireLease runs.
     const stoppedAttempt = await envSvc.tryFastRotateAttachedPluginTaskLease({
       companyId,
       environmentId,
@@ -281,6 +296,36 @@ describePg("Round-3 warm environment + runtime_selection single-statement fastpa
       overlayMetadata: { driver: "plugin", pluginId, pluginKey, driverKey: "tasks", agentId },
     });
     expect(stoppedAttempt).toBeNull();
+
+    const [envRow] = await db.select().from(environments).where(eq(environments.id, environmentId));
+    const workerCallSpy = vi.fn();
+    const runtimeSvc = environmentRuntimeService(db, {
+      pluginWorkerManager: {
+        getWorker: () => ({ supportedMethods: ["environmentResumeLease"], processToken: "tok" }),
+        call: workerCallSpy,
+      } as never,
+    });
+    await expect(
+      runtimeSvc.acquireRunLease({
+        purpose: "run",
+        companyId,
+        environment: envRow as never,
+        issueId,
+        agentId,
+        heartbeatRunId: runStoppedId,
+        persistedExecutionWorkspace: null,
+        adapterType: "paperclip_runner",
+        onBeforeSlowAcquire: async () => {
+          throw new Error("controller_lease_lost_before_slow_acquire");
+        },
+      }),
+    ).rejects.toThrow("controller_lease_lost_before_slow_acquire");
+    expect(workerCallSpy).not.toHaveBeenCalled();
+    const stoppedLeases = await db
+      .select()
+      .from(environmentLeases)
+      .where(eq(environmentLeases.heartbeatRunId, runStoppedId));
+    expect(stoppedLeases).toHaveLength(0);
 
     // Fails closed when plugins.updated_at advances by >= 1ms on another replica.
     await db.execute(sql`
@@ -474,7 +519,103 @@ describePg("Round-3 warm environment + runtime_selection single-statement fastpa
       },
     ]);
 
-    const warmExecution = buildExec(warmRunId);
+    // needsInsert=false delegates directly to runSelectionTx (0 fast-path DB statements)
+    // so contract freshness is verified post-lock in a separate statement.
+    expect(prefetchedCandidate.needsInsert).toBe(false);
+    const nonInsertBefore = meter.read();
+    const nonInsertCommitted = await tryFastCommitWarmNativeRuntimeSelection(db, {
+      companyId,
+      agentId,
+      issueId,
+      runId: warmRunId,
+      nativeSessionId: sessionId,
+      nativeRunnerInstanceId: randomUUID(),
+      nativeExecution: buildExec(warmRunId),
+      nativeRuntimeResolution: {
+        resolverVersion: "phase6-v1",
+        reason: "paperclip_runner_native",
+        profile: { backend: "acpx_runtime" },
+      },
+      prefetchedContractCandidate: prefetchedCandidate,
+      completionContractId: ensuredContract.row.id,
+      completionContractSha256: ensuredContract.row.canonicalSha256,
+      previousNativeRun: {
+        id: prevRunId,
+        nativeSessionId: sessionId,
+        runnerInstanceId: prevRunnerInstanceId,
+        processPid: null,
+        processGroupId: null,
+        processStartedAt: null,
+        processHostHash: null,
+      },
+      providerTraceRequested: false,
+      providerTraceId: null,
+      deliveredContinuationMessages: {},
+      bootstrapDeliveredContinuationMessages: {},
+      toolRefreshOnResume: false,
+      providerResourceDisposition: "keep_running",
+      nativeToolContractFingerprint: "fp-r3-test",
+      nativeResumeCheckpoint: { sessionId },
+    });
+    const nonInsertAfter = meter.read();
+    expect(nonInsertCommitted).toBe(false);
+    expect(nonInsertAfter.statements - nonInsertBefore.statements).toBe(0);
+
+    // Warm follow-up chat message (needsInsert=true) commits in 1 single-statement DB wait!
+    const followUpCandidate = await prefetchNativeCompletionContractCandidate({
+      db,
+      companyId,
+      issue: contractIssue,
+      actorId: agentId,
+      immediateRequest: "Follow-up chat turn message rev 2",
+      immediateRequestSource: null,
+    });
+    expect(followUpCandidate.needsInsert).toBe(true);
+    const buildFollowUpExec = (targetRunId: string, candidate = followUpCandidate) =>
+      buildNativeExecutionInput({
+        ...buildExec(targetRunId),
+        companyId,
+        runId: targetRunId,
+        agentId,
+        issue: {
+          id: issue!.id,
+          identifier: "RS-1",
+          title: issue!.title,
+          description: null,
+          workMode: issue!.workMode,
+        },
+        taskPrompt: "Follow-up chat turn message rev 2",
+        initialCommunicationGuidance: null,
+        wakePayload: undefined,
+        turnContext: undefined,
+        githubInstructionSkillKeys: [],
+        resumedSession: true,
+        previousTurn: null,
+        conversationMode: true,
+        workspace: {
+          id: targetRunId,
+          cwd: "/tmp/warm-r3",
+          repoUrl: null,
+          repoRef: null,
+          branchName: null,
+        },
+        normalizedSessionId: sessionId,
+        executionMode: "default",
+        planningContext: null,
+        provider: "acpx",
+        acpxAgent: "antigravity",
+        model: "gemini-2.5-pro",
+        lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
+        interactionResponses: [],
+        completionContract: {
+          id: candidate.row.id,
+          sha256: candidate.row.canonicalSha256,
+          schemaVersion: candidate.row.schemaVersion,
+          contract: candidate.contract,
+        },
+        runtimeContext,
+      });
+
     meter.startLog();
     const before = meter.read();
     const committed = await tryFastCommitWarmNativeRuntimeSelection(db, {
@@ -484,15 +625,15 @@ describePg("Round-3 warm environment + runtime_selection single-statement fastpa
       runId: warmRunId,
       nativeSessionId: sessionId,
       nativeRunnerInstanceId: randomUUID(),
-      nativeExecution: warmExecution,
+      nativeExecution: buildFollowUpExec(warmRunId),
       nativeRuntimeResolution: {
         resolverVersion: "phase6-v1",
         reason: "paperclip_runner_native",
         profile: { backend: "acpx_runtime" },
       },
-      prefetchedContractCandidate: prefetchedCandidate,
-      completionContractId: ensuredContract.row.id,
-      completionContractSha256: ensuredContract.row.canonicalSha256,
+      prefetchedContractCandidate: followUpCandidate,
+      completionContractId: followUpCandidate.row.id,
+      completionContractSha256: followUpCandidate.row.canonicalSha256,
       previousNativeRun: {
         id: prevRunId,
         nativeSessionId: sessionId,
@@ -526,7 +667,7 @@ describePg("Round-3 warm environment + runtime_selection single-statement fastpa
     expect(updatedRun?.controllerLeaseExpiresAt).toBeNull();
     expect(updatedRun?.runnerInstanceId).toBe(prevRunnerInstanceId);
     expect(updatedRun?.nativeSessionId).toBe(sessionId);
-    expect(updatedRun?.completionContractId).toBe(ensuredContract.row.id);
+    expect(updatedRun?.completionContractId).toBe(followUpCandidate.row.id);
 
     const [finalization] = await db
       .select()
@@ -535,6 +676,15 @@ describePg("Round-3 warm environment + runtime_selection single-statement fastpa
     expect(finalization?.phase).toBe("observed");
 
     // Hold the completion-contract advisory lock on another connection -> must return false immediately without blocking or mutating.
+    const contendedCandidate = await prefetchNativeCompletionContractCandidate({
+      db,
+      companyId,
+      issue: contractIssue,
+      actorId: agentId,
+      immediateRequest: "Contended follow-up turn message rev 3",
+      immediateRequestSource: null,
+    });
+    expect(contendedCandidate.needsInsert).toBe(true);
     const lockDb = createDb(database!.connectionString);
     try {
       const lockKey = nativeCompletionContractLockKey(companyId, issueId);
@@ -559,15 +709,15 @@ describePg("Round-3 warm environment + runtime_selection single-statement fastpa
           runId: contendedRunId,
           nativeSessionId: sessionId,
           nativeRunnerInstanceId: randomUUID(),
-          nativeExecution: buildExec(contendedRunId),
+          nativeExecution: buildFollowUpExec(contendedRunId, contendedCandidate),
           nativeRuntimeResolution: {
             resolverVersion: "phase6-v1",
             reason: "paperclip_runner_native",
             profile: { backend: "acpx_runtime" },
           },
-          prefetchedContractCandidate: prefetchedCandidate,
-          completionContractId: ensuredContract.row.id,
-          completionContractSha256: ensuredContract.row.canonicalSha256,
+          prefetchedContractCandidate: contendedCandidate,
+          completionContractId: contendedCandidate.row.id,
+          completionContractSha256: contendedCandidate.row.canonicalSha256,
           previousNativeRun: {
             id: prevRunId,
             nativeSessionId: sessionId,
@@ -599,16 +749,25 @@ describePg("Round-3 warm environment + runtime_selection single-statement fastpa
       await lockDb.$client.end({ timeout: 5 });
     }
 
-    // Advance completion_contracts revision -> stale candidate must return false without mutating.
+    // Advance completion_contracts revision concurrently after prefetch -> stale needsInsert=true candidate MUST return false with 0 mutations on run and finalizations!
+    const staleCandidate = await prefetchNativeCompletionContractCandidate({
+      db,
+      companyId,
+      issue: contractIssue,
+      actorId: agentId,
+      immediateRequest: "Stale prefetched message rev 3",
+      immediateRequestSource: null,
+    });
+    expect(staleCandidate.needsInsert).toBe(true);
     const nextContract = await ensureNativeCompletionContract({
       db,
       companyId,
       issue: contractIssue,
       actorId: agentId,
-      immediateRequest: "New user direction requiring revision+1",
+      immediateRequest: "Concurrent winner message rev 3",
       immediateRequestSource: null,
     });
-    expect(nextContract.row.revision).toBeGreaterThan(ensuredContract.row.revision);
+    expect(nextContract.row.revision).toBe(staleCandidate.row.revision);
     const staleCommitted = await tryFastCommitWarmNativeRuntimeSelection(db, {
       companyId,
       agentId,
@@ -616,15 +775,15 @@ describePg("Round-3 warm environment + runtime_selection single-statement fastpa
       runId: staleRunId,
       nativeSessionId: sessionId,
       nativeRunnerInstanceId: randomUUID(),
-      nativeExecution: buildExec(staleRunId),
+      nativeExecution: buildFollowUpExec(staleRunId, staleCandidate),
       nativeRuntimeResolution: {
         resolverVersion: "phase6-v1",
         reason: "paperclip_runner_native",
         profile: { backend: "acpx_runtime" },
       },
-      prefetchedContractCandidate: prefetchedCandidate,
-      completionContractId: ensuredContract.row.id,
-      completionContractSha256: ensuredContract.row.canonicalSha256,
+      prefetchedContractCandidate: staleCandidate,
+      completionContractId: staleCandidate.row.id,
+      completionContractSha256: staleCandidate.row.canonicalSha256,
       previousNativeRun: {
         id: prevRunId,
         nativeSessionId: sessionId,
@@ -643,113 +802,103 @@ describePg("Round-3 warm environment + runtime_selection single-statement fastpa
       nativeToolContractFingerprint: "fp-r3-test",
       nativeResumeCheckpoint: null,
     });
-    // Also commits needsInsert=true (new user message completion contract revision) in 1 single-statement DB wait!
-    const [insertContractRunId] = [randomUUID()];
-    await db.insert(heartbeatRuns).values({
-      id: insertContractRunId,
+    expect(staleCommitted).toBe(false);
+    const [untouchedStaleRun] = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, staleRunId));
+    expect(untouchedStaleRun?.runtimeMode).toBe("legacy");
+    expect(untouchedStaleRun?.runtimeModeResolvedAt).toBeNull();
+    expect(untouchedStaleRun?.completionContractId).toBeNull();
+    const staleFinalizations = await db
+      .select()
+      .from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, staleRunId));
+    expect(staleFinalizations).toHaveLength(0);
+
+    // Single-statement chat-control dispatch gate clears user comment wakes in 1 DB wait and falls back on system wakes!
+    const userWakeId = randomUUID();
+    const sysWakeId = randomUUID();
+    const chatGateRunId = randomUUID();
+    const sysGateRunId = randomUUID();
+    await db.insert(agentWakeupRequests).values([
+      {
+        id: userWakeId,
+        companyId,
+        agentId,
+        source: "automation",
+        triggerDetail: "comment",
+        reason: "issue_comment_added",
+        payload: { issueId },
+        status: "claimed",
+        requestedByActorType: "user",
+        requestedByActorId: "user-r3",
+      },
+      {
+        id: sysWakeId,
+        companyId,
+        agentId,
+        source: "automation",
+        triggerDetail: "system",
+        reason: "issue_continuation_needed",
+        payload: { issueId },
+        status: "claimed",
+        requestedByActorType: "system",
+        requestedByActorId: null,
+      },
+    ]);
+    const makeGateRunSeed = (id: string, wakeupRequestId: string) => ({
+      id,
       companyId,
       agentId,
-      status: "running",
-      runtimeMode: "legacy",
-      controllerBootId: legacyControllerBootId,
-      controllerLeaseExpiresAt: farFuture,
+      invocationSource: "automation" as const,
+      wakeupRequestId,
+      status: "running" as const,
+      runtimeMode: "native" as const,
+      nativeIssueId: issueId,
+      contextSnapshot: { issueId },
+      runnerProfileJson: {
+        [CHAT_CONTROL_RECOVERY_ADMISSION_KEY]: chatControlRecoveryAdmission(
+          {
+            id,
+            companyId,
+            agentId,
+            wakeupRequestId,
+            nativeIssueId: issueId,
+            contextSnapshot: { issueId },
+            runnerProfileJson: {},
+          },
+          "required",
+        ),
+      },
       createdAt: now,
       updatedAt: now,
     });
-    const newMessageCandidate = await prefetchNativeCompletionContractCandidate({
-      db,
-      companyId,
-      issue: contractIssue,
-      actorId: agentId,
-      immediateRequest: "Brand-new follow-up chat turn message",
-      immediateRequestSource: null,
-    });
-    expect(newMessageCandidate.needsInsert).toBe(true);
-    const insertBefore = meter.read();
-    const insertCommitted = await tryFastCommitWarmNativeRuntimeSelection(db, {
-      companyId,
-      agentId,
-      issueId,
-      runId: insertContractRunId,
-      nativeSessionId: sessionId,
-      nativeRunnerInstanceId: randomUUID(),
-      nativeExecution: buildNativeExecutionInput({
-        ...buildExec(insertContractRunId),
-        companyId,
-        runId: insertContractRunId,
-        agentId,
-        issue: {
-          id: issue!.id,
-          identifier: "RS-1",
-          title: issue!.title,
-          description: null,
-          workMode: issue!.workMode,
-        },
-        taskPrompt: "Brand-new follow-up chat turn message",
-        initialCommunicationGuidance: null,
-        wakePayload: undefined,
-        turnContext: undefined,
-        githubInstructionSkillKeys: [],
-        resumedSession: true,
-        previousTurn: null,
-        conversationMode: true,
-        workspace: {
-          id: insertContractRunId,
-          cwd: "/tmp/warm-r3",
-          repoUrl: null,
-          repoRef: null,
-          branchName: null,
-        },
-        normalizedSessionId: sessionId,
-        executionMode: "default",
-        planningContext: null,
-        provider: "acpx",
-        acpxAgent: "antigravity",
-        model: "gemini-2.5-pro",
-        lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
-        interactionResponses: [],
-        completionContract: {
-          id: newMessageCandidate.row.id,
-          sha256: newMessageCandidate.row.canonicalSha256,
-          schemaVersion: newMessageCandidate.row.schemaVersion,
-          contract: newMessageCandidate.contract,
-        },
-        runtimeContext,
-      }),
-      nativeRuntimeResolution: {
-        resolverVersion: "phase6-v1",
-        reason: "paperclip_runner_native",
-        profile: { backend: "acpx_runtime" },
-      },
-      prefetchedContractCandidate: newMessageCandidate,
-      completionContractId: newMessageCandidate.row.id,
-      completionContractSha256: newMessageCandidate.row.canonicalSha256,
-      previousNativeRun: {
-        id: warmRunId,
-        nativeSessionId: sessionId,
-        runnerInstanceId: prevRunnerInstanceId,
-        processPid: null,
-        processGroupId: null,
-        processStartedAt: null,
-        processHostHash: null,
-      },
-      providerTraceRequested: false,
-      providerTraceId: null,
-      deliveredContinuationMessages: {},
-      bootstrapDeliveredContinuationMessages: {},
-      toolRefreshOnResume: false,
-      providerResourceDisposition: "keep_running",
-      nativeToolContractFingerprint: "fp-r3-test",
-      nativeResumeCheckpoint: { sessionId },
-    });
-    const insertAfter = meter.read();
-    expect(insertCommitted).toBe(true);
-    expect(insertAfter.statements - insertBefore.statements).toBe(1);
-    expect(insertAfter.waits - insertBefore.waits).toBe(1);
-    const [insertedContractRow] = await db
-      .select()
-      .from(completionContracts)
-      .where(eq(completionContracts.id, newMessageCandidate.row.id));
-    expect(insertedContractRow?.revision).toBe(newMessageCandidate.row.revision);
+    const [chatGateRun, sysGateRun] = await db
+      .insert(heartbeatRuns)
+      .values([makeGateRunSeed(chatGateRunId, userWakeId), makeGateRunSeed(sysGateRunId, sysWakeId)])
+      .returning();
+
+    const gateBefore = meter.read();
+    const gateCleared = await tryFastClearChatControlRecoveryDispatchGate(db, chatGateRun!, issueId);
+    const gateAfter = meter.read();
+    expect(gateCleared).toBe(true);
+    expect(gateAfter.statements - gateBefore.statements).toBe(1);
+    expect(gateAfter.waits - gateBefore.waits).toBe(1);
+    const [admittedGateRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, chatGateRunId));
+    expect(
+      (admittedGateRun?.runnerProfileJson as Record<string, { phase?: string }> | null)?.[
+        CHAT_CONTROL_RECOVERY_ADMISSION_KEY
+      ]?.phase,
+    ).toBe("admitted");
+
+    const sysCleared = await tryFastClearChatControlRecoveryDispatchGate(db, sysGateRun!, issueId);
+    expect(sysCleared).toBe(false);
+    const [untouchedSysRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, sysGateRunId));
+    expect(
+      (untouchedSysRun?.runnerProfileJson as Record<string, { phase?: string }> | null)?.[
+        CHAT_CONTROL_RECOVERY_ADMISSION_KEY
+      ]?.phase,
+    ).toBe("required");
   });
 });

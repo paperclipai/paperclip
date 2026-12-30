@@ -591,6 +591,13 @@ export interface EnvironmentDriverAcquireInput {
    * behavior.
    */
   assertCompanyBinding?: boolean;
+  /**
+   * Invoked once before falling back to any non-fast-rotated acquisition path
+   * (slow plugin driver resolution / `environmentResumeLease` / `acquireLease`)
+   * when the caller deferred its pre-acquire controller lease check to
+   * `tryFastRotateAttachedPluginTaskLease`.
+   */
+  onBeforeSlowAcquire?: () => Promise<void>;
 }
 
 export interface EnvironmentDriverReleaseInput {
@@ -4443,7 +4450,7 @@ function createPluginEnvironmentDriver(
       const mayHavePriorIssueTask = mayHoldRetainedTask ||
         Boolean(input.adapterType === "paperclip_runner" && input.issueId && input.agentId && input.purpose !== "login");
       const { plugin, driver, rawActive, rawCandidates } = await measureRunPhase("environment.acquire.config", async () => {
-        const [driverResult, activeResult, candidatesResult] = await Promise.allSettled([
+        const [driverResult, activeResult, candidatesResult, beforeAcquireResult] = await Promise.allSettled([
           resolvePluginDriver(parsed.config),
           mayCheckActiveReplay
             ? db.select().from(environmentLeases).where(and(
@@ -4461,7 +4468,9 @@ function createPluginEnvironmentDriver(
                 sql`${environmentLeases.metadata}->'portableTaskSuccessor' is null`,
               ))
             : Promise.resolve([]),
+          input.onBeforeSlowAcquire ? input.onBeforeSlowAcquire() : Promise.resolve(),
         ]);
+        if (beforeAcquireResult.status === "rejected") throw beforeAcquireResult.reason;
         if (driverResult.status === "rejected") throw driverResult.reason;
         if (activeResult.status === "rejected") throw activeResult.reason;
         if (candidatesResult.status === "rejected") throw candidatesResult.reason;
@@ -5263,6 +5272,7 @@ export function environmentRuntimeService(
        * environment with the 403 `environment_company_mismatch`.
        */
       assertCompanyBinding?: boolean;
+      onBeforeSlowAcquire?: () => Promise<void>;
     }): Promise<EnvironmentRuntimeLeaseRecord> {
       if (input.environment.status !== "active") {
         throw new Error(`Environment "${input.environment.name}" is not active.`);
@@ -5294,6 +5304,7 @@ export function environmentRuntimeService(
         applyCustomImageTemplate: input.applyCustomImageTemplate ?? false,
         requestedExpiresAt: input.requestedExpiresAt ?? null,
         assertCompanyBinding: input.assertCompanyBinding,
+        ...(input.onBeforeSlowAcquire ? { onBeforeSlowAcquire: input.onBeforeSlowAcquire } : {}),
         ...(input.warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs } : {}),
         ...(input.runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs: input.runnerReconnectGraceMs } : {}),
       });

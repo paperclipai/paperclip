@@ -62,20 +62,32 @@ export interface FastWarmNativeRuntimeSelectionInput {
 /**
  * Commits warm follow-up `runtime_selection` in a single atomic PostgreSQL
  * statement (`1` DB round-trip instead of a `7`-wave `BEGIN ... COMMIT`
- * transaction) when an existing completion contract and prior native session
- * run are already loaded.
+/**
+ * Commits native runtime selection for a warm follow-up turn in a single atomic
+ * PostgreSQL statement (instead of a multi-round-trip `BEGIN ... COMMIT`
+ * transaction) when inserting a new completion-contract revision (`needsInsert: true`)
+ * for an already-loaded prior native session.
  *
- * Uses non-blocking `pg_try_advisory_xact_lock` on the completion-contract key
- * so the statement snapshot never predates an advisory-lock wait; any lock
- * contention, stale contract revision, cancellation marker, controller lease
- * loss, or unexpected run state commits `0` rows (`false`) so the caller falls
- * back cleanly to `runSelectionTx()`.
+ * Snapshot- and contention-safety:
+ * - Only runs when `needsInsert === true` (`needsInsert === false` delegates to
+ *   `runSelectionTx`, which re-verifies contract freshness in a new statement
+ *   after acquiring the locks).
+ * - Uses `FOR KEY SHARE SKIP LOCKED` / `FOR UPDATE SKIP LOCKED` on `issues` and
+ *   `heartbeat_runs` plus non-blocking `pg_try_advisory_xact_lock` on the
+ *   completion-contract key so the statement never blocks waiting on another writer.
+ * - `INSERT INTO completion_contracts (..., revision = expectedLatestRevision + 1)
+ *   ON CONFLICT DO NOTHING` probes PostgreSQL's live B-tree unique index
+ *   (`completion_contracts_issue_revision_uq`, independent of the statement-start
+ *   MVCC snapshot), so if any concurrent writer committed a newer contract revision,
+ *   `inserted_contract` returns `0` rows and `updated_run` commits `0` rows (`false`),
+ *   falling back cleanly to `runSelectionTx()`.
  */
 export async function tryFastCommitWarmNativeRuntimeSelection(
   db: Db,
   input: FastWarmNativeRuntimeSelectionInput,
 ): Promise<boolean> {
   if (
+    !input.prefetchedContractCandidate.needsInsert ||
     typeof (db as { execute?: unknown }).execute !== "function" ||
     (input.prefetchedContractCandidate.expectedLatestId === null) !==
       (input.prefetchedContractCandidate.expectedLatestRevision === null)
@@ -85,7 +97,6 @@ export async function tryFastCommitWarmNativeRuntimeSelection(
 
   const nowIso = new Date().toISOString();
   const candidateRow = input.prefetchedContractCandidate.row;
-  const needsContractInsert = input.prefetchedContractCandidate.needsInsert;
   const expectedLatestId = input.prefetchedContractCandidate.expectedLatestId;
   const expectedLatestRevision =
     input.prefetchedContractCandidate.expectedLatestRevision;
@@ -175,7 +186,7 @@ export async function tryFastCommitWarmNativeRuntimeSelection(
             WHERE EXISTS (SELECT 1 FROM statement_fence)
               AND i.id = ${input.issueId}::uuid
               AND i.company_id = ${input.companyId}::uuid
-            FOR KEY SHARE
+            FOR KEY SHARE SKIP LOCKED
           ),
           run_lock AS MATERIALIZED (
             SELECT
@@ -209,7 +220,7 @@ export async function tryFastCommitWarmNativeRuntimeSelection(
               AND hr.id = ${input.runId}::uuid
               AND hr.company_id = ${input.companyId}::uuid
               AND hr.agent_id = ${input.agentId}::uuid
-            FOR UPDATE
+            FOR UPDATE SKIP LOCKED
           ),
           contract_lock AS MATERIALIZED (
             SELECT pg_try_advisory_xact_lock(hashtextextended(${contractLockKey}, 0)) AS acquired
@@ -307,7 +318,6 @@ export async function tryFastCommitWarmNativeRuntimeSelection(
               ${candidateCreatedAtIso}::timestamptz,
               ${candidateRow.supersedesContractId ?? null}::uuid
             FROM eligible
-            WHERE ${needsContractInsert}
             ON CONFLICT DO NOTHING
             RETURNING id
           ),
@@ -370,7 +380,7 @@ export async function tryFastCommitWarmNativeRuntimeSelection(
               updated_at = ${nowIso}::timestamptz
             FROM eligible e
             WHERE hr.id = e.id
-              AND (NOT ${needsContractInsert} OR EXISTS (SELECT 1 FROM inserted_contract))
+              AND EXISTS (SELECT 1 FROM inserted_contract)
             RETURNING hr.id
           ),
           inserted_finalization AS (

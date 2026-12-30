@@ -458,7 +458,15 @@ export function environmentRunOrchestrator(
     verifiedAccessProof?: VerifiedEnvironmentAccessProof | null;
     /** Preloaded `resolvedInstanceSettings.general.censorUsernameInLogs` so `logActivity` skips re-querying `instance_settings`. */
     censorUsernameInLogs?: boolean;
+    /** Runs once before any slow/fallback lease acquisition when pre-acquire controller ownership was deferred to fast rotation. */
+    onBeforeSlowAcquire?: () => Promise<void>;
   }): Promise<EnvironmentAcquisitionResult> {
+    let slowAcquireHookSettled = false;
+    const ensureSlowAcquireAuthorized = async () => {
+      if (slowAcquireHookSettled || !input.onBeforeSlowAcquire) return;
+      slowAcquireHookSettled = true;
+      await input.onBeforeSlowAcquire();
+    };
     // Step 1: Resolve environment and overlap actor access check when a concrete
     // non-local environment ID is already specified. Check resolveEnvironment's
     // outcome first so not-found/inactive/company-mismatch error precedence is preserved.
@@ -547,6 +555,7 @@ export function environmentRunOrchestrator(
     );
 
     if (input.recoverPluginTask && environment.driver === "plugin" && input.adapterType === "paperclip_runner") {
+      await ensureSlowAcquireAuthorized();
       const prior = await db.select().from(environmentLeases).where(and(
         eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
       ));
@@ -627,11 +636,15 @@ export function environmentRunOrchestrator(
       newRunHarness: newTaskHostRunHarness(environment.driver, input),
       warmRunnerIdleTimeoutMs,
       runnerReconnectGraceMs,
+      ...(environment.driver === "plugin" && input.onBeforeSlowAcquire
+        ? { onBeforeSlowAcquire: ensureSlowAcquireAuthorized }
+        : {}),
     };
     let leaseRecord: EnvironmentRuntimeLeaseRecord;
     let sandboxLeaseAcquisition: SandboxLeaseAcquisition | undefined;
     const expected = input.reattachRemoteLease;
     if (expected) {
+      await ensureSlowAcquireAuthorized();
       // Reattachment keeps the original lease, including ephemeral leases.
       // Never reacquire: acquisition can replace a non-reusable sandbox.
       const replayPreparation = expected.kind === "plugin_task" && expected.preparation;
@@ -692,6 +705,9 @@ export function environmentRunOrchestrator(
       }
       leaseRecord = { environment, lease, leaseContext: buildEnvironmentLeaseContext(input) };
     } else {
+      if (environment.driver !== "plugin") {
+        await ensureSlowAcquireAuthorized();
+      }
       leaseRecord = await measureRunPhase("environment.acquire.lease", () => acquireLease(acquisitionInput));
     }
 

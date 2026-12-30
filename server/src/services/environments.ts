@@ -463,6 +463,21 @@ function countFromRows(rows: Array<{ count: number | string | null | undefined }
   return Number(rows[0]?.count ?? 0);
 }
 
+const fastRotatedControllerFencedLeases = new WeakSet<EnvironmentLease>();
+
+/**
+ * True only for the exact `EnvironmentLease` object returned by
+ * `tryFastRotateAttachedPluginTaskLease`, proving that the single-statement CTE
+ * atomically verified `heartbeat_runs.status = 'running'` and active controller
+ * lease ownership. Never inferred from lease metadata (which slow-path
+ * `environmentResumeLease` + `acquireLease` reuse also populates).
+ */
+export function isFastRotatedControllerFencedLease(
+  lease: EnvironmentLease | null | undefined,
+): boolean {
+  return Boolean(lease && fastRotatedControllerFencedLeases.has(lease));
+}
+
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type EnvironmentWriteDb = Pick<Db | DbTransaction, "select" | "insert" | "update" | "delete">;
 
@@ -2761,7 +2776,9 @@ export function environmentService(db: Db) {
           if (!inserted) {
             return null;
           }
-          return toEnvironmentLease(mapRawCteEnvironmentLeaseRow(inserted));
+          const leaseSnapshot = toEnvironmentLease(mapRawCteEnvironmentLeaseRow(inserted));
+          fastRotatedControllerFencedLeases.add(leaseSnapshot);
+          return leaseSnapshot;
         },
       );
     },

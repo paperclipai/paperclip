@@ -1549,7 +1549,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       skipPreBindDbCheckOnFullCacheHit:
         !persistedNativeExecutionInput && persistedRunnerProfile.nativeRuntimeSkillPreservation == null,
     }));
-    if (nativeExecution && usesLiveApps(nativeExecution)) {
+    if (nativeExecution && !runOptions.nativeRestartRecovery && usesLiveApps(nativeExecution)) {
       prefetchLiveAppsForRun(run.id, db, nativeExecution);
     }
     await beforeNativeRuntimeSelection?.(run.id);

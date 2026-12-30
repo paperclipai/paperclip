@@ -4053,6 +4053,7 @@ export function heartbeatService(
                 Boolean(
                   runOptions.nativeLeaseOwner || runOptions.nativeRestartRecovery,
                 ),
+                { allowSingleStatementDispatchFastPath: true },
               ),
               parseObject(context.legacyDispositionEpisode).id
                 ? recovery.legacyRepairDispatchBlock(run.id)
@@ -4073,6 +4074,7 @@ export function heartbeatService(
                 Boolean(
                   runOptions.nativeLeaseOwner || runOptions.nativeRestartRecovery,
                 ),
+                { allowSingleStatementDispatchFastPath: true },
               ),
               parseObject(context.legacyDispositionEpisode).id
                 ? recovery.legacyRepairDispatchBlock(run.id)

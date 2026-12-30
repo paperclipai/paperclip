@@ -773,8 +773,12 @@ export function prefetchLiveAppsForRun(
   },
 ): void {
   if (!usesLiveApps(execution)) return;
-  clearPrefetchedLiveAppsForRun(runId);
   const digest = liveAppsPrefetchDigest(execution);
+  const existing = prefetchedLiveAppsByRun.get(runId);
+  if (existing && existing.digest === digest && !options?.createTools) {
+    return;
+  }
+  clearPrefetchedLiveAppsForRun(runId);
   const createTools = options?.createTools ?? liveAppsForExecution;
   const promise = (async (): Promise<PrefetchedLiveAppsTools> => {
     let tools: PrefetchedLiveAppsTools;
@@ -1979,9 +1983,6 @@ function attachInMemoryCheckpointTap(
             binding.issueId,
             snap as unknown as NonNullable<Awaited<ReturnType<typeof loadNativeRunnerCheckpoint>>>,
           );
-          if (snap.records instanceof Map) {
-            recordsByRun.set(snap.runId, new Map(snap.records));
-          }
           return;
         }
         let runRecords = recordsByRun.get(snap.runId);
@@ -8656,6 +8657,8 @@ async function migrateRunnerdStateRoot(input: {
   // permission to bootstrap a replacement provider session.
   const archiveSettledPromise = (() => {
     if (
+      "session" in (input.db as object) &&
+      "$client" in (input.db as object) &&
       !input.restartRecovery &&
       input.retainedWarmOwnerRunId &&
       prefetchedIdentity?.runId === input.retainedWarmOwnerRunId
