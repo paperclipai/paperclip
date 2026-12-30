@@ -162,7 +162,7 @@ export const museQuerySchema = z.discriminatedUnion("query", [
   z.object({ ...directory, query: z.literal("person.list"), after: boundedId.optional() }).strict(),
   z.object({ ...directory, query: z.literal("project.list"), after: id.optional() }).strict(),
   z.object({ ...envelope, query: z.literal("mailbox"), after: z.number().int().nonnegative().default(0), includeOffer: z.literal(true).optional() }).strict(),
-  z.object({ ...envelope, query: z.literal("assignment.read"), assignmentId: id }).strict(),
+  z.object({ ...envelope, query: z.literal("assignment.read"), assignmentId: id, recoverRevision: z.number().int().positive().optional() }).strict(),
   z.object({ ...envelope, query: z.literal("input.pending"), assignmentId: id, nativeRequestId }).strict(),
   z.object({ ...envelope, query: z.literal("operation.receipt"), assignmentId: id, requestId: id }).strict(),
   z.object({ ...envelope, query: z.literal("task.list"), after: id.optional(), limit: pageLimit }).strict(),

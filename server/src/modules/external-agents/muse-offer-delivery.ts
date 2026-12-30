@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { museMailboxItems as mailbox, museRunnerOperations as operations } from "@paperclipai/db";
 import { conflict } from "../../errors.js";
 import { externalOperationDigest } from "../../vendor/paperclip-runner/index.js";
@@ -11,9 +11,12 @@ type Offer = {
   bindingId: string;
   bindingGeneration: number;
   revision: number;
+  acceptBy: Date | string;
 };
 
-export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, offer: Offer, holdRequestId?: string) {
+export type MuseOfferAction = { kind: "present" } | { kind: "recover"; revision: number } | { kind: "hold"; requestId: string };
+
+export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, offer: Offer, action: MuseOfferAction) {
   const [item] = await tx.select({ id: mailbox.id, references: mailbox.references }).from(mailbox)
     .where(and(eq(mailbox.companyId, offer.companyId), eq(mailbox.bindingId, offer.bindingId),
       eq(mailbox.bindingGeneration, offer.bindingGeneration), eq(mailbox.assignmentId, offer.id),
@@ -21,12 +24,17 @@ export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, 
   if (!item || item.references.assignmentId !== offer.id || item.references.revision !== offer.revision ||
       item.references.runId !== offer.runId) throw conflict("Muse offer delivery changed.");
 
-  if (!holdRequestId) {
+  if (action.kind !== "hold") {
+    if (action.kind === "recover" && (offer.revision !== action.revision || item.references.offerPresented !== true ||
+        item.references.offerHeld === true)) throw conflict("This Muse offer cannot be recovered.");
+    if (item.references.offerHeld === true) return "held" as const;
+    if (!(new Date(offer.acceptBy).getTime() > Date.now())) throw conflict("Muse offer expired.");
     if (item.references.offerPresented === true) return "already_presented" as const;
     await tx.update(mailbox).set({ references: { ...item.references, offerPresented: true } })
       .where(and(eq(mailbox.companyId, offer.companyId), eq(mailbox.id, item.id)));
     return "presented" as const;
   }
+  const holdRequestId = action.requestId;
   if (item.references.offerPresented !== true) throw conflict("Read the Muse offer before placing it on hold.");
   const input = { command: "offer.hold", assignmentId: offer.id };
   const digest = externalOperationDigest("tool", input);
@@ -38,6 +46,7 @@ export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, 
     return prior.outcome;
   }
   if (item.references.offerHeld === true) throw conflict("This Muse offer is already on hold.");
+  if (!(new Date(offer.acceptBy).getTime() > Date.now())) throw conflict("Muse offer expired.");
   const outcome = { status: "held", requestId: holdRequestId, assignmentId: offer.id };
   await tx.insert(operations).values({
     companyId: offer.companyId, assignmentId: offer.id, requestId: holdRequestId, status: "settled",
@@ -50,5 +59,10 @@ export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, 
 
 export const previousMuseOffer = {
   status: "already_presented",
-  instructions: "This offer was already presented. Do not treat another wake as permission to accept. Check the original continuation and any review notice. If uncertain, leave the offer unclaimed and ask the operator to use Stop in Paperclip.",
+  instructions: "This is an earlier offer. Never accept because of a repeated wake. Check the original continuation and any review notice. If uncertain, leave it unclaimed and ask the operator to use Stop in Paperclip.",
+} as const;
+
+export const heldMuseOffer = {
+  status: "held",
+  instructions: "Leave this offer unclaimed. Ask the operator to review the notice in Muse and use Stop in Paperclip.",
 } as const;

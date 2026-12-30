@@ -3645,6 +3645,8 @@ describe("personal Muse control plane",()=>{
       identify: (clientVersion: "10" | "11" = "11") => f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion }),
       pickup: () => f.broker.inspect(f.subject, { version: 1, query: "mailbox", after: 0, includeOffer: true }),
       read: () => f.broker.inspect(f.subject, { ...envelope, query: "assignment.read" }),
+      recover: (recoverRevision = f.assignment.revision) =>
+        f.broker.inspect(f.subject, { ...envelope, query: "assignment.read", recoverRevision }),
       accept: (requestId = randomUUID()) => f.broker.act(f.subject, { ...envelope, command: "accept", requestId }),
       hold: (requestId = randomUUID()) => f.broker.act(f.subject, { ...envelope, command: "offer.hold", requestId }),
       signal: (client = db) => museReceiver(client).signal(f.binding.id),
@@ -3657,6 +3659,35 @@ describe("personal Muse control plane",()=>{
         .update(`${f.binding.id}:${f.binding.generation}:${sourceEventId}:1`).digest("hex") } }),
     };
   }
+
+  it.each(["inline", "explicit"])("recovers a lost %s full response without issuing a fresh offer", async mode => {
+    const f = await active();
+    const offer = offerControls(f);
+    try {
+      await offer.identify();
+      await expect(offer.recover()).rejects.toThrow();
+      if (mode === "inline") await offer.pickup();
+      else await offer.read();
+      expect(await offer.pickup()).toMatchObject({ status: "already_presented" });
+      expect(await offer.read()).not.toHaveProperty("original");
+      await expect(offer.recover(f.assignment.revision + 1)).rejects.toThrow();
+      const recovery = await offer.recover();
+      expect(recovery).toMatchObject({ status: "already_presented", original: {
+        assignmentId: f.assignment.id, revision: f.assignment.revision, binding: { runId: f.runId } } });
+      expect(recovery).not.toHaveProperty("original.directChatReply");
+      expect(await offer.recover()).toEqual(recovery);
+      expect(f.sent).toHaveLength(0);
+      await offer.hold();
+      await expect(offer.recover()).rejects.toThrow();
+      const stopEventId = randomUUID();
+      await f.port.dispatch({ sourceEventId: stopEventId, payload: { kind: "authority_revoked", binding: f.ref } });
+      expect(await offer.signal()).toEqual(offer.expectedSignal(stopEventId));
+      expect(await offer.pickup()).toMatchObject({ items: [{ kind: "assignment" }, { kind: "authority_revoked" }] });
+      await expect(offer.accept()).rejects.toThrow();
+      await expect(offer.recover()).rejects.toThrow();
+      expect(f.sent).toHaveLength(0);
+    } finally { await f.detach(); }
+  });
 
   it("rearms a lost v11 wake until inline presentation and resumes feedback wakes after acceptance", async () => {
     const f = await active();
@@ -3674,6 +3705,9 @@ describe("personal Muse control plane",()=>{
       expect(await offer.pickup()).toMatchObject({ offer: { status: "offered", binding: { runId: f.runId } } });
       expect(await offer.pickup()).not.toHaveProperty("offer");
       const pending = await offer.followUp();
+      const mixed = await offer.pickup();
+      expect(mixed).toMatchObject({ status: "already_presented", items: [{ kind: "assignment" }, { kind: "follow_up" }] });
+      expect(mixed).not.toHaveProperty("offer");
       await offer.rewindSignal();
       expect((await offer.signal(replica)).signal).toBeNull();
       for (let count = 0; count < 2; count++) expect(await offer.read()).toMatchObject({ status: "already_presented" });
@@ -3688,7 +3722,8 @@ describe("personal Muse control plane",()=>{
       await expect(offer.hold(requestId)).rejects.toThrow();
       expect(f.sent.map(op => op.requestId)).toEqual([requestId]);
       expect(await offer.signal(replica)).toEqual(offer.expectedSignal(pending.sourceEventId));
-      expect(await offer.signal(replica)).toEqual(offer.expectedSignal((await offer.followUp()).sourceEventId));
+      const second = await offer.followUp();
+      expect(await offer.signal(replica)).toEqual(offer.expectedSignal(second.sourceEventId));
     } finally {
       await f.detach();
       await museReceiver(replica).stop();
@@ -3735,12 +3770,16 @@ describe("personal Muse control plane",()=>{
       const held = { status: "held", requestId, assignmentId: f.assignment.id };
       expect(await offer.hold(requestId)).toEqual(held);
       expect(await offer.hold(requestId)).toEqual(held);
+      expect(await offer.read()).toMatchObject({ status: "held" });
       await expect(offer.accept(requestId)).rejects.toThrow();
       await expect(offer.accept()).rejects.toThrow();
       await detach();
       const send = vi.fn();
       detach = await f.port.attach(send, undefined, true);
       await expect(offer.accept()).rejects.toThrow();
+      await db.update(assignments).set({ acceptBy: new Date(Date.now() - 1_000) }).where(eq(assignments.id, f.assignment.id));
+      expect(await offer.hold(requestId)).toEqual(held);
+      await expect(offer.hold()).rejects.toThrow();
       expect(f.sent).toHaveLength(0);
       expect(send).not.toHaveBeenCalled();
     } finally { await detach(); }

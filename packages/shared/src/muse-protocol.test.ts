@@ -5,6 +5,14 @@ import { paperclipQuestionSetPayloadSchema } from "./validators/issue.js";
 const assignmentId = "00000000-0000-4000-8000-000000000001";
 const requestId = "00000000-0000-4000-8000-000000000002";
 const operation = { version: 1, assignmentId, requestId };
+it("limits Muse recovery to a specific earlier offer revision", () => {
+  const query = { version: 1, query: "assignment.read", assignmentId, recoverRevision: 1 };
+  expect(museQuerySchema.parse(query)).toEqual(query);
+  for (const change of [{ recoverRevision: 0 }, { recoverRevision: true }, { approved: true }, { assignmentId: undefined }]) {
+    expect(museQuerySchema.safeParse({ ...query, ...change }).success).toBe(false);
+  }
+});
+
 it("accepts a scoped Muse offer hold without private review contents or overrides", () => {
   const command = { ...operation, command: "offer.hold" };
   expect(museCommandSchema.parse(command)).toEqual(command);

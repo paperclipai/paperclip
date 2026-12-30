@@ -8,7 +8,7 @@ import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
 import { publishDatabaseWorkSettled, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { notifyExternalAgentSettlement } from "./muse-terminal-settlement.js";
-import { recordMuseOfferDelivery } from "./muse-offer-delivery.js";
+import { recordMuseOfferDelivery, type MuseOfferAction } from "./muse-offer-delivery.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -193,7 +193,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       if (r) await consumeMuseHistoryReceipt(db, r);
     }
   }
-  async function museOfferDelivery(subject: S, expected: Authority["assignment"], holdRequestId?: string) {
+  async function museOfferDelivery(subject: S, expected: Authority["assignment"], action: MuseOfferAction) {
     if (provider !== "muse" || !identity.assertSubjectCredential) throw forbidden("Muse offer delivery is unavailable.");
     const verifyCredential = identity.assertSubjectCredential;
     return db.transaction(tx => withExecutionAdmission(tx, expected.companyId, expected.agentId, expected.runId, async () => {
@@ -207,12 +207,12 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       if (!offer || offer.runId !== expected.runId || offer.normalizedSessionId !== expected.normalizedSessionId ||
           offer.turnId !== expected.turnId || offer.revision !== expected.revision ||
           offer.controllerGeneration !== expected.controllerGeneration || offer.status !== "offered" || offer.claimedAt ||
-          !isFutureAssignmentTime(offer.acceptBy) || !isFutureAssignmentTime(offer.expiresAt)) {
+          !isFutureAssignmentTime(offer.expiresAt)) {
         throw conflict("Muse offer changed before delivery.");
       }
       await authorizeController(tx, offer, offer.controllerGeneration, binding);
       await verifyCredential(tx, subject);
-      return recordMuseOfferDelivery(tx, offer, holdRequestId);
+      return recordMuseOfferDelivery(tx, offer, action);
     }));
   }
   async function feedbackConsume(subject: S, command: Extract<MuseCommand, { command: "feedback.consume" }>) {
