@@ -1,13 +1,18 @@
 import { types as utilTypes } from "node:util";
-import { and, eq, exists, inArray, or, sql } from "drizzle-orm";
+import { and, eq, exists, sql } from "drizzle-orm";
 import {
   agents,
-  environmentLeases,
   heartbeatRuns,
+  plugins,
   projects,
   projectWorkspaces,
   type Db,
 } from "@paperclipai/db";
+import {
+  cacheInvalidationBus,
+  installDrizzleTableSettlementHooks,
+  publishCacheInvalidation,
+} from "../cache-invalidation-bus.js";
 import { parseObject } from "../../adapters/utils.js";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import {
@@ -63,6 +68,7 @@ export {
   buildWarmTaskContextPreload,
   createDeferredPreWorkspaceWriteBuffer,
   resolveEarlySshAuthWithWave1,
+  resolvePreloadedEffectiveProjectWorkspacePolicy,
 } from "./warm-attempt-preload-builders.js";
 
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
@@ -75,6 +81,67 @@ type InstanceSettingsSvc = ReturnType<typeof instanceSettingsService>;
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+type ProjectWorkspaceProvidersList = Awaited<ReturnType<typeof listProjectWorkspaceProviders>>;
+
+interface DbWorkspaceProvidersCacheState {
+  generation: number;
+  byCompanyId: Map<string, ProjectWorkspaceProvidersList>;
+}
+
+const cachedWorkspaceProvidersByDb = new WeakMap<object, DbWorkspaceProvidersCacheState>();
+const workspaceProvidersHookedDbs = new WeakSet<object>();
+let workspaceProvidersCacheGeneration = 0;
+
+cacheInvalidationBus.subscribe("plugins", () => {
+  workspaceProvidersCacheGeneration += 1;
+});
+
+async function loadCachedProjectWorkspaceProviders(
+  db: Db,
+  companyId: string,
+): Promise<ProjectWorkspaceProvidersList> {
+  const canCache =
+    Boolean(db) &&
+    typeof db === "object" &&
+    !utilTypes.isProxy(db) &&
+    typeof (db as { select?: unknown }).select === "function" &&
+    typeof (db as { transaction?: unknown }).transaction === "function";
+  if (!canCache) {
+    return listProjectWorkspaceProviders(db, companyId);
+  }
+  let state = cachedWorkspaceProvidersByDb.get(db);
+  if (!state) {
+    state = { generation: workspaceProvidersCacheGeneration, byCompanyId: new Map() };
+    cachedWorkspaceProvidersByDb.set(db, state);
+    installDrizzleTableSettlementHooks(db, {
+      hookedDbs: workspaceProvidersHookedDbs,
+      watchedTables: new Set([plugins]),
+      onSettled: ({ companyId: settledCompanyId, reason }) => {
+        workspaceProvidersCacheGeneration += 1;
+        publishCacheInvalidation(
+          {
+            scope: "plugins",
+            ...(settledCompanyId ? { companyId: settledCompanyId } : {}),
+            ...(reason ? { reason } : {}),
+          },
+          { skipLocalSubscribers: true },
+        );
+      },
+    });
+  } else if (state.generation !== workspaceProvidersCacheGeneration) {
+    state.byCompanyId.clear();
+    state.generation = workspaceProvidersCacheGeneration;
+  }
+  const hit = state.byCompanyId.get(companyId);
+  if (hit) return hit;
+  const loadedGeneration = workspaceProvidersCacheGeneration;
+  const loaded = await listProjectWorkspaceProviders(db, companyId);
+  if (workspaceProvidersCacheGeneration === loadedGeneration) {
+    state.byCompanyId.set(companyId, loaded);
+  }
+  return loaded;
 }
 
 export type WarmAttemptProjectContextRow = {
@@ -122,11 +189,6 @@ export interface WarmAttemptWave2Result<THolderResult = unknown> {
   executionWorkspaceHolder?: {
     workspaceId: string;
     promise: Promise<THolderResult>;
-  };
-  preloadedPluginEnvironmentLeases?: {
-    environmentId: string;
-    executionWorkspaceId: string | null;
-    rows: Array<typeof environmentLeases.$inferSelect>;
   };
 }
 
@@ -558,14 +620,6 @@ export async function executeWarmAttemptWave2<
       ),
     );
 
-  const earlyPluginEnvironmentId =
-    !earlyExternalProvider &&
-    agent.adapterType === "paperclip_runner" &&
-    w1IssueId &&
-    wave1.candidateEnvironment?.driver === "plugin"
-      ? readNonEmptyString((wave1.candidateEnvironment as { id?: unknown }).id)
-      : null;
-
   const [
     convRes,
     taskCheckoutRes,
@@ -575,7 +629,6 @@ export async function executeWarmAttemptWave2<
     projectContextRes,
     workspaceProjectContextRes,
     providersRes,
-    pluginLeasesRes,
     settingsRes,
   ] = await Promise.allSettled([
     skipNonConversationPrepare
@@ -647,32 +700,8 @@ export async function executeWarmAttemptWave2<
       : Promise.resolve(null),
     !earlyExternalProvider &&
     (earlyProjectId || earlyEffectiveWorkspaceProjectId || earlyWorkspaceId || w1Issue?.projectWorkspaceId)
-      ? retryIdempotentDatabaseOperation(() => listProjectWorkspaceProviders(db, agent.companyId))
-      : Promise.resolve(undefined),
-    earlyPluginEnvironmentId && w1IssueId
       ? retryIdempotentDatabaseOperation(() =>
-          db
-            .select()
-            .from(environmentLeases)
-            .where(
-              and(
-                eq(environmentLeases.companyId, agent.companyId),
-                eq(environmentLeases.environmentId, earlyPluginEnvironmentId),
-                or(
-                  and(
-                    eq(environmentLeases.heartbeatRunId, run.id),
-                    eq(environmentLeases.status, "active"),
-                  ),
-                  and(
-                    inArray(environmentLeases.status, ["retained", "pending_cleanup"]),
-                    eq(environmentLeases.issueId, w1IssueId),
-                    sql`${environmentLeases.executionWorkspaceId} IS NOT DISTINCT FROM ${earlyWorkspaceId ?? null}::uuid`,
-                    sql`${environmentLeases.metadata}->>'agentId' = ${agent.id}`,
-                    sql`${environmentLeases.metadata}->'portableTaskSuccessor' is null`,
-                  ),
-                ),
-              ),
-            ),
+          loadCachedProjectWorkspaceProviders(db, agent.companyId),
         )
       : Promise.resolve(undefined),
     wave1InstanceSettingsPromise ?? instanceSettings.get(),
@@ -690,7 +719,6 @@ export async function executeWarmAttemptWave2<
     projectContextRes,
     workspaceProjectContextRes,
     providersRes,
-    pluginLeasesRes,
     settingsRes,
   ].find((res) => res.status === "rejected");
   if (rejected && rejected.status === "rejected") {
@@ -706,7 +734,6 @@ export async function executeWarmAttemptWave2<
     projectContextRes.status !== "fulfilled" ||
     workspaceProjectContextRes.status !== "fulfilled" ||
     providersRes.status !== "fulfilled" ||
-    pluginLeasesRes.status !== "fulfilled" ||
     settingsRes.status !== "fulfilled"
   ) {
     await prewarmedWorkspaceSourceLock?.release().catch(() => {});
@@ -754,15 +781,6 @@ export async function executeWarmAttemptWave2<
     executionContinuationPromise,
     readDecisions,
     executionWorkspaceHolder,
-    ...(pluginLeasesRes.value !== undefined && earlyPluginEnvironmentId
-      ? {
-          preloadedPluginEnvironmentLeases: {
-            environmentId: earlyPluginEnvironmentId,
-            executionWorkspaceId: earlyWorkspaceId ?? null,
-            rows: pluginLeasesRes.value,
-          },
-        }
-      : {}),
   };
 }
 

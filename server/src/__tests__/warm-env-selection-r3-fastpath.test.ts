@@ -334,16 +334,46 @@ describePg("Round-3 warm environment + runtime_selection single-statement fastpa
       .where(eq(environmentLeases.heartbeatRunId, runStoppedId));
     expect(stoppedLeases).toHaveLength(0);
 
-    // With Wave-2 preloadedPluginLeaseRows + warm cached plugin driver + attached task runner,
-    // acquireRunLease skips environment.acquire.config DB reads and onBeforeSlowAcquire completely
-    // (1 environmentResumeLease RPC + 1 atomic CTE DB statement/wait).
-    const preloadedRows = await db
-      .select()
-      .from(environmentLeases)
-      .where(eq(environmentLeases.environmentId, environmentId));
+    // Even when a live attached task runner is registered, a cancelled/stopped run or a run
+    // that lost controller ownership NEVER invokes environmentResumeLease before failing the
+    // authoritative run/controller ownership fence.
     const slowHookSpy = vi.fn(async () => {});
     const unregisterAttached = registerAttachedTaskRunnerProbe((id) => id === taskId);
     try {
+      await expect(
+        runtimeSvc.acquireRunLease({
+          purpose: "run",
+          companyId,
+          environment: envRow as never,
+          issueId,
+          agentId,
+          heartbeatRunId: runStoppedId,
+          persistedExecutionWorkspace: null,
+          adapterType: "paperclip_runner",
+          onBeforeSlowAcquire: async () => {
+            throw new Error("controller_lease_lost_on_attached_warm_run");
+          },
+        }),
+      ).rejects.toThrow("controller_lease_lost_on_attached_warm_run");
+      expect(workerCallSpy).not.toHaveBeenCalled();
+
+      // Prime cached plugin driver on run2, then verify warm attached follow-up on run3
+      // verifies fresh ownership + candidates in 1 wave without invoking onBeforeSlowAcquire.
+      const primeAcquired = await runtimeSvc.acquireRunLease({
+        purpose: "run",
+        companyId,
+        environment: envRow as never,
+        issueId,
+        agentId,
+        heartbeatRunId: run2Id,
+        persistedExecutionWorkspace: null,
+        adapterType: "paperclip_runner",
+        onBeforeSlowAcquire: slowHookSpy,
+      });
+      await envSvc.releaseLease(primeAcquired.lease.id, "retained");
+      workerCallSpy.mockClear();
+      slowHookSpy.mockClear();
+
       const preloadedBefore = meter.read();
       const fastRuntimeAcquired = await runtimeSvc.acquireRunLease({
         purpose: "run",
@@ -355,19 +385,36 @@ describePg("Round-3 warm environment + runtime_selection single-statement fastpa
         persistedExecutionWorkspace: null,
         adapterType: "paperclip_runner",
         onBeforeSlowAcquire: slowHookSpy,
-        preloadedPluginLeaseRows: {
-          environmentId,
-          executionWorkspaceId: null,
-          rows: preloadedRows,
-        },
       });
       const preloadedAfter = meter.read();
       expect(slowHookSpy).not.toHaveBeenCalled();
       expect(workerCallSpy).toHaveBeenCalledTimes(1);
-      expect(preloadedAfter.statements - preloadedBefore.statements).toBe(1);
-      expect(preloadedAfter.waits - preloadedBefore.waits).toBe(1);
+      // 3 concurrent reads in 1 wave (active, candidates, run-owned fence; cached plugin = 0 DB reads)
+      // + 1 atomic CTE rotation = 4 statements across 2 DB waves (no 4-wait controller tx!).
+      expect(preloadedAfter.statements - preloadedBefore.statements).toBe(4);
+      expect(preloadedAfter.waits - preloadedBefore.waits).toBe(2);
       expect(isFastRotatedControllerFencedLease(fastRuntimeAcquired.lease)).toBe(true);
       expect(fastRuntimeAcquired.lease.metadata?.providerMetadata).toEqual({ claimantRunId: run3Id });
+
+      // While fastRuntimeAcquired holds the active lease (no retained lease remains),
+      // a competing run never invokes environmentResumeLease on the already-rotated lease.
+      workerCallSpy.mockClear();
+      await expect(
+        runtimeSvc.acquireRunLease({
+          purpose: "run",
+          companyId,
+          environment: envRow as never,
+          issueId,
+          agentId,
+          heartbeatRunId: run2Id,
+          persistedExecutionWorkspace: null,
+          adapterType: "paperclip_runner",
+          onBeforeSlowAcquire: async () => {
+            throw new Error("competing_run_blocked_before_provider_call");
+          },
+        }),
+      ).rejects.toThrow("competing_run_blocked_before_provider_call");
+      expect(workerCallSpy).not.toHaveBeenCalled();
       await envSvc.releaseLease(fastRuntimeAcquired.lease.id, "retained");
     } finally {
       unregisterAttached();

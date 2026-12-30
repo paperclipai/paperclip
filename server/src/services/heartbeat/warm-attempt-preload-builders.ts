@@ -6,7 +6,15 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { instanceSettingsService } from "../instance-settings.js";
+import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
+import { conflict } from "../../errors.js";
 import { isExecutionForcedToKubernetes } from "../execution-allowlist.js";
+import { parseProjectExecutionWorkspacePolicy } from "../execution-workspace-policy.js";
+import {
+  effectiveProjectWorkspacePolicy,
+  resolveProjectWorkspaceProvider,
+  sourcelessProjectWorkspacePolicy,
+} from "../project-workspace-provider.js";
 import type { PreloadedTaskWorkspaceExecutionAccess } from "../task-workspace-access.js";
 import { extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
 import {
@@ -466,4 +474,39 @@ export function buildWarmSessionPreload(params: {
     runContentDeletedPromise: Promise.resolve(wave2.taskSessionContentDeleted),
     sessionContainsUndoneTurnPromise: Promise.resolve(wave2.sessionContainsUndoneTurn),
   };
+}
+
+export async function resolvePreloadedEffectiveProjectWorkspacePolicy(params: {
+  db: Db;
+  companyId: string;
+  workspacePolicyContext: WarmAttemptProjectContextRow | null;
+  preloadedProviders: WarmAttemptWave2Result<unknown>["projectWorkspaceProviders"];
+}) {
+  const { db, companyId, workspacePolicyContext, preloadedProviders } = params;
+  if (!workspacePolicyContext?.hasWorkspace) {
+    return sourcelessProjectWorkspacePolicy(workspacePolicyContext?.executionWorkspacePolicy);
+  }
+  const parsedRawPolicy = parseProjectExecutionWorkspacePolicy(
+    workspacePolicyContext.executionWorkspacePolicy,
+  );
+  if (parsedRawPolicy?.storageProviderPluginId === undefined) {
+    return parsedRawPolicy;
+  }
+  if (preloadedProviders !== undefined) {
+    const cfg = resolveProjectWorkspaceProvider(
+      workspacePolicyContext.executionWorkspacePolicy,
+      preloadedProviders,
+      workspacePolicyContext.hasGitSource,
+    );
+    if (cfg.error) throw conflict(cfg.error);
+    return cfg.effectivePolicy;
+  }
+  return retryIdempotentDatabaseOperation(() =>
+    effectiveProjectWorkspacePolicy(
+      db,
+      companyId,
+      workspacePolicyContext.executionWorkspacePolicy,
+      workspacePolicyContext.hasGitSource,
+    ),
+  );
 }

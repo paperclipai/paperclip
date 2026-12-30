@@ -15,7 +15,10 @@ import {
   type ResolvedAgentObservability,
 } from "../agent-observability.js";
 import { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
-import { buildExecutionWorkspaceAdapterConfig } from "../execution-workspace-policy.js";
+import {
+  buildExecutionWorkspaceAdapterConfig,
+  parseIssueExecutionWorkspaceSettings,
+} from "../execution-workspace-policy.js";
 import { supportsPaperclipRunnerPreconfiguredHome } from "../native-runtime/provider-profile.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import type { selectHeartbeatEnvironment } from "./environment-selection.js";
@@ -67,6 +70,97 @@ export interface EarlyWarmAiAndAccessPrefetch<TAccessProof = unknown> {
     fallback: () => Promise<ManagedAiRuntime>;
   }) => Promise<ManagedAiRuntime> | null;
   readonly dispose: () => Promise<void>;
+}
+
+export function startWave1EarlyWarmPrefetches<TAccessProof>(params: {
+  db: Db;
+  run: typeof heartbeatRuns.$inferSelect;
+  agent: typeof agents.$inferSelect;
+  existingFingerprintPrefetch: WarmTurnEarlyFingerprintPrefetch | null;
+  wave1:
+    | {
+        hintedIssueId: string | null;
+        hintedWakeCommentIds: readonly string[];
+        issueContext: {
+          workMode?: string | null;
+          originKind?: string | null;
+          conversationAgentId?: string | null;
+          conversationUserId?: string | null;
+          executionWorkspaceSettings?: unknown;
+        } | null;
+        candidateEnvironment: EnvironmentSelection["selectedEnvironmentForConfig"];
+        localEnvironment: EnvironmentSelection["selectedEnvironmentForConfig"];
+      }
+    | undefined;
+  adoptingLiveRunner: boolean;
+  pluginWorkerManager: PluginWorkerManager | undefined;
+  resolveResponsibleUserId: (contextSnapshot: Record<string, unknown>) => Promise<string | null>;
+  preverifyEnvironmentAccess: (input: {
+    environmentId: string;
+    actingUserId: string | null;
+  }) => Promise<TAccessProof | null>;
+  time: <T>(phase: "configuration_ai_runtime", work: () => Promise<T>) => Promise<T>;
+}): {
+  earlyWarmFingerprintPrefetch: WarmTurnEarlyFingerprintPrefetch | null;
+  earlyWarmAiAndAccessPrefetch: EarlyWarmAiAndAccessPrefetch<TAccessProof> | null;
+} {
+  const { db, run, agent, wave1 } = params;
+  let earlyWarmFingerprintPrefetch = params.existingFingerprintPrefetch;
+  let earlyWarmAiAndAccessPrefetch: EarlyWarmAiAndAccessPrefetch<TAccessProof> | null = null;
+  const wave1RunContext = parseObject(run.contextSnapshot);
+  if (
+    !earlyWarmFingerprintPrefetch &&
+    wave1?.hintedIssueId &&
+    wave1.issueContext &&
+    wave1.issueContext.workMode !== "skill_test"
+  ) {
+    const earlyTaskEnvId =
+      parseIssueExecutionWorkspaceSettings(wave1.issueContext.executionWorkspaceSettings, {
+        includeEnvironmentId: true,
+      })?.environmentId ?? null;
+    const earlyDerivedCommentId = deriveCommentId(wave1RunContext);
+    const earlyWakeCommentIds = [
+      ...new Set([
+        ...wave1.hintedWakeCommentIds,
+        ...extractWakeCommentIds(wave1RunContext),
+        ...(earlyDerivedCommentId ? [earlyDerivedCommentId] : []),
+      ]),
+    ];
+    earlyWarmFingerprintPrefetch = defaultWarmTurnPrepareCache.startEarlyFingerprintPrefetch(db, {
+      key: { companyId: agent.companyId, agentId: agent.id, issueId: wave1.hintedIssueId },
+      selectedEnvironmentId: earlyTaskEnvId ?? agent.defaultEnvironmentId ?? undefined,
+      wakeCommentIds: earlyWakeCommentIds,
+    });
+  }
+  if (earlyWarmFingerprintPrefetch && wave1?.issueContext) {
+    const earlyTaskEnvId =
+      parseIssueExecutionWorkspaceSettings(wave1.issueContext.executionWorkspaceSettings, {
+        includeEnvironmentId: true,
+      })?.environmentId ?? null;
+    const earlySavedProfile = parseObject(run.runnerProfileJson);
+    const persistedPoolRaw = earlySavedProfile.aiRouterPoolId;
+    earlyWarmAiAndAccessPrefetch = startEarlyWarmAiAndAccessPrefetch(db, {
+      run,
+      agent,
+      issueContext: wave1.issueContext,
+      contextSnapshot: wave1RunContext,
+      earlyFingerprintPrefetch: earlyWarmFingerprintPrefetch,
+      selectedEnvironmentId: earlyTaskEnvId ?? agent.defaultEnvironmentId ?? null,
+      candidateEnvironment: wave1.candidateEnvironment,
+      localEnvironmentId: wave1.localEnvironment?.id ?? null,
+      adoptingLiveRunner: params.adoptingLiveRunner,
+      routerHasPersistedInput: Object.keys(parseObject(earlySavedProfile.nativeExecutionInput)).length > 0,
+      persistedRouterPoolId:
+        typeof persistedPoolRaw === "string" && persistedPoolRaw.trim().length > 0
+          ? persistedPoolRaw.trim()
+          : null,
+      pluginWorkerManager: params.pluginWorkerManager,
+      resolveResponsibleUserId: () => params.resolveResponsibleUserId(wave1RunContext),
+      preverifyEnvironmentAccess: params.preverifyEnvironmentAccess,
+      time: params.time,
+    });
+  }
+  return { earlyWarmFingerprintPrefetch, earlyWarmAiAndAccessPrefetch };
 }
 
 export function startEarlyWarmAiAndAccessPrefetch<TAccessProof>(

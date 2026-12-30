@@ -1,8 +1,8 @@
 import { notifyActiveRunSilence } from "../live-run-recovery-notifications.js";
 import { retryThroughStorageOutage, storageOutageWaitFor } from "../../storage/storage-unavailable.js";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, notInArray, sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AdapterInvocationMeta, AdapterRuntimeEvent } from "../../adapters/index.js";
 import { redactCurrentUserText, type CurrentUserRedactionOptions } from "../../log-redaction.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
@@ -107,6 +107,105 @@ export function isNewRunLog(
   );
 }
 
+export async function startInvokableHeartbeatExecution(
+  db: Db,
+  input: {
+    run: Run;
+    agent: typeof agents.$inferSelect;
+    startedAt: Date;
+    sessionIdBefore: string | null;
+    context: Record<string, unknown>;
+    nonInvokableStatuses: ReadonlySet<string>;
+    runOutput: Pick<ReturnType<typeof createHeartbeatRunOutput>, "prepareLogHandle" | "handle">;
+    finalizeLogHandleOnAbort: (handle: RunLogHandle) => Promise<void>;
+    timeExecutionStart: <T>(work: () => Promise<T>) => Promise<T>;
+  },
+): Promise<{
+  run: Run;
+  runningAgent: typeof agents.$inferSelect | null;
+  handlePersistedOnRun: boolean;
+}> {
+  const { run, agent, startedAt, sessionIdBefore, context, nonInvokableStatuses, runOutput } = input;
+  const canPrepersistRunnerLog =
+    agent.adapterType === "paperclip_runner" &&
+    !nonInvokableStatuses.has(agent.status) &&
+    agent.lifecycleState === "ready" &&
+    typeof runOutput.prepareLogHandle === "function";
+  const preparedLogPatch = canPrepersistRunnerLog
+    ? await runOutput.prepareLogHandle(run)
+    : null;
+  const agentInvokableGuardSql = preparedLogPatch
+    ? sql`EXISTS (
+        SELECT 1 FROM ${agents} a_gate
+        WHERE a_gate.id = ${agent.id}::uuid
+          AND a_gate.lifecycle_state = 'ready'
+          AND a_gate.status NOT IN ('paused', 'terminated', 'pending_approval')
+      )`
+    : null;
+  const [runStartResult, agentStartResult] = await input.timeExecutionStart(() =>
+    Promise.allSettled([
+      db
+        .update(heartbeatRuns)
+        .set({
+          startedAt,
+          sessionIdBefore,
+          contextSnapshot: context,
+          ...(preparedLogPatch && agentInvokableGuardSql
+            ? {
+                logStore: sql`CASE WHEN ${agentInvokableGuardSql} THEN ${preparedLogPatch.logStore} ELSE ${heartbeatRuns.logStore} END`,
+                logRef: sql`CASE WHEN ${agentInvokableGuardSql} THEN ${preparedLogPatch.logRef} ELSE ${heartbeatRuns.logRef} END`,
+                ...(preparedLogPatch.storeIsS3
+                  ? {
+                      logBytes: sql`CASE WHEN ${agentInvokableGuardSql} THEN NULL ELSE ${heartbeatRuns.logBytes} END`,
+                      logSha256: sql`CASE WHEN ${agentInvokableGuardSql} THEN NULL ELSE ${heartbeatRuns.logSha256} END`,
+                    }
+                  : {}),
+              }
+            : {}),
+          updatedAt: new Date(),
+        })
+        .where(eq(heartbeatRuns.id, run.id))
+        .returning()
+        .then((rows) => rows[0] ?? null),
+      db
+        .update(agents)
+        .set({ status: "running", updatedAt: new Date() })
+        .where(
+          and(
+            eq(agents.id, agent.id),
+            notInArray(agents.status, [...nonInvokableStatuses]),
+            eq(agents.lifecycleState, "ready"),
+          ),
+        )
+        .returning()
+        .then((rows) => rows[0] ?? null),
+    ]),
+  );
+  if (runStartResult.status === "rejected") throw runStartResult.reason;
+  if (agentStartResult.status === "rejected") throw agentStartResult.reason;
+  let nextRun = runStartResult.value ?? run;
+  const runningAgent = agentStartResult.value;
+  if (!runningAgent) {
+    if (runOutput.handle) {
+      await input.finalizeLogHandleOnAbort(runOutput.handle).catch(() => {});
+    }
+    if (preparedLogPatch && (nextRun.logRef !== null || nextRun.logStore !== null)) {
+      const [cleared] = await db
+        .update(heartbeatRuns)
+        .set({ logStore: null, logRef: null, updatedAt: new Date() })
+        .where(eq(heartbeatRuns.id, run.id))
+        .returning();
+      if (cleared) nextRun = cleared;
+    }
+    return { run: nextRun, runningAgent: null, handlePersistedOnRun: false };
+  }
+  return {
+    run: nextRun,
+    runningAgent,
+    handlePersistedOnRun: Boolean(preparedLogPatch && nextRun.logRef === preparedLogPatch.logRef),
+  };
+}
+
 /** One recorder per execution attempt; the log store itself stays service-scoped. */
 export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput) {
   const {
@@ -177,8 +276,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
   async function prepareLogHandle(currentRun: Run): Promise<{
     logStore: RunLogHandle["store"];
     logRef: string;
-    logBytes?: null;
-    logSha256?: null;
+    storeIsS3: boolean;
   }> {
     if (currentRun.logStore != null && !isRunLogStoreType(currentRun.logStore)) {
       throw new Error("Run log backend is not supported");
@@ -206,7 +304,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     return {
       logStore: startedHandle.store,
       logRef: startedHandle.logRef,
-      ...(startedHandle.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
+      storeIsS3: startedHandle.store === "s3_segments",
     };
   }
   // Bind handlers to the run row persisted at execution start. Progress writes

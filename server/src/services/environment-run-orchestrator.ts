@@ -363,11 +363,6 @@ export function environmentRunOrchestrator(
     warmRunnerIdleTimeoutMs?: number;
     runnerReconnectGraceMs?: number;
     onBeforeSlowAcquire?: () => Promise<void>;
-    preloadedPluginLeaseRows?: {
-      environmentId: string;
-      executionWorkspaceId: string | null;
-      rows: ReadonlyArray<typeof environmentLeases.$inferSelect>;
-    } | null;
   }): Promise<EnvironmentRuntimeLeaseRecord> {
     try {
       // Restart-chaos EP1 only; disarmed (always in production) this is one null check.
@@ -466,12 +461,6 @@ export function environmentRunOrchestrator(
     censorUsernameInLogs?: boolean;
     /** Runs once before any slow/fallback lease acquisition when pre-acquire controller ownership was deferred to fast rotation. */
     onBeforeSlowAcquire?: () => Promise<void>;
-    /** Optimistic Wave-2 snapshot of plugin lease rows for zero-DB pre-resume routing. */
-    preloadedPluginLeaseRows?: {
-      environmentId: string;
-      executionWorkspaceId: string | null;
-      rows: ReadonlyArray<typeof environmentLeases.$inferSelect>;
-    } | null;
   }): Promise<EnvironmentAcquisitionResult> {
     let slowAcquireHookSettled = false;
     const ensureSlowAcquireAuthorized = async () => {
@@ -650,9 +639,6 @@ export function environmentRunOrchestrator(
       runnerReconnectGraceMs,
       ...(environment.driver === "plugin" && input.onBeforeSlowAcquire
         ? { onBeforeSlowAcquire: ensureSlowAcquireAuthorized }
-        : {}),
-      ...(environment.driver === "plugin" && input.preloadedPluginLeaseRows
-        ? { preloadedPluginLeaseRows: input.preloadedPluginLeaseRows }
         : {}),
     };
     let leaseRecord: EnvironmentRuntimeLeaseRecord;

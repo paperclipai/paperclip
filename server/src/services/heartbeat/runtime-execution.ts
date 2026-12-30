@@ -321,6 +321,52 @@ export function shouldAttachProjectToolsMcpServer(
   return !isRemoteSandboxExecutionTarget(executionTarget);
 }
 
+export function hasVerifiedZeroWakeAndIssueAttachments(input: {
+  issueId: string | null;
+  context: Record<string, unknown>;
+  safeWakeComments: ReadonlyArray<{ id: string }>;
+  wave1:
+    | {
+        hintedIssueId: string | null;
+        hintedWakeCommentIds: readonly string[];
+        sidecar: {
+          wakeAttachments: readonly unknown[];
+          hasIssueLevelAttachments: boolean;
+        };
+      }
+    | undefined;
+}): boolean {
+  const { issueId, context, safeWakeComments, wave1 } = input;
+  if (
+    !wave1 ||
+    !issueId ||
+    issueId !== wave1.hintedIssueId ||
+    wave1.hintedWakeCommentIds.length > 8 ||
+    wave1.sidecar.wakeAttachments.length !== 0 ||
+    wave1.sidecar.hasIssueLevelAttachments !== false
+  ) {
+    return false;
+  }
+  const coveredIds = new Set(wave1.hintedWakeCommentIds);
+  if (!safeWakeComments.every((comment) => coveredIds.has(comment.id))) {
+    return false;
+  }
+  const wakePayload = parseObject(context[PAPERCLIP_WAKE_PAYLOAD_KEY]);
+  const wakeComments = Array.isArray(wakePayload.comments) ? wakePayload.comments : [];
+  for (const entry of wakeComments) {
+    const commentObj = parseObject(entry);
+    const id = typeof commentObj.id === "string" && commentObj.id.trim().length > 0 ? commentObj.id.trim() : null;
+    if (!id || !coveredIds.has(id)) return false;
+    if (Array.isArray(commentObj.attachments) && commentObj.attachments.length > 0) return false;
+  }
+  return (
+    !Array.isArray(wakePayload.attachments) &&
+    !Array.isArray(wakePayload.attachmentIds) &&
+    !Array.isArray(context.wakeAttachmentIds) &&
+    typeof context.attachmentId !== "string"
+  );
+}
+
 export async function preEncryptOutputSecretRedactionsForContext(
   context: Record<string, unknown>,
   secretSources: readonly string[],

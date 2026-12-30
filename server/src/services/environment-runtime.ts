@@ -59,6 +59,7 @@ import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRe
 import { createHash, randomUUID } from "node:crypto";
 import { types as utilTypes } from "node:util";
 import { currentControllerProcess, readControllerProcess } from "./controller-process-identity.js";
+import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { proveOwnerGone, type LocalOwnerStamp } from "./owner-proof.js";
 import { settleEnvironmentTeardownClaim } from "./environment-teardown-claim-settlement.js";
 import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
@@ -598,18 +599,6 @@ export interface EnvironmentDriverAcquireInput {
    * `tryFastRotateAttachedPluginTaskLease`.
    */
   onBeforeSlowAcquire?: () => Promise<void>;
-  /**
-   * Optimistic Wave-2 snapshot of active/retained/pending_cleanup plugin lease rows
-   * for this run's `(environmentId, issueId, executionWorkspaceId)` scope. Used only
-   * to avoid a redundant pre-resume `environment.acquire.config` DB round-trip before
-   * `tryFastRotateAttachedPluginTaskLease` re-verifies all rows under Postgres locks;
-   * any non-fast branch falls back to fresh DB queries.
-   */
-  preloadedPluginLeaseRows?: {
-    environmentId: string;
-    executionWorkspaceId: string | null;
-    rows: ReadonlyArray<typeof environmentLeases.$inferSelect>;
-  } | null;
 }
 
 export interface EnvironmentDriverReleaseInput {
@@ -4477,187 +4466,25 @@ function createPluginEnvironmentDriver(
         slowAcquireAuthorized = true;
         await input.onBeforeSlowAcquire();
       };
-      let fastHintResumeResult: {
-        previousLeaseId: string;
-        providerLeaseId: string;
-        pluginId: string;
-        resumed: PluginEnvironmentLease | undefined;
-      } | null = null;
-      if (
+      const canUseCachedPluginForWarmVerify = Boolean(
         mayWarmResume &&
-        input.preloadedPluginLeaseRows &&
-        input.preloadedPluginLeaseRows.environmentId === input.environment.id &&
-        input.preloadedPluginLeaseRows.executionWorkspaceId === (input.executionWorkspaceId ?? null) &&
-        !input.replacementWorkspaceCreation &&
-        !input.executionWorkspaceSettings?.networkEgress &&
-        input.purpose !== "login" &&
-        input.issueId &&
-        input.agentId &&
-        input.heartbeatRunId &&
-        typeof environmentsSvc.tryFastRotateAttachedPluginTaskLease === "function"
-      ) {
-        const cachedDriver = peekCachedPluginDriver(parsed.config);
-        const fastResolved = cachedDriver ?? (await resolvePluginDriver(parsed.config));
-        const fastPluginFromCache = cachedDriver !== null;
-        const { plugin: fastPlugin, driver: fastDriver } = fastResolved;
-        const fastPerTurnHarness =
-          Boolean(input.newRunHarness) && !warmHarnessesForTaskDriver(fastDriver).includes(input.newRunHarness!);
-        const fastWarm =
-          !fastPerTurnHarness &&
-          fastDriver.warmTaskVersion === 1 &&
-          workerManager.getWorker(fastPlugin.id)?.supportedMethods.includes("environmentResumeLease");
-        if (fastWarm) {
-          const fastLifecyclePolicy = {
-            mode: "warm" as const,
-            idleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(
-              parsed.config.runnerIdleTimeoutMs,
-              resolveDefaultPaperclipRunnerIdleTimeoutMs(),
-            ),
-          };
-          const fastFingerprint = createHash("sha256")
-            .update(
-              JSON.stringify([
-                parsed.config,
-                input.agentId,
-                input.runnerTaskProjectIds ?? [],
-                ...(input.purpose ? [input.purpose, input.loginCommandKey] : []),
-              ]),
-            )
-            .digest("hex");
-          const fastCheckActiveReplay = fastDriver.sessionHandoffVersion === 1 && mayCheckActiveReplay;
-          const preloadedRows = input.preloadedPluginLeaseRows.rows;
-          const fastActive = fastCheckActiveReplay
-            ? preloadedRows.filter((l) => l.heartbeatRunId === input.heartbeatRunId && l.status === "active")
-            : [];
-          const fastScopedCandidates = preloadedRows.filter(
-            (l) =>
-              (l.status === "retained" || l.status === "pending_cleanup") &&
-              l.issueId === input.issueId &&
-              l.executionWorkspaceId === (input.executionWorkspaceId ?? null) &&
-              l.metadata?.agentId === input.agentId &&
-              l.metadata?.driverKey === parsed.config.driverKey &&
-              l.metadata?.portableTaskSuccessor == null &&
-              l.metadata?.pluginId === fastPlugin.id,
-          );
-          const fastPendingCleanup = fastScopedCandidates.filter((l) => l.status === "pending_cleanup");
-          const fastRetained = fastScopedCandidates.filter((l) => l.status === "retained");
-          const fastCandidate = fastRetained.length === 1 ? fastRetained[0]! : undefined;
-          const fastPreviousSessionId = (
-            fastCandidate?.metadata?.runnerTaskIdentity as { sessionId?: unknown } | undefined
-          )?.sessionId;
-          const fastPreviousAccountIdentity = fastCandidate?.metadata?.runnerTaskAccountIdentity;
-          const fastFreshPortableSession =
-            fastDriver.sessionHandoffVersion === 1 &&
-            input.runnerTaskResumeSessionId !== undefined &&
-            (input.runnerTaskResumeSessionId === null ||
-              input.runnerTaskResumeSessionId !== fastPreviousSessionId);
-          const fastHandoffPrevious =
-            !fastFreshPortableSession &&
-            fastDriver.sessionHandoffVersion === 1 &&
-            Boolean(fastCandidate?.providerLeaseId) &&
-            fastCandidate?.metadata?.runnerTaskFingerprint === fastFingerprint &&
-            typeof fastPreviousAccountIdentity === "string" &&
-            fastPreviousAccountIdentity.trim().length > 0 &&
-            typeof (
-              fastCandidate?.metadata?.providerMetadata as { ownershipGeneration?: unknown } | undefined
-            )?.ownershipGeneration === "string";
-          if (
-            fastActive.length === 0 &&
-            fastPendingCleanup.length === 0 &&
-            fastCandidate?.providerLeaseId &&
-            hasAttachedTaskRunner(fastCandidate.providerLeaseId) &&
-            !fastFreshPortableSession &&
-            !fastHandoffPrevious &&
-            fastCandidate.metadata?.runnerTaskFingerprint === fastFingerprint
-          ) {
-            const candidateTaskId = fastCandidate.providerLeaseId;
-            const fastResumed = await measureRunPhase("environment.acquire.resume_rpc", () =>
-              workerManager.call(fastPlugin.id, "environmentResumeLease", {
-                driverKey: parsed.config.driverKey,
-                companyId: input.companyId,
-                environmentId: input.environment.id,
-                issueId: input.issueId,
-                config: parsed.config.driverConfig,
-                runId: input.heartbeatRunId!,
-                providerLeaseId: candidateTaskId,
-                leaseMetadata: { ...fastCandidate.metadata, runnerTaskAttached: true },
-              }),
-            );
-            fastHintResumeResult = {
-              previousLeaseId: fastCandidate.id,
-              providerLeaseId: candidateTaskId,
-              pluginId: fastPlugin.id,
-              resumed: fastResumed,
-            };
-            if (fastResumed?.providerLeaseId === candidateTaskId) {
-              const fastPluginUpdatedAtIso =
-                fastPlugin.updatedAt instanceof Date
-                  ? fastPlugin.updatedAt.toISOString()
-                  : typeof fastPlugin.updatedAt === "string"
-                    ? new Date(fastPlugin.updatedAt).toISOString()
-                    : undefined;
-              const fastAcquired = await measureRunPhase("environment.acquire.db_record", () =>
-                environmentsSvc.tryFastRotateAttachedPluginTaskLease({
-                  companyId: input.companyId,
-                  environmentId: input.environment.id,
-                  executionWorkspaceId: input.executionWorkspaceId ?? null,
-                  issueId: input.issueId!,
-                  heartbeatRunId: input.heartbeatRunId!,
-                  agentId: input.agentId!,
-                  pluginId: fastPlugin.id,
-                  ...(fastPluginFromCache && fastPluginUpdatedAtIso
-                    ? { expectedPluginUpdatedAtIso: fastPluginUpdatedAtIso }
-                    : {}),
-                  driverKey: parsed.config.driverKey,
-                  provider: `plugin:${parsed.config.pluginKey}:${parsed.config.driverKey}`,
-                  expectedProviderLeaseId: candidateTaskId,
-                  expectedFingerprint: fastFingerprint,
-                  checkSessionHandoff: fastDriver.sessionHandoffVersion === 1,
-                  assertCompanyBinding: input.assertCompanyBinding === true,
-                  runnerTaskResumeSessionId: input.runnerTaskResumeSessionId,
-                  providerMetadata: fastResumed.metadata ?? {},
-                  expiresAt: providerAttestedLeaseExpiry(
-                    input.requestedExpiresAt,
-                    parseExpiresAt(fastResumed.expiresAt),
-                  ),
-                  overlayMetadata: {
-                    runnerTaskLifecyclePolicy: fastLifecyclePolicy,
-                    runnerTaskFingerprint: fastFingerprint,
-                    runnerTaskRequestedExpiresAt: requestedExpiresAtParam(input.requestedExpiresAt) ?? null,
-                    runnerTaskProjectIds: [...(input.runnerTaskProjectIds ?? [])],
-                    remoteCwd: ".",
-                    agentId: input.agentId!,
-                    environmentId: input.environment.id,
-                    ...(fastDriver.supportsTasks === true ? { runnerTaskLease: true } : {}),
-                    driver: input.environment.driver,
-                    executionWorkspaceMode: input.executionWorkspaceMode,
-                    pluginId: fastPlugin.id,
-                    pluginKey: parsed.config.pluginKey,
-                    driverKey: parsed.config.driverKey,
-                    ...(input.purpose ? { purpose: input.purpose, loginCommandKey: input.loginCommandKey } : {}),
-                  },
-                }),
-              );
-              if (fastAcquired) {
-                if (
-                  fastDriver.supportsTasks === true &&
-                  fastPlugin.status === "ready" &&
-                  fastPlugin.manifestJson.capabilities.includes("environment.drivers.register")
-                ) {
-                  rememberVerifiedTaskSupportLease(db, fastAcquired.id);
-                }
-                return fastAcquired;
-              }
-            }
-            if (fastPluginFromCache) {
-              pluginDriverCacheIfReal()?.delete(parsed.config.pluginKey);
-            }
-          }
-        }
-      }
+          !input.replacementWorkspaceCreation &&
+          !input.executionWorkspaceSettings?.networkEgress &&
+          input.purpose !== "login" &&
+          typeof environmentsSvc.tryFastRotateAttachedPluginTaskLease === "function",
+      );
+      const cachedWarmDriver = canUseCachedPluginForWarmVerify
+        ? peekCachedPluginDriver(parsed.config)
+        : null;
+      const pluginFromCache = cachedWarmDriver !== null;
       const { plugin, driver, rawActive, rawCandidates } = await measureRunPhase("environment.acquire.config", async () => {
-        const [driverResult, activeResult, candidatesResult] = await Promise.allSettled([
-          resolvePluginDriver(parsed.config),
+        const shouldVerifyRunOwnedInline = Boolean(
+          input.onBeforeSlowAcquire &&
+            input.heartbeatRunId &&
+            typeof (db as { execute?: unknown }).execute === "function",
+        );
+        const [driverResult, activeResult, candidatesResult, runOwnedResult] = await Promise.allSettled([
+          cachedWarmDriver ? Promise.resolve(cachedWarmDriver) : resolvePluginDriver(parsed.config),
           mayCheckActiveReplay
             ? db.select().from(environmentLeases).where(and(
                 eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.environmentId, input.environment.id),
@@ -4674,7 +4501,37 @@ function createPluginEnvironmentDriver(
                 sql`${environmentLeases.metadata}->'portableTaskSuccessor' is null`,
               ))
             : Promise.resolve([]),
+          shouldVerifyRunOwnedInline
+            ? db
+                .execute<{ owned: boolean }>(sql`
+                  SELECT EXISTS (
+                    SELECT 1 FROM ${heartbeatRuns} hr
+                    WHERE hr.id = ${input.heartbeatRunId!}::uuid
+                      AND hr.company_id = ${input.companyId}::uuid
+                      AND hr.status = 'running'
+                      AND (hr.result_json -> 'startupCancellation') IS NULL
+                      AND (
+                        hr.runtime_mode = 'native'
+                        OR hr.controller_boot_id IS NULL
+                        OR (
+                          hr.controller_boot_id = ${legacyControllerBootId}::uuid
+                          AND hr.controller_lease_expires_at > clock_timestamp()
+                        )
+                      )
+                  ) AS owned
+                `)
+                .then((rows) => {
+                  const list = Array.isArray(rows)
+                    ? rows
+                    : ((rows as { rows?: typeof rows }).rows ?? []);
+                  return list[0]?.owned === true;
+                })
+            : Promise.resolve(!input.onBeforeSlowAcquire),
         ]);
+        if (runOwnedResult.status === "rejected") throw runOwnedResult.reason;
+        if (!runOwnedResult.value) {
+          await ensureSlowAcquireAuthorized();
+        }
         if (driverResult.status === "rejected") throw driverResult.reason;
         if (activeResult.status === "rejected") throw activeResult.reason;
         if (candidatesResult.status === "rejected") throw candidatesResult.reason;
@@ -4814,20 +4671,14 @@ function createPluginEnvironmentDriver(
         if (!willAttemptFastAttachedRotate) {
           await ensureSlowAcquireAuthorized();
         }
-        resumed =
-          fastHintResumeResult &&
-          fastHintResumeResult.previousLeaseId === previous.id &&
-          fastHintResumeResult.pluginId === plugin.id &&
-          fastHintResumeResult.providerLeaseId === previousProviderLeaseId
-            ? fastHintResumeResult.resumed
-            : await measureRunPhase("environment.acquire.resume_rpc", () =>
-                workerManager.call(plugin.id, "environmentResumeLease", {
-                  driverKey: parsed.config.driverKey, companyId: input.companyId, environmentId: input.environment.id,
-                  issueId: input.issueId, config: parsed.config.driverConfig, runId: input.heartbeatRunId!,
-                  providerLeaseId: previousProviderLeaseId, leaseMetadata: hasAttachedTaskRunner(previousProviderLeaseId)
-                    ? { ...previous.metadata, runnerTaskAttached: true } : previous.metadata ?? undefined,
-                }),
-              );
+        resumed = await measureRunPhase("environment.acquire.resume_rpc", () =>
+          workerManager.call(plugin.id, "environmentResumeLease", {
+            driverKey: parsed.config.driverKey, companyId: input.companyId, environmentId: input.environment.id,
+            issueId: input.issueId, config: parsed.config.driverConfig, runId: input.heartbeatRunId!,
+            providerLeaseId: previousProviderLeaseId, leaseMetadata: hasAttachedTaskRunner(previousProviderLeaseId)
+              ? { ...previous.metadata, runnerTaskAttached: true } : previous.metadata ?? undefined,
+          }),
+        );
         if (!resumed?.providerLeaseId) {
           await ensureSlowAcquireAuthorized();
           await releasePluginRunLease({ environment: input.environment, lease: toEnvironmentLeaseSnapshot(previous), status: "released" }, true);
@@ -4836,6 +4687,9 @@ function createPluginEnvironmentDriver(
       }
       if (!resumed) {
         await ensureSlowAcquireAuthorized();
+        if (pluginFromCache) {
+          await resolvePluginDriver(parsed.config);
+        }
       }
       const canClaimStandby = Boolean(
         !resumed &&
@@ -4915,6 +4769,12 @@ function createPluginEnvironmentDriver(
           input.heartbeatRunId &&
           typeof environmentsSvc.tryFastRotateAttachedPluginTaskLease === "function"
         ) {
+          const pluginUpdatedAtIso =
+            plugin.updatedAt instanceof Date
+              ? plugin.updatedAt.toISOString()
+              : typeof plugin.updatedAt === "string"
+                ? new Date(plugin.updatedAt).toISOString()
+                : undefined;
           const fastAcquired = await measureRunPhase("environment.acquire.db_record", () =>
             environmentsSvc.tryFastRotateAttachedPluginTaskLease({
               companyId: input.companyId,
@@ -4924,6 +4784,9 @@ function createPluginEnvironmentDriver(
               heartbeatRunId: input.heartbeatRunId!,
               agentId: input.agentId!,
               pluginId: plugin.id,
+              ...(pluginFromCache && pluginUpdatedAtIso
+                ? { expectedPluginUpdatedAtIso: pluginUpdatedAtIso }
+                : {}),
               driverKey: parsed.config.driverKey,
               provider: `plugin:${parsed.config.pluginKey}:${parsed.config.driverKey}`,
               expectedProviderLeaseId: previous.providerLeaseId!,
@@ -4960,6 +4823,10 @@ function createPluginEnvironmentDriver(
               rememberVerifiedTaskSupportLease(db, fastAcquired.id);
             }
             return fastAcquired;
+          }
+          if (pluginFromCache) {
+            pluginDriverCacheIfReal()?.delete(parsed.config.pluginKey);
+            await resolvePluginDriver(parsed.config);
           }
         }
         await ensureSlowAcquireAuthorized();
@@ -5508,7 +5375,6 @@ export function environmentRuntimeService(
        */
       assertCompanyBinding?: boolean;
       onBeforeSlowAcquire?: () => Promise<void>;
-      preloadedPluginLeaseRows?: EnvironmentDriverAcquireInput["preloadedPluginLeaseRows"];
     }): Promise<EnvironmentRuntimeLeaseRecord> {
       if (input.environment.status !== "active") {
         throw new Error(`Environment "${input.environment.name}" is not active.`);
@@ -5541,7 +5407,6 @@ export function environmentRuntimeService(
         requestedExpiresAt: input.requestedExpiresAt ?? null,
         assertCompanyBinding: input.assertCompanyBinding,
         ...(input.onBeforeSlowAcquire ? { onBeforeSlowAcquire: input.onBeforeSlowAcquire } : {}),
-        ...(input.preloadedPluginLeaseRows ? { preloadedPluginLeaseRows: input.preloadedPluginLeaseRows } : {}),
         ...(input.warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs } : {}),
         ...(input.runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs: input.runnerReconnectGraceMs } : {}),
       });
