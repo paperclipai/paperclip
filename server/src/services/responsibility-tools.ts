@@ -11,7 +11,7 @@ import type {
 import { z } from "zod";
 import { HttpError } from "../errors.js";
 import { fetchPaperclipApi } from "./paperclip-api-loopback.js";
-import { RESPONSIBILITIES_DISABLED_CODE, RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
+import { RESPONSIBILITIES_DISABLED_CODE, responsibilitiesOffGuidance } from "./responsibilities-disabled.js";
 
 /**
  * Native agent tools for areas and responsibilities. Every call goes through
@@ -32,7 +32,6 @@ export function isResponsibilityTool(name: string): name is ResponsibilityToolNa
 }
 
 /** What the agent says when the instance has the feature off; also used for the prompt note. */
-export const RESPONSIBILITIES_TURNED_OFF_MESSAGE = RESPONSIBILITIES_OFF_GUIDANCE;
 
 const uuid = z.string().guid();
 
@@ -54,7 +53,7 @@ export const findResponsibilitiesForToolInput = z.object({
 
 /** The tool-facing denial while the instance has the feature off. */
 export function responsibilityToolsDisabledError() {
-  return new HttpError(404, RESPONSIBILITIES_TURNED_OFF_MESSAGE, { code: RESPONSIBILITIES_DISABLED_CODE });
+  return new HttpError(404, responsibilitiesOffGuidance(), { code: RESPONSIBILITIES_DISABLED_CODE });
 }
 
 /** What a write reports beside its body: the Dashboard version it saved, if any, and whose Dashboard it is. */

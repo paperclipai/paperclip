@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { HIDDEN_SETTINGS_ENV_KEY } from "../settings-visibility.js";
 import { NATIVE_PLAN_REVIEW_DIRECTIVE, buildPaperclipTaskMarkdown } from "./task-markdown.js";
 
 const issue = {
@@ -209,6 +210,15 @@ describe("heartbeat task markdown rendering", () => {
     expect(app).toMatch(/path="responsibilities"/);
     const off = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, responsibilitiesEnabled: false })!;
     expect(off).toContain("Areas and responsibilities are turned off on this instance");
+    expect(off).toContain("[Experimental settings](/RUN/company/settings/instance/experimental)");
+    vi.stubEnv(HIDDEN_SETTINGS_ENV_KEY, "instance.experimental");
+    try {
+      const hidden = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, responsibilitiesEnabled: false })!;
+      expect(hidden).toContain("the hosting operator controls them");
+      expect(hidden).not.toContain("/company/settings/instance/experimental)");
+    } finally { vi.unstubAllEnvs(); }
+    expect(off).toContain("A saved secret value is never shown again");
+    expect(off).toContain("/RUN/company/settings/secrets");
     expect(off).not.toContain("list_responsibilities");
     expect(buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true })).not.toContain("Areas and responsibilities");
     expect(buildPaperclipTaskMarkdown({ issue: { ...chat, conversationAgentId: null }, nativeRunner: true, responsibilitiesEnabled: true }))
