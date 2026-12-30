@@ -6665,7 +6665,17 @@ export class DurablePrpControlPlane {
     if (turnStart) crashPoint("runner.turn_start.after_runner_accept_before_controller_checkpoint");
     command.status = status;
     command.result = structuredClone(result);
-    this.#store.save({ eventsUnchanged: true, headerUnchanged: true });
+    const refreshedSameAuthorityAttachTemplate =
+      command.type === "run.attach" &&
+      command.payload.paperclipNextAuthority === undefined &&
+      status === "completed";
+    if (refreshedSameAuthorityAttachTemplate) {
+      this.#store.state.runAttachTemplate = structuredClone(command.payload);
+    }
+    this.#store.save({
+      eventsUnchanged: true,
+      headerUnchanged: !refreshedSameAuthorityAttachTemplate,
+    });
     if (turnStart) crashPoint("runner.turn_start.after_controller_journal_before_db_checkpoint");
     if (this.#isTerminalLifecycleCommand(command) && status === "completed") {
       for (const listener of this.#runnerExitListeners) {

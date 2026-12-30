@@ -6249,6 +6249,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         throw new Error("native_runner_prp_run_rotation_failed");
       }
 
+      let freshOverlappedPrepared: PreparedRunnerProviderLaunch | null = null;
       if (overlappedRegistrationPromise || overlappedPreparePromise) {
         const [regSettled, prepSettled] = await Promise.allSettled([
           overlappedRegistrationPromise ?? Promise.resolve(registration!),
@@ -6263,27 +6264,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         if (prepSettled.status === "rejected") {
           throw prepSettled.reason;
         }
-        if (prepSettled.status === "fulfilled" && prepSettled.value && attachLaunchRequirements) {
-          const freshPrepared = prepSettled.value;
-          const sourceLaunch =
-            this.options.recoveryLaunch &&
-            recoveryIdentityMatches(desired, this.options.recoveryLaunch.requirements.identity);
-          if (!sourceLaunch) {
-            core.persistPreparedLaunchConfiguration(
-              desired,
-              freshPrepared.configurationId,
-              preparedLaunchPolicy(attachLaunchRequirements),
-              { allowReplaceMatchingPolicy: true },
-            );
-            const saveStore = new RunnerLaunchPreparationStore(this.#root).saveAsync(
-              attachLaunchRequirements,
-              freshPrepared,
-              desired,
-              { activeConfigurationId: freshPrepared.configurationId },
-            );
-            void saveStore.catch(() => undefined);
-          }
-          this.#cacheLivePreparedLaunch(attachLaunchRequirements, freshPrepared);
+        if (prepSettled.status === "fulfilled" && prepSettled.value) {
+          freshOverlappedPrepared = prepSettled.value;
         }
       }
 
@@ -6389,6 +6371,45 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#assertStartupOpen();
         if (isSourceReconciliation) await core.flushCheckpoint();
       });
+      if (freshOverlappedPrepared && attachLaunchRequirements) {
+        if (
+          controllerCommandDigest(freshOverlappedPrepared.provider) !==
+          controllerCommandDigest(runAttachTemplate.provider)
+        ) {
+          this.#recordPreparedWorkingDirectory(freshOverlappedPrepared);
+          runAttachTemplate.provider = freshOverlappedPrepared.provider;
+          this.#runAttachTemplate = structuredClone(runAttachTemplate);
+          const syncCommandId = `${baseCommandId}_provider_sync`;
+          core.queueCommand("run.attach", runAttachTemplate, syncCommandId, true);
+          await measureAttachStep("runner.attach.command", () =>
+            this.#waitCommand("run.attach", syncCommandId, attachDeadline(), true),
+          );
+          if (core.getCommand(syncCommandId)?.status !== "completed") {
+            throw new Error("native_runner_prp_run_rotation_failed");
+          }
+        }
+        const sourceLaunch =
+          this.options.recoveryLaunch &&
+          recoveryIdentityMatches(desired, this.options.recoveryLaunch.requirements.identity);
+        if (!sourceLaunch) {
+          core.persistPreparedLaunchConfiguration(
+            desired,
+            freshOverlappedPrepared.configurationId,
+            preparedLaunchPolicy(attachLaunchRequirements),
+            { allowReplaceMatchingPolicy: true },
+          );
+          await new RunnerLaunchPreparationStore(this.#root).saveAsync(
+            attachLaunchRequirements,
+            freshOverlappedPrepared,
+            desired,
+            {
+              activeConfigurationId: freshOverlappedPrepared.configurationId,
+              replaceExisting: true,
+            },
+          );
+        }
+        this.#cacheLivePreparedLaunch(attachLaunchRequirements, freshOverlappedPrepared);
+      }
       this.#eventIdentity = structuredClone(desired);
       this.#retainedSourceIdentity = null;
       this.#eventSourceSeq = 0;

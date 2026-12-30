@@ -255,6 +255,7 @@ const WARM_ATTACHMENT_PREPARE_FAST_SQL = `
       and (el.metadata->'freshWorkspace') is null
       and r.status = 'running'
       and r.id = $4::uuid
+      and ($10::uuid is null or r.agent_id = $10::uuid)
       and p.status = 'ready'
       and jsonb_typeof(p.manifest_json->'capabilities') = 'array'
       and (p.manifest_json->'capabilities') @> '["environment.drivers.register"]'::jsonb
@@ -418,6 +419,8 @@ const WARM_CHECK_PROJECT_AUTH_FAST_SQL = `
       and (el.metadata->'portableTaskSuccessor') is null
       and (el.metadata->'freshWorkspace') is null
       and r.status = 'running'
+      and ($6::uuid is null or r.id = $6::uuid)
+      and ($7::uuid is null or r.agent_id = $7::uuid)
       and p.status = 'ready'
       and jsonb_typeof(p.manifest_json->'capabilities') = 'array'
       and (p.manifest_json->'capabilities') @> '["environment.drivers.register"]'::jsonb
@@ -534,7 +537,22 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       target.normalizedSessionId === prior.normalizedSessionId
     ) {
       const context = input.executionContext;
-      if (context === undefined || context instanceof NativeExecutionContext) {
+      if (context instanceof NativeExecutionContext) {
+        try {
+          context.assertScope({
+            companyId: input.companyId,
+            agentId: context.execution.binding.agentId,
+            runId: target.runId,
+          });
+        } catch (error) {
+          if (hasClassifiedPluginTaskFailure(error)) throw buildPluginTaskOperationError(operation.kind, error);
+          throw error;
+        }
+      }
+      const validContextAgentUuid =
+        !(context instanceof NativeExecutionContext) ||
+        new RegExp(UUID_PATTERN_SQL, "i").test(context.execution.binding.agentId);
+      if ((context === undefined || context instanceof NativeExecutionContext) && validContextAgentUuid) {
         const priorJson = {
           runnerId: prior.runnerInstanceId,
           leaseId: prior.environmentLeaseId,
@@ -589,6 +607,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
           JSON.stringify(priorJson),
           JSON.stringify(targetJson),
           patchJson,
+          context ? context.execution.binding.agentId : null,
         ]);
         if (fast) {
           if (context) {
@@ -773,7 +792,23 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   ) {
     const unsafeClient = getUnsafeSqlClient(db);
     const context = input.executionContext;
-    if (unsafeClient && (context === undefined || context instanceof NativeExecutionContext)) {
+    if (context instanceof NativeExecutionContext) {
+      try {
+        context.assertScope({
+          companyId: input.companyId,
+          agentId: context.execution.binding.agentId,
+          runId: context.execution.binding.runId,
+        });
+      } catch (error) {
+        if (hasClassifiedPluginTaskFailure(error)) throw buildPluginTaskOperationError(operation.kind, error);
+        throw error;
+      }
+    }
+    const validAuthContextUuids =
+      !(context instanceof NativeExecutionContext) ||
+      (new RegExp(UUID_PATTERN_SQL, "i").test(context.execution.binding.runId) &&
+        new RegExp(UUID_PATTERN_SQL, "i").test(context.execution.binding.agentId));
+    if (unsafeClient && (context === undefined || context instanceof NativeExecutionContext) && validAuthContextUuids) {
       const [fastAuth] = await executeUnsafeSql<{
         lease_id: string;
         task_id: string;
@@ -798,6 +833,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
         input.expectedTaskId ?? null,
         JSON.stringify(operation.projectIds),
         operation.projectIds.length,
+        context ? context.execution.binding.runId : null,
+        context ? context.execution.binding.agentId : null,
       ]);
       if (fastAuth) {
         if (context) {

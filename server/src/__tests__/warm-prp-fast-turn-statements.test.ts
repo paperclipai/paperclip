@@ -555,6 +555,85 @@ describeEmbedded("warm PRP attach & pre-turn statement/RPC budgets (meterDatabas
       projectIds: [f.projectId],
     });
 
+    // Aborted or wrong-scope NativeExecutionContext must reject BEFORE mutating runnerTaskIdentity or erasing runnerTaskProjectAuthValidation.
+    const abortedContext = new NativeExecutionContext(
+      {
+        binding: {
+          companyId: f.companyId,
+          agentId: f.agentId,
+          issueId: f.issueId,
+          runId: f.run2Id,
+          executionWorkspaceId: null,
+        },
+      } as never,
+      60_000,
+    );
+    abortedContext.pluginSupported = true;
+    abortedContext.finish();
+    await expect(
+      executeEnvironmentTask(db, workers as never, {
+        companyId: f.companyId,
+        leaseId: f.leaseId,
+        expectedTaskId: f.taskId,
+        executionContext: abortedContext,
+        operation: {
+          kind: "prepare",
+          projectIds: [f.projectId],
+          accountIdentity: "acct-warm-1",
+          priorIdentity: targetIdentity,
+          requirements: {
+            ...requirements,
+            identity: { ...targetIdentity, runId: randomUUID(), turnId: "turn-3", itemId: "item-3" },
+          },
+        },
+      }),
+    ).rejects.toThrow(/scope_mismatch|startup_completed/i);
+    const wrongAgentContext = new NativeExecutionContext(
+      {
+        binding: {
+          companyId: f.companyId,
+          agentId: randomUUID(),
+          issueId: f.issueId,
+          runId: f.run2Id,
+          executionWorkspaceId: null,
+        },
+      } as never,
+      60_000,
+    );
+    wrongAgentContext.pluginSupported = true;
+    try {
+      await expect(
+        executeEnvironmentTask(db, workers as never, {
+          companyId: f.companyId,
+          leaseId: f.leaseId,
+          expectedTaskId: f.taskId,
+          executionContext: wrongAgentContext,
+          operation: {
+            kind: "check_project_auth",
+            configurationId: "cfg-turn-2",
+            provider: "openai",
+            projectIds: [f.projectId],
+          },
+        }),
+      ).rejects.toThrow("native_execution_context_scope_mismatch");
+    } finally {
+      wrongAgentContext.finish();
+    }
+    const [leaseUnchangedAfterRejectedContext] = await db
+      .select()
+      .from(environmentLeases)
+      .where(eq(environmentLeases.id, f.leaseId));
+    expect(leaseUnchangedAfterRejectedContext?.metadata?.runnerTaskIdentity).toMatchObject({
+      runId: f.run2Id,
+      turnId: "turn-2",
+      itemId: "item-2",
+    });
+    expect(leaseUnchangedAfterRejectedContext?.metadata?.runnerTaskProjectAuthValidation).toEqual({
+      configurationId: "cfg-turn-2",
+      provider: "openai",
+      projectIds: [f.projectId],
+    });
+
     // Retiring lease must reject warm attachment prepare instead of proceeding after retirement.
     await db
       .update(environmentLeases)
