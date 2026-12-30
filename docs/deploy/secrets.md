@@ -68,6 +68,100 @@ GitHub repos for repo-only project workspaces and refreshing worktree base
 refs. See
 [Execution workspaces](../guides/board-operator/execution-workspaces-and-runtime-services.md#private-repositories-and-repo-only-project-workspaces).
 
+## Local Adapter Environment Allowlist
+
+Local adapter children (`opencode_local`, `codex_local`, `claude_local`,
+`pi_local`, and the other `*_local` adapters) used to inherit the whole
+Paperclip server process environment: the shared spawn path
+(`runChildProcess`) merged `sanitizeInheritedPaperclipEnv(process.env)` under
+the run env, so every agent child received whatever the host shell carried —
+provider API keys, personal access tokens, cloud credentials,
+`NODE_OPTIONS`-style injection variables.
+
+The spawn path is now **default-deny** (remediation A-1, PAP-6 security
+audit). A local child receives only:
+
+1. the reviewed **safe baseline** below,
+2. the **per-adapter allowlist extras** the adapter declares, and
+3. the **run env** the adapter built itself — Paperclip runtime variables
+   (`PAPERCLIP_*`, including the harness-minted `PAPERCLIP_API_KEY`),
+   agent/project/env-config bindings (resolved secret references), and wake
+   and workspace variables.
+
+### Baseline (every local adapter)
+
+Defined in `packages/adapter-utils/src/local-spawn-env.ts`
+(`BASELINE_LOCAL_SPAWN_ENV_KEYS`):
+
+| Name | Rationale |
+| --- | --- |
+| `PATH` | Executable lookup for the agent CLI and its shell tooling. |
+| `TMPDIR`, `TMP`, `TEMP` | Temp space for the child and its tools. |
+| `PATHEXT` | Windows executable extension lookup. |
+| `LANG`, `LC_ALL`, `LC_CTYPE` | Locale for the child and its tools. |
+| `TERM` | Terminal hint so CLIs pick non-TTY behavior deliberately. |
+
+`HOME` is deliberately **not** baseline: it is the host user's home
+directory, so adapters that need it declare it per-adapter below. Where a
+local process sandbox with a filesystem scope is configured, `runChildProcess`
+overrides `HOME` with the sandbox's managed home directory, so the inherited
+value is only a fallback.
+
+### Per-adapter extras
+
+Each adapter declares its extras in its own `host-env.ts`
+(`packages/adapters/<adapter>/src/server/host-env.ts`) and passes them at the
+run spawn:
+
+| Adapter | Extras | Rationale |
+| --- | --- | --- |
+| `opencode_local` | `HOME` | OpenCode resolves data/auth dirs, skills home, and shell tooling from the home directory. |
+| `codex_local` | `HOME` | Shell tooling (git identity, ssh, user config) resolves from home; Codex's own config/auth come from the adapter-set `CODEX_HOME`. |
+| `claude_local` | `HOME` | Claude CLI discovers config and subscription credentials under `~/.claude` unless the run binds `CLAUDE_CONFIG_DIR`; shell tooling resolves user config from home. |
+| `pi_local` | `HOME` | Pi CLI and shell tooling resolve user-level config from home; the managed agent dir is set explicitly via `PI_CODING_AGENT_DIR`. |
+
+All other local adapters inherit the baseline only. The ACP engine lane
+(`acpx`) was already default-deny: the engine supplies the agent's complete
+environment via `agentEnvironment`, replacing what ACPX would derive from the
+host process.
+
+After the merge, the Claude Code nesting guards (`CLAUDECODE`,
+`CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_SESSION`,
+`CLAUDE_CODE_PARENT_SESSION`), the systemd service-manager vars
+(`NOTIFY_SOCKET`, `LISTEN_FDS`, `LISTEN_PID`, `LISTEN_FDNAMES`), and the
+server environment marker (`SERVER_PROCESS_ENVIRONMENT_ID`) are stripped from
+the result because they can arrive on either side — the host process env (a
+server started from a Claude Code session or a systemd unit) or a
+caller-built run env.
+
+### Adding a host variable later
+
+Adding a name requires a **reviewed code change**, not a host shell edit:
+
+1. Add the name to the relevant adapter's allowlist constant in its
+   `host-env.ts` (with a rationale comment), or to the baseline in
+   `local-spawn-env.ts` if every adapter genuinely needs it.
+2. Update the documented names list in the same file and the table above.
+3. Add or update a test: the per-adapter `host-env.test.ts` canary test and
+   the integration spawn diff test in
+   `packages/adapter-utils/src/local-spawn-env.test.ts` fail if an
+   undocumented name reaches the child or a documented name goes missing.
+
+Rollback posture: never restore host-env inheritance. If a run fails because
+a variable is missing, add that single name to the adapter's allowlist with
+review and a test.
+
+### Verification
+
+The integration test in `packages/adapter-utils/src/local-spawn-env.test.ts`
+spawns a real child that prints its environment variable **names only**, with
+the parent env seeded by synthetic canaries (`HOST_SECRET_CANARY`,
+`GITHUB_PERSONAL_ACCESS_TOKEN`, `OPENAI_API_KEY`,
+`AWS_SECRET_ACCESS_KEY`, `NODE_OPTIONS`, `DATABASE_URL`), and diffs the child
+names against the documented allowlist plus the run env. The per-adapter
+`host-env.test.ts` files repeat the canary check through the shared merge for
+each adapter's declared allowlist.
+
 ## User-Specific Secrets
 
 User-specific secrets let a shared agent or project declare a slot such as

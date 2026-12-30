@@ -56,6 +56,7 @@ import {
   readPaperclipIssueWorkModeFromContext,
   resolveLegacyPaperclipDesiredSkillNames,
 } from "@paperclipai/adapter-utils/server-utils";
+import { OPENCODE_LOCAL_HOST_ENV_ALLOWLIST } from "./host-env.js";
 import { isOpenCodeUnknownSessionError, parseOpenCodeJsonl, createOpenCodeJsonlParser } from "./parse.js";
 import {
   ensureOpenCodeModelConfiguredAndAvailable,
@@ -692,6 +693,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             : {}),
           cwd,
           env: preparedRuntimeConfig.env,
+          // A-1 (PAP-60): default-deny host env for the local spawn; only the
+          // baseline plus this adapter's declared extras reach the child.
+          hostEnvAllowlist: OPENCODE_LOCAL_HOST_ENV_ALLOWLIST,
           stdin: prompt,
           timeoutSec,
           graceSec,

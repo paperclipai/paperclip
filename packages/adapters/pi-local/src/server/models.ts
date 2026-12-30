@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AdapterModel } from "@paperclipai/adapter-utils";
-import { asString, runChildProcess, sanitizeInheritedPaperclipEnv } from "@paperclipai/adapter-utils/server-utils";
+import { asString, runChildProcess, mergeLocalSpawnEnv } from "@paperclipai/adapter-utils/server-utils";
+import { PI_LOCAL_HOST_ENV_ALLOWLIST } from "./host-env.js";
 
 const MODELS_CACHE_TTL_MS = 60_000;
 
@@ -109,7 +110,14 @@ export async function discoverPiModels(input: {
   const command = resolvePiCommand(input.command);
   const cwd = asString(input.cwd, process.cwd());
   const env = normalizeEnv(input.env);
-  const runtimeEnv = normalizeEnv({ ...sanitizeInheritedPaperclipEnv(process.env), ...env });
+  // A-1 (PAP-60): default-deny host env for the discovery probe child.
+  const runtimeEnv = normalizeEnv(
+    mergeLocalSpawnEnv({
+      hostEnv: process.env,
+      runEnv: env,
+      hostEnvAllowlist: PI_LOCAL_HOST_ENV_ALLOWLIST,
+    }),
+  );
 
   const result = await runChildProcess(
     `pi-models-${Date.now()}-${Math.random().toString(16).slice(2)}`,

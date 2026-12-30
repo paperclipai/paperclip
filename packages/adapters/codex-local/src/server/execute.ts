@@ -104,6 +104,7 @@ import {
   resolveCodexAuthPrecedence,
 } from "./auth-precedence.js";
 import { prepareCodexRuntimeConfig } from "./runtime-config.js";
+import { CODEX_LOCAL_HOST_ENV_ALLOWLIST } from "./host-env.js";
 import { resolveCodexDesiredSkillNames } from "./skills.js";
 import { buildCodexExecArgs } from "./codex-args.js";
 import { SANDBOX_INSTALL_COMMAND } from "../index.js";
@@ -1494,6 +1495,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             onProcessStopped: providerStop.beginInvocation(),
             cwd,
             env,
+            // A-1 (PAP-60): default-deny host env for the local spawn; only the
+            // baseline plus this adapter's declared extras reach the child.
+            hostEnvAllowlist: CODEX_LOCAL_HOST_ENV_ALLOWLIST,
             stdin: prompt,
             timeoutSec,
             graceSec,

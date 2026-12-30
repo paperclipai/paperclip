@@ -108,6 +108,7 @@ import { resolveClaudeDesiredSkillNames } from "./skills.js";
 import { isBedrockModelId } from "./models.js";
 import { prepareClaudePromptBundle } from "./prompt-cache.js";
 import { buildClaudeExecutionPermissionArgs, claudeSandboxPermissionEnv } from "./permissions.js";
+import { CLAUDE_LOCAL_HOST_ENV_ALLOWLIST } from "./host-env.js";
 import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER, resolveClaudeModel, SANDBOX_INSTALL_COMMAND } from "../index.js";
 import {
   createClaudeAcpExecutor,
@@ -404,6 +405,9 @@ export async function runClaudeLogin(input: {
   const proc = await runAdapterExecutionTargetProcess(input.runId, null, runtime.command, ["login"], {
     cwd: runtime.cwd,
     env: runtime.env,
+    // A-1 (PAP-60): default-deny host env; the login flow needs HOME so the
+    // OAuth credentials land under the same ~/.claude the CLI reads.
+    hostEnvAllowlist: CLAUDE_LOCAL_HOST_ENV_ALLOWLIST,
     timeoutSec: runtime.timeoutSec,
     graceSec: runtime.graceSec,
     onLog,
@@ -1065,6 +1069,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         onProcessStopped: providerStop.beginInvocation(),
         cwd,
         env,
+        // A-1 (PAP-60): default-deny host env for the local spawn; only the
+        // baseline plus this adapter's declared extras reach the child.
+        hostEnvAllowlist: CLAUDE_LOCAL_HOST_ENV_ALLOWLIST,
         stdin: prompt,
         timeoutSec,
         graceSec,

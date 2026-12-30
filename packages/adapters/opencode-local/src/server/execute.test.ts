@@ -10,6 +10,7 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async (importOriginal) =>
 
 import { ensureRemoteOpenCodeModelConfiguredAndAvailable, execute } from "./execute.js";
 import { runAdapterExecutionTargetProcess } from "@paperclipai/adapter-utils/execution-target";
+import { OPENCODE_LOCAL_HOST_ENV_ALLOWLIST } from "./host-env.js";
 import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixtures/prompt-context";
 
 const runProcessMock = vi.mocked(runAdapterExecutionTargetProcess);
@@ -392,5 +393,71 @@ describe("ensureRemoteOpenCodeModelConfiguredAndAvailable — probe is non-fatal
     await expect(
       ensureRemoteOpenCodeModelConfiguredAndAvailable({ ...base, model: "openai/gpt-5" }),
     ).rejects.toThrow("Configured OpenCode model is unavailable on the remote execution target");
+  });
+});
+
+describe("OpenCode local default-deny host env (A-1 / PAP-60)", () => {
+  let configHome: string;
+
+  beforeEach(async () => {
+    configHome = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-env-test-config-"));
+    vi.stubEnv("XDG_CONFIG_HOME", configHome);
+  });
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    await fs.rm(configHome, { recursive: true, force: true });
+  });
+
+  it("forwards the reviewed host env allowlist and a canary-free run env to the run spawn", async () => {
+    const commandPath = path.join(configHome, "fake-opencode-env");
+    await fs.writeFile(commandPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    // Seed the parent env with host secret canaries (synthetic values; names
+    // only are asserted).
+    const canaries: Record<string, string> = {
+      HOST_SECRET_CANARY: "host-secret-canary-value",
+      GITHUB_PERSONAL_ACCESS_TOKEN: "ghp_synthetic-canary",
+      OPENAI_API_KEY: "sk-synthetic-host-canary",
+      AWS_SECRET_ACCESS_KEY: "aws-synthetic-canary",
+      NODE_OPTIONS: "--require=/synthetic/canary.cjs",
+    };
+    const saved = new Map<string, string | undefined>();
+    for (const [key, value] of Object.entries(canaries)) {
+      saved.set(key, process.env[key]);
+      process.env[key] = value;
+    }
+    try {
+      runProcessMock.mockReset();
+      runProcessMock.mockResolvedValue(probeResult({ stdout: JSON.stringify({
+        type: "text", sessionID: "env-session", part: { text: "done" },
+      }) }));
+      await execute({
+        runId: "env-run",
+        agent: { id: "agent-1", companyId: "company-1", name: "OpenCode", adapterType: "opencode_local", adapterConfig: {} },
+        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: { command: commandPath, cwd: configHome, model: "openai/gpt-5", env: { OPENCODE_ALLOW_ALL_MODELS: "1" } },
+        context: {},
+        onLog: async () => {},
+      });
+
+      // The last spawn call is the run itself (after the model probe).
+      const runCall = runProcessMock.mock.calls.at(-1)!;
+      const options = runCall[4] as { hostEnvAllowlist?: readonly string[]; env?: Record<string, string> };
+      expect([...(options.hostEnvAllowlist ?? [])]).toEqual([...OPENCODE_LOCAL_HOST_ENV_ALLOWLIST]);
+      // The adapter builds the run env itself: Paperclip runtime vars are
+      // present and no seeded host canary name leaked into it.
+      expect(options.env?.PAPERCLIP_AGENT_ID).toBe("agent-1");
+      expect(options.env?.PAPERCLIP_COMPANY_ID).toBe("company-1");
+      expect(options.env?.PAPERCLIP_RUN_ID).toBe("env-run");
+      for (const canary of Object.keys(canaries)) {
+        expect(options.env?.[canary]).toBeUndefined();
+      }
+    } finally {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 });

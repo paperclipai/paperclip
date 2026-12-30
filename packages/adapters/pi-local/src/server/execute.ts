@@ -56,8 +56,9 @@ import {
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
   runChildProcess,
-  sanitizeInheritedPaperclipEnv,
+  mergeLocalSpawnEnv,
 } from "@paperclipai/adapter-utils/server-utils";
+import { PI_LOCAL_HOST_ENV_ALLOWLIST } from "./host-env.js";
 import { shellQuote } from "@paperclipai/adapter-utils/ssh";
 import { isPiUnknownSessionError, parsePiJsonl, createPiJsonlParser } from "./parse.js";
 import { createPiStdoutCompactor, resolvePiStdoutLogMode } from "./stdout-compaction.js";
@@ -360,7 +361,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const skillBinDirs = piSkillEntries
       .filter((entry) => injectedSkillKeys.has(entry.key) && entry.source.length > 0)
       .map((entry) => path.join(entry.source, "bin"));
-    const mergedEnv = ensurePathInEnv({ ...sanitizeInheritedPaperclipEnv(process.env), ...env });
+    // A-1 (PAP-60) default-deny host env: this merged env feeds the setup/
+    // probe commands AND the local run spawn, so it must not re-introduce the
+    // host inheritance the shared spawn path just removed.
+    const mergedEnv = ensurePathInEnv(
+      mergeLocalSpawnEnv({
+        hostEnv: process.env,
+        runEnv: env,
+        hostEnvAllowlist: PI_LOCAL_HOST_ENV_ALLOWLIST,
+      }),
+    );
     const pathKey =
       typeof mergedEnv.Path === "string" && mergedEnv.Path.length > 0 && !mergedEnv.PATH
         ? "Path"
@@ -534,7 +544,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           Object.assign(env, paperclipBridge.env);
           loggedEnv = buildInvocationEnvForLogs(env, {
             runtimeEnv: Object.fromEntries(
-              Object.entries(ensurePathInEnv({ ...sanitizeInheritedPaperclipEnv(process.env), ...env })).filter(
+              Object.entries(ensurePathInEnv(
+                mergeLocalSpawnEnv({
+                  hostEnv: process.env,
+                  runEnv: env,
+                  hostEnvAllowlist: PI_LOCAL_HOST_ENV_ALLOWLIST,
+                }),
+              )).filter(
                 (entry): entry is [string, string] => typeof entry[1] === "string",
               ),
             ),
@@ -797,6 +813,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           onProcessStopped: providerStop.beginInvocation(),
           cwd,
           env: executionTargetIsRemote ? env : runtimeEnv,
+          // A-1 (PAP-60): default-deny host env for the local spawn; only the
+          // baseline plus this adapter's declared extras reach the child.
+          hostEnvAllowlist: PI_LOCAL_HOST_ENV_ALLOWLIST,
           timeoutSec,
           graceSec,
           onSpawn,

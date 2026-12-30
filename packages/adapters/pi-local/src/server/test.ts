@@ -7,7 +7,7 @@ import {
   asString,
   parseObject,
   ensurePathInEnv,
-  sanitizeInheritedPaperclipEnv,
+  mergeLocalSpawnEnv,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
   asStringArray,
@@ -24,6 +24,7 @@ import {
 } from "@paperclipai/adapter-utils/execution-target";
 import { discoverPiModelsCached } from "./models.js";
 import { preparePiRuntimeConfig } from "./runtime-config.js";
+import { PI_LOCAL_HOST_ENV_ALLOWLIST } from "./host-env.js";
 import { parsePiJsonl } from "./parse.js";
 import { SANDBOX_INSTALL_COMMAND } from "../index.js";
 
@@ -132,10 +133,13 @@ export async function testEnvironment(
   }
   const preparedRuntimeConfig = targetIsRemote ? null : await preparePiRuntimeConfig({ env });
   try {
-    const runtimeEnv = normalizeEnv(ensurePathInEnv({
-      ...sanitizeInheritedPaperclipEnv(process.env),
-      ...(preparedRuntimeConfig?.env ?? env),
-    }));
+    const runtimeEnv = normalizeEnv(ensurePathInEnv(
+      mergeLocalSpawnEnv({
+        hostEnv: process.env,
+        runEnv: preparedRuntimeConfig?.env ?? env,
+        hostEnvAllowlist: PI_LOCAL_HOST_ENV_ALLOWLIST,
+      }),
+    ));
     const setupEnv = await adapterExecutionTargetSetupEnv(target, env, runtimeEnv);
 
     const cwdInvalid = checks.some((check) => check.code === "pi_cwd_invalid");

@@ -1,4 +1,18 @@
-import { SERVER_ENVIRONMENT_MARKER_KEY } from "./remote-command-environment.js";
+import {
+  BASELINE_LOCAL_SPAWN_ENV_KEYS,
+  documentedLocalSpawnHostEnvNames,
+  filterHostEnvForLocalSpawn,
+  mergeLocalSpawnEnv,
+  resolveLocalSpawnHostEnvAllowlist,
+} from "./local-spawn-env.js";
+
+export {
+  BASELINE_LOCAL_SPAWN_ENV_KEYS,
+  documentedLocalSpawnHostEnvNames,
+  filterHostEnvForLocalSpawn,
+  mergeLocalSpawnEnv,
+  resolveLocalSpawnHostEnvAllowlist,
+} from "./local-spawn-env.js";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { assertHostProcessAllowed } from "./host-process-policy.js";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -5184,6 +5198,14 @@ export async function runChildProcess(
     remoteExecution?: RemoteExecutionSpec | null;
     localProcessSandbox?: LocalProcessSandboxOptions | null;
     paperclipOwnedCommand?: boolean;
+    /**
+     * A-1 (PAP-60) default-deny host env: this adapter's declared extras on
+     * top of `BASELINE_LOCAL_SPAWN_ENV_KEYS`. Host environment entries whose
+     * names are not in the baseline plus these extras never reach the child;
+     * adding one later requires a reviewed change to the adapter's allowlist
+     * constant plus a test. Omitted/undefined = baseline only.
+     */
+    hostEnvAllowlist?: readonly string[] | null;
   },
 ): Promise<RunProcessResult> {
   if (!opts.remoteExecution && !opts.paperclipOwnedCommand) await assertHostProcessAllowed();
@@ -5191,44 +5213,20 @@ export async function runChildProcess(
     opts.onLogError ??
     ((err, id, msg) => console.warn({ err, runId: id }, msg));
   return new Promise<RunProcessResult>((resolve, reject) => {
-    const rawMerged: NodeJS.ProcessEnv = {
-      ...sanitizeInheritedPaperclipEnv(process.env),
-      ...opts.env,
-    };
-
-    // Strip Claude Code nesting-guard env vars so spawned `claude` processes
-    // don't refuse to start with "cannot be launched inside another session".
-    // These vars leak in when the Paperclip server itself is started from
-    // within a Claude Code session (e.g. `npx paperclipai run` in a terminal
-    // owned by Claude Code) or when cron inherits a contaminated shell env.
-    const CLAUDE_CODE_NESTING_VARS = [
-      "CLAUDECODE",
-      "CLAUDE_CODE_ENTRYPOINT",
-      "CLAUDE_CODE_SESSION",
-      "CLAUDE_CODE_PARENT_SESSION",
-    ] as const;
-    for (const key of CLAUDE_CODE_NESTING_VARS) {
-      delete rawMerged[key];
-    }
-
-    // Strip systemd service-manager vars so the spawned agent process can't
-    // reach the Paperclip server's own readiness/socket-activation channel.
-    // NOTIFY_SOCKET in particular lets any process with it in its env call
-    // sd_notify on the server's readiness socket; systemd only accepts
-    // notifications from the service's registered main PID, so an agent
-    // subprocess inheriting it just spams "reception only permitted for
-    // main PID" warnings, but it's still an unintended channel and must not
-    // be handed to child processes. These vars can arrive either via
-    // process.env (systemd sets them on the server process) or via
-    // opts.env (adapters that build their env as `{ ...process.env, ... }`),
-    // so strip them after the merge, not just from the process.env side.
-    const SERVICE_MANAGER_VARS = ["NOTIFY_SOCKET", "LISTEN_FDS", "LISTEN_PID", "LISTEN_FDNAMES"] as const;
-    for (const key of SERVICE_MANAGER_VARS) {
-      delete rawMerged[key];
-    }
-    delete rawMerged[SERVER_ENVIRONMENT_MARKER_KEY];
-
-    const mergedEnv = ensurePathInEnv(rawMerged);
+    // Default-deny host env merge (A-1 / PAP-60): the child receives only the
+    // reviewed baseline plus this adapter's declared extras, overlaid with the
+    // adapter-built run env (runtime vars, bindings, harness token). The
+    // Claude Code nesting guards, systemd service-manager vars, and the server
+    // environment marker are stripped inside the merge because they can arrive
+    // on EITHER side: the host process env (the server started from a Claude
+    // Code session or a systemd unit) or a caller-built run env.
+    const mergedEnv = ensurePathInEnv(
+      mergeLocalSpawnEnv({
+        hostEnv: process.env,
+        runEnv: opts.env,
+        hostEnvAllowlist: opts.hostEnvAllowlist,
+      }),
+    );
     if (opts.localProcessSandbox?.homeDir) {
       mergedEnv.HOME = opts.localProcessSandbox.homeDir;
     }

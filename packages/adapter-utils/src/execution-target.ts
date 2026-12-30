@@ -341,6 +341,14 @@ export interface AdapterExecutionTargetProcessOptions {
    */
   settleRunDisposition?: (() => DuplexBrokerRunDisposition) | null;
   localProcessSandbox?: LocalProcessSandboxOptions | null;
+  /**
+   * A-1 (PAP-60) default-deny host env: the adapter's declared host
+   * environment extras on top of the shared baseline. Forwarded to
+   * `runChildProcess`, which filters the server process environment through
+   * the baseline plus these extras before overlaying `env`. Only meaningful
+   * for local/SSH spawns; sandbox transports receive `env` directly.
+   */
+  hostEnvAllowlist?: readonly string[] | null;
 }
 
 export interface AdapterExecutionTargetShellOptions {
@@ -1053,6 +1061,7 @@ export async function runAdapterExecutionTargetProcess(
     terminalResultCleanup: options.terminalResultCleanup,
     localProcessSandbox: target?.kind === "local" || !target ? options.localProcessSandbox : null,
     remoteExecution: adapterExecutionTargetToRemoteSpec(target),
+    hostEnvAllowlist: options.hostEnvAllowlist,
   });
   // Closing an SSH client on timeout/disconnect does not prove the remote
   // provider exited. SSH status 255 is transport failure, never a stop receipt.
