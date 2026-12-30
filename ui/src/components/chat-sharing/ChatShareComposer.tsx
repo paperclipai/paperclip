@@ -217,10 +217,13 @@ export function ChatShareComposer({
         const named = new Set(saved.recipients.map((recipient) => recipient.id));
         const rest = owed.filter((person) => !named.has(person.id));
         if (rest.length === owed.length) throw new Error("The share was not saved for these recipients. Try again.");
+        // After a retry the share can hold an earlier note than the form
+        // shows now. An agent reads the note the share holds, as people do.
+        const savedBody = [saved.note?.trim(), `Shared from ${taskLabel || "a task"}:`, quoted].filter(Boolean).join("\n\n");
         for (const person of owed) {
           if (!named.has(person.id)) continue;
           done.recorded.add(person.id);
-          if (person.kind === "agent") done.messages.set(person.id, body);
+          if (person.kind === "agent") done.messages.set(person.id, savedBody);
         }
         owed = rest;
       }

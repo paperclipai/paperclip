@@ -1,2 +1,3 @@
-ALTER TABLE "chat_shares" ADD COLUMN "client_request_id" text;--> statement-breakpoint
-CREATE UNIQUE INDEX "chat_shares_creator_request_uq" ON "chat_shares" USING btree ("company_id","created_by_user_id","client_request_id") WHERE "chat_shares"."client_request_id" is not null;
+-- paperclip:migration-compat online_compatible: The column is nullable and additive. The unique index is partial: it covers only rows with a request id. The previous release never writes the column, so every row it writes has a null request id and is outside the index, and none of its writes can be refused. The index is built CONCURRENTLY IF NOT EXISTS, so writes to chat_shares are never blocked.
+ALTER TABLE "chat_shares" ADD COLUMN IF NOT EXISTS "client_request_id" text;--> statement-breakpoint
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "chat_shares_creator_request_uq" ON "chat_shares" USING btree ("company_id","created_by_user_id","client_request_id") WHERE "chat_shares"."client_request_id" is not null;

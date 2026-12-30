@@ -50,7 +50,7 @@ POST /api/companies/{companyId}/chat-shares
 | `note` | Optional. Up to 4000 characters. |
 | `clientRequestId` | Optional. Up to 200 characters. Names this request, so that a repeat makes no second share. Send the same id again when a request got no answer. |
 
-Returns `201` with the share, its items and its recipients. A repeat with a `clientRequestId` that the same sender already used returns `200` with the share the first request made. The body of the repeat is not read, so the share keeps its first items, recipients and note. Returns `422` with code `chat_share_recipients_blocked` and the blocked recipients when a recipient cannot open the task, and `422` when an item is no longer in the task.
+Returns `201` with the share, its items and its recipients. A repeat with a `clientRequestId` that the same sender already used returns `200` with the share the first request made. The body of the repeat is not read, so the share keeps its first items, recipients and note. A repeat returns `404` when the sender can no longer open the task. Returns `422` with code `chat_share_recipients_blocked` and the blocked recipients when a recipient cannot open the task, and `422` when an item is no longer in the task.
 
 ## List Received Shares
 

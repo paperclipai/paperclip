@@ -95,7 +95,7 @@ describe("chat share composer", () => {
     Object.values(api).forEach((mock) => mock.mockReset());
     api.checkRecipients.mockResolvedValue({ blocked: [] });
     // The server answers with the share, which names its recipients.
-    api.create.mockImplementation(async (_companyId: string, input: { recipients: unknown[] }) => ({ id: "s1", recipients: input.recipients }));
+    api.create.mockImplementation(async (_companyId: string, input: { recipients: unknown[]; note: string | null }) => ({ id: "s1", recipients: input.recipients, note: input.note }));
     api.ensure.mockResolvedValue({ id: "chat-1" });
     api.addComment.mockResolvedValue({ id: "c-new" });
     api.agents.mockResolvedValue([{ id: "buyer", name: "Print Buyer", status: "idle" }]);
@@ -180,7 +180,7 @@ describe("chat share composer", () => {
       );
     }
     api.issue.mockResolvedValue({ id: "i1", identifier: "ACM-3", title: "Brand deck", visibility: "open" });
-    let finishFirstSend: (value: { id: string; recipients: unknown[] }) => void = () => {};
+    let finishFirstSend: (value: { id: string; recipients: unknown[]; note: string | null }) => void = () => {};
     api.create.mockReturnValueOnce(new Promise((resolve) => { finishFirstSend = resolve; }));
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -209,7 +209,7 @@ describe("chat share composer", () => {
       note()!.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
-    await act(async () => { finishFirstSend({ id: "s1", recipients: [{ type: "user", id: "maya" }] }); });
+    await act(async () => { finishFirstSend({ id: "s1", recipients: [{ type: "user", id: "maya" }], note: null }); });
     await settle();
     expect(api.pushToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Sent to Maya Okafor" }));
     expect(note()?.value).toBe("Second share");
@@ -417,11 +417,38 @@ describe("chat share composer", () => {
     expect(api.pushToast).toHaveBeenCalledTimes(1);
   });
 
+  it("sends an agent the note of the first save when the note is edited after a lost answer", async () => {
+    // The first save reached the server with the first note, and its answer was lost.
+    // The retry gets that share back.
+    api.create.mockRejectedValueOnce(new Error("network down"));
+    api.create.mockResolvedValueOnce({ id: "s1", recipients: [{ type: "agent", id: "buyer" }], note: "First note" });
+    await mount("open");
+    await add("print", "Print Buyer");
+    const noteField = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Note"], [aria-label="Note"]')!;
+    const setNote = async (value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(noteField), "value")!.set!;
+      await act(async () => {
+        setter.call(noteField, value);
+        noteField.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    await setNote("First note");
+    await click(container.querySelector('button[aria-label="Send"]'));
+    await setNote("Edited note");
+    await click(container.querySelector('button[aria-label="Send"]'));
+
+    expect(api.create).toHaveBeenCalledTimes(2);
+    expect(api.create.mock.calls[1]![1].clientRequestId).toBe(api.create.mock.calls[0]![1].clientRequestId);
+    expect(api.addComment).toHaveBeenCalledTimes(1);
+    expect(api.addComment.mock.calls[0]![1]).toContain("First note");
+    expect(api.addComment.mock.calls[0]![1]).not.toContain("Edited note");
+  });
+
   it("saves a recipient added before a retry, when the first save had reached the server", async () => {
     // The first save reached the server and its answer was lost. The retry
     // gets that share back: it names Maya only.
     api.create.mockRejectedValueOnce(new Error("network down"));
-    api.create.mockResolvedValueOnce({ id: "s1", recipients: [{ type: "user", id: "maya" }] });
+    api.create.mockResolvedValueOnce({ id: "s1", recipients: [{ type: "user", id: "maya" }], note: null });
     await mount("open");
     await add("may", "Maya Okafor");
     await click(container.querySelector('button[aria-label="Send"]'));

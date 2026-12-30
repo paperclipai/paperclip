@@ -618,6 +618,22 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect(await db.select().from(chatShares)).toHaveLength(5);
   });
 
+  it("does not give a repeat the share back once its sender cannot open the task", async () => {
+    const ctx = await seed();
+    const { issue, comment } = await ctx.task("open");
+    const path = `/api/companies/${ctx.companyId}/chat-shares`;
+    // The recipient of the seed is not the creator of the task: they share it while it is open.
+    const body = { issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.sender }], clientRequestId: "share-lost-access" };
+    const first = await ctx.as(ctx.recipient).post(path).send(body);
+    expect(first.status).toBe(201);
+    await db.update(issues).set({ visibility: "private" }).where(eq(issues.id, issue.id));
+
+    const repeat = await ctx.as(ctx.recipient).post(path).send(body);
+    expect(repeat.status).toBe(404);
+    expect(JSON.stringify(repeat.body)).not.toContain("Approved");
+    expect(await db.select().from(chatShares)).toHaveLength(1);
+  });
+
   it("saves a share and its activity entry together, so a repeat after a failed entry still records it", async () => {
     const ctx = await seed();
     const { issue, comment } = await ctx.task("open");

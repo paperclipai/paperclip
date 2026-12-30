@@ -432,10 +432,15 @@ export function chatShareService(db: Db) {
             ),
           );
       if (clientRequestId) {
-        // Answered before the checks below: the share was made when they
-        // passed, and a recipient who has lost access since still has it.
+        // Answered before the recipient checks below: the share was made when
+        // they passed, and a recipient who has lost access since still has it.
+        // The sender must still be able to open the task: the answer holds
+        // the shared content.
         const [repeat] = await madeBy(db);
-        if (repeat) return { ...(await hydrate([repeat]))[0]!, created: false };
+        if (repeat) {
+          await readableIssue(companyId, repeat.issueId, actor);
+          return { ...(await hydrate([repeat]))[0]!, created: false };
+        }
       }
       const issue = await readableIssue(companyId, input.issueId, actor);
       const recipients = uniqueRecipients(input.recipients);
@@ -487,6 +492,8 @@ export function chatShareService(db: Db) {
         }
         return { share: row, created: true };
       });
+      // The share that won can be of another task than this request named.
+      if (!made.created && made.share.issueId !== issue.id) await readableIssue(companyId, made.share.issueId, actor);
       return { ...(await hydrate([made.share]))[0]!, created: made.created };
     },
 
