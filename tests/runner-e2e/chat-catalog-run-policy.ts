@@ -1,6 +1,6 @@
 import type { ChatCatalogCase, ChatCatalogGrade } from "./chat-catalog-contract.js";
 import type { ChatIssue, ChatRun } from "./chat-flow.js";
-import { chatCompletionReportSkipped, isAssigneeChangedUnstartedRun } from "./non-execution-wake.js";
+import { chatCompletionReportSkipped, isAssigneeChangedUnstartedRun, isHeldAnswerUnstartedRun } from "./non-execution-wake.js";
 type CancellationCase = Pick<ChatCatalogCase, "runPolicy"> & Partial<Pick<ChatCatalogCase, "scenarioId" | "expectedCancelledWorkerRun">>;
 export function assertExpectedWorkerCancellation(implementation: CancellationCase) {
   const flag = implementation.runPolicy?.kind === "source-settled-with-active-work"
@@ -73,9 +73,7 @@ export const CHAT_CATALOG_MAX_HELD_ANSWER_RUNS = 1;
 export function chatCatalogHeldAnswerRuns(runs: ChatRun[], source?: ChatIssue): ChatRun[] {
   return runs.filter(run => {
     const wake = record(run.contextSnapshot), issueId = taskId(run);
-    return run.status === "cancelled" && run.errorCode === "issue_not_in_progress" && record(run.resultJson).stopReason === "issue_not_in_progress"
-      && !run.startedAt && !run.logRef && !run.nativeIssueId && typeof issueId === "string" && issueId.length > 0 && issueId !== source?.id
-      && wake.source === "issue.interaction.respond" && wake.interactionStatus === "answered" && typeof wake.interactionId === "string"
+    return isHeldAnswerUnstartedRun(run) && typeof issueId === "string" && issueId.length > 0 && issueId !== source?.id
       && runs.some(other => {
         const waiting = record(record(other.resultJson).nativeResult), continuation = record(waiting.continuation);
         return other.id !== run.id && other.status === "succeeded" && other.agentId === run.agentId && other.companyId === run.companyId && taskId(other) === issueId
