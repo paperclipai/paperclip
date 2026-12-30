@@ -1,7 +1,9 @@
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { renderAgentChatDirective } from "../../services/agent-conversations.js";
 import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
+import { publishLiveEvent } from "../../services/live-events.js";
 import { notifyWaitingMuseRuns } from "./muse-dispatch.js";
+import { fitsMuseOfferResponse, heldMuseOffer, oversizedMuseOffer, previousMuseOffer, repeatedMuseRead } from "./muse-offer-delivery.js";
 import { pendingMuseTerminalAssignmentCondition, releaseCommittedMuseResult } from "./muse-terminal-settlement.js";
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage } from "./direct-chat.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
@@ -253,15 +255,18 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       ||await budgetServiceInTransaction(db).getInvocationBlock(a.companyId,a.agentId,{issueId:run.nativeIssueId})) throw forbidden("Native run no longer owns execution authority.");
     return {b,a,run,issue,projection,companyPrefix: current.companyPrefix};
   }
-  async function assignmentProjection({a, b: binding, issue, run, projection: saved, companyPrefix}: Awaited<ReturnType<typeof authorizeAssignment>>) {
+  async function assignmentProjection({a, b: binding, issue, run, projection: saved, companyPrefix}: Awaited<ReturnType<typeof authorizeAssignment>>,
+      purpose: "delivery" | "recovery" = "delivery") {
     if (!saved) throw forbidden("Assignment projection is unavailable.");
-    const direct = await isDirectOperatorChatMessage(db, binding, issue, run);
-    const projection = { ...saved };
+    const projection: Record<string, unknown> = { ...saved, assignmentId: a.id, revision: a.revision,
+      status: a.status, accounting: { usage: null, cost: null } };
     delete projection.directChatReply;
     // The brief display may fold only Paperclip's own standard chat reference.
     // Never use an agent-supplied digest or hash a substring of the task.
     delete projection.chatGuideSha256;
     delete projection.chatGuideReferenceBytes;
+    if (purpose === "recovery") return projection;
+    const direct = await isDirectOperatorChatMessage(db, binding, issue, run);
     if (direct && issue?.workMode === "standard" && companyPrefix) {
       // Runner can redact the CLI examples. Keep those and the privacy rules
       // visible, and fingerprint only the preceding built-in reference.
@@ -273,11 +278,15 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       }
     }
     return {
-      ...projection, assignmentId: a.id, revision: a.revision, status: a.status,
+      ...projection,
       ...(direct ? { directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" } } : {}),
       // The installed client reads this field. Keep the durable Runner
       // projection intact and add current reply context only on read.
       instructions: [
+        ...(binding.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION && a.status === "offered" ? [
+          "If a review or safety notice blocks acceptance, leave this offer unclaimed. If permitted, use the paired client's command with stable key hold:" + a.id + " and JSON " +
+          JSON.stringify({ command: "offer.hold", assignmentId: a.id }) + ". Do not include private details. Tell the operator to review the notice and use Stop in Paperclip. Never accept a held offer on another wake.",
+        ] : []),
         ...(direct ? [] : [MUSE_QUESTION_GUIDANCE]),
         ...(typeof projection.instructions === "string" ? [projection.instructions] : []),
         ...(direct ? [DIRECT_CHAT_INSTRUCTIONS,
@@ -285,11 +294,11 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         "Observe native acceptance before any task effect. Check the mailbox for corrections before completing work.",
         "Use one get_task_history read under the same active lease for outstanding follow_up items. Match each commentId and its current updatedAt revision, then save the complete correction in your continuation. If you are using the v11 client, acknowledge those ingested revisions through its feedback-consume helper before finishing.",
       ].join("\n\n"),
-      accounting: {usage:null,cost:null},
     };
   }
 
-  async function pickupOffer(s: AgentConnectionSubject, item: typeof mailbox.$inferSelect) {
+  async function pickupOffer(s: AgentConnectionSubject, item: typeof mailbox.$inferSelect,
+      page: { bindingId: string; generation: number; items: (typeof mailbox.$inferSelect)[]; nextCursor: number }) {
     const ref = item.references;
     if (item.kind !== "assignment" || !item.assignmentId || item.companyId !== s.companyId ||
         item.bindingId !== s.bindingId || item.bindingGeneration !== s.generation ||
@@ -301,7 +310,14 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       const { a } = current;
       if (a.status !== "offered" || a.claimedAt || a.nativeAcceptedAt || a.acceptBy <= new Date() ||
           a.runId !== ref.runId || a.revision !== ref.revision) return;
-      return await assignmentProjection(current);
+      const result = { ...page, items: [item], offer: await assignmentProjection(current) };
+      if (!fitsMuseOfferResponse(result)) return;
+      if (current.b.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION) {
+        const delivery = await nativeBroker.museOfferDelivery(s, current.a, { kind: "present" });
+        if (delivery !== "presented") return { ...page, ...(delivery === "held" ? heldMuseOffer : previousMuseOffer) };
+      }
+      recordMuseHandoff("inline", item.references.runId, item.createdAt, item.signalAttempt);
+      return result;
     } catch (error) {
       // An old reference can outlive the right to see its task. Keep delivering
       // control traffic while surfacing unexpected errors to the retrying client.
@@ -655,6 +671,14 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         const { admitMuseTask } = await import("./muse-task-admission.js");
         return admitMuseTask(db, s, c, { connectionResource, subjectContext, directTask, taskUrl, heartbeat });
       }
+      if (c.command === "offer.hold") {
+        const { a, issue } = await authorizeAssignment(s, c.assignmentId);
+        const receipt = await nativeBroker.museOfferDelivery(s, a, { kind: "hold", requestId: c.requestId });
+        if (typeof receipt === "string") throw conflict("Muse offer hold receipt is unavailable.");
+        if (receipt.inserted && issue) publishLiveEvent({ companyId: a.companyId, type: "heartbeat.run.progress",
+          payload: { issueId: issue.id, runId: a.runId, agentId: a.agentId, executionProjectionChanged: true } });
+        return receipt.outcome;
+      }
       if(c.command==="feedback.consume") return nativeBroker.feedbackConsume(s,c);
       const input=c.command==="accept"?{}:c.command==="tool"?{name:c.name,arguments:c.arguments}:c.command==="progress"?{text:c.text}:c.command==="finish"?{result:c.result}:c.command==="renew"?{expiresAtUnixMs:c.expiresAtUnixMs}:c.command==="request_user_input"?{requestId:c.nativeRequestId,questionSet:c.questionSet}:{requestId:c.nativeRequestId,inputDigest:c.inputDigest};
       return operation(s,c.assignmentId,c.requestId,c.command,input,c.command==="consume_input"?{continuationReceiptId:c.continuationReceiptId,continuationPersisted:c.continuationPersisted}:undefined);
@@ -662,8 +686,24 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     async inspect(s:AgentConnectionSubject,q:MuseQuery):Promise<Record<string,unknown>> {
       if (q.query === "assignment.read") {
         const current = await authorizeAssignment(s, q.assignmentId, "projection");
+        if (q.recoverRevision !== undefined) {
+          const original = await assignmentProjection(current, "recovery");
+          await nativeBroker.museOfferDelivery(s, current.a, { kind: "recover", revision: q.recoverRevision });
+          const recovered = { ...previousMuseOffer, assignmentId: current.a.id, original };
+          return fitsMuseOfferResponse(recovered) ? recovered : oversizedMuseOffer;
+        }
         const result = await assignmentProjection(current);
-        if (current.a.status === "offered") recordMuseHandoff("read", current.a.runId, current.a.offeredAt);
+        if (current.a.status === "offered") {
+          if (current.b.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION) {
+            const delivery = await nativeBroker.museOfferDelivery(s, current.a, {
+              kind: fitsMuseOfferResponse(result) ? "present" : "oversized",
+            });
+            if (delivery === "offer_too_large") return oversizedMuseOffer;
+            if (delivery !== "presented") return { ...(delivery === "held" ? heldMuseOffer : repeatedMuseRead),
+              assignmentId: current.a.id, revision: current.a.revision };
+          }
+          recordMuseHandoff("read", current.a.runId, current.a.offeredAt);
+        }
         return result;
       }
       const { binding: b, agent } = await subjectContext(s,q.query!=="mailbox"&&q.query!=="identify",q.query==="mailbox",q.query==="mailbox");
@@ -704,19 +744,20 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         const item = page.items.findLast(row => row.kind === "assignment");
         if (!item) return page;
         recordMuseHandoff("mailbox", item.references.runId, item.createdAt, item.signalAttempt);
+        if (item.assignmentId && item.references.offerPresented === true && !page.items.some(row => row.kind === "authority_revoked")) {
+          const [pending] = await db.select({ id: assignments.id }).from(assignments).where(and(
+            eq(assignments.companyId, s.companyId), eq(assignments.agentId, s.agentId),
+            eq(assignments.bindingId, s.bindingId), eq(assignments.bindingGeneration, s.generation),
+            eq(assignments.id, item.assignmentId), eq(assignments.status, "offered"), isNull(assignments.claimedAt),
+            gt(assignments.acceptBy, new Date()), gt(assignments.expiresAt, new Date())));
+          if (pending) return { ...page, ...(item.references.offerHeld === true ? heldMuseOffer : previousMuseOffer) };
+        }
         if (!q.includeOffer || page.items.length > 2 || page.nextCursor !== item.id) return page;
         const prior = page.items.length === 2 ? page.items[0] : undefined;
         if (prior && (prior.kind !== "operation_result" || prior.companyId !== s.companyId ||
             prior.bindingId !== s.bindingId || prior.bindingGeneration !== s.generation || prior.assignmentId === item.assignmentId)) return page;
         if (prior && !await hasCommittedCompletionProposal(db, prior, s.agentId)) return page;
-        const offer = await pickupOffer(s, item);
-        if (!offer) return page;
-        const result = { ...page, items: [item], offer };
-        // Leave room for the installed client's bounded JSON reader. A large
-        // projection can still be read separately without stranding the cursor.
-        if (Buffer.byteLength(JSON.stringify(result)) > 2_000_000) return page;
-        recordMuseHandoff("inline", item.references.runId, item.createdAt, item.signalAttempt);
-        return result;
+        return await pickupOffer(s, item, page) ?? page;
       }
       if(q.query==="operation.receipt") return nativeBroker.operationStatus(s,q.assignmentId,q.requestId);
       if(q.query==="input.pending") {const {a}=await authorizeAssignment(s,q.assignmentId);const [delivery]=await db.select().from(inputs).where(and(eq(inputs.assignmentId,a.id),eq(inputs.requestId,q.nativeRequestId),eq(inputs.turnId,a.turnId)));return delivery?{assignmentId:a.id,bindingId:b.id,generation:b.generation,requestId:delivery.requestId,turnId:delivery.turnId,inputDigest:delivery.inputDigest,response:delivery.response,consumed:!!delivery.consumedAt}:{status:"pending"};}

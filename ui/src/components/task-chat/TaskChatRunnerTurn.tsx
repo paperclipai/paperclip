@@ -89,6 +89,12 @@ function terminalStatusFailed(status: string): boolean {
   );
 }
 
+export function runnerTerminalLabel(status: string) {
+  if (status === "failed") return "Failed";
+  if (status === "timed_out") return "Timed out";
+  return terminalStatusFailed(status) ? "Stopped" : "Worked";
+}
+
 function RunnerTurnStatus({
   status,
   startedAtMs,
@@ -116,7 +122,7 @@ function RunnerTurnStatus({
   const elapsed = formatCompactDuration(elapsedMs);
 
   const failed = terminalStatusFailed(status);
-  const label = terminal ? (failed ? "Stopped" : "Worked") : waitingLabel ?? "Working";
+  const label = terminal ? runnerTerminalLabel(status) : waitingLabel ?? "Working";
   const suffix = terminal
     ? elapsed ? ` ${failed ? "after" : "for"} ${elapsed}` : ""
     : elapsed ? `${waitingLabel ? " · " : " for "}${elapsed}` : "";
@@ -173,6 +179,7 @@ interface RunnerHeaderProps {
   execution?: ExecutionProjection | null;
   preparationLabel?: string;
   startedAtMs: number | null;
+  turnStartedAtMs?: number | null;
   finishedAtMs?: number | null;
   continuedAfterSteering?: boolean;
 }
@@ -201,6 +208,7 @@ export function TaskChatRunnerHeader({
   reportedTasks,
   replyTo,
   fromTasks,
+  compactBottom = false,
   ...props
 }: RunnerHeaderProps & {
   statusContent?: ReactNode;
@@ -208,25 +216,32 @@ export function TaskChatRunnerHeader({
   reportedTasks?: readonly TaskChatLinkedTask[];
   replyTo?: TaskChatReplyTarget;
   fromTasks?: readonly TaskChatLinkedTask[];
+  compactBottom?: boolean;
 }) {
   const coordinator = useCoordinatorPresentation();
   const waitingToStart = useRunnerWaitingToStart(props);
   const waitingLabel = runnerWaitingLabel(props, waitingToStart);
   const agentQueue = agentQueueWaitFor(props);
   const waitingForProvider = props.status === "running" && props.execution?.phase === "waiting_for_provider";
+  const museOfferHeld = waitingForProvider && props.execution?.cause === "muse_offer_held";
   const providerPickupWait = waitingForProvider && Boolean(waitAction);
   const offeredAtMs = providerPickupWait ? Date.parse(props.execution?.lastConfirmedActivityAt ?? "") : NaN;
   const pickupStartedAtMs = Number.isFinite(offeredAtMs) ? offeredAtMs : null;
+  const displayStartedAtMs = providerPickupWait
+    ? pickupStartedAtMs
+    : props.status === "running" && !waitingLabel
+      ? props.turnStartedAtMs ?? props.startedAtMs
+      : props.startedAtMs;
   const workingWithAction = props.status === "running" && props.execution?.phase === "working" && Boolean(waitAction);
   const providerDelayed = useWaitingToStart(
-    providerPickupWait || workingWithAction,
+    (providerPickupWait && !museOfferHeld) || workingWithAction,
     workingWithAction ? props.startedAtMs : pickupStartedAtMs,
     workingWithAction ? 60_000 : undefined,
   );
   const museConnectionWait = props.status === "queued"
     && (props.execution?.cause === "muse_receiver_wait" || props.execution?.cause === "muse_stop_wait");
   const delayedWait = providerDelayed || (waitingToStart && waitingLabel === WAITING_TO_START_LABEL);
-  const showWaitAction = !agentQueue && (museConnectionWait || (!statusContent && delayedWait));
+  const showWaitAction = !agentQueue && (museOfferHeld || museConnectionWait || (!statusContent && delayedWait));
   const waitingAction = showWaitAction ? waitAction : null;
   const replySlot = props.agentName ? (
     <AgentReplyReference
@@ -241,9 +256,9 @@ export function TaskChatRunnerHeader({
   return (
     <>
       {replySlot}
-      <div className={cn("flex min-h-6 min-w-0 items-center gap-2 pb-1", !props.agentName && "px-1", waitingAction && "flex-wrap")} data-testid="task-chat-runner-identity-row">
+      <div className={cn("flex min-h-6 min-w-0 items-center gap-2", !compactBottom && "pb-1", !props.agentName && "px-1", waitingAction && "flex-wrap")} data-testid="task-chat-runner-identity-row">
         {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
-        {statusContent ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={providerPickupWait ? pickupStartedAtMs : props.startedAtMs}
+        {(museOfferHeld ? null : statusContent) ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={displayStartedAtMs}
           finishedAtMs={props.finishedAtMs} continuedAfterSteering={props.continuedAfterSteering}
           waitingLabel={waitingLabel} waitingForProvider={waitingForProvider} />}
         {waitingAction}

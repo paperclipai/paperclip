@@ -1909,13 +1909,26 @@ export function ConfigurationTab({
   const lastAgentRef = useRef(agent);
 
   const catalogProvider = agent.adapterType === "paperclip_runner" ? String(agent.adapterConfig.provider ?? "codex") : undefined;
+  const isAwsAgentCoreRuntime =
+    catalogProvider === "aws_agentcore" &&
+    (agent.adapterConfig.agentCoreMode === "runtime" ||
+      (typeof agent.adapterConfig.runtimeArn === "string" &&
+        agent.adapterConfig.runtimeArn.trim().length > 0 &&
+        !(
+          typeof agent.adapterConfig.agentCoreProfileId === "string" &&
+          agent.adapterConfig.agentCoreProfileId.trim().length > 0
+        )));
   const { data: adapterModels } = useQuery({
     queryKey:
       companyId
         ? queryKeys.agents.adapterModels(companyId, agent.adapterType, null, catalogProvider)
         : ["agents", "none", "adapter-models", agent.adapterType],
     queryFn: () => agentsApi.adapterModels(companyId!, agent.adapterType, { provider: catalogProvider }),
-    enabled: Boolean(companyId) && content === "runtime" && !["openai_dot", "grok_bot", "claude_duet", "muse", "azure_foundry"].includes(catalogProvider ?? ""),
+    enabled:
+      Boolean(companyId) &&
+      content === "runtime" &&
+      !isAwsAgentCoreRuntime &&
+      !["openai_dot", "grok_bot", "claude_duet", "muse", "azure_foundry"].includes(catalogProvider ?? ""),
   });
 
   const lowTrustSelected = getTrustPreset(agent.permissions) === "low_trust_review";

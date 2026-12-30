@@ -21,6 +21,7 @@ import {
 import { captureClientQueries } from "../__tests__/helpers/query-plan.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
+import { subscribeAllCompanyLiveEvents } from "./live-events.js";
 import {
   applyRunnerGoalPrpEvent,
   isRunnerGoalActionCompleted,
@@ -910,5 +911,68 @@ describeEmbeddedPostgres("runner goal service", () => {
     await expect(runnerGoalService(denied.db as typeof db).projection(binding.companyId, binding.issueId))
       .rejects.toThrow("permission denied for table heartbeat_runs");
     expect(denied.state.failures).toBe(1);
+  });
+
+  it("marks goalStatusChanged true on goal status transitions and false on progress-only updates", async () => {
+    const binding = await seed();
+    const runnerId = randomUUID();
+    const nativeSessionId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: binding.companyId,
+      agentId: binding.agentId,
+      nativeIssueId: binding.issueId,
+      status: "running",
+      invocationSource: "on_demand",
+      runnerInstanceId: runnerId,
+      nativeSessionId,
+    });
+
+    const events: Array<{ goalStatusChanged?: unknown; status?: unknown }> = [];
+    const unsubscribe = subscribeAllCompanyLiveEvents((event) => {
+      if (event.companyId !== binding.companyId || event.type !== "agent.session.goal.changed") return;
+      const payload = event.payload as Record<string, unknown>;
+      const goal = payload.goal as Record<string, unknown> | null | undefined;
+      events.push({
+        goalStatusChanged: payload.goalStatusChanged,
+        status: goal?.status ?? null,
+      });
+    });
+
+    try {
+      const eventBinding = { ...binding, adapterType: "paperclip_runner" };
+      await applyRunnerGoalPrpEvent(db, eventBinding, {
+        eventType: "session.goal.updated",
+        sourceInstanceId: runnerId,
+        sourceRunId: runId,
+        sourceSeq: 1,
+        payload: { goal: { objective: "Ship fix", status: "complete", tokensUsed: 100 } },
+      });
+      await applyRunnerGoalPrpEvent(db, eventBinding, {
+        eventType: "session.goal.updated",
+        sourceInstanceId: runnerId,
+        sourceRunId: runId,
+        sourceSeq: 2,
+        payload: { goal: { objective: "Ship fix", status: "complete", tokensUsed: 250 } },
+      });
+      await applyRunnerGoalPrpEvent(db, eventBinding, {
+        eventType: "session.goal.updated",
+        sourceInstanceId: runnerId,
+        sourceRunId: runId,
+        sourceSeq: 3,
+        payload: { goal: { objective: "Reopen goal", status: "active", tokensUsed: 300 } },
+      });
+      await blockRunnerGoalRecovery(db, eventBinding);
+    } finally {
+      unsubscribe();
+    }
+
+    expect(events).toEqual([
+      { goalStatusChanged: true, status: "complete" },
+      { goalStatusChanged: false, status: "complete" },
+      { goalStatusChanged: true, status: "active" },
+      { goalStatusChanged: true, status: "blocked" },
+    ]);
   });
 });

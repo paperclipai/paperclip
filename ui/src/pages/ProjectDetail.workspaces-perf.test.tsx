@@ -349,7 +349,8 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
     expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
     expect(api.listAllIssues).toHaveBeenCalledTimes(1);
 
-    route.pathname = "/ACME/projects/platform-core/issues";
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+    route.pathname = "/ACME/projects/platform-core/issues/all";
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -403,7 +404,8 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
     expect(firstSignal?.aborted).toBe(false);
 
     // 2. Switch away to Tasks tab -> TanStack Query aborts the pending request signal.
-    route.pathname = "/ACME/projects/platform-core/issues";
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+    route.pathname = "/ACME/projects/platform-core/issues/all";
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -416,6 +418,7 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
     });
 
     // 3. Return to Workspaces tab -> fresh request succeeds with no error state.
+    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
     route.pathname = "/ACME/projects/platform-core/workspaces";
     await act(async () => {
       root.render(
@@ -448,7 +451,8 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       expect(container.textContent).toMatch(/could not|failed|load workspaces/i);
     });
 
-    route.pathname = "/ACME/projects/platform-core/issues";
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+    route.pathname = "/ACME/projects/platform-core/issues/all";
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -460,6 +464,7 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
     });
 
+    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
     route.pathname = "/ACME/projects/platform-core/workspaces";
     await act(async () => {
       root.render(
@@ -503,7 +508,8 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       },
     ]);
 
-    route.pathname = "/ACME/projects/platform-core/issues";
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+    route.pathname = "/ACME/projects/platform-core/issues/all";
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -515,6 +521,7 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
     });
 
+    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
     route.pathname = "/ACME/projects/platform-core/workspaces";
     await act(async () => {
       root.render(

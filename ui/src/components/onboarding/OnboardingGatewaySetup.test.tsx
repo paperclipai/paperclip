@@ -10,6 +10,10 @@ vi.mock("@/hooks/useAzureFoundryEnabled", () => ({
   useAzureFoundryEnabled: () => ({ enabled: false }),
 }));
 
+vi.mock("@/hooks/useAwsAgentcoreEnabled", () => ({
+  useAwsAgentcoreEnabled: () => ({ enabled: false }),
+}));
+
 vi.mock("../ai-connections/AiProviderSetup", () => ({
   AiProviderSetup: (props: Record<string, unknown>) => {
     capturedProviderSetupProps = props;

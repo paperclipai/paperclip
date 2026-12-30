@@ -2043,6 +2043,270 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.executeRun).not.toHaveBeenCalled();
   });
 
+  it("resumes a stranded deferred wake for a secondary issue that has never had its own run", async () => {
+    const companyId = randomUUID();
+    const userId = `user-${randomUUID()}`;
+    const agentId = randomUUID();
+    const secondaryIssueId = randomUUID();
+    const now = new Date();
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Owner",
+      email: `${userId}@example.com`,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(companies).values({ id: companyId, name: "No Prior Run Co", issuePrefix: `NR${companyId.slice(0, 4)}` });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "owner",
+    });
+    const [agent] = await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Runner Agent",
+      status: "idle",
+      adapterType: "process",
+      adapterConfig: {},
+    }).returning();
+    await db.insert(issues).values({
+      id: secondaryIssueId,
+      companyId,
+      title: "Secondary Issue Without Prior Run",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+      responsibleUserId: userId,
+      executionRunId: null,
+      issueNumber: 1,
+      identifier: "NR-1",
+    });
+    const [wake] = await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "assignment",
+      triggerDetail: "system",
+      reason: "issue_assigned",
+      status: "deferred_issue_execution",
+      requestedByActorType: "system",
+      payload: {
+        issueId: secondaryIssueId,
+        _paperclipWakeContext: {
+          issueId: secondaryIssueId,
+          taskId: secondaryIssueId,
+          wakeReason: "issue_assigned",
+        },
+      },
+    }).returning();
+
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(agent);
+    await createHeartbeatQueue(db, deps).resumeDeferredExecutionReceipts({
+      companyId,
+      onError: (err) => { throw err; },
+    });
+
+    const [updatedWake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    expect({ updatedWake: { status: updatedWake?.status, runId: updatedWake?.runId, payload: updatedWake?.payload }, runsCount: runs.length }).toMatchObject({
+      updatedWake: { status: "queued" },
+      runsCount: 1,
+    });
+    expect(updatedWake?.runId).toBe(runs[0]?.id);
+    expect(["queued", "running"]).toContain(runs[0]?.status);
+    expect((runs[0]?.contextSnapshot as Record<string, unknown> | null)?.issueId).toBe(secondaryIssueId);
+    expect(deps.applyWakeQueuePostCommitEffects).toHaveBeenCalledWith([
+      expect.objectContaining({ kind: "run_queued", run: expect.objectContaining({ id: runs[0]?.id }) }),
+    ]);
+  });
+
+  it("reopens a completed secondary issue to in_progress when resuming a stranded owed interaction answer", async () => {
+    const companyId = randomUUID();
+    const userId = `user-${randomUUID()}`;
+    const agentId = randomUUID();
+    const secondaryIssueId = randomUUID();
+    const interactionId = randomUUID();
+    const answeredAt = new Date(Date.now() - 5_000);
+    const completedAt = new Date();
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Owner",
+      email: `${userId}@example.com`,
+      createdAt: answeredAt,
+      updatedAt: answeredAt,
+    });
+    await db.insert(companies).values({ id: companyId, name: "Owed Answer Co", issuePrefix: `OA${companyId.slice(0, 4)}` });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "owner",
+    });
+    const [agent] = await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Runner Agent",
+      status: "idle",
+      adapterType: "process",
+      adapterConfig: {},
+    }).returning();
+    await db.insert(issues).values({
+      id: secondaryIssueId,
+      companyId,
+      title: "Completed Secondary Issue With Owed Answer",
+      status: "done",
+      completedAt,
+      assigneeAgentId: agentId,
+      responsibleUserId: userId,
+      executionRunId: null,
+      issueNumber: 1,
+      identifier: "OA-1",
+    });
+    await db.insert(issueThreadInteractions).values({
+      id: interactionId,
+      companyId,
+      issueId: secondaryIssueId,
+      kind: "ask_user_questions",
+      title: "Confirm deployment target",
+      status: "answered",
+      createdByAgentId: agentId,
+      resolvedByUserId: userId,
+      resolvedAt: answeredAt,
+      payload: {
+        version: 1,
+        questions: [
+          {
+            id: "target",
+            prompt: "Which target?",
+            selectionMode: "single",
+            options: [{ id: "staging", label: "staging" }],
+          },
+        ],
+      },
+      result: {
+        version: 1,
+        answers: [{ questionId: "target", optionIds: ["staging"] }],
+      },
+      createdAt: answeredAt,
+      updatedAt: answeredAt,
+    });
+    const [wake] = await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "issue_interaction_answered",
+      status: "deferred_issue_execution",
+      requestedByActorType: "user",
+      requestedByActorId: userId,
+      payload: {
+        issueId: secondaryIssueId,
+        mutation: "interaction",
+        interactionId,
+        interactionStatus: "answered",
+        _paperclipWakeContext: {
+          issueId: secondaryIssueId,
+          taskId: secondaryIssueId,
+          wakeReason: "issue_interaction_answered",
+          interactionId,
+          interactionStatus: "answered",
+        },
+      },
+    }).returning();
+
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(agent);
+    await createHeartbeatQueue(db, deps).resumeDeferredExecutionReceipts({
+      companyId,
+      onError: (err) => { throw err; },
+    });
+
+    const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, secondaryIssueId));
+    const [updatedWake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    expect(updatedIssue?.status).toBe("in_progress");
+    expect(runs).toHaveLength(1);
+    expect(updatedWake?.runId).toBe(runs[0]?.id);
+    expect(updatedWake?.status).toBe("queued");
+  });
+
+  it("promotes a stranded deferred wake at most once when two recovery workers race", async () => {
+    const companyId = randomUUID();
+    const userId = `user-${randomUUID()}`;
+    const agentId = randomUUID();
+    const secondaryIssueId = randomUUID();
+    const now = new Date();
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Owner",
+      email: `${userId}@example.com`,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(companies).values({ id: companyId, name: "Race Recovery Co", issuePrefix: `RR${companyId.slice(0, 4)}` });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "owner",
+    });
+    const [agent] = await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Runner Agent",
+      status: "idle",
+      adapterType: "process",
+      adapterConfig: {},
+    }).returning();
+    await db.insert(issues).values({
+      id: secondaryIssueId,
+      companyId,
+      title: "Secondary Issue Race",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+      responsibleUserId: userId,
+      executionRunId: null,
+      issueNumber: 1,
+      identifier: "RR-1",
+    });
+    const [wake] = await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "assignment",
+      triggerDetail: "system",
+      reason: "issue_assigned",
+      status: "deferred_issue_execution",
+      requestedByActorType: "system",
+      payload: {
+        issueId: secondaryIssueId,
+        _paperclipWakeContext: {
+          issueId: secondaryIssueId,
+          taskId: secondaryIssueId,
+          wakeReason: "issue_assigned",
+        },
+      },
+    }).returning();
+
+    const deps1 = callbacks(db);
+    const deps2 = callbacks(db);
+    deps1.getAgent.mockResolvedValue(agent);
+    deps2.getAgent.mockResolvedValue(agent);
+    await Promise.all([
+      createHeartbeatQueue(db, deps1).resumeDeferredExecutionReceipts({ companyId, onError: (err) => { throw err; } }),
+      createHeartbeatQueue(db, deps2).resumeDeferredExecutionReceipts({ companyId, onError: (err) => { throw err; } }),
+    ]);
+
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    const [updatedWake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+    expect(runs).toHaveLength(1);
+    expect(updatedWake?.status).toBe("queued");
+    expect(updatedWake?.runId).toBe(runs[0]?.id);
+  });
+
   it.each(["claimed", "cancelled"] as const)("releases a running claim while preserving a %s wake", async (wakeStatus) => {
     const { run, issue, wake } = await fixture();
     await db.update(agentWakeupRequests).set({ status: wakeStatus }).where(eq(agentWakeupRequests.id, wake.id));
@@ -2198,7 +2462,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([]);
       expect(deps.executeRun).not.toHaveBeenCalled();
       expect(await executionProjectionForRun(db, companyId, run.id)).toMatchObject({
-        phase: "queued", cause: "muse_receiver_wait", label: "Waiting for Muse connection", canStop: true,
+        phase: "queued", cause: "muse_receiver_wait", label: "No recent Muse detector check", canStop: true,
       });
       expect(await listUndispatchedQueuedRuns(db, { companyId })).toEqual([]);
       expect((await readUndispatchedQueuedRuns(db, { companyId })).runs.map(row => row.runId)).toEqual([run.id]);
