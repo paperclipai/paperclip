@@ -456,8 +456,7 @@
   --motion-mobile-nav-exit: var(--motion-duration-base);
 
   /* ────────────────────────────────────────────────────────────────────────
-     Motion tokens — chat-style task thread (default; classic legacy view sits
-     behind enableClassicTaskInterface).
+     Motion tokens — task chat thread.
 
      These are the single source of truth for the redesigned thread's motion.
      Kept in :root (NOT @theme inline) on purpose: @theme inline bakes literals
@@ -1486,8 +1485,7 @@ html[data-fixed-task-viewport] #root {
   overscroll-behavior: none;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat],
-.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] {
   position: fixed;
   inset: 0;
   display: flex;
@@ -1497,22 +1495,19 @@ html[data-fixed-task-viewport] #root {
   overflow: hidden;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] :is(.app-main-row, .app-content-row),
-.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] :is(.app-main-row, .app-content-row) {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] :is(.app-main-row, .app-content-row) {
   display: flex;
   flex: 1;
   min-height: 0;
   overflow: hidden;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] .app-content-column,
-.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] .app-content-column {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] .app-content-column {
   flex: 1;
   min-height: 0;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] .app-breadcrumb,
-.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] .app-breadcrumb {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] .app-breadcrumb {
   flex-shrink: 0;
 }
 
@@ -1525,15 +1520,6 @@ html[data-fixed-task-viewport] #root {
 
 .paperclip-app-shell[data-mobile="true"][data-layout-chat] #main-content {
   padding-bottom: 0;
-}
-
-.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] #main-content {
-  min-height: 0;
-  overflow-y: auto;
-}
-
-.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell] [data-testid="issue-chat-composer-dock"] {
-  bottom: 0;
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-chat] .task-chat-loading-shell {
@@ -2025,6 +2011,8 @@ html[data-fixed-task-viewport] #root {
        faster under reduced motion. Swaps themselves snap (line-scroll: 0). */
     /* --motion-scrollbar-idle-delay is also a visibility hold, not movement;
        keeping it lets reduced-motion users see the thumb while scrolling. */
+    /* --motion-deep-link-highlight is also a visibility hold for the static
+       deep-link highlight under reduced motion (where animation is disabled). */
     --motion-scroll-pill-enter: 0ms;
     --motion-scroll-pill-exit: 0ms;
     --motion-pane-glide: 0ms;
@@ -2042,8 +2030,7 @@ html[data-fixed-task-viewport] #root {
 }
 
 /* ────────────────────────────────────────────────────────────────────────
-   Chat-style task thread animation utilities (default view; classic legacy
-   view sits behind enableClassicTaskInterface).
+   Task chat thread animation utilities.
 
    These classes are the ONLY place the redesigned thread's motion is applied;
    every duration/easing is a var(--motion-*) reference (never a literal), so
@@ -2511,6 +2498,30 @@ html[data-fixed-task-viewport] #root {
 @media (prefers-reduced-motion: reduce) {
   .activity-row-enter {
     animation: none;
+  }
+}
+
+@keyframes task-chat-deep-link-highlight {
+  0%, 22% {
+    background-color: color-mix(in oklab, var(--selected) 75%, transparent);
+    box-shadow: 0 0 0 6px color-mix(in oklab, var(--selected) 75%, transparent);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 6px transparent;
+  }
+}
+
+[data-deep-link-highlighted="true"] {
+  border-radius: var(--radius-lg);
+  animation: task-chat-deep-link-highlight var(--motion-deep-link-highlight) var(--motion-ease-out-expo);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-deep-link-highlighted="true"] {
+    animation: none;
+    background-color: color-mix(in oklab, var(--selected) 75%, transparent);
+    box-shadow: 0 0 0 6px color-mix(in oklab, var(--selected) 75%, transparent);
   }
 }
 
@@ -5983,6 +5994,11 @@ html[data-design-proposal] .design-navigation-group-label {
   background: transparent;
   color: var(--design-sidebar-item-foreground);
 }
+.touch-no-callout {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
 .design-sidebar-pin-target > [aria-pressed] { opacity: 0; pointer-events: none; }
 :where(:root:not([data-ui-refresh])) .design-sidebar-pin-target:has(> [aria-current="page"]),
 .design-sidebar-pin-target:is(:hover, :has(> :focus-visible)) {
@@ -5997,10 +6013,26 @@ html[data-design-proposal] .design-navigation-group-label {
 .design-sidebar-pinned-row[data-has-quick-action="true"]:is(:hover, :focus-within) > .design-sidebar-pinned-item {
   padding-inline-end: calc(var(--spacing) * 23);
 }
-@media (pointer: coarse) {
-  .design-sidebar-pinned-row > .design-sidebar-pinned-item { padding-inline-end: calc(var(--spacing) * 16); }
-  .design-sidebar-pinned-row[data-has-quick-action="true"] > .design-sidebar-pinned-item { padding-inline-end: calc(var(--spacing) * 23); }
-  .design-sidebar-pinned-row > button:not(.design-sidebar-item) { pointer-events: auto; }
+/* Keep touch/mobile nav rows clean by default: only quick-add (+) stays visible
+   until the user enters explicit Edit mode. */
+[data-touch-sidebar="true"]:not([data-sidebar-edit="true"]) {
+  .design-sidebar-pin-target:is(:hover, :has(> :focus-visible)) > .design-sidebar-item { padding-inline-end: var(--design-sidebar-item-inset); }
+  .design-sidebar-pin-target:is(:hover, :has(> :focus-visible)) > [aria-pressed] { opacity: 0; pointer-events: none; }
+  .design-sidebar-pinned-row:is(:hover, :focus-within) > .design-sidebar-pinned-item { padding-inline-end: var(--design-sidebar-item-inset); }
+  .design-sidebar-pinned-row:is(:hover, :focus-within) > button:not(.design-sidebar-item):not([data-sidebar-quick-action="true"]) { opacity: 0; pointer-events: none; }
+  .design-sidebar-pinned-row[data-has-quick-action="true"] > .design-sidebar-pinned-item { padding-inline-end: calc(var(--spacing) * 10); }
+  .design-sidebar-pinned-row > button[data-sidebar-quick-action="true"] { opacity: 1; pointer-events: auto; }
+}
+[data-sidebar-edit="true"] .design-sidebar-pin-target {
+  > .design-sidebar-item { padding-inline-end: calc(var(--spacing) * 10); }
+  > [aria-pressed] { opacity: 1; pointer-events: auto; }
+}
+[data-sidebar-edit="true"] .design-sidebar-pinned-row {
+  > .design-sidebar-pinned-item { padding-inline-end: calc(var(--spacing) * 16); }
+  > button:not(.design-sidebar-item) { opacity: 1; pointer-events: auto; }
+}
+[data-sidebar-edit="true"] .design-sidebar-pinned-row[data-has-quick-action="true"] > .design-sidebar-pinned-item {
+  padding-inline-end: calc(var(--spacing) * 23);
 }
 .design-sidebar-new-task { display: flex; justify-content: flex-start; width: calc(100% - var(--design-sidebar-item-inset) * 2); height: var(--design-sidebar-item-height); margin-inline: var(--design-sidebar-item-inset); padding-inline: var(--design-sidebar-item-inset); gap: calc(var(--spacing) * 2.5); font-size: var(--design-sidebar-label-size); line-height: var(--design-sidebar-label-leading); font-weight: var(--font-weight-medium); color: var(--design-sidebar-item-foreground); }
 .design-sidebar-new-task svg { width: var(--design-page-icon-size); height: var(--design-page-icon-size); }
@@ -8804,7 +8836,7 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
 }
 
 /* Opaque, so the hover-only Pin button in the same corner does not show through. */
-.pinned-agent-shortcut-hint {
+.sidebar-shortcut-hint {
   border-color: color-mix(in oklab, var(--foreground) 28%, var(--sidebar));
   background: color-mix(in oklab, var(--foreground) 14%, var(--sidebar));
 }

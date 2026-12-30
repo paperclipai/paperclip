@@ -3,12 +3,14 @@ import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner
 import { canonicalNativeRuntimeContextDigest } from "../../vendor/paperclip-runner/index.js";
 import {
   AGENT_CHAT_DIRECTIVE,
+  AGENT_CHAT_DIRECTIVE_WITHOUT_SECRETS_PAGE,
   COORDINATOR_CHAT_HANDOFF_DIRECTIVE,
   RESPONSIBILITIES_CHAT_DIRECTIVE,
 } from "../agent-conversations.js";
 
 const GUIDES = [
   { name: "Paperclip chat guide", text: AGENT_CHAT_DIRECTIVE },
+  { name: "Paperclip chat guide", text: AGENT_CHAT_DIRECTIVE_WITHOUT_SECRETS_PAGE },
   { name: "Paperclip coordination guide", text: COORDINATOR_CHAT_HANDOFF_DIRECTIVE },
   { name: "Paperclip responsibilities guide", text: RESPONSIBILITIES_CHAT_DIRECTIVE },
 ].map((guide) => ({

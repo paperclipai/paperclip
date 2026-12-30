@@ -63,6 +63,12 @@ to finish and use the same prompt. Check the reply or document in Paperclip.
 Stop withdraws Paperclip access to that run. Check Claude for any activity
 that may still be running outside Paperclip.
 
+If you see **Claude Duet needs task access**, check who can read the task.
+Duet, the person who connected it and the person responsible for the run
+must all have access. Check their company membership and any project,
+channel or task restrictions. The prompt returns when the run is eligible
+again. If the restriction is intentional, stop the run.
+
 If Duet needs a decision, answer the saved question or review on the
 Paperclip task. Use **Copy pickup prompt** for the follow-up run and send
 it in Duet so it can read your answer and continue. Reusing the earlier

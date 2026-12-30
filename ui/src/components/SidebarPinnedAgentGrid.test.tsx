@@ -8,8 +8,9 @@ import type { Agent, Issue } from "@paperclipai/shared";
 import { AlertDialog, AlertDialogContent, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { AGENT_GRID_HINT_DELAY_MS } from "@/hooks/useAgentGridShortcuts";
+import { SIDEBAR_SHORTCUT_HINT_DELAY_MS } from "@/hooks/useSidebarNumberShortcuts";
 import * as AgentChatPinModule from "./AgentChatPin";
+import { SidebarNumberShortcuts } from "./SidebarNumberShortcuts";
 import { agentChatPinKey } from "./AgentChatPin";
 import {
   PIN_PICKER_PAGE_SIZE,
@@ -1369,6 +1370,108 @@ describe("SidebarPinnedAgentGrid", () => {
     expect(findMenuItemByText("Agent settings")?.getAttribute("href")).toBe("/PAP/agents/agent-codie/configuration");
     expect(findMenuItemByText("Unpin")).not.toBeNull();
   });
+
+  it("hides permanent kebab and pin overlays on touch/mobile, supports long-press action menu without navigating, and reveals controls in edit mode", () => {
+    vi.useFakeTimers();
+    try {
+      const onUnpin = vi.fn();
+      const pins = [agentChatPinKey(COMPANY_ID, "agent-codie")];
+      const unreadChats = [
+        { conversationAgentId: "agent-nova", isUnreadForMe: true, unreadMessageCount: 1 },
+      ] as unknown as Pick<Issue, "conversationAgentId" | "isUnreadForMe" | "unreadMessageCount">[];
+      const items = buildPinnedAgentGridItems(pins, agents, unreadChats);
+
+      function LocationTracker() {
+        const location = useLocation();
+        return <output data-testid="grid-location">{location.pathname}</output>;
+      }
+
+      function Harness({ editMode }: { editMode: boolean }) {
+        return (
+          <MemoryRouter initialEntries={["/PAP/issues"]}>
+            <TooltipProvider>
+              <SidebarPinnedAgentGrid
+                items={items}
+                availableAgents={[agents[1]!]}
+                canPin={true}
+                touchMode={true}
+                editMode={editMode}
+                onPin={vi.fn()}
+                onUnpin={onUnpin}
+                onReorder={vi.fn()}
+              />
+              <LocationTracker />
+            </TooltipProvider>
+          </MemoryRouter>
+        );
+      }
+
+      root = createRoot(container);
+      act(() => {
+        root!.render(<Harness editMode={false} />);
+      });
+
+      const codieTile = container.querySelector<HTMLAnchorElement>('[data-slot="pinned-agent-tile"][data-agent-id="agent-codie"]')!;
+      const codieMenuTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="Open actions for Codie"]')!;
+      expect(codieTile.className).toContain("touch-no-callout");
+      expect(codieMenuTrigger.className).not.toContain("pointer-coarse:opacity-100");
+      expect(codieMenuTrigger.className).toContain("opacity-0");
+      expect(codieMenuTrigger.className).toContain("pointer-events-none");
+      // Ephemeral Pin overlay pill is hidden outside edit mode on touch.
+      expect(container.querySelector('button[aria-label="Pin Nova"]')).toBeNull();
+
+      const createTouchPointerEvent = (type: string, pointerId: number, clientX: number, clientY: number) => {
+        const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY });
+        Object.defineProperties(event, {
+          pointerType: { value: "touch", configurable: true },
+          pointerId: { value: pointerId, configurable: true },
+          isPrimary: { value: true, configurable: true },
+        });
+        return event;
+      };
+
+      // Moving finger past tolerance cancels long-press (prevents triggering during scroll).
+      act(() => {
+        codieTile.dispatchEvent(createTouchPointerEvent("pointerdown", 1, 10, 10));
+        codieTile.dispatchEvent(createTouchPointerEvent("pointermove", 1, 10, 40));
+        vi.advanceTimersByTime(500);
+        codieTile.dispatchEvent(createTouchPointerEvent("pointerup", 1, 10, 40));
+      });
+      expect(findMenuItemByText("Agent settings")).toBeNull();
+
+      // Long-pressing past 850ms (holding after menu opens) still suppresses release click navigation.
+      act(() => {
+        codieTile.dispatchEvent(createTouchPointerEvent("pointerdown", 2, 20, 20));
+        vi.advanceTimersByTime(1000);
+        codieTile.dispatchEvent(createTouchPointerEvent("pointerup", 2, 20, 20));
+        codieTile.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      });
+      expect(container.querySelector('[data-testid="grid-location"]')?.textContent).toBe("/PAP/issues");
+      expect(findMenuItemByText("Agent profile")?.getAttribute("href")).toBe("/PAP/agents/agent-codie");
+      expect(findMenuItemByText("Agent settings")?.getAttribute("href")).toBe("/PAP/agents/agent-codie/configuration");
+      expect(findMenuItemByText("Unpin")).not.toBeNull();
+
+      // Normal tap navigates straight to the agent chat.
+      act(() => {
+        vi.advanceTimersByTime(500);
+        codieTile.click();
+      });
+      expect(container.querySelector('[data-testid="grid-location"]')?.textContent).toBe("/PAP/chats/agent-codie");
+
+      // In edit mode, kebab trigger and ephemeral Pin pill become visible and interactive.
+      act(() => {
+        root!.render(<Harness editMode={true} />);
+      });
+      const editMenuTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="Open actions for Codie"]')!;
+      expect(editMenuTrigger.className).toContain("opacity-100");
+      expect(editMenuTrigger.className).toContain("pointer-events-auto");
+      const editPinNova = container.querySelector<HTMLButtonElement>('button[aria-label="Pin Nova"]');
+      expect(editPinNova).not.toBeNull();
+      expect(editPinNova?.className).toContain("opacity-100");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
@@ -1388,10 +1491,11 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
     const [pins, updatePins] = useState(initialPins);
     setPins = updatePins;
     pathname = useLocation().pathname;
+    const items = buildPinnedAgentGridItems(pins, roster, []);
     return (
-      <>
+      <SidebarNumberShortcuts keys={items.map((item) => item.key)}>
         <SidebarPinnedAgentGrid
-          items={buildPinnedAgentGridItems(pins, roster, [])}
+          items={items}
           availableAgents={[agents[3]!]}
           canPin={true}
           onPin={vi.fn()}
@@ -1399,7 +1503,7 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
           onReorder={vi.fn()}
         />
         <textarea aria-label="Message" onKeyDown={(event) => event.stopPropagation()} />
-      </>
+      </SidebarNumberShortcuts>
     );
   }
 
@@ -1430,12 +1534,12 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
 
   function holdCommand() {
     key("keydown", { key: "Meta", metaKey: true });
-    wait(AGENT_GRID_HINT_DELAY_MS);
+    wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS);
   }
 
   /** Agent ID to number, read from what is on screen. */
   function hints() {
-    return Array.from(container.querySelectorAll<HTMLElement>('[data-slot="pinned-agent-shortcut-hint"]')).map(
+    return Array.from(container.querySelectorAll<HTMLElement>('[data-slot="sidebar-shortcut-hint"]')).map(
       (hint) => [
         hint.closest<HTMLElement>('[data-slot="pinned-agent-tile-wrapper"]')?.dataset.agentId,
         hint.textContent,
@@ -1501,7 +1605,7 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
   it("shows the hints only after a short hold and hides them on release", () => {
     mount(["agent-codie", "agent-mayer"]);
     key("keydown", { key: "Meta", metaKey: true });
-    wait(AGENT_GRID_HINT_DELAY_MS - 1);
+    wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS - 1);
     expect(hints()).toEqual([]);
     wait(1);
     expect(hints()).toHaveLength(2);
@@ -1513,7 +1617,7 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
     mount(["agent-codie"]);
     key("keydown", { key: "Meta", metaKey: true });
     key("keydown", { key: "c", code: "KeyC", metaKey: true });
-    wait(AGENT_GRID_HINT_DELAY_MS * 2);
+    wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS * 2);
     expect(hints()).toEqual([]);
   });
 
@@ -1526,7 +1630,7 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
 
     key("keydown", { key: "Meta", metaKey: true });
     act(() => void window.dispatchEvent(new Event("blur")));
-    wait(AGENT_GRID_HINT_DELAY_MS * 2);
+    wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS * 2);
     expect(hints()).toEqual([]);
   });
 
@@ -1582,7 +1686,7 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
     setPlatform("Win32");
     mount(["agent-codie"]);
     key("keydown", { key: "Control", ctrlKey: true });
-    wait(AGENT_GRID_HINT_DELAY_MS);
+    wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS);
     expect(hints()).toEqual([]);
     expect(pressNumber(1, { metaKey: false, ctrlKey: true }).defaultPrevented).toBe(false);
     expect(pathname).toBe("/PAP/issues");

@@ -235,6 +235,8 @@ pub(super) fn percent_encode_path_segment(value: &str) -> String {
 mod prompt_input;
 mod session;
 mod turns;
+pub(crate) use self::prompt_input::extract_clean_foundry_turn_input_with_context;
+#[cfg(test)]
 use self::prompt_input::*;
 use self::session::*;
 use self::turns::*;

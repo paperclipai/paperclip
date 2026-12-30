@@ -7,7 +7,9 @@ import { evaluateExecutionAllowlist } from "../execution-allowlist.js";
 
 const placement = { kind: "provider_api", provider: "cursor_cloud", controller: "paperclip" };
 const foundryPlacement = { kind: "provider_api", provider: "azure_foundry", controller: "paperclip" };
+const awsPlacement = { kind: "provider_api", provider: "aws_agentcore", controller: "paperclip" };
 const foundryConnectionId = "00000000-0000-4000-8000-000000000099";
+const awsRuntimeArn = "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/strands_agent-abc123";
 const agent = { adapterType: "paperclip_runner", adapterConfig: {
   provider: "cursor_cloud", model: "caller-model", repoUrl: "https://github.com/example/qualification",
 } };
@@ -15,9 +17,14 @@ const foundryAgent = { adapterType: "paperclip_runner", adapterConfig: {
   provider: "azure_foundry", connectionId: foundryConnectionId, foundryAgentName: "pc-langgraph-architect",
   foundryProtocol: "responses", enablePaperclipMcp: true,
 } };
-function execution(provider: "cursor_cloud" | "azure_foundry" | "codex") {
+const awsRuntimeAgent = { adapterType: "paperclip_runner", adapterConfig: {
+  provider: "aws_agentcore", agentCoreMode: "runtime", connectionId: foundryConnectionId,
+  runtimeArn: awsRuntimeArn, agentCoreAgentName: "strands_agent", agentCoreProtocol: "invocations",
+  enablePaperclipMcp: true,
+} };
+function execution(provider: "cursor_cloud" | "azure_foundry" | "aws_agentcore" | "codex") {
   return buildNativeExecutionInput({ companyId: randomUUID(), agentId: randomUUID(), runId: randomUUID(), provider,
-    model: provider === "azure_foundry" ? null : "caller-model",
+    model: provider === "azure_foundry" || provider === "aws_agentcore" ? null : "caller-model",
     ...(provider === "cursor_cloud" ? { cursorCloud: { schema: "paperclip.cursor-cloud.config.v1" as const, repos: [{ url: "https://github.com/example/qualification" }] } } : {}),
     ...(provider === "azure_foundry" ? {
       azureFoundryProfile: {
@@ -26,6 +33,18 @@ function execution(provider: "cursor_cloud" | "azure_foundry" | "codex") {
         projectEndpoint: "https://pcfoundry.services.ai.azure.com/api/projects/paperclip-e2e",
         agentName: "pc-langgraph-architect",
         protocol: "responses" as const,
+        enablePaperclipMcp: true,
+      },
+      maxEstimatedSessionCostUsd: 25,
+    } : {}),
+    ...(provider === "aws_agentcore" ? {
+      awsAgentCoreRuntimeProfile: {
+        profileId: `${foundryConnectionId}:strands_agent`,
+        connectionId: foundryConnectionId,
+        region: "us-east-1",
+        runtimeArn: awsRuntimeArn,
+        agentName: "strands_agent",
+        protocol: "invocations" as const,
         enablePaperclipMcp: true,
       },
       maxEstimatedSessionCostUsd: 25,
@@ -103,5 +122,18 @@ describe("provider API controller placement", () => {
       agent: foundryAgent,
       run: { ...run, runnerProfileJson: { ...run.runnerProfileJson, executionPlacement: placement } },
     })).toThrow("binding_mismatch");
+  });
+
+  it("derives and restores AWS AgentCore Runtime API placement without requiring a sandbox environment lease", () => {
+    expect(resolveProviderApiPlacement({ agent: awsRuntimeAgent })).toEqual(awsPlacement);
+    const nativeExecutionInput = execution("aws_agentcore");
+    expect(nativeExecutionInput.session.driverKind).toBe("aws_agentcore_runtime_api");
+    const run = {
+      runtimeMode: "native",
+      driverKind: "aws_agentcore_runtime_api",
+      runnerProfileJson: { backend: "aws_agentcore_runtime_api", executionPlacement: awsPlacement, nativeExecutionInput },
+    };
+    expect(resolveProviderApiPlacement({ agent: { adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } }, run })).toEqual(awsPlacement);
+    expect(() => resolveProviderApiPlacement({ agent: awsRuntimeAgent, run: { ...run, driverKind: "azure_foundry_agent_api" } })).toThrow("binding_mismatch");
   });
 });

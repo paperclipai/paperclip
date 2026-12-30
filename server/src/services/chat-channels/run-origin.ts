@@ -55,6 +55,7 @@ function buildRecursiveWalkTail(provider: ChatProvider | null, allowLegacy: bool
           and ce.company_id = w.company_id
         where w.message_id is not null
           and cml.company_id = w.company_id
+          and cml.comment_id is not null
           and cml.comment_id = w.message_id
           and cml.direction = 'inbound'
         limit 1

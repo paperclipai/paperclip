@@ -2250,6 +2250,14 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(prompt).toContain(`paperclip_duet_pick_up with runId ${run.id}`);
     expect(prompt).toContain(`assignment.runId matches ${run.id}`);
     expect(prompt).not.toContain("pendingPickup");
+    const access = { ...execution, manualPickup: undefined, cause: "duet_task_access",
+      label: "Claude Duet needs access", nextAction: "Check task access before pickup." };
+    renderThread({ ...props, activeRun: { ...run, execution: access } });
+    expect(container.textContent).toContain(access.nextAction);
+    expect(container.textContent).not.toContain("Copy pickup prompt");
+    expect(container.querySelector(`a[href="/agents/leo/runs/${run.id}"]`)).not.toBeNull();
+    expect(link()).toBeNull();
+    expect(container.querySelector('a[href="/agents/leo/runtime"]')).toBeNull();
     renderThread({ ...props, activeRun: { ...run, execution } });
     expect(link()?.rel).toContain("noreferrer");
     expect(await copyPickup()).toBe(prompt);
@@ -2291,6 +2299,14 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(write.mock.calls.map(([prompt]) => prompt.match(/Only work on run ([\w-]+)/)?.[1])).toEqual(["queued-1", "queued-2"]);
     render(<Thread key="reload" {...props} liveRuns={[queued(2)]} activeRun={queued(2)} />);
     expect(buttons()).toHaveLength(1);
+    const blocked = queued(1);
+    render(<Thread key="reload" {...props} liveRuns={[queued(2), { ...blocked, execution: {
+      ...blocked.execution, manualPickup: undefined, cause: "duet_task_access", nextAction: "Check task access before pickup.",
+    } }]} />);
+    expect(container.textContent).toContain("Check task access before pickup.");
+    expect(buttons()).toHaveLength(1);
+    await act(async () => { buttons()[0]!.click(); });
+    expect(write.mock.calls.at(-1)?.[0]).toContain("Only work on run queued-2");
     render(<Thread key="reload" {...props} issueStatus="cancelled" />);
     expect(buttons()).toHaveLength(0);
   });

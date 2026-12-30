@@ -66,10 +66,16 @@ describe("connector availability", () => {
       expect(isChatProviderEnabled(teams, { enableChatConnectors: true, enableMicrosoftTeamsBot: false })).toBe(false);
       expect(isChatProviderEnabled(teams, { enableChatConnectors: false, enableMicrosoftTeamsBot: true })).toBe(true);
     }
-    for (const chat of ["slack", "slackbot", "discord", "telegram", "imessage-photon"]) {
+    expect(chatProviderExperimentalFeatureKey("telegram")).toBe("enableTelegramBot");
+    expect(isChatProviderEnabled("telegram", { enableChatConnectors: false, enableTelegramBot: false })).toBe(false);
+    expect(isChatProviderEnabled("telegram", { enableChatConnectors: true, enableTelegramBot: false })).toBe(false);
+    expect(isChatProviderEnabled("telegram", { enableChatConnectors: false, enableTelegramBot: true })).toBe(true);
+    expect(isChatProviderEnabled("telegram", { enableChatConnectors: true })).toBe(true);
+    expect(isChatProviderEnabled("telegram", {})).toBe(false);
+    for (const chat of ["slack", "slackbot", "discord", "imessage-photon"]) {
       expect(chatProviderExperimentalFeatureKey(chat)).toBe("enableChatConnectors");
-      expect(isChatProviderEnabled(chat, { enableChatConnectors: false, enableMicrosoftTeamsBot: true })).toBe(false);
-      expect(isChatProviderEnabled(chat, { enableChatConnectors: true, enableMicrosoftTeamsBot: false })).toBe(true);
+      expect(isChatProviderEnabled(chat, { enableChatConnectors: false, enableMicrosoftTeamsBot: true, enableTelegramBot: true })).toBe(false);
+      expect(isChatProviderEnabled(chat, { enableChatConnectors: true, enableMicrosoftTeamsBot: false, enableTelegramBot: false })).toBe(true);
     }
   });
 });

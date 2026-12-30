@@ -52,15 +52,15 @@ export function isMacPlatform(): boolean {
   return /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || "");
 }
 
-export const MAX_AGENT_GRID_SHORTCUTS = 9;
+export const MAX_SIDEBAR_SHORTCUTS = 9;
 
 /**
- * Zero-based tile index for Cmd+1 … Cmd+9, or null when the event is another
+ * Zero-based position for Cmd+1 … Cmd+9, or null when the event is another
  * key. Command only: Ctrl+number and Alt+number switch browser tabs on Windows
  * and Linux. `code` covers layouts such as AZERTY, where the unshifted number
  * row types punctuation.
  */
-export function resolveAgentGridShortcutIndex(
+export function resolveSidebarShortcutIndex(
   event: Pick<KeyboardEvent, "key" | "code" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">,
 ): number | null {
   if (!event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return null;

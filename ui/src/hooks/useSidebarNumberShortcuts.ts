@@ -2,21 +2,21 @@ import { useEffect, useRef } from "react";
 import {
   hasOpenModal,
   isMacPlatform,
-  resolveAgentGridShortcutIndex,
+  resolveSidebarShortcutIndex,
 } from "../lib/keyboardShortcuts";
 import { useCommandKeyHeld } from "./useKeyboardShortcuts";
 
 /** Long enough that a quick Cmd+C or Cmd+V never flashes the number hints. */
-export const AGENT_GRID_HINT_DELAY_MS = 300;
+export const SIDEBAR_SHORTCUT_HINT_DELAY_MS = 300;
 
-const isAgentNumberChord = (event: KeyboardEvent) => resolveAgentGridShortcutIndex(event) !== null;
+const isNumberChord = (event: KeyboardEvent) => resolveSidebarShortcutIndex(event) !== null;
 
 /**
- * Cmd+1 … Cmd+9 for the sidebar agent grid. `onOpen` runs at once and returns
- * false when that position has no agent, which leaves the key to the browser.
- * Returns whether the number hints should show.
+ * Cmd+1 … Cmd+9 for the sidebar's pinned items. `onOpen` runs at once and
+ * returns false when that position is empty, which leaves the key to the
+ * browser. Returns whether the number hints should show.
  */
-export function useAgentGridShortcuts({
+export function useSidebarNumberShortcuts({
   enabled,
   onOpen,
 }: {
@@ -34,7 +34,7 @@ export function useAgentGridShortcuts({
     // Capture phase, so the shortcut also works from the chat composer and
     // other editors that handle or stop key events themselves.
     const handleKeyDown = (event: KeyboardEvent) => {
-      const index = resolveAgentGridShortcutIndex(event);
+      const index = resolveSidebarShortcutIndex(event);
       if (index === null || event.defaultPrevented || hasOpenModal()) return;
       if (onOpenRef.current(index, { repeat: event.repeat })) event.preventDefault();
     };
@@ -43,8 +43,8 @@ export function useAgentGridShortcuts({
   }, [available]);
 
   const hintsVisible = useCommandKeyHeld(available, {
-    delayMs: AGENT_GRID_HINT_DELAY_MS,
-    keepsHold: isAgentNumberChord,
+    delayMs: SIDEBAR_SHORTCUT_HINT_DELAY_MS,
+    keepsHold: isNumberChord,
     isBlocked: hasOpenModal,
   });
   return { available, hintsVisible };

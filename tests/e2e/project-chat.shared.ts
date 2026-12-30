@@ -18,9 +18,9 @@ export async function createProjectChat(request: APIRequestContext, companyId: s
   return json(await request.post(`/api/companies/${companyId}/projects`, { data: { name: "Website relaunch" } }));
 }
 
-export const recipient = (page: Page) => page.getByTestId("project-chat-recipient").first();
+export const recipient = (page: Page) => page.getByTestId("project-chat-recipient").filter({ visible: true }).first();
 export const composerInput = (page: Page) =>
-  page.locator('[data-testid="task-chat-composer-stack"] [contenteditable="true"]').first();
+  page.locator('[data-testid="task-chat-composer-stack"] [contenteditable="true"]').filter({ visible: true }).first();
 
 export async function openProjectChat(page: Page, url: string) {
   await page.addInitScript((key) => localStorage.setItem(key, "true"), PROJECT_CHATS_STORAGE_KEY);
@@ -38,7 +38,7 @@ export async function sendTo(page: Page, name: string) {
 export async function say(page: Page, text: string) {
   await composerInput(page).click();
   await page.keyboard.type(text);
-  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await page.getByRole("button", { name: "Send", exact: true }).filter({ visible: true }).click();
   await expect(composerInput(page)).not.toContainText(text);
 }
 

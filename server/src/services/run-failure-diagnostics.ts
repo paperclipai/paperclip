@@ -251,6 +251,8 @@ export const collectRunFailureSecretValues = collectDiagnosticEnvironmentSecrets
 /** Short host values that stay private as whole tokens only. */
 export const collectRunFailureHostTokenSecrets = collectHostEnvironmentTokenSecrets;
 
+const MIN_SUBSTRING_SECRET_LENGTH = 3;
+
 /** Redact literal, JSON-escaped and URI-encoded forms without rewriting markers. */
 export function redactRunFailureSecretValues<T>(input: T, values: readonly string[],
   tokenValues: readonly string[] = []): T {
@@ -260,12 +262,13 @@ export function redactRunFailureSecretValues<T>(input: T, values: readonly strin
     return forms;
   }))].sort((a, b) => b.length - a.length);
   const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const forms = variants(values);
+  const forms = variants(values.filter((value) => value.length >= MIN_SUBSTRING_SECRET_LENGTH));
   // Short host values are private only as whole tokens: "vi" is redacted in
   // "editor vi", never inside "service". One alternation ordered by length
   // across both lists, so a longer complete match always wins over a shorter
   // prefix that starts at the same position.
-  const tokenForms = variants(tokenValues).filter((value) => !forms.includes(value));
+  const tokenForms = variants([...tokenValues, ...values.filter((value) => value.length < MIN_SUBSTRING_SECRET_LENGTH)])
+    .filter((value) => !forms.includes(value));
   const alternatives = [
     ...forms.map((value) => ({ value, pattern: escape(value) })),
     ...tokenForms.map((value) => ({ value,
