@@ -1679,9 +1679,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         : knownRecentIssueRuns(linkedRunHistory),
     [linkedRunHistory],
   );
+  const alternateHistory = queryClient.getQueryData<RunForIssue[] | RecentIssueRunWindow>(
+    historyExpanded ? recentIssueRunWindowQueryKey(issueQueryRef) : queryKeys.issues.runs(issueQueryRef),
+  );
   const { activeRun: resolvedActiveRun, liveRuns: resolvedLiveRuns } = useMemo(
-    () => excludeSettledIssueRuns(reportedActiveRun, liveRuns, knownRecentRuns),
-    [reportedActiveRun, liveRuns, knownRecentRuns],
+    () => {
+      const cached = Array.isArray(alternateHistory) ? alternateHistory : knownRecentIssueRuns(alternateHistory);
+      return excludeSettledIssueRuns(reportedActiveRun, liveRuns, cached.length ? [...knownRecentRuns, ...cached] : knownRecentRuns);
+    },
+    [reportedActiveRun, liveRuns, knownRecentRuns, alternateHistory],
   );
   const loadedRecentRunIds = useMemo(
     () => new Set(knownRecentRuns.map((run) => run.runId)),

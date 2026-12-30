@@ -9,7 +9,7 @@ import {
   type LiveRunForIssue,
 } from "@/api/heartbeats";
 import { isAgentChatDraftId } from "@/lib/agent-chat-draft";
-import { excludeSettledIssueRuns } from "@/lib/issueActiveRun";
+import { excludeSettledIssueRuns, issueRunQueueOrder } from "@/lib/issueActiveRun";
 import { knownRecentIssueRuns, recentIssueRunWindowQueryKey, type RecentIssueRunWindow } from "@/lib/issue-chat-history-queries";
 import { queryKeys } from "@/lib/queryKeys";
 
@@ -23,20 +23,17 @@ export function resolveInterruptibleIssueRun(
   activeRun: ActiveRunForIssue | null | undefined,
   liveRuns: readonly LiveRunForIssue[] | undefined,
 ) {
-  // live-runs is newest first. Prefer the selected turn within each
-  // status so that a new queue entry cannot take over the Stop button.
   const selected = liveRuns?.find(run => run.id === activeRun?.id) ?? activeRun;
   if (selected?.status === "running") return selected;
   const running = liveRuns?.find(run => run.status === "running");
   if (running) return running;
   if (selected?.status === "queued") return selected;
-  // Without an execution lock, use the same agent's queue order. Positions
-  // from two different agents cannot be compared.
   let first: LiveRunForIssue | null = null;
   for (const run of liveRuns ?? []) {
     if (run.status !== "queued") continue;
-    if (!first || (run.agentId === first.agentId &&
-      (run.execution?.agentQueue?.position ?? 0) < (first.execution?.agentQueue?.position ?? 0))) first = run;
+    if (!first || (run.agentId === first.agentId && issueRunQueueOrder(run) < issueRunQueueOrder(first))) {
+      first = run;
+    }
   }
   return first;
 }
@@ -61,7 +58,7 @@ export function readIssueRunStateFromCache(
   const { activeRun, liveRuns } = excludeSettledIssueRuns(cachedActive ?? null, cachedLive, cachedRunHistory(queryClient, issueId));
   const selectedId = issue?.executionRunId ?? activeRun?.id;
   const resolvedActiveRun = liveRuns.find(run => run.id === selectedId)
-    ?? (activeRun && activeRun.id === issue?.executionRunId ? activeRun : null);
+    ?? (activeRun?.id === selectedId ? activeRun : null);
   return {
     liveRuns,
     activeRun: resolvedActiveRun,

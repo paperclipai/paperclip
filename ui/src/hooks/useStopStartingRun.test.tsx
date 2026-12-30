@@ -56,6 +56,15 @@ describe("useStopStartingRun", () => {
     client.clear();
   });
 
+  it("targets the active turn for a cached follow-up during a partial refresh with no lock", () => {
+    const client = new QueryClient();
+    const issueId = "real-issue-uuid";
+    client.setQueryData(queryKeys.issues.activeRun(issueId), makeLiveRun({ status: "running" }));
+    client.setQueryData(queryKeys.issues.liveRuns(issueId), [makeLiveRun({ id: "run-2" })]);
+    expect(readIssueRunStateFromCache(client, issueId, { executionRunId: null }).interruptibleIssueRun?.id).toBe("run-1");
+    client.clear();
+  });
+
   it("ignores draft chat:<agentId> issue ids and cancels the real persisted issue id returned by resolveWritableIssueId", async () => {
     const queryClient = new QueryClient();
     const stopRun = vi.fn(async () => undefined);

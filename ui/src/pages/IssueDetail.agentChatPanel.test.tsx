@@ -14,6 +14,8 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { DialogProvider } from "../context/DialogContext";
 import { PropertiesPanel } from "../components/PropertiesPanel";
 import { TaskDetailSurface } from "./IssueDetail";
+import { recentIssueRunWindowQueryKey } from "../lib/issue-chat-history-queries";
+import { queryKeys } from "../lib/queryKeys";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -581,6 +583,27 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(container.textContent).toContain("Collect Duet turn 2.");
   });
 
+  it("keeps the front Duet turn ahead of an unranked task-access warning", async () => {
+    const { agent, first, second } = duetQueue();
+    testState.issue = CHAT_ISSUE;
+    testState.liveRuns = [{
+      ...second,
+      execution: { phase: "queued", cause: "duet_task_access", nextAction: "Check Duet task access." },
+    }, first];
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain("Check Duet task access."));
+    const text = container.textContent ?? "";
+    expect(text).toContain("Collect Duet turn 1.");
+    expect(text.match(/Copy pickup prompt/g)).toHaveLength(1);
+    const stop = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    expect(stop).not.toBeNull();
+    await act(async () => stop!.click());
+    await flush();
+    expect(testState.cancelledRunIds).toEqual([first.id]);
+    expect(text.indexOf("Collect Duet turn 1.")).toBeLessThan(text.indexOf("Check Duet task access."));
+    expect(container.textContent).toContain("Check Duet task access.");
+  });
+
   it.each([false, true])("drops a cancelled Duet pickup when active-run lags behind saved history (stale live list %s)", async (staleLiveList) => {
     const { agent, first, second } = duetQueue();
     testState.issue = CHAT_ISSUE;
@@ -590,6 +613,29 @@ describe("AgentChat desktop side panel toggle", () => {
     await renderChat(testState.issue, { agent });
     await vi.waitFor(() => expect(container.textContent).toContain("Collect Duet turn 2."));
     await vi.waitFor(() => expect(container.textContent).not.toContain("Collect Duet turn 1."));
+    expect(container.textContent?.match(/Copy pickup prompt/g)).toHaveLength(1);
+  });
+
+  it("keeps a cancelled Duet pickup hidden when expanded task history misses the recent cancellation", async () => {
+    const { first, second } = duetQueue();
+    testState.activeRun = first;
+    testState.liveRuns = [second, first];
+    const cancelled = { ...first, ...nativeStop(first.id, "acknowledged"), runId: first.id, finishedAt: "2026-12-04T15:00:03Z", execution: null };
+    for (const ref of [BASE_ISSUE.id, BASE_ISSUE.identifier!]) {
+      client.setQueryData(["issues", "history-expanded", ref], true);
+      client.setQueryData(recentIssueRunWindowQueryKey(ref), { runs: [], omittedRecentRuns: [cancelled], hasEarlierRuns: true });
+      client.setQueryData(queryKeys.issues.runs(ref), []);
+    }
+    await act(async () => {
+      root.render(
+        <Harness initialEntry={`/PAP/issues/${BASE_ISSUE.identifier}`}>
+          <Routes><Route path="/:companyPrefix/issues/:issueId" element={<TaskDetailSurface />} /></Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+    await vi.waitFor(() => expect(container.textContent).toContain("Collect Duet turn 2."));
+    expect(container.textContent).not.toContain("Collect Duet turn 1.");
     expect(container.textContent?.match(/Copy pickup prompt/g)).toHaveLength(1);
   });
 

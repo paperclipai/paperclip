@@ -2,9 +2,11 @@ import type { Issue } from "@paperclipai/shared";
 import type { ActiveRunForIssue, LiveRunForIssue } from "../api/heartbeats";
 import { isTerminalRunStatus } from "./heartbeat-run-cache";
 
-// A saved terminal run can reach the board before either presence query
-// refreshes. Keep the other turns, including an active run missing from
-// live-runs until we have positive evidence that it finished.
+export function issueRunQueueOrder(run: Pick<ActiveRunForIssue, "status" | "execution">) {
+  if (run.status === "running") return 0;
+  return run.execution?.agentQueue?.position ?? Number.MAX_SAFE_INTEGER;
+}
+
 export function excludeSettledIssueRuns(
   activeRun: ActiveRunForIssue | null,
   liveRuns: LiveRunForIssue[] | undefined,
