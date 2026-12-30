@@ -38,7 +38,7 @@ describe("API key helpers", () => {
     expect(normalizeApiKeyInput("  sk-proj-abc\n123\t ")).toBe("sk-proj-abc123");
   });
 
-  it("detects Anthropic keys pasted into OpenAI and OpenAI keys pasted into Anthropic", () => {
+  it("detects mismatched Anthropic, OpenAI, and Antigravity keys", () => {
     expect(detectMismatchedApiKeyProvider("sk-ant-api03-abcdef1234", "codex_local")).toEqual({
       targetAdapterType: "claude_local",
       detectedLabel: "Anthropic",
@@ -47,15 +47,42 @@ describe("API key helpers", () => {
       targetAdapterType: "codex_local",
       detectedLabel: "OpenAI",
     });
+    expect(detectMismatchedApiKeyProvider("AIzaSyTestKey123456", "claude_local")).toEqual({
+      targetAdapterType: "antigravity_runtime",
+      detectedLabel: "Antigravity",
+    });
+    expect(detectMismatchedApiKeyProvider("sk-ant-api03-abcdef1234", "antigravity_runtime")).toEqual({
+      targetAdapterType: "claude_local",
+      detectedLabel: "Anthropic",
+    });
+    expect(detectMismatchedApiKeyProvider("AIzaSyTestKey123456", "antigravity_runtime")).toBeNull();
     expect(detectMismatchedApiKeyProvider("sk-ant-api03-abcdef1234", "claude_local")).toBeNull();
     expect(detectMismatchedApiKeyProvider("sk-proj-abcdef123456", "codex_local")).toBeNull();
     expect(detectMismatchedApiKeyProvider("sk-or-v1-abcdef123456", "claude_local")).toBeNull();
   });
 
-  it("returns provider API key help URLs for OpenAI, Anthropic, and Gemini", () => {
+  it("detects xAI keys pasted into other sources and other keys pasted into Grok", () => {
+    const grok = { targetAdapterType: "grok_local", detectedLabel: "xAI" };
+    expect(detectMismatchedApiKeyProvider("xai-abcdef1234567890", "claude_local")).toEqual(grok);
+    expect(detectMismatchedApiKeyProvider("xai-abcdef1234567890", "codex_local")).toEqual(grok);
+    expect(detectMismatchedApiKeyProvider("xai-abcdef1234567890", "antigravity_runtime")).toEqual(grok);
+    expect(detectMismatchedApiKeyProvider("xai-abcdef1234567890", "grok_local")).toBeNull();
+    expect(detectMismatchedApiKeyProvider("sk-ant-api03-abcdef1234", "grok_local")).toEqual({
+      targetAdapterType: "claude_local",
+      detectedLabel: "Anthropic",
+    });
+    expect(detectMismatchedApiKeyProvider("sk-proj-abcdef123456", "grok_local")).toEqual({
+      targetAdapterType: "codex_local",
+      detectedLabel: "OpenAI",
+    });
+  });
+
+  it("returns provider API key help URLs for OpenAI, Anthropic, xAI, Gemini, and Antigravity", () => {
+    expect(providerApiKeysHelp("grok_local")?.url).toBe("https://console.x.ai");
     expect(providerApiKeysHelp("codex_local")?.url).toBe("https://platform.openai.com/api-keys");
     expect(providerApiKeysHelp("claude_local")?.url).toBe("https://console.anthropic.com/settings/keys");
     expect(providerApiKeysHelp("gemini_local")?.url).toBe("https://aistudio.google.com/apikey");
+    expect(providerApiKeysHelp("antigravity_runtime")?.url).toBe("https://aistudio.google.com/apikey");
     expect(providerApiKeysHelp("unknown_adapter")).toBeNull();
   });
 });

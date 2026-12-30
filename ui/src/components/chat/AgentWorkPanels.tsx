@@ -1,9 +1,11 @@
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowUpDown, File, FileText, Image, Search, Video } from "lucide-react";
-import type { CompanyArtifact, Issue } from "@paperclipai/shared";
+import type { Agent, CompactIssue, CompanyArtifact, Issue } from "@paperclipai/shared";
 import { artifactsApi } from "@/api/artifacts";
 import { issuesApi } from "@/api/issues";
+import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
+import { CoordinatorProjectTasksPanel } from "@/components/coordinator/CoordinatorProjectTasksPanel";
 import { IssueFiltersPopover } from "@/components/IssueFiltersPopover";
 import { StatusIcon } from "@/components/StatusIcon";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
@@ -11,20 +13,24 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
-  applyIssueFilters,
   countActiveIssueFilters,
   defaultIssueFilterState,
   issueStatusOrder,
+  issueUpdatedTime,
+  issueUpdatedTimeRange,
   type IssueFilterState,
 } from "@/lib/issue-filters";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { cn, formatDate, relativeTime } from "@/lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { useIssueUpdatedFilterNow } from "@/hooks/useIssueUpdatedFilterNow";
 
-const EMPTY_AGENT_TASKS: Issue[] = [];
+type AgentPanelTask = CompactIssue | Issue;
+const EMPTY_AGENT_TASKS: CompactIssue[] = [];
 
 /**
  * The agent-scoped side panels shown beside an agent chat: every task the
@@ -46,24 +52,30 @@ const SORT_OPTIONS: ReadonlyArray<[AgentTaskSortField, string]> = [
   ["title", "Title"],
 ];
 
-export function sortAgentTasks(
-  tasks: Issue[],
+const STATUS_ORDER_INDEX = new Map(issueStatusOrder.map((status, index) => [status, index]));
+
+export function sortAgentTasks<T extends AgentPanelTask>(
+  tasks: readonly T[],
   field: AgentTaskSortField,
   dir: "asc" | "desc",
-): Issue[] {
+): T[] {
+  if (tasks.length <= 1) return [...tasks];
   const sign = dir === "asc" ? 1 : -1;
-  return [...tasks].sort((a, b) => {
-    switch (field) {
-      case "status":
-        return sign * (issueStatusOrder.indexOf(a.status) - issueStatusOrder.indexOf(b.status));
-      case "title":
-        return sign * a.title.localeCompare(b.title);
-      case "created":
-        return sign * (new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-      default:
-        return sign * (new Date(a.updatedAt).getTime() - new Date(b.updatedAt).getTime());
-    }
-  });
+  if (field === "title") {
+    return [...tasks].sort((a, b) => sign * a.title.localeCompare(b.title));
+  }
+  const keyed = tasks.map((task, index) => ({
+    task,
+    index,
+    key:
+      field === "status"
+        ? (STATUS_ORDER_INDEX.get(task.status) ?? -1)
+        : field === "created"
+          ? new Date(task.createdAt).getTime()
+          : new Date(task.updatedAt).getTime(),
+  }));
+  keyed.sort((a, b) => sign * (a.key - b.key) || a.index - b.index);
+  return keyed.map((entry) => entry.task);
 }
 
 function PanelMessage({ children, tone = "muted" }: { children: React.ReactNode; tone?: "muted" | "error" }) {
@@ -77,7 +89,88 @@ function PanelMessage({ children, tone = "muted" }: { children: React.ReactNode;
 const cardClassName =
   "flex flex-col gap-1 rounded-lg border border-border bg-card p-3 transition-colors hover:border-foreground/20 hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
-export function AgentTaskCard({ task }: { task: Issue }) {
+export function filterCompactAgentTasks<T extends AgentPanelTask>(
+  tasks: readonly T[],
+  state: IssueFilterState,
+  now?: Date,
+): T[] {
+  const updatedRange = issueUpdatedTimeRange(state, now);
+  const statusSet = state.statuses.length > 0 ? new Set(state.statuses) : null;
+  const prioritySet = state.priorities.length > 0 ? new Set(state.priorities) : null;
+  const hasAssigneeFilter = state.assignees.length > 0;
+  let includeUnassigned = false;
+  let assigneeAgentIds: Set<string> | null = null;
+  if (hasAssigneeFilter) {
+    assigneeAgentIds = new Set<string>();
+    for (const assignee of state.assignees) {
+      if (assignee === "__unassigned") {
+        includeUnassigned = true;
+      } else {
+        assigneeAgentIds.add(assignee);
+      }
+    }
+  }
+  const hasCreatorFilter = state.creators.length > 0;
+  let creatorAgentIds: Set<string> | null = null;
+  let creatorUserIds: Set<string> | null = null;
+  if (hasCreatorFilter) {
+    creatorAgentIds = new Set<string>();
+    creatorUserIds = new Set<string>();
+    for (const creator of state.creators) {
+      if (creator.startsWith("agent:")) {
+        creatorAgentIds.add(creator.slice("agent:".length));
+      } else if (creator.startsWith("user:")) {
+        creatorUserIds.add(creator.slice("user:".length));
+      }
+    }
+  }
+  const projectSet = state.projects.length > 0 ? new Set(state.projects) : null;
+
+  return tasks.filter((task) => {
+    if (updatedRange) {
+      const time = new Date(
+        issueUpdatedTime(
+          task as Pick<Issue, "updatedAt" | "lastActivityAt" | "lastExternalCommentAt">,
+        ),
+      ).getTime();
+      if (!Number.isFinite(time)) return false;
+      if (updatedRange.start != null && time < updatedRange.start) return false;
+      if (updatedRange.end != null && time >= updatedRange.end) return false;
+    }
+    if (state.liveOnly && !task.executionRunId && !task.checkoutRunId) return false;
+    if (state.routineTasksOnly && task.originKind !== "routine_execution") return false;
+    if (statusSet && !statusSet.has(task.displayStatus ?? task.status)) {
+      return false;
+    }
+    if (prioritySet && !prioritySet.has(task.priority)) return false;
+    if (hasAssigneeFilter) {
+      const isUnassigned = !task.assigneeAgentId && !task.assigneeUserId;
+      const matchesAssignee =
+        (includeUnassigned && isUnassigned)
+        || (task.assigneeAgentId != null && (assigneeAgentIds?.has(task.assigneeAgentId) ?? false));
+      if (!matchesAssignee) return false;
+    }
+    if (hasCreatorFilter) {
+      const matchesCreator =
+        (task.createdByAgentId != null && (creatorAgentIds?.has(task.createdByAgentId) ?? false))
+        || (task.createdByUserId != null && (creatorUserIds?.has(task.createdByUserId) ?? false));
+      if (!matchesCreator) return false;
+    }
+    if (projectSet && (task.projectId == null || !projectSet.has(task.projectId))) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function AgentTaskCard({
+  task,
+  assigneeAgent,
+}: {
+  task: AgentPanelTask;
+  assigneeAgent?: AvatarAgent | null;
+}) {
+  const assigneeLabel = assigneeAgent?.name?.trim() || "Agent";
   return (
     <Link
       // design-allow(card-pattern): navigation <Link> card; Card renders a div and would break anchor semantics
@@ -93,14 +186,25 @@ export function AgentTaskCard({ task }: { task: Issue }) {
           {...taskStatusIconProps(task)}
           className="mt-0.5 shrink-0"
         />
-        <span className="min-w-0 flex-1 line-clamp-2 text-sm font-medium text-foreground">
+        <span className={cn("min-w-0 flex-1 line-clamp-2 text-sm font-medium text-foreground", ANALYTICS_WORK_CONTENT_CLASS)}>
           {task.title}
         </span>
       </div>
-      <div className="flex items-center gap-1.5 pl-6 text-xs text-muted-foreground">
-        <span className="font-mono">{task.identifier ?? task.id.slice(0, 8)}</span>
-        <span aria-hidden>·</span>
-        <time dateTime={new Date(task.updatedAt).toISOString()} title={new Date(task.updatedAt).toLocaleString()}>
+      <div className="flex min-w-0 items-center gap-1.5 pl-6 text-xs text-muted-foreground">
+        {assigneeAgent ? (
+          <>
+            <span
+              data-slot="task-assignee-indicator"
+              title={`Assigned to ${assigneeLabel}`}
+              className="inline-flex min-w-0 items-center gap-1 text-xs text-muted-foreground"
+            >
+              <AgentAvatar agent={assigneeAgent} size={16} label={`Assigned to ${assigneeLabel}`} />
+              {assigneeAgent.name ? <span className="truncate">{assigneeAgent.name}</span> : null}
+            </span>
+            <span aria-hidden className="shrink-0">·</span>
+          </>
+        ) : null}
+        <time className="shrink-0" dateTime={new Date(task.updatedAt).toISOString()} title={new Date(task.updatedAt).toLocaleString()}>
           {relativeTime(task.updatedAt)}
         </time>
       </div>
@@ -111,10 +215,12 @@ export function AgentTaskCard({ task }: { task: Issue }) {
 export function AgentTasksPanel({
   companyId,
   agentId,
+  projectId,
   excludeIssueId,
 }: {
   companyId: string;
   agentId: string;
+  projectId?: string | null;
   /** The conversation issue itself, which is not one of the agent's tasks. */
   excludeIssueId?: string;
 }) {
@@ -122,22 +228,44 @@ export function AgentTasksPanel({
   const [filters, setFilters] = useState<IssueFilterState>(defaultIssueFilterState);
   const [sortField, setSortField] = useState<AgentTaskSortField>("updated");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
+  const isProjectScoped = Boolean(projectId);
 
   const tasksQuery = useQuery({
-    queryKey: queryKeys.issues.listParticipatedByAgent(companyId, agentId),
-    queryFn: () => issuesApi.list(companyId, {
-      participantAgentId: agentId,
-      sortField: "updated",
-      sortDir: "desc",
-      limit: AGENT_TASK_LIMIT,
-    }),
+    queryKey: isProjectScoped
+      ? ([...queryKeys.issues.listByProject(companyId, projectId!), "agent-panel", "index"] as const)
+      : ([...queryKeys.issues.listParticipatedByAgent(companyId, agentId), "index"] as const),
+    queryFn: ({ signal }) =>
+      issuesApi.listCompact(
+        companyId,
+        {
+          ...(isProjectScoped ? { projectId: projectId! } : { participantAgentId: agentId }),
+          projection: "index",
+          sortField: "updated",
+          sortDir: "desc",
+          limit: AGENT_TASK_LIMIT,
+        },
+        { signal },
+      ),
   });
   const tasksView = useQueryView(tasksQuery);
   const projectsQuery = useQuery({
     ...companyProjectsQuery(companyId),
+    enabled: !isProjectScoped,
   });
 
   const agentTasks = tasksQuery.data ?? EMPTY_AGENT_TASKS;
+  const hasAssignedAgents = useMemo(
+    () => agentTasks.some((task) => Boolean(task.assigneeAgentId)),
+    [agentTasks],
+  );
+  const agentsQuery = useQuery({
+    ...companyAgentsQuery(companyId),
+    enabled: hasAssignedAgents,
+  });
+  const agentById = useMemo(
+    () => new Map<string, Agent>((agentsQuery.data ?? []).map((agent) => [agent.id, agent])),
+    [agentsQuery.data],
+  );
   const updatedFilterNow = useIssueUpdatedFilterNow(agentTasks, filters.updatedWithin);
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -147,16 +275,30 @@ export function AgentTasksPanel({
       return task.title.toLowerCase().includes(needle)
         || (task.identifier ?? "").toLowerCase().includes(needle);
     });
-    return sortAgentTasks(applyIssueFilters(scoped, filters, null, false, undefined, {}, updatedFilterNow), sortField, sortDir);
+    return sortAgentTasks(filterCompactAgentTasks(scoped, filters, updatedFilterNow), sortField, sortDir);
   }, [agentTasks, excludeIssueId, query, filters, sortField, sortDir, updatedFilterNow]);
 
   const activeFilterCount = countActiveIssueFilters(filters);
-  const total = (tasksQuery.data ?? []).filter((task) => task.id !== excludeIssueId).length;
+  const total = useMemo(() => {
+    let count = 0;
+    for (const task of agentTasks) {
+      if (task.id !== excludeIssueId) count += 1;
+    }
+    return count;
+  }, [agentTasks, excludeIssueId]);
+  const projectOptions = useMemo(
+    () => projectsQuery.data?.map((project) => ({ id: project.id, name: project.name })),
+    [projectsQuery.data],
+  );
+  const handleFilterChange = useCallback(
+    (patch: Partial<IssueFilterState>) => setFilters((current) => ({ ...current, ...patch })),
+    [],
+  );
   // Search and filters run on the most recently updated tasks only.
-  const capped = (tasksQuery.data?.length ?? 0) >= AGENT_TASK_LIMIT;
+  const capped = agentTasks.length >= AGENT_TASK_LIMIT;
 
   return (
-    <section className="flex flex-col gap-3" aria-label="Agent tasks">
+    <section className="flex flex-col gap-3" aria-label={isProjectScoped ? "Project tasks" : "Agent tasks"}>
       <div className="flex items-center gap-1">
         <div className="relative min-w-0 flex-1">
           <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -170,10 +312,11 @@ export function AgentTasksPanel({
         </div>
         <IssueFiltersPopover
           state={filters}
-          onChange={(patch) => setFilters((current) => ({ ...current, ...patch }))}
+          onChange={handleFilterChange}
           activeFilterCount={activeFilterCount}
-          projects={projectsQuery.data?.map((project) => ({ id: project.id, name: project.name }))}
+          projects={projectOptions}
           enableExternalObjectFilters={false}
+          enableLiveRunsFilter={false}
           buttonVariant="outline"
           iconOnly
           presentation="streamlined"
@@ -225,7 +368,9 @@ export function AgentTasksPanel({
           />
         </div>
       ) : total === 0 ? (
-        <PanelMessage>This agent hasn't worked on any tasks yet.</PanelMessage>
+        <PanelMessage>
+          {isProjectScoped ? "This project doesn't have any tasks yet." : "This agent hasn't worked on any tasks yet."}
+        </PanelMessage>
       ) : visible.length === 0 ? (
         <PanelMessage>
           {capped
@@ -234,7 +379,13 @@ export function AgentTasksPanel({
         </PanelMessage>
       ) : (
         <div className="flex flex-col gap-2">
-          {visible.map((task) => <AgentTaskCard key={task.id} task={task} />)}
+          {visible.map((task) => (
+            <AgentTaskCard
+              key={task.id}
+              task={task}
+              assigneeAgent={task.assigneeAgentId ? agentById.get(task.assigneeAgentId) ?? null : null}
+            />
+          ))}
           {capped ? (
             <p className="px-1 text-xs text-muted-foreground">
               Showing the {AGENT_TASK_LIMIT} most recently updated tasks.
@@ -344,16 +495,24 @@ export function AgentArtifactsPanel({ companyId, agentId }: { companyId: string;
 export function AgentChatDraftTasksPanel({
   companyId,
   agentId,
+  projectId,
   conversationScoped,
 }: {
   companyId: string;
   agentId: string;
+  projectId?: string | null;
   conversationScoped: boolean;
 }) {
   return (
     <div className="flex flex-col gap-3">
       <h2 className="text-sm font-medium">Tasks</h2>
-      {conversationScoped ? (
+      {projectId ? (
+        conversationScoped ? (
+          <CoordinatorProjectTasksPanel companyId={companyId} projectId={projectId} />
+        ) : (
+          <AgentTasksPanel companyId={companyId} agentId={agentId} projectId={projectId} />
+        )
+      ) : conversationScoped ? (
         <PanelMessage>Tasks created from this conversation will appear here.</PanelMessage>
       ) : (
         <AgentTasksPanel companyId={companyId} agentId={agentId} />

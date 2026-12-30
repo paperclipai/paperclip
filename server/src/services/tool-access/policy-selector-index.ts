@@ -74,6 +74,56 @@ function indexValues(value: Constraint | null): string[] | null {
   return value.single ? [value.single] : [...new Set(value.many)];
 }
 
+function feasibleExactValues(value: Constraint | null): Set<string> | null {
+  if (!value) return null;
+  if (value.single && value.many.length > 0) {
+    return value.many.includes(value.single) ? new Set([value.single]) : new Set();
+  }
+  if (value.single) return new Set([value.single]);
+  return new Set(value.many);
+}
+
+/**
+ * Returns false only when two policy selectors are provably disjoint on a
+ * shared single-valued runtime selector dimension (derived from the canonical
+ * `EXACT_SELECTOR_KEYS` matcher table); otherwise returns true (fail-closed).
+ *
+ * Intentionally does NOT treat `toolName`/`toolNames` as disjoint because
+ * runtime evaluation matches against both `ctx.toolName` and
+ * `ctx.upstreamToolName`, so distinct tool-name selectors can still match the
+ * same invocation.
+ */
+export function policySelectorsMayOverlap(
+  left: unknown,
+  right: unknown,
+): boolean {
+  const a: Record<string, unknown> =
+    left && typeof left === "object" && !Array.isArray(left)
+      ? (left as Record<string, unknown>)
+      : {};
+  const b: Record<string, unknown> =
+    right && typeof right === "object" && !Array.isArray(right)
+      ? (right as Record<string, unknown>)
+      : {};
+  for (const [singleKey, pluralKey] of EXACT_SELECTOR_KEYS) {
+    const aValues = feasibleExactValues(constraint(a, singleKey, pluralKey));
+    const bValues = feasibleExactValues(constraint(b, singleKey, pluralKey));
+    if (aValues && aValues.size === 0) return false;
+    if (bValues && bValues.size === 0) return false;
+    if (aValues && bValues) {
+      let intersects = false;
+      for (const value of aValues) {
+        if (bValues.has(value)) {
+          intersects = true;
+          break;
+        }
+      }
+      if (!intersects) return false;
+    }
+  }
+  return true;
+}
+
 export function compilePolicySelector(selector: unknown): CompiledPolicySelector {
   const s: Record<string, unknown> = selector && typeof selector === "object" ? selector as Record<string, unknown> : {};
   const exact: Array<{ key: ExactKey } & Constraint> = [];

@@ -220,15 +220,34 @@ export async function loginBoardCli(params: {
   const createUrl = `${apiBase}/api/cli-auth/challenges`;
   const command = params.command?.trim() || buildCliCommandLabel();
 
-  const challenge = await requestJson<CreateChallengeResponse>(createUrl, {
-    method: "POST",
-    body: JSON.stringify({
-      command,
-      clientName: params.clientName?.trim() || "paperclipai cli",
-      requestedAccess: params.requestedAccess,
-      requestedCompanyId: params.requestedCompanyId?.trim() || null,
-    }),
-  });
+  let challenge: CreateChallengeResponse;
+  try {
+    challenge = await requestJson<CreateChallengeResponse>(createUrl, {
+      method: "POST",
+      body: JSON.stringify({
+        command,
+        clientName: params.clientName?.trim() || "paperclipai cli",
+        requestedAccess: params.requestedAccess,
+        requestedCompanyId: params.requestedCompanyId?.trim() || null,
+      }),
+    });
+  } catch (error) {
+    if (
+      error instanceof BoardAuthRequestError &&
+      error.status === 401 &&
+      (error.message.trim() === "tenant_session_required" || error.message.trim() === "tenant_session_invalid")
+    ) {
+      const code = error.message.trim();
+      throw new BoardAuthRequestError(
+        `The server at ${apiBase} rejected anonymous CLI login (${code}). ` +
+          "The hosted instance may be asleep, mid-deploy, or behind an older gateway that does not allow CLI browser login yet. " +
+          `Open ${apiBase} in your browser to wake it and retry, or pass --api-key directly to CLI commands instead of interactive browser login.`,
+        error.status,
+        error.retryAfterMs,
+      );
+    }
+    throw error;
+  }
 
   const publicBase = params.publicBaseUrl?.trim() || process.env.PAPERCLIP_PUBLIC_URL?.trim();
   const approvalUrl = publicBase
@@ -236,7 +255,7 @@ export async function loginBoardCli(params: {
     : challenge.approvalUrl ?? `${apiBase}${challenge.approvalPath}`;
 
   if (params.print !== false) {
-    console.error(pc.bold("Board authentication required"));
+    console.error(pc.bold("User authentication required"));
     console.error(`Open this URL in your browser to approve CLI access:\n${approvalUrl}`);
   }
 

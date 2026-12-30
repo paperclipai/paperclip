@@ -35,6 +35,7 @@ export interface ExecutionAgentQueue {
   agentName: string;
   /** The agent's concurrency limit (runtimeConfig.heartbeat.maxConcurrentRuns, as enforced). */
   maxConcurrentRuns: number;
+  concurrencyConfigurable?: boolean;
   /** The agent's runs that are running now. */
   runningCount: number;
   /** 1-based place among the agent's queued runs; 1 starts when the next slot frees. */
@@ -70,6 +71,8 @@ export interface ExecutionProjection {
   permittedActions: Array<"inspect_run" | "inspect_recovery">;
   predecessorRunId: string | null;
   successorRunId: string | null;
+  /** The operator must ask the provider to collect this specific queued run or open offer. */
+  manualPickup?: "claude_duet";
   /** Set when phase is "queued" because the agent's concurrency limit is full (cause "agent_at_capacity"). */
   agentQueue?: ExecutionAgentQueue | null;
 }
@@ -87,6 +90,7 @@ export const EXECUTION_RECONCILIATION_CAUSES = [
   "provider_failure_meaning_unverified",
   "provider_ownership_unverified",
   "native_provider_terminal_failed",
+  "acpx_stalled_tool",
   "native_governed_wait_settlement_pending",
   "native_event_replay_conflict",
   "native_session_cleanup_quarantined",
@@ -143,6 +147,17 @@ export interface ExecutionReconciliation {
 export interface TaskInterruptionPresentation {
   providerFailure?: import("../provider-failure.generated.js").ProviderFailure;
   workspaceFailure?: { message: string };
+  runtimeSecretFailure?: { body: string; nextAction: string };
+  /**
+   * The agent's run configuration (skills, instructions, connected tools, or
+   * launch arguments) exceeded a deterministic runner or provider limit before
+   * work started (`native_run_payload_too_large`). Plain-language copy only;
+   * never raw internal IDs, file paths, or stack traces.
+   */
+  configurationLimitFailure?: {
+    message: string;
+    manageSkills?: boolean;
+  };
   /**
    * A configured workspace setup command exited non-zero before the agent
    * started (`setup_failed`). Bounded and redacted: the step, the configured
@@ -171,9 +186,16 @@ export interface TaskInterruptionPresentation {
     /** Board confirms that a run whose server restarted before it recorded the agent's process has stopped. */
     | "confirm_run_stopped" | "unblock" | null;
   /** Only the task's own project id is exposed. Other source projects stay unnamed. */
-  projectAccess?: { agentId: string; projectId: string | null; ready: boolean };
+  projectAccess?: {
+    agentId: string;
+    projectId: string | null;
+    ready: boolean;
+    reason?: "low_trust_boundary" | "private_project";
+  };
   sourceRunIds: string[];
   observedRunId: string | null;
+  /** Run status when this interruption was projected. Run history can refresh independently. */
+  observedRunStatus?: string;
   /** The saved-work recovery step that must finish before the task continues. */
   recoveryStep?: "checking_previous_run" | "saving_previous_files" | "finishing_recovery";
 }

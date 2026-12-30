@@ -189,6 +189,42 @@ const aliasFields = ["name", "email-local", "email", "principal"] as const;
     }
   });
 
+  it("finishes the background sync of an unchanged membership without locking the membership row", async () => {
+    const value = headers();
+    const actor = await resolve(db, value);
+    const companyId = actor!.companyIds![0]!;
+    const userId = value["x-paperclip-cloud-user-id"];
+    const membershipWhere = and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, userId));
+    const [beforeMembership] = await db.select().from(companyMemberships).where(membershipWhere);
+    const holder = freshDb();
+    let release!: () => void;
+    const released = new Promise<void>(done => { release = done; });
+    let locked!: () => void;
+    const lockHeld = new Promise<void>(done => { locked = done; });
+    const holding = holder.transaction(async tx => {
+      await tx.execute(sql`select id from company_memberships where company_id = ${companyId}
+        and principal_type = 'user' and principal_id = ${userId} for update`);
+      locked();
+      await released;
+    });
+    await lockHeld;
+    const before = idleWorkSnapshot().active;
+    await db.execute(sql`truncate cloud_sync_write_probe`);
+    try {
+      const result = await resolve(freshDb(), value);
+      expect(result?.memberships?.[0]).toEqual({ companyId, membershipRole: "owner", status: "active" });
+      await vi.waitFor(() => expect(idleWorkSnapshot().active).toBe(before), { timeout: 3_000 });
+      const waiters = await db.execute(sql`select pid from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock'`);
+      expect(waiters).toEqual([]);
+      expect(await db.select().from(companyMemberships).where(membershipWhere)).toEqual([beforeMembership]);
+      expect(await db.execute(sql`select * from cloud_sync_write_probe where relation = 'company_memberships'`)).toEqual([]);
+    } finally {
+      release();
+      await holding;
+    }
+  });
+
   it("tracks one blocked shared sync once across many requests and reports its failure once", async () => {
     const value = headers();
     const actor = await resolve(db, value);
@@ -200,7 +236,7 @@ const aliasFields = ["name", "email-local", "email", "principal"] as const;
     let locked!: () => void;
     const lockHeld = new Promise<void>(done => { locked = done; });
     const holding = holder.transaction(async tx => {
-      await tx.execute(sql`select id from "user" where id = ${userId} for key share`);
+      await tx.execute(sql`select id from "user" where id = ${userId} for update`);
       await tx.execute(sql`select id from company_memberships where company_id = ${companyId}
         and principal_type = 'user' and principal_id = ${userId} for update`);
       locked();

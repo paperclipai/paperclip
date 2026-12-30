@@ -21,6 +21,9 @@ export type CapabilitySemanticOperationId =
   | "set_task_title"
   | "send_chat_message"
   | "set_task_monitor"
+  | "schedule_timer"
+  | "list_task_timers"
+  | "cancel_task_timer"
   | "get_task_context"
   | "get_task_history"
   | "list_documents"
@@ -70,16 +73,25 @@ export type CapabilitySemanticOperationId =
   | "remove_from_responsibility"
   | "list_routines"
   | "update_routine"
+  | "search_routine_templates"
+  | "get_routine_template"
+  | "recommend_routine_template"
+  | "create_routine_template"
   | "update_skill_details"
+  | "list_record_databases"
+  | "get_record_database"
+  | "create_record_database"
+  | "update_record_database"
+  | "query_records"
+  | "get_record"
+  | "upsert_record"
+  | "update_record"
+  | "attach_record_file"
+  | "upsert_requirement"
+  | "set_record_requirements"
+  | "inspect_work_frontier"
+  | "create_coordinated_tasks"
   | "create_task"
-  | "handoff_case"
-  | "read_case"
-  | "update_case"
-  | "create_case"
-  | "list_workflows"
-  | "read_workflow"
-  | "create_workflow"
-  | "update_workflow"
   | "request_approval"
   | "decide_approval"
   | "comment_on_approval"
@@ -135,6 +147,7 @@ export interface CapabilitySemanticScenarioPolicy {
   readonly allowOperations?: readonly CapabilitySemanticOperationId[];
   readonly denyOperations?: readonly CapabilitySemanticOperationId[];
   readonly allowedInteractionKinds?: readonly CapabilityInteractionKind[];
+  readonly enableInteractiveDecisionViews?: boolean;
   readonly enableGenericApiRequest?: boolean;
 }
 
@@ -258,6 +271,7 @@ export interface PaperclipSemanticRunContext {
   readonly policy?: {
     readonly deniedOperationIds?: readonly PaperclipSemanticActionId[];
     readonly allowedInteractionKinds?: readonly string[];
+    readonly enableInteractiveDecisionViews?: boolean;
   };
 }
 

@@ -26,7 +26,9 @@ vi.mock("./AttentionCloseMenu", () => ({
 
 vi.mock("./IssueThreadInteractionCard", () => ({
   IssueThreadInteractionCard: ({ interaction }: { interaction: IssueThreadInteraction }) => (
-    <div data-testid="interaction-card">{interaction.title ?? interaction.id}:{interaction.status}</div>
+    <div data-testid="interaction-card" data-blocker={interaction.acceptanceBlocker ?? "ready"}>
+      {interaction.title ?? interaction.id}:{interaction.status}
+    </div>
   ),
 }));
 
@@ -143,5 +145,106 @@ describe("AttentionInteractionResolver initialInteraction", () => {
     });
     expect(container.querySelector('[data-testid="interaction-card"]')?.textContent).toBe("Choose rollout strategy:pending");
     expect(listInteractionsMock).not.toHaveBeenCalled();
+  });
+
+  it("prefers a ready initialInteraction over a stale cached workspace_sync_pending record without fetching", async () => {
+    const readyConfirmation: IssueThreadInteraction = {
+      ...QUESTION_INTERACTION,
+      id: "44444444-4444-4444-8444-444444444444",
+      kind: "request_confirmation",
+      title: "Approve workspace changes",
+      sourceRunId: "55555555-5555-4555-8555-555555555555",
+      result: null,
+      payload: {
+        version: 1,
+        prompt: "Ship these changes?",
+      },
+    };
+    const stalePreparing: IssueThreadInteraction = {
+      ...readyConfirmation,
+      acceptanceBlocker: "workspace_sync_pending",
+    };
+    queryClient.setQueryData(queryKeys.issues.interactions(readyConfirmation.issueId), [stalePreparing]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AttentionInteractionResolver
+            companyId={readyConfirmation.companyId}
+            issueId={readyConfirmation.issueId}
+            interactionId={readyConfirmation.id}
+            initialInteraction={readyConfirmation}
+          />
+        </QueryClientProvider>,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const card = container.querySelector('[data-testid="interaction-card"]');
+    expect(card?.textContent).toBe("Approve workspace changes:pending");
+    expect(card?.getAttribute("data-blocker")).toBe("ready");
+    expect(listInteractionsMock).not.toHaveBeenCalled();
+
+    const healedCache = queryClient.getQueryData<IssueThreadInteraction[]>(
+      queryKeys.issues.interactions(readyConfirmation.issueId),
+    );
+    expect(healedCache?.[0]?.acceptanceBlocker).toBeUndefined();
+  });
+
+  it("enables readiness polling when initialInteraction is workspace_sync_pending and unblocks when ready", async () => {
+    vi.useFakeTimers();
+    try {
+      const preparingConfirmation: IssueThreadInteraction = {
+        ...QUESTION_INTERACTION,
+        id: "66666666-6666-4666-8666-666666666666",
+        kind: "request_confirmation",
+        title: "Approve synced workspace",
+        sourceRunId: "77777777-7777-4777-8777-777777777777",
+        acceptanceBlocker: "workspace_sync_pending",
+        result: null,
+        payload: {
+          version: 1,
+          prompt: "Approve after workspace sync?",
+        },
+      };
+      const readyConfirmation: IssueThreadInteraction = {
+        ...preparingConfirmation,
+        acceptanceBlocker: undefined,
+      };
+      listInteractionsMock
+        .mockResolvedValueOnce([preparingConfirmation])
+        .mockResolvedValueOnce([readyConfirmation]);
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <AttentionInteractionResolver
+              companyId={preparingConfirmation.companyId}
+              issueId={preparingConfirmation.issueId}
+              interactionId={preparingConfirmation.id}
+              initialInteraction={preparingConfirmation}
+            />
+          </QueryClientProvider>,
+        );
+        await Promise.resolve();
+      });
+
+      // Renders immediately from initialInteraction (no Loading decision… spinner) while fetching readiness.
+      expect(container.textContent).not.toContain("Loading decision…");
+      expect(container.querySelector('[data-testid="interaction-card"]')?.getAttribute("data-blocker")).toBe(
+        "workspace_sync_pending",
+      );
+      expect(listInteractionsMock).toHaveBeenCalledTimes(1);
+
+      // Advance the 2s readiness poll interval so the resolver observes the finalized workspace.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_100);
+      });
+
+      expect(listInteractionsMock).toHaveBeenCalledTimes(2);
+      expect(container.querySelector('[data-testid="interaction-card"]')?.getAttribute("data-blocker")).toBe("ready");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

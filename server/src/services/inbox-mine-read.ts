@@ -16,39 +16,87 @@ export function inboxFailureIssueId(run: RunRow): string | null {
   return null;
 }
 
+function failureIssueIds(runs: ReadonlyArray<RunRow>): string[] {
+  return [...new Set(runs.map(inboxFailureIssueId).filter((id): id is string => Boolean(id)))].sort();
+}
+
 /** Compose canonical, authorized reads without a browser round trip between them. */
 export async function readInboxMine<I extends IssueRow, R extends RunRow>(deps: {
-  loadIssues(): Promise<I[]>;
-  loadFailures(): Promise<R[]>;
+  loadIssues(options?: { onPageRows?: (rows: ReadonlyArray<IssueRow>) => void }): Promise<I[]>;
+  loadFailures(options?: { onCandidateRuns?: (runs: ReadonlyArray<RunRow>) => void }): Promise<R[]>;
   loadContext(ids: string[], projection: "index" | "rows"): Promise<I[]>;
   sourceError(error: unknown, source: "failures" | "context"): InboxSourceError;
 }) {
   const loadContext = async (ids: string[], projection: "index" | "rows"): Promise<ContextResult<I>> => {
     try {
-      const issues: I[] = [];
+      const batches: string[][] = [];
       for (let offset = 0; offset < ids.length; offset += CONTEXT_BATCH_SIZE) {
-        issues.push(...await deps.loadContext(ids.slice(offset, offset + CONTEXT_BATCH_SIZE), projection));
+        batches.push(ids.slice(offset, offset + CONTEXT_BATCH_SIZE));
+      }
+      const settled = await Promise.allSettled(batches.map((batch) => deps.loadContext(batch, projection)));
+      const issues: I[] = [];
+      for (const result of settled) {
+        if (result.status === "rejected") throw result.reason;
+        issues.push(...result.value);
       }
       return { issues };
     } catch (error) {
       return { issues: [], error: deps.sourceError(error, "context") };
     }
   };
-  const issuesPromise = deps.loadIssues();
-  const failuresPromise = deps.loadFailures().then(
+  let settleEarlyIssues!: (
+    outcome: { ok: true; issues: ReadonlyArray<IssueRow> } | { ok: false },
+  ) => void;
+  const earlyIssuesPromise = new Promise<
+    { ok: true; issues: ReadonlyArray<IssueRow> } | { ok: false }
+  >((resolve) => {
+    settleEarlyIssues = resolve;
+  });
+  const issuesPromise = deps.loadIssues({
+    onPageRows: (rows) => settleEarlyIssues({ ok: true, issues: rows }),
+  });
+  issuesPromise.then(
+    (issues) => settleEarlyIssues({ ok: true, issues }),
+    () => settleEarlyIssues({ ok: false }),
+  );
+  let settleCandidates!: (outcome: { ok: true; runs: ReadonlyArray<RunRow> } | { ok: false }) => void;
+  const candidatesPromise = new Promise<{ ok: true; runs: ReadonlyArray<RunRow> } | { ok: false }>((resolve) => {
+    settleCandidates = resolve;
+  });
+  const failuresPromise = deps.loadFailures({
+    onCandidateRuns: (runs) => settleCandidates({ ok: true, runs }),
+  }).then(
     (runs) => ({ runs, error: undefined as InboxSourceError | undefined }),
     (error: unknown) => ({ runs: [] as R[], error: deps.sourceError(error, "failures") }),
   );
-  // Start each branch as soon as its own input arrives. In particular, rich
-  // failure reads do not wait for the primary task list or its parent captions.
-  const parentsPromise = issuesPromise.then((issues) => {
-    const loaded = new Set(issues.map((issue) => issue.id));
-    const ids = [...new Set(issues.map((issue) => issue.parentId)
+  failuresPromise.then(() => settleCandidates({ ok: false }));
+  // Start each branch as soon as its own input arrives. Parent captions can
+  // start as soon as the primary query returns page rows (overlapping Wave 3
+  // enrichment), while rich failure reads do not wait for the primary task list.
+  const parentsPromise: Promise<ContextResult<I>> = earlyIssuesPromise.then((outcome): Promise<ContextResult<I>> => {
+    if (!outcome.ok) return Promise.resolve({ issues: [] as I[] });
+    const loaded = new Set(outcome.issues.map((issue) => issue.id));
+    const ids = [...new Set(outcome.issues.map((issue) => issue.parentId)
       .filter((id): id is string => typeof id === "string" && id.length > 0 && !loaded.has(id)))].sort();
     return loadContext(ids, "index");
   });
+  const speculativeContextPromise = candidatesPromise.then((outcome) => {
+    if (!outcome.ok) return null;
+    const ids = failureIssueIds(outcome.runs);
+    if (ids.length === 0 || ids.length > CONTEXT_BATCH_SIZE) return null;
+    return { ids, result: loadContext(ids, "rows") };
+  });
   const failureContextPromise = failuresPromise.then(async ({ runs }) => {
-    const ids = [...new Set(runs.map(inboxFailureIssueId).filter((id): id is string => Boolean(id)))].sort();
+    const ids = failureIssueIds(runs);
+    const speculative = await speculativeContextPromise;
+    if (speculative) {
+      const loaded = await speculative.result;
+      const candidates = new Set(speculative.ids);
+      if (!loaded.error && ids.every((id) => candidates.has(id))) {
+        const wanted = new Set(ids.map((id) => id.toLowerCase()));
+        return { issues: loaded.issues.filter((issue) => wanted.has(issue.id.toLowerCase())), ids };
+      }
+    }
     return { ...await loadContext(ids, "rows"), ids };
   });
   // Admission remains occupied until every started read settles, including when

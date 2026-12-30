@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "slug": "ipinfo",
+  "name": "IPinfo",
+  "description": "Look up IP geolocation, hostnames, ASN organizations, batch IP records, and account quota via IPinfo.",
+  "categories": [
+    "data"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/ipinfo.png"
+  },
+  "urlPatterns": [
+    "https://ipinfo.io/*"
+  ],
+  "docsUrl": "https://ipinfo.io/developers",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://ipinfo.io/developers",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "ipinfo_get_account",
+      "ipinfo_lookup_ip",
+      "ipinfo_get_current_ip",
+      "ipinfo_batch_lookup"
+    ],
+    "write": [],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "ipinfo-default-v1",
+    "version": 1,
+    "title": "Tell agents to use IPinfo",
+    "text": "Use IPinfo for read-only IP geolocation, ASN organization, and network enrichment. Prefer batch lookups when enriching multiple IP addresses in a single workflow, and check remaining monthly quota before running large lookup batches."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect IPinfo",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect an IPinfo account with a personal API token.",
+      "defaults": {
+        "serverUrl": "https://ipinfo.io"
+      },
+      "guidanceMd": "Copy your API token from the IPinfo dashboard under Token. Paperclip stores the token in the encrypted vault and attaches it via Authorization: Bearer.",
+      "riskTier": "S2",
+      "askFirstRiskLevels": [],
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Your IPinfo API token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Enter IPinfo API token",
+          "secret": true,
+          "helperMd": "Copy your API token from the IPinfo dashboard under Token."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://ipinfo.io/account/token",
+        "docs": "https://ipinfo.io/developers"
+      }
+    }
+  ]
+}

@@ -1,3 +1,10 @@
+/** Canonical dependency-directory markers excluded from workspace snapshots and eligible for full-disk reclamation. */
+export const EXCLUDED_DEPENDENCY_MARKERS = {
+  nodeModulesDir: "node_modules",
+  nodeModulesSiblingMarker: "package.json",
+  pythonVenvChildMarker: "pyvenv.cfg",
+} as const;
+
 /** Runs unchanged in the sandbox and on its transferred, private controller copy. */
 export async function readWorkspaceInventory(root: string, controllerCopy = false, signal?: AbortSignal) {
   const fs = await import("node:fs/promises"), path = await import("node:path"), crypto = await import("node:crypto");
@@ -68,8 +75,9 @@ export async function readWorkspaceInventory(root: string, controllerCopy = fals
       if (stat.isSocket() || stat.isFIFO()) { exclude.push(next); continue; }
       if (stat.isDirectory()) {
         if (!controllerCopy && !inGit && name !== ".git") {
-          const marker = await fs.lstat(name === "node_modules" ? path.join(directory, "package.json")
-            : path.join(file, "pyvenv.cfg")).catch(() => null);
+          const marker = await fs.lstat(name === EXCLUDED_DEPENDENCY_MARKERS.nodeModulesDir
+            ? path.join(directory, EXCLUDED_DEPENDENCY_MARKERS.nodeModulesSiblingMarker)
+            : path.join(file, EXCLUDED_DEPENDENCY_MARKERS.pythonVenvChildMarker)).catch(() => null);
           if (marker?.isFile() && !marker.isSymbolicLink()
             && (!repository || !(await gitRead(directory, ["ls-files", "-z", "--", name])))) {
             exclude.push(next); continue;
@@ -141,5 +149,5 @@ export async function readWorkspaceInventory(root: string, controllerCopy = fals
 export function readonlyWorkspaceInventoryScript() {
   const source = readWorkspaceInventory.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
   // A refusal names only its fixed token or an errno-style code; never error text or paths.
-  return `const __name=value=>value;const inspect=${source};inspect(process.argv[1]).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const code=typeof error?.code==='string'&&/^E[A-Z0-9]{2,15}$/.test(error.code)?error.code.toLowerCase():null;process.stderr.write(/^remote_workspace_readonly_capture_(?:budget|git_storage_limit|git_storage_guard_unavailable)$/.test(error?.message)?error.message:code?'remote_workspace_readonly_capture_fs_'+code:'remote_workspace_readonly_capture_unsafe');process.exitCode=1});`;
+  return `const __name=value=>value;const EXCLUDED_DEPENDENCY_MARKERS=${JSON.stringify(EXCLUDED_DEPENDENCY_MARKERS)};const inspect=${source};inspect(process.argv[1]).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const code=typeof error?.code==='string'&&/^E[A-Z0-9]{2,15}$/.test(error.code)?error.code.toLowerCase():null;process.stderr.write(/^remote_workspace_readonly_capture_(?:budget|git_storage_limit|git_storage_guard_unavailable)$/.test(error?.message)?error.message:code?'remote_workspace_readonly_capture_fs_'+code:'remote_workspace_readonly_capture_unsafe');process.exitCode=1});`;
 }

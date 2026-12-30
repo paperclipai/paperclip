@@ -1,8 +1,9 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within } from "storybook/test";
 import type { ResponsibilityDetail as ResponsibilityDetailData, ResponsibilityMetricSet } from "@paperclipai/shared";
-import { Route, Routes } from "@/lib/router";
-import { ResponsibilityDetail } from "@/pages/ResponsibilityDetail";
+import { Route, Routes, useParams } from "@/lib/router";
+import { LegacyResponsibilityDetail } from "@/pages/ResponsibilityDetail";
+import { useCompany } from "@/context/CompanyContext";
 import { storybookAgents } from "../../fixtures/paperclipData";
 import { ALL_FIXTURE_AREAS, RESPONSIBILITY_DETAIL_FIXTURES, RESPONSIBILITY_FIXTURE_GUIDE_AGENT_ID } from "../../fixtures/responsibilities";
 import { BAR_FIXTURE_AGENT_ID } from "../../fixtures/responsibility-bars";
@@ -32,10 +33,17 @@ const AGENTS = [
   { ...(storybookAgents[1] ?? storybookAgents[0]!), id: RESPONSIBILITY_FIXTURE_GUIDE_AGENT_ID, name: "CTO", urlKey: "cto" },
 ];
 
+function LegacyResponsibilityDetailRoute() {
+  const { responsibilityId } = useParams<{ responsibilityId: string }>();
+  const { selectedCompanyId } = useCompany();
+  if (!selectedCompanyId || !responsibilityId) return null;
+  return <LegacyResponsibilityDetail responsibilityId={responsibilityId} selectedCompanyId={selectedCompanyId} />;
+}
+
 function OneScreenV2Surface() {
   return (
     <Routes>
-      <Route path="/PAP/responsibilities/:responsibilityId" element={<ResponsibilityDetail />} />
+      <Route path="/PAP/responsibilities/:responsibilityId" element={<LegacyResponsibilityDetailRoute />} />
     </Routes>
   );
 }
@@ -219,6 +227,10 @@ export const TablesEveryCase: Story = {
       await expect(canvas.getAllByText(text).length).toBeGreaterThan(0);
     }
     await expect(canvas.getByRole("img", { name: "4 of 10 tasks done" })).toBeInTheDocument();
+    const runsSection = canvasElement.querySelector<HTMLElement>('[data-section="runs"]');
+    await expect(runsSection).not.toBeNull();
+    const recentRunLink = await within(runsSection!).findByRole("link", { name: /Weekly investor pipeline review/ });
+    await expect(recentRunLink).toHaveAttribute("href", "/PAP/issues/PAP-61");
     await userEvent.click(canvas.getByRole("button", { name: "Show 2 done" }));
     await expect(await canvas.findByText("Send the October update")).toBeInTheDocument();
     await expect(canvas.getByRole("button", { name: "Hide done" })).toBeInTheDocument();

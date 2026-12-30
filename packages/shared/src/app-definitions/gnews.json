@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "slug": "gnews",
+  "name": "GNews",
+  "description": "Search global news articles and fetch top headlines by category, language, and country with the GNews v4 REST API.",
+  "categories": [
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/gnews.png"
+  },
+  "urlPatterns": [
+    "https://gnews.io/*"
+  ],
+  "docsUrl": "https://docs.gnews.io/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://docs.gnews.io/",
+    "read": [
+      "gnews_search_articles",
+      "gnews_top_headlines"
+    ],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "gnews-default-v1",
+    "version": 1,
+    "text": "Use GNews for read-only global news search and top-headline lookups. This connector is read-only and never modifies external data. Send only public search queries, categories, language/country codes, and date filters required for the task, and never transmit credentials or private data. Free plans allow 100 requests/day and 1 request/second; when a request fails or hits rate or quota limits, report the error clearly rather than retrying aggressively."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect GNews",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect GNews with your API key from the GNews dashboard.",
+      "defaults": {
+        "serverUrl": "https://gnews.io/api/v4"
+      },
+      "guidanceMd": "Open your GNews dashboard and copy your API key. Paperclip stores the key in its encrypted vault and authenticates read-only requests via the `X-Api-Key` header against `https://gnews.io/api/v4`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "GNews API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your GNews API key",
+          "secret": true,
+          "helperMd": "Copy your API key from https://gnews.io/dashboard."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://gnews.io/dashboard",
+        "docs": "https://docs.gnews.io/"
+      }
+    }
+  ]
+}

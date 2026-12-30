@@ -10,7 +10,7 @@ import { defaultSlackAppConfiguration } from "@paperclipai/shared";
 export type SlackSetupScenario = "choose" | "create" | "manual" | "install" | "declined" | "approval_denied" | "manager_reauthorize" | "manager_authorization_failed" | "uncertain" | "manifest_pending" | "recovery" | "verify" | "avatar_failed" | "welcome_failed" | "success" | "complete";
 
 /** Production wizard over a local provider fixture. No requests go to Slack. */
-export function SlackSetupFixture({ scenario = "create", managed = false, managedAvailable = true, workspaceCount = 1, optionsDelayMs = 0, optionsError = false }: { scenario?: SlackSetupScenario; managed?: boolean; managedAvailable?: boolean; workspaceCount?: number; optionsDelayMs?: number; optionsError?: boolean }) {
+export function SlackSetupFixture({ scenario = "create", managed = false, managedAvailable = true, workspaceCount = 1, optionsDelayMs = 0, optionsError = false, provisionPending = false }: { scenario?: SlackSetupScenario; managed?: boolean; managedAvailable?: boolean; workspaceCount?: number; optionsDelayMs?: number; optionsError?: boolean; provisionPending?: boolean }) {
   const [ready, setReady] = useState(false);
   const [signalVerification, setSignalVerification] = useState<() => void>(() => () => {});
   useLayoutEffect(() => {
@@ -75,7 +75,13 @@ export function SlackSetupFixture({ scenario = "create", managed = false, manage
         returnUrl.searchParams.set("slackFixtureAuthorized", "1");
         return Response.json({ authorizationUrl: returnUrl.toString(), expiresAt: new Date(Date.now() + 600_000).toISOString() });
       }
-      if (path === "/api/chat-endpoints/slack-story/slack/managed/provision") { installed(); return Response.json({}); }
+      if (path === "/api/chat-endpoints/slack-story/slack/managed/provision") {
+        if (provisionPending) {
+          return new Promise<Response>(() => {});
+        }
+        installed();
+        return Response.json({});
+      }
       if (path === "/api/companies/company-storybook/agents") return Response.json(agents);
       if (path === `/api/agents/${agent.id}`) return Response.json(agent);
       if (path === "/api/companies/company-storybook/chat-endpoints") {
@@ -122,7 +128,7 @@ export function SlackSetupFixture({ scenario = "create", managed = false, manage
     };
     setReady(true);
     return () => { window.fetch = original; };
-  }, [scenario, managed, managedAvailable, workspaceCount, optionsDelayMs, optionsError]);
+  }, [scenario, managed, managedAvailable, workspaceCount, optionsDelayMs, optionsError, provisionPending]);
   return <div className="space-y-6 p-6">
     <aside className="flex flex-wrap items-center gap-3 rounded-lg border border-border p-3 text-sm text-muted-foreground">
       Preview fixture: Slack consent, callbacks, and identity discovery are simulated.

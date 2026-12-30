@@ -1,15 +1,23 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowUpRight, FileCheck2 } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
+import { ArrowUpRight, ChevronRight, FileCheck2 } from "lucide-react";
 import type { ConversationTaskHandoff, IssueSummary } from "@paperclipai/shared";
 import type { SuggestTasksInteraction } from "@/lib/issue-thread-interactions";
-import { issuesApi } from "@/api/issues";
-import { queryKeys } from "@/lib/queryKeys";
+import { issueSummaryBatchQuery } from "@/lib/issue-summary-batch-query";
 import { Link } from "@/lib/router";
+import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import { StatusIcon } from "@/components/StatusIcon";
+import { useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
 import { CoordinatorRelativeTime } from "./CoordinatorRelativeTime";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
-import { taskStatusIconProps } from "@/lib/task-status-presentation";
+import { resolveTaskStatusPresentation, taskStatusIconProps } from "@/lib/task-status-presentation";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
+import {
+  useChatTasksMotionTimings,
+  useChatTasksReducedMotion,
+} from "./chat-tasks-motion";
 
 // Presentation-only memory. It contains no task text or authority, and prevents
 // revisiting a conversation from replaying its task-creation celebration.
@@ -119,33 +127,234 @@ export function CoordinatorTaskMotion({
 }
 
 
-/** A server-confirmed task identity. This is also shared by native create_task
- * handoffs, so both creation paths settle into the same card. */
-export function CoordinatorCreatedTaskLink({ task, createdAt }: {
-  createdAt?: Date | string | null;
-  task: Pick<ConversationTaskHandoff, "issueId" | "identifier" | "title"> & { status?: ConversationTaskHandoff["status"] }
-    & Partial<Pick<IssueSummary, "displayStatus" | "externalConversationState" | "blockerAttention">>;
+const DONE_SPARK_ANGLES = [0, 60, 120, 180, 240, 300] as const;
+
+function AnimatedListStatusIcon({
+  task,
+  status,
+  transitionCue,
+}: {
+  task: Partial<Pick<IssueSummary, "displayStatus" | "externalConversationState" | "blockerAttention">>;
+  status: ConversationTaskHandoff["status"];
+  transitionCue?: { kind: "arrived" | "needs_you" | "working" | "resolved" | "updated"; nonce: number };
 }) {
-  return <Link to={`/issues/${task.identifier ?? task.issueId}`} className="coordinator-created-task">
-    {task.status ? <StatusIcon {...taskStatusIconProps({ ...task, status: task.status })} size="lg" /> : <FileCheck2 className="size-5 shrink-0 text-muted-foreground" aria-label="Task created" />}
-    <span className="min-w-0 flex-1">
-      <span className="block truncate text-sm font-medium">{task.title}</span>
-      <span className="block truncate text-xs text-muted-foreground"><span className="font-mono">{task.identifier ?? task.issueId}</span> · Created</span>
-    </span>
-    {createdAt ? <CoordinatorRelativeTime value={createdAt} className="shrink-0 text-xs text-muted-foreground" /> : null}
-    <ArrowUpRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-  </Link>;
+  const reducedMotion = useChatTasksReducedMotion();
+  const timings = useChatTasksMotionTimings();
+  const presentation = taskStatusIconProps({ ...task, status });
+  const { glyphStatus } = resolveTaskStatusPresentation(presentation);
+
+  const prevGlyphRef = useRef<string>(glyphStatus);
+  const lastCueNonceRef = useRef<number>(0);
+  const burstNonceRef = useRef(0);
+  const [burst, setBurst] = useState<{ kind: "done" | "review" | "blocked"; nonce: number } | null>(null);
+
+  useEffect(() => {
+    const prev = prevGlyphRef.current;
+    prevGlyphRef.current = glyphStatus;
+    const isFreshCue = Boolean(transitionCue && transitionCue.nonce !== lastCueNonceRef.current);
+    if (transitionCue) lastCueNonceRef.current = transitionCue.nonce;
+    if (reducedMotion) return;
+
+    let kind: "done" | "review" | "blocked" | null = null;
+    if (prev !== glyphStatus) {
+      if (glyphStatus === "done") kind = "done";
+      else if (glyphStatus === "in_review") kind = "review";
+      else if (glyphStatus === "blocked") kind = "blocked";
+    } else if (isFreshCue && transitionCue) {
+      // Cross-section FLIP mounts a fresh row instance in the target section,
+      // so trigger the arrival micro-burst / attention ring from the live cue.
+      if (transitionCue.kind === "resolved" && glyphStatus === "done") kind = "done";
+      else if (transitionCue.kind === "needs_you") kind = glyphStatus === "blocked" ? "blocked" : "review";
+    }
+    if (!kind) return;
+
+    burstNonceRef.current += 1;
+    const nonce = burstNonceRef.current;
+    setBurst({ kind, nonce });
+    const clearDelay = timings.burstMs + timings.cleanupBufferMs;
+    const timer = setTimeout(() => {
+      setBurst((current) => (current?.nonce === nonce ? null : current));
+    }, clearDelay);
+    return () => clearTimeout(timer);
+  }, [glyphStatus, transitionCue, reducedMotion, timings.burstMs, timings.cleanupBufferMs]);
+
+  if (reducedMotion) {
+    return <StatusIcon {...presentation} size="md" />;
+  }
+
+  return (
+    <>
+      {burst?.kind === "done" ? (
+        <span key={`done-burst-${burst.nonce}`} className="pointer-events-none absolute inset-0" aria-hidden="true" data-status-burst="done">
+          <span className="chat-tasks-done-ring" />
+          {DONE_SPARK_ANGLES.map((angle) => (
+            <span
+              key={angle}
+              className="chat-tasks-done-spark"
+              style={{ "--spark-angle": `${angle}deg` } as CSSProperties}
+            />
+          ))}
+        </span>
+      ) : null}
+      {burst && (burst.kind === "review" || burst.kind === "blocked") ? (
+        <span
+          key={`attn-burst-${burst.nonce}`}
+          className="chat-tasks-attention-ring"
+          data-tone={burst.kind}
+          data-status-burst={burst.kind}
+          aria-hidden="true"
+        />
+      ) : null}
+      <AnimatePresence mode="popLayout" initial={false}>
+        <motion.span
+          key={burst?.kind === "done" ? `${glyphStatus}-${burst.nonce}` : glyphStatus}
+          initial={{
+            opacity: 0,
+            scale: timings.statusEnterScale,
+            rotate: glyphStatus === "done" ? timings.statusDoneStartRotate : timings.statusEnterRotate,
+          }}
+          animate={
+            glyphStatus === "done"
+              ? {
+                  opacity: 1,
+                  scale: [timings.statusEnterScale, timings.statusDoneOvershootScale, timings.statusDoneSettleScale, 1],
+                  rotate: [timings.statusDoneStartRotate, timings.statusDoneOvershootRotate, 0],
+                }
+              : { opacity: 1, scale: 1, rotate: 0 }
+          }
+          exit={{ opacity: 0, scale: timings.statusExitScale }}
+          transition={
+            glyphStatus === "done"
+              ? {
+                  duration: timings.statusDoneDuration,
+                  ease: timings.easeOutExpo,
+                }
+              : timings.statusSpring
+          }
+          className="inline-flex items-center justify-center"
+        >
+          <StatusIcon {...presentation} size="md" />
+        </motion.span>
+      </AnimatePresence>
+    </>
+  );
+}
+
+/** A server-confirmed task identity as a card row or compact list item. An
+ * accepted suggestion settles into the card variant, and the conversation's
+ * Tasks tab lists the compact borderless variant. */
+export function CoordinatorCreatedTaskLink({ task, createdAt, updatedAt, variant = "card", assigneeAgent, inertGhost = false, transitionCue }: {
+  createdAt?: Date | string | null;
+  updatedAt?: Date | string | null;
+  variant?: "card" | "list";
+  assigneeAgent?: AvatarAgent | null;
+  /** Render a non-interactive visual clone (used while a row is exiting). */
+  inertGhost?: boolean;
+  /** Optional live transition cue from the tasks panel to sync arrival micro-bursts. */
+  transitionCue?: { kind: "arrived" | "needs_you" | "working" | "resolved" | "updated"; nonce: number };
+  task: Pick<ConversationTaskHandoff, "issueId" | "identifier" | "title"> & {
+    status?: ConversationTaskHandoff["status"];
+    groupReason?: string;
+    assigneeAgentId?: string | null;
+    createdAt?: string;
+    updatedAt?: string;
+  } & Partial<Pick<IssueSummary, "displayStatus" | "externalConversationState" | "blockerAttention">>;
+}) {
+  const OpenIcon = useTaskPanelPeek()?.opensOnClick ? ChevronRight : ArrowUpRight;
+  const isList = variant === "list";
+  const listTimestamp = updatedAt ?? task.updatedAt ?? createdAt ?? task.createdAt ?? null;
+  const assigneeLabel = assigneeAgent?.name?.trim() || "Agent";
+  const content = (
+    <>
+      {isList ? (
+        <span className="relative inline-flex h-5 w-4 shrink-0 items-center justify-center" data-status-icon-slot="true">
+          {task.status ? (
+            inertGhost ? (
+              <StatusIcon {...taskStatusIconProps({ ...task, status: task.status })} size="md" />
+            ) : (
+              <AnimatedListStatusIcon task={task} status={task.status} transitionCue={transitionCue} />
+            )
+          ) : (
+            <FileCheck2 className="size-4 shrink-0 text-muted-foreground" aria-label="Task created" />
+          )}
+        </span>
+      ) : (
+        task.status ? <StatusIcon {...taskStatusIconProps({ ...task, status: task.status })} size="lg" /> : <FileCheck2 className="size-5 shrink-0 text-muted-foreground" aria-label="Task created" />
+      )}
+      <span className="min-w-0 flex-1">
+        <span className={cn("block truncate text-sm font-medium", isList && "leading-5", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
+        {isList ? (
+          assigneeAgent ? (
+            <span className="mt-0.5 flex min-w-0 items-center text-xs text-muted-foreground">
+              <span
+                data-slot="task-assignee-indicator"
+                title={`Assigned to ${assigneeLabel}`}
+                className="inline-flex min-w-0 items-center gap-1 text-xs text-muted-foreground"
+              >
+                <AgentAvatar agent={assigneeAgent} size={16} label={`Assigned to ${assigneeLabel}`} />
+                {assigneeAgent.name ? <span className="truncate">{assigneeAgent.name}</span> : null}
+              </span>
+            </span>
+          ) : null
+        ) : (
+          <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <span className="min-w-0 truncate">
+              <span className="font-mono">{task.identifier ?? task.issueId}</span>
+              <> · {task.groupReason ?? "Created"}</>
+            </span>
+            {assigneeAgent ? (
+              <>
+                <span aria-hidden="true" className="shrink-0">·</span>
+                <span
+                  data-slot="task-assignee-indicator"
+                  title={`Assigned to ${assigneeLabel}`}
+                  className="inline-flex min-w-0 shrink-0 items-center gap-1 text-xs text-muted-foreground"
+                >
+                  <AgentAvatar agent={assigneeAgent} size={16} label={`Assigned to ${assigneeLabel}`} />
+                  {assigneeAgent.name ? <span className="max-w-28 truncate">{assigneeAgent.name}</span> : null}
+                </span>
+              </>
+            ) : null}
+          </span>
+        )}
+      </span>
+      {isList ? (
+        listTimestamp ? <CoordinatorRelativeTime value={listTimestamp} compact focusable={false} className="shrink-0 text-xs leading-5 text-muted-foreground tabular-nums" /> : null
+      ) : (
+        <>
+          {createdAt ? <CoordinatorRelativeTime value={createdAt} className="shrink-0 text-xs text-muted-foreground" /> : null}
+          <OpenIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+        </>
+      )}
+    </>
+  );
+
+  if (inertGhost) {
+    return (
+      <div
+        aria-hidden="true"
+        className={cn("coordinator-created-task pointer-events-none select-none", isList && "coordinator-created-task-list")}
+      >
+        {content}
+      </div>
+    );
+  }
+
+  return (
+    <Link
+      to={`/issues/${task.identifier ?? task.issueId}`}
+      className={cn("coordinator-created-task", isList && "coordinator-created-task-list")}
+    >
+      {content}
+    </Link>
+  );
 }
 
 function CreatedTaskLinks({ interaction }: { interaction: SuggestTasksInteraction }) {
   const { userId } = useCoordinatorWorkspaceEnabled();
   const tasks = interaction.result?.createdTasks ?? [];
   const ids = tasks.map(task => task.issueId).sort();
-  const query = useQuery({
-    queryKey: queryKeys.issues.summaryBatch(interaction.companyId, userId, ids),
-    queryFn: ({ signal }) => issuesApi.summaries(interaction.companyId, ids, { signal }),
-    enabled: ids.length > 0,
-    });
+  const query = useQuery(issueSummaryBatchQuery(interaction.companyId, userId, ids));
   if (tasks.length === 0) return <p className="p-4 text-sm text-muted-foreground">No tasks were created.</p>;
   return <div className="divide-y divide-border">
     {tasks.map(task => {

@@ -15,7 +15,7 @@ or workload:
 - Transport: values are decrypted server-side and injected into the agent
   process environment, SSH command env, sandbox driver, or HTTP request
   immediately before the call. Paperclip does not return decrypted values to
-  the board UI.
+  the web app.
 - Audit: each resolution records a non-sensitive event (secret id, version,
   provider id, consumer, outcome) without the value or provider credentials.
 
@@ -98,8 +98,8 @@ value record:
 - `company_secret_versions`: encrypted or provider-backed version metadata for
   the value record.
 
-Board/admin operators manage definitions and coverage. Individual users manage
-their own values. Board/admin coverage views must stay metadata-only: they can
+Organization administrators manage definitions and coverage. Individual users manage
+their own values. Administrative coverage views must stay metadata-only: they can
 show missing, configured, inactive, provider, and vault status, but not
 plaintext values, raw external refs, provider credentials, or provider error
 payloads.
@@ -264,7 +264,7 @@ default provider — no migration is required.
 
 ### Where to configure
 
-Open `Organization Settings → Secrets` in the board UI and switch to the
+Open `Organization Settings → Secrets` in the web app and switch to the
 `Provider vaults` tab. From there you can:
 
 - Create a vault for any supported provider family.
@@ -381,7 +381,7 @@ stores the AWS ARN/path, a fingerprint/version reference, and binding metadata.
 It does not read, copy, store, log, or display the remote plaintext secret
 value during preview or import.
 
-Operator flow in the board UI:
+Operator flow in the web app:
 
 1. Open `Company Settings -> Secrets`.
 2. Confirm at least one AWS provider vault is `ready` or `warning`.
@@ -421,7 +421,7 @@ Required AWS posture:
 Safe scoping comes from deployment posture rather than AWS list filtering:
 dedicated Paperclip runtime roles per environment/account, AWS vaults pointed at
 the intended account and Region, import-enabled roles only where inventory
-exposure is acceptable, and board-only access to the import routes. Tags and
+exposure is acceptable, and user-only access to the import routes. Tags and
 name filters are search aids, not a permission model.
 
 If import preview fails:
@@ -470,7 +470,7 @@ deployment-level default or a per-company vault.
 
 For Paperclip Cloud, provision the server runtime IAM role/workload identity,
 KMS key, deployment prefix, and non-secret `PAPERCLIP_SECRETS_AWS_*` environment
-configuration before enabling AWS-backed secrets in the board UI. For
+configuration before enabling AWS-backed secrets in the web app. For
 self-hosted and local runs, use the AWS SDK default credential chain: instance
 profile, ECS task role, EKS IRSA/OIDC web identity, AWS SSO/shared config via
 `AWS_PROFILE`, or short-lived shell credentials for local development.

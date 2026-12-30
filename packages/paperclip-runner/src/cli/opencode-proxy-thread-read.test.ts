@@ -103,7 +103,7 @@ it("resumes a session whose OpenCode message history exceeds runnerd's frame lim
       expect(((await resumed.response(2)).thread as { id: string }).id).toBe(threadId);
       resumed.send({ id: 3, method: "thread/read", params: { threadId, includeTurns: true } });
       const read = await resumed.response(3);
-      expect(read.thread).toMatchObject({ id: threadId, turns: [] });
+      expect(read.thread).toMatchObject({ id: threadId, status: { type: "idle" }, turns: [] });
       expect(Math.max(...resumed.lineBytes)).toBeLessThan(RUNNERD_MAX_FRAME_BYTES);
     } finally {
       await resumed.stop();

@@ -1,11 +1,89 @@
-import { and, eq, inArray, notInArray } from "drizzle-orm";
-import { approvals, issueApprovals, issueComments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
-import { activeIssueInteractionCondition } from "../issue-question-context.js";
+import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
+import { approvals, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { activeIssueInteractionCondition, governedActionPayloadSql, ordinaryQuestionCondition } from "../issue-question-context.js";
 import { isConversation } from "../agent-conversations.js";
+import { columnPlaceholder, preparedStatement } from "../prepared-statements.js";
+import { readNativeBoardResponseWaitOrigin } from "./native-board-response-wait.js";
 import type { NativeGovernanceGate } from "./status-arbiter.js";
 
 /** Cards that hold a task for access but leave the turn's written reply as its answer. */
 const CONNECTION_CARD_KINDS = ["connection_intent"] as const;
+
+const pendingNativeInteractionCreatedByRunStatement = preparedStatement((db: Db) =>
+  db
+    .select({ id: issueThreadInteractions.id })
+    .from(issueThreadInteractions)
+    .where(
+      and(
+        eq(issueThreadInteractions.companyId, columnPlaceholder("companyId", issueThreadInteractions.companyId)),
+        eq(issueThreadInteractions.issueId, columnPlaceholder("issueId", issueThreadInteractions.issueId)),
+        eq(issueThreadInteractions.status, "pending"),
+        eq(issueThreadInteractions.sourceRunId, columnPlaceholder("runId", issueThreadInteractions.sourceRunId)),
+        // A connection card asks for access alongside the reply; it never replaces it.
+        notInArray(issueThreadInteractions.kind, [...CONNECTION_CARD_KINDS]),
+        // sourceRunId = runId already satisfies the conversation prior-turn check,
+        // and kind <> 'connection_intent' makes the responsibleUser check a no-op.
+        activeIssueInteractionCondition({ runId: null, conversationMode: false }),
+      ),
+    )
+    .limit(1)
+    .prepare("pending_native_interaction_created_by_run"),
+);
+
+const pendingNativeInteractionAnyStatement = preparedStatement((db: Db) => {
+  const runIdParam = columnPlaceholder("runId", issueThreadInteractions.sourceRunId);
+  const responsibleUser = sql`(select ${heartbeatRuns.responsibleUserId} from ${heartbeatRuns}
+    where ${heartbeatRuns.id} = ${columnPlaceholder("runId", heartbeatRuns.id)}
+      and ${heartbeatRuns.companyId} = ${issueThreadInteractions.companyId})`;
+  return db
+    .select({ id: issueThreadInteractions.id })
+    .from(issueThreadInteractions)
+    .where(
+      and(
+        eq(issueThreadInteractions.companyId, columnPlaceholder("companyId", issueThreadInteractions.companyId)),
+        eq(issueThreadInteractions.issueId, columnPlaceholder("issueId", issueThreadInteractions.issueId)),
+        eq(issueThreadInteractions.status, "pending"),
+        activeIssueInteractionCondition({ responsibleUser, conversationMode: false }),
+        // Preserve Agent Chat's prior-turn exception lazily so issues with zero
+        // pending interactions never query the issues table.
+        sql`(
+          ${issueThreadInteractions.sourceRunId} is not distinct from ${runIdParam}
+          or not (
+            ${ordinaryQuestionCondition()}
+            or (${issueThreadInteractions.kind} in ('request_confirmation', 'request_checkbox_confirmation')
+              and ${issueThreadInteractions.effectiveResolverPolicy} = 'anyone'
+              and not (${governedActionPayloadSql()}))
+          )
+          or not exists (
+            select 1 from ${issues}
+            where ${issues.id} = ${issueThreadInteractions.issueId}
+              and ${issues.companyId} = ${issueThreadInteractions.companyId}
+              and ${issues.conversationAgentId} is not null
+              and nullif(${issues.conversationUserId}, '') is not null
+          )
+        )`,
+      ),
+    )
+    .limit(1)
+    .prepare("pending_native_interaction_any");
+});
+
+const pendingNativeGovernanceApprovalStatement = preparedStatement((db: Db) =>
+  db
+    .select({ id: approvals.id })
+    .from(issueApprovals)
+    .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
+    .where(
+      and(
+        eq(issueApprovals.companyId, columnPlaceholder("companyId", issueApprovals.companyId)),
+        eq(issueApprovals.issueId, columnPlaceholder("issueId", issueApprovals.issueId)),
+        eq(approvals.companyId, columnPlaceholder("companyId", approvals.companyId)),
+        inArray(approvals.status, ["pending", "revision_requested"]),
+      ),
+    )
+    .limit(1)
+    .prepare("pending_native_governance_approval"),
+);
 
 function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null ? value as Record<string, unknown> : {};
@@ -40,8 +118,23 @@ async function pendingNativeInteraction(input: {
    */
   createdByRun?: boolean;
 }): Promise<{ id: string } | null> {
-  const [issue] = await input.db.select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId })
-    .from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)));
+  if (!input.ignoredInteractionIds?.length) {
+    const stmt = input.createdByRun
+      ? pendingNativeInteractionCreatedByRunStatement(input.db)
+      : pendingNativeInteractionAnyStatement(input.db);
+    return stmt
+      .execute({ companyId: input.companyId, issueId: input.issueId, runId: input.runId })
+      .then((rows) => rows[0] ?? null);
+  }
+  const conversationMode = input.createdByRun
+    ? false
+    : isConversation(
+        await input.db
+          .select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId })
+          .from(issues)
+          .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)))
+          .then((rows) => rows[0]),
+      );
   return input.db
     .select({ id: issueThreadInteractions.id })
     .from(issueThreadInteractions)
@@ -50,13 +143,16 @@ async function pendingNativeInteraction(input: {
         eq(issueThreadInteractions.companyId, input.companyId),
         eq(issueThreadInteractions.issueId, input.issueId),
         eq(issueThreadInteractions.status, "pending"),
-        ...(input.ignoredInteractionIds?.length ? [notInArray(issueThreadInteractions.id, input.ignoredInteractionIds)] : []),
+        notInArray(issueThreadInteractions.id, input.ignoredInteractionIds),
         ...(input.createdByRun ? [
           eq(issueThreadInteractions.sourceRunId, input.runId),
           // A connection card asks for access alongside the reply; it never replaces it.
           notInArray(issueThreadInteractions.kind, [...CONNECTION_CARD_KINDS]),
         ] : []),
-        activeIssueInteractionCondition({ runId: input.runId, conversationMode: isConversation(issue) }),
+        activeIssueInteractionCondition({
+          runId: input.createdByRun ? null : input.runId,
+          conversationMode,
+        }),
       ),
     )
     .limit(1)
@@ -78,19 +174,8 @@ export async function pendingNativeGovernance(input: {
   }
   const [pendingInteraction, pendingApproval] = await Promise.all([
     pendingNativeInteraction(input),
-    input.db
-      .select({ id: approvals.id })
-      .from(issueApprovals)
-      .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
-      .where(
-        and(
-          eq(issueApprovals.companyId, input.companyId),
-          eq(issueApprovals.issueId, input.issueId),
-          eq(approvals.companyId, input.companyId),
-          inArray(approvals.status, ["pending", "revision_requested"]),
-        ),
-      )
-      .limit(1)
+    pendingNativeGovernanceApprovalStatement(input.db)
+      .execute({ companyId: input.companyId, issueId: input.issueId })
       .then((rows) => rows[0] ?? null),
   ]);
   if (pendingInteraction)
@@ -136,4 +221,41 @@ export async function conversationTurnPresentsAnswer(input: {
   // A turn left waiting on an approval, an execution stage or a blocker still
   // answered the person. Only its own question card presents it instead.
   return input.finalizationPhase === "committed" && await conversationTurnAnswered(input);
+}
+
+/**
+ * The one rule for whether a committed Board comment response-wait turn on an
+ * ordinary task presents its written answer. A run woken by a user comment
+ * that yields `response_wake` still answered the person unless this run itself
+ * created a pending question or confirmation card to present the turn.
+ */
+export async function boardResponseWaitPresentsAnswer(input: {
+  db: Db;
+  companyId: string;
+  issueId: string;
+  runId: string;
+  agentId: string;
+  finalizationPhase: unknown;
+  finalizationReasonCode: unknown;
+}): Promise<boolean> {
+  if (input.finalizationPhase !== "committed") return false;
+  if (
+    input.finalizationReasonCode !== "board_response_waiting" &&
+    input.finalizationReasonCode !== "board_response_wait_superseded" &&
+    input.finalizationReasonCode !== "governed_response_waiting"
+  ) {
+    return false;
+  }
+  if (!(await conversationTurnAnswered(input))) return false;
+  if (input.finalizationReasonCode === "governed_response_waiting") {
+    return Boolean(
+      await readNativeBoardResponseWaitOrigin(input.db, {
+        companyId: input.companyId,
+        issueId: input.issueId,
+        runId: input.runId,
+        agentId: input.agentId,
+      }),
+    );
+  }
+  return true;
 }

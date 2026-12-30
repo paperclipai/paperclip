@@ -68,3 +68,13 @@ it("rejects unknown or agent-only policies and submitted text in independent acc
   expect(verifyChatCatalogHumanQuestionAnswer({ ...raw, interactions: raw.interactions.map(row => ({ ...row,
     result: { ...row.result, answers: [{ ...row.result.answers[0]!, otherText: "Do not submit a note" }] } })) })).toBeUndefined();
 });
+
+it("accepts a typed address that the message box saved as a link to itself, and nothing else", () => {
+  const url = "http://127.0.0.1:3100/COM/issues/COM-1?tab=activity", input = { implementation: { scenarioId: "navigation-preferences.broken-link" },
+    runIds: [], boundary: { humanCommentIds: [], runIds: [] }, renderedQuery: `Open the task from this old link: ${url}` };
+  const sent = (body: string) => chatCatalogHumanHistoryMatches({ ...input, human: [{ id: "query", body }] });
+  expect(sent(input.renderedQuery)).toBe(true);
+  expect(sent(`Open the task from this old link: [${url}](${url})`)).toBe(true);
+  expect(sent(`Open the task from this old link: [${url}](http://127.0.0.1:3100/COM/issues/COM-2)`)).toBe(false);
+  expect(sent(`Open the task from this old link: [the task](${url})`)).toBe(false);
+});

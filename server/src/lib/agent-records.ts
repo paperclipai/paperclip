@@ -1,6 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, eq, gte, inArray, lt, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray, ne, sql } from "drizzle-orm";
 import { agents, costEvents, type Db } from "@paperclipai/db";
+import {
+  ensureCostSpendReadCacheHooks,
+  readCachedMonthlySpendByAgentIds,
+} from "../services/cost-spend-read-cache.js";
 import { canonicalJson } from "@paperclipai/shared/portability-hash";
 import {
   agentAppearanceSchema, resolveAgentAppearance, agentAvatarUrl,
@@ -10,7 +14,11 @@ import {
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { REDACTED_EVENT_VALUE, sanitizeRecord } from "../redaction.js";
 import { normalizeAgentPermissions } from "./agent-permissions.js";
-import { readAgentReportingChain } from "./agent-reporting-chain.js";
+import {
+  agentReportingChainJsonbSubquery,
+  readAgentReportingChain,
+  type AgentReportingChainRow,
+} from "./agent-reporting-chain.js";
 import { builtInAgentMarkersEqual, readBuiltInAgentMarker } from "./built-in-agent-metadata.js";
 
 export function hashToken(token: string) {
@@ -83,11 +91,20 @@ export interface UpdateAgentOptions {
   allowBuiltInAgentMetadata?: boolean;
   allowPendingApprovalConfigUpdate?: boolean;
   claudeLogin?: ClaudeLoginContext;
+  beforeUpdate?: (
+    tx: Db,
+    lockedExisting: AgentConfigurationRecord,
+    patch: AgentConfigurationPatch,
+  ) => Promise<void>;
+  afterUpdate?: (
+    tx: Db,
+    updated: Pick<AgentConfigurationRecord, "id" | "companyId" | "visibility" | "privacyOwnerUserId">,
+  ) => Promise<void>;
 }
 
 export type CreateAgentData = Omit<typeof agents.$inferInsert, "companyId" | "lifecycleState" | "lifecycleRequiredPluginIds" | "lifecycleHolds" | "lifecycleVersion" | "lifecycleError" | "lifecycleOperation"> & { runner?: AgentRunnerChoice };
 export type AgentConfigurationRecord = typeof agents.$inferSelect;
-export const AGENT_CONFIGURATION_FIELDS = [...CONFIG_REVISION_FIELDS, "permissions"] as const;
+export const AGENT_CONFIGURATION_FIELDS = [...CONFIG_REVISION_FIELDS, "permissions", "visibility", "privacyOwnerUserId"] as const;
 export type AgentConfigurationPatch = Partial<Pick<typeof agents.$inferInsert, typeof AGENT_CONFIGURATION_FIELDS[number]>>;
 export type AgentHireRecord = Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "permissions" | "metadata" | "status">;
 
@@ -104,6 +121,7 @@ export interface CreateAgentOptions {
   aiConnectionInstall?: { connectionId: string; memberConnectionIds?: string[]; createdByUserId: string | null };
   allowBuiltInAgentMetadata?: boolean;
   claudeLogin?: ClaudeLoginContext;
+  afterCreate?: (tx: Db, created: AgentHireRecord) => Promise<void>;
 }
 
 type AgentEligibilityRow = Pick<typeof agents.$inferSelect, "id" | "companyId" | "name" | "status" | "reportsTo">;
@@ -336,6 +354,7 @@ export function deduplicateAgentName(
 }
 
 export function agentRecordQueries(db: Db) {
+  ensureCostSpendReadCacheHooks(db);
   function currentUtcMonthWindow(now = new Date()) {
     const year = now.getUTCFullYear();
     const month = now.getUTCMonth();
@@ -396,6 +415,23 @@ export function agentRecordQueries(db: Db) {
     return db.select().from(agents).where(eq(agents.companyId, companyId));
   }
 
+  async function listCompanyOrgAgentRows(companyId: string) {
+    return db
+      .select({
+        id: agents.id,
+        companyId: agents.companyId,
+        name: agents.name,
+        role: agents.role,
+        status: agents.status,
+        reportsTo: agents.reportsTo,
+        visibility: agents.visibility,
+        privacyOwnerUserId: agents.privacyOwnerUserId,
+        ownerTeamId: agents.ownerTeamId,
+      })
+      .from(agents)
+      .where(and(eq(agents.companyId, companyId), ne(agents.status, "terminated")));
+  }
+
   async function listCompanyAgentEligibilityRows(companyId: string): Promise<AgentEligibilityRow[]> {
     return db.select({ id: agents.id, companyId: agents.companyId, name: agents.name,
       status: agents.status, reportsTo: agents.reportsTo }).from(agents).where(eq(agents.companyId, companyId));
@@ -403,23 +439,7 @@ export function agentRecordQueries(db: Db) {
 
   async function getMonthlySpendByAgentIds(companyId: string, agentIds: string[]) {
     if (agentIds.length === 0) return new Map<string, number>();
-    const { start, end } = currentUtcMonthWindow();
-    const rows = await db
-      .select({
-        agentId: costEvents.agentId,
-        spentMonthlyCents: sql<number>`coalesce(sum(${costEvents.costCents}), 0)::double precision`,
-      })
-      .from(costEvents)
-      .where(
-        and(
-          eq(costEvents.companyId, companyId),
-          inArray(costEvents.agentId, agentIds),
-          gte(costEvents.occurredAt, start),
-          lt(costEvents.occurredAt, end),
-        ),
-      )
-      .groupBy(costEvents.agentId);
-    return new Map(rows.map((row) => [row.agentId, Number(row.spentMonthlyCents ?? 0)]));
+    return readCachedMonthlySpendByAgentIds(db, companyId, agentIds, currentUtcMonthWindow());
   }
 
   async function hydrateAgentSpend<T extends { id: string; companyId: string; spentMonthlyCents: number }>(rows: T[]) {
@@ -433,18 +453,206 @@ export function agentRecordQueries(db: Db) {
     }));
   }
 
-  async function getById(id: string) {
-    const row = await db
-      .select()
+  const {
+    adapterConfig: _restrictedAdapterConfig,
+    runtimeConfig: _restrictedRuntimeConfig,
+    lifecycleOperation: _restrictedLifecycleOperation,
+    lifecycleRequiredPluginIds: _restrictedLifecycleRequiredPluginIds,
+    harnessVerifiedDigest: _restrictedHarnessVerifiedDigest,
+    harnessVerifiedAt: _restrictedHarnessVerifiedAt,
+    ...restrictedAgentColumns
+  } = getTableColumns(agents);
+
+  async function getByIdInternal(id: string, options?: { restricted?: boolean }) {
+    const { start, end } = currentUtcMonthWindow();
+    const startIso = start.toISOString();
+    const endIso = end.toISOString();
+    const outerCompanyId = sql`${agents}.${sql.identifier(agents.companyId.name)}`;
+    const outerReportsTo = sql`${agents}.${sql.identifier(agents.reportsTo.name)}`;
+    const outerId = sql`${agents}.${sql.identifier(agents.id.name)}`;
+    const agentSelection = options?.restricted
+      ? {
+          ...restrictedAgentColumns,
+          adapterConfig: sql<Record<string, unknown>>`'{}'::jsonb`,
+          runtimeConfig: sql<Record<string, unknown>>`'{}'::jsonb`,
+          lifecycleOperation: sql<null>`null`,
+          lifecycleRequiredPluginIds: sql<string[]>`'[]'::jsonb`,
+          harnessVerifiedDigest: sql<null>`null`,
+          harnessVerifiedAt: sql<null>`null`,
+        }
+      : agents;
+    const result = await db
+      .select({
+        agent: agentSelection,
+        reportingChain: agentReportingChainJsonbSubquery(outerCompanyId, outerReportsTo).as("reporting_chain"),
+        spentMonthlyCents: sql<number>`(
+          select coalesce(sum(ce.cost_cents), 0)::double precision
+          from (values (1)) as _spend
+          left join ${costEvents} ce
+            on ce.company_id = ${outerCompanyId}
+           and ce.agent_id = ${outerId}
+           and ce.occurred_at >= ${startIso}::timestamptz
+           and ce.occurred_at < ${endIso}::timestamptz
+        )`.as("spent_monthly_cents"),
+      })
       .from(agents)
       .where(eq(agents.id, id))
       .then((rows) => rows[0] ?? null);
+    if (!result) return null;
+    if (!("agent" in result) || !result.agent) {
+      // Fallback for unit-test DB stubs that return flat agent rows from sequential select() calls.
+      const flatRow = result as unknown as typeof agents.$inferSelect;
+      const [chainRows, hydrated] = await Promise.all([
+        readAgentReportingChain(db, flatRow),
+        hydrateAgentSpend([flatRow]).then((rows) => rows[0]!),
+      ]);
+      const normalized = normalizeAgentRow(hydrated, chainRows);
+      return options?.restricted ? { ...normalized, adapterConfig: {}, runtimeConfig: {} } : normalized;
+    }
+    const chainRows =
+      typeof result.reportingChain === "string"
+        ? (JSON.parse(result.reportingChain) as AgentReportingChainRow[])
+        : (result.reportingChain ?? []);
+    return normalizeAgentRow(
+      {
+        ...(result.agent as typeof agents.$inferSelect),
+        spentMonthlyCents: Number(result.spentMonthlyCents ?? 0),
+      },
+      chainRows,
+    );
+  }
+
+  function getById(id: string) {
+    return getByIdInternal(id);
+  }
+
+  function getRestrictedById(id: string) {
+    return getByIdInternal(id, { restricted: true });
+  }
+
+  function selectAgentProjectionById<T>(
+    columns: Parameters<typeof db.select>[0],
+    id: string,
+  ): Promise<T | null> {
+    return db
+      .select(columns)
+      .from(agents)
+      .where(eq(agents.id, id))
+      .limit(1)
+      .then((rows) => (rows[0] as T | undefined) ?? null);
+  }
+
+  function getScopeById(
+    id: string,
+  ): Promise<{
+    id: string;
+    companyId: string;
+    visibility: string;
+    privacyOwnerUserId: string | null;
+    ownerTeamId: string | null;
+  } | null> {
+    return selectAgentProjectionById<{
+      id: string;
+      companyId: string;
+      visibility: string;
+      privacyOwnerUserId: string | null;
+      ownerTeamId: string | null;
+    }>(
+      {
+        id: agents.id,
+        companyId: agents.companyId,
+        visibility: agents.visibility,
+        privacyOwnerUserId: agents.privacyOwnerUserId,
+        ownerTeamId: agents.ownerTeamId,
+      },
+      id,
+    );
+  }
+
+  function getRuntimeScopeById(
+    id: string,
+  ): Promise<{
+    id: string;
+    companyId: string;
+    adapterType: string;
+    visibility: string;
+    privacyOwnerUserId: string | null;
+    ownerTeamId: string | null;
+  } | null> {
+    return selectAgentProjectionById<{
+      id: string;
+      companyId: string;
+      adapterType: string;
+      visibility: string;
+      privacyOwnerUserId: string | null;
+      ownerTeamId: string | null;
+    }>(
+      {
+        id: agents.id,
+        companyId: agents.companyId,
+        adapterType: agents.adapterType,
+        visibility: agents.visibility,
+        privacyOwnerUserId: agents.privacyOwnerUserId,
+        ownerTeamId: agents.ownerTeamId,
+      },
+      id,
+    );
+  }
+
+  function getSkillConfigById(
+    id: string,
+  ): Promise<{
+    id: string;
+    companyId: string;
+    adapterType: string;
+    adapterConfig: Record<string, unknown>;
+    visibility: string;
+    privacyOwnerUserId: string | null;
+    ownerTeamId: string | null;
+  } | null> {
+    return selectAgentProjectionById<{
+      id: string;
+      companyId: string;
+      adapterType: string;
+      adapterConfig: Record<string, unknown>;
+      visibility: string;
+      privacyOwnerUserId: string | null;
+      ownerTeamId: string | null;
+    }>(
+      {
+        id: agents.id,
+        companyId: agents.companyId,
+        adapterType: agents.adapterType,
+        adapterConfig: agents.adapterConfig,
+        visibility: agents.visibility,
+        privacyOwnerUserId: agents.privacyOwnerUserId,
+        ownerTeamId: agents.ownerTeamId,
+      },
+      id,
+    );
+  }
+
+  async function getIdentityById(id: string) {
+    const row = await db
+      .select({
+        id: agents.id,
+        name: agents.name,
+        appearance: agents.appearance,
+        adapterType: agents.adapterType,
+      })
+      .from(agents)
+      .where(eq(agents.id, id))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
     if (!row) return null;
-    const [chainRows, hydrated] = await Promise.all([
-      readAgentReportingChain(db, row),
-      hydrateAgentSpend([row]).then((rows) => rows[0]!),
-    ]);
-    return normalizeAgentRow(hydrated, chainRows);
+    const appearance = resolveAgentAppearance(row.appearance, row.id);
+    return {
+      id: row.id,
+      name: row.name,
+      appearance,
+      avatarUrl: agentAvatarUrl(appearance),
+      adapterType: row.adapterType,
+    };
   }
 
   async function ensureManager(companyId: string, managerId: string) {
@@ -508,6 +716,6 @@ export function agentRecordQueries(db: Db) {
     });
   }
 
-  return { normalizeAgentRows, normalizeAgentRow, listCompanyAgentRows, listCompanyAgentEligibilityRows, hydrateAgentSpend,
-    getById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
+  return { normalizeAgentRows, normalizeAgentRow, listCompanyAgentRows, listCompanyOrgAgentRows, listCompanyAgentEligibilityRows, hydrateAgentSpend,
+    getById, getRestrictedById, getScopeById, getRuntimeScopeById, getSkillConfigById, getIdentityById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
 }

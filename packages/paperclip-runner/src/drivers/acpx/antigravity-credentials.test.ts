@@ -133,3 +133,38 @@ it("does not borrow an ambient Gemini key", () => {
   vi.stubEnv("GEMINI_API_KEY", "ambient-key");
   expect(createSanitizedAcpxSpawnInput(undefined, "antigravity").env.GEMINI_API_KEY).toBeUndefined();
 });
+
+it("refreshes the fenced native home on re-attach after OAuth rotation or switching to an API key", async () => {
+  const root = await home();
+  const acpDir = join(root, "antigravity-acp");
+  const cliToken = join(root, "antigravity-cli", "antigravity-oauth-token");
+
+  // Initial warm owner with OAuth token v1.
+  const first = await stageManagedAntigravityCredential({
+    agentHomeDirectory: root,
+    environment: { [ANTIGRAVITY_AUTH_ENV]: credential },
+  });
+  expect(await readFile(cliToken, "utf8")).toContain("fixture-refresh");
+  await first.close();
+  expect(await readFile(join(acpDir, "auth-refresh.json"), "utf8")).toBe(credential);
+  await expect(stat(cliToken)).rejects.toMatchObject({ code: "ENOENT" });
+
+  // Re-attach after credential rotation with OAuth token v2 refreshes the native home and clears stale refresh handoff.
+  const rotatedCredential = credential.replace("fixture-refresh", "rotated-refresh-v2");
+  const second = await stageManagedAntigravityCredential({
+    agentHomeDirectory: root,
+    environment: { [ANTIGRAVITY_AUTH_ENV]: rotatedCredential },
+  });
+  expect(await readFile(cliToken, "utf8")).toContain("rotated-refresh-v2");
+  await expect(stat(join(acpDir, "auth-refresh.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  await second.close();
+
+  // Re-attach after switching from OAuth to a Gemini API key removes all OAuth token files from the native home.
+  const third = await stageManagedAntigravityCredential({
+    agentHomeDirectory: root,
+    environment: { GEMINI_API_KEY: "rotated-gemini-key" },
+  });
+  await expect(stat(cliToken)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(stat(join(acpDir, "auth-refresh.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  await third.close();
+});

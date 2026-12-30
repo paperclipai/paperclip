@@ -47,3 +47,30 @@ it("renders prefetched batches from cache on the first render", async () => {
     expect(fetch.mock.calls.slice(0, 2).map(([batch]) => batch.length)).toEqual([100, 30]);
   } finally { await act(async () => root.unmount()); client.clear(); }
 });
+
+it("reuses cached batches across remounts within staleTime without refetching, and still refreshes on invalidation", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 0 } } });
+  const root = createRoot(document.createElement("div"));
+  const fetch = vi.fn(async (ids: string[]) => ids.map(id => ({ id })));
+  const ids = ["run-1", "run-2"];
+  let current: ReturnType<typeof useIssueIdBatches<{ id: string }>>;
+  function Probe({ active }: { active: boolean }) {
+    current = useIssueIdBatches(["issues", "runs", "chat-a", "comment-window"], ids, fetch, active, { staleTime: 30_000 });
+    return null;
+  }
+  try {
+    await act(async () => root.render(<QueryClientProvider client={client}><Probe active /></QueryClientProvider>));
+    await vi.waitFor(() => expect(current!.data).toHaveLength(2));
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    // Switch away (unmount) and switch back within staleTime -> 0 refetches.
+    await act(async () => root.render(<QueryClientProvider client={client}><div /></QueryClientProvider>));
+    await act(async () => root.render(<QueryClientProvider client={client}><Probe active /></QueryClientProvider>));
+    expect(current!.data).toHaveLength(2);
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    // Live-event invalidation on the runs prefix still triggers a refresh.
+    await act(async () => { await client.invalidateQueries({ queryKey: ["issues", "runs", "chat-a"] }); });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  } finally { await act(async () => root.unmount()); client.clear(); }
+});

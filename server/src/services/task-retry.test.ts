@@ -11,7 +11,7 @@ import { RUNNER_API_CALL_HEADER } from "./native-runtime/runner-api-client.js";
 import { requestTaskRetry } from "./task-retry.js";
 import { HttpError } from "../errors.js";
 import { NativeChatReviewPresentationContentionError } from "./native-runtime/native-chat-review-presentation.js";
-import { readFreshWorkspaceReadiness } from "./fresh-workspace-continuation.js";
+import { readFreshWorkspaceReadiness, recordVerifiedRetryWorkspace } from "./fresh-workspace-continuation.js";
 import { settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
 import { createSystemRecovery, failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "./system-recovery-state.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -401,22 +401,108 @@ describe("durable task Retry admission", () => {
       expect(result.outcome).not.toBe("scheduled");
       expect(await successorsOf(f.parent.id)).toHaveLength(0);
     });
+  it.each([
+    { errorCode: "workspace_storage_incomplete", selectedAt: "preparation" as const, retryReason: "transient_failure" },
+    { errorCode: "workspace_storage_pending", selectedAt: "admission" as const, retryReason: "transient_failure" },
+    { errorCode: "workspace_runtime_updating", selectedAt: "preparation" as const, retryReason: "runtime_update_wait" },
+  ])("revalidates automatic retry when a fresh-workspace Retry fails before provider work with $errorCode ($selectedAt)", async ({ errorCode, selectedAt, retryReason }) => {
+    const f = await seedFreshAttemptStoppedByShutdown(selectedAt);
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      errorCode,
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        workspaceProviderFailure: {
+          kind: "provider",
+          reason: errorCode === "workspace_storage_pending" ? "storage_pending"
+            : errorCode === "workspace_runtime_updating" ? "runtime_updating" : "remote_incomplete",
+          retryable: true,
+        },
+      },
+    }).where(eq(heartbeatRuns.id, f.parent.id));
+    await db.update(issues).set({ status: "in_progress", executionRunId: f.parent.id }).where(eq(issues.id, f.input.issueId));
+    const scheduled = await heartbeatService(db).scheduleBoundedRetry(f.parent.id, { now: new Date(), retryReason });
+    expect(scheduled).toMatchObject({ outcome: "scheduled" });
+    const successors = await successorsOf(f.parent.id);
+    expect(successors).toHaveLength(1);
+    const successor = successors[0]!;
+    expect(successor.contextSnapshot?.explicitUserContinuation).toEqual({
+      previousRunId: f.parent.id, commentId: null, taskRetryRequestId: f.retryRequestId,
+    });
+    expect((await db.select().from(issues).where(eq(issues.id, f.input.issueId)))[0]!.executionRunId).toBe(successor.id);
+    await expect(dispatchRun(f.input, successor)).resolves.toMatchObject({ interruptedRunId: f.parent.id });
+    expect(await readFreshWorkspaceReadiness(db, successor)).toEqual(f.readiness);
+
+    const finishedAt = new Date(Date.now() - 5_000);
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      errorCode,
+      startedAt: finishedAt,
+      finishedAt,
+      runtimeMode: "legacy",
+      executionStage: "preparing",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    }).where(eq(heartbeatRuns.id, successor.id));
+    const second = await heartbeatService(db).scheduleBoundedRetry(successor.id, { now: new Date(), retryReason });
+    expect(second).toMatchObject({ outcome: "scheduled" });
+    const next = await successorsOf(successor.id);
+    expect(next).toHaveLength(1);
+    await expect(dispatchRun(f.input, next[0]!)).resolves.toMatchObject({ interruptedRunId: successor.id });
+    expect(await readFreshWorkspaceReadiness(db, next[0]!)).toEqual(f.readiness);
+  });
+  it("refuses automatic retry for workspace_storage_incomplete once provider work started", async () => {
+    const f = await seedFreshAttemptStoppedByShutdown("preparation");
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      errorCode: "workspace_storage_incomplete",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: true } },
+    }).where(eq(heartbeatRuns.id, f.parent.id));
+    await db.update(issues).set({ status: "in_progress", executionRunId: f.parent.id }).where(eq(issues.id, f.input.issueId));
+    const result = await heartbeatService(db).scheduleBoundedRetry(f.parent.id, { now: new Date() });
+    expect(result.outcome).not.toBe("scheduled");
+    expect(await successorsOf(f.parent.id)).toHaveLength(0);
+  });
+  it.each(["preparation", "admission"] as const)(
+    "restores taskRetry strategy and clears admitted fresh readiness when verification confirms reuse (%s)",
+    async selectedAt => {
+      const f = await seedFreshAttemptStoppedByShutdown(selectedAt);
+      const workspaceId = randomUUID();
+      const inMemoryContext = structuredClone(f.parent.contextSnapshot) as Record<string, unknown>;
+      await recordVerifiedRetryWorkspace(db, { companyId: f.input.companyId, id: f.parent.id }, f.input.issueId, {
+        mode: "reuse_issue_workspace", retryIntentId: f.retryRequestId, sourceRunId: f.source.id, workspaceId, cwd: null,
+      }, inMemoryContext);
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.retryRequestId));
+      expect((wake.payload?.taskRetry as Record<string, unknown>).strategy).toBe("continue");
+      const [updatedParent] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.parent.id));
+      expect((updatedParent.contextSnapshot?.explicitUserContinuation as Record<string, unknown>)?.readiness).toBeUndefined();
+      expect((inMemoryContext.explicitUserContinuation as Record<string, unknown>)?.readiness).toBeUndefined();
+      await db.update(heartbeatRuns).set({
+        status: "failed",
+        errorCode: "remote_workspace_restore_failed",
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      }).where(eq(heartbeatRuns.id, f.parent.id));
+      await db.update(issues).set({ status: "in_progress", executionRunId: f.parent.id }).where(eq(issues.id, f.input.issueId));
+      const scheduled = await heartbeatService(db).scheduleBoundedRetry(f.parent.id, { now: new Date() });
+      expect(scheduled).toMatchObject({ outcome: "scheduled" });
+    },
+  );
   // Staging: the Retry replaced a native session that had
   // left session state behind. The sweep treated that state as the task's live
   // path and never offered the stopped Retry run its continuation.
-  it.each(["unfinished_goal", "superseded_native_finalization"] as const)(
+  it.each(["unfinished_goal", "superseded_native_finalization", "superseded_fresh_continuation_finalization"] as const)(
     "continues a shutdown-stopped Retry whose replaced session left state behind: %s", async state => {
       const f = await seedRefusedShutdownContinuation();
       if (state === "unfinished_goal") await db.insert(agentTaskSessions).values({ companyId: f.input.companyId,
         agentId: f.parent.agentId, adapterType: "paperclip_runner", taskKey: f.input.issueId, goalStatus: "active" });
       else {
+        const isFresh = state === "superseded_fresh_continuation_finalization";
         const [native] = await db.insert(heartbeatRuns).values({ companyId: f.input.companyId, agentId: f.parent.agentId,
           status: "failed", runtimeMode: "native", errorCode: "native_continuation_requires_reconciliation", nativeIssueId: f.input.issueId,
-          nativePhase: "retryable_failure", createdAt: new Date(f.parent.createdAt.getTime() - 5000),
+          nativePhase: isFresh ? "observed" : "retryable_failure", createdAt: new Date(f.parent.createdAt.getTime() - 5000),
           finishedAt: new Date(f.parent.createdAt.getTime() - 4000), contextSnapshot: { issueId: f.input.issueId } }).returning();
         await db.insert(nativeRunFinalizations).values({ runId: native.id, companyId: f.input.companyId, issueId: f.input.issueId,
-          phase: "retryable_failure", attempt: 2, recoveryState: "resuming_session",
-          failureDetail: { replacementDenied: "explicit_user_continuation" } });
+          phase: isFresh ? "observed" : "retryable_failure", attempt: 2, recoveryState: "resuming_session",
+          failureDetail: { replacementDenied: isFresh ? "fresh_continuation" : "explicit_user_continuation" } });
       }
       await heartbeatService(db).reconcileStrandedAssignedIssues({ companyId: f.input.companyId });
       const successors = await successorsOf(f.parent.id);

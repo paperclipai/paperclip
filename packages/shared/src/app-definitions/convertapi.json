@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "slug": "convertapi",
+  "name": "ConvertAPI",
+  "description": "Inspect ConvertAPI conversion quota and supported format converters, and convert documents, web pages, and PDFs via the ConvertAPI v2 REST API.",
+  "categories": [
+    "developer",
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/convertapi.png"
+  },
+  "urlPatterns": [
+    "https://convertapi.com/*",
+    "https://www.convertapi.com/*",
+    "https://v2.convertapi.com/*"
+  ],
+  "docsUrl": "https://docs.convertapi.com/docs/rest-api",
+  "agentInstructions": {
+    "id": "convertapi-default-v1",
+    "version": 1,
+    "text": "When using ConvertAPI REST tools, call convertapi_get_user first to confirm account status and remaining conversion quota (SecondsLeft / ConversionsTotal) before running conversions. Use convertapi_list_converters or convertapi_get_converter_info to check supported format pairs and parameters. Use convertapi_convert_file, convertapi_convert_web_to_pdf, or convertapi_extract_pdf_text only when explicitly asked to convert files, keeping storeFile: true so downloadable URLs are returned. If a call fails with 401/403, report that the ConvertAPI token is invalid; on 429 quota limits, stop and report remaining quota; if a conversion fails with convertapi_outcome_unknown or a timeout, check convertapi_get_user quota before retrying."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect ConvertAPI",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect ConvertAPI file conversions using a ConvertAPI API Token (Authorization: Bearer <token>).",
+      "defaults": {
+        "serverUrl": "https://v2.convertapi.com"
+      },
+      "guidanceMd": "Sign in to ConvertAPI, navigate to Authentication -> API Tokens, and copy your API Token. Paperclip stores the token in its encrypted vault and authenticates requests with `Authorization: Bearer <token>`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "ConvertAPI API Token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your ConvertAPI API Token",
+          "secret": true,
+          "helperMd": "Copy your ConvertAPI API Token from https://www.convertapi.com/a/auth. The token stays encrypted in the Paperclip vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://www.convertapi.com/a/auth",
+        "docs": "https://docs.convertapi.com/docs/rest-api"
+      }
+    }
+  ]
+}

@@ -20,7 +20,7 @@ export function isPendingPlanConfirmation(interaction: PlanInteraction) {
 }
 export function normalizePlanMarkdown(body: string | null | undefined) { return (body ?? "").replaceAll("\\_", "_"); }
 export function planPreviewLabel(revision: number): RegExp {
-  return new RegExp(`^Open Plan revision ${revision}(?: in task sidebar)?$`);
+  return new RegExp(`^Open .+ revision ${revision}(?: in task sidebar)?$`);
 }
 
 export function planStageRootSelector(native: boolean): string {
@@ -29,7 +29,9 @@ export function planStageRootSelector(native: boolean): string {
 
 export async function expectPlanStageVisible(page: Page, options: { native: boolean; revision: number | null }) {
   const root = page.locator(planStageRootSelector(options.native));
-  const preview = root.getByTestId("task-chat-plan-preview").last();
+  const preview = root.locator(
+    'a[data-testid="task-chat-plan-preview"], [data-testid="task-chat-plan-preview"] a[data-testid="task-chat-plan-preview-open"]',
+  ).last();
   await expect(preview).toBeVisible({ timeout: 30_000 });
   if (options.revision !== null) await expect(preview).toHaveAttribute("aria-label", planPreviewLabel(options.revision));
 }

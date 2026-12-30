@@ -57,6 +57,63 @@ export function isRetainedWorkspaceExportCause(cause: unknown): boolean {
 }
 
 /**
+ * Selects the authoritative live run IDs for an issue without mixing in a stale
+ * cached `activeRun` while `liveRuns` is populated (because `activeRun` stops
+ * polling whenever `liveRuns` is non-empty).
+ */
+export function selectCurrentLiveRunIds(input: {
+  liveRunIds: readonly string[];
+  activeRunIds: readonly string[];
+  hasActiveRun: boolean;
+  executionRunId?: string | null;
+}): readonly string[] {
+  if (input.liveRunIds.length > 0) return input.liveRunIds;
+  if (!input.hasActiveRun) return [];
+  if (!input.executionRunId) return input.activeRunIds;
+  return input.activeRunIds.filter((id) => id === input.executionRunId);
+}
+
+/**
+ * Whether an active workspace export recovery banner has been superseded by a
+ * task re-run, optimistic retry, fresh continuation attempt, or terminal status.
+ * When true, the top-of-task recovery banner should clear so stale recovery
+ * messages never linger while the task is actively re-running.
+ */
+export function isWorkspaceExportRecoverySuperseded(
+  action: IssueRecoveryAction | null | undefined,
+  state: {
+    issueStatus?: string | null;
+    hasLiveRuns?: boolean;
+    liveRunIds?: readonly string[];
+    executionRunId?: string | null;
+    retryOptimistic?: boolean;
+  },
+): boolean {
+  if (!action) return true;
+  if (state.retryOptimistic) return true;
+  if (state.issueStatus === "done" || state.issueStatus === "cancelled") return true;
+  const systemRecovery = asRecord(action.evidence?.systemRecovery);
+  if (typeof systemRecovery?.freshAttemptRunId === "string" && systemRecovery.freshAttemptRunId.length > 0) {
+    return true;
+  }
+  if (!state.hasLiveRuns) return false;
+  const recoveryRunId = typeof action.evidence?.runId === "string" && action.evidence.runId.length > 0
+    ? action.evidence.runId
+    : null;
+  if (!recoveryRunId) return true;
+  const activeIds = new Set<string>();
+  for (const id of state.liveRunIds ?? []) {
+    if (id) activeIds.add(id);
+  }
+  if (state.executionRunId) activeIds.add(state.executionRunId);
+  if (activeIds.size === 0) return true;
+  for (const id of activeIds) {
+    if (id !== recoveryRunId) return true;
+  }
+  return false;
+}
+
+/**
  * The execution workspace a reconcile action should target. The recovery card is rendered from a
  * specific `workspace_validation` recovery action whose evidence pins the workspace that diverged;
  * that workspace — not the page-level `issue.executionWorkspaceId` — is the authoritative target.

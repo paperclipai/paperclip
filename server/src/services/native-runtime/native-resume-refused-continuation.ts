@@ -1,11 +1,12 @@
 export const NATIVE_RESUME_REFUSAL_REASONS = ["account_binding_mismatch", "session_state_unavailable"] as const;
-export type NativeResumeRefusalReason = typeof NATIVE_RESUME_REFUSAL_REASONS[number];
+export type NativeResumeRefusalReason = typeof NATIVE_RESUME_REFUSAL_REASONS[number] | "session_state_incompatible";
 export const NATIVE_RESUME_REFUSED_CONTINUATION_CODE = "native_resume_refused_continuation";
 export const NATIVE_RESUME_REFUSED_MAX_CONTINUATIONS = 1;
 export const NATIVE_RESUME_REFUSED_CONTINUATION_DELAY_MS = 5_000;
 
 const REFUSAL_CAUSES: Record<NativeResumeRefusalReason, string> = {
   account_binding_mismatch: "the execution environment's account binding changed since that session started",
+  session_state_incompatible: "the runner rejected the saved provider session as incompatible",
   session_state_unavailable: "the execution environment could not find the saved session state",
 };
 

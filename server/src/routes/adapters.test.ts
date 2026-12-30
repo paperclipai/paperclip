@@ -75,3 +75,25 @@ describe("buildAdapterCapabilities login projection", () => {
     expect(caps.login).not.toHaveProperty("parsePrompt");
   });
 });
+
+describe("buildAdapterCapabilities needsNoManagedSandbox projection", () => {
+  it("projects needsNoManagedSandbox: true for shipped outbound adapters", () => {
+    for (const type of ["hermes_gateway", "openclaw_gateway", "http", "headless"]) {
+      expect(buildAdapterCapabilities(requireServerAdapter(type)).needsNoManagedSandbox).toBe(true);
+    }
+  });
+
+  it("projects needsNoManagedSandbox: false for shipped host-executing adapters", () => {
+    for (const type of ["claude_local", "codex_local", "hermes_local", "process", "paperclip_runner"]) {
+      expect(buildAdapterCapabilities(requireServerAdapter(type)).needsNoManagedSandbox).toBe(false);
+    }
+  });
+
+  it("projects needsNoManagedSandbox: false for non-shipped/external adapters even when they set the flag", () => {
+    const externalOverride = makeAdapter({
+      type: "http",
+      needsNoManagedSandbox: true,
+    });
+    expect(buildAdapterCapabilities(externalOverride).needsNoManagedSandbox).toBe(false);
+  });
+});

@@ -9,7 +9,7 @@ import { EXIT, main } from "./main.ts";
 import { Ramp } from "./ramp.ts";
 import { prepareCompany } from "./setup.ts";
 import { emptyState, fileStateStore, type RunState } from "./state.ts";
-import { baseArgs, goodMetrics, harness, METRICS_URL, ORIGIN, PROVIDER_KEY, readResult, tempDir, TOKEN } from "./test-harness.ts";
+import { baseArgs, goodMetrics, GUARD_ENV, harness, METRICS_URL, ORIGIN, PROVIDER_KEY, readResult, tempDir, TOKEN } from "./test-harness.ts";
 
 describe("dry run and spend", () => {
   it("prints the plan and estimate and touches nothing", async () => {
@@ -28,7 +28,7 @@ describe("dry run and spend", () => {
 
   it("estimates tasks, sandbox-hours and cost from the steps", () => {
     const options = parseOptions(["--base-url", ORIGIN, "--target-kind", "test-stack", "--steps", "10,50", "--hold-minutes", "10", "--task-minutes", "5",
-      "--drain-minutes", "10"], {}, 0);
+      "--drain-minutes", "10"], GUARD_ENV, 0);
     const estimate = estimateSpend(options);
     assert.equal(estimate.agents, 50);
     assert.equal(estimate.tasks, 10 * 2 + 50 * 2);

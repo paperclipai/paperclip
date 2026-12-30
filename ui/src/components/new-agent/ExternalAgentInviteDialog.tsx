@@ -1,29 +1,32 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { MuseInvitation } from "@paperclipai/shared";
+import { hidesExperimentalSetting, type MuseInvitation } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { museInvitationsApi } from "@/api/museInvitations";
-import { useAccountIdentity } from "@/api/companies-query";
+import { experimentalSettingsQueryOptions, useAccountIdentity } from "@/api/companies-query";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
+import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useMuseConnection, useMuseConnectionState } from "@/hooks/useMuseConnection";
 import { clearMuseInvitationDraft, readMuseInvitationDraft, saveMuseInvitationDraft, type MuseInvitationDraft } from "@/lib/muse-invitation-draft";
 import { accessApi } from "@/api/access";
 import { dotInvitationsApi, type DotInvitation, type DotPairing } from "@/api/dotInvitations";
 import { describeError } from "@/api/errors";
-import { instanceSettingsApi } from "@/api/instanceSettings";
 import { useCompany } from "@/context/CompanyContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { buildAgentOnboardingPrompt } from "@/lib/agent-onboarding-prompt";
 import { buildDotSetupPrompt } from "@/lib/dot-setup-prompt";
 import { GrokBotSetup } from "./GrokBotSetup";
+import { DuetSetup } from "./DuetSetup";
 import { AnimatedDialogContent } from "../AnimatedDialogContent";
 import { Dialog } from "../ui/dialog";
 import { ExternalAgentInviteContent, type DotConnectionState, type ExternalAgentPreset } from "./ExternalAgentInviteContent";
 
 /** Pairing secrets live only in this mounted dialog. Reloads resume the agent, never duplicate it. */
-export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialPreset = null, initialMuseName = "" }: {
+export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialPreset = null, initialMuseName = "", initialDuetName = "" }: {
   companyId: string;
   initialPreset?: ExternalAgentPreset | null;
   initialMuseName?: string;
+  initialDuetName?: string;
   onClose: () => void;
   onBack: () => void;
 }) {
@@ -35,14 +38,32 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const [expiredPairingBindingId, setExpiredPairingBindingId] = useState<string | null>(null);
   const [genericPrompt, setGenericPrompt] = useState("");
   const attemptedAutomaticPairing = useRef(false);
-  const experimental = useQuery({ queryKey: queryKeys.instance.experimentalSettings, queryFn: instanceSettingsApi.getExperimental });
+  const { hidden: hiddenSettings } = useHiddenSettings();
+  const experimental = useQuery(experimentalSettingsQueryOptions);
+  const harnessPolicy = useHarnessPolicy();
+  const duetEnabled = experimental.isSuccess && experimental.data.enableClaudeDuet === true
+    && experimental.data.enableNativeRunner === true && harnessPolicy.isCloudRunnerProviderAllowed("claude_duet");
+  const [duetName, setDuetName] = useState(initialDuetName);
+  const dotHidden = hidesExperimentalSetting(hiddenSettings, "enableOpenAiDot");
+  const grokManaged = hidesExperimentalSetting(hiddenSettings, "enableGrokBot") || experimental.data?.managedKeys?.enableGrokBot?.managed;
+  const museHidden = !experimental.data?.enableMuse && hidesExperimentalSetting(hiddenSettings, "enableMuse");
   const dotDisabledReason = experimental.isPending ? "Loading available agents…"
     : experimental.error ? "Unable to load experimental settings. Try again after refreshing."
     : !experimental.data?.enableOpenAiDot
-      ? "Enable OpenAI Dot in experimental settings." : undefined;
-  const grokDisabledReason = experimental.isPending ? "Loading available agents…" : experimental.error ? "Unable to load experimental settings."
-    : !experimental.data?.enableGrokBot || !experimental.data.enableNativeRunner
-      ? "Enable Grok Bot and Paperclip Runner in experimental settings." : undefined;
+      ? dotHidden
+        ? "OpenAI Dot is managed by your hosting operator. Contact support to request access."
+        : "Enable OpenAI Dot in experimental settings."
+      : undefined;
+  const grokDisabledReason = experimental.isPending ? "Loading available agents…"
+    : experimental.error ? "Unable to load Grok Bot settings. Try again after refreshing."
+    : !experimental.data?.enableGrokBot
+      ? grokManaged
+        ? "Grok Bot is managed by your hosting operator. Contact support to request access."
+        : "Enable Grok Bot in Settings → General."
+      : undefined;
+  const museDisabledReason = museHidden
+    ? "Muse is managed by your hosting operator. Contact support to request access."
+    : "Enable Muse in experimental settings to connect your personal Muse.";
   const key = ["dot-binding", companyId, invitation?.agent.id];
   const state = useQuery({ queryKey: key,
     queryFn: ({ signal }) => dotInvitationsApi.connection(companyId, invitation!.agent.id, signal),
@@ -126,7 +147,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const busy = generate.isPending || pair.isPending || test.isPending || preparePairing
     || (preset === "dot" && !!invitation && (state.isPending || (!prompt && state.isFetching)));
   const retry = () => {
-    if (preset === "muse") { void experimental.refetch(); return; }
+    if (preset === "muse" || preset === "claude_duet") { void experimental.refetch(); return; }
     if (unavailable) { void state.refetch(); return; }
     if (state.error) { void state.refetch(); return; }
     if (generate.error || !invitation) { if (preset) generate.mutate(preset); return; }
@@ -135,13 +156,17 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   };
   return <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
     <AnimatedDialogContent className={preset === "grok_bot" ? "sm:max-w-(--sz-560px)" : "flex max-h-(--sz-calc-18) flex-col gap-0 overflow-hidden p-0 sm:max-w-(--sz-560px)"}>
-      {preset === "muse" && experimental.data?.enableMuse && experimental.data?.enableNativeRunner ? <MuseInvitationController initialName={initialMuseName} companyId={companyId} companyName={selectedCompany?.name ?? "your organization"} onClose={onClose} onBack={() => setPreset(null)} /> :
+      {preset === "claude_duet" && duetEnabled ? <DuetSetup companyId={companyId} companyName={selectedCompany?.name ?? "your organization"}
+        name={duetName} setName={setDuetName} onClose={onClose} onBack={() => setPreset(null)} /> :
+      preset === "muse" && experimental.data?.enableMuse ? <MuseInvitationController initialName={initialMuseName} companyId={companyId} companyName={selectedCompany?.name ?? "your organization"} onClose={onClose} onBack={() => setPreset(null)} /> :
       preset === "grok_bot" ? <GrokBotSetup companyId={companyId} companyName={selectedCompany?.name ?? "your organization"} onClose={onClose} onBack={() => setPreset(null)} /> :
-      <ExternalAgentInviteContent preset={preset === "muse" ? null : preset} prompt={prompt} companyName={selectedCompany?.name ?? "your organization"}
-        connection={connection} museEnabled={experimental.data?.enableMuse === true && experimental.data?.enableNativeRunner === true} dotDisabledReason={dotDisabledReason} grokDisabledReason={grokDisabledReason} busy={busy}
-        error={preset === "muse" ? experimental.isPending ? undefined : "Enable Muse and Paperclip Runner in experimental settings to connect your personal Muse." : (error ? describeError(error).body : undefined) ?? (unavailable ? state.data?.agentLifecycleState === "terminated" ? "This agent was terminated. Invite another agent to connect Dot." : "Resume this agent before connecting Dot." : undefined)}
+      <ExternalAgentInviteContent preset={preset === "muse" || preset === "claude_duet" ? null : preset} prompt={prompt} companyName={selectedCompany?.name ?? "your organization"}
+        duetEnabled={duetEnabled}
+        connection={connection} museEnabled={experimental.data?.enableMuse === true} dotDisabledReason={dotDisabledReason} dotResourceUrl={state.data?.resourceUrl} grokDisabledReason={grokDisabledReason} busy={busy}
+        error={preset === "claude_duet" ? experimental.isPending ? undefined : "Claude Duet is unavailable. Ask your administrator to check Claude Duet access."
+          : preset === "muse" ? experimental.isPending ? undefined : museDisabledReason : (error ? describeError(error).body : undefined) ?? (unavailable ? state.data?.agentLifecycleState === "terminated" ? "This agent was terminated. Invite another agent to connect Dot." : "Resume this agent before connecting Dot." : undefined)}
         approvalHref={pendingApproval && invitation?.approvalId ? `/approvals/${invitation.approvalId}` : undefined}
-        onSelect={kind => { setPreset(kind); if (kind !== "muse" && kind !== "grok_bot" && (kind === "dot" ? !invitation : !genericPrompt)) generate.mutate(kind); }}
+        onSelect={kind => { setPreset(kind); if (kind !== "muse" && kind !== "grok_bot" && kind !== "claude_duet" && (kind === "dot" ? !invitation : !genericPrompt)) generate.mutate(kind); }}
         onBack={() => setPreset(null)} onClose={preset ? onClose : onBack} onCopied={() => { if (preset === "dot") void state.refetch(); }}
         onRetry={retry} onNewPrompt={() => pair.mutate(binding?.id)} />}
     </AnimatedDialogContent>
@@ -215,7 +240,7 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
   const pendingApproval = (muse.state.data?.agentStatus ?? invitation?.agent.status) === "pending_approval";
   const busy = create.isPending || muse.pair.isPending || muse.verify.isPending || (!invitation && (resume.isPending && !identity.failed || !identity.settled && !identity.failed))
     || (!!invitation && muse.state.isPending);
-  const promptUnavailable = !!b && !b.paired && b.status === "pairing" && !muse.pairing
+  const promptUnavailable = canPrepare && !!b && !b.paired && b.status === "pairing" && !muse.pairing
     && attemptedAutomaticPairing.current && !muse.pair.isPending && !muse.state.isFetching;
   const connection = useMuseConnectionState(muse.state.data, { offline: (muse.state.status === "error"), promptUnavailable });
   const verifyError = muse.verify.error instanceof ApiError && muse.verify.error.status === 409 && b?.challengeExpiresAt
@@ -225,7 +250,7 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
     && !invitation;
   const missingPublicOrigin = !!invitation && muse.state.isSuccess && !muse.state.data.publicOrigin;
   const errorMessage = missingPublicOrigin ? "This instance has no public HTTPS URL for Muse. Ask your instance administrator to configure a stable public HTTPS address, then refresh setup. Muse cannot connect through a local-only address." : operatorRequired ? "Use an authenticated Paperclip instance with a public HTTPS URL and a company operator account. Local trusted access alone cannot connect Muse." : error?.message;
-  return <ExternalAgentInviteContent preset="muse" companyName={companyName} prompt={muse.pairing?.setupInstruction ?? ""}
+  return <ExternalAgentInviteContent preset="muse" companyName={companyName} museAgentName={invitation?.agent.name} museAgentId={invitation?.agent.id} prompt={muse.pairing?.setupInstruction ?? ""}
     connection={{ phase: "waiting" }} museConnection={invitation && !missingPublicOrigin && (muse.state.data || (muse.state.status === "error")) ? connection : undefined} busy={busy} error={identity.failed ? "Unable to confirm your account. Refresh to resume Muse setup." : errorMessage}
     approvalHref={pendingApproval && invitation?.approvalId ? `/approvals/${invitation.approvalId}` : undefined}
     museDraft={!invitation && resume.isSuccess && identity.settled ? draft : undefined}

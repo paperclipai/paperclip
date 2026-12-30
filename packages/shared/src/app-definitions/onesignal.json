@@ -1,0 +1,91 @@
+{
+  "schemaVersion": 1,
+  "slug": "onesignal",
+  "name": "OneSignal",
+  "description": "Inspect OneSignal apps, notifications, segments, templates, and outcome metrics, and send or cancel notifications.",
+  "categories": [
+    "communication"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/onesignal.png",
+    "darkLogoUrl": "/brands/apps/onesignal-dark.png"
+  },
+  "urlPatterns": [
+    "https://api.onesignal.com/*"
+  ],
+  "docsUrl": "https://documentation.onesignal.com/reference/rest-api-overview",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://documentation.onesignal.com/reference/rest-api-overview",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "onesignal_get_app",
+      "onesignal_list_notifications",
+      "onesignal_get_notification",
+      "onesignal_list_segments",
+      "onesignal_list_templates",
+      "onesignal_get_outcomes"
+    ],
+    "write": [
+      "onesignal_create_notification",
+      "onesignal_cancel_notification"
+    ],
+    "destructive": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect OneSignal",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect a OneSignal app with its REST API key and App ID.",
+      "defaults": {
+        "serverUrl": "https://api.onesignal.com"
+      },
+      "guidanceMd": "Enter your OneSignal App ID and App REST API key from Settings → Keys & IDs. Paperclip stores the API key in the encrypted vault and attaches it via Authorization: Key.",
+      "riskTier": "S3",
+      "askFirstRiskLevels": [],
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Your OneSignal REST API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Enter OneSignal REST API key",
+          "secret": true,
+          "helperMd": "Create or copy an App REST API key and App ID in OneSignal under Settings → Keys & IDs."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Key "
+      },
+      "tenantFields": [
+        {
+          "key": "appId",
+          "label": "OneSignal App ID",
+          "type": "text",
+          "required": true,
+          "placeholder": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+          "helperMd": "Find your App ID in OneSignal under Settings → Keys & IDs."
+        }
+      ],
+      "consoleLinks": {
+        "keys": "https://dashboard.onesignal.com",
+        "docs": "https://documentation.onesignal.com/reference/rest-api-overview"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "onesignal-default-v1",
+    "version": 1,
+    "title": "Tell agents to use OneSignal",
+    "text": "Inspect the app, existing segments, and recent notifications before sending or canceling messages. If a notification write returns an unknown outcome or times out, inspect recent notifications before retrying to avoid duplicate sends."
+  }
+}

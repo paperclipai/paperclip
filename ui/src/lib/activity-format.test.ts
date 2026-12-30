@@ -57,8 +57,8 @@ describe("activity formatting", () => {
       ],
     };
 
-    expect(formatActivityVerb("issue.approvers_updated", details)).toBe("removed approver Board from");
-    expect(formatIssueActivityAction("issue.approvers_updated", details)).toBe("removed approver Board");
+    expect(formatActivityVerb("issue.approvers_updated", details)).toBe("removed approver Local user from");
+    expect(formatIssueActivityAction("issue.approvers_updated", details)).toBe("removed approver Local user");
   });
 
   it("falls back to updated wording when reviewers are both added and removed", () => {
@@ -81,6 +81,15 @@ describe("activity formatting", () => {
     expect(formatIssueActivityAction("issue.monitor_triggered")).toBe("triggered a monitor");
     expect(formatIssueActivityAction("issue.monitor_cleared")).toBe("cleared a monitor");
     expect(formatIssueActivityAction("issue.monitor_recovery_issue_created")).toBe("created a monitor recovery issue");
+  });
+
+  it("formats timer activity with direct verbs", () => {
+    expect(formatActivityVerb("issue.timer_scheduled")).toBe("scheduled timer on");
+    expect(formatActivityVerb("issue.timer_rescheduled")).toBe("rescheduled timer on");
+    expect(formatActivityVerb("issue.timer_cancelled")).toBe("cancelled timer on");
+    expect(formatActivityVerb("issue.timer_triggered")).toBe("triggered timer for");
+    expect(formatIssueActivityAction("issue.timer_scheduled")).toBe("scheduled a timer");
+    expect(formatIssueActivityAction("issue.timer_cancelled")).toBe("cancelled a timer");
   });
 
   it("labels each queued-comment queue mutation", () => {

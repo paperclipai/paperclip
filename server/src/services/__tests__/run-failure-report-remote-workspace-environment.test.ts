@@ -8,8 +8,9 @@ import {
 
 const mockCaptureRunFailure = vi.hoisted(() => vi.fn());
 
-vi.mock("../../sentry.js", () => ({
-  captureRunFailure: mockCaptureRunFailure,
+vi.mock("../../error-reporter.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../error-reporter.js")>(),
+  reportServerRunFailure: mockCaptureRunFailure,
 }));
 
 import { reportRunFailure } from "../run-failure-report.js";
@@ -121,6 +122,58 @@ describeEmbeddedPostgres("reportRunFailure remote workspace environment gaps", (
 
   it.each([undefined, "execute"] as const)("reports remote workspace environment markers outside the setup report: %s", async (phase) => {
     await reportRunFailure(db, remoteWorkspaceEnvironmentRun(), { phase });
+    expect(mockCaptureRunFailure).toHaveBeenCalledTimes(1);
+  });
+
+  // Staging PAPERCLIP-BACKEND-D6: the task's saved agent-computer workspace is
+  // kept on another agent's computer.
+  const retainedWorkspaceEnvironmentRun = (overrides: Partial<typeof heartbeatRuns.$inferSelect> = {}) => remoteWorkspaceEnvironmentRun({
+    error: "This task's saved workspace is kept in another environment, which the environment \"Second Computer\" cannot use.",
+    resultJson: {
+      configurationIncomplete: { reason: "retained_workspace_environment_incompatible", executionWorkspaceId: randomUUID(),
+        environmentId: randomUUID(), environmentDriver: "plugin", retainedEnvironmentId: randomUUID(), retainedByAnotherAgent: true },
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    },
+    ...overrides,
+  });
+
+  it("keeps a saved workspace kept in another environment on the task before dispatch", async () => {
+    await reportRunFailure(db, retainedWorkspaceEnvironmentRun(), { phase: "setup" });
+    expect(mockCaptureRunFailure).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { errorCode: "plugin_workspace_owner_mismatch" }, { executionStage: "executing" },
+    { resultJson: { configurationIncomplete: { reason: "retained_workspace_environment_incompatible" },
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: true } } },
+  ])("reports saved-workspace environment markers without an exact pre-dispatch outcome: %j", async (overrides) => {
+    await reportRunFailure(db, retainedWorkspaceEnvironmentRun(overrides), { phase: "setup" });
+    expect(mockCaptureRunFailure).toHaveBeenCalledTimes(1);
+  });
+
+  // Staging run 4e4e5067: the SSH user could not create
+  // the environment's remote workspace path before dispatch.
+  const sshWorkspacePathRun = (overrides: Partial<typeof heartbeatRuns.$inferSelect> = {}) => remoteWorkspaceEnvironmentRun({
+    error: "Environment \"Operator SSH host\" (ssh) cannot prepare its remote workspace path \"/Users/coder/Paperclip\": "
+      + "mkdir: cannot create directory '/Users/coder': Permission denied",
+    resultJson: {
+      configurationIncomplete: { reason: "ssh_workspace_path_unavailable", environmentId: randomUUID(), environmentDriver: "ssh" },
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    },
+    ...overrides,
+  });
+
+  it("keeps an SSH workspace path the SSH user cannot create on the task before dispatch", async () => {
+    await reportRunFailure(db, sshWorkspacePathRun(), { phase: "setup" });
+    expect(mockCaptureRunFailure).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { errorCode: "setup_failed" }, { executionStage: "executing" },
+    { resultJson: { configurationIncomplete: { reason: "ssh_workspace_path_unavailable" },
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: true } } },
+  ])("reports SSH workspace path markers without an exact pre-dispatch outcome: %j", async (overrides) => {
+    await reportRunFailure(db, sshWorkspacePathRun(overrides), { phase: "setup" });
     expect(mockCaptureRunFailure).toHaveBeenCalledTimes(1);
   });
 

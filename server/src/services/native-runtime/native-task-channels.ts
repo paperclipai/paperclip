@@ -24,10 +24,10 @@ export function buildRunnerChannelActor(input: {
   agentName?: string | null;
   agentRole?: string | null;
   responsibleUserId: string | null;
-  museRuntime?: boolean;
+  useAuthorizingUser?: boolean;
   externalAuthorizingUserId?: string;
 }): HeadlessActorContext {
-  const effectiveUserId = input.museRuntime
+  const effectiveUserId = input.useAuthorizingUser
     ? (input.externalAuthorizingUserId ?? null)
     : (input.responsibleUserId ?? null);
   return {

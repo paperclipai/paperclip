@@ -146,7 +146,7 @@ async function flushRenewals(db: Db, batch: RenewalBatch) {
         let issuedAt = 0;
         const outcomes = await controllerLeaseDb(db).transaction(async (tx) => {
           issuedAt = Date.now();
-          await tx.execute(sql`select set_config('statement_timeout', ${`${statementTimeoutMs}ms`}, true)`);
+          await tx.execute(sql`select set_config('statement_timeout', ${`${statementTimeoutMs}ms`}, true), set_config('idle_in_transaction_session_timeout', '15000ms', true)`);
           return renewLegacyControllerLeasesInTransaction(tx as unknown as Db, [...targets.values()]);
         });
         for (const request of requests) {

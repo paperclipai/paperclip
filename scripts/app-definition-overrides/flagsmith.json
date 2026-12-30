@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "slug": "flagsmith",
+  "name": "Flagsmith",
+  "description": "Inspect Flagsmith organisations, projects, environments, feature flags, remote configs, and segments, and create or update flags via the Flagsmith Admin API.",
+  "categories": [
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/flagsmith.png"
+  },
+  "urlPatterns": [
+    "https://app.flagsmith.com/*",
+    "https://api.flagsmith.com/*"
+  ],
+  "docsUrl": "https://docs.flagsmith.com/clients/rest",
+  "agentInstructions": {
+    "id": "flagsmith-default-v1",
+    "version": 1,
+    "summary": "Guide agents on discovering Flagsmith organisations, projects, environments, and feature states before toggling or creating flags.",
+    "text": "Use Flagsmith to inspect organisations, projects, environments, feature flags, environment feature states, and segments, and to create flags or toggle environment states.\n\n- Start with `flagsmith_list_organisations` and `flagsmith_list_projects` to discover numeric IDs, then call `flagsmith_list_environments` and `flagsmith_list_features` before calling write tools.\n- Prefer inspecting `flagsmith_list_feature_states` for the target environment before calling `flagsmith_update_feature_state` so you update the exact `featureStateId`.\n- If `flagsmith_create_feature` or `flagsmith_update_feature_state` fails or times out, call `flagsmith_list_features` or `flagsmith_list_feature_states` before retrying to avoid duplicate flags."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Use an Organisation Admin API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Flagsmith using a vaulted Organisation Admin API key from Organisation Settings -> API Keys.",
+      "defaults": {
+        "serverUrl": "https://api.flagsmith.com/api/v1"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Flagsmith Organisation Admin API Key",
+          "type": "password",
+          "secret": true,
+          "required": true,
+          "placeholder": "Paste your Flagsmith Organisation Admin API key",
+          "helperMd": "Create an Organisation Admin API key in Flagsmith under Organisation Settings -> API Keys. Paperclip stores it in the vault and sends it with the Api-Key Authorization header."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Api-Key "
+      },
+      "guidanceMd": "In Flagsmith, open Organisation Settings -> API Keys, create an Organisation Admin API key for Paperclip, and paste it below.",
+      "riskTier": "S3",
+      "consoleLinks": {
+        "keys": "https://app.flagsmith.com/",
+        "docs": "https://docs.flagsmith.com/clients/rest"
+      }
+    }
+  ]
+}

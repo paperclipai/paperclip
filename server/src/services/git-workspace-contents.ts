@@ -1,3 +1,5 @@
+import { ifGitFails } from "@paperclipai/adapter-utils/server-git";
+import { assertRepositorySourceAllowed } from "./managed-sandbox-host-floor.js";
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
@@ -69,7 +71,7 @@ async function readSettings(cwd: string) {
   const initial = await entry(target);
   if (!initial) return null;
   if (!initial.isFile() || initial.isSymbolicLink() || initial.nlink !== 1 || initial.size > SETTINGS_LIMIT) throw new Error("unsupported_local_settings");
-  if (await gitCacheCommand(cwd, ["ls-files", "--error-unmatch", "--", CLAUDE_SETTINGS_PATH]).then(() => true, () => false)) throw new Error("tracked_local_settings");
+  if (await gitCacheCommand(cwd, ["ls-files", "--error-unmatch", "--", CLAUDE_SETTINGS_PATH]).then(() => true, ifGitFails(() => false))) throw new Error("tracked_local_settings");
   const handle = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await handle.stat();
@@ -142,7 +144,7 @@ export function selectRestoredProjectRepositories<T extends { id: string; repoUr
 
 export async function readManagedCheckoutContents(checkout: string, name: string, source: ManagedCheckoutSource, signal?: AbortSignal): Promise<ManagedCheckoutContents> {
   const commit = (await gitCacheCommand(checkout, ["rev-parse", "HEAD"], signal)).trim();
-  const branchName = (await gitCacheCommand(checkout, ["symbolic-ref", "--quiet", "--short", "HEAD"], signal).catch(() => "")).trim() || null;
+  const branchName = (await gitCacheCommand(checkout, ["symbolic-ref", "--quiet", "--short", "HEAD"], signal).catch(ifGitFails(() => ""))).trim() || null;
   const linked = await readLinkedNestedCheckout(checkout);
   return linked ? { name, source, commit, branchName, worktree: { base: linked.base, admin: linked.admin } } : { name, source, commit, branchName };
 }
@@ -219,6 +221,7 @@ export async function restoreGitWorkspaceContents(input: Identity & { cwd: strin
   try {
     for (const checkout of input.contents.checkouts) {
       await input.authorizeSource(checkout.source);
+      await assertRepositorySourceAllowed(checkout.source.repoUrl);
       const localSource = localRepositoryPath(checkout.source.repoUrl);
       if (localSource && !input.prepareLocalSource) throw new GitCacheRestorationFailure();
       const recheck = localSource ? await input.prepareLocalSource!(localSource) : undefined;

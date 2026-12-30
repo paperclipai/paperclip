@@ -331,13 +331,13 @@ describeEmbeddedPostgres("tool connection removal", () => {
     // `tool_app.*` secrets, referenced by the connection and by a user grant.
     const accessSecret = await secrets.create(company.id, {
       name: `Removal access ${randomUUID().slice(0, 8)}`,
-      key: `tool_app.${randomUUID()}.oauth_access_token`,
+      key: `removal_access_${randomUUID()}`,
       provider: "local_encrypted",
       value: "oauth-access-token",
     });
     const refreshSecret = await secrets.create(company.id, {
       name: `Removal refresh ${randomUUID().slice(0, 8)}`,
-      key: `tool_app.${randomUUID()}.oauth_refresh_token`,
+      key: `removal_refresh_${randomUUID()}`,
       provider: "local_encrypted",
       value: "oauth-refresh-token",
     });
@@ -356,6 +356,11 @@ describeEmbeddedPostgres("tool connection removal", () => {
         { secretId: refreshSecret.id, versionSelector: "latest", configPath: "oauth.refresh_token", required: false, label: "OAuth refresh token" },
       ],
     });
+    // Setup names the credentials it saves; the API attaches only other ones by hand.
+    for (const secret of [accessSecret, refreshSecret]) {
+      await db.update(companySecrets).set({ key: `tool_app.${randomUUID()}.oauth_token` }).where(eq(companySecrets.id, secret.id));
+    }
+
     const [grant] = await db.insert(connectionGrants).values({
       companyId: company.id,
       connectionId,
@@ -445,7 +450,7 @@ describeEmbeddedPostgres("tool connection removal", () => {
     });
     const alsoUsedSecret = await secrets.create(company.id, {
       name: `Shared app secret ${randomUUID().slice(0, 8)}`,
-      key: `tool_app.${randomUUID()}.headers_x_shared`,
+      key: `shared_app_key_${randomUUID()}`,
       provider: "local_encrypted",
       value: "shared-app-value",
     });
@@ -480,6 +485,7 @@ describeEmbeddedPostgres("tool connection removal", () => {
         { secretId: alsoUsedSecret.id, versionSelector: "latest", configPath: "credentials.shared", required: false, label: "Shared key" },
       ],
     });
+    await db.update(companySecrets).set({ key: `tool_app.${randomUUID()}.headers_x_shared` }).where(eq(companySecrets.id, alsoUsedSecret.id));
 
     const removed = await service.archiveConnection(connectionId, company.id);
 

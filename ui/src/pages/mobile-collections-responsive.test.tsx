@@ -96,10 +96,6 @@ vi.mock("@/api/access", () => ({
   },
 }));
 
-vi.mock("@/api/cloud", () => ({
-  cloudApi: { listStacks: vi.fn().mockResolvedValue({ stacks: [] }) },
-}));
-
 vi.mock("@/api/dashboard", () => ({
   dashboardApi: { summary: (...args: unknown[]) => mockDashboardSummary(...args) },
 }));
@@ -148,9 +144,10 @@ vi.mock("@/api/ai-connections", () => ({
   aiConnectionsApi: { list: vi.fn().mockResolvedValue({ connections: [], pools: [] }) },
 }));
 
-vi.mock("@/hooks/useCloudHarnessPolicy", () => ({
-  useCloudHarnessPolicy: () => ({}),
-}));
+vi.mock("@/hooks/useHarnessPolicy", async () => {
+  const { unrestrictedCloudHarnessPolicy } = await import("@/lib/cloud-harness-policy");
+  return { useHarnessPolicy: () => unrestrictedCloudHarnessPolicy };
+});
 
 vi.mock("@/api/inbox-agent-policy", () => ({
   inboxAgentPolicyApi: {
@@ -167,8 +164,8 @@ vi.mock("@/hooks/useHiddenSettings", () => ({
   useHiddenSettings: () => ({ hidden: new Set<string>() }),
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => null,
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => null,
 }));
 
 vi.mock("@/hooks/useAgentChatEnabled", () => ({
@@ -195,10 +192,6 @@ vi.mock("@/plugins/slots", () => ({
 
 vi.mock("@/components/ActiveAgentsPanel", () => ({
   ActiveAgentsPanel: () => null,
-}));
-
-vi.mock("@/components/SmokeLabDashboardCard", () => ({
-  SmokeLabDashboardCard: () => null,
 }));
 
 vi.mock("@/components/primary-agent/PrimaryAgentPresentation", () => ({

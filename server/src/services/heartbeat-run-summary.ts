@@ -1,3 +1,6 @@
+import { and, desc, eq, sql } from "drizzle-orm";
+import { heartbeatRunEvents, type Db } from "@paperclipai/db";
+import { withEarlierAnswers } from "./earlier-answers.js";
 import type {
   RunPresentationDecision,
   RunPresentationSource,
@@ -206,6 +209,7 @@ export interface CompletedFinalAgentMessageCandidate {
   channel: "final" | "unknown";
   /** The run log kept only a display preview of this message. */
   bounded?: boolean;
+  turnId?: string;
 }
 
 /**
@@ -214,10 +218,15 @@ export interface CompletedFinalAgentMessageCandidate {
  * recovery turn: prose it emits must not displace the real final response
  * already produced by the completed work turn. The boundary is protocol
  * state, not a length heuristic or narration regex.
+ *
+ * Codex answers each message that it reads during a turn with a final message
+ * of its own. The reply keeps the ones written before a further message was
+ * read, since a chat shows one reply per turn.
  */
 export function selectHeartbeatRunFinalAgentMessage(input: {
   candidates: CompletedFinalAgentMessageCandidate[];
   semanticResultRecoveryAfterSeq?: number | null;
+  messageReadSeqs?: readonly number[];
 }): (CompletedFinalAgentMessageCandidate & { reasonCode: string }) | null {
   const candidates = [...input.candidates].sort((a, b) => b.seq - a.seq);
   if (candidates.length === 0) return null;
@@ -232,8 +241,13 @@ export function selectHeartbeatRunFinalAgentMessage(input: {
     eligible.find((candidate) => candidate.channel === "unknown");
   if (!selected) return null;
   const beforeRecovery = preRecovery.includes(selected);
+  const sameTurn = eligible.filter((candidate) => candidate.channel === "final" &&
+    candidate.turnId && candidate.turnId === selected.turnId).reverse();
+  const earlierAnswers = sameTurn.slice(0, -1).filter((candidate, index) => !candidate.bounded &&
+    input.messageReadSeqs?.some((seq) => seq > candidate.seq && seq < sameTurn[index + 1]!.seq));
   return {
     ...selected,
+    text: withEarlierAnswers(earlierAnswers.map((candidate) => candidate.text), selected.text),
     reasonCode:
       selected.channel === "final"
         ? beforeRecovery
@@ -280,6 +294,21 @@ export function isChatOriginPublicationCandidate(contextSnapshot: unknown): bool
   const context = record(contextSnapshot);
   const source = typeof context.source === "string" ? context.source.trim() : "";
   return requiresChatOriginProof(source) || isExternalChatPresentationContext(contextSnapshot);
+}
+
+export async function readMessageReadSeqs(
+  db: Pick<Db, "select">,
+  run: { companyId: string; id: string },
+  candidates: readonly CompletedFinalAgentMessageCandidate[],
+): Promise<number[]> {
+  if (candidates.filter((candidate) => candidate.channel === "final").length < 2) return [];
+  const rows = await db.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId),
+    eq(heartbeatRunEvents.runId, run.id),
+    eq(heartbeatRunEvents.eventType, "item.started"),
+    sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'userMessage'`,
+  )).orderBy(desc(heartbeatRunEvents.seq)).limit(200);
+  return rows.map((row) => row.seq);
 }
 
 /**
@@ -335,18 +364,22 @@ export function readCompletedAssistantMessageCandidate(input: {
     text,
     sourceEventId: readCommentText(prpEvent.sourceEventId),
     channel: payload.channel,
+    ...(typeof prpEvent.turnId === "string" ? { turnId: prpEvent.turnId } : {}),
     ...(isBoundedRunEventText(payload.text) ? { bounded: true } : {}),
   };
 }
 
-function readAcceptedSemanticSummary(resultJson: Record<string, unknown>) {
+function readAcceptedSemanticSummary(
+  resultJson: Record<string, unknown>,
+  allowYielded = false,
+) {
   const candidates = semanticResultCandidates(resultJson);
   for (const candidate of candidates) {
     if (candidate.schema !== "paperclip.run_result.v1") continue;
     // A yielded result is a control-plane liveness fact, not a final assistant
     // response. Its summary belongs in diagnostics/system state while the
     // durable interaction card remains the user-facing surface.
-    if (candidate.reportedWorkDisposition === "yielded") continue;
+    if (candidate.reportedWorkDisposition === "yielded" && !allowYielded) continue;
     const summary = readCommentText(candidate.summary);
     if (summary) return summary;
   }
@@ -494,6 +527,8 @@ export function resolveHeartbeatRunResponse(input: {
   resultJson: Record<string, unknown> | null | undefined;
   /** Server-owned conversation finalization, after normal governance checks. */
   conversationTurnFinished?: boolean;
+  /** Server-owned Board comment response wait on an ordinary task, after confirming this run did not create a pending interaction card. */
+  boardResponseTurnFinished?: boolean;
   existingComment?: { id: string; body?: string | null } | null;
   interactionOwnsResponse?: boolean;
   preferFinalResponseOverExistingComment?: boolean;
@@ -542,7 +577,10 @@ export function resolveHeartbeatRunResponse(input: {
   const explicitProviderFinal = input.finalAgentMessage?.channel === "final";
   const compatibleTerminalAssistant =
     input.finalAgentMessage?.channel === "unknown";
-  const resolveCompletedUpstreamResponse = (allowCompatibility = true) => {
+  const resolveCompletedUpstreamResponse = (
+    allowCompatibility = true,
+    allowYieldedSemanticSummary = false,
+  ) => {
     if (
       explicitProviderFinal &&
       finalAgentText &&
@@ -590,7 +628,10 @@ export function resolveHeartbeatRunResponse(input: {
       } satisfies ResolvedHeartbeatRunResponse;
     }
 
-    const semanticSummary = readAcceptedSemanticSummary(resultJson);
+    const semanticSummary = readAcceptedSemanticSummary(
+      resultJson,
+      allowYieldedSemanticSummary,
+    );
     if (semanticSummary) {
       return {
         text: semanticSummary,
@@ -661,7 +702,10 @@ export function resolveHeartbeatRunResponse(input: {
         }),
       };
     }
-    const upstream = resolveCompletedUpstreamResponse();
+    const upstream = resolveCompletedUpstreamResponse(
+    true,
+    input.boardResponseTurnFinished === true,
+  );
     if (upstream) {
       return {
         ...upstream,
@@ -724,7 +768,11 @@ export function resolveHeartbeatRunResponse(input: {
   // still emit terminal-looking prose while the control plane is yielding for
   // an interaction; keep that prose in activity and let the durable
   // interaction own the visible waiting state.
-  if (hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished) {
+  if (
+    hasYieldedSemanticResult(resultJson) &&
+    !input.conversationTurnFinished &&
+    !input.boardResponseTurnFinished
+  ) {
     return {
       text: null,
       decision: decision("none", {
@@ -734,7 +782,10 @@ export function resolveHeartbeatRunResponse(input: {
     };
   }
 
-  const upstream = resolveCompletedUpstreamResponse();
+  const upstream = resolveCompletedUpstreamResponse(
+    true,
+    input.boardResponseTurnFinished === true,
+  );
   if (upstream) return upstream;
 
   const legacyText =

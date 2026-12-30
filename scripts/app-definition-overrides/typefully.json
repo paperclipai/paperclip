@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "slug": "typefully",
+  "name": "Typefully",
+  "description": "Draft, schedule, and manage social media posts, queues, tags, comments, and engagements across X, LinkedIn, Threads, Bluesky, and Mastodon via Typefully's official MCP server.",
+  "categories": [
+    "content",
+    "communication"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/typefully.png"
+  },
+  "urlPatterns": [
+    "https://typefully.com/*",
+    "https://mcp.typefully.com/*",
+    "https://api.typefully.com/*"
+  ],
+  "docsUrl": "https://typefully.com/docs/api",
+  "agentInstructions": {
+    "id": "typefully-default-v1",
+    "version": 1,
+    "text": "Use Typefully to inspect social sets, queues, and drafts, and to prepare or schedule social posts:\n- Always inspect available social sets and existing drafts/queues before creating or scheduling new posts.\n- Save new posts as drafts by default unless the user explicitly asks to schedule or publish immediately.\n- Confirm target platforms, copy, and publish times before publishing, rescheduling, or deleting drafts or comment threads."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://mcp.typefully.com/mcp",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "get_me",
+      "list_social_sets",
+      "get_social_set_details",
+      "list_drafts",
+      "get_draft",
+      "get_media_status",
+      "list_tags",
+      "get_queue_schedule",
+      "get_queue",
+      "linkedin_resolve_linkedin_organization_from_url",
+      "list_comments",
+      "list_engagements",
+      "get_engagement_parent"
+    ],
+    "write": [
+      "create_draft",
+      "edit_draft",
+      "create_media_upload",
+      "update_media",
+      "create_tag",
+      "queue_put_queue_schedule",
+      "create_comment",
+      "comments_add_comment_to_thread",
+      "comments_resolve_thread",
+      "update_comment",
+      "create_engagement",
+      "engagements_detach_engagement",
+      "update_engagement"
+    ],
+    "destructive": [
+      "delete_draft",
+      "delete_comment",
+      "delete_thread"
+    ]
+  },
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "methods": [
+    {
+      "key": "mcp-api-key",
+      "label": "Connect Typefully",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect headlessly to Typefully's official hosted MCP server using a Typefully API key.",
+      "defaults": {
+        "serverUrl": "https://mcp.typefully.com/mcp"
+      },
+      "guidanceMd": "Create an API key in Typefully Settings -> API & Integrations. Paperclip stores the key in its encrypted vault and connects to Typefully's official hosted MCP server.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Typefully API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Typefully API key",
+          "secret": true,
+          "helperMd": "Create an API key in Typefully Settings -> API & Integrations. Paperclip stores the key in its encrypted vault and connects to Typefully's official hosted MCP server."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://typefully.com/settings/api",
+        "docs": "https://typefully.com/docs/api"
+      }
+    }
+  ]
+}

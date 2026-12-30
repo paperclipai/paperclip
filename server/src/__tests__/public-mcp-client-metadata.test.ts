@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createClientMetadataResolver, mcpRedirectMatches, type MetadataFetch } from "../services/public-mcp/client-metadata.js";
-import { mcpInvitation, mcpSetupMarkdown } from "@paperclipai/shared";
+import { mcpInvitation, mcpSetupMarkdown, mcpSetupSteps } from "@paperclipai/shared";
 import { renderMcpSetup } from "../services/public-mcp/setup.js";
 
 const id = "https://assistant.example/client.json";
@@ -79,5 +79,22 @@ describe("assistant invitation content", () => {
     expect(markdown).not.toContain("pcmcp_at_");
     expect(renderMcpSetup(resource, company.id)).toContain("Instructions for assistants");
     expect(renderMcpSetup(resource, company.id)).not.toContain(company.name);
+  });
+
+  it("keeps MCP setup instructions generic with no hardcoded Cloud pool-* URLs", () => {
+    const resource = "https://paperclip.example/mcp/paperclip";
+    const markdown = mcpSetupMarkdown(resource);
+    const html = renderMcpSetup(resource);
+    const allStepText = (["codex", "claude", "opencode", "browser", "headless", "other"] as const)
+      .flatMap((assistant) => mcpSetupSteps(resource, assistant).map((step) => step.text))
+      .join("\n");
+
+    for (const output of [markdown, html, allStepText]) {
+      expect(output).not.toContain("pool-*.paperclip.app");
+      expect(output).not.toContain("pool-*.staging.paperclip.app");
+      expect(output).not.toMatch(/warm-pool/i);
+    }
+    expect(markdown).toContain("use a distinct server name");
+    expect(html).toContain("use a distinct server name");
   });
 });

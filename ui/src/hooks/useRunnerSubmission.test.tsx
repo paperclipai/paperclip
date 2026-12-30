@@ -64,3 +64,56 @@ it("ends reopened startup on a later completion, but keeps a normal terminal not
     await act(async () => root.unmount()); container.remove();
   }
 });
+
+it("clears pending optimistic startup immediately when cancelled for its attempt", async () => {
+  const container = document.createElement("div"); document.body.append(container);
+  const root = createRoot(container);
+  function View() {
+    const submission = useRunnerSubmission({ issueId: "task", agentId: "agent", agent: { status: "idle" },
+      issueStatus: "todo", runId: null, comments: [] });
+    return <>
+      <button onClick={() => submission.begin("message")}>Send</button>
+      <button onClick={() => submission.cancel(submission.attemptId)}>Stop</button>
+      {submission.pending && <span>Starting response</span>}
+    </>;
+  }
+  try {
+    await act(async () => root.render(<View />));
+    await act(async () => container.querySelectorAll("button")[0].click());
+    expect(container.textContent).toContain("Starting response");
+    await act(async () => container.querySelectorAll("button")[1].click());
+    expect(container.textContent).not.toContain("Starting response");
+  } finally {
+    await act(async () => root.unmount()); container.remove();
+  }
+});
+
+it("keeps a newer submission pending when an older Stop finishes", async () => {
+  const container = document.createElement("div"); document.body.append(container);
+  const root = createRoot(container);
+  let latest!: ReturnType<typeof useRunnerSubmission>;
+  function View() {
+    latest = useRunnerSubmission({ issueId: "task", agentId: "agent", agent: { status: "idle" },
+      issueStatus: "todo", runId: null, comments: [] });
+    return latest.pending ? <span>Starting response</span> : null;
+  }
+  try {
+    await act(async () => root.render(<View />));
+    let firstAttempt: number | null = null;
+    let secondAttempt: number | null = null;
+    await act(async () => { firstAttempt = latest.begin("message-1"); });
+    await act(async () => { secondAttempt = latest.begin("message-2"); });
+    expect(latest.pending).toBe(true);
+    expect(latest.attemptId).toBe(secondAttempt);
+
+    await act(async () => { latest.cancel(firstAttempt); });
+    expect(latest.pending).toBe(true);
+    expect(latest.attemptId).toBe(secondAttempt);
+
+    await act(async () => { latest.cancel(secondAttempt); });
+    expect(latest.pending).toBe(false);
+    expect(latest.attemptId).toBeNull();
+  } finally {
+    await act(async () => root.unmount()); container.remove();
+  }
+});

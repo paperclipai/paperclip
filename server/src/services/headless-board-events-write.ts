@@ -15,6 +15,7 @@ import {
   type BoardEventView,
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
+import { sqlEffectiveLabelKey } from "./issue-visibility.js";
 import { publishLiveEvent } from "./live-events.js";
 
 export type DbOrTx = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -250,8 +251,35 @@ export async function appendBoardEvents(
 
     let payloadExpr: SQL = sql`${payloadJson}::jsonb`;
     if (issueIdVal && (!hasExplicitIssueKv || !hasExplicitTagLabels)) {
-      const kvSelectSql = sql`coalesce((select ${issues.kvLabels} from ${issues} where ${issues.id} = ${issueIdVal}::uuid and ${issues.companyId} = ${input.companyId}::uuid), '{}'::jsonb)`;
-      const tagSelectSql = sql`coalesce((select jsonb_agg(${labels.name} order by ${labels.name}) from ${issueLabels} inner join ${labels} on ${labels.id} = ${issueLabels.labelId} where ${issueLabels.issueId} = ${issueIdVal}::uuid and ${issueLabels.companyId} = ${input.companyId}::uuid), '[]'::jsonb)`;
+      const effectiveKeySql = sqlEffectiveLabelKey();
+      const kvSelectSql = sql`coalesce((
+        select coalesce((
+          select jsonb_object_agg(${effectiveKeySql}, '')
+          from ${issueLabels} il
+          inner join ${labels} l on l.id = il.label_id
+          where il.issue_id = i.id and il.company_id = i.company_id
+            and (l.label_value is null or l.label_value = '')
+        ), '{}'::jsonb) || i.kv_labels
+        from ${issues} i
+        where i.id = ${issueIdVal}::uuid and i.company_id = ${input.companyId}::uuid
+      ), '{}'::jsonb)`;
+      const tagSelectSql = sql`coalesce((
+        select jsonb_agg(tag_name order by tag_name)
+        from (
+          select e.key as tag_name
+          from ${issues} i, jsonb_each_text(i.kv_labels) as e(key, val)
+          where i.id = ${issueIdVal}::uuid and i.company_id = ${input.companyId}::uuid
+            and e.val = '' and e.key not like 'paperclip.%'
+          union
+          select ${effectiveKeySql} as tag_name
+          from ${issueLabels} il
+          inner join ${labels} l on l.id = il.label_id
+          inner join ${issues} i on i.id = il.issue_id
+          where il.issue_id = ${issueIdVal}::uuid and il.company_id = ${input.companyId}::uuid
+            and (l.label_value is null or l.label_value = '')
+            and not jsonb_exists(i.kv_labels, ${effectiveKeySql})
+        ) unified_tags
+      ), '[]'::jsonb)`;
       if (!hasExplicitIssueKv && !hasExplicitTagLabels) {
         payloadExpr = sql`(${payloadJson}::jsonb || jsonb_build_object('kvLabels', ${kvSelectSql}, 'tagLabels', ${tagSelectSql}))`;
       } else if (!hasExplicitIssueKv) {

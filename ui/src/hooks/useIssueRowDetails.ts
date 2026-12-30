@@ -3,6 +3,10 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
+import {
+  isDispatchingVisibleRowDetailInvalidation,
+  subscribeVisibleRowDetailInvalidations,
+} from "../lib/visible-row-details-invalidation";
 
 /** Enrich visible rows without replacing the index that owns membership and order. */
 export function mergeIssueRowDetails(issue: Issue, details: Issue | undefined): Issue {
@@ -63,6 +67,8 @@ function mergeRowsIntoStore(
   return next ?? (rows as Map<string, Issue>);
 }
 
+const ROW_VISIBILITY_DEBOUNCE_MS = 65;
+
 export function useIssueRowDetails(
   companyId: string | null | undefined,
   root: RefObject<HTMLElement | null>,
@@ -72,6 +78,7 @@ export function useIssueRowDetails(
 ) {
   const queryClient = useQueryClient();
   const [visibleIds, setVisibleIds] = useState<string[]>([]);
+  const [forcedRefreshIds, setForcedRefreshIds] = useState<string[]>([]);
   const [storeRevision, setStoreRevision] = useState(0);
   const storeRef = useRef<{ companyId: string; rows: Map<string, Issue>; attempted: Map<string, number> }>({
     companyId: "",
@@ -80,14 +87,22 @@ export function useIssueRowDetails(
   });
   const activeCompanyIdRef = useRef<string | null | undefined>(companyId);
   activeCompanyIdRef.current = companyId;
+  const visibleIdsRef = useRef<string[]>(visibleIds);
+  visibleIdsRef.current = visibleIds;
+  const forcedRefreshIdsRef = useRef<ReadonlySet<string>>(new Set());
+  forcedRefreshIdsRef.current = new Set(forcedRefreshIds);
   const forceFullRef = useRef(false);
-  const lastTriggeredStaleKeyRef = useRef("");
+  const lastTriggeredFetchKeyRef = useRef("");
   const syncRowsRef = useRef<(() => void) | null>(null);
 
   if (companyId && storeRef.current.companyId !== companyId) {
     storeRef.current = { companyId, rows: new Map(), attempted: new Map() };
-    lastTriggeredStaleKeyRef.current = "";
+    lastTriggeredFetchKeyRef.current = "";
   }
+
+  useEffect(() => {
+    setForcedRefreshIds([]);
+  }, [companyId]);
 
   useEffect(() => {
     const element = root.current;
@@ -100,18 +115,31 @@ export function useIssueRowDetails(
     const observed = new Set<HTMLElement>();
     const visible = new Set<HTMLElement>();
     let publishFrame: number | null = null;
+    let publishTimer: ReturnType<typeof setTimeout> | null = null;
+    let hasPublished = false;
     const flushPublish = () => {
       publishFrame = null;
+      publishTimer = null;
       const next = [...new Set([...visible].map((node) => node.dataset.issueRowDetails!))].sort().slice(0, 50);
+      if (next.length > 0) hasPublished = true;
       setVisibleIds((previous) => (previous.join(",") === next.join(",") ? previous : next));
     };
     const schedulePublish = () => {
-      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-        if (publishFrame !== null) return;
-        publishFrame = window.requestAnimationFrame(flushPublish);
-      } else {
-        flushPublish();
+      if (!hasPublished) {
+        if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+          if (publishFrame !== null) return;
+          publishFrame = window.requestAnimationFrame(flushPublish);
+        } else {
+          flushPublish();
+        }
+        return;
       }
+      if (publishFrame !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(publishFrame);
+        publishFrame = null;
+      }
+      if (publishTimer !== null) clearTimeout(publishTimer);
+      publishTimer = setTimeout(flushPublish, ROW_VISIBILITY_DEBOUNCE_MS);
     };
     const observer = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver((entries) => {
       for (const entry of entries) {
@@ -164,6 +192,10 @@ export function useIssueRowDetails(
         window.cancelAnimationFrame(publishFrame);
         publishFrame = null;
       }
+      if (publishTimer !== null) {
+        clearTimeout(publishTimer);
+        publishTimer = null;
+      }
       observer?.disconnect();
       mutations.disconnect();
     };
@@ -174,6 +206,56 @@ export function useIssueRowDetails(
   useEffect(() => {
     syncRowsRef.current?.();
   }, [rowIdentity]);
+
+  // Listen for explicit invalidations (e.g. LiveUpdatesProvider diagnostic/recovery
+  // events or reconnects) so already-cached visible rows still refresh even while
+  // the fetch query is idle (`fetchIds.length === 0`) or after prior batch queries
+  // have been garbage-collected past `gcTime`.
+  useEffect(() => {
+    if (!enabled || !companyId) return;
+    const prefix = [...queryKeys.issues.list(companyId), "visible-row-details"] as const;
+    const queueForcedRefresh = (affected: readonly string[]) => {
+      if (affected.length === 0) return;
+      setForcedRefreshIds((previous) => {
+        const merged = new Set(previous);
+        let changed = false;
+        for (const id of affected) {
+          if (!merged.has(id)) {
+            merged.add(id);
+            changed = true;
+          }
+        }
+        return changed ? [...merged].sort() : previous;
+      });
+    };
+    const unsubscribeDirect = subscribeVisibleRowDetailInvalidations(queryClient, (targetCompanyId, issueId) => {
+      if (targetCompanyId !== companyId) return;
+      const currentVisible = visibleIdsRef.current;
+      if (currentVisible.length === 0) return;
+      if (issueId) {
+        if (currentVisible.includes(issueId)) queueForcedRefresh([issueId]);
+        return;
+      }
+      queueForcedRefresh(currentVisible);
+    });
+    const unsubscribeCache = queryClient.getQueryCache().subscribe((event) => {
+      if (isDispatchingVisibleRowDetailInvalidation()) return;
+      if (event.type !== "updated" || event.action.type !== "invalidate") return;
+      const key = event.query.queryKey;
+      if (key.length < 4 || key[0] !== prefix[0] || key[1] !== prefix[1] || key[2] !== prefix[2]) return;
+      const currentVisible = visibleIdsRef.current;
+      if (currentVisible.length === 0) return;
+      const keyIds = Array.isArray(key[3]) ? (key[3] as readonly string[]) : null;
+      const affected = keyIds && keyIds.length > 0
+        ? currentVisible.filter((id) => keyIds.includes(id))
+        : currentVisible;
+      queueForcedRefresh(affected);
+    });
+    return () => {
+      unsubscribeDirect();
+      unsubscribeCache();
+    };
+  }, [companyId, enabled, queryClient]);
 
   const versions = useMemo(() => {
     const map = new Map<string, number>();
@@ -186,27 +268,54 @@ export function useIssueRowDetails(
   const versionsRef = useRef(versions);
   versionsRef.current = versions;
 
+  const storeRowsForCompany = useMemo(() => {
+    void storeRevision;
+    return storeRef.current.companyId === companyId ? storeRef.current.rows : undefined;
+  }, [companyId, storeRevision]);
+
+  const attemptedVersionsForCompany = storeRef.current.companyId === companyId
+    ? storeRef.current.attempted
+    : undefined;
+
+  const staleIds = useMemo(
+    () => selectStaleIssueRowDetailIds(visibleIds, versions, storeRowsForCompany, attemptedVersionsForCompany),
+    [visibleIds, versions, storeRowsForCompany, attemptedVersionsForCompany],
+  );
+
+  const fetchIds = useMemo(() => {
+    if (forcedRefreshIds.length === 0) return staleIds;
+    const visibleSet = new Set(visibleIds);
+    const merged = new Set(staleIds);
+    for (const id of forcedRefreshIds) {
+      if (visibleSet.has(id)) merged.add(id);
+    }
+    return [...merged].sort();
+  }, [forcedRefreshIds, staleIds, visibleIds]);
+
   const queryKey = useMemo(
-    () => [...queryKeys.issues.list(companyId ?? "__disabled__"), "visible-row-details", visibleIds] as const,
-    [companyId, visibleIds],
+    () => [...queryKeys.issues.list(companyId ?? "__disabled__"), "visible-row-details", fetchIds] as const,
+    [companyId, fetchIds],
   );
 
   const { data, error, isFetching, refetch } = useQuery({
     queryKey,
     queryFn: async ({ signal, queryKey: activeKey }) => {
       const targetCompanyId = companyId!;
-      const targetVisibleIds = activeKey[3] as readonly string[];
+      const targetFetchIds = activeKey[3] as readonly string[];
       const currentVersions = versionsRef.current;
       const store = storeRef.current.companyId === targetCompanyId ? storeRef.current : undefined;
-      const forceFull = forceFullRef.current || queryClient.getQueryState(activeKey)?.isInvalidated === true;
+      const forcedSet = forcedRefreshIdsRef.current;
+      const forceFull = forceFullRef.current
+        || queryClient.getQueryState(activeKey)?.isInvalidated === true
+        || targetFetchIds.some((id) => forcedSet.has(id));
       forceFullRef.current = false;
 
       const idsToFetch = forceFull
-        ? [...targetVisibleIds]
-        : selectStaleIssueRowDetailIds(targetVisibleIds, currentVersions, store?.rows, store?.attempted);
+        ? [...targetFetchIds]
+        : selectStaleIssueRowDetailIds(targetFetchIds, currentVersions, store?.rows, store?.attempted);
 
       if (idsToFetch.length === 0) {
-        return targetVisibleIds
+        return targetFetchIds
           .map((id) => store?.rows.get(id))
           .filter((row): row is Issue => row !== undefined);
       }
@@ -228,17 +337,25 @@ export function useIssueRowDetails(
           const previousAttempt = storeRef.current.attempted.get(id);
           storeRef.current.attempted.set(id, Math.max(previousAttempt ?? -Infinity, version));
         }
-        storeRef.current.rows = mergeRowsIntoStore(storeRef.current.rows, fetched as Issue[], forceFull);
+        const nextRows = mergeRowsIntoStore(storeRef.current.rows, fetched as Issue[], forceFull);
+        storeRef.current.rows = nextRows;
+        setStoreRevision((revision) => revision + 1);
+        const fetchedIds = new Set(idsToFetch);
+        setForcedRefreshIds((previous) => {
+          if (previous.length === 0) return previous;
+          const remaining = previous.filter((id) => !fetchedIds.has(id));
+          return remaining.length === previous.length ? previous : remaining;
+        });
       }
 
       const merged = activeCompanyIdRef.current === targetCompanyId
         ? storeRef.current.rows
         : new Map((fetched as Issue[]).map((issue) => [issue.id, issue]));
-      return targetVisibleIds
+      return targetFetchIds
         .map((id) => merged.get(id))
         .filter((row): row is Issue => row !== undefined);
     },
-    enabled: enabled && !!companyId && visibleIds.length > 0,
+    enabled: enabled && !!companyId && fetchIds.length > 0,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
@@ -257,48 +374,43 @@ export function useIssueRowDetails(
   }, [companyId, data]);
 
   const currentRows = useMemo(() => {
-    void storeRevision;
-    const rows = storeRef.current.companyId === companyId ? storeRef.current.rows : undefined;
-    if (rows?.size) return rows;
+    if (storeRowsForCompany?.size) return storeRowsForCompany;
     if (companyId && data?.length) {
       return new Map((data as Issue[]).map((issue) => [issue.id, issue]));
     }
-    return rows;
-  }, [companyId, data, storeRevision]);
+    return storeRowsForCompany;
+  }, [companyId, data, storeRowsForCompany]);
 
-  const attemptedVersionsForCompany = storeRef.current.companyId === companyId
-    ? storeRef.current.attempted
-    : undefined;
-  const staleIds = useMemo(
-    () => selectStaleIssueRowDetailIds(visibleIds, versions, currentRows, attemptedVersionsForCompany),
-    [visibleIds, versions, currentRows, attemptedVersionsForCompany],
-  );
-  const staleKey = useMemo(
-    () => staleIds.map((id) => `${id}:${versions.get(id) ?? 0}`).join(","),
-    [staleIds, versions],
-  );
+  const fetchKey = useMemo(() => {
+    const forcedSet = new Set(forcedRefreshIds);
+    return fetchIds.map((id) => `${id}:${versions.get(id) ?? 0}:${forcedSet.has(id) ? "f" : "s"}`).join(",");
+  }, [fetchIds, forcedRefreshIds, versions]);
 
   useEffect(() => {
-    if (!enabled || !companyId || visibleIds.length === 0 || !staleKey) {
-      lastTriggeredStaleKeyRef.current = "";
+    if (!enabled || !companyId || fetchIds.length === 0 || !fetchKey) {
+      lastTriggeredFetchKeyRef.current = "";
       return;
     }
     if (isFetching) return;
     const state = queryClient.getQueryState(queryKey);
     if (!state || state.status === "pending" || state.fetchStatus === "fetching") return;
-    if (lastTriggeredStaleKeyRef.current === staleKey) return;
-    lastTriggeredStaleKeyRef.current = staleKey;
+    if (lastTriggeredFetchKeyRef.current === fetchKey) return;
+    lastTriggeredFetchKeyRef.current = fetchKey;
     void refetch();
-  }, [companyId, enabled, isFetching, queryClient, queryKey, refetch, staleKey, visibleIds.length]);
+  }, [companyId, enabled, fetchIds.length, fetchKey, isFetching, queryClient, queryKey, refetch]);
 
   const retry = useCallback(() => {
     forceFullRef.current = true;
-    lastTriggeredStaleKeyRef.current = "";
+    lastTriggeredFetchKeyRef.current = "";
     if (companyId && storeRef.current.companyId === companyId) {
       storeRef.current.attempted.clear();
     }
+    if (fetchIds.length === 0 && visibleIdsRef.current.length > 0) {
+      setForcedRefreshIds([...visibleIdsRef.current]);
+      return Promise.resolve();
+    }
     return refetch();
-  }, [companyId, refetch]);
+  }, [companyId, fetchIds.length, refetch]);
 
   const enrichIssueRow = useMemo(() => (issue: Issue) => mergeIssueRowDetails(
     issue, currentRows?.get(issue.id),

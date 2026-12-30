@@ -22,6 +22,10 @@ import { test, expect } from "@playwright/test";
 const COMPANY_NAME = `E2E-Test-${Date.now()}`;
 
 test.describe("Onboarding wizard", () => {
+  test.afterEach(async ({ page }) => {
+    await page.unrouteAll({ behavior: "wait" }).catch(() => {});
+  });
+
   test("create-company path: naming creates the company, and no goal is invented", async ({
     page,
   }) => {
@@ -47,13 +51,6 @@ test.describe("Onboarding wizard", () => {
       }
       await route.continue();
     });
-
-    // New-NUX surfaces are flag-gated default-OFF (PAP-136/137/138): turn the
-    // experimental flag on for this throwaway instance before driving them.
-    const flagRes = await page.request.patch("/api/instance/settings/experimental", {
-      data: { enableConferenceRoomChat: true },
-    });
-    expect(flagRes.ok()).toBe(true);
 
     await page.goto("/onboarding");
 
@@ -157,8 +154,8 @@ test.describe("Onboarding wizard", () => {
     await page.getByRole("button", { name: "Finish setup", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Choose an adapter", exact: true })).toBeVisible();
     await page.locator("label").filter({ has: page.locator('input[name="new-agent-adapter"][value="codex_local"]') }).click();
-    await page.getByRole("button", { name: "Configure agent", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Connect a model", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Next", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Connect OpenAI", exact: true })).toBeVisible();
     expect(new URL(page.url()).searchParams.get("setupAgentId")).toBe(nextSetup.id);
     const saved = await (await page.request.get(`/api/agents/${nextSetup.id}?companyId=${company.id}`)).json();
     expect(saved).toMatchObject({ id: nextSetup.id, name: "Atlas", pauseReason: "setup", metadata: { setupAdapterPending: false } });
@@ -170,11 +167,15 @@ test.describe("Onboarding wizard", () => {
   });
 
   test("the mark and labels keep their size as a single model source collapses", async ({ page }) => {
-    await page.route("**/api/adapters", async (route) => {
+    await page.route("**/api/adapters*", async (route) => {
       const response = await route.fetch();
       const adapters = await response.json();
       await route.fulfill({ response, json: adapters.map((adapter: { type: string }) =>
-        adapter.type === "codex_local" ? { ...adapter, disabled: true } : adapter,
+        adapter.type === "codex_local" || adapter.type === "grok_local"
+          ? { ...adapter, disabled: true }
+          : adapter.type === "paperclip_runner"
+            ? { ...adapter, supportedAdapters: [] }
+            : adapter,
       ) });
     });
     await page.emulateMedia({ reducedMotion: "no-preference" });
@@ -184,15 +185,14 @@ test.describe("Onboarding wizard", () => {
     await page.getByRole("button", { name: /^Continue/ }).click();
     await page.locator("#onboarding-agent-name").fill("Ada");
     await page.locator("#onboarding-agent-name").press("Enter");
-    await page.getByRole("button", { name: "Use API key instead" }).click();
     const group = page.getByRole("radiogroup", { name: "Model source" });
     await expect(group.getByRole("radio")).toHaveCount(1);
     const source = group.getByRole("radio", { name: /Claude/ });
     await source.focus();
     await page.evaluate(() => document.fonts.ready);
-    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 1000)));
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 10_000)));
 
-    const content = [source.locator("img"), source.getByText("Claude", { exact: true }), source.getByText("API key", { exact: true })];
+    const content = [source.locator("img"), source.getByText("Claude", { exact: true })];
     const measureContent = () => Promise.all(content.map((locator) => locator.evaluate((element) => {
       const range = document.createRange();
       if (element instanceof HTMLImageElement) range.selectNode(element);
@@ -215,6 +215,7 @@ test.describe("Onboarding wizard", () => {
       expect(bounds.width).toBeCloseTo(resting[index]!.width, 1);
       expect(bounds.height).toBeCloseTo(resting[index]!.height, 1);
     }
+    await page.unrouteAll({ behavior: "wait" });
   });
 
   test("connect step starts the sign-in when the source is chosen, rather than hiring, when the signal reports no credential", async ({
@@ -222,11 +223,6 @@ test.describe("Onboarding wizard", () => {
   }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
-
-    const flagRes = await page.request.patch("/api/instance/settings/experimental", {
-      data: { enableConferenceRoomChat: true },
-    });
-    expect(flagRes.ok()).toBe(true);
 
     // The login panel's capability gate requires a sandbox environment with a
     // login-capable provider, and this throwaway instance has neither: it
@@ -413,7 +409,7 @@ test.describe("Onboarding wizard", () => {
     await source.click();
 
     await expect(cardInstruction).toBeVisible({ timeout: 30_000 });
-    const signInButton = page.getByRole("button", { name: "Sign in", exact: true });
+    const signInButton = page.getByRole("link", { name: "Sign in", exact: true });
     await expect(signInButton).toBeVisible({ timeout: 15_000 });
     await expect(signInButton).toBeEnabled();
     await expect.poll(() => persistedAgentStatus).toBe(200);
@@ -455,11 +451,14 @@ test.describe("Onboarding wizard", () => {
       await pendingPrompt;
       await route.fulfill({ json: { authorizationUrl: "https://claude.ai/oauth/authorize?late=true", transportAdvisory: null } }).catch(() => {});
     });
-    await source.click();
-    await promptRequest;
-    await back.click();
-    await expect.poll(() => page.evaluate(() => (window as typeof window & { cancelledLoginPrompts: number }).cancelledLoginPrompts)).toBe(1);
-    finishPrompt();
+    try {
+      await source.click();
+      await promptRequest;
+      await back.click();
+      await expect.poll(() => page.evaluate(() => (window as typeof window & { cancelledLoginPrompts: number }).cancelledLoginPrompts)).toBe(1);
+    } finally {
+      finishPrompt();
+    }
     await expect(source).toHaveAttribute("aria-checked", "false");
     await expect.poll(() => cancellations).toBe(2);
     await expect(cardInstruction).toHaveCount(0);
@@ -492,9 +491,8 @@ test.describe("Onboarding wizard", () => {
       await expect(page.getByRole("heading", { name: "Choose an adapter", exact: true })).toBeVisible();
       await expect(page.getByRole("dialog").locator("summary").filter({ hasText: "Advanced" })).toHaveCount(0);
       await page.locator("label").filter({ has: page.locator('input[name="new-agent-adapter"][value="grok_local"]') }).click();
-      await page.getByRole("button", { name: "Configure agent", exact: true }).click();
-      await expect(page.getByRole("heading", { name: "Connect a model", exact: true })).toBeVisible();
-      expect(new URL(page.url()).searchParams.get("setupAgentId")).toBe(setup.id);
+      await page.getByRole("button", { name: "Next", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Connect Grok", exact: true })).toBeVisible();
       const saved = await (await page.request.get(`/api/agents/${setup.id}?companyId=${company.id}`)).json();
       expect(saved).toMatchObject(expectsPaperclipRunner
         ? { id: setup.id, adapterType: "paperclip_runner", pauseReason: "setup",

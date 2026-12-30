@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { createHash } from "node:crypto";
 import { expect } from "@playwright/test";
 import type { ChatCatalogCase } from "../chat-catalog-contract.js";
@@ -125,7 +126,7 @@ function completionGate(): ChatCatalogCase {
       await expect(ctx.input.page.getByRole("heading", { name: t.title!, exact: true }).first()).toBeVisible();
       await expect(ctx.input.page.getByText(/Riley/, { exact: false }).first()).toBeVisible();
       await ctx.input.evidence("chat-catalog-pending-independent-review-opened.json", { taskId: t.id, reviewerId: state.reviewerId, status: t.status, url: ctx.input.page.url() });
-      await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+      await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(conversationComposer(ctx.input.page)).toBeVisible();
     },
     async cleanup() { await reviewer?.dispose(); reviewer = undefined; },
   };
