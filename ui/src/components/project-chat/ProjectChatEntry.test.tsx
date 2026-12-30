@@ -10,7 +10,6 @@ import {
   ProjectChatRecipientContext,
   ProjectChatTimelineContext,
   projectChatQuote,
-  projectChatWindowStart,
   type ProjectChatRecipient,
   type ProjectChatTimeline,
 } from "./project-chat-room";
@@ -64,7 +63,7 @@ describe("shared project chat entries", () => {
     act(() => root.render(
       <ProjectChatIdentityContext.Provider value={{ companyId: "c", projectId: "p", currentUserId: "dana", agentById: new Map([["mayer", mayer]]) }}>
         <ProjectChatRecipientContext.Provider value={recipient}>
-          <ProjectChatTimelineContext.Provider value={{ entries: [], otherLanes: [], failed: false, retry, ...timeline } as unknown as ProjectChatTimeline}>
+          <ProjectChatTimelineContext.Provider value={{ entries: [], otherLanes: [], shownLanes: new Set(), failed: false, retry, ...timeline } as unknown as ProjectChatTimeline}>
             {children}
           </ProjectChatTimelineContext.Provider>
         </ProjectChatRecipientContext.Provider>
@@ -123,10 +122,7 @@ describe("shared project chat entries", () => {
     expect(retry).toHaveBeenCalledOnce();
   });
 
-  it("shortens long quotes and never shows history older than what has loaded for everyone", () => {
+  it("shortens long quotes", () => {
     expect(projectChatQuote(null, `${"a".repeat(300)}\n\nb`)).toBe(`> Board: ${"a".repeat(199)}…\n\n`);
-    expect(projectChatWindowStart(10, { windowStart: 20 })).toBe(20);
-    expect(projectChatWindowStart(30, { windowStart: 20 })).toBe(30);
-    expect(projectChatWindowStart(10, null)).toBe(10);
   });
 });
