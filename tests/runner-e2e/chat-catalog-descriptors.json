@@ -1865,9 +1865,11 @@
       "chat-catalog-domains/identity-company-lifecycle.ts",
       "chat-catalog-domains/identity-support.ts",
       "chat-catalog-domains/internal-support.ts",
-      "chat-scenarios/companies.yaml"
+      "chat-scenarios/companies.yaml",
+      "chat-catalog-domains/turn-response-card.ts",
+      "chat-catalog-domains/external-support.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.identity.archive-company.v2",
+    "oracleVersion": "paperclip.chat-catalog.identity.archive-company.v3",
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 300000,

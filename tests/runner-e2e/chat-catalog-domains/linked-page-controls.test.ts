@@ -3,6 +3,7 @@ import { chromium, type Browser, type Page } from "@playwright/test";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 import { openLinkedBudget } from "./identity-budgets-costs.js";
 import { assistantConsentExternalCases } from "./external-assistant-consent.js";
+import { companyLifecycleIdentityCases } from "./identity-company-lifecycle.js";
 import { verifyHeldRequestCard } from "./runtime-resume.js";
 import { answerOnCard, questionCard } from "./turn-response-card.test-fixtures.js";
 
@@ -51,6 +52,13 @@ describe.skipIf(!executablePath && process.env.CI)("pages opened from a chat ans
     held.state.secondReply = "Morgan is still held by the budget."; await verifyHeldRequestCard(context(hidden), held);
     for (const opened of [page, hidden, once]) await opened.close();
   }, 30_000);
+  it("needs the archive answer's waiting card on the page", async () => {
+    const verifyArchive = companyLifecycleIdentityCases.find(entry => entry.scenarioId === "companies.archive-company")!.verifyResult!;
+    const answered = { ...consentAnswer(), scenarioId: "companies.archive-company", documents: [], companies: [], company: {}, agents: [] };
+    const page = await open("/chat", { "/chat": card }), blank = await open("/chat", { "/chat": "<p>Chat</p>" });
+    await verifyArchive(context(page), {}, answered);
+    await expect(verifyArchive(context(blank), {}, answered)).rejects.toThrow(); await page.close(); await blank.close();
+  }, 20_000);
   it("accepts a consent answer given on the turn's waiting question card, or as a reply", async () => {
     const page = await open("/chat", { "/chat": `${card}<p id="comment-reply">Read-only access</p>` });
     await verify(context(page), {}, consentAnswer());
