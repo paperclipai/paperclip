@@ -16,6 +16,10 @@ import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, reche
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
+import {
+  readWarmBoardChatPreflight as readWarmBoardChatPreflightImpl,
+  tryDirectClaimWarmBoardChatComment as tryDirectClaimWarmBoardChatCommentImpl,
+} from "./warm-chat-intake.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { decideUnattendedWorkLimit, holdTaskAtUnattendedWorkLimit, readUnattendedWork, unattendedWorkLimitText } from "../recovery/unattended-work-limit.js";
@@ -8228,6 +8232,33 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   return {
     enqueueWakeup,
     prefetchInteractiveCommentWake,
+    readWarmBoardChatPreflight: (input: {
+      issueId: string;
+      userId: string;
+      checkInstanceAdmin: boolean;
+    }) =>
+      Promise.all([
+        readWarmBoardChatPreflightImpl(db, input),
+        refreshRunAdmission?.() ?? null,
+      ]).then(([result]) => result),
+    tryDirectClaimWarmBoardChatComment: (
+      input: Parameters<typeof tryDirectClaimWarmBoardChatCommentImpl>[2],
+    ) =>
+      tryDirectClaimWarmBoardChatCommentImpl(
+        db,
+        {
+          refreshRunAdmission,
+          isRunAdmissionClosed,
+          activeRunExecutions,
+          requiresManualPickup,
+          canStartNewExternalBotWork,
+          attachQueuedSetupRequest,
+          releaseRunClaimedJustBeforeSuppression,
+          publishRunLifecyclePluginEvent,
+          startClaimedRun,
+        },
+        input,
+      ),
     readInteractiveCommentDirectClaimWaveInTx,
     buildInteractiveCommentDirectClaimWriteInTx,
     dispatchPendingNativeStatusWakeups,
