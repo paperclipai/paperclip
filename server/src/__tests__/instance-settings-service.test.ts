@@ -189,6 +189,7 @@ describe("instance settings service", () => {
       enableGoogleWorkspaceSelfManagedConnector: true,
       enableAwsConnector: true,
       enableAzureFoundry: false,
+      enableAwsAgentcore: false,
       enableByocStorage: false,
       enableClassicTaskInterface: false,
       enableLegacyComposerSubmit: false,

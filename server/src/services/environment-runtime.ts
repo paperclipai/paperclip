@@ -3861,6 +3861,7 @@ const INTERNAL_PLUGIN_SANDBOX_CONFIG_KEYS = new Set([
   "nativeHarnessBackup",
   "nativeWorkspaceSync",
   "foundryConnectionBoundByUserId",
+  "awsConnectionBoundByUserId",
   // The host process that holds the lease (ownership proof); never provider config.
   ENVIRONMENT_LEASE_CONTROLLER_KEY,
 ]);

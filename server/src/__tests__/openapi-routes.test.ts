@@ -28,6 +28,7 @@ const apiPrefixes: Record<string, string> = {
   "agent-profile-avatar.ts": "/api",
   "announcements.ts": "/api",
   "ai-connections.ts": "/api",
+  "aws-agentcore.ts": "/api",
   "microsoft-foundry.ts": "/api",
   "foundry-mcp.ts": "/api",
   "decision-models.ts": "/api",

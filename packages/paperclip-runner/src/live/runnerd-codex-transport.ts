@@ -676,11 +676,16 @@ function retargetRunAttachPayload(
       provider.runtimeContext = structuredClone(runtimeContext);
     }
     payload.provider = provider;
-  } else if ((provider.kind === "cursor_cloud" || provider.kind === "azure_foundry") && currentInstructions !== undefined) {
+  } else if (
+    (provider.kind === "cursor_cloud" ||
+      provider.kind === "azure_foundry" ||
+      (provider.kind === "aws_agentcore" && typeof provider.runtimeArn === "string")) &&
+    currentInstructions !== undefined
+  ) {
     provider.instructions = currentInstructions.context && runtimeContext !== undefined
       ? retargetComposedInstructions(currentInstructions.text, currentInstructions.context, runtimeContext)
       : currentInstructions.text;
-    if (provider.kind === "azure_foundry" && runtimeContext !== undefined) {
+    if ((provider.kind === "azure_foundry" || provider.kind === "aws_agentcore") && runtimeContext !== undefined) {
       provider.runtimeContext = structuredClone(runtimeContext);
     }
     payload.provider = provider;
@@ -2126,7 +2131,10 @@ export interface CapabilityRunnerdProcessEvidence {
   acpProtocolVersion: number | null;
   providerExecutionKind: "local_process" | "remote_service" | null;
   providerService:
-    "anthropic_managed_agents" | "aws_bedrock_agentcore_harness" | null;
+    | "anthropic_managed_agents"
+    | "aws_bedrock_agentcore_harness"
+    | "aws_bedrock_agentcore_runtime"
+    | null;
   runnerExited: boolean;
   runnerExitCode: number | null;
   runnerSignal: NodeJS.Signals | null;
@@ -2206,6 +2214,19 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
     maxOutputTokens: number;
     timeoutSeconds: number;
     model: string;
+  };
+  awsAgentCoreRuntimeProfile?: {
+    profileId: string;
+    connectionId: string;
+    region: string;
+    runtimeArn: string;
+    agentName: string;
+    qualifier?: string;
+    protocol: "invocations" | "a2a";
+    consoleUrl?: string;
+    enablePaperclipMcp: boolean;
+    companyContextInstructions?: string;
+    maxEstimatedSessionCostUsd: number;
   };
   azureFoundryProfile?: {
     profileId: string;
@@ -8208,7 +8229,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.options.runnerStateDirectory === undefined &&
       this.options.runnerFilesystemRoot === undefined && !this.options.prepareLaunch;
     const supportsColdRotation = supportsWarmRecovery ||
-      ((this.options.provider === "cursor_cloud" || this.options.provider === "azure_foundry") && localStateOwner);
+      ((this.options.provider === "cursor_cloud" ||
+        this.options.provider === "azure_foundry" ||
+        (this.options.provider === "aws_agentcore" && Boolean(this.options.awsAgentCoreRuntimeProfile))) &&
+        localStateOwner);
     const localRunnerStatePath = resolve(
       this.#root,
       "runner",
@@ -10637,6 +10661,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#evidence.providerService = "anthropic_managed_agents";
     } else if (runtimeIdentity.service === "aws_bedrock_agentcore_harness") {
       this.#evidence.providerService = "aws_bedrock_agentcore_harness";
+    } else if (runtimeIdentity.service === "aws_bedrock_agentcore_runtime") {
+      this.#evidence.providerService = "aws_bedrock_agentcore_runtime";
     }
     if (threadId !== null) this.#threadId = threadId;
     if (sessionId !== null) this.#sessionId = sessionId;
