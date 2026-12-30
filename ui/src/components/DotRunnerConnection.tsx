@@ -15,8 +15,8 @@ type Connection = Omit<DotConnection, "binding"> & {
 };
 
 /** Pairing codes stay in component memory and expire; never save them in config. */
-export function DotRunnerConnection({ companyId, agentId, bindingId, onBinding }: {
-  companyId?: string; agentId?: string; bindingId?: string; onBinding: (id: string) => void;
+export function DotRunnerConnection({ companyId, agentId }: {
+  companyId?: string; agentId?: string;
 }) {
   const client = useQueryClient();
   const [pairing, setPairing] = useState<DotPairing | null>(null);
@@ -45,7 +45,7 @@ export function DotRunnerConnection({ companyId, agentId, bindingId, onBinding }
     onSuccess: async () => {
       await client.cancelQueries({ queryKey: key });
       client.setQueryData<Connection>(key, previous => previous ? { ...previous, binding: null } : previous);
-      setPairing(null); onBinding("");
+      setPairing(null);
       await client.invalidateQueries({ queryKey: key });
     } });
   useEffect(() => {
@@ -53,10 +53,6 @@ export function DotRunnerConnection({ companyId, agentId, bindingId, onBinding }
     const timer = window.setTimeout(() => setPairing(null), Math.max(0, Date.parse(pairing.expiresAt) - Date.now()));
     return () => window.clearTimeout(timer);
   }, [pairing]);
-  const existingBindingId = state.data?.binding?.id;
-  useEffect(() => {
-    if (existingBindingId && existingBindingId !== bindingId && !revoke.isPending) onBinding(existingBindingId);
-  }, [existingBindingId, bindingId, onBinding, revoke.isPending]);
   if (!agentId) return <p className="text-sm text-muted-foreground">Save the agent, then return here to pair your Dot.</p>;
   const mutationError = pair.error ?? test.error ?? revoke.error;
   const b = state.data?.binding;
