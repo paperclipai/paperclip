@@ -2338,6 +2338,59 @@ describe("TaskChatThread runtime transcript selection", () => {
     }
   });
 
+  it.each([
+    { conversationMode: false, runtimeMode: "legacy" as const, adapterType: "", cause: "muse_receiver_wait", label: "Waiting for Muse connection" },
+    { conversationMode: true, runtimeMode: "native" as const, adapterType: "paperclip_runner", cause: "muse_receiver_wait", label: "Waiting for Muse connection" },
+    { conversationMode: false, runtimeMode: "legacy" as const, adapterType: "", cause: "muse_stop_wait", label: "Confirm earlier Muse worker stopped" },
+    { conversationMode: true, runtimeMode: "native" as const, adapterType: "paperclip_runner", cause: "muse_stop_wait", label: "Review unresolved Muse effects" },
+  ])("offers Muse connection links and Stop before pickup for $cause (chat=$conversationMode)", async ({ conversationMode, runtimeMode, adapterType, cause, label }) => {
+    const run = nativeRunningRun();
+    const muse = museRunnerAgent(run.agentId);
+    const onCancelRun = vi.fn(async () => {});
+    const onAdd = vi.fn(async () => {});
+    const execution: ExecutionProjection = {
+      phase: "queued", label, cause, canStop: true,
+      lastConfirmedActivityAt: null, retryAt: null, attempt: 0, maxAttempts: 3, recoveryOwner: null,
+      nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+    };
+    renderThread({ comments: [], onAdd, onCancelRun, conversationMode, issueStatus: "todo",
+      agentMap: new Map([[muse.id, muse]]), activeRun: { ...run, runtimeMode, adapterType,
+        status: "queued", startedAt: null, createdAt: new Date().toISOString(), execution } });
+    expect(container.textContent).toContain(execution.label);
+    expect(container.querySelector('a[href="/agents/my-muse/runtime"]')?.textContent).toBe("View Muse connection");
+    expect(container.querySelector('a[href="https://muse.ai"]')).toBeNull();
+    expect(container.textContent).not.toMatch(/accepted|resend/i);
+    const stop = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    expect(stop?.disabled).toBe(false);
+    await act(async () => { stop!.click(); });
+    expect(onCancelRun).toHaveBeenCalledOnce();
+    expect(onAdd).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { runtimeMode: "legacy" as const, adapterType: "" },
+    { runtimeMode: "native" as const, adapterType: "paperclip_runner" },
+  ])("offers immediate Muse review links and Stop for a held $runtimeMode offer", async ({ runtimeMode, adapterType }) => {
+    const run = nativeRunningRun();
+    const muse = museRunnerAgent(run.agentId);
+    const onCancelRun = vi.fn(async () => {});
+    const execution: ExecutionProjection = {
+      phase: "waiting_for_provider", label: "Muse paused for review", cause: "muse_offer_held", canStop: true,
+      lastConfirmedActivityAt: new Date().toISOString(), retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null,
+      nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+    };
+    renderThread({ comments: [], onAdd: async () => {}, onCancelRun, conversationMode: true, issueStatus: "in_progress",
+      agentMap: new Map([[muse.id, muse]]), activeRun: { ...run, runtimeMode, adapterType, execution } });
+    expect(container.textContent).toContain(execution.label);
+    expect(container.textContent).toContain("Check the notice in Muse’s main chat. To cancel this assignment, use Stop in Paperclip.");
+    expect(container.querySelector('a[href="https://muse.ai"]')?.textContent).toBe("Muse’s main chat");
+    expect(container.querySelector('a[href="/agents/my-muse/runtime"]')?.textContent).toBe("View Muse connection");
+    const stop = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    expect(stop?.disabled).toBe(false);
+    await act(async () => { stop!.click(); });
+    expect(onCancelRun).toHaveBeenCalledOnce();
+  });
+
   it("offers Muse connection links for queued personal chats and delayed pickup", async () => {
     const run = nativeRunningRun();
     const muse = museRunnerAgent(run.agentId);
@@ -2365,6 +2418,7 @@ describe("TaskChatThread runtime transcript selection", () => {
       expect(connectionLink()?.textContent).toBe("View Muse connection");
       expect(reviewLink()?.rel).toContain("noreferrer");
       expect(container.textContent).toContain("Muse has not accepted this assignment yet. Check Muse’s main chat for a request or safety notice.");
+      expect(container.textContent).not.toContain("Muse paused for review");
       renderThread({ ...props, activeRun: { ...run, execution } });
       expect(reviewLink()?.textContent).toBe("Muse’s main chat");
       renderThread({ ...props, activeRun: { ...run, execution: { ...execution, phase: "working", label: "Working" } } });
@@ -5571,6 +5625,46 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     show(movedOn);
     expect(takeover()).toBeNull();
     await act(async () => container.querySelector<HTMLButtonElement>(`[aria-label="Open request: ${request.title}"]`)!.click());
+    expect(takeover()).not.toBeNull();
+  });
+
+  it("keeps a governed confirmation reachable in the composer pending indicator after a newer user message", async () => {
+    const governed = {
+      ...genericPendingRequestConfirmationInteraction,
+      id: "governed-tool-action",
+      title: "Approve production deploy",
+      createdAt: old.createdAt,
+      effectiveResolverPolicySource: "company_cap" as const,
+    };
+    const show = (comments = movedOn.slice(0, 0)) => render(<TaskChatThread {...props} comments={comments} interactions={[governed]} />);
+    show();
+    expect(takeover()).not.toBeNull();
+    await act(async () => show(movedOn));
+    // Sending or having a newer user comment collapses the full takeover so typing stays free,
+    // but the governed gate must remain reachable via the composer pending indicator.
+    expect(takeover()).toBeNull();
+    expect(pendingIndicator()).not.toBeNull();
+    await act(async () => pendingIndicator()!.click());
+    expect(takeover()).not.toBeNull();
+  });
+
+  it.each(["not_creator", "human_only"] as const)("keeps a plain confirmation reachable in the composer pending indicator on a %s review issue after a newer user message", async (issueReviewPolicy) => {
+    const plainReview = {
+      ...genericPendingRequestConfirmationInteraction,
+      id: `${issueReviewPolicy}-review-confirmation`,
+      title: "Approve deliverable",
+      createdAt: old.createdAt,
+      effectiveResolverPolicySource: "requested" as const,
+    };
+    const show = (comments = movedOn.slice(0, 0)) => render(
+      <TaskChatThread {...props} issueReviewPolicy={issueReviewPolicy} comments={comments} interactions={[plainReview]} />,
+    );
+    show();
+    expect(takeover()).not.toBeNull();
+    await act(async () => show(movedOn));
+    expect(takeover()).toBeNull();
+    expect(pendingIndicator()).not.toBeNull();
+    await act(async () => pendingIndicator()!.click());
     expect(takeover()).not.toBeNull();
   });
 

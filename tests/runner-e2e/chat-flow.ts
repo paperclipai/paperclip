@@ -1,5 +1,5 @@
 import type { ChatPrivateInputs } from "./chat-private-inputs.js";
-import { chatCatalogProviderRuns, type ChatCatalogFinalRunVerifier } from "./chat-catalog-run-policy.js";
+import { chatCatalogCountedRuns, chatCatalogProviderRuns, type ChatCatalogFinalRunVerifier } from "./chat-catalog-run-policy.js";
 import { runHiringTemplateFlow } from "./hiring-template-flow.js";
 import { gradeHiringTemplateTurns } from "./hiring-template-turn-accounting.js";
 import type { HiringTemplateEvidence } from "./hiring-template-scoring.js";
@@ -1188,7 +1188,8 @@ export async function runChatFlow(input: ChatFlowInput) {
     assertChatFlowRunCount({ suiteId: execution.suite.id, task: execution.task,
       profileId: execution.profile.id, environmentId: execution.environment.id, completionEvidence,
       // Hiring must account for every actual company run, including unexpected resets.
-      runs: execution.suite.id === "hiring-templates" || completionAccounting ? runs : providerRuns(),
+      runs: execution.suite.id === "hiring-templates" || completionAccounting ? runs
+        : catalogDescriptor ? chatCatalogCountedRuns(runs.filter(run => !isResetRun(run)), issue!) : providerRuns(),
       hiringEvidence, hiringApiState: execution.suite.id === "hiring-templates"
         ? hiringEvidence!.turnApiState : undefined,
     });

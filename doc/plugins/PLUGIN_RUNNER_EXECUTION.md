@@ -131,6 +131,8 @@ Return `executionStopped: true` only after the task and its descendants stop.
 Return `sessionStateAvailable: true` only when the suspended state remains usable.
 When the provider itself ends the task or changes its exit code, such as a
 failed host check at exit, return a short `errorCode` with the status.
+Return it only when the task params have `statusErrorCodeSupported: 1`.
+An older Core rejects a status that has `errorCode`.
 Core shows it in the stopped Runner's exit evidence.
 Keep retained state when Core completes the task.
 Core checks managed plugin workspaces through their storage provider before

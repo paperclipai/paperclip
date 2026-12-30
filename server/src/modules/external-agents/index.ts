@@ -3,8 +3,9 @@ import type { Db } from "@paperclipai/db";
 import { dotPrincipalControlBodyParser, dotPrincipalControlRoutes, isDotPrincipalControlPost } from "./cloud-principal-http.js";
 
 export { museExternalAgents, withMuseQuestionGuidance } from "./muse.js";
+export { museOfferHeldSql } from "./muse-offer-delivery.js";
 export {
-  excludeWaitingMuseRuns, isReturningMuseReceiver, museDispatchMustWait,
+  excludeWaitingMuseRuns, isReturningMuseReceiver, museDispatchMustWait, museQueueWaitsByAgent, type MuseQueueWait,
   MUSE_CONTACT_PERSISTENCE_LAG_MS, notifyWaitingMuseRuns,
 } from "./muse-dispatch.js";
 export {

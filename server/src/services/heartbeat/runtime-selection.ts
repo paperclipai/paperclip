@@ -18,7 +18,7 @@ import {
 import { dotRunnerBroker } from "../dot-runner-broker.js";
 import { isAgentDirectoryCopy } from "../agent-directory-working-copies.js";
 import { isConversation } from "../agent-conversations.js";
-import { renewLegacyControllerLease } from "../legacy-controller-lease.js";
+import { legacyControllerBootId, renewLegacyControllerLease } from "../legacy-controller-lease.js";
 import { retryTransientLockContention } from "../transient-lock-contention.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { resolveHeartbeatNativeLifecyclePolicy, type NativeLifecyclePolicy } from "./native-lifecycle.js";
@@ -31,7 +31,7 @@ import { buildNativeReviewRequest } from "../native-runtime/native-review-prompt
 import type { buildExecutionContinuation } from "../execution-continuation.js";
 import type { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentHarnessType, CHAT_PROVIDERS } from "@paperclipai/shared";
 import {
@@ -62,6 +62,7 @@ import {
   isUnusedNativeSessionBootstrap,
   isUnusedLegacyNativeRetryReplacement,
   materializeNativeInteractionResponses,
+  nativeCompletionContractLockKey,
   nativeCompletionRequestsWithSources,
   nativeCompletionSource,
   nativeImmediateObjectiveSource,
@@ -112,6 +113,11 @@ import {
 } from "../native-runtime/runtime-skill-preservation.js";
 import { isPinnedPluginWorkspaceBranch } from "../native-runtime/native-plugin-workspace-finalization.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
+import { hasAttachedTaskRunner } from "../native-runtime/attached-task-runners.js";
+import {
+  hasCachedIdleWarmPluginTaskDescription,
+  hasIdleWarmPluginTaskSession,
+} from "../native-runtime/native-session-executor.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -184,6 +190,16 @@ export interface HeartbeatRuntimeSelectionInput {
   /** Optional barrier (e.g. overlapped run_output + workspace validation) awaited
    * before runtime_selection emits adapter events or writes to heartbeat_runs. */
   beforeRuntimeSelectionCommit?: () => Promise<void>;
+  /** Optional post-commit barrier (e.g. overlapped `run started` event write) awaited
+   * alongside `runtime_selection.transaction` before returning. */
+  afterRuntimeSelectionCommit?: () => Promise<void>;
+  /** Optional read-only queries pre-started in parallel with `execution_start`. */
+  prestartedReads?: {
+    previousNativeRunPromise?: Promise<Awaited<ReturnType<typeof findNativeSessionResumeRun>>>;
+     previousNativeRunSessionId?: string | null;
+    hasSwarmRequestPromise?: Promise<boolean>;
+    completionContractCandidatePromise?: Promise<PrefetchedNativeCompletionContractCandidate>;
+  };
   onAdapterEvent: (event: AdapterRuntimeEvent) => Promise<void>;
   // Teardown must observe these updates even when a later preparation step throws.
   onNativeLifecycleSelected: (telemetry: NativeLifecycleTelemetry) => void;
@@ -346,6 +362,175 @@ function resolveRuntimeLifecyclePolicy(input: HeartbeatRuntimeSelectionInput): N
     remoteSandboxTarget: sandboxTarget && !sandboxTarget.runnerTask
       ? { reusableLease: sandboxTargetHasReusableLease(sandboxTarget), idleTimeoutMs: sandboxTarget.runnerIdleTimeoutMs } : undefined,
   });
+}
+
+export function prestartHeartbeatCompletionContractCandidate(
+  db: Db,
+  input: {
+    agent: Pick<Agent, "id" | "companyId">;
+    issueRef: NonNullable<HeartbeatRuntimeSelectionInput["task"]["issueRef"]>;
+    context: Record<string, unknown>;
+    executionContinuation: HeartbeatRuntimeSelectionInput["task"]["executionContinuation"];
+    safeWakeComments: HeartbeatRuntimeSelectionInput["task"]["safeWakeComments"];
+    safeWakeCommentContext: HeartbeatRuntimeSelectionInput["task"]["safeWakeCommentContext"];
+    paperclipWakePayload: HeartbeatRuntimeSelectionInput["task"]["paperclipWakePayload"];
+  },
+): Promise<PrefetchedNativeCompletionContractCandidate> | undefined {
+  if (readNativeReviewAssignmentContext(input.context)) return undefined;
+  const { agent, issueRef, executionContinuation, safeWakeComments, safeWakeCommentContext, paperclipWakePayload } = input;
+  const currentHumanResponseId = executionContinuation?.humanResponses?.find(
+    (response) => response.id === executionContinuation.trigger.interactionId,
+  )?.id;
+  const { requests, sources } = nativeCompletionRequestsWithSources(
+    safeWakeComments.length > 0
+      ? safeWakeComments
+      : safeWakeCommentContext?.body
+        ? [safeWakeCommentContext]
+        : [],
+    {
+      requiredFullWakeCommentCount:
+        paperclipWakePayload?.fallbackFetchNeeded === true &&
+        CHAT_PROVIDERS.some((provider) => provider === paperclipWakePayload.externalChatProvider) &&
+        Array.isArray(paperclipWakePayload.commentIds)
+          ? paperclipWakePayload.commentIds.length
+          : undefined,
+    },
+  );
+  const latestComment = executionContinuation?.messages.findLast(
+    (message) =>
+      message.authorType === "user" &&
+      !message.createdByRunId &&
+      !message.deleted &&
+      message.body.trim().length > 0,
+  );
+  const latestRequest = latestComment?.body;
+  if (latestRequest && !requests.some((request) => request === latestRequest.trim())) {
+    requests.push(latestRequest.trim());
+    sources.push(nativeCompletionSource("comment", latestComment!.id, latestRequest));
+  }
+  const promise = measureRunPhase("runtime_selection.contract_ensure", () =>
+    prefetchNativeCompletionContractCandidate({
+      db,
+      companyId: agent.companyId,
+      issue: issueRef,
+      actorId: agent.id,
+      immediateRequest: currentHumanResponseId
+        ? null
+        : executionContinuation?.objective ?? safeWakeCommentContext?.body ?? null,
+      immediateRequestSource: nativeImmediateObjectiveSource({
+        issueId: issueRef.id,
+        objectiveSource: executionContinuation?.objectiveSource,
+        excluded: Boolean(currentHumanResponseId),
+      }),
+      humanResponseId: currentHumanResponseId,
+      immediateRequests: requests.length > 0 ? requests : undefined,
+      immediateRequestSources: sources,
+    }),
+  );
+  promise.catch(() => {});
+  return promise;
+}
+
+export function shouldPrefetchHeartbeatPluginTaskDescription(
+  outcome: string | undefined,
+  providerLeaseId: string,
+): boolean {
+  if (outcome === "created") return true;
+  if (!hasIdleWarmPluginTaskSession(providerLeaseId)) return false;
+  return !(
+    hasAttachedTaskRunner(providerLeaseId) &&
+    hasCachedIdleWarmPluginTaskDescription(providerLeaseId)
+  );
+}
+
+export interface PrestartedHeartbeatNativeSelectionReads {
+  readonly reads: NonNullable<HeartbeatRuntimeSelectionInput["prestartedReads"]>;
+  readonly settle: () => Promise<void>;
+}
+
+export function prestartHeartbeatNativeRuntimeSelectionReads(
+  db: Db,
+  input: {
+    run: Run;
+    agent: Agent;
+    issueRef: IssueRef | null;
+    persistedNativeExecutionInput: NativeExecutionInput | null;
+    nativeRestartRecovery: NativeRestartRecoveryClaim | undefined;
+    nativeLeaseOwner: string | undefined;
+    isDotRun: boolean;
+    taskResumeSessionId: string | null;
+    context: Record<string, unknown>;
+    executionContinuation: HeartbeatRuntimeSelectionInput["task"]["executionContinuation"];
+    safeWakeComments: HeartbeatRuntimeSelectionInput["task"]["safeWakeComments"];
+    safeWakeCommentContext: HeartbeatRuntimeSelectionInput["task"]["safeWakeCommentContext"];
+    paperclipWakePayload: HeartbeatRuntimeSelectionInput["task"]["paperclipWakePayload"];
+  },
+): PrestartedHeartbeatNativeSelectionReads {
+  const canPrestart =
+    input.agent.adapterType === "paperclip_runner" &&
+    Boolean(input.issueRef) &&
+    !input.persistedNativeExecutionInput &&
+    !input.nativeRestartRecovery &&
+    !input.nativeLeaseOwner &&
+    !input.isDotRun;
+  const previousNativeRunSessionId =
+    canPrestart && isUnusedNativeSessionBootstrap(input.run, false)
+      ? (input.run.nativeSessionId ?? input.taskResumeSessionId ?? null)
+      : null;
+  const previousNativeRunPromise =
+    canPrestart && previousNativeRunSessionId
+      ? measureRunPhase("runtime_selection.resume", () =>
+          findNativeSessionResumeRun(db, {
+            companyId: input.agent.companyId,
+            agentId: input.agent.id,
+            issueId: input.issueRef!.id,
+            normalizedSessionId: previousNativeRunSessionId,
+            currentRunId: input.run.id,
+            beforeCreatedAt: input.run.createdAt,
+          }),
+        )
+      : undefined;
+  previousNativeRunPromise?.catch(() => {});
+  const hasSwarmRequestPromise = canPrestart
+    ? measureRunPhase("runtime_selection.antigravity_swarm", () =>
+        hasRecordedAntigravitySwarmRequest(db, {
+          companyId: input.agent.companyId,
+          issueId: input.issueRef!.id,
+          runId: input.run.id,
+          retryOfRunId: input.run.retryOfRunId,
+          agent: input.agent,
+          context: input.context,
+        }),
+      )
+    : undefined;
+  hasSwarmRequestPromise?.catch(() => {});
+  const completionContractCandidatePromise =
+    canPrestart && !input.run.completionContractId
+      ? prestartHeartbeatCompletionContractCandidate(db, {
+          agent: input.agent,
+          issueRef: input.issueRef!,
+          context: input.context,
+          executionContinuation: input.executionContinuation,
+          safeWakeComments: input.safeWakeComments,
+          safeWakeCommentContext: input.safeWakeCommentContext,
+          paperclipWakePayload: input.paperclipWakePayload,
+        })
+      : undefined;
+  return {
+    reads: {
+      previousNativeRunPromise,
+      previousNativeRunSessionId,
+      hasSwarmRequestPromise,
+      completionContractCandidatePromise,
+    },
+    settle: async () => {
+      await Promise.allSettled([
+        ...(previousNativeRunPromise ? [previousNativeRunPromise] : []),
+        ...(hasSwarmRequestPromise ? [hasSwarmRequestPromise] : []),
+        ...(completionContractCandidatePromise ? [completionContractCandidatePromise] : []),
+      ]);
+    },
+  };
 }
 
 export async function prepareAndSelectHeartbeatRuntime(
@@ -563,9 +748,10 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         }
       }
       if (!persistedNativeExecutionInput) {
-        const candidate = await measureRunPhase("runtime_selection.contract_ensure", () =>
-          prefetchNativeCompletionContractCandidate(completionContractInput),
-        );
+        const candidate = await (input.prestartedReads?.completionContractCandidatePromise ??
+          measureRunPhase("runtime_selection.contract_ensure", () =>
+            prefetchNativeCompletionContractCandidate(completionContractInput),
+          ));
         return {
           contract: candidate,
           prefetchedCandidate: candidate,
@@ -635,14 +821,17 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           : Promise.resolve(null),
         needProviderEvidenceKnown ? readProviderEvidence() : Promise.resolve(false),
         canSpeculateResumeRun
-          ? measureRunPhase("runtime_selection.resume", () => findNativeSessionResumeRun(db, {
-              companyId: agent.companyId,
-              agentId: agent.id,
-              issueId: issueRef.id,
-              normalizedSessionId: speculativeSessionId!,
-              currentRunId: run.id,
-              beforeCreatedAt: run.createdAt,
-            }))
+          ? input.prestartedReads?.previousNativeRunPromise &&
+            input.prestartedReads.previousNativeRunSessionId === speculativeSessionId
+            ? input.prestartedReads.previousNativeRunPromise
+            : measureRunPhase("runtime_selection.resume", () => findNativeSessionResumeRun(db, {
+                companyId: agent.companyId,
+                agentId: agent.id,
+                issueId: issueRef.id,
+                normalizedSessionId: speculativeSessionId!,
+                currentRunId: run.id,
+                beforeCreatedAt: run.createdAt,
+              }))
           : Promise.resolve(null),
       ]);
       const reseed = portable?.reseed;
@@ -783,7 +972,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           )
         : Promise.resolve(null),
       agent.adapterType === "paperclip_runner"
-        ? measureRunPhase("runtime_selection.antigravity_swarm", () =>
+        ? input.prestartedReads?.hasSwarmRequestPromise ??
+          measureRunPhase("runtime_selection.antigravity_swarm", () =>
             hasRecordedAntigravitySwarmRequest(db, {
               companyId: agent.companyId,
               issueId: issueRef.id,
@@ -1357,11 +1547,16 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     await beforeNativeRuntimeSelection?.(run.id);
     let ownershipHeld = false;
     const runSelectionTx = () =>
-      retryTransientLockContention(async () => {
-        return measureRunTransaction(db, "runtime_selection", async (tx) => {
+      retryTransientLockContention(async () =>
+        measureRunTransaction(db, "runtime_selection", async (tx) => {
           ownershipHeld = false;
           const canPipelinePostLockVerify =
             !persistedNativeExecutionInput && !runOptions.nativeRestartRecovery;
+          const deferPostLockContractReadToWriteWave = Boolean(
+            canPipelinePostLockVerify &&
+              prefetchedContractCandidate &&
+              !prefetchedContractCandidate.needsInsert,
+          );
           const [
             issueLockResult,
             runLockResult,
@@ -1385,9 +1580,16 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                 .where(eq(heartbeatRuns.id, run.id))
                 .for("update")
                 .limit(1),
-              canPipelinePostLockVerify && prefetchedContractCandidate
-                ? verifyPrefetchedNativeCompletionContractLockInTx(tx as unknown as Db, prefetchedContractCandidate)
-                : Promise.resolve(),
+              deferPostLockContractReadToWriteWave
+                ? tx.execute(
+                    sql`select pg_advisory_xact_lock(hashtextextended(${nativeCompletionContractLockKey(
+                      prefetchedContractCandidate!.companyId,
+                      prefetchedContractCandidate!.issueId,
+                    )}, 0))`,
+                  )
+                : canPipelinePostLockVerify && prefetchedContractCandidate
+                  ? verifyPrefetchedNativeCompletionContractLockInTx(tx as unknown as Db, prefetchedContractCandidate)
+                  : Promise.resolve(),
               canPipelinePostLockVerify
                 ? bindStagedNativeRuntimeSkillAssets(tx as unknown as Db, {
                     companyId: agent.companyId,
@@ -1428,10 +1630,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           const lockedProfile = parseObject(lockedRun.runnerProfileJson);
           let runtimeSkillPreservation: Awaited<ReturnType<typeof bindStagedNativeRuntimeSkillAssets>>;
           let persistedNativeSessionId: string;
+          let requiresPostLockContractFreshnessCheck = false;
           if (canPipelinePostLockVerify && lockedProfile.nativeExecutionInput === undefined) {
             if (pipelinedContractResult.status === "rejected") throw pipelinedContractResult.reason;
             if (pipelinedSkillBindResult.status === "rejected") throw pipelinedSkillBindResult.reason;
             if (pipelinedProviderEvidenceResult.status === "rejected") throw pipelinedProviderEvidenceResult.reason;
+            requiresPostLockContractFreshnessCheck = deferPostLockContractReadToWriteWave;
             runtimeSkillPreservation = pipelinedSkillBindResult.value;
             persistedNativeSessionId = await measureRunPhase("runtime_selection.bootstrap", () =>
               prepareNativeSessionBootstrapPersistence(tx, {
@@ -1459,7 +1663,24 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               })),
             ]);
           }
-          await Promise.all([
+          const [postLockLatestContract] = await Promise.all([
+            requiresPostLockContractFreshnessCheck && prefetchedContractCandidate
+              ? tx
+                  .select({
+                    id: completionContracts.id,
+                    revision: completionContracts.revision,
+                  })
+                  .from(completionContracts)
+                  .where(
+                    and(
+                      eq(completionContracts.companyId, prefetchedContractCandidate.companyId),
+                      eq(completionContracts.issueId, prefetchedContractCandidate.issueId),
+                    ),
+                  )
+                  .orderBy(desc(completionContracts.revision))
+                  .limit(1)
+                  .then((rows) => rows[0] ?? null)
+              : Promise.resolve(null),
             prefetchedContractCandidate?.needsInsert
               ? tx.insert(completionContracts).values(prefetchedContractCandidate.row)
               : Promise.resolve(),
@@ -1600,9 +1821,19 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               })
               .onConflictDoNothing()),
           ]);
+          if (
+            requiresPostLockContractFreshnessCheck &&
+            prefetchedContractCandidate &&
+            ((postLockLatestContract?.id ?? null) !==
+              prefetchedContractCandidate.expectedLatestId ||
+              (postLockLatestContract?.revision ?? null) !==
+                prefetchedContractCandidate.expectedLatestRevision)
+          ) {
+            throw new CompletionContractPrefetchStaleError();
+          }
           return true;
-        });
-      });
+        }),
+      );
     let nativeSelected: boolean;
     for (let fallbackAttempt = 0; ; fallbackAttempt += 1) {
       try {
@@ -1654,6 +1885,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       }
     }
     if (ownershipHeld) onNativeOwnershipHeld();
+    if (input.afterRuntimeSelectionCommit) {
+      await input.afterRuntimeSelectionCommit();
+    }
     if (!nativeSelected) return { selected: false };
     if (run.runtimeMode !== "native") {
       publishLiveEvent({

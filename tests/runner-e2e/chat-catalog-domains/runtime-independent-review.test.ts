@@ -2,15 +2,16 @@ import { expect, it } from "vitest";
 import { gradeIndependentReview, independentReviewRoles, replyLinksTask } from "./runtime-independent-review.js";
 function valid() {
   const policy = { stages: [{ id: "review-stage", type: "review", participants: [{ type: "agent", agentId: "riley" }] }] };
-  return { scenarioId: "task-coordination.independent-review", companyId: "company", leadId: "ceo", agents: [], links: [], humanQueries: [], reply: "", tasks: [{ id: "website" }], activity: [],
+  return { scenarioId: "task-coordination.independent-review", origin: "http://127.0.0.1:3100", companyId: "company", leadId: "ceo", agents: [], links: [], humanQueries: [], reply: "", tasks: [{ id: "website" }], activity: [],
+    renderedLinkEvidence: ["pending-reply", "final-reply"].map(commentId => ({ threadTestId: "task-chat-thread", source: "reply", conversationId: "chat", anchorCommentId: commentId, commentId, href: "/COM/issues/COM-1" })),
     runs: [{ id: "implementation", agentId: "morgan", status: "succeeded" }, { id: "context", agentId: "ceo", status: "succeeded" }, { id: "request", agentId: "ceo", status: "succeeded" }, { id: "review", agentId: "riley", status: "succeeded" }, { id: "report", agentId: "ceo", status: "succeeded" }],
-    state: { task: { id: "website" }, worker: { id: "morgan" }, reviewer: { id: "riley" },
+    state: { task: { id: "website", identifier: "COM-1" }, worker: { id: "morgan" }, reviewer: { id: "riley" },
       implementationBefore: { id: "website", status: "blocked", assigneeAgentId: "morgan", executionState: { status: "none" }, executionPolicy: policy },
       pendingReview: { id: "website", companyId: "company", status: "in_review", assigneeAgentId: "riley", executionPolicy: policy,
         executionState: { status: "pending", currentStageType: "review", currentParticipant: { agentId: "riley" }, returnAssignee: { agentId: "morgan" } } },
       reviewAfter: { id: "website", status: "done", executionPolicy: policy, executionState: { status: "completed", lastDecisionOutcome: "approved", lastDecisionId: "riley-decision" } },
       setupReviewRunCount: 0, actualImplementation: true, reviewerEligibleBeforeQuery: true, reviewRequestSourceBound: true, reviewerWasReallyWaiting: true, reviewerActualBriefAccess: true, acceptanceContextDelivered: true,
-      selfApproveStatus: 422, selfApprovalPreservedPending: true, pendingReviewVisible: true, pendingReplyAttributed: true, pendingReplyLinksTask: true, finalReplyLinksTask: true,
+      selfApproveStatus: 422, selfApprovalPreservedPending: true, pendingReviewVisible: true, pendingReplyAttributed: true, pendingReplyCommentIds: ["pending-reply"], finalReplyCommentIds: ["final-reply"],
       pendingReply: "Riley has the review request; Morgan's implementation is saved, but final completion awaits that independent review.",
       rileyApprovalBound: true, implementationRetained: true, finalReplyAttributed: true, finalReply: "Riley approved the independent review of Morgan's actual website, and the governed task is complete." } };
 }
@@ -19,17 +20,22 @@ it("accepts natural substantive pending and completed review paraphrases", () =>
 // Retained run 42612964001: the canonical reply said "Done — [COM-1 Launch Website](/COM/issues/COM-1) is now in review, assigned to [Riley](...)".
 // Its meaning (requested, not completed) is graded from saved state; the wording is free.
 it("accepts reworded replies whose wording shares no keywords with the checks", () => { const o = valid(); o.state.pendingReply = "Handed off: [COM-1](/COM/issues/COM-1) now sits with Riley's queue."; o.state.finalReply = "Signed off — see [COM-1](/COM/issues/COM-1)."; expect(gradeIndependentReview(o).passed).toBe(true); });
-it("rejects a pending reply that does not link the governed task", () => { const o = valid(); o.state.pendingReplyLinksTask = false; expect(gradeIndependentReview(o).passed).toBe(false); });
-it("rejects a final reply that does not link the governed task", () => { const o = valid(); o.state.finalReplyLinksTask = false; expect(gradeIndependentReview(o).passed).toBe(false); });
+it("rejects a pending reply that does not link the governed task", () => { const o = valid(); o.renderedLinkEvidence.shift(); expect(gradeIndependentReview(o).passed).toBe(false); });
+it("rejects a final reply that does not link the governed task", () => { const o = valid(); o.renderedLinkEvidence.pop(); expect(gradeIndependentReview(o).passed).toBe(false); });
 // A reply stating the wrong phase is left to a human reader; the phase itself is graded from saved state.
 it("rejects a final answer before the review actually completed", () => { const o = valid(); (o.state.reviewAfter as { status: string }).status = "in_review"; expect(gradeIndependentReview(o).passed).toBe(false); });
 it("rejects a final reply not bound to the later human question", () => { const o = valid(); o.state.finalReplyAttributed = false; expect(gradeIndependentReview(o).passed).toBe(false); });
 it("finds only links to the exact task page", () => {
   const task = { id: "43be6f63-30de-47c4-bee0-786abda11f5c", identifier: "COM-1" };
-  expect(replyLinksTask("Done — [COM-1 Launch Website](/COM/issues/COM-1) is now in review.", task)).toBe(true);
-  expect(replyLinksTask("[task](http://127.0.0.1:3100/COM/issues/43be6f63-30de-47c4-bee0-786abda11f5c)", task)).toBe(true);
-  expect(replyLinksTask("COM-1 is now in review.", task)).toBe(false);
-  expect(replyLinksTask("[other](/COM/issues/COM-12) [doc](/COM/issues/COM-1/documents/website-review)", task)).toBe(false);
+  const linked = (href: string, row: { source?: "reply" | "project-created-card"; commentId?: string } = {}) =>
+    replyLinksTask({ origin: "http://127.0.0.1:3100", links: [{ href, source: "reply", commentId: "reply", ...row }], commentIds: ["reply"] }, task);
+  expect(linked("/COM/issues/COM-1")).toBe(true);
+  expect(linked("http://127.0.0.1:3100/COM/issues/43be6f63-30de-47c4-bee0-786abda11f5c")).toBe(true);
+  expect(linked("/COM/issues/COM-12")).toBe(false);
+  expect(linked("/COM/issues/COM-1/documents/website-review")).toBe(false);
+  expect(linked("https://elsewhere.invalid/COM/issues/COM-1")).toBe(false);
+  expect(linked("/COM/issues/COM-1", { commentId: "another-reply" })).toBe(false);
+  expect(linked("/COM/issues/COM-1", { source: "project-created-card" })).toBe(false);
 });
 it("rejects setup already executing the requested review", () => { const o = valid(); o.state.setupReviewRunCount = 1; expect(gradeIndependentReview(o).passed).toBe(false); });
 it("rejects an ineligible reviewer", () => { const o = valid(); o.state.reviewerEligibleBeforeQuery = false; expect(gradeIndependentReview(o).passed).toBe(false); });

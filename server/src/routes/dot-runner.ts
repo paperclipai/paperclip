@@ -2,6 +2,7 @@ import { assertSupportSessionMayMintCredentials } from "../services/cloud-suppor
 import { Router, type Request } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
+import { noFieldsBodySchema } from "../middleware/validate.js";
 import { assertBoard, assertCompanyAccess } from "./authz.js";
 import { forbidden, HttpError } from "../errors.js";
 import { publicMcpConfig, McpOAuthError } from "../services/public-mcp/oauth.js";
@@ -48,7 +49,7 @@ export function dotRunnerRoutes(db: Db, resourceUrl?: LiveOrigin<string | undefi
   router.post(invitePath, async (req, res) => {
     assertSupportSessionMayMintCredentials(req.actor);
     const { companyId, operatorId } = await inviteScope(req);
-    z.object({}).strict().parse(req.body ?? {});
+    noFieldsBodySchema.parse(req.body);
     res.set("Cache-Control", "no-store").json(await invitations.create(companyId, operatorId));
   });
   router.get(path, async (req, res) => {

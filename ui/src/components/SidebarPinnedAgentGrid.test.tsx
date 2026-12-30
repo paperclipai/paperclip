@@ -251,10 +251,15 @@ describe("SidebarPinnedAgentGrid", () => {
     expect(codieUnreadDot?.textContent).toBe("");
     expect(container.querySelector('[data-slot="pinned-agent-unread"][aria-label="Unread messages from Mayer"]')).not.toBeNull();
 
-    // Working agent (Codie) displays subtle blue glow; idle/paused agents do not.
+    // Working agent (Codie) applies a shape-hugging blue glow to the character itself
+    // rather than an outline on the rectangular tile container; idle/paused agents do not.
     expect(links[0]?.getAttribute("data-working")).toBe("true");
-    expect(links[0]?.className).toContain("pinned-agent-tile-working");
-    expect(links[0]?.querySelector('[data-slot="pinned-agent-working-glow"]')).not.toBeNull();
+    expect(links[0]?.className).not.toContain("pinned-agent-tile-working");
+    const codieGlow = links[0]?.querySelector('[data-slot="pinned-agent-working-glow"]');
+    expect(codieGlow).not.toBeNull();
+    expect(codieGlow?.className).toContain("pinned-agent-working-character");
+    expect(codieGlow?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
+    expect(codieGlow?.querySelector('[data-slot="pinned-agent-unread"]')).toBeNull();
     expect(links[1]?.getAttribute("data-working")).toBeNull();
     expect(links[1]?.querySelector('[data-slot="pinned-agent-working-glow"]')).toBeNull();
     expect(container.querySelector('[aria-label="Codie is working"]')).toBeNull();

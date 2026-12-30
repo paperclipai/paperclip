@@ -2,9 +2,11 @@ import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
+  agents,
   createDb,
   heartbeatRunEvents,
   heartbeatRuns,
+  issues,
   type Db,
 } from "@paperclipai/db";
 import { listAttentionExhaustedRuns } from "../services/attention-exhausted-runs.js";
@@ -13,7 +15,7 @@ import {
   createAttentionServiceHarness,
   describeAttentionEmbeddedPostgres,
 } from "./helpers/attention-service-harness.js";
-import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
 
 describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lookup", () => {
   const h = createAttentionServiceHarness();
@@ -435,5 +437,209 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
     ]);
     expect(mixed.has(nativeFailedId)).toBe(true);
     expect(mixed.has(legacyFailedId)).toBe(true);
+  });
+
+  it("probes heartbeat_runs by primary key instead of scanning full run history under generic plans", async () => {
+    const { companyId, workerId } = await seedCompany("PKP");
+    const openIssueId = await insertIssue({
+      companyId,
+      identifier: "PKP-OPEN",
+      title: "Open task with exhausted run",
+      status: "in_progress",
+    });
+    const closedIssueId = await insertIssue({
+      companyId,
+      identifier: "PKP-DONE",
+      title: "Settled task with historical exhausted runs",
+      status: "done",
+    });
+    const { companyId: otherCompanyId, workerId: otherWorkerId } = await seedCompany("PKO");
+    await db.execute(sql`
+      INSERT INTO ${issues} (id, company_id, identifier, title, status, assignee_agent_id)
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        'PKP-O-' || g,
+        'Open task ' || g,
+        'blocked',
+        ${workerId}::uuid
+      FROM generate_series(1, 40) AS g
+    `);
+
+    await db.execute(sql`
+      INSERT INTO ${heartbeatRuns} (id, company_id, agent_id, scope_kind, issue_id, status, error_code, created_at, updated_at, finished_at)
+      SELECT
+        gen_random_uuid(),
+        CASE WHEN g <= 1000 THEN ${companyId}::uuid ELSE ${otherCompanyId}::uuid END,
+        CASE WHEN g <= 1000 THEN ${workerId}::uuid ELSE ${otherWorkerId}::uuid END,
+        'company',
+        NULL,
+        CASE WHEN g <= 1500 THEN 'failed' ELSE 'succeeded' END,
+        CASE WHEN g <= 1500 THEN 'adapter_failed' ELSE NULL END,
+        timestamptz '2026-07-01T00:00:00Z' + (g || ' seconds')::interval,
+        timestamptz '2026-07-01T00:00:00Z' + (g || ' seconds')::interval,
+        timestamptz '2026-07-01T00:00:00Z' + (g || ' seconds')::interval
+      FROM generate_series(1, 2000) AS g
+    `);
+
+    const terminatedAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: terminatedAgentId,
+      companyId,
+      name: "Terminated Worker",
+      role: "engineer",
+      status: "terminated",
+    });
+
+    const closedExhaustedIds = Array.from({ length: 240 }, () => randomUUID());
+    const openExhaustedIdA = randomUUID();
+    const openExhaustedIdB = randomUUID();
+    const unkeyedExhaustedId = randomUUID();
+    const terminatedExhaustedId = randomUUID();
+
+    await db.insert(heartbeatRuns).values([
+      ...closedExhaustedIds.map((id, idx) => ({
+        id,
+        companyId,
+        agentId: workerId,
+        scopeKind: "issue" as const,
+        issueId: closedIssueId,
+        status: "failed",
+        errorCode: "adapter_failed",
+        createdAt: new Date(Date.UTC(2026, 6, 5, 0, 0, idx)),
+        updatedAt: new Date(Date.UTC(2026, 6, 5, 0, 0, idx)),
+        finishedAt: new Date(Date.UTC(2026, 6, 5, 0, 0, idx)),
+      })),
+      {
+        id: openExhaustedIdA,
+        companyId,
+        agentId: workerId,
+        scopeKind: "issue",
+        issueId: openIssueId,
+        status: "failed",
+        error: "first open failure",
+        errorCode: "adapter_failed",
+        createdAt: new Date("2026-07-12T10:00:00.000Z"),
+        updatedAt: new Date("2026-07-12T10:00:00.000Z"),
+        finishedAt: new Date("2026-07-12T10:00:00.000Z"),
+      },
+      {
+        id: openExhaustedIdB,
+        companyId,
+        agentId: workerId,
+        scopeKind: "issue",
+        nativeIssueId: openIssueId,
+        status: "timed_out",
+        error: "second open timeout",
+        errorCode: "adapter_timeout",
+        createdAt: new Date("2026-07-12T10:05:00.000Z"),
+        updatedAt: new Date("2026-07-12T10:05:00.000Z"),
+        finishedAt: new Date("2026-07-12T10:05:00.000Z"),
+      },
+      {
+        id: unkeyedExhaustedId,
+        companyId,
+        agentId: workerId,
+        scopeKind: "company",
+        status: "failed",
+        error: "company run failure",
+        errorCode: "adapter_failed",
+        contextSnapshot: {},
+        createdAt: new Date("2026-07-12T10:10:00.000Z"),
+        updatedAt: new Date("2026-07-12T10:10:00.000Z"),
+        finishedAt: new Date("2026-07-12T10:10:00.000Z"),
+      },
+      {
+        id: terminatedExhaustedId,
+        companyId,
+        agentId: terminatedAgentId,
+        scopeKind: "issue",
+        issueId: openIssueId,
+        status: "failed",
+        error: "terminated agent failure",
+        errorCode: "adapter_failed",
+        createdAt: new Date("2026-07-12T10:15:00.000Z"),
+        updatedAt: new Date("2026-07-12T10:15:00.000Z"),
+        finishedAt: new Date("2026-07-12T10:15:00.000Z"),
+      },
+    ]);
+
+    await db.insert(heartbeatRunEvents).values(
+      [...closedExhaustedIds, openExhaustedIdA, openExhaustedIdB, unkeyedExhaustedId, terminatedExhaustedId].map((runId) => ({
+        companyId,
+        agentId: runId === terminatedExhaustedId ? terminatedAgentId : workerId,
+        runId,
+        seq: 1,
+        eventType: "lifecycle",
+        message: "Bounded retry exhausted after 4 scheduled attempts",
+      })),
+    );
+
+    await db.$client.unsafe("ANALYZE heartbeat_runs, heartbeat_run_events, issues, agents");
+
+    const { result: activeRows, queries: activeQueries } = await captureClientQueries(db, () =>
+      listAttentionExhaustedRuns(db, companyId, {
+        excludeClosedIssues: true,
+        compact: true,
+      }),
+    );
+    expect(activeRows.map((row) => row.id)).toEqual([
+      unkeyedExhaustedId,
+      openExhaustedIdB,
+      openExhaustedIdA,
+    ]);
+
+    const fullHistoryRows = await listAttentionExhaustedRuns(db, companyId, {
+      excludeClosedIssues: false,
+      compact: false,
+    });
+    expect(fullHistoryRows).toHaveLength(243);
+    expect(fullHistoryRows.some((row) => row.id === terminatedExhaustedId)).toBe(false);
+    expect(fullHistoryRows[0]?.id).toBe(unkeyedExhaustedId);
+    expect(fullHistoryRows[0]?.error).toBe("company run failure");
+    expect(fullHistoryRows[0]?.exhaustionMessage).toBe("Bounded retry exhausted after 4 scheduled attempts");
+
+    const collectNodes = (node: Record<string, unknown>): Array<Record<string, unknown>> => {
+      const children = Array.isArray(node.Plans) ? (node.Plans as Array<Record<string, unknown>>) : [];
+      return [node, ...children.flatMap(collectNodes)];
+    };
+
+    const autoTree = await db.$client.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL plan_cache_mode = auto");
+      const rows = (await tx.unsafe(
+        `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${activeQueries[0]!.query}`,
+        activeQueries[0]!.params as never[],
+      )) as Array<{ "QUERY PLAN": Array<{ Plan?: Record<string, unknown> }> }>;
+      return rows[0]?.["QUERY PLAN"]?.[0]?.Plan ?? {};
+    });
+    const autoNodes = collectNodes(autoTree);
+    const autoBuffers = Number(autoTree["Shared Hit Blocks"] ?? 0) + Number(autoTree["Shared Read Blocks"] ?? 0);
+    expect(autoNodes.filter((n) => n["Node Type"] === "Seq Scan" && n["Relation Name"] === "heartbeat_runs")).toEqual([]);
+    expect(autoNodes.filter((n) => n["Index Name"] === "heartbeat_runs_attention_history_idx")).toEqual([]);
+    expect(autoNodes.some((n) => n["Index Name"] === "heartbeat_runs_pkey")).toBe(true);
+
+    const genericTree = await explainGenericPlanTree(db, activeQueries[0]!);
+    const genericNodes = collectNodes(genericTree);
+    const genericSeqScansOnRuns = genericNodes.filter(
+      (n) => n["Node Type"] === "Seq Scan" && n["Relation Name"] === "heartbeat_runs",
+    );
+    const genericHistoryIdxScans = genericNodes.filter(
+      (n) => n["Index Name"] === "heartbeat_runs_attention_history_idx",
+    );
+    const genericBuffers =
+      Number(genericTree["Shared Hit Blocks"] ?? 0) + Number(genericTree["Shared Read Blocks"] ?? 0);
+
+    const genericPkeyScans = genericNodes.filter((n) => n["Index Name"] === "heartbeat_runs_pkey");
+    const totalGenericRunRowsTouched = genericPkeyScans.reduce(
+      (sum, n) => sum + Number(n["Actual Rows"] ?? 0) * Number(n["Actual Loops"] ?? 1),
+      0,
+    );
+
+    expect(genericSeqScansOnRuns).toEqual([]);
+    expect(genericHistoryIdxScans).toEqual([]);
+    expect(genericPkeyScans.length).toBeGreaterThanOrEqual(2);
+    expect(totalGenericRunRowsTouched).toBeLessThanOrEqual(250);
+    expect(autoBuffers).toBeLessThan(1_500);
+    expect(genericBuffers).toBeLessThan(1_500);
   });
 });
