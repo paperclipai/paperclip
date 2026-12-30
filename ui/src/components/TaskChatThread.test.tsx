@@ -2365,6 +2365,18 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(readConnection).not.toHaveBeenCalled();
     renderThread({ ...props, activeRun });
     await vi.waitFor(() => expect(copy()).not.toBeNull());
+
+    readConnection.mockResolvedValueOnce({ ...connection, binding: { ...binding, pickupOffer: undefined } });
+    await act(async () => { copy()!.click(); });
+    expect(readConnection).toHaveBeenCalledTimes(2);
+    expect(write).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[aria-label="Setup prompt"]')).toBeNull();
+    await refreshPickup();
+    expect(copy()).not.toBeNull();
+
+    write.mockRejectedValueOnce(new Error("clipboard is unavailable"));
+    await act(async () => { copy()!.click(); });
+    await vi.waitFor(() => expect(document.body.querySelector<HTMLTextAreaElement>('textarea[aria-label="Setup prompt"]')?.value).toContain(run.id));
     await act(async () => { copy()!.click(); });
     const prompt = write.mock.calls.at(-1)?.[0];
     for (const value of [agent.companyId, agent.id, run.id, bindingId, assignmentId]) expect(prompt).toContain(value);
@@ -2395,7 +2407,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     await vi.waitFor(() => expect(copy()).not.toBeNull());
     renderThread({ ...props, activeRun: { ...run, execution: { ...execution, phase: "working", label: "Working" } } });
     expect(copy()).toBeNull();
-    expect(write).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(2);
   });
 
   it("copies only the current Duet run for queued and offered work and removes the link on acceptance", async () => {

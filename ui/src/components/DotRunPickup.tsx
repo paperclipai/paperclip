@@ -43,13 +43,20 @@ export function DotRunPickup({ companyId, issueId, agentId, runId, userId }: {
     const timer = window.setTimeout(() => setExpiredDeadline(deadline), Math.max(0, deadline - performance.now()));
     return () => window.clearTimeout(timer);
   }, [deadline]);
-  if (!currentOperator || !offer.isSuccess || !offer.isFetchedAfterMount || offer.isFetching
+  if (!currentOperator || !offer.isSuccess || !offer.isFetchedAfterMount
     || !offer.data || deadline === expiredDeadline || offer.data.deadline <= performance.now()) return null;
 
   const { bindingId, generation, assignmentId } = offer.data;
+  const validatePrompt = async () => {
+    const current = await offer.refetch();
+    return current.isSuccess && !!current.data && current.data.deadline > performance.now()
+      && current.data.bindingId === bindingId && current.data.generation === generation
+      && current.data.assignmentId === assignmentId;
+  };
   return <AgentSetupPrompt key={assignmentId}
     prompt={dotPickupPrompt({ companyId, agentId, runId, userId, bindingId, generation, assignmentId })}
     label="Copy Dot pickup prompt" title="Resume this chat in Dot"
     description="Paste this into your already connected Dot. If the offer is still available, Dot can continue this run and reply here."
+    validatePrompt={validatePrompt}
     agent={{ name: "Dot", src: "/brands/adapters/openai-dot.svg" }} />;
 }

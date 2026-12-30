@@ -22,6 +22,7 @@ export interface AgentSetupPromptProps {
   className?: string;
   /** Carry over the clipboard result when generating a prompt already copied it. */
   initialCopyStatus?: "idle" | "copied" | "failed";
+  validatePrompt?: () => Promise<boolean>;
   onCopied?: () => void;
   /** Brand a handoff for one recipient; omit for the general agent logo stack. */
   agent?: { name: string; className?: string } & ({ src: string; icon?: never } | { icon: ReactNode; src?: never });
@@ -75,6 +76,7 @@ export function AgentSetupPrompt({
   align = "start",
   className,
   initialCopyStatus = "idle",
+  validatePrompt,
   onCopied,
   agent,
 }: AgentSetupPromptProps) {
@@ -169,6 +171,16 @@ export function AgentSetupPrompt({
     const attempt = ++copyAttempt.current;
     setStatus("copying");
     try {
+      if (validatePrompt) {
+        const current = await Promise.resolve().then(validatePrompt).catch(() => false);
+        if (attempt !== copyAttempt.current) return;
+        if (!current) {
+          changeOpen(false);
+          setStatus("idle");
+          return;
+        }
+        if (!open) changeOpen(true);
+      }
       await copyTextToClipboard(prompt);
       if (attempt === copyAttempt.current) {
         setStatus("copied");
@@ -193,8 +205,8 @@ export function AgentSetupPrompt({
             onClick={(event) => {
               // The trigger remains a copy action while open. Dismiss with
               // Close, Escape, or outside interaction without writing again.
-              if (open) event.preventDefault();
-              else activationOrigins.current = readLogoPositions(flyingLogos.current ?? triggerLogos.current);
+              if (open || validatePrompt) event.preventDefault();
+              if (!open) activationOrigins.current = readLogoPositions(flyingLogos.current ?? triggerLogos.current);
               void copyPrompt();
             }}
             className={cn("agent-setup-trigger h-auto min-h-10 max-w-full gap-3 whitespace-normal text-left", variant === "ghost" && "w-full justify-start", className)}
