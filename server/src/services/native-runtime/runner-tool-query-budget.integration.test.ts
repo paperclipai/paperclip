@@ -293,7 +293,7 @@ describe("runner tool query budget", () => {
   it("gives a task document read the text of its open review comments", async () => {
     const { f, execute } = await measuredAuthority();
     const document = (await documentService(server.db).getIssueDocumentByKey(f.issueId, "notes", { companyId: f.companyId }))!;
-    const projection = projectMarkdownToText(document.body);
+    const projection = projectMarkdownToText(document.body!);
     const start = projection.text.indexOf("silver-wren");
     await documentAnnotationService(server.db).createThread(f.issueId, "notes", {
       baseRevisionId: document.latestRevisionId!, baseRevisionNumber: document.latestRevisionNumber!,
