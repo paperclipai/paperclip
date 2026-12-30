@@ -23,6 +23,7 @@ import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_COMPLETED_TURN_CLEANUP_MESSAGE,
   nativeCheckpointRecordsCompletedTurn } from "./completed-turn-cleanup.js";
 import { prepareCursorCloudRuntime } from "./cursor-cloud-runtime.js";
 import { prepareAzureFoundryRuntime, type AzureFoundryExecutionInput } from "./azure-foundry-runtime.js";
+import { prepareAwsAgentCoreRuntime, type AwsAgentCoreRuntimeExecutionInput } from "./aws-agentcore-runtime.js";
 import { revokeFoundryRunMcpTokensForRun } from "./foundry-mcp-service.js";
 import { LocalRuntimeApiListenerClosedError, resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
 import { sandboxProviderFailureLabel } from "../remote-workspace-transport.js";
@@ -3738,6 +3739,13 @@ function nativeProviderSessionScope(execution: NativeExecutionInput) {
         profileId: execution.provider.managedProfile.profileId,
       };
     case "aws_agentcore":
+      if ("awsAgentCoreRuntimeProfile" in execution.provider) {
+        return {
+          kind: execution.provider.kind,
+          profileId: execution.provider.awsAgentCoreRuntimeProfile.profileId,
+          protocol: execution.provider.awsAgentCoreRuntimeProfile.protocol,
+        };
+      }
       return {
         kind: execution.provider.kind,
         profileId: execution.provider.agentCoreProfile.profileId,
@@ -11537,11 +11545,16 @@ export function providerSessionIdentityFromDurableProviderState(input: {
     case "aws_agentcore":
     case "azure_foundry": {
       const descriptor = record(state.descriptor);
+      const expectedDescriptorKind =
+        input.execution.provider.kind === "aws_agentcore" &&
+        "awsAgentCoreRuntimeProfile" in input.execution.provider
+          ? "aws_agentcore_runtime"
+          : input.execution.provider.kind;
       if (
         state.schema !== MANAGED_PROVIDER_STATE_SCHEMA ||
         state.lifecycle !== "suspended" ||
         state.normalizedSessionId !== expectedSessionId ||
-        descriptor.kind !== input.execution.provider.kind ||
+        descriptor.kind !== expectedDescriptorKind ||
         !nonEmptyString(state.providerSessionId) ||
         state.activeTurnId !== null
       ) {
@@ -15602,7 +15615,11 @@ async function executePaperclipNativeSessionAttempt(
     onEventBatch: input.onEventBatch,
     onFinish: () => {
       if (nativeRunRecoveryFlushers.get(traceRunId) === flushRecovery) nativeRunRecoveryFlushers.delete(traceRunId);
-      if (input.execution.provider.kind === "azure_foundry") {
+      if (
+        input.execution.provider.kind === "azure_foundry" ||
+        (input.execution.provider.kind === "aws_agentcore" &&
+          "awsAgentCoreRuntimeProfile" in input.execution.provider)
+      ) {
         revokeFoundryRunMcpTokensForRun(traceRunId);
       }
     },
@@ -26819,6 +26836,17 @@ async function createRunnerdBackendWithinSessionClaim(
       })
     : null;
   if (azureFoundryRuntime) effectiveRunnerEnvironmentBase = azureFoundryRuntime.environment;
+  const awsAgentCoreRuntime =
+    input.execution.provider.kind === "aws_agentcore" &&
+    "awsAgentCoreRuntimeProfile" in input.execution.provider
+      ? await prepareAwsAgentCoreRuntime({
+          db: input.db,
+          execution: input.execution as AwsAgentCoreRuntimeExecutionInput,
+          environment: effectiveRunnerEnvironmentBase,
+          runnerPublicUrl: input.runnerPublicUrl,
+        })
+      : null;
+  if (awsAgentCoreRuntime) effectiveRunnerEnvironmentBase = awsAgentCoreRuntime.environment;
   const effectiveRunnerEnvironment: NodeJS.ProcessEnv = remoteRuntimeRoot
     ? {
         ...effectiveRunnerEnvironmentBase,
@@ -27102,22 +27130,31 @@ async function createRunnerdBackendWithinSessionClaim(
               },
             }
           : {}),
-        ...(input.execution.provider.kind === "aws_agentcore"
+        ...(input.execution.provider.kind === "aws_agentcore" &&
+        "awsAgentCoreRuntimeProfile" in input.execution.provider
           ? {
-              agentCoreProfile: {
-                ...input.execution.provider.agentCoreProfile,
+              awsAgentCoreRuntimeProfile: {
+                ...input.execution.provider.awsAgentCoreRuntimeProfile,
                 maxEstimatedSessionCostUsd:
                   input.execution.provider.maxEstimatedSessionCostUsd,
-                maxIterations:
-                  input.execution.provider.invocationLimits.maxIterations,
-                maxOutputTokens:
-                  input.execution.provider.invocationLimits.maxOutputTokens,
-                timeoutSeconds:
-                  input.execution.provider.invocationLimits.timeoutSeconds,
-                model: input.execution.provider.model,
               },
             }
-          : {}),
+          : input.execution.provider.kind === "aws_agentcore"
+            ? {
+                agentCoreProfile: {
+                  ...input.execution.provider.agentCoreProfile,
+                  maxEstimatedSessionCostUsd:
+                    input.execution.provider.maxEstimatedSessionCostUsd,
+                  maxIterations:
+                    input.execution.provider.invocationLimits.maxIterations,
+                  maxOutputTokens:
+                    input.execution.provider.invocationLimits.maxOutputTokens,
+                  timeoutSeconds:
+                    input.execution.provider.invocationLimits.timeoutSeconds,
+                  model: input.execution.provider.model,
+                },
+              }
+            : {}),
         ...(input.execution.provider.kind === "azure_foundry"
           ? {
               azureFoundryProfile: {
@@ -27394,25 +27431,26 @@ async function createRunnerdBackendWithinSessionClaim(
       const detach = session.detachControllerForRestart?.bind(session);
       if (detach) session.detachControllerForRestart = async () => { cursorCloudRuntime.unregister(); return detach(); };
     }
-    if (azureFoundryRuntime && !boundManagedSessions.has(session)) {
+    const remoteMcpRuntime = azureFoundryRuntime ?? awsAgentCoreRuntime;
+    if (remoteMcpRuntime && !boundManagedSessions.has(session)) {
       boundManagedSessions.add(session);
       const close = session.close.bind(session);
       session.close = async (options) => {
         try {
           return await close(options);
         } finally {
-          azureFoundryRuntime.revoke();
+          remoteMcpRuntime.revoke();
         }
       };
       const cancel = session.cancel?.bind(session);
-      if (cancel) session.cancel = (...args) => { azureFoundryRuntime.revoke(); return cancel(...args); };
+      if (cancel) session.cancel = (...args) => { remoteMcpRuntime.revoke(); return cancel(...args); };
       const detach = session.detachControllerForRestart?.bind(session);
       if (detach) {
         session.detachControllerForRestart = async () => {
           try {
             return await detach();
           } finally {
-            azureFoundryRuntime.revoke();
+            remoteMcpRuntime.revoke();
           }
         };
       }
@@ -27567,7 +27605,7 @@ async function createRunnerdBackendWithinSessionClaim(
         const managed = wrapManagedSession(session);
         await recordAdmittedProviderPack(managed, sessionInput.identity, Boolean(adoptedProcess));
         return managed;
-      } catch (error) { cursorCloudRuntime?.unregister(); azureFoundryRuntime?.revoke(); throw error; }
+      } catch (error) { cursorCloudRuntime?.unregister(); azureFoundryRuntime?.revoke(); awsAgentCoreRuntime?.revoke(); throw error; }
     },
     recoverSession: async (snapshot, options) => {
       cursorCloudRuntime?.register({ cleanupOnly: true });
@@ -27575,9 +27613,9 @@ async function createRunnerdBackendWithinSessionClaim(
         const result = backend.recoverSession ? await backend.recoverSession(snapshot, options) : { recovered: false, reason: "driver does not support recovery" };
         const session = result.session ? wrapManagedSession(result.session) : undefined;
         if (result.recovered && session) await recordAdmittedProviderPack(session, snapshot.identity, Boolean(adoptedProcess));
-        if (!result.recovered || !session) { cursorCloudRuntime?.unregister(); azureFoundryRuntime?.revoke(); }
+        if (!result.recovered || !session) { cursorCloudRuntime?.unregister(); azureFoundryRuntime?.revoke(); awsAgentCoreRuntime?.revoke(); }
         return session ? { ...result, session } : result;
-      } catch (error) { cursorCloudRuntime?.unregister(); azureFoundryRuntime?.revoke(); throw error; }
+      } catch (error) { cursorCloudRuntime?.unregister(); azureFoundryRuntime?.revoke(); awsAgentCoreRuntime?.revoke(); throw error; }
     },
     openReplacementSession: async (sessionInput, previous) => {
       if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
@@ -27647,7 +27685,7 @@ async function createRunnerdBackendWithinSessionClaim(
         const managed = wrapManagedSession(session);
         await recordAdmittedProviderPack(managed, sessionInput.identity, false);
         return managed;
-      } catch (error) { cursorCloudRuntime?.unregister(); azureFoundryRuntime?.revoke(); throw error; }
+      } catch (error) { cursorCloudRuntime?.unregister(); azureFoundryRuntime?.revoke(); awsAgentCoreRuntime?.revoke(); throw error; }
     },
   } satisfies ManagedRunnerdBackend;
   if (settledWarmRelaunch) {

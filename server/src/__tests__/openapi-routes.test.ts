@@ -28,6 +28,7 @@ const apiPrefixes: Record<string, string> = {
   "agent-profile-avatar.ts": "/api",
   "announcements.ts": "/api",
   "ai-connections.ts": "/api",
+  "aws-agentcore.ts": "/api",
   "microsoft-foundry.ts": "/api",
   "foundry-mcp.ts": "/api",
   "decision-models.ts": "/api",
@@ -380,6 +381,12 @@ function loadSpecRoutes() {
 }
 
 describe("openapi routes", () => {
+  it("does not tell agents to turn on fast responses in a setting that no longer exists", () => {
+    const { description } = buildOpenApiSpec().paths["/api/companies/{companyId}/fast-response"].get;
+    expect(description).toContain("/<prefix>/company/settings/connections");
+    expect(description).not.toMatch(/instance admin|experimental/i);
+  });
+
   it("describes cached link results with the lookup shape and shared batch bound", () => {
     const paths = buildOpenApiSpec().paths;
     const batch = paths["/api/companies/{companyId}/link-previews/cached"].get;
@@ -498,11 +505,11 @@ describe("openapi routes", () => {
     expect(spec.paths["/api/issues/{id}/interactions/{interactionId}/withdraw"].post["x-paperclip-authorization"]).toEqual({ actor: "board_or_agent" });
   });
 
-  it("points agents to resolve-from-comment to record a person's decline and keeps withdraw for their own obsolete card", () => {
+  it("points agents to resolve-from-comment to record a person's decline and keeps withdraw for an obsolete card they created or own the task of", () => {
     const spec = buildOpenApiSpec() as any;
     const interaction = "/api/issues/{id}/interactions/{interactionId}";
     for (const summary of [spec.paths[`${interaction}/cancel`].post.summary, spec.paths[`${interaction}/withdraw`].post.summary]) {
-      expect(summary).toContain("only for the agent's own obsolete card");
+      expect(summary).toContain("only for an obsolete card that the agent created or that is on a task assigned to it");
       expect(summary).toContain(`POST ${interaction}/resolve-from-comment`);
       expect(summary).toContain("when the card's resolver policy allows");
       expect(summary).toContain("to accept or decline a confirmation card on the person's explicit instruction");
@@ -581,6 +588,18 @@ describe("openapi routes", () => {
       expect(spec.paths[path].patch.description).toContain("/<prefix>/company/settings/members");
     }
     expect(spec.paths["/api/companies/{companyId}/members"].get.description).toContain("/<prefix>/company/settings/members");
+  });
+
+  it("says how a person arranges their sidebar and installs a local plugin", () => {
+    const paths = buildOpenApiDocument().paths as Record<string, Record<string, { description?: string }>>;
+    const sidebar = "/api/companies/{companyId}/sidebar-preferences/me";
+    for (const operation of [paths[sidebar].get, paths[sidebar].put, paths[`${sidebar}/pins`].get, paths[`${sidebar}/pins`].put]) {
+      expect(operation.description).toContain("/<prefix>/projects");
+      expect(operation.description).toContain("is not saved, and has no API operation");
+    }
+    const install = paths["/api/plugins/install"].post.description;
+    expect(install).toContain("/<prefix>/company/settings/instance/plugins");
+    expect(install).toContain("paperclipai plugin install --local <absolute path>");
   });
 
   it("separates a queued message from its task, and names where archived companies and routine firings are found", () => {
@@ -836,6 +855,13 @@ describe("openapi routes", () => {
       expect(operation.description).toContain("Agent credentials cannot read or change these settings");
       expect(operation.description).toContain("Status Cards via enableStatusCards");
     }
+  });
+
+  it("names the hosting operator instead of plugin install controls that are hidden", () => {
+    const { description } = applyPluginSettingsVisibility(buildOpenApiDocument(), new Set(["instance.plugins"])).paths["/api/plugins/install"].post;
+    expect(description).toContain("controlled by the hosting operator");
+    expect(description).not.toContain("/instance/plugins");
+    expect(description).not.toContain("paperclipai plugin install");
   });
 
   it("names the hosting operator instead of a hidden Experimental settings page", () => {

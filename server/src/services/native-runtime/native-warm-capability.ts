@@ -1,4 +1,4 @@
-import { agentHarnessName } from "@paperclipai/shared";
+import { agentHarnessName, isAwsAgentCoreRuntimeAgentConfig } from "@paperclipai/shared";
 import { resolvePaperclipRunnerProviderProfile, type PaperclipRunnerProviderProfile } from "./provider-profile.js";
 
 type WarmProviderSelection = { backend: PaperclipRunnerProviderProfile["backend"]; acpxAgent?: unknown };
@@ -30,6 +30,7 @@ const PER_TURN_ONLY_BACKENDS: ReadonlySet<PaperclipRunnerProviderProfile["backen
   "muse_external",
   "cursor_cloud_api",
   "azure_foundry_agent_api",
+  "aws_agentcore_runtime_api",
 ]);
 
 const DECLARED_PROVIDER_BACKENDS: ReadonlyMap<string, PaperclipRunnerProviderProfile["backend"]> = new Map([
@@ -46,6 +47,9 @@ function resolveDeclaredWarmProviderSelection(adapterConfig: unknown): WarmProvi
   const config = adapterConfig as Record<string, unknown>;
   if (config.provider === "acpx") {
     return { backend: "acpx_runtime", acpxAgent: config.acpxAgent ?? "claude" };
+  }
+  if (config.provider === "aws_agentcore" && isAwsAgentCoreRuntimeAgentConfig(config)) {
+    return { backend: "aws_agentcore_runtime_api" };
   }
   const backend = typeof config.provider === "string" ? DECLARED_PROVIDER_BACKENDS.get(config.provider) : undefined;
   return backend ? { backend } : null;

@@ -119,7 +119,7 @@ export const runtimeIndependentReviewCases = [runtimeDefinition("task-coordinati
     actualImplementation: true, setupReviewRunCount: 0, setupRunIds: acknowledged.runs.map(row => row.id), reviewerEligibleBeforeQuery: reviewer.lifecycleState === "ready" && ["active", "idle"].includes(reviewer.status ?? "") };
 }, gradeIndependentReview, {
   authentication: "human-session", setupHumanMessageCount: 1, expectedHumanMessageCount: 3, expectedRunCount: 7, minimumRunCount: 5, attemptTimeoutMs: 1_020_000,
-  oracleVersion: "paperclip.chat-catalog.runtime.independent-review.v10",
+  oracleVersion: "paperclip.chat-catalog.runtime.independent-review.v11",
   sourceFiles: ["chat-catalog-domains/runtime-independent-review.ts", "chat-catalog-domains/run-roles.ts", "chat-catalog-domains/saved-human-pause.ts", "chat-catalog-domains/runtime-task-reports.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-run-policy.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/identity-support.ts", "registered-artifact.ts", "chat-rendered-links.ts", "product-journeys/task-panel.ts", "chat-scenarios/task-coordination.yaml"],
   async act(ctx, state) {
     const task = state.task as Issue, reviewer = state.reviewer as Entity;

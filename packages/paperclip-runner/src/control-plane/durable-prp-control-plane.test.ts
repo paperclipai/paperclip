@@ -3845,6 +3845,51 @@ it.each([undefined, {}, {
   } finally { vi.unstubAllEnvs(); }
 });
 
+it.each([undefined, {}, {
+  AWS_AGENTCORE_ACCESS_KEY_ID: "explicit-aws-access-key",
+  AWS_AGENTCORE_SECRET_ACCESS_KEY: "explicit-aws-secret-key",
+  AWS_AGENTCORE_SESSION_TOKEN: "explicit-aws-session-token",
+  AWS_AGENTCORE_CREDENTIALS_EXPIRES_AT_UNIX: "1800000000",
+  AWS_AGENTCORE_CREDENTIALS_REFRESH_URL: "https://relay.example.test/api/mcp/foundry-run/11111111-1111-4111-8111-111111111111",
+  AWS_AGENTCORE_CREDENTIALS_REFRESH_BEARER: "explicit-aws-refresh-token",
+  AWS_AGENTCORE_ENDPOINT_OVERRIDE: "http://127.0.0.1:43129",
+  PAPERCLIP_AGENTCORE_MCP_URL: "https://relay.example.test/api/mcp/foundry-run/11111111-1111-4111-8111-111111111111",
+  PAPERCLIP_AGENTCORE_MCP_BEARER_TOKEN: "explicit-agentcore-mcp-token",
+  PAPERCLIP_ALLOW_LOOPBACK_AGENTCORE_ENDPOINT: "1",
+  AWS_AGENTCORE_UNRELATED_SECRET: "must-not-cross",
+}])("forwards only explicitly supplied AWS AgentCore launch bindings at the runner boundary (%j)", (environment: NodeJS.ProcessEnv | undefined) => {
+  const names = [
+    "AWS_AGENTCORE_ACCESS_KEY_ID",
+    "AWS_AGENTCORE_SECRET_ACCESS_KEY",
+    "AWS_AGENTCORE_SESSION_TOKEN",
+    "AWS_AGENTCORE_CREDENTIALS_EXPIRES_AT_UNIX",
+    "AWS_AGENTCORE_CREDENTIALS_REFRESH_URL",
+    "AWS_AGENTCORE_CREDENTIALS_REFRESH_BEARER",
+    "AWS_AGENTCORE_ENDPOINT_OVERRIDE",
+    "PAPERCLIP_AGENTCORE_MCP_URL",
+    "PAPERCLIP_AGENTCORE_MCP_BEARER_TOKEN",
+    "PAPERCLIP_ALLOW_LOOPBACK_AGENTCORE_ENDPOINT",
+  ] as const;
+  for (const name of names) vi.stubEnv(name, "ambient-must-not-cross");
+  const launches: RunnerProcessLaunchSpec[] = [];
+  try {
+    spawnRunner({
+      connection: { mode: "connect", connectUrl: "ws://127.0.0.1:43127" },
+      stateDirectory: "/tmp/paperclip-runner-test", identity, ticket: "bootstrap-ticket",
+      maxOutboxBytes: 256 * 1024, p0ReserveBytes: 64 * 1024,
+      runnerVersion: expectedRunnerVersion, runnerDigest: expectedRunnerDigest, environment,
+      processLauncher: spec => {
+        launches.push(spec);
+        return { child: { pid: 42, exitCode: null, signalCode: null, kill: () => true },
+          completion: Promise.resolve({ code: 0, signal: null, stdout: "", stderr: "" }) };
+      },
+    });
+    expect(launches).toHaveLength(1);
+    for (const name of names) expect(launches[0]!.environment[name]).toBe(environment?.[name]);
+    expect(launches[0]!.environment.AWS_AGENTCORE_UNRELATED_SECRET).toBeUndefined();
+  } finally { vi.unstubAllEnvs(); }
+});
+
 it("preserves only bounded GitHub credential projection at the runner spawn boundary", () => {
   const launches: RunnerProcessLaunchSpec[] = [];
   spawnRunner({

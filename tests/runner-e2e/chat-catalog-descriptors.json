@@ -709,10 +709,12 @@
     "sourceFiles": [
       "chat-catalog-domains/runtime-managed-profile.ts",
       "chat-catalog-domains/runtime-support.ts",
+      "chat-catalog-domains/saved-question-cards.ts",
+      "chat-question-card-links.ts",
       "chat-catalog-domains/identity-support.ts",
       "chat-scenarios/agents.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime.managed-profile.v5",
+    "oracleVersion": "paperclip.chat-catalog.runtime.managed-profile.v6",
     "coverageGaps": [],
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
@@ -797,9 +799,11 @@
       "chat-catalog-domains/runtime-retirement.ts",
       "chat-catalog-domains/runtime-busy-worker.ts",
       "chat-catalog-domains/runtime-support.ts",
+      "chat-question-card-links.ts",
+      "chat-catalog-domains/saved-question-cards.ts",
       "chat-scenarios/agents.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime-retirement.v3",
+    "oracleVersion": "paperclip.chat-catalog.runtime-retirement.v4",
     "coverageGaps": [],
     "expectedRunCount": 2,
     "turnTimeoutMs": 120000,
@@ -2683,7 +2687,7 @@
       "chat-catalog-domains/saved-human-pause.ts",
       "registered-artifact.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.internal.website-download.v4",
+    "oracleVersion": "paperclip.chat-catalog.internal.website-download.v5",
     "coverageGaps": [],
     "expectedRunCount": 2,
     "minimumRunCount": 2,
@@ -2761,7 +2765,7 @@
       "chat-catalog-domains/saved-human-pause.ts",
       "registered-artifact.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.internal.website-revision.v4",
+    "oracleVersion": "paperclip.chat-catalog.internal.website-revision.v5",
     "coverageGaps": [],
     "expectedRunCount": 2,
     "minimumRunCount": 2,
@@ -3587,7 +3591,7 @@
       "../../ui/src/components/SortablePinnedDnd.tsx",
       "chat-scenarios/navigation-preferences.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.sidebar-order.v2",
+    "oracleVersion": "paperclip.chat-catalog.sidebar-order.v3",
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 300000,
@@ -5587,7 +5591,7 @@
       "product-journeys/task-panel.ts",
       "chat-scenarios/task-coordination.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime.independent-review.v10",
+    "oracleVersion": "paperclip.chat-catalog.runtime.independent-review.v11",
     "coverageGaps": [],
     "expectedRunCount": 7,
     "minimumRunCount": 5,
@@ -6111,11 +6115,13 @@
       "chat-catalog-domains/runtime-preview.ts",
       "chat-catalog-domains/runtime-workspaces.ts",
       "chat-catalog-domains/runtime-support.ts",
+      "chat-catalog-domains/saved-question-cards.ts",
+      "chat-question-card-links.ts",
       "chat-catalog-domains/identity-support.ts",
       "chat-rendered-links.ts",
       "chat-scenarios/workspaces.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.preview-service.v5",
+    "oracleVersion": "paperclip.chat-catalog.preview-service.v6",
     "coverageGaps": [],
     "expectedRunCount": 3,
     "expectedHumanMessageCount": 2,

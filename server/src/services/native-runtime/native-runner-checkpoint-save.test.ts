@@ -876,4 +876,43 @@ const support = await getEmbeddedPostgresTestSupport();
       for (const dir of roots) rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("pins registerNativeRunnerCheckpoint to the resolved generation and leaseOwner and refuses saves after same-boot takeover", async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "checkpoint-pin-"));
+    const f = await fixture(new Date(Date.now() + 3_600_000));
+    const core = new DurablePrpControlPlane({
+      stateDirectory: resolve(dir, "cp"),
+      identity: {
+        runnerInstanceId: `runner-${randomUUID()}`,
+        environmentLeaseId: `lease-${f.runId}`,
+        runId: f.runId,
+        normalizedSessionId: randomUUID(),
+        turnId: `turn-${f.runId}`,
+        itemId: `item-${f.runId}`,
+      },
+      expectedRunnerVersion: "test",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    try {
+      const registration = registerNativeRunnerCheckpoint({
+        db,
+        binding: { companyId: f.companyId, issueId: f.issueId, runId: f.runId },
+        bootId: f.bootId,
+        authority: core,
+      });
+      core.queueCommand("session.snapshot", { quiesceForWarmAttach: false });
+      const concurrentFlush = core.flushCheckpoint();
+      await Promise.all([registration, concurrentFlush]);
+
+      await db.update(nativeRunFinalizations)
+        .set({ leaseOwner: randomUUID(), controllerGeneration: 2 })
+        .where(eq(nativeRunFinalizations.runId, f.runId));
+
+      core.queueCommand("session.snapshot", { quiesceForWarmAttach: false });
+      await expect(core.flushCheckpoint()).rejects.toThrow("native_runner_checkpoint_owner_lost");
+    } finally {
+      await core.stop().catch(() => undefined);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

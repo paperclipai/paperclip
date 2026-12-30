@@ -88,6 +88,8 @@ export interface InstanceExperimentalSettings {
   enableAwsConnector: boolean;
   /** Show and allow Microsoft Foundry project connections, hired custom Foundry agents, and Azure Foundry Hosted Agents / BYO AKS environments. */
   enableAzureFoundry: boolean;
+  /** Show and allow AWS Bedrock & AgentCore connections, hired custom AgentCore runtimes, and AWS AgentCore Runtime / BYO EKS + EFS environments. */
+  enableAwsAgentcore: boolean;
   /** Route company object storage and run logs to a company-configured BYO S3 or Azure Blob backend. */
   enableByocStorage: boolean;
   enableAgentChat: boolean;

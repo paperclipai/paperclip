@@ -52,6 +52,7 @@ import type { PluginTaskDescription } from "../environment-task-runtime.js";
 import { managedAgentProfileService } from "../managed-agent-profiles.js";
 import { remoteAgentProfileService } from "../remote-agent-profiles.js";
 import { authorizeCompanyMicrosoftFoundryConnection } from "../microsoft-foundry/index.js";
+import { authorizeCompanyAwsAgentCoreConnection } from "../aws-agentcore/index.js";
 import {
   buildNativeExecutionInput,
   buildNativeExecutionWithCheckpoint,
@@ -610,12 +611,15 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       && nativeRuntimeResolution.profile.backend !== "cursor_cloud_api"
       && nativeRuntimeResolution.profile.backend !== "claude_managed_agents_api"
       && nativeRuntimeResolution.profile.backend !== "aws_agentcore_harness_api"
+      && nativeRuntimeResolution.profile.backend !== "aws_agentcore_runtime_api"
       && nativeRuntimeResolution.profile.backend !== "azure_foundry_agent_api") {
       assertPaperclipRunnerBinaryConfiguration();
     }
     const nativeExecutionWorkspaceId =
       persistedNativeExecutionInput?.provider.kind === "cursor_cloud" ||
-      persistedNativeExecutionInput?.provider.kind === "azure_foundry"
+      persistedNativeExecutionInput?.provider.kind === "azure_foundry" ||
+      (persistedNativeExecutionInput?.provider.kind === "aws_agentcore" &&
+        "awsAgentCoreRuntimeProfile" in persistedNativeExecutionInput.provider)
         // Older API-placed runs keep their admitted binding identity. Their task
         // files and Computer are not part of the recovered API controller.
         ? persistedNativeExecutionInput.binding.executionWorkspaceId
@@ -971,6 +975,20 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             })),
           )
         : Promise.resolve(null),
+      nativeRuntimeResolution.profile.backend === "aws_agentcore_runtime_api"
+        ? measureRunPhase("runtime_selection.profile", () =>
+            authorizeCompanyAwsAgentCoreConnection(db, {
+              companyId: agent.companyId,
+              connectionId: readNonEmptyString(runnerAdapterConfig.connectionId) ?? "",
+              userId: run.responsibleUserId ?? null,
+              agentId: agent.id,
+              allowSystemSharedWithoutUser: !run.responsibleUserId,
+            }).then((authorized) => ({
+              id: authorized.connectionId,
+              region: authorized.config.region,
+            })),
+          )
+        : Promise.resolve(null),
       agent.adapterType === "paperclip_runner"
         ? input.prestartedReads?.hasSwarmRequestPromise ??
           measureRunPhase("runtime_selection.antigravity_swarm", () =>
@@ -1165,7 +1183,28 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           stored: recoveryProfile,
         });
       }
-      if (nativeExecution.provider.kind === "aws_agentcore") {
+      if (
+        nativeExecution.provider.kind === "aws_agentcore" &&
+        "awsAgentCoreRuntimeProfile" in nativeExecution.provider
+      ) {
+        const recoveryConnectionId = nativeExecution.provider.awsAgentCoreRuntimeProfile.connectionId;
+        const recoveryRegion = nativeExecution.provider.awsAgentCoreRuntimeProfile.region;
+        const recoveryConnection = await measureRunPhase("runtime_selection.profile", () =>
+          authorizeCompanyAwsAgentCoreConnection(db, {
+            companyId: agent.companyId,
+            connectionId: recoveryConnectionId,
+            userId: run.responsibleUserId ?? null,
+            agentId: agent.id,
+            allowSystemSharedWithoutUser: !run.responsibleUserId,
+          }),
+        );
+        if (recoveryConnection.config.region !== recoveryRegion) {
+          throw new PaperclipRunnerProviderProfileError(
+            "paperclip_runner_aws_agentcore_recovery_region_mismatch",
+            "The persisted AWS AgentCore region no longer matches the company connection.",
+          );
+        }
+      } else if (nativeExecution.provider.kind === "aws_agentcore") {
         const recoveryProfileId = nativeExecution.provider.agentCoreProfile.profileId;
         const recoveryProfile = await measureRunPhase("runtime_selection.profile", () => remoteAgentProfileService(
           db,
@@ -1209,6 +1248,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         museBindingResult,
         dotBindingResult,
         azureFoundryConnectionResult,
+        awsAgentCoreConnectionResult,
         hasSwarmRequestResult,
       ] = readOnlyInputsResult.value!;
       const [
@@ -1223,6 +1263,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const museBinding = unwrapSettled(museBindingResult);
       const dotBinding = unwrapSettled(dotBindingResult);
       const azureFoundryConnection = unwrapSettled(azureFoundryConnectionResult);
+      const awsAgentCoreConnection = unwrapSettled(awsAgentCoreConnectionResult);
       const nativeRuntimeContext = unwrapSettled(nativeRuntimeContextResult);
       const workspaceMigration = unwrapSettled(workspaceMigrationResult);
       const hasSwarmRequest = unwrapSettled(hasSwarmRequestResult);
@@ -1291,7 +1332,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const requestedNativeProvider = resolvePaperclipRunnerNativeProviderInput({
         companyId: agent.companyId,
         backend: nativeRuntimeResolution.profile.backend,
-        adapterConfig: nativeProviderConfig, managedProfile, agentCoreProfile, dotBinding, museBinding, azureFoundryConnection,
+        adapterConfig: nativeProviderConfig, managedProfile, agentCoreProfile, dotBinding, museBinding, azureFoundryConnection, awsAgentCoreConnection,
       });
       const codexCliVersion = agent.adapterType === "paperclip_runner" && requestedNativeProvider.provider === "codex"
         ? precomputedCodexModel && requestedNativeProvider.model === precomputedCodexModel.model
@@ -1307,7 +1348,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         ? resolvePaperclipRunnerNativeProviderInput({
             companyId: agent.companyId,
             backend: nativeRuntimeResolution.profile.backend,
-            adapterConfig: nativeProviderConfig, codexCliVersion, managedProfile, agentCoreProfile, dotBinding, museBinding, azureFoundryConnection,
+            adapterConfig: nativeProviderConfig, codexCliVersion, managedProfile, agentCoreProfile, dotBinding, museBinding, azureFoundryConnection, awsAgentCoreConnection,
           }) : requestedNativeProvider;
       if (nativeProvider.model !== requestedNativeProvider.model) {
         await awaitRuntimeSelectionCommitBarrier();
@@ -1339,7 +1380,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                 ["codex", "opencode", "acpx"].includes(nativeProvider.provider)
                   ? worktreeGuidance(persistedExecutionWorkspace)
                   : null,
-                !["openai_dot_mcp", "grok_bot_mcp", "claude_duet_mcp", "muse_external", "cursor_cloud_api", "azure_foundry_agent_api"].includes(nativeRuntimeResolution.profile.backend) && projectRepositoryPaths.length > 0
+                !["openai_dot_mcp", "grok_bot_mcp", "claude_duet_mcp", "muse_external", "cursor_cloud_api", "azure_foundry_agent_api", "aws_agentcore_runtime_api"].includes(nativeRuntimeResolution.profile.backend) && projectRepositoryPaths.length > 0
                   ? `## Project repositories\nThe task workspace also contains these editable Git repositories:\n${projectRepositoryPaths.map((repo) => `- ${repo}`).join("\n")}`
                   : null,
                 nativeProvider.provider === "claude_duet" ? null : configuredSecretGuidance(input.config.configuredSecretNames ?? []),
@@ -1703,7 +1744,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                   ...nativeRuntimeResolution.profile,
                   ...lockedProfile,
                   ...(runtimeSkillPreservation ? { nativeRuntimeSkillPreservation: runtimeSkillPreservation } : {}),
-                  ...(nativeExecution?.provider.kind === "cursor_cloud" || nativeExecution?.provider.kind === "azure_foundry" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
+                  ...(nativeExecution?.provider.kind === "cursor_cloud" ||
+                  nativeExecution?.provider.kind === "azure_foundry" ||
+                  (nativeExecution?.provider.kind === "aws_agentcore" &&
+                    "awsAgentCoreRuntimeProfile" in nativeExecution.provider)
+                    ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) }
+                    : {}),
                   nativePreparationFencingVersion: !lockedRun.runnerInstanceId && !lockedRun.nativeSessionId
                     ? NATIVE_PREPARATION_FENCING_VERSION
                     : lockedProfile.nativePreparationFencingVersion,
@@ -1897,8 +1943,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       });
     }
     stopControllerLease();
-    if (nativeExecution?.provider.kind !== "cursor_cloud" && nativeExecution?.provider.kind !== "azure_foundry" && !activeEnvironmentLease) throw new Error("native_environment_lease_unavailable");
-    nativeWorkspaceSync = nativeExecution?.provider.kind === "cursor_cloud" || nativeExecution?.provider.kind === "azure_foundry" || readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata) ? null
+    const isProviderApiExecution =
+      nativeExecution?.provider.kind === "cursor_cloud" ||
+      nativeExecution?.provider.kind === "azure_foundry" ||
+      (nativeExecution?.provider.kind === "aws_agentcore" &&
+        "awsAgentCoreRuntimeProfile" in nativeExecution.provider);
+    if (!isProviderApiExecution && !activeEnvironmentLease) throw new Error("native_environment_lease_unavailable");
+    nativeWorkspaceSync = isProviderApiExecution || readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata) ? null
       : await measureRunPhase("runtime_selection.workspace_sync", () => prepareNativeWorkspaceSync({
       db,
       runId: run.id,

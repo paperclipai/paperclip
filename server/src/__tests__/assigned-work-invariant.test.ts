@@ -1690,6 +1690,63 @@ describePostgres("assigned-work invariant sweep", () => {
         { agentId: newAgent!.id, issueId, source: "issue.assigned_work_invariant" },
       ]);
     }, 60_000);
+
+    it("treats a secondary issue checked out by a live run on another issue as live until that run ends", async () => {
+      const f = await seedCompany();
+      const staleAt = new Date(Date.now() - 20 * 60_000);
+      const issueA = await f.issue({
+        status: "in_progress",
+        assigneeAgentId: f.agentId,
+        updatedAt: staleAt,
+      });
+      const runA = await f.run(issueA, {
+        agentId: f.agentId,
+        runtimeMode: "native",
+        status: "running",
+        startedAt: new Date(),
+        contextSnapshot: { issueId: issueA, taskId: issueA },
+      });
+      const issueB = await f.issue({
+        status: "in_progress",
+        assigneeAgentId: f.agentId,
+        checkoutRunId: runA.id,
+        executionRunId: runA.id,
+        updatedAt: staleAt,
+      });
+
+      const queue = wakeQueue();
+      const recovery = recoveryService(db, {
+        enqueueWakeup: queue.enqueueWakeup,
+        liveRunExecutions: new Set([runA.id]),
+      });
+
+      // While runA is actively running and holds issueB.executionRunId, issueB is not stranded.
+      const whileRunning = await recovery.assignedWork.checkIssue({
+        companyId: f.companyId,
+        issueId: issueB,
+      });
+      expect(whileRunning).toMatchObject({
+        outcome: "ok",
+        verdict: { kind: "ok", clause: "live_run", runId: runA.id },
+      });
+      expect(queue.calls).toEqual([]);
+
+      // Once runA finishes and releases issueB.executionRunId, issueB is still in_progress with no path -> repaired.
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: staleAt }).where(eq(heartbeatRuns.id, runA.id));
+      await db.update(issues).set({ executionRunId: null, checkoutRunId: null, updatedAt: staleAt }).where(eq(issues.id, issueB));
+
+      const afterRelease = await recovery.assignedWork.checkIssue({
+        companyId: f.companyId,
+        issueId: issueB,
+      });
+      expect(afterRelease).toMatchObject({
+        outcome: "repaired",
+        verdict: { kind: "violation", reason: "no_pending_path" },
+      });
+      expect(queue.calls).toEqual([
+        { agentId: f.agentId, issueId: issueB, source: "issue.assigned_work_invariant" },
+      ]);
+    }, 60_000);
   });
 });
 
