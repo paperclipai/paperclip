@@ -6161,7 +6161,7 @@ registry.registerPath({
   tags: ["projects"],
   summary: "List project tasks with server-computed chat sidebar groups",
   description:
-    "Requires a signed-in user with project and issue read access. Returns a cursor-paginated ProjectChatTaskPage of non-hidden, non-conversation tasks in the project ordered by most recently updated, with canonical server-computed task groups (pending questions, blockers, runs, retries, monitors, subtasks). Supports cursor, limit (1-100, default 50), and q search across title and identifier.",
+    "Requires a signed-in user with project and issue read access. Returns a cursor-paginated ProjectChatTaskPage of non-hidden, non-conversation tasks ordered by most recently updated: the tasks in the project, and the tasks elsewhere that a chat in this project started, reopened or sent work to (otherProjectName names their project), with canonical server-computed task groups (pending questions, blockers, runs, retries, monitors, subtasks). Supports cursor, limit (1-100, default 50), and q search across title and identifier.",
   request: {
     params: z.object({ id: z.string() }),
     query: z.object({

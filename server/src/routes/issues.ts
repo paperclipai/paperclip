@@ -18338,12 +18338,16 @@ export function issueRoutes(
             validatedPatchCommentKvLabels !== undefined),
       );
       const agentCommentUpdate = Boolean(commentBody && actor.actorType === "agent");
+      const isOpenWork = (status: unknown) => status === "todo" || status === "in_progress";
+      const agentStartsWork = actor.actorType === "agent" && !existing.conversationAgentId &&
+        (resumeRequested === true || (isOpenWork(updateFields.status) && !isOpenWork(existing.status)));
       const publishingPrivateIssue =
         (existing.visibility === "private" || existing.privacyRootIssueId !== null) &&
         updateFields.visibility === "open";
       const shouldUseTransactionalIssueUpdate =
         Boolean(commentAttachmentIds?.length || commentReplyToId) ||
         agentCommentUpdate ||
+        agentStartsWork ||
         commentWithAdapterOverrides ||
         commentWithStructuredPayload ||
         Boolean(decision) ||
@@ -18513,6 +18517,8 @@ export function issueRoutes(
                 sourceCommentId: transactionalComment.id, sourceKey: `comment:${transactionalComment.id}`, acceptedAt: new Date(transactionalComment.createdAt),
               });
             }
+
+            if (agentStartsWork) await followTaskFromChat(tx, updated, actor);
 
             if (decision && decisionId) {
               await tx.insert(issueExecutionDecisions).values({
