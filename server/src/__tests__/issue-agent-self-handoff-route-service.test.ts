@@ -2,11 +2,13 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { recordAgentSelfHandoff } from "../services/agent-self-handoff.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { runningProcesses } from "../adapters/index.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const hooks = vi.hoisted(() => ({ beforeUpdate: null as null | (() => Promise<void>) }));
@@ -42,6 +44,7 @@ const support = await getEmbeddedPostgresTestSupport();
     db = createDb(temporary.connectionString, { maxConnections: 4 });
   });
   afterAll(async () => { await temporary?.cleanup(); });
+  afterEach(() => { vi.restoreAllMocks(); runningProcesses.clear(); });
 
   async function fixture() {
     const companyId = randomUUID();
@@ -75,7 +78,7 @@ const support = await getEmbeddedPostgresTestSupport();
         assigneeAgentId: peer!.id, status: "todo", actorAgentId: owner!.id, actorRunId: run!.id,
       });
     };
-    return { app, issue: issue!, peerId: peer!.id, handOff };
+    return { app, issue: issue!, ownerId: owner!.id, runId: run!.id, peerId: peer!.id, handOff };
   }
 
   it.each([
@@ -103,6 +106,63 @@ const support = await getEmbeddedPostgresTestSupport();
     const response = await request(app).patch(`/api/issues/${issue.id}`).send({ comment: "Handed to the recipient." });
 
     expect(response.status, JSON.stringify(response.body)).toBe(200);
+    const [saved] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    expect(saved).toMatchObject({ assigneeAgentId: peerId, status: "todo" });
+  });
+
+  it("rejects a task write after a same-task wake coalesced into the run while the hand-off committed", async () => {
+    const { app, issue, ownerId, runId, peerId, handOff } = await fixture();
+    runningProcesses.set(runId, { child: {} as never, graceSec: 0, processGroupId: null });
+    let handedOff = false;
+    let readRun = false;
+    const hasProcess = runningProcesses.has.bind(runningProcesses);
+    vi.spyOn(runningProcesses, "has").mockImplementation((id) => {
+      if (id === runId) readRun = true;
+      return hasProcess(id);
+    });
+    const fire = async () => {
+      if (!readRun || handedOff) return;
+      handedOff = true;
+      await handOff();
+    };
+    const delayed = <T extends object>(builder: T): T => new Proxy(builder, {
+      get(target, key) {
+        const value = Reflect.get(target, key);
+        if (typeof value !== "function") return value;
+        if (key === "then") {
+          return (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) =>
+            fire().then(() => value.call(target, resolve, reject), reject);
+        }
+        return (...args: unknown[]) => {
+          const next = value.apply(target, args);
+          return next && typeof next === "object" ? delayed(next) : next;
+        };
+      },
+    });
+    const racingDb = new Proxy(db, {
+      get(target, key) {
+        const value = Reflect.get(target, key);
+        if (key === "transaction") {
+          return async (...args: Parameters<Db["transaction"]>) => { await fire(); return target.transaction(...args); };
+        }
+        if (key === "update") {
+          return (table: Parameters<Db["update"]>[0]) =>
+            table === heartbeatRuns ? delayed(target.update(table)) : target.update(table);
+        }
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as Db;
+
+    const wake = await heartbeatService(racingDb).wakeup(ownerId, {
+      source: "on_demand", triggerDetail: "manual", requestedByActorType: "agent", requestedByActorId: ownerId,
+      payload: { taskKey: issue.id }, contextSnapshot: { triggeredBy: "agent", actorId: ownerId },
+    });
+
+    expect(handedOff).toBe(true);
+    expect(wake?.id).toBe(runId);
+    const response = await request(app).patch(`/api/issues/${issue.id}`).send({ status: "in_progress" });
+    expect(response.status, JSON.stringify(response.body)).toBe(403);
+    expect(response.body.details).toMatchObject({ code: "issue_handed_off" });
     const [saved] = await db.select().from(issues).where(eq(issues.id, issue.id));
     expect(saved).toMatchObject({ assigneeAgentId: peerId, status: "todo" });
   });

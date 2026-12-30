@@ -79,6 +79,7 @@ import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { primeDatabaseWorkTransactionId } from "@paperclipai/db/work-signals";
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
 import { inUuidArray } from "../../database-id-filter.js";
+import { withAgentSelfHandoff } from "../../run-task-ownership.js";
 import {
   findPendingPluginTaskLeaseCleanup,
 } from "../plugin-runner-task-cleanup-pending-error.js";
@@ -7115,24 +7116,35 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       : filterZombieCoalesceTarget(rawCoalescedTarget, liveRunExecutions);
 
     if (coalescedTargetRun) {
-      const mergedContextSnapshot = mergeCoalescedContextSnapshot(
-        coalescedTargetRun.contextSnapshot,
-        enrichedContextSnapshot,
-        {
-          preserveExistingInteractionContinuation:
-            coalescedTargetRun.status === "queued" ||
-            coalescedTargetRun.status === "scheduled_retry",
-        },
-      );
-      const mergedRun = await db
-        .update(heartbeatRuns)
-        .set({
-          contextSnapshot: mergedContextSnapshot,
-          updatedAt: new Date(),
-        })
-        .where(eq(heartbeatRuns.id, coalescedTargetRun.id))
-        .returning()
-        .then((rows) => rows[0] ?? coalescedTargetRun);
+      const mergedRun = await db.transaction(async (tx) => {
+        const locked = await tx
+          .select()
+          .from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, coalescedTargetRun.id), eq(heartbeatRuns.companyId, agent.companyId)))
+          .for("update")
+          .then((rows) => rows[0] ?? coalescedTargetRun);
+        const mergedContextSnapshot = withAgentSelfHandoff(
+          mergeCoalescedContextSnapshot(
+            locked.contextSnapshot,
+            enrichedContextSnapshot,
+            {
+              preserveExistingInteractionContinuation:
+                locked.status === "queued" ||
+                locked.status === "scheduled_retry",
+            },
+          ),
+          locked.contextSnapshot,
+        );
+        return tx
+          .update(heartbeatRuns)
+          .set({
+            contextSnapshot: mergedContextSnapshot,
+            updatedAt: new Date(),
+          })
+          .where(eq(heartbeatRuns.id, coalescedTargetRun.id))
+          .returning()
+          .then((rows) => rows[0] ?? coalescedTargetRun);
+      });
 
       await db.insert(agentWakeupRequests).values({
         ...durableReceiptFields,

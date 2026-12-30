@@ -2,6 +2,7 @@ import { eq } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import { parseObject } from "../../adapters/utils.js";
+import { withAgentSelfHandoff } from "../../run-task-ownership.js";
 import { assertLowTrustRuntimeServicesAllowed } from "../low-trust-runtime-containment.js";
 import {
   buildWorkspaceReadyComment, buildWorkspaceReadyMetadata, buildWorkspaceReadyPresentation,
@@ -215,13 +216,20 @@ export async function recordHeartbeatAdapterRuntimeServices(db: Db, input: Runti
       combinedRuntimeServices.find((service) =>
         readNonEmptyString(service.url),
       )?.url ?? null;
-    await db
-      .update(heartbeatRuns)
-      .set({
-        contextSnapshot: context,
-        updatedAt: new Date(),
-      })
-      .where(eq(heartbeatRuns.id, run.id));
+    await db.transaction(async (tx) => {
+      const [locked] = await tx
+        .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, run.id))
+        .for("update");
+      await tx
+        .update(heartbeatRuns)
+        .set({
+          contextSnapshot: withAgentSelfHandoff(context, locked?.contextSnapshot),
+          updatedAt: new Date(),
+        })
+        .where(eq(heartbeatRuns.id, run.id));
+    });
     if (issueId) {
       try {
         await postWorkspaceReadyComment({
