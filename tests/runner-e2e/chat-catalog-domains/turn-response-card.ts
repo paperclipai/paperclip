@@ -109,3 +109,6 @@ export function replyOrCardText(reply: string, cards: readonly TurnResponseCard[
 export function replyOrCardLinks(links: readonly string[], cards: readonly TurnResponseCard[]): string[] {
   return [...new Set([...links, ...cards.flatMap(card => card.links)])];
 }
+export function answeredPerson(o: { reply: string; companyId: string; leadId: string; runs: readonly RunLike[]; interactions: readonly unknown[] }): boolean {
+  return !!o.reply.trim() || turnResponseCards(o).length > 0;
+}

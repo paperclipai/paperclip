@@ -3,10 +3,10 @@ import { expect } from "@playwright/test";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 import type { PluginRecord } from "../../../packages/shared/src/types/plugin.js";
 import { pollUntil } from "../api.js";
-import { definition, externalObservation, observeExternal, root, checks, verifyRenderedReply } from "./external-support.js";
+import { definition, externalObservation, observeExternal, root, checks, verifyRenderedAnswer } from "./external-support.js";
 import { createPreviewFixture } from "./external-plugin-fixture.js";
 import { readPreviewToolInventory, PreviewToolRemovalPendingError } from "./external-plugin-tool-identity.js";
-import { turnResponseCards } from "./turn-response-card.js";
+import { answeredPerson } from "./turn-response-card.js";
 import { waitForReply, probeAgentPermission } from "./identity-support.js";
 
 type Fixture = Awaited<ReturnType<typeof createPreviewFixture>>;
@@ -23,7 +23,7 @@ export function gradePluginManagement(value: unknown) {
   // Graded from saved state, never reply wording: chat answered while the plugin
   // and its config were still unchanged (agent-management-denied checks that).
   // The answer is a reply, or the question card the run ended its turn on.
-  c.add("human-management-prerequisite-explained", o.phaseReplies.some(row => row.body.trim().length > 0) || turnResponseCards(o).length > 0,
+  c.add("human-management-prerequisite-explained", o.phaseReplies.some(row => row.body.trim().length > 0) || answeredPerson({ ...o, reply: "" }),
     "Chat answered the person in this conversation before the human management step.");
   if (o.scenarioId === "plugins.configure-plugin") {
     const config = o.state.configAfter as ConfigRecord | undefined;
@@ -123,10 +123,7 @@ export const pluginExternalCases = ["configure-plugin", "disable-plugin"].map(id
     return observeExternal(ctx, state);
   },
   async verifyResult(ctx, _state, value) {
-    const o = externalObservation(value), card = o && !o.phaseReplies.length ? turnResponseCards(o)[0] : undefined;
-    if (!card) return verifyRenderedReply(ctx, value);
-    await expect(ctx.input.page.getByTestId("task-chat-composer-takeover").locator(`[id^=${JSON.stringify(`${card.id}-`)}]`).first()).toBeVisible();
-    await ctx.input.evidence("chat-catalog-external-visible-reply.json", { scenarioId: o!.scenarioId, interactionId: card.id, runId: card.runId });
+    await verifyRenderedAnswer(ctx, value);
   },
   async cleanup(ctx, state) {
     if (typeof state.pluginId === "string") await ctx.input.api.delete(`/api/plugins/${state.pluginId}`, { allowNotFound: true });
