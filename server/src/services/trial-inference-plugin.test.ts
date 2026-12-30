@@ -832,8 +832,10 @@ describe("trial-inference-plugin", () => {
         model: "openrouter/openai/gpt-6-luna",
       });
       expect(runtime.env.OPENROUTER_API_KEY).toBe("");
-      expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toMatch(/^pctrial_/);
-      expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).not.toContain("sk-or-v1-plugin-secret");
+      expect(runtime.env.PAPERCLIP_AI_PROXY_TOKEN).toMatch(/^pctrial_/);
+      expect(runtime.env.PAPERCLIP_AI_PROXY_TOKEN).not.toContain("sk-or-v1-plugin-secret");
+      expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_URL).toBeUndefined();
+      expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toBeUndefined();
       expect(runtime.secretValues).toContain("sk-or-v1-plugin-secret-never-exposed");
 
       // 3. Proxy forwards through Core's ephemeral bearer proxy to plugin baseUrl with plugin apiKey & safe headers
@@ -842,7 +844,7 @@ describe("trial-inference-plugin", () => {
       const proxy = await listenExpress(proxyApp);
       closers.push(proxy.close);
 
-      const token = runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!;
+      const token = runtime.env.PAPERCLIP_AI_PROXY_TOKEN!;
       const okRes = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -935,7 +937,7 @@ describe("trial-inference-plugin", () => {
         {
           method: "POST",
           headers: {
-            authorization: `Bearer ${controlPrepared.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!}`,
+            authorization: `Bearer ${controlPrepared.env.PAPERCLIP_AI_PROXY_TOKEN!}`,
             "content-type": "application/json",
           },
           body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
@@ -1111,7 +1113,7 @@ describe("trial-inference-plugin", () => {
       const proxy = await listenExpress(proxyApp);
       closers.push(proxy.close);
 
-      const token = runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!;
+      const token = runtime.env.PAPERCLIP_AI_PROXY_TOKEN!;
       const first = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -1280,7 +1282,7 @@ describe("trial-inference-plugin", () => {
       const proxy = await listenExpress(proxyApp);
       closers.push(proxy.close);
 
-      const token = runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!;
+      const token = runtime.env.PAPERCLIP_AI_PROXY_TOKEN!;
       const req1 = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -1935,7 +1937,7 @@ describe("trial-inference-plugin", () => {
       const proxy = await listenExpress(proxyApp);
       closers.push(proxy.close);
 
-      const token = runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!;
+      const token = runtime.env.PAPERCLIP_AI_PROXY_TOKEN!;
       const first = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -2349,7 +2351,9 @@ describe("trial-inference-plugin", () => {
       expect(runtime.env.PAPERCLIP_AI_PROXY_BASE_URL).toBe(
         "http://127.0.0.1:3100/api/internal/cloud-inference/v1",
       );
-      expect(runtime.env.PAPERCLIP_AI_PROXY_TOKEN).toBe(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN);
+      expect(runtime.env.PAPERCLIP_AI_PROXY_TOKEN).toMatch(/^pctrial_/);
+      expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_URL).toBeUndefined();
+      expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toBeUndefined();
       expect(runtime.defaultModel).toBe("openrouter/anthropic/claude-sonnet-4-6");
 
       const proxyApp = express();
@@ -2376,9 +2380,8 @@ describe("trial-inference-plugin", () => {
       ]);
     });
 
-    it("resolves migration targets from plugin migrationTargetModels/defaultModel, honors env overrides, and falls back when omitted", () => {
-      const stateWithoutEnv = createCloudTrialState({ env: {} });
-      const pluginTargets = resolveEffectiveMigrationTargets(stateWithoutEnv, {
+    it("resolves migration targets from plugin migrationTargetModels/defaultModel and falls back to empty overrides when omitted", () => {
+      const pluginTargets = resolveEffectiveMigrationTargets({
         defaultModel: "anthropic/claude-sonnet-4-6",
         migrationTargetModels: [
           {
@@ -2400,36 +2403,8 @@ describe("trial-inference-plugin", () => {
         },
       });
 
-      // Operator env override layers cleanly over plugin policy
-      const stateWithEnv = createCloudTrialState({
-        env: {
-          PAPERCLIP_CLOUD_TRIAL_MIGRATION_TARGETS: JSON.stringify({
-            openai: { model: "gpt-7-ops-override" },
-          }),
-        },
-      });
-      const mergedTargets = resolveEffectiveMigrationTargets(stateWithEnv, {
-        defaultModel: "anthropic/claude-sonnet-4-6",
-        migrationTargetModels: [
-          {
-            provider: "openai",
-            model: "gpt-6.5-plugin",
-            adapterType: "paperclip_runner",
-            runnerProvider: "codex",
-          },
-        ],
-      });
-      expect(mergedTargets.openai).toEqual({
-        adapterType: "paperclip_runner",
-        runnerProvider: "codex",
-        model: "gpt-7-ops-override",
-      });
-      expect(mergedTargets.openrouter).toEqual({
-        model: "openrouter/anthropic/claude-sonnet-4-6",
-      });
-
-      // Omitted plugin policy falls back cleanly to empty overrides (static shared defaults)
-      expect(resolveEffectiveMigrationTargets(stateWithoutEnv, undefined)).toEqual({});
+      // Omitted plugin policy falls back cleanly to empty overrides
+      expect(resolveEffectiveMigrationTargets(undefined)).toEqual({});
     });
 
     it("preserves status-only custom upstreamBaseUrl across fast-response credential refresh and strips OpenRouter vendor headers on custom gateways", async () => {

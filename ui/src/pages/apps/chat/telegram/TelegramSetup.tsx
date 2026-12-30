@@ -75,6 +75,8 @@ export function TelegramSetup() {
   const [identityReady, setIdentityReady] = useState(false);
   const [starterCopied, setStarterCopied] = useState(false);
   const [starterCopyError, setStarterCopyError] = useState(false);
+  const [tokenHelpOpen, setTokenHelpOpen] = useState(false);
+  const tokenHelpOpenOnPointerDownRef = useRef<boolean | null>(null);
 
   useEffect(() => {
     setBreadcrumbs([
@@ -181,6 +183,18 @@ export function TelegramSetup() {
     setEndpoint(next);
     queryClient.setQueryData(["chat-endpoint-setup-resume", next.id], next);
     queryClient.setQueryData(queryKeys.chatEndpoints.detail(next.id), next);
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.chatEndpoints.list(next.companyId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.apps.gallery(next.companyId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.apps.attention(next.companyId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: ["tools", next.companyId],
+    });
   };
 
   const createEndpoint = useMutation({
@@ -191,11 +205,14 @@ export function TelegramSetup() {
       }),
     onSuccess: (next, { exit }) => {
       syncEndpointSnapshot(next);
-      setViewedStep(exit ? 0 : 1);
+      if (exit) {
+        navigate("/apps");
+        return;
+      }
+      setViewedStep(1);
       const resumed = new URLSearchParams(params);
       resumed.set("resume", next.id);
       setParams(resumed, { replace: true });
-      if (exit) navigate("/apps");
     },
     onError: (error) =>
       pushToast({
@@ -264,6 +281,7 @@ export function TelegramSetup() {
     viewedStep !== null && viewedStep <= navState.availableStep
       ? viewedStep
       : navState.defaultStep;
+  const stepKind = navState.stepKinds[step] ?? "agent";
 
   const setupAlreadyComplete =
     endpoint?.setup?.step === "complete" && endpoint.status === "active";
@@ -273,7 +291,7 @@ export function TelegramSetup() {
     queryFn: () => chatEndpointsApi.setupTestStatus(endpoint!.id),
     enabled: Boolean(
       endpoint?.id &&
-        step === 4 &&
+        stepKind === "try" &&
         identityReady &&
         !setupAlreadyComplete,
     ),
@@ -309,7 +327,8 @@ export function TelegramSetup() {
       markTelegramAvatarDone(endpoint.companyId, endpoint.id);
     }
     setAvatarDone(true);
-    setViewedStep(3);
+    const identityIndex = navState.stepKinds.indexOf("identity");
+    setViewedStep(identityIndex >= 0 ? identityIndex : 3);
   };
 
   const handleFinish = () => {
@@ -383,7 +402,7 @@ export function TelegramSetup() {
         }}
       />
 
-      {step === 0 && (
+      {stepKind === "agent" && (
         <div className="space-y-5">
           <div>
             <h1 className="text-xl font-bold">
@@ -430,7 +449,7 @@ export function TelegramSetup() {
         </div>
       )}
 
-      {step === 1 && endpoint && (
+      {stepKind === "connect" && endpoint && (
         <div className="space-y-5">
           <div>
             <h1 className="text-xl font-bold">
@@ -522,11 +541,20 @@ export function TelegramSetup() {
               >
                 Bot token
               </label>
-              <Tooltip>
+              <Tooltip open={tokenHelpOpen} onOpenChange={setTokenHelpOpen}>
                 <TooltipTrigger asChild>
                   <button
                     type="button"
                     aria-label="BotFather API token instructions"
+                    onPointerDown={(event) => {
+                      tokenHelpOpenOnPointerDownRef.current = tokenHelpOpen;
+                      event.preventDefault();
+                    }}
+                    onClick={() => {
+                      const wasOpen = tokenHelpOpenOnPointerDownRef.current;
+                      tokenHelpOpenOnPointerDownRef.current = null;
+                      setTokenHelpOpen((open) => !(wasOpen ?? open));
+                    }}
                     className="inline-flex text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
                   >
                     <CircleHelp className="size-4" />
@@ -579,7 +607,12 @@ export function TelegramSetup() {
               }
               onClick={() => {
                 if (canContinueWithSavedCredentials) {
-                  setViewedStep(avatarDone ? 3 : 2);
+                  const nextKind =
+                    navState.avatarAutoSynced || avatarDone
+                      ? "identity"
+                      : "avatar";
+                  const nextIdx = navState.stepKinds.indexOf(nextKind);
+                  setViewedStep(nextIdx >= 0 ? nextIdx : 2);
                   return;
                 }
                 const trimmed = botToken.trim();
@@ -602,7 +635,7 @@ export function TelegramSetup() {
         </div>
       )}
 
-      {step === 2 && endpoint && (
+      {stepKind === "avatar" && endpoint && (
         <div className="space-y-5">
           <div>
             <h1 className="text-xl font-bold">Set your bot&apos;s avatar</h1>
@@ -634,7 +667,7 @@ export function TelegramSetup() {
         </div>
       )}
 
-      {step === 3 && endpoint && (
+      {stepKind === "identity" && endpoint && (
         <TelegramIdentityStep
           endpointId={endpoint.id}
           botUsername={endpoint.botUsername}
@@ -642,13 +675,14 @@ export function TelegramSetup() {
           allowSkipForReconnect={allowIdentitySkip}
           onLinkedChange={setIdentityReady}
           onConnected={() => {
-            setViewedStep(4);
+            const tryIndex = navState.stepKinds.indexOf("try");
+            setViewedStep(tryIndex >= 0 ? tryIndex : navState.availableStep);
           }}
           onSaveExit={() => navigate("/apps")}
         />
       )}
 
-      {step === 4 && endpoint && (
+      {stepKind === "try" && endpoint && (
         <div className="space-y-5">
           <div>
             <h1 className="text-xl font-bold">
@@ -706,12 +740,33 @@ export function TelegramSetup() {
               <strong>
                 {cleanBotUsername ? `@${cleanBotUsername}` : "the bot"}
               </strong>{" "}
-              to the chat, enable it in Allowed Chats &amp; Groups, and start
-              work with{" "}
-              <code className="font-mono">
-                /task@{cleanBotUsername ?? "bot_username"} &lt;request&gt;
-              </code>{" "}
-              or reply directly to a bot message.
+              to the chat, enable it in Allowed Chats &amp; Groups, and{" "}
+              {endpoint.setup?.canReadAllGroupMessages ? (
+                <>
+                  mention{" "}
+                  <code className="font-mono">
+                    @{cleanBotUsername ?? "bot_username"}
+                  </code>
+                  , use{" "}
+                  <code className="font-mono">
+                    /task@{cleanBotUsername ?? "bot_username"} &lt;request&gt;
+                  </code>
+                  , or reply directly to a bot message.
+                </>
+              ) : (
+                <>
+                  start work with{" "}
+                  <code className="font-mono">
+                    /task@{cleanBotUsername ?? "bot_username"} &lt;request&gt;
+                  </code>{" "}
+                  or reply directly to a bot message (or disable Group Privacy
+                  in @BotFather / make the bot a group admin to use{" "}
+                  <code className="font-mono">
+                    @{cleanBotUsername ?? "bot_username"}
+                  </code>{" "}
+                  mentions).
+                </>
+              )}
             </li>
           </ol>
 

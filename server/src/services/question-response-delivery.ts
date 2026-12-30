@@ -12,9 +12,10 @@ import {
   issues,
   issueThreadInteractions,
 } from "@paperclipai/db";
-import type {
-  AskUserQuestionsInteraction,
-  PaperclipQuestionSetPayload,
+import {
+  CHAT_PROVIDERS,
+  type AskUserQuestionsInteraction,
+  type PaperclipQuestionSetPayload,
 } from "@paperclipai/shared";
 import type { PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
 import { isUniqueViolation } from "../db-errors.js";
@@ -25,6 +26,7 @@ import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
+import { hasDiscardedInteractionWake } from "./queued-interaction-response.js";
 
 const DELIVERY_CLAIM_STALE_MS = 30_000;
 const DELIVERY_CLAIM_REFRESH_MS = 10_000;
@@ -405,6 +407,16 @@ function sourceCommentIdFromRun(
   );
 }
 
+function externalChatProviderFromSource(source: string | null) {
+  if (!source) return null;
+  return (
+    CHAT_PROVIDERS.find(
+      (candidate) =>
+        source === `chat:${candidate}` || source === `chat:${candidate}:recovery`,
+    ) ?? null
+  );
+}
+
 function hasExternalChatOrigin(
   run: Pick<typeof heartbeatRuns.$inferSelect, "contextSnapshot"> | null,
 ) {
@@ -413,6 +425,23 @@ function hasExternalChatOrigin(
     source?.startsWith("chat:") === true ||
     source === "external_chat.interaction.resolve"
   );
+}
+
+function hasExternalChatContinuationOrigin(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "contextSnapshot"> | null,
+) {
+  const snapshot = record(run?.contextSnapshot);
+  const source = compactLine(snapshot.source);
+  if (source === "issue.interaction.respond") {
+    return snapshot.externalChatContinuation === true;
+  }
+  const provider = externalChatProviderFromSource(source);
+  if (!provider) return false;
+  const wake = snapshot.paperclipWake;
+  if (wake && typeof wake === "object" && !Array.isArray(wake)) {
+    return compactLine((wake as Record<string, unknown>).externalChatProvider) === provider;
+  }
+  return true;
 }
 
 function actorForInteraction(interaction: QuestionInteractionRow) {
@@ -858,6 +887,23 @@ export function questionResponseDeliveryService(
           .then((rows) => rows[0] ?? null),
       ]);
     const adapter = agent?.adapterType ?? "unknown";
+    const discardedWake = await hasDiscardedInteractionWake(db, {
+      companyId: interaction.companyId,
+      issueId: interaction.issueId,
+      interactionId: interaction.id,
+      interactionStatus: interaction.status,
+    });
+    if (discardedWake) {
+      return recordTerminal({
+        delivery: claimed,
+        interaction,
+        status: "failed",
+        mode: null,
+        targetRunId: null,
+        adapter,
+        errorCode: "queued_comment_discarded",
+      });
+    }
     if (
       !issue ||
       !issue.assigneeAgentId ||
@@ -998,7 +1044,9 @@ export function questionResponseDeliveryService(
     // another interaction's answer. Without per-output causality, steering or
     // coalescing would mix both turns and could disclose one provider's work
     // through another provider bot. Use a dedicated continuation instead.
+    const externalChatContinuation = hasExternalChatContinuationOrigin(sourceRun);
     const externalChatBoundary =
+      externalChatContinuation ||
       Boolean(externalInteractionPublication) ||
       hasExternalChatOrigin(sourceRun) ||
       issueRuns.some(hasExternalChatOrigin) ||
@@ -1193,7 +1241,7 @@ export function questionResponseDeliveryService(
                   interactionStatus: interaction.status,
                   sourceCommentId: continuationSourceCommentId,
                   sourceRunId: interaction.sourceRunId,
-                  externalChatContinuation: externalChatBoundary,
+                  externalChatContinuation,
                   ...(continuationSourceCommentId
                     ? {
                         wakeCommentId: continuationSourceCommentId,
@@ -1215,7 +1263,7 @@ export function questionResponseDeliveryService(
                   mutation: "interaction",
                   sourceCommentId: continuationSourceCommentId,
                   sourceRunId: interaction.sourceRunId,
-                  externalChatContinuation: externalChatBoundary,
+                  externalChatContinuation,
                   ...(continuationSourceCommentId
                     ? {
                         wakeCommentId: continuationSourceCommentId,

@@ -3,6 +3,7 @@
 ## Contents
 
 - [Make the requested outcome testable](#make-the-requested-outcome-testable)
+- [Match the execution path to the user's request](#match-the-execution-path-to-the-users-request)
 - [Define capability parity rather than promising “full-fledged”](#define-capability-parity-rather-than-promising-full-fledged)
 - [Research only what can change the next decision](#research-only-what-can-change-the-next-decision)
 - [Choose the execution model once, using stated criteria](#choose-the-execution-model-once-using-stated-criteria)
@@ -28,7 +29,8 @@ Release targets: self-hosted / Cloud / both:
 Transport outward / return channel / provider evidence:
 Paperclip acting identity and company/agent mapping:
 Paperclip-originated work acceptance journey:
-Bot-originated idle work acceptance journey:
+Bot-originated question, task change, and delegated work journeys:
+Allowed direct reads during managed work / direct-write fencing:
 Native tools policy:
 Required Paperclip capabilities / explicitly deferred capabilities:
 Workspace access and execution placement:
@@ -46,6 +48,29 @@ product, authority, cost, or acceptance. Do not turn the template into a mandato
 questionnaire. If the user says “two way,” keep both directions in the finish line.
 If Cloud is deferred, state that before delivering an apparently complete agent.
 
+## Match the execution path to the user's request
+
+| User asks the personal agent | Expected behavior |
+| --- | --- |
+| “Who owns ACME-42 and what changed?” | Use the scoped direct reads and answer from current records. Create zero tasks, runs or leases. Return the task link when available. |
+| “Post a comment on ACME-42” or “Create a backlog task for my manager” | Make the exact requested change under the connected agent's authority. Return the saved comment or task link. Use one durable request ID per effect. The normal scheduler can wake an assignee when the requested change calls for it. |
+| “Investigate ACME-42 and save a report” | Use the current assignment if it covers the work. Otherwise use governed admission to run the already assigned task or create one intake for new work. Return the saved result and complete through Runner. |
+
+Decide which of these paths the provider supports in each state. A separate
+lookup during a managed task can use a direct read where policy permits it.
+Keep the assignment's own work in its catalog. Fence new direct writes against
+managed assignment admission. Surface an unavailable capability without changing
+the request into a new managed task.
+
+Treat provider capabilities as evidence for the named implementation and release.
+Grok Bot has scoped MCP reads and task writes. Dot's idle task query lists open
+tasks assigned to the bound agent. It also has governed intake for delegated
+work. Personal Muse supports idle reads, task creation and comments through its
+native receiver protocol. Qualify the current provider and deployment before
+claiming support. [Grok Bot](../../../../doc/grok-bot-agent.md) ·
+[OpenAI Dot](../../../../doc/openai-dot-runner.md) ·
+[Personal Muse](../../../../doc/muse-personal-agent.md)
+
 ## Define capability parity rather than promising “full-fledged”
 
 For each area, mark Required, Optional, Deferred, or Provider unavailable. Add
@@ -54,8 +79,9 @@ whether it works idle, during a run, after completion, and after revocation.
 | Area | Questions that affect implementation |
 | --- | --- |
 | Identity | Is the caller a company agent or a human's personal assistant? Can one external bot bind multiple agents? |
+| Direct questions | Which task details, people and documents can the agent read? Which ordinary active assignments permit a separate lookup? |
+| Direct task changes | Which create, comment, edit and assignment operations are available? What fences them, what can schedule a wake, and which receipt identifies each effect? |
 | Idle intake | Can the bot create governed work when no task is assigned? Does the user see the intake and its attribution? |
-| Coordination | Search/read tasks; create and assign to agents or people; comment and edit authorized cross-task documents? |
 | Native tools | Can the bot use its existing Slack/browser/computer? What permissions remain provider-owned? |
 | Assigned tools | Pinned Paperclip skills, gateway apps, dynamically granted tools, permission changes during a turn? |
 | Attachments | Which task/company files may leave Paperclip, how are pages/integrity checked, and can access be revoked mid-read? |
@@ -115,12 +141,12 @@ explicitly different approved execution contract.
 
 ## Keep a finite delivery sequence
 
-1. **Feasibility:** actual provider wake/read/report loop on synthetic data.
-2. **Governed vertical slice:** normal task + idle intake through actual Runner.
-3. **Product onboarding:** natural entry, copy prompt, real watched readiness.
-4. **Reliability:** duplicate/lost response, follow-up race, restart, stop, cleanup.
-5. **Selected capabilities:** native apps, assigned apps/skills/files as promised.
-6. **Deployed acceptance:** ordinary app image, Runner artifact, tenant ingress.
+1. Prove the provider's wake, read and report loop on synthetic data.
+2. Exercise scoped questions and requested task changes through the provider's direct tools.
+3. Exercise ordinary assignments and bot-originated delegated work through Runner.
+4. Walk through product onboarding from the invitation and watch real readiness.
+5. Verify corrections, duplicate and lost responses, approval holds, restart, stop and cleanup.
+6. Qualify the promised native apps, skills and files on the serving app image, Runner artifact and tenant ingress.
 
 Some work can overlap; the key is not building a broad tool catalog before the
 uncertain provider boundary and both entry paths work. Split reviewable changes
@@ -132,9 +158,11 @@ Useful final acceptance statement:
 > On the named Cloud tenant and immutable candidate, a new user can invite the
 > existing bot with the generated prompt and one scoped consent approval. Without
 > a chat nudge, an ordinary assigned task saves a verifiable result and completes.
-> From idle, the bot can initiate work and assign a task to the responsible human.
-> A follow-up and real controller restart preserve one assignment. Revocation
-> denies further Paperclip actions, and every managed resource is accounted for.
+> From idle, a question returns current task facts without creating any work. An
+> explicit task request saves one task with the responsible human as assignee.
+> Delegated work completes through Runner with a saved result. A follow-up and
+> real controller restart preserve one assignment. Revocation denies further
+> Paperclip actions, and every managed resource is accounted for.
 
 Adapt this to the actual release. If plugin attachment or reboot is required,
 include it as a supported visible step or report an onboarding gap; do not claim

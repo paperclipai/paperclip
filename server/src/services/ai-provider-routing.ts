@@ -46,6 +46,9 @@ export function managedProviderRouting(
     env.AWS_BEARER_TOKEN_BEDROCK = credential;
   } else if (harness === "codex_local") {
     env.PAPERCLIP_AI_PROVIDER_KEY = credential;
+    env.PAPERCLIP_AI_PROVIDER_URL = baseUrl;
+    if (route.auth === "none") env.PAPERCLIP_AI_PROVIDER_AUTH = "none";
+    if (openrouter) env.PAPERCLIP_AI_PROVIDER_OPENROUTER = "1";
     codexConfig = `model_provider = "paperclip"\n[model_providers.paperclip]\nname = "Paperclip connection"\nbase_url = ${JSON.stringify(baseUrl)}\nwire_api = "responses"\nrequires_openai_auth = false\n${route.auth === "none" ? "" : 'env_key = "PAPERCLIP_AI_PROVIDER_KEY"\n'}`;
     if (openrouter) codexConfig += openRouterCodexHeaders();
   } else if (harness === "claude_local") {
@@ -58,7 +61,8 @@ export function managedProviderRouting(
     if (
       route.kind === "boundless" ||
       route.kind === "youcom-inference" ||
-      route.kind === "microsoft-foundry"
+      route.kind === "microsoft-foundry" ||
+      route.kind === "aws-agentcore"
     ) {
       env.CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT = "1";
     }
@@ -72,7 +76,10 @@ export function managedProviderRouting(
   } else if (harness === "pi_local" && route.kind === "openrouter") {
     env.OPENROUTER_API_KEY = credential;
     config.model = aiRoutingModel(route, harness, model);
-  } else if (harness === "pi_local" && route.kind === "microsoft-foundry") {
+  } else if (
+    harness === "pi_local" &&
+    (route.kind === "microsoft-foundry" || route.kind === "aws-agentcore")
+  ) {
     const provider = "paperclip";
     const id = model.startsWith(`${provider}/`)
       ? model.slice(provider.length + 1)

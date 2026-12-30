@@ -10,6 +10,23 @@ const run = { id: "run", agentId: "agent", status: "failed", scheduledRetryAt: n
   resultJson: { projectAccessDenied: { projectId: "22222222-2222-4222-8222-222222222222" } } };
 const agent = { status: "idle", pauseReason: null };
 
+it("rechecks a failed run after the remaining provider recovery window", () => {
+  const at = Date.parse("2026-12-01T10:00:00Z");
+  const failure = { ...run, runtimeMode: "native", errorCode: "native_provider_terminal_failed",
+    resultJson: null, finishedAt: new Date(at), providerRecoveryAt: new Date(at - 1_000) };
+  const state = { run: failure, action: { updatedAt: new Date(at + 2_000), evidence: {} }, agent, paused: false, approval: false };
+  expect(projectTaskInterruption(issue, state, at + 120_000)).toMatchObject({
+    state: "working", observedRunStatus: "failed", canRetry: false, recheckAfterMs: 2_000,
+  });
+  const expired = projectTaskInterruption(issue, state, at + 122_000);
+  expect(expired?.state).toBe("failed");
+  expect(expired).not.toHaveProperty("recheckAfterMs");
+  expect(projectTaskInterruption(issue, { ...state, automaticDispositionAt: at + 4_000 }, at + 122_000))
+    .toMatchObject({ state: "working", recheckAfterMs: 2_000 });
+  expect(projectTaskInterruption(issue, { ...state, run: { ...failure, status: "running" } }, at))
+    .not.toHaveProperty("recheckAfterMs");
+});
+
 describe("pending question presentation", () => {
   const failed = { ...run, errorCode: "native_session_interrupted", resultJson: null };
   const input = { run: failed, agent, paused: false, approval: false, question: true };
@@ -448,6 +465,15 @@ describe("intentional legacy Stop presentation", () => {
   });
 });
 
+it("offers no Retry for a run whose message was undone, until a new message waits behind it", () => {
+  const undone = { ...run, status: "cancelled", undone: true };
+  const input = { run: undone, agent, paused: false, approval: false };
+  expect(projectTaskInterruption(issue, input)).toMatchObject({ state: "resolved", canRetry: false });
+  expect(projectTaskInterruption(issue, { ...input, run: { ...undone, undone: false } })).toMatchObject({ state: "failed", canRetry: true });
+  expect(projectTaskInterruption(issue, { ...input, wait: { id: "new-message", requestedAt: new Date(0) } }))
+    .toMatchObject({ state: "failed" });
+});
+
 it("preserves a provider explanation on a failed task without changing retry authority", () => {
   const providerFailure = { schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "startup",
     category: "rate_limit", message: "API error: 429 This request would exceed your account's rate limit.",
@@ -556,15 +582,100 @@ describe("task project-access interruption", () => {
     for (const otherRun of [
       { ...run, errorCode: "setup_failed", error: "Disk full", resultJson: null },
       { ...run, agentId: "previous-agent" },
-      {
-        ...run,
-        error: "Project is private and the actor is not an access member.",
-        resultJson: { projectAccessDenied: { projectId: issue.projectId, reason: "private_project" } },
-      },
     ]) {
       expect(projectTaskInterruption(issue, { run: otherRun, agent, paused: false, approval: false }))
         .not.toHaveProperty("projectAccess");
     }
+  });
+
+  it("surfaces a human project-access approval card for private project access denials", () => {
+    const privateDenial = {
+      ...run,
+      error: "Project is private and the actor is not an access member.",
+      resultJson: { projectAccessDenied: { projectId: issue.projectId, reason: "private_project" } },
+    };
+    const pending = projectTaskInterruption(issue, {
+      run: privateDenial,
+      agent,
+      paused: false,
+      approval: false,
+      projectAccessAllowed: false,
+      projectAccessProjectId: issue.projectId,
+    });
+    expect(pending).toMatchObject({
+      responsibility: "user",
+      state: "waiting_for_user",
+      userAction: "project_access",
+      canRetry: false,
+      projectAccess: {
+        agentId: issue.assigneeAgentId,
+        projectId: issue.projectId,
+        ready: false,
+        reason: "private_project",
+      },
+    });
+    // Once access is granted, the card marks access ready and enables Retry.
+    const ready = projectTaskInterruption(issue, {
+      run: privateDenial,
+      agent,
+      paused: false,
+      approval: false,
+      projectAccessAllowed: true,
+      projectAccessProjectId: issue.projectId,
+    });
+    expect(ready).toMatchObject({
+      state: "failed",
+      canRetry: true,
+      projectAccess: {
+        agentId: issue.assigneeAgentId,
+        projectId: issue.projectId,
+        ready: true,
+        reason: "private_project",
+      },
+    });
+    // An old assignee's private project denial does not blame the new assignee.
+    expect(projectTaskInterruption(issue, { run: { ...privateDenial, agentId: "previous-agent" }, agent, paused: false, approval: false }))
+      .not.toHaveProperty("projectAccess");
+    // Active work and higher-priority user gates still win over the failed run card.
+    expect(projectTaskInterruption(issue, { run: privateDenial, agent, paused: false, approval: true }))
+      .toMatchObject({ userAction: "approval" });
+    expect(projectTaskInterruption(issue, { run: privateDenial, agent, paused: true, approval: false }))
+      .toMatchObject({ userAction: "resume" });
+  });
+
+  it("explains workspace_provider_failed credential failures instead of falling back to the generic failure message", () => {
+    const credentialFailure = {
+      ...run,
+      errorCode: "workspace_provider_failed",
+      error: "Workspace storage provider cannot use the project's Git credential; reconnect it before retrying",
+      resultJson: {
+        workspaceProviderFailure: {
+          kind: "provider",
+          reason: "credential_unavailable",
+          retryable: false,
+        },
+      },
+    };
+    expect(projectTaskInterruption(issue, { run: credentialFailure, agent, paused: false, approval: false }))
+      .toMatchObject({
+        state: "failed",
+        canRetry: true,
+        retryWait: {
+          reason: "workspace_provider_failed:credential_unavailable",
+          message: expect.stringContaining("Git credential"),
+        },
+      });
+    // Raw/unrecognized provider reasons never leak into task interruption messages.
+    expect(projectTaskInterruption(issue, {
+      run: {
+        ...credentialFailure,
+        error: "raw secret provider error",
+        resultJson: { workspaceProviderFailure: { kind: "provider", reason: "unknown_raw", retryable: false } },
+      },
+      agent,
+      paused: false,
+      approval: false,
+    })).not.toHaveProperty("retryWait");
   });
 
   it("keeps approval, pause, running and completed states authoritative", () => {
@@ -798,7 +909,7 @@ describe("hand-off of a run that failed before any provider work", () => {
 
   it("shows the task as working while its fresh-sandbox continuation is being queued", () => {
     expect(projectTaskInterruption(inProgress, { run: failedWithErrorCode, agent, paused: false, approval: false }, now))
-      .toMatchObject({ state: "working", canRetry: false });
+      .toMatchObject({ state: "working", canRetry: false, recheckAfterMs: 27_000 });
     for (const failureCause of ["native_predecessor_retirement_unproven", "native_failed_before_provider_turn"]) {
       expect(projectTaskInterruption(inProgress, { run: { ...failed, resultJson: { ...failed.resultJson, failureCause } },
         agent, paused: false, approval: false }, now)).toMatchObject({ state: "working", canRetry: false });

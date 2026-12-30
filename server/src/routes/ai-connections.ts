@@ -17,6 +17,7 @@ import {
   agents,
 } from "@paperclipai/db";
 import {
+  buildAwsAgentCoreOidcCredentialSentinel,
   createAiConnectionSchema,
   updateAiConnectionSettingsSchema,
   aiConnectionLoginIntentSchema,
@@ -61,6 +62,31 @@ export async function canManageAiConnections(db: Db, req: Request, companyId: st
   }, { mutation: false, readContext: connectionRequestContext(req) })).allowed;
 }
 
+/**
+ * The agent whose computer verifies a new Copilot token. An agent computer
+ * environment runs only for a named agent, so the probe borrows one of the
+ * company's agents the connection is saved for, preferring one that uses the
+ * selected environment. Agents from another company are never used. The probe
+ * needs one agent, so only that agent's permission is checked: the caller must
+ * be able to configure it, because a reconnect does not check
+ * agent_config:update for agentIds. Without it the probe runs agentless.
+ */
+async function copilotProbeAgentId(db: Db, req: Request, companyId: string, agentIds: readonly string[], environmentId?: string | null) {
+  if (agentIds.length === 0) return undefined;
+  const owned = await db.select({ id: agents.id, environmentId: agents.defaultEnvironmentId }).from(agents)
+    .where(and(eq(agents.companyId, companyId), inArray(agents.id, [...agentIds])));
+  const byId = new Map(owned.map((agent) => [agent.id, agent]));
+  const ordered = agentIds.flatMap((id) => byId.get(id) ?? []);
+  const candidate = (environmentId ? ordered.find((agent) => agent.environmentId === environmentId) : undefined) ?? ordered[0];
+  if (!candidate) return undefined;
+  const decision = await accessService(db).decide({
+    actor: req.actor,
+    action: "agent_config:update",
+    resource: { type: "agent", companyId, agentId: candidate.id },
+  });
+  return decision.allowed ? candidate.id : undefined;
+}
+
 export async function assertAiConnectionCreateAccess(
   db: Db,
   req: Request,
@@ -68,13 +94,16 @@ export async function assertAiConnectionCreateAccess(
   input: Pick<
     AiConnectionLoginIntent,
     "ownership" | "allAgents" | "agentIds" | "connectionId"
-  >,
+  > & {
+    routing?: { kind?: string; awsAgentcore?: { authMode?: string } };
+  },
 ) {
   assertBoardOrAgent(req);
   assertCompanyAccess(req, companyId);
   const actor = getActorInfo(req);
   const userId = responsibleUserForAiRequest(req);
   if (!userId) throw forbidden("A responsible user is required");
+  let isExistingReconnect = Boolean(input.connectionId);
   if (input.connectionId) {
     const [grant] = await db
       .select({
@@ -94,24 +123,39 @@ export async function assertAiConnectionCreateAccess(
         ),
       )
       .limit(1);
-    if (!grant || (grant.owner ?? grant.creator) !== userId)
+    if (
+      !grant &&
+      input.routing?.kind === "aws-agentcore" &&
+      input.routing.awsAgentcore?.authMode === "iam_role_oidc"
+    ) {
+      const [otherCompanyRow] = await db
+        .select({ id: toolConnections.id })
+        .from(toolConnections)
+        .where(eq(toolConnections.id, input.connectionId))
+        .limit(1);
+      if (otherCompanyRow) {
+        throw forbidden("Only the account owner can reconnect this AI connection");
+      }
+      isExistingReconnect = false;
+    } else if (!grant || (grant.owner ?? grant.creator) !== userId) {
       throw forbidden(
         "Only the account owner can reconnect this AI connection",
       );
+    }
   }
   const membership = (req.actor.type === "agent" ? req.actor.onBehalfOfMemberships : req.actor.memberships)?.find(
     (m) => m.companyId === companyId && m.status === "active",
   );
   const manager = await canManageAiConnections(db, req, companyId);
   if (
-    !input.connectionId &&
+    !isExistingReconnect &&
     !manager &&
     (input.ownership === "shared" || input.allAgents)
   )
     throw forbidden(
       "A connection manager must authorize company-shared access",
     );
-  if (!input.connectionId && !manager && input.agentIds.length) {
+  if (!isExistingReconnect && !manager && input.agentIds.length) {
     for (const id of input.agentIds) {
       if (
         !(
@@ -465,7 +509,11 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
           };
         } else if (input.provider === "github") {
           if (!input.apiKey?.startsWith("github_pat_")) throw unprocessable("Use a personal fine-grained token with Copilot Requests permission.", { code: "COPILOT_AUTH_REQUIRED" });
-          await probeCopilotConnection(db, companyId, input.apiKey, input.environmentId, undefined, { pluginWorkerManager: options.pluginWorkerManager });
+          const targetAgentId = await copilotProbeAgentId(db, req, companyId, input.agentIds, input.environmentId);
+          await probeCopilotConnection(db, companyId, input.apiKey, input.environmentId, undefined, {
+            pluginWorkerManager: options.pluginWorkerManager,
+            ...(targetAgentId ? { targetAgentId } : {}),
+          });
         } else if (input.routing?.kind === "youcom-inference") {
           const models = await loadYouComModels(input.apiKey!);
           effectiveInput = { ...input, routing: { ...input.routing, models } };
@@ -473,11 +521,20 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
           await validateAiApiKey("boundless", input.apiKey!, undefined, { region: input.routing.region });
         } else if (!input.routing || input.routing.kind === "openrouter") await validateAiApiKey(input.provider, input.apiKey!);
         stage = "save";
+        const credentialToPersist =
+          effectiveInput.routing?.kind === "aws-agentcore" &&
+          effectiveInput.routing.awsAgentcore?.authMode === "iam_role_oidc" &&
+          !effectiveInput.apiKey &&
+          effectiveInput.routing.awsAgentcore.roleArn
+            ? buildAwsAgentCoreOidcCredentialSentinel(
+                effectiveInput.routing.awsAgentcore.roleArn,
+              )
+            : (effectiveInput.apiKey ?? "");
         const result = await service.save(
           companyId,
           userId,
           effectiveInput,
-          effectiveInput.apiKey ?? "",
+          credentialToPersist,
           undefined,
           attemptStartedAt,
           connectionRequestContext(req),

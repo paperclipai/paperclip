@@ -78,6 +78,13 @@ pub fn session(pid: i32) -> Option<i32> {
     platform::session(pid).filter(|sid| *sid > 0)
 }
 
+pub fn coalition(pid: i32) -> Option<u64> {
+    if pid <= 0 {
+        return None;
+    }
+    platform::coalition(pid).filter(|id| *id > 0)
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use super::{ProcessEntry, Read};
@@ -153,6 +160,25 @@ mod platform {
         let sid = unsafe { libc::getsid(pid) };
         (sid > 0).then_some(sid)
     }
+
+    const PROC_PIDCOALITIONINFO: i32 = 20;
+
+    type CoalitionInfo = [u64; 5];
+
+    pub(super) fn coalition(pid: i32) -> Option<u64> {
+        let mut info: CoalitionInfo = [0; 5];
+        let size = i32::try_from(size_of::<CoalitionInfo>()).ok()?;
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                PROC_PIDCOALITIONINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        (read == size).then_some(info[0])
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -208,6 +234,10 @@ mod platform {
         let rest = &stat[stat.rfind(')')? + 1..];
         rest.split_whitespace().nth(3)?.parse().ok()
     }
+
+    pub(super) fn coalition(_pid: i32) -> Option<u64> {
+        None
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -223,6 +253,10 @@ mod platform {
     }
 
     pub(super) fn session(_pid: i32) -> Option<i32> {
+        None
+    }
+
+    pub(super) fn coalition(_pid: i32) -> Option<u64> {
         None
     }
 }
@@ -296,5 +330,27 @@ mod tests {
         assert!(session(me).is_some_and(|sid| sid > 0));
         assert_eq!(session(0), None);
         assert_eq!(session(-1), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_detached_child_keeps_the_coalition_launchd_does_not_share() {
+        let me = i32::try_from(std::process::id()).unwrap();
+        let mine = coalition(me).expect("own coalition");
+        let output = std::process::Command::new("perl")
+            .args([
+                "-e",
+                "use POSIX (); $| = 1; exit 0 if fork(); POSIX::setsid() or die; my $job = fork(); if ($job) { print $job; exit 0 } open(STDOUT, '>', '/dev/null'); open(STDERR, '>', '/dev/null'); sleep 60",
+            ])
+            .output()
+            .unwrap();
+        let job: i32 = String::from_utf8(output.stdout).unwrap().parse().unwrap();
+        let detached = coalition(job);
+        let _ = std::process::Command::new("kill")
+            .arg(job.to_string())
+            .status();
+        assert_eq!(detached, Some(mine));
+        assert_ne!(coalition(1), Some(mine));
+        assert_eq!(coalition(0), None);
     }
 }

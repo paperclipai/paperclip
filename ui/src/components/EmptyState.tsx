@@ -17,6 +17,8 @@ interface EmptyStateProps {
   description?: string;
   action?: string;
   onAction?: () => void;
+  /** Quieter control rendered under the primary action. */
+  secondaryAction?: ReactNode;
   /** Hide the leading "+" glyph on the action button (e.g. for a "Set up" CTA). */
   hideActionIcon?: boolean;
 }
@@ -29,6 +31,7 @@ export function EmptyState({
   description,
   action,
   onAction,
+  secondaryAction,
   hideActionIcon = false,
 }: EmptyStateProps) {
   return (
@@ -48,6 +51,7 @@ export function EmptyState({
             {action}
           </Button>
         )}
+        {secondaryAction}
       </div>
     </div>
   );

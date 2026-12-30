@@ -134,10 +134,11 @@ export function buildMicrosoftTeamsAppManifest(input: {
   );
   return {
     $schema:
-      "https://developer.microsoft.com/en-us/json-schemas/teams/v1.17/MicrosoftTeams.schema.json",
-    manifestVersion: "1.17",
+      "https://developer.microsoft.com/en-us/json-schemas/teams/v1.25/MicrosoftTeams.schema.json",
+    manifestVersion: "1.25",
     version: resolvedApp.version ?? "1.0.0",
     id: clientId,
+    supportsChannelFeatures: "tier1",
     developer: {
       name: "Paperclip",
       websiteUrl: publicHttps?.origin ?? "https://paperclip.ing",

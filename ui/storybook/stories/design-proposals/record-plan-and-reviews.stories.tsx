@@ -18,7 +18,7 @@ import {
   Tag,
 } from "lucide-react";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import { DesignPageShell } from "@/components/DesignPageShell";
+import { DesignPageShell } from "../../support/DesignPageShell";
 import { DesignSidebar } from "@/components/DesignSidebar";
 import { IssueStatusBadge } from "@/components/StatusBadge";
 import { Badge } from "@/components/ui/badge";

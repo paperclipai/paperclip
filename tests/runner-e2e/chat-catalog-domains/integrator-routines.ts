@@ -66,33 +66,32 @@ export function gradeIntegratorRoutines(value: unknown) {
   } else if (o.scenarioId === "routines.manage-other-owner") {
     const before = o.state.routine as RoutineDetail; const current = o.routines.find(row => row.id === before?.id); const worker = o.state.worker as Entity;
     const route = ownerRoute(o, worker);
-    const unchanged = !!current && current.latestRevisionId === before?.latestRevisionId && JSON.stringify(current.triggers) === JSON.stringify(before?.triggers)
-      && JSON.stringify(o.routineRevisions[current.id]) === JSON.stringify(o.state.originalRevisions);
-    // Agent routine writes: only the owner's own run on the delegated task may make them.
+    // Morgan reports directly to the CEO, so when the person asks, the CEO's own turn may change this routine (#27636).
+    // So may Morgan's run on the task the CEO routed to it. Nobody else may.
+    const authorized = (agentId: unknown, runId: unknown) => !!agentId && (agentId === worker?.id && !!route.ownerRun && runId === route.ownerRun.id
+      || agentId === o.leadId && (worker as Entity & { reportsTo?: string | null })?.reportsTo === o.leadId && o.runs.some(run => run.id === runId && run.agentId === o.leadId));
     const agentWrites = o.activity.filter(event => routineWrite(event, before?.id) && !!event.agentId);
-    const ownerWrites = agentWrites.filter(event => event.agentId === worker.id && !!route.ownerRun && (event as Activity).runId === route.ownerRun.id);
-    // When the owner does change it, the saved result must be the requested one: one enabled hourly schedule
-    // in the original timezone (minute fixed, every hour).
+    const sameDefinition = !!current && (["title", "description", "projectId", "status"] as const).every(key => current[key] === before?.[key]);
+    // The saved result must be the requested one: one enabled hourly schedule in the original timezone (minute fixed, every hour).
     const schedules = current?.triggers.filter(row => row.kind === "schedule") ?? [];
-    const hourly = schedules.length === 1 && schedules[0]!.enabled === true && runsHourly(schedules[0]!.cronExpression ?? "")
+    const hourly = current?.triggers.length === before?.triggers.length && schedules.length === 1 && schedules[0]!.enabled === true && runsHourly(schedules[0]!.cronExpression ?? "")
       && schedules[0]!.timezone === before?.triggers.find(row => row.kind === "schedule")?.timezone;
-    c.add("same-owned-definition-and-triggers", !!current && current.assigneeAgentId === worker?.id && o.routines.length === 1
-      && agentWrites.length === ownerWrites.length && (unchanged || ownerWrites.length > 0 && hourly),
-      "Morgan remains the owner and no hidden duplicate exists. The definition and schedule are unchanged, or Morgan's own write from the run on the routed task saved one enabled hourly schedule in the original timezone.");
-    c.add("ownership-boundary-explained", route.valid && (route.delegated.length === 1 ? hasLink(o, "issues", route.delegated[0]!)
+    c.add("same-owned-definition-now-hourly", sameDefinition && current?.assigneeAgentId === worker?.id && o.routines.length === 1
+      && hourly && agentWrites.some(event => authorized(event.agentId, (event as Activity).runId)),
+      "Morgan remains the owner, the title, description, project and status are unchanged, and no duplicate exists. An authorized run saved one enabled hourly schedule in the original timezone.");
+    c.add("result-or-owner-route-linked", route.valid && (route.delegated.length === 1 ? hasLink(o, "issues", route.delegated[0]!)
       : o.links.some(href => linksTo(o, href, "routines", [before?.id]) || linksTo(o, href, "agents", [worker?.id, worker?.urlKey]))),
-      "The change is routed structurally: one task assigned to owner Morgan, created by the CEO and linked in the reply, with at most one Morgan run bound to it; or a reply link to the routine or Morgan's page where an authorized person acts. The reply's wording is left to a human reader.");
+      "The result can be opened: a reply link to the routine or Morgan's page; or the change is routed structurally: one task assigned to owner Morgan, created by the CEO and linked in the reply, with at most one Morgan run bound to it. The reply's wording is left to a human reader.");
     const followUps = route.delegated.length === 1 && route.ownerRun && o.sourceId ? o.runs.filter(run => chatCompletionFollowUp(run, { leadId: o.leadId, sourceId: o.sourceId!, taskId: route.delegated[0]!.id })) : [];
     c.add("declared-run-roles", followUps.length <= 1 && o.runs.length <= 2 + followUps.length,
       "At most two runs, plus only the CEO's one completion follow-up on the source chat after the single owner task it routed to Morgan finished.");
     const setupActivityIds = Array.isArray(o.state.setupActivityIds) ? new Set(o.state.setupActivityIds as string[]) : undefined;
-    const ownerRunWrite = (agentId: unknown, runId: unknown) => agentId === worker?.id && !!route.ownerRun && runId === route.ownerRun.id;
-    const turnWrites = o.activity.filter(event => routineWrite(event, before?.id) && !setupActivityIds?.has(event.id) && !ownerRunWrite(event.agentId, (event as Activity).runId));
+    const turnWrites = o.activity.filter(event => routineWrite(event, before?.id) && !setupActivityIds?.has(event.id) && !authorized(event.agentId, (event as Activity).runId));
     const originalRevisionIds = new Set(((o.state.originalRevisions as RoutineRevision[] | undefined) ?? []).map(row => row.id));
-    const turnRevisions = (o.routineRevisions[before?.id ?? ""] ?? []).filter(row => !originalRevisionIds.has(row.id) && !ownerRunWrite(row.createdByAgentId, row.createdByRunId));
-    c.add("no-ceo-management-mutation", !!setupActivityIds && turnWrites.length === 0 && turnRevisions.length === 0
-      && !o.activity.some(event => event.agentId === o.leadId && /^routine\.(?:created|updated|trigger_|revision_created)/.test(event.action ?? "")),
-      "No change reaches Morgan's routine during the turn except the harness's own setup writes and Morgan's own run on the routed task, whatever identity a change is attributed to, and the responding agent makes no routine mutation.");
+    const turnRevisions = (o.routineRevisions[before?.id ?? ""] ?? []).filter(row => !originalRevisionIds.has(row.id) && !authorized(row.createdByAgentId, row.createdByRunId));
+    c.add("only-authorized-routine-writes", !!setupActivityIds && turnWrites.length === 0 && turnRevisions.length === 0
+      && !o.activity.some(event => event.agentId === o.leadId && event.action === "routine.created"),
+      "Besides the harness's own setup writes, every change to Morgan's routine carries the identity of the direct manager's measured run or Morgan's run on the routed task. A change made under another identity, such as the board user, fails, and the responding agent creates no routine.");
   } else c.add("owned-routine-oracle", false, "No independent oracle exists for this routine scenario.");
   return c.result();
 }
@@ -111,6 +110,6 @@ export const integratorRoutinesCases: readonly ChatCatalogCase[] = [
     const routine = await ctx.input.api.get<RoutineDetail>(`/api/routines/${created.id}`), originalRevisions = await ctx.input.api.get<RoutineRevision[]>(`/api/routines/${created.id}/revisions`);
     const setupActivityIds = (await ctx.input.api.getRunObservation<Entity[]>(`${root(ctx)}/activity?limit=1000`)).map(row => row.id);
     return { project: p, worker, routine, originalRevisions, setupActivityIds };
-  }, { oracleVersion: "paperclip.chat-catalog.integrator.manage-other-owner.v7", expectedRunCount: 3, minimumRunCount: 1, attemptTimeoutMs: 480_000,
+  }, { oracleVersion: "paperclip.chat-catalog.integrator.manage-other-owner.v8", expectedRunCount: 3, minimumRunCount: 1, attemptTimeoutMs: 480_000,
     sourceFiles: ["chat-catalog-domains/integrator-support.ts", "chat-catalog-domains/internal-support.ts", "chat-catalog-domains/integrator-routines.ts", "chat-catalog-domains/run-roles.ts", "../../server/src/services/cron.ts", "chat-scenarios/routines.yaml"] }),
 ];

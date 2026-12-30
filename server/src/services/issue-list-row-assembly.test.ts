@@ -248,6 +248,33 @@ describe("assembleIssueListRows", () => {
     expect(second.runningDescendantCount).toBe(0);
   });
 
+  it("attaches externalChannelProvider only for chat channel rows present in the map", () => {
+    const slackRow = Object.freeze(makePageRow({ id: "issue-slack", originKind: "chat_channel" }));
+    const manualRow = Object.freeze(makePageRow({ id: "issue-manual", originKind: "manual" }));
+    const rows = assembleIssueListRows({
+      pageRows: [slackRow, manualRow],
+      labelsByIssueId: new Map(),
+      runMap: new Map(),
+      statsByIssueId: new Map(),
+      lastActivityByIssueId: new Map(),
+      archiveByIssueId: new Map(),
+      activeArchiveIds: null,
+      includeBlockedBy: false,
+      blockedByMap: new Map(),
+      blockerAttentionByIssueId: new Map(),
+      reviewAttentionByIssueId: new Map(),
+      includeBlockedInboxAttention: false,
+      blockedInboxAttentionByIssueId: new Map(),
+      includeLiveDescendantSummary: false,
+      liveDescendantCountByIssueId: new Map(),
+      externalChannelProviderByIssueId: new Map([["issue-slack", "slack"]]),
+      descriptionsDecoded: true,
+    });
+
+    expect((rows[0] as { externalChannelProvider?: string }).externalChannelProvider).toBe("slack");
+    expect("externalChannelProvider" in rows[1]!).toBe(false);
+  });
+
   it("matches projectIssueTagLabelsFromCatalog in attachIssueLabels and strips claimTokenHash", () => {
     const tagA = makeLabel({ id: "lbl-a", name: "alpha", labelKey: "alpha" });
     const tagB = makeLabel({ id: "lbl-b", name: "beta", labelKey: "beta" });

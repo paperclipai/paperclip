@@ -51,7 +51,7 @@ POST /api/companies/{companyId}/routines
 }
 ```
 
-**Standard-trust agents can only create routines assigned to themselves.** Users can assign to any agent. Agents with `low_trust_review` or `denied` trust resolution cannot create, modify, trigger, or suggest routines (`403 Forbidden` on routine mutations, manual runs, `POST /api/issues/{issueId}/routine-suggestions`, and `POST /api/issues/{issueId}/automation-proposals`). Similarly, non-standard trust agents receive `[]` from `GET /api/companies/{companyId}/folders`, `404 Not Found` from `GET /api/companies/{companyId}/folders/{folderId}`, `403 Forbidden` on routine/skill folder mutations, and redacted `folderId`/`folderPath` fields on skill reads.
+**Standard-trust agents can create routines assigned to themselves, or—when acting in a user-directed run whose authorizing user has company `owner`/`admin` role or `tasks:assign` permission—for direct-report subordinate agents (`reportsTo === caller.agentId`).** Standard-trust agents still cannot configure routine `env` bindings (`403 Forbidden`). Users can assign to any agent and configure `env` bindings. Agents with `low_trust_review` or `denied` trust resolution cannot create, modify, trigger, or suggest routines (`403 Forbidden` on routine mutations, manual runs, `POST /api/issues/{issueId}/routine-suggestions`, and `POST /api/issues/{issueId}/automation-proposals`). Similarly, non-standard trust agents receive `[]` from `GET /api/companies/{companyId}/folders`, `404 Not Found` from `GET /api/companies/{companyId}/folders/{folderId}`, `403 Forbidden` on routine/skill folder mutations, and redacted `folderId`/`folderPath` fields on skill reads.
 
 Fields:
 
@@ -60,6 +60,7 @@ Fields:
 | `title` | yes | Routine name |
 | `description` | no | Human-readable description of the routine |
 | `assigneeAgentId` | yes | Agent who receives each run |
+| `assigneeAdapterOverrides` | no | Optional saved adapter overrides (such as `adapterConfig.model`, reasoning/thinking effort, `fastMode`, or `useProjectWorkspace`) forwarded to issues created by routine runs. Pass `null` to clear saved overrides. Agent callers cannot set host-executed workspace commands (`adapterConfig.workspaceStrategy.{provisionCommand,runtimeProvisionCommand,teardownCommand}`, `403 Forbidden`). |
 | `projectId` | yes | Project this routine belongs to |
 | `goalId` | no | Goal to link runs to |
 | `parentIssueId` | no | Parent issue for created run issues |
@@ -93,7 +94,7 @@ PATCH /api/routines/{routineId}
 }
 ```
 
-All fields from create are updatable. `baseRevisionId` is optional for backward compatibility; when provided, stale values return `409 Conflict` with the current revision id. **Standard-trust agents can only update routines assigned to themselves (or routines whose responsible person directed the run) and cannot reassign a routine to another agent.** Agents with `low_trust_review` or `denied` trust resolution cannot borrow a person's authority and cannot update, restore, trigger, or run any routine (`403 Forbidden`).
+All fields from create are updatable. `baseRevisionId` is optional for backward compatibility; when provided, stale values return `409 Conflict` with the current revision id. Changing `assigneeAgentId` without supplying `assigneeAdapterOverrides` clears previously saved overrides so stale model/effort settings from the prior agent are not carried over; passing `assigneeAdapterOverrides: null` also clears them explicitly. **Standard-trust agents can only update routines assigned to themselves, routines whose responsible person directed the run, or routines assigned to a direct-report subordinate (`reportsTo === caller.agentId`) when acting in a user-directed run whose authorizing user has `owner`/`admin` role or `tasks:assign` permission. They cannot configure routine `env` bindings or host-executed workspace commands in `assigneeAdapterOverrides` (including via revision restore), and cannot reassign a routine to another agent unless they hold that directed manager delegation and the routine has no `env` bindings (`403 Forbidden`).** Agents with `low_trust_review` or `denied` trust resolution cannot borrow a person's authority and cannot update, restore, trigger, or run any routine (`403 Forbidden`).
 
 When `env` contains a variable that an active plugin environment sets on its
 own tasks (`protectedEnvironmentKeys`), create and update still save it. The
@@ -139,7 +140,7 @@ Adds or removes a `done`, `check`, `thumbs_up` or `question` reaction on a routi
 POST /api/routines/{routineId}/revisions/{revisionId}/restore
 ```
 
-Restores a historical routine definition by creating a new latest revision copied from the selected revision. Historical revision rows, routine run history, and activity history are preserved. If restoring a deleted webhook trigger requires recreating it, the response can include one-time replacement secret material for that trigger. Optionally pass `{ "expectedLatestRevisionId": "{latestRevisionId}" }` in the JSON body to guard against restoring over newer concurrent edits (`409 Conflict` when stale).
+Restores a historical routine definition by creating a new latest revision copied from the selected revision. Historical revision rows, routine run history, and activity history are preserved. If restoring a deleted webhook trigger requires recreating it, the response can include one-time replacement secret material for that trigger. Optionally pass `{ "expectedLatestRevisionId": "{latestRevisionId}" }` in the JSON body to guard against restoring over newer concurrent edits (`409 Conflict` when stale). Agent callers cannot restore a revision that changes `env` bindings or changes `assigneeAgentId` on a routine carrying `env` bindings (`403 Forbidden`).
 
 ## Add Trigger
 
@@ -223,7 +224,7 @@ POST /api/routines/{routineId}/run
 
 Fires a run immediately, bypassing the schedule. Concurrency policy still applies.
 
-A run an agent starts through this endpoint is always recorded with source `manual`; the server ignores a `source` value an agent sends. Board callers may send `manual` or `api`.
+A run an agent starts through this endpoint is always recorded with source `manual`; the server ignores a `source` value an agent sends. Board callers may send `manual` or `api`. Pass `assigneeAdapterOverrides` to replace the routine's saved overrides for this single run only (or `null` to run with the agent's default settings without changing the routine); when omitted, the routine's saved `assigneeAdapterOverrides` are forwarded to the created issue. Agent callers cannot override `assigneeAgentId` to another agent without assignment authority, cannot override `assigneeAgentId` to a different agent on routines carrying `env` bindings, and cannot supply host-executed workspace commands in `assigneeAdapterOverrides` or `executionWorkspaceSettings` (`403 Forbidden`).
 
 `triggerId` is optional. When supplied, the server validates the trigger belongs to this routine (`403`) and is enabled (`409`), then records the run against that trigger and updates its `lastFiredAt`. Omit it for a generic manual run with no trigger attribution.
 
@@ -283,7 +284,7 @@ For app-webhook triggers, the sender's JSON is also copied into the execution
 task. Normal webhook intake does not apply a provider-specific field allowlist
 or a general payload scrubber. Send only data suitable for company-readable
 routine history; authentication and creation provenance do not certify the
-payload's privacy. See the [Sentry tutorial](../guides/board-operator/sentry-run-failure-repairs.md)
+payload's privacy. See the [external error-reporter repair tutorial](../guides/board-operator/sentry-run-failure-repairs.md)
 for source-side scrubbing and setup checks.
 
 For bearer, GitHub HMAC, and unsigned triggers, send a stable `Idempotency-Key`
@@ -332,7 +333,11 @@ Timestamped HMAC always uses trigger-scoped anti-replay receipts and rejects a
 routine-scope request with `400`. Setup checks create no routine runs; their
 content-free test receipts remain associated with the setup trigger.
 
-For a worked example that uses the normal webhook with Sentry, see
+For a worked example that wires an external error reporter (using Sentry via
+Core's vendor-neutral `Symbol.for("paperclip.serverErrorReporter")` hook and
+`PAPERCLIP_RUN_FAILURE_REPORTING`; see
+[doc/observability.md#external-error-reporting-hooks](https://github.com/paperclipai/paperclip/blob/master/doc/observability.md#external-error-reporting-hooks))
+to a normal routine webhook, see
 [Repair Failed Runs from Sentry](../guides/board-operator/sentry-run-failure-repairs.md).
 
 ## List Runs
@@ -416,6 +421,8 @@ GET /api/companies/{companyId}/routine-templates/{ref}
 
 Resolves a bundled routine template by slug (e.g. `hourly-pr-followup`) or URL-encoded canonical key (e.g. `paperclipai%2Froutines%2Fhourly-pr-followup`). Returns full template details including unrendered `instructions`, `rawMarkdown`, `sampleOutput`, `defaultPolicies`, `setupFields` enriched with connection-derived `autoFillValue`, connection readiness, suggested agent, and caller-visible `installedRoutines`. Returns `404 Not Found` for unknown template references.
 
+For `hourly-pr-followup`, supply `github_author` if the connection has no GitHub login. Set `repositories` to a comma-separated list of `owner/repo` names or use the default (`Selected project`) with a linked project. The default `auto_merge` mode automatically merges or queues eligible PRs with verified source work after required checks and reviews pass. Select `ask_first` to require confirmation.
+
 ### Install Routine Template
 
 ```
@@ -470,3 +477,68 @@ POST /api/issues/{issueId}/routine-template-offers/{interactionId}/undo-decline
 ```
 
 Board-only (agents receive `403 Forbidden`). Reopens a `rejected` offer back to `pending` (clearing `result` and resolution metadata) and returns `200 OK` with the updated interaction. Returns `409` (`interaction_cannot_undo_decline`) if the offer is already accepted or otherwise not declined.
+
+## Private Visibility & Access Members
+
+Routines have a `visibility` field (`"open"` by default, or `"private"`). Private routines are hidden from company members who do not have access (returning `404 Not Found` on detail, run, revision, trigger, and access-member endpoints, and omitted from list responses).
+
+### Inherited vs. Explicit Access
+
+When a routine is `private`, read access is granted strictly to:
+
+- **Inherited principals**: the routine's `responsibleUserId`, `createdByUserId`, `assigneeAgentId`, `createdByAgentId`, and active members of `ownerTeamId` (when set).
+- **Explicit access members**: people (`user`), agents (`agent`), and teams (`team`) added to `routine_access_members` via the access-member endpoints below.
+
+Private routine reads do not have an admin bypass: a company or instance admin without inherited or explicit access still receives `404 Not Found`.
+
+Changing `visibility` via `PATCH /api/routines/{routineId}` — or changing `ownerTeamId`, `responsibleUserId`, or `assigneeAgentId` on a private routine — requires a board caller who can both access the routine and manage routine privacy (routine `responsibleUserId`, `createdByUserId`, company `owner`/`admin`, instance admin, or a `lead` of `ownerTeamId`). Changing `ownerTeamId` to a team also enforces team grant policy.
+
+### List Routine Access Members
+
+```
+GET /api/routines/{routineId}/access-members
+```
+
+- **Permissions**: Any caller who can read the routine (board user or agent). Returns `404 Not Found` if the routine does not exist or is unreadable.
+- **Response (`200 OK`)**: Array of enriched explicit access-member entries:
+
+```json
+[
+  {
+    "id": "uuid",
+    "companyId": "uuid",
+    "routineId": "uuid",
+    "subjectType": "user",
+    "subjectId": "user-id",
+    "displayName": "Ada Lovelace",
+    "avatarUrl": "https://...",
+    "memberCount": null,
+    "isLowTrustPod": false,
+    "createdAt": "2026-12-28T15:00:00.000Z"
+  }
+]
+```
+
+### Add Routine Access Member
+
+```
+POST /api/routines/{routineId}/access-members
+{
+  "subjectType": "user" | "agent" | "team",
+  "subjectId": "<user-id | agent-uuid | team-uuid>"
+}
+```
+
+- **Permissions**: Board-only; caller must be able to manage routine privacy (`403 Forbidden` otherwise). Team grants also validate team grant policy.
+- **Validation**: `subjectId` must reference an active member, agent, or non-archived team in the routine's company (`422 Unprocessable Entity` otherwise). Duplicate grants are idempotent.
+- **Response (`201 Created`)**: The enriched access-member object.
+
+### Remove Routine Access Member
+
+```
+DELETE /api/routines/{routineId}/access-members/{memberId}
+```
+
+- **Permissions**: Board-only; caller must be able to manage routine privacy (`403 Forbidden` otherwise).
+- **Behavior**: Removes the explicit membership row by `memberId`. Does not remove inherited access from `responsibleUserId`, `createdByUserId`, `ownerTeamId`, `assigneeAgentId`, or `createdByAgentId`.
+- **Response (`200 OK`)**: The deleted `routine_access_members` row (`{ id, companyId, routineId, subjectType, subjectId, createdAt }`).

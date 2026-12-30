@@ -25,6 +25,7 @@ import { idleWorkSnapshot } from "../../services/task-admission.js";
 import { requestTaskRetry } from "../../services/task-retry.js";
 import { startEmbeddedPostgresTestDatabase } from "./embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./external-test-database.js";
+import { resetTables } from "./reset-tables.js";
 
 // Vitest's waitFor advances fake time on every poll. Keep PostgreSQL leases
 // and actual child processes on wall time until an explicit idle deadline step.
@@ -96,7 +97,7 @@ export function setupDeferredReceiptSuite() {
   });
 
   beforeEach(async () => {
-    await db.execute(sql`truncate companies cascade`);
+    await resetTables(db, "companies");
     drain = false;
     errors.length = 0;
     errorTimes.length = 0;

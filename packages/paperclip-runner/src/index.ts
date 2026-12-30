@@ -21,7 +21,7 @@ export * from "./contracts/runtime-context.js";
 export * from "./contracts/types.js";
 export * from "./backends/harness-driver-backend.js";
 export * from "./drivers/dot/dot-harness-driver.js";
-export { describeRunnerdNativeSessionBackend } from "./backends/codex-native-backend.js";
+export { describeRunnerdNativeSessionBackend, nativePreparedTaskConstraints } from "./backends/codex-native-backend.js";
 export { nativeRunAttachReservedBytes } from "./backends/runtime-context.js";
 export { createOpenCodeNativeSessionBackend } from "./backends/opencode-native-backend.js";
 export {
@@ -135,6 +135,7 @@ export {
 export { selectRunnerDirectTools } from "./live/direct-tool-selection.js";
 export * from "./live/workspace-file-reference.js";
 export { readLinuxProcessStartedAt, type LinuxProcessStartOptions } from "./live/linux-process-start.js";
+export { exitedRunnerLineageStopped } from "./live/runner-lineage-reap.js";
 export * from "./protocol/replay-contract.js";
 export * from "./protocol/replay-loader.js";
 export * from "./protocol/result-normalization.js";

@@ -396,11 +396,11 @@ export function FileContentViewer({ content, highlightedLine, onLoaded, previewM
               <span
                 aria-hidden="true"
                 className={cn(
-                  "sticky left-0 z-10 shrink-0 select-none pl-3 pr-4 text-right text-(--code-gutter-fg-resolved) opacity-70",
+                  "sticky left-0 z-10 shrink-0 select-none border-l-2 border-transparent pl-3 pr-4 text-right text-(--code-gutter-fg-resolved) opacity-70",
                   "bg-(--code-bg-resolved)",
                   patchLineKinds && "text-(--patch-meta-fg) opacity-100",
                   isHighlighted &&
-                    "opacity-100 bg-(--code-highlight-bg-resolved) border-l-2 border-(--code-highlight-border-resolved)",
+                    "opacity-100 bg-(--code-highlight-bg-resolved) border-(--code-highlight-border-resolved)",
                 )}
                 style={{ width: gutterWidth, minWidth: gutterWidth }}
               >

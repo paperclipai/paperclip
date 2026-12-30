@@ -104,17 +104,17 @@ export function RoutinesDirectoryWorkspace({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <RoutinesViewSwitch
           activeView={view}
-          myRoutinesCount={routines.length}
-          directoryCount={templatesWithInstallState.length}
           onSelectView={setView}
         />
 
-        <div className="flex items-center gap-2">
-          <Button type="button" size="sm">
-            <Plus className="size-3.5" aria-hidden="true" />
-            New routine
-          </Button>
-        </div>
+        {view === "mine" ? (
+          <div className="flex items-center gap-2">
+            <Button type="button" size="sm">
+              <Plus className="size-3.5" aria-hidden="true" />
+              New routine
+            </Button>
+          </div>
+        ) : null}
       </div>
 
       {view === "directory" ? (
@@ -122,6 +122,7 @@ export function RoutinesDirectoryWorkspace({
           templates={templatesWithInstallState}
           agents={TEMPLATE_AGENTS}
           projects={TEMPLATE_PROJECTS}
+          primaryAgentId={TEMPLATE_AGENTS[0]?.id ?? null}
           timezone="America/Chicago"
           initialSelectedSlug={initialSelectedSlug}
           onInstall={handleInstall}

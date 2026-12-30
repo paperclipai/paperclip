@@ -1237,11 +1237,11 @@ describe("PaperclipControlPlanePort conformance", () => {
     try {
       const later = [2, 3, 4].map(sourceSeq => f.port.appendEvent(f.event(sourceSeq, "tool.execution.progressed"), f.streamed));
       await new Promise(resolve => setTimeout(resolve, 50));
-      expect(statements.filter(text => /^begin/i.test(text))).toHaveLength(0);
+      expect(statements.filter(text => text.startsWith("with snapshot_run as"))).toHaveLength(0);
       release();
       await expect(first).resolves.toMatchObject({ cursor: 1, disposition: "committed" });
       expect((await Promise.all(later)).map(receipt => receipt.cursor)).toEqual([2, 3, 4]);
-      expect(statements.filter(text => /^begin/i.test(text))).toHaveLength(1);
+      expect(statements.filter(text => text.startsWith("with snapshot_run as"))).toHaveLength(1);
     } finally { options.debug = undefined; }
     const boundary = await f.port.appendEvent(f.event(5, "tool.execution.started"));
     expect(boundary).toMatchObject({ cursor: 5, disposition: "committed" });
@@ -2960,7 +2960,9 @@ describe("PaperclipControlPlanePort conformance", () => {
 
   it.each(["saved document", "registered attachment", "plain Ask"] as const)(
     "accepts native completion with %s", async (delivery) => {
-    const objective = delivery === "plain Ask" ? "What is two plus two?" : "Create a Markdown briefing document on this task.";
+    const objective = delivery === "plain Ask" ? "What is two plus two?" : delivery === "saved document"
+      ? "Create a Markdown briefing document on this task. If the push fails, publish tested file changes through the Git API."
+      : "Create a Markdown briefing document on this task.";
     const { companyId, agentId, issueId, runId, port, result } = await prepareFirstTaskCompletion("ordinary task", objective);
     await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId));
     const report: PrpStructuredRunResult = { ...result, evidence: [{ ref: "provider:opencode:agent-message" }], artifacts: [] };

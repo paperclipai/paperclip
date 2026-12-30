@@ -12,11 +12,11 @@ import {
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useOptionalToastActions } from "../context/ToastContext";
-import { useCloudInstance } from "../hooks/useCloudInstance";
+import { useDeploymentHealth } from "../hooks/useDeploymentHealth";
 import { useCompanyLifecycleAccess } from "../hooks/useCompanyLifecycleAccess";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { resolveCompanyArchiveDeparture } from "../lib/company-selection";
-import { cloudPortfolioManageUrl } from "../lib/cloudLinks";
+import { sanitizeExternalHttpUrl } from "../lib/sign-in-redirect";
 import { navigateTopLevel } from "@/lib/browserNavigation";
 import { companiesApi } from "../api/companies";
 import { accessApi } from "../api/access";
@@ -42,6 +42,7 @@ import {
 } from "../components/agent-config-primitives";
 import { InstanceGeneralSettings } from "./InstanceGeneralSettings";
 import { CompanyAiBillingPolicyCard } from "../components/CompanyAiBillingPolicyCard";
+import { CompanyByocStorageCard } from "../components/CompanyByocStorageCard";
 import { CompanyEmergencyStopCard } from "../components/CompanyEmergencyStopCard";
 
 export function CompanySettings() {
@@ -56,12 +57,12 @@ export function CompanySettings() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const toastActions = useOptionalToastActions();
-  const cloud = useCloudInstance();
+  const health = useDeploymentHealth();
   const lifecycleAccess = useCompanyLifecycleAccess();
   const canArchive = lifecycleAccess.accessFor(selectedCompanyId).canArchive;
-  // Managed instances derive the task ID prefix from the company name, so a
+  // Managed hosts can derive the task ID prefix from the company name, so a
   // rename here also renumbers the existing task IDs.
-  const isCloudManaged = Boolean(cloud);
+  const renameRenumbersPrefix = health?.features?.companyRenameRenumbersPrefix === true;
   // General settings local state
   const [companyName, setCompanyName] = useState("");
   const [description, setDescription] = useState("");
@@ -255,7 +256,7 @@ export function CompanySettings() {
       const departure = resolveCompanyArchiveDeparture({
         archivedCompanyId: companyId,
         companies,
-        cloudPortfolioUrl: cloudPortfolioManageUrl(cloud?.cloudBaseUrl),
+        cloudPortfolioUrl: sanitizeExternalHttpUrl(health?.features?.organizationPortfolioUrl),
       });
       if (departure.kind === "cloud_portfolio") {
         // The whole organization is on its way to being archived by the
@@ -334,7 +335,7 @@ export function CompanySettings() {
               value={companyName}
               onChange={(e) => setCompanyName(e.target.value)}
             />
-            {isCloudManaged && (
+            {renameRenumbersPrefix && (
               <p className="mt-1 text-xs text-muted-foreground">
                 Renaming can change this company's task ID prefix. Existing task IDs are
                 renumbered and old task links stop resolving.
@@ -514,6 +515,11 @@ export function CompanySettings() {
         error={aiBillingPolicyMutation.error ? describeError(aiBillingPolicyMutation.error).body : null}
       />
 
+      <CompanyByocStorageCard
+        key={selectedCompanyId!}
+        companyId={selectedCompanyId!}
+      />
+
       {stopStatusQuery.data ? (
         <CompanyEmergencyStopCard
           companyName={selectedCompany.name}
@@ -581,8 +587,8 @@ export function CompanySettings() {
         </div>
         <div className="space-y-3 bg-destructive/5 px-4 py-4">
           <p className="text-sm text-muted-foreground">
-            Archive this organization to hide it from the sidebar. This persists in
-            the database.
+            Archive this organization to stop its agents, cancel their running
+            work and hide it from the sidebar. Its data is kept.
           </p>
           {lifecycleAccess.isKnown && !canArchive && (
             <p className="text-sm text-muted-foreground">
@@ -601,7 +607,7 @@ export function CompanySettings() {
               onClick={() => {
                 if (!selectedCompanyId) return;
                 const confirmed = window.confirm(
-                  `Archive organization "${selectedCompany.name}"? It will be hidden from the sidebar.`
+                  `Archive organization "${selectedCompany.name}"? Its agents stop, their running work is cancelled, and it is hidden from the sidebar. Its data is kept.`
                 );
                 if (!confirmed) return;
                 archiveMutation.mutate({ companyId: selectedCompanyId });

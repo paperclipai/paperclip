@@ -15,17 +15,20 @@ import { projectRoutes } from "../routes/projects.js";
 import { errorHandler } from "../middleware/index.js";
 import { createPluginWorkspaceFixture } from "./helpers/plugin-workspaces.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 describe.skipIf(!support.supported)("project environment compatibility", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
+  let meter: ReturnType<typeof meterDatabaseStatements>;
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("project-environments");
     db = createDb(database.connectionString);
+    meter = meterDatabaseStatements(db, database.connectionString);
   }, 120_000);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+  afterAll(async () => { meter?.uninstall(); await db?.$client.end(); await database?.cleanup(); });
   beforeEach(async () => { await db.execute(sql`truncate companies, plugins, environments, instance_settings cascade`); });
 
   async function fixture() {
@@ -86,20 +89,53 @@ describe.skipIf(!support.supported)("project environment compatibility", () => {
     expect(projectStorageForEnvironment({ driver: "sandbox", config: { provider: "fake" } }, [f.plugin])).toBeNull();
   });
 
-  it("uses the creating agent, the user's primary agent, then the instance default", async () => {
+  it("uses the instance default regardless of creating agent or primary agent, and pins the default first", async () => {
     const f = await fixture();
     await db.update(agents).set({ defaultEnvironmentId: f.computer.id }).where(eq(agents.id, f.input.agentId));
     await db.insert(userCompanyPreferences).values({ companyId: f.companyId, userId: "person", primaryAgentId: f.input.agentId });
-    expect((await projectEnvironmentOptions(db, f.companyId)).defaultEnvironmentId).toBe(f.sandbox.id);
-    expect((await projectEnvironmentOptions(db, f.companyId, { userId: "person" })).defaultEnvironmentId).toBe(f.computer.id);
-    expect((await projectEnvironmentOptions(db, f.companyId, { agentId: f.input.agentId })).defaultEnvironmentId).toBe(f.computer.id);
-    expect(await withDefaultProjectStorage(db, f.companyId, null)).toBeNull();
-    expect(await withDefaultProjectStorage(db, f.companyId, null, { userId: "person" })).toMatchObject({ storageProviderPluginId: f.pluginId });
-    await db.update(agents).set({ defaultEnvironmentId: null }).where(eq(agents.id, f.input.agentId));
+    const defaultOptions = await projectEnvironmentOptions(db, f.companyId);
+    expect(defaultOptions.defaultEnvironmentId).toBe(f.sandbox.id);
+    expect(defaultOptions.groups[0]?.storageProviderPluginId).toBeNull();
+    expect(defaultOptions.groups[0]?.environments.map(value => value.name)).toEqual(["Sandbox", "Build host", "Local"]);
     expect((await projectEnvironmentOptions(db, f.companyId, { userId: "person" })).defaultEnvironmentId).toBe(f.sandbox.id);
+    expect((await projectEnvironmentOptions(db, f.companyId, { agentId: f.input.agentId })).defaultEnvironmentId).toBe(f.sandbox.id);
+    expect(await withDefaultProjectStorage(db, f.companyId, null)).toBeNull();
+    expect(await withDefaultProjectStorage(db, f.companyId, null, { userId: "person" })).toBeNull();
+    expect(await withDefaultProjectStorage(db, f.companyId, null, { agentId: f.input.agentId })).toBeNull();
+    // Pinning the instance default to the top must override alphabetical ordering ("Build host" < "Computers").
+    await db.update(instanceSettings).set({ defaultEnvironmentId: f.computer.id });
+    invalidateInstanceSettingsCache();
+    const computerDefault = await projectEnvironmentOptions(db, f.companyId, { userId: "person" });
+    expect(computerDefault.defaultEnvironmentId).toBe(f.computer.id);
+    expect(computerDefault.groups.map(group => group.storageProviderPluginId)).toEqual([f.pluginId, null]);
+    expect(computerDefault.groups[0]?.environments[0]?.id).toBe(f.computer.id);
+    // Falling back to local when instance default is unset still pins Local first.
     await db.update(instanceSettings).set({ defaultEnvironmentId: null });
     invalidateInstanceSettingsCache();
-    expect((await projectEnvironmentOptions(db, f.companyId)).defaultEnvironmentId).toBe(f.local.id);
+    const localFallback = await projectEnvironmentOptions(db, f.companyId);
+    expect(localFallback.defaultEnvironmentId).toBe(f.local.id);
+    expect(localFallback.groups[0]?.environments[0]?.id).toBe(f.local.id);
+  });
+
+  it("does not query agents or user_company_preferences when resolving project environment options", async () => {
+    const f = await fixture();
+    await db.update(agents).set({ defaultEnvironmentId: f.computer.id }).where(eq(agents.id, f.input.agentId));
+    await db.insert(userCompanyPreferences).values({ companyId: f.companyId, userId: "person", primaryAgentId: f.input.agentId });
+
+    // Control: prove the database statement meter captures reads against the agents table.
+    meter.startLog();
+    await db.select({ id: agents.id }).from(agents).where(eq(agents.id, f.input.agentId));
+    const controlStatements = meter.stopLog();
+    expect(controlStatements.some((entry) => /\bfrom\s+"?agents"?\b/i.test(entry.sql))).toBe(true);
+
+    for (const actor of [{ userId: "person" }, { agentId: f.input.agentId }]) {
+      meter.startLog();
+      const options = await projectEnvironmentOptions(db, f.companyId, actor);
+      const statements = meter.stopLog();
+      expect(options.defaultEnvironmentId).toBe(f.sandbox.id);
+      expect(statements.length).toBeGreaterThan(0);
+      expect(statements.some((entry) => /\b(agents|user_company_preferences)\b/i.test(entry.sql))).toBe(false);
+    }
   });
 
   it("pins the selected storage, preserves explicit API choices, and rejects conflicting choices", async () => {
@@ -260,6 +296,24 @@ describe.skipIf(!support.supported)("project environment compatibility", () => {
     const forced = await projectEnvironmentOptions(db, f.companyId);
     expect(forced.groups).toEqual([{ storageProviderPluginId: null, requiresGitAuthorization: false, environments: [{ id: f.sandbox.id, name: f.sandbox.name }] }]);
     await expect(withDefaultProjectStorage(db, f.companyId, null, { environmentId: f.computer.id })).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("prefers active platform-managed plugin environments over legacy managed sandbox when instance default is unset under managed-only", async () => {
+    const f = await fixture();
+    await db.update(environments)
+      .set({ name: "Paperclip Sandbox (Legacy)", metadata: { managedByPaperclip: true, managedSandboxProvider: "daytona" } })
+      .where(eq(environments.id, f.sandbox.id));
+    await db.update(environments)
+      .set({
+        name: "Paperclip Computer",
+        metadata: { managedByPaperclip: true, managedPluginEnvironment: `${f.plugin.pluginKey}:tasks` },
+      })
+      .where(eq(environments.id, f.computer.id));
+    await db.update(instanceSettings).set({ defaultEnvironmentId: null, experimental: { enableManagedSandboxOnly: true } });
+    invalidateInstanceSettingsCache();
+    const options = await projectEnvironmentOptions(db, f.companyId);
+    expect(options.defaultEnvironmentId).toBe(f.computer.id);
+    expect(await withDefaultProjectStorage(db, f.companyId, null)).toMatchObject({ storageProviderPluginId: f.pluginId });
   });
 
   it("exposes safe groups and saves a validated choice through the normal API", async () => {

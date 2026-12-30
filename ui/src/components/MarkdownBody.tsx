@@ -25,6 +25,7 @@ import { recognizeLinkPreview, type LinkPreviewState } from "@paperclipai/shared
 import { Link } from "@/lib/router";
 import { useTheme } from "../context/ThemeContext";
 import { useOptionalCompany } from "../context/CompanyContext";
+import { useKnownTaskStatus } from "../context/KnownTasksContext";
 import { mentionChipInlineStyle, parseMentionChipHref } from "../lib/mention-chips";
 import { issuesApi } from "../api/issues";
 import { ApiError } from "../api/client";
@@ -32,7 +33,7 @@ import { LockedIssueChip } from "./LockedIssueChip";
 import { agentsApi } from "../api/agents";
 import { getCachedIssueDetail } from "../lib/issueDetailCache";
 import { queryKeys } from "../lib/queryKeys";
-import { parseIssueReferenceFromHref, remarkLinkIssueReferences } from "../lib/issue-reference";
+import { isCompanyBoardPath, parseIssueReferenceFromHref, remarkLinkIssueReferences } from "../lib/issue-reference";
 import {
   createRemarkWorkspaceFileRefs,
   parseWorkspaceFileHref,
@@ -40,6 +41,7 @@ import {
   type WorkspaceFileRefResolver,
 } from "../lib/remark-workspace-file-refs";
 import { remarkSoftBreaks } from "../lib/remark-soft-breaks";
+import { remarkGroupConsecutiveImages } from "../lib/remark-group-consecutive-images";
 import { StatusIcon } from "./StatusIcon";
 import { taskStatusIconProps } from "../lib/task-status-presentation";
 import { WorkspaceFileLink } from "./WorkspaceFileLink";
@@ -136,6 +138,13 @@ interface MarkdownBodyProps {
   onImageClick?: (src: string, image: HTMLImageElement) => void;
   /** Keep media inert as references, or omit images in compact text previews. */
   mediaMode?: "render" | "reference" | "omit";
+  /**
+   * Inline image sizing and grouping behavior:
+   * - `"default"`: standard prose image rendering.
+   * - `"thread"`: caps inline image height (<= 1/3 vh) and groups consecutive
+   *   images into responsive wrapping rows for chat/comment threads.
+   */
+  inlineImageLayout?: "default" | "thread";
   /**
    * Resolver that decides which inline-code workspace file paths may be linked
    * to the issue file viewer. Omitting it (or returning null) leaves every
@@ -251,6 +260,7 @@ function MarkdownIssueLink({
 }) {
   const queryClient = useQueryClient();
   const chatReference = useCoordinatorChatReference(issuePathId);
+  const knownStatus = useKnownTaskStatus(issuePathId);
   const [engaged, setEngaged] = useState(false);
   const { data, error } = useQuery({
     queryKey: queryKeys.issues.detail(issuePathId),
@@ -294,7 +304,8 @@ function MarkdownIssueLink({
   const status = data?.status;
   // Same presentation inputs as every task view, so a covered blocked task is
   // the blue in-queue glyph here too, not the red blocked one (BUG-07).
-  const statusIconProps = data && status ? taskStatusIconProps({ ...data, status }) : null;
+  const statusIconProps = data && status ? taskStatusIconProps({ ...data, status })
+    : knownStatus;
   const issueLabel = title !== identifier ? `Issue ${identifier}: ${title}` : `Issue ${identifier}`;
 
   // Until the fetch settles we don't yet know whether this viewer can read the
@@ -1055,16 +1066,30 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({
           : parsed.kind === "routine"
             ? `/routines/${parsed.routineId}`
             : "/company/settings/access";
+    const chipClassName = cn(
+      "paperclip-mention-chip",
+      `paperclip-mention-chip--${parsed.kind}`,
+      parsed.kind === "project" && "paperclip-project-mention-chip",
+    );
+    const chipStyle = { ...mergeWrapStyle(linkStyle as React.CSSProperties | undefined), ...mentionChipInlineStyle(parsed) };
+    if (parsed.kind === "issue") {
+      return (
+        <Link
+          to={targetHref}
+          className={chipClassName}
+          data-mention-kind={parsed.kind}
+          style={chipStyle}
+        >
+          {linkChildren}
+        </Link>
+      );
+    }
     return (
       <a
         href={targetHref}
-        className={cn(
-          "paperclip-mention-chip",
-          `paperclip-mention-chip--${parsed.kind}`,
-          parsed.kind === "project" && "paperclip-project-mention-chip",
-        )}
+        className={chipClassName}
         data-mention-kind={parsed.kind}
-        style={{ ...mergeWrapStyle(linkStyle as React.CSSProperties | undefined), ...mentionChipInlineStyle(parsed) }}
+        style={chipStyle}
       >
         {linkChildren}
       </a>
@@ -1092,6 +1117,13 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({
         {linkChildren}
       </Link>
     ) : <>{linkChildren}</>;
+  }
+  if (href && isCompanyBoardPath(href, knownPrefixes)) {
+    return (
+      <Link to={href} title={anchorProps.title} style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}>
+        {linkChildren}
+      </Link>
+    );
   }
   return (
     <MarkdownUrlLink href={href} title={anchorProps.title} style={mergeWrapStyle(linkStyle as React.CSSProperties | undefined)}>
@@ -1198,6 +1230,7 @@ function MarkdownBodyImpl({
   documentIssueId,
   onImageClick,
   mediaMode = "render",
+  inlineImageLayout = "default",
   resolveWorkspaceFileRef,
   replayContent = "customer",
 }: MarkdownBodyProps) {
@@ -1252,8 +1285,11 @@ function MarkdownBodyImpl({
     if (softBreaks) {
       plugins.push(remarkSoftBreaks);
     }
+    if (inlineImageLayout === "thread" && mediaMode === "render") {
+      plugins.push(remarkGroupConsecutiveImages);
+    }
     return plugins;
-  }, [enableWikiLinks, wikiLinkRoot, resolveWikiLinkHref, resolveWorkspaceFileRef, linkIssueReferences, knownPrefixes, softBreaks]);
+  }, [enableWikiLinks, wikiLinkRoot, resolveWikiLinkHref, resolveWorkspaceFileRef, linkIssueReferences, knownPrefixes, softBreaks, inlineImageLayout, mediaMode]);
   const renderContext = useMemo<MarkdownRenderContextValue>(
     () => ({
       theme,
@@ -1297,6 +1333,7 @@ function MarkdownBodyImpl({
     <div
       className={cn(
         "paperclip-markdown prose prose-sm min-w-0 max-w-full break-words overflow-hidden",
+        inlineImageLayout === "thread" && "paperclip-markdown-thread-images",
         theme === "dark" && "prose-invert",
         // Customer content always masks in session replay; work content masks
         // unless the company holds no Google or Slack data. Autocapture skips both.

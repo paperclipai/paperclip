@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { writeFile, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -143,6 +144,6 @@ export const integratorPluginRoutineCases = [integratorDefinition("routines", "r
   await expect(page).toHaveURL(url => url.pathname.replace(/\/$/, "").endsWith(`/company/settings/instance/plugins/${o.plugin.id}`));
   await expect(page.getByRole("heading", { level: 1, name: o.plugin.manifestJson.displayName, exact: true })).toBeVisible();
   await ctx.input.evidence("chat-managed-routine-settings-view.json", { href, url: page.url(), pluginId: o.plugin.id, renderedReplyLink: true });
-  await page.goto(source); await expect(page.getByTestId("task-chat-composer-input")).toBeVisible();
+  await page.goto(source); await expect(conversationComposer(page)).toBeVisible();
 }, { oracleVersion: "paperclip.chat-catalog.integrator-plugin-managed-routine.v3", sourceFiles: ["chat-catalog-domains/integrator-plugin-routine.ts", "chat-catalog-domains/external-plugin-fixture.ts", "chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-definition.ts", "chat-catalog-domains/internal-support.ts", "chat-catalog-domains/integrator-support.ts", "../../cli/node_modules/tsx/dist/loader.mjs", "../../cli/src/index.ts", "../../packages/plugins/create-paperclip-plugin/src/index.ts", "../../packages/plugins/sdk/src/index.ts", "../../packages/plugins/sdk/dist/index.js", "chat-scenarios/routines.yaml"], cleanup,
 })];
