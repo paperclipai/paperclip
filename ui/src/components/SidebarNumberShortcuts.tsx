@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useSidebarNumberShortcuts } from "@/hooks/useSidebarNumberShortcuts";
-import { commandKeyLabel, MAX_SIDEBAR_SHORTCUTS } from "@/lib/keyboardShortcuts";
+import { MAX_SIDEBAR_SHORTCUTS, sidebarShortcutModifiers, sidebarShortcutSymbol } from "@/lib/keyboardShortcuts";
 import { motionMilliseconds } from "@/lib/onboarding-motion-tokens";
 import { cn } from "@/lib/utils";
 
@@ -12,8 +12,9 @@ type SidebarPick = { key: string; count: number };
 const PickContext = createContext<SidebarPick | null>(null);
 
 /**
- * Gives the first nine `keys` Cmd+1 … Cmd+9, in order. Holding Cmd re-renders
- * only the hints, not the sidebar around them.
+ * Gives the first nine `keys` Cmd+1 … Cmd+9 (Ctrl in an iPad browser), in
+ * order. Holding the modifier re-renders only the hints, not the sidebar
+ * around them.
  */
 export function SidebarNumberShortcuts({ keys, children }: { keys: readonly string[]; children: ReactNode }) {
   const [pick, setPick] = useState<SidebarPick | null>(null);
@@ -65,14 +66,16 @@ export function useSidebarShortcutPick(key: string): number {
   return pick?.key === key ? pick.count : 0;
 }
 
-/** Marks the link that Cmd+number clicks. */
+/** Marks the link that the number shortcut clicks. */
 export function sidebarShortcutLinkProps(number: number | null) {
-  return number === null
-    ? {}
-    : { "data-sidebar-shortcut": number, "aria-keyshortcuts": `Meta+${number}` };
+  if (number === null) return {};
+  return {
+    "data-sidebar-shortcut": number,
+    "aria-keyshortcuts": sidebarShortcutModifiers().map((modifier) => `${modifier}+${number}`).join(" "),
+  };
 }
 
-/** The small shortcut box (⌘1), shown only while Cmd is held. */
+/** The small shortcut box (⌘1, or ⌃1 in an iPad browser), shown only while the modifier is held. */
 export function SidebarShortcutHint({ number, className }: { number: number | null; className?: string }) {
   const visible = useContext(HintsVisibleContext);
   if (!visible || number === null) return null;
@@ -85,7 +88,7 @@ export function SidebarShortcutHint({ number, className }: { number: number | nu
         className,
       )}
     >
-      {commandKeyLabel()}{number}
+      {sidebarShortcutSymbol()}{number}
     </kbd>
   );
 }

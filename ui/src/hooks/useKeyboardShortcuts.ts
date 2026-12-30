@@ -7,6 +7,7 @@ import {
   isMacPlatform,
   isModifierOnlyKey,
   resolveIssueDetailGoKeyAction,
+  type ShortcutModifier,
 } from "../lib/keyboardShortcuts";
 
 interface ShortcutHandlers {
@@ -158,16 +159,21 @@ interface CommandKeyHeldOptions {
   keepsHold?: (event: KeyboardEvent) => boolean;
   /** Ignores the modifier while this returns true. */
   isBlocked?: () => boolean;
+  /** Keys that count as the modifier. Defaults to Cmd on macOS and Ctrl elsewhere. */
+  modifiers?: readonly ShortcutModifier[];
 }
+
+const MAC_MODIFIERS: readonly ShortcutModifier[] = ["Meta"];
+const OTHER_MODIFIERS: readonly ShortcutModifier[] = ["Control"];
 
 /**
  * Tracks whether the primary command modifier (Cmd on macOS, Ctrl elsewhere)
  * is currently held down so shortcut badges can be revealed on demand.
- * Pass stable callbacks; a new function restarts the listeners.
+ * Pass stable callbacks and modifiers; a new one restarts the listeners.
  */
 export function useCommandKeyHeld(
   enabled: boolean,
-  { delayMs = 0, keepsHold, isBlocked = hasBlockingShortcutDialog }: CommandKeyHeldOptions = {},
+  { delayMs = 0, keepsHold, isBlocked = hasBlockingShortcutDialog, modifiers }: CommandKeyHeldOptions = {},
 ): boolean {
   const [held, setHeld] = useState(false);
 
@@ -177,8 +183,7 @@ export function useCommandKeyHeld(
       return;
     }
 
-    const isMac = isMacPlatform();
-    const modKey = isMac ? "Meta" : "Control";
+    const modKeys: readonly string[] = modifiers ?? (isMacPlatform() ? MAC_MODIFIERS : OTHER_MODIFIERS);
     let holding = false;
     let revealTimer: number | null = null;
     const clear = () => {
@@ -189,7 +194,7 @@ export function useCommandKeyHeld(
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== modKey) {
+      if (!modKeys.includes(event.key)) {
         if (keepsHold && !isModifierOnlyKey(event.key) && !keepsHold(event)) clear();
         return;
       }
@@ -209,7 +214,7 @@ export function useCommandKeyHeld(
     };
 
     const handleKeyUp = (event: KeyboardEvent) => {
-      if (event.key === modKey) clear();
+      if (modKeys.includes(event.key)) clear();
     };
 
     const handleVisibilityChange = () => {
@@ -217,8 +222,10 @@ export function useCommandKeyHeld(
     };
 
     // The OS can swallow the release, for example when it opens its own overlay.
-    const handlePointerMove = (event: PointerEvent) => {
-      if (holding && !(isMac ? event.metaKey : event.ctrlKey)) clear();
+    // A tap on an iPad moves no pointer, so presses count too.
+    const handlePointer = (event: PointerEvent) => {
+      const stillDown = (event.metaKey && modKeys.includes("Meta")) || (event.ctrlKey && modKeys.includes("Control"));
+      if (holding && !stillDown) clear();
     };
 
     // Capture phase: an editor that stops propagation must not hide a release.
@@ -226,7 +233,8 @@ export function useCommandKeyHeld(
     window.addEventListener("keyup", handleKeyUp, true);
     window.addEventListener("blur", clear);
     window.addEventListener("contextmenu", clear);
-    window.addEventListener("pointermove", handlePointerMove, { passive: true });
+    window.addEventListener("pointermove", handlePointer, { passive: true });
+    window.addEventListener("pointerdown", handlePointer, { capture: true, passive: true });
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
       if (revealTimer !== null) window.clearTimeout(revealTimer);
@@ -234,10 +242,11 @@ export function useCommandKeyHeld(
       window.removeEventListener("keyup", handleKeyUp, true);
       window.removeEventListener("blur", clear);
       window.removeEventListener("contextmenu", clear);
-      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointermove", handlePointer);
+      window.removeEventListener("pointerdown", handlePointer, true);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [enabled, delayMs, keepsHold, isBlocked]);
+  }, [enabled, delayMs, keepsHold, isBlocked, modifiers]);
 
   return held;
 }

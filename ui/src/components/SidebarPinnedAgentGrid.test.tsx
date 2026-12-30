@@ -1477,6 +1477,7 @@ describe("SidebarPinnedAgentGrid", () => {
 
 describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
   const originalPlatform = Object.getOwnPropertyDescriptor(navigator, "platform");
+  const originalTouchPoints = Object.getOwnPropertyDescriptor(navigator, "maxTouchPoints");
   let container: HTMLDivElement;
   let root: Root;
   let pathname = "";
@@ -1486,6 +1487,12 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
 
   function setPlatform(value: string) {
     Object.defineProperty(navigator, "platform", { value, configurable: true });
+  }
+
+  /** iPadOS Safari reports the platform of a Mac. */
+  function setIPad({ homeScreenApp = false } = {}) {
+    Object.defineProperty(navigator, "maxTouchPoints", { value: 5, configurable: true });
+    Object.defineProperty(navigator, "standalone", { value: homeScreenApp, configurable: true });
   }
 
   function Harness({ initialPins, roster }: { initialPins: string[]; roster: Agent[] }) {
@@ -1562,6 +1569,9 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
     vi.useRealTimers();
     if (originalPlatform) Object.defineProperty(navigator, "platform", originalPlatform);
     else Reflect.deleteProperty(navigator, "platform");
+    if (originalTouchPoints) Object.defineProperty(navigator, "maxTouchPoints", originalTouchPoints);
+    else Reflect.deleteProperty(navigator, "maxTouchPoints");
+    Reflect.deleteProperty(navigator, "standalone");
   });
 
   it("opens the agent at that position at once, also from a text field that stops key events", () => {
@@ -1784,5 +1794,59 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
     expect(pressNumber(1, { metaKey: false, ctrlKey: true }).defaultPrevented).toBe(false);
     expect(pathname).toBe("/PAP/issues");
     expect(container.querySelector("[aria-keyshortcuts]")).toBeNull();
+  });
+
+  it("clears the hints on a tap without the modifier, because iPadOS can drop the release", () => {
+    setIPad();
+    mount(["agent-codie"]);
+    key("keydown", { key: "Control", ctrlKey: true });
+    wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS);
+    const tap = (init: MouseEventInit) =>
+      act(() => void document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, ...init })));
+    tap({ ctrlKey: true });
+    expect(hints()).toHaveLength(1);
+    tap({});
+    expect(hints()).toEqual([]);
+  });
+
+  it("opens agents with Ctrl+number on an iPad, where Safari keeps Cmd+number for its tabs", () => {
+    setIPad();
+    mount(["agent-codie", "agent-mayer"]);
+    const control = { metaKey: false, ctrlKey: true };
+
+    expect(pressNumber(2, control, container.querySelector("textarea")!).defaultPrevented).toBe(true);
+    expect(pathname).toBe("/PAP/chats/agent-mayer");
+    expect(pressNumber(1, { ...control, metaKey: true }).defaultPrevented).toBe(false);
+    expect(pressNumber(1, { ...control, altKey: true }).defaultPrevented).toBe(false);
+    // An iPad app that does pass Cmd+number on still opens the agent.
+    expect(pressNumber(1).defaultPrevented).toBe(true);
+    expect(pathname).toBe("/PAP/chats/agent-codie");
+  });
+
+  it.each([
+    ["Ctrl in a Safari tab", false, "⌃", "Control+1 Meta+1"],
+    ["Cmd in a Home Screen app", true, "⌘", "Meta+1 Control+1"],
+  ])("tells iPad users to press %s, whichever of the two they hold", (_case, homeScreenApp, symbol, keyshortcuts) => {
+    setIPad({ homeScreenApp });
+    mount(["agent-codie"]);
+    expect(container.querySelector("[aria-keyshortcuts]")!.getAttribute("aria-keyshortcuts")).toBe(keyshortcuts);
+
+    for (const [name, modifier] of [["Control", "ctrlKey"], ["Meta", "metaKey"]] as const) {
+      key("keydown", { key: name, [modifier]: true });
+      wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS);
+      act(() => void window.dispatchEvent(new MouseEvent("pointermove", { [modifier]: true })));
+      expect(hints()).toEqual([["agent-codie", `${symbol}1`]]);
+      key("keyup", { key: name });
+      expect(hints()).toEqual([]);
+    }
+  });
+
+  it("leaves Ctrl+number alone on a Mac", () => {
+    mount(["agent-codie"]);
+    key("keydown", { key: "Control", ctrlKey: true });
+    wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS);
+    expect(hints()).toEqual([]);
+    expect(pressNumber(1, { metaKey: false, ctrlKey: true }).defaultPrevented).toBe(false);
+    expect(pathname).toBe("/PAP/issues");
   });
 });
