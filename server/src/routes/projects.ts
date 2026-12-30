@@ -88,7 +88,8 @@ import { assertBoard, assertBoardOrAgent, assertCompanyAccess, boardAccessRequir
 import { assertStandardTrustAgent, isStandardTrustRequest } from "./agent-person-authz.js";
 import { canActorReadPrivateAgent, isDirectSubordinateAgent } from "../services/agent-privacy.js";
 import { resolveActorResponsibleUserIds } from "../services/authorization-read-scope.js";
-import { ensureProjectAccessMember } from "../services/projects.js";
+import { ensureProjectAccessMember, type ProjectRow } from "../services/projects.js";
+import { createProjectReadTiming, type ProjectReadTiming } from "../services/project-read-timing.js";
 import {
   buildWorkspaceRuntimeDesiredStatePatch,
   listConfiguredRuntimeServiceEntries,
@@ -202,25 +203,52 @@ export function projectRoutes(db: Db, storage?: StorageService) {
   }
 
   const verifiedReadableProjectByRequest = new WeakMap<Request, { id: string; companyId: string }>();
+  const resolvedProjectRowByRequest = new WeakMap<Request, ProjectRow>();
+  const projectReadTimingByRequest = new WeakMap<Request, ProjectReadTiming>();
 
-  async function normalizeProjectReference(req: Request, rawId: string) {
+  function isFullProjectRow(candidate: unknown): candidate is ProjectRow {
+    if (!candidate || typeof candidate !== "object") return false;
+    const row = candidate as Record<string, unknown>;
+    return (
+      typeof row.id === "string" &&
+      typeof row.companyId === "string" &&
+      typeof row.name === "string" &&
+      typeof row.status === "string" &&
+      typeof row.visibility === "string" &&
+      row.createdAt instanceof Date
+    );
+  }
+
+  function isProjectDetailGetRequest(req: Request): boolean {
+    return req.method === "GET" && /^\/projects\/[^/]+\/?$/.test(req.path);
+  }
+
+  async function normalizeProjectReference(req: Request, rawId: string, timing?: ProjectReadTiming) {
     if (isUuidLike(rawId)) return rawId;
     const companyId = await resolveCompanyIdForProjectReference(req);
     if (!companyId) return rawId;
     const urlKey = normalizeProjectUrlKey(rawId);
     if (!urlKey) return rawId;
-    const candidateProjects = typeof svc.listUrlKeyCandidates === "function"
-      ? await svc.listUrlKeyCandidates(companyId, urlKey)
-      : (await svc.list(companyId, { includeArchived: true })).filter(
-          (project) => deriveProjectUrlKey(project.name, project.id) === urlKey,
-        );
-    const matches = await filterProjectsForActor(req, candidateProjects);
+    const loadCandidates = async (): Promise<Array<{ id: string; companyId: string; name: string }>> =>
+      typeof svc.listUrlKeyCandidates === "function"
+        ? svc.listUrlKeyCandidates(companyId, urlKey)
+        : svc
+            .list(companyId, { includeArchived: true })
+            .then((rows) => rows.filter((project) => deriveProjectUrlKey(project.name, project.id) === urlKey));
+    const candidateProjects = timing ? await timing.time("resolve", loadCandidates) : await loadCandidates();
+    const matches = timing
+      ? await timing.time("access", () => filterProjectsForActor(req, candidateProjects))
+      : await filterProjectsForActor(req, candidateProjects);
     if (matches.length > 1) {
       throw conflict("Project shortname is ambiguous in this company. Use the project ID.");
     }
     if (matches.length === 1) {
-      verifiedReadableProjectByRequest.set(req, { id: matches[0]!.id, companyId });
-      return matches[0]!.id;
+      const match = matches[0]!;
+      verifiedReadableProjectByRequest.set(req, { id: match.id, companyId });
+      if (isFullProjectRow(match)) {
+        resolvedProjectRowByRequest.set(req, match);
+      }
+      return match.id;
     }
     return rawId;
   }
@@ -453,7 +481,11 @@ export function projectRoutes(db: Db, storage?: StorageService) {
 
   router.param("id", async (req, _res, next, rawId) => {
     try {
-      req.params.id = await normalizeProjectReference(req, rawId);
+      const timing = isProjectDetailGetRequest(req)
+        ? createProjectReadTiming({ lookupKind: isUuidLike(rawId) ? "uuid" : "slug" })
+        : undefined;
+      if (timing) projectReadTimingByRequest.set(req, timing);
+      req.params.id = await normalizeProjectReference(req, rawId, timing);
       next();
     } catch (err) {
       next(err);
@@ -604,13 +636,93 @@ export function projectRoutes(db: Db, storage?: StorageService) {
 
   router.get("/projects/:id", async (req, res) => {
     const id = req.params.id as string;
-    const project = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
+    const timing =
+      projectReadTimingByRequest.get(req) ??
+      createProjectReadTiming({ lookupKind: isUuidLike(id) ? "uuid" : "slug" });
+    const sendServerTiming = () => {
+      if (!res.headersSent) {
+        res.setHeader("Server-Timing", timing.header());
+      }
+    };
+    const checkStandardTrust = (companyId: string) =>
+      req.actor.type === "agent"
+        ? timing.time("trust", () => isStandardTrustRequest(db, req, companyId))
+        : Promise.resolve(true);
+
+    const preloadedRow = resolvedProjectRowByRequest.get(req);
+    const canHydrateRow = typeof svc.hydrateRow === "function";
+    const canLoadRow = typeof svc.getRowById === "function";
+
+    if (preloadedRow && preloadedRow.id === id && canHydrateRow) {
+      const accessibleRow = await getAccessibleResource(req, res, preloadedRow, "Project not found");
+      if (!accessibleRow) return;
+      const [project, readAllowed, standardTrust] = await Promise.all([
+        timing.time(
+          "hydrate",
+          () => svc.hydrateRow(accessibleRow, { observeSubphase: timing.subphase }),
+          { "paperclip.project_read.preloaded_row": true, "paperclip.project_read.found": true },
+        ),
+        assertProjectReadAllowed(req, res, accessibleRow),
+        checkStandardTrust(accessibleRow.companyId),
+      ]);
+      if (!readAllowed) return;
+      sendServerTiming();
+      res.json(
+        standardTrust
+          ? project
+          : { ...project, goalId: null, goalIds: [], goals: [] },
+      );
+      return;
+    }
+
+    if (canLoadRow && canHydrateRow) {
+      const row = isUuidLike(id)
+        ? await timing.time("resolve", () => svc.getRowById(id), {
+            "paperclip.project_read.preloaded_row": false,
+          })
+        : null;
+      const accessibleRow = await getAccessibleResource(req, res, row, "Project not found");
+      if (!accessibleRow) return;
+      const alreadyVerified = verifiedReadableProjectByRequest.get(req);
+      const checkReadAllowed = () =>
+        alreadyVerified && alreadyVerified.id === accessibleRow.id && alreadyVerified.companyId === accessibleRow.companyId
+          ? Promise.resolve(true)
+          : timing.time("access", () => assertProjectReadAllowed(req, res, accessibleRow));
+      const [project, readAllowed, standardTrust] = await Promise.all([
+        timing.time(
+          "hydrate",
+          () => svc.hydrateRow(accessibleRow, { observeSubphase: timing.subphase }),
+          { "paperclip.project_read.preloaded_row": false, "paperclip.project_read.found": true },
+        ),
+        checkReadAllowed(),
+        checkStandardTrust(accessibleRow.companyId),
+      ]);
+      if (!readAllowed) return;
+      sendServerTiming();
+      res.json(
+        standardTrust
+          ? project
+          : { ...project, goalId: null, goalIds: [], goals: [] },
+      );
+      return;
+    }
+
+    const project = await getAccessibleResource(
+      req,
+      res,
+      timing.time("resolve", () => svc.getById(id)),
+      "Project not found",
+    );
     if (!project) return;
+    const alreadyVerified = verifiedReadableProjectByRequest.get(req);
     const [readAllowed, standardTrust] = await Promise.all([
-      assertProjectReadAllowed(req, res, project),
-      isStandardTrustRequest(db, req, project.companyId),
+      alreadyVerified && alreadyVerified.id === project.id && alreadyVerified.companyId === project.companyId
+        ? Promise.resolve(true)
+        : timing.time("access", () => assertProjectReadAllowed(req, res, project)),
+      checkStandardTrust(project.companyId),
     ]);
     if (!readAllowed) return;
+    sendServerTiming();
     res.json(
       standardTrust
         ? project
