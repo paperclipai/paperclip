@@ -6648,13 +6648,17 @@ describe("cold process admission budget", () => {
   it("bounds a cold OpenCode restore at 60 seconds", () => {
     expect(coldAdmissionTimeoutMs("opencode", undefined, true)).toBe(60_000);
   });
-  it("preserves live adoption and every other provider at 30 seconds", () => {
+  it("bounds Codex startup and resume admission at 60 seconds", () => {
+    expect(coldAdmissionTimeoutMs("codex", undefined, true)).toBe(60_000);
+    expect(coldAdmissionTimeoutMs("codex", undefined, false)).toBe(60_000);
+  });
+  it("preserves every other provider at 30 seconds", () => {
     expect(coldAdmissionTimeoutMs("acpx", "pi", false)).toBe(60_000);
     expect(coldAdmissionTimeoutMs("opencode", undefined, false)).toBe(60_000);
     for (const agent of ["codex", "cursor", "copilot", "grok", undefined]) {
       expect(coldAdmissionTimeoutMs("acpx", agent, true)).toBe(30_000);
     }
-    for (const provider of ["codex", "cursor_cloud", undefined]) {
+    for (const provider of ["cursor_cloud", undefined]) {
       expect(coldAdmissionTimeoutMs(provider, "pi", true)).toBe(30_000);
     }
   });
@@ -6979,12 +6983,14 @@ describe("a Runner command that gets no answer", () => {
 });
 
 describe("releasedResumeAdmissionTimeoutMs", () => {
-  it("combines bootstrap ticket TTL with cold provider admission while keeping live warm attach at 30s", () => {
-    expect(releasedResumeAdmissionTimeoutMs("codex", undefined)).toBe(90_000);
+  it("combines bootstrap ticket TTL with provider admission while keeping other providers at 30s", () => {
+    expect(releasedResumeAdmissionTimeoutMs("codex", undefined)).toBe(120_000);
     expect(releasedResumeAdmissionTimeoutMs("acpx", "claude")).toBe(120_000);
     expect(releasedResumeAdmissionTimeoutMs("acpx", "antigravity")).toBe(120_000);
     expect(releasedResumeAdmissionTimeoutMs("acpx", "pi")).toBe(120_000);
     expect(releasedResumeAdmissionTimeoutMs("opencode", undefined)).toBe(120_000);
-    expect(coldAdmissionTimeoutMs("codex", undefined, false)).toBe(30_000);
+    expect(releasedResumeAdmissionTimeoutMs("cursor_cloud", undefined)).toBe(90_000);
+    expect(coldAdmissionTimeoutMs("codex", undefined, false)).toBe(60_000);
+    expect(coldAdmissionTimeoutMs("cursor_cloud", undefined, false)).toBe(30_000);
   });
 });
