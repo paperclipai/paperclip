@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CircleCheck, MoreVertical, Settings } from "lucide-react";
 import type { Agent, MinichatPageContextPayload, Project, ProjectChatLane } from "@paperclipai/shared";
 import { accountSessionQueryOptions, useAccountIdentity } from "@/api/companies-query";
 import { projectsApi } from "@/api/projects";
@@ -23,17 +22,9 @@ import {
   type ProjectChatRecipientValue,
   type ProjectChatTimeline,
 } from "@/components/project-chat/project-chat-room";
-import { ProjectTile } from "@/components/ProjectTile";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { TaskChatComposerDock } from "@/components/task-chat/TaskChatComposerDock";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { usePanel } from "@/context/PanelContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { bindTaskViewport } from "@/hooks/task-viewport";
@@ -51,7 +42,8 @@ import {
 } from "@/lib/project-chat-preferences";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation, useSearchParams } from "@/lib/router";
-import { projectDetailHref, projectTasksListHref } from "./project-settings-navigation";
+import { projectDetailHref } from "./project-settings-navigation";
+import { useProjectPageHeader } from "./ProjectPageHeader";
 
 const EMPTY_AGENTS: Agent[] = [];
 const EMPTY_LANES: ProjectChatLane[] = [];
@@ -87,48 +79,6 @@ export interface ProjectChatViewProps {
   project: Project;
   companyId: string;
   canonicalProjectRef: string;
-}
-
-function ProjectChatActionsMenu({
-  canonicalProjectRef,
-  projectName,
-}: {
-  canonicalProjectRef: string;
-  projectName: string;
-}) {
-  const [open, setOpen] = useState(false);
-  const settingsHref = projectDetailHref(canonicalProjectRef, "general");
-  const tasksHref = projectTasksListHref(canonicalProjectRef);
-
-  return (
-    <DropdownMenu open={open} onOpenChange={setOpen}>
-      <DropdownMenuTrigger asChild>
-        <button
-          type="button"
-          data-testid="project-chat-actions-menu"
-          aria-label={`More actions for ${projectName}`}
-          title={`More actions for ${projectName}`}
-          className="flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:text-foreground"
-        >
-          <MoreVertical aria-hidden="true" className="size-4" />
-        </button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="max-w-72">
-        <DropdownMenuItem asChild>
-          <Link to={settingsHref} data-testid="project-settings-link">
-            <Settings aria-hidden="true" className="size-4" />
-            <span className="truncate">Project settings</span>
-          </Link>
-        </DropdownMenuItem>
-        <DropdownMenuItem asChild>
-          <Link to={tasksHref} data-testid="project-tasks-link">
-            <CircleCheck aria-hidden="true" className="size-4" />
-            <span className="truncate">View project tasks</span>
-          </Link>
-        </DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
 }
 
 function useProjectChatRoomTimeline(companyId: string, projectId: string, enabled: boolean) {
@@ -180,10 +130,6 @@ export function ProjectChatView({
     openPanel,
     closePanel,
   } = usePanel();
-  const {
-    setBreadcrumbs,
-    setBreadcrumbToolbarAction,
-  } = useBreadcrumbs();
   const { enabled: coordinatorWorkspaceEnabled } = useCoordinatorWorkspaceEnabled();
   const primary = usePrimaryAgentPresentation(companyId);
 
@@ -430,41 +376,12 @@ export function ProjectChatView({
 
   const agentsView = useQueryView(agents);
   const sessionView = useQueryView(session);
-  useLayoutEffect(() => {
-    setBreadcrumbs([
-      {
-        label: project.name,
-        leading: <ProjectTile color={project.color ?? null} icon={project.icon ?? null} size="sm" />,
-        leadingKey: `${project.id}:${project.color ?? ""}:${project.icon ?? ""}`,
-        documentTitle: project.name,
-        ...(isMobile ? {
-          trailing: (
-            <ProjectChatActionsMenu
-              canonicalProjectRef={canonicalProjectRef}
-              projectName={project.name}
-            />
-          ),
-          trailingKey: `${canonicalProjectRef}:${project.name}`,
-        } : {}),
-      },
-    ]);
-  }, [setBreadcrumbs, project.id, project.name, project.color, project.icon, isMobile, canonicalProjectRef]);
-
-  const desktopToolbarActions = useMemo(
-    () =>
-      isMobile ? null : (
-        <ProjectChatActionsMenu
-          canonicalProjectRef={canonicalProjectRef}
-          projectName={project.name}
-        />
-      ),
-    [isMobile, canonicalProjectRef, project.name],
-  );
-
-  useEffect(() => {
-    setBreadcrumbToolbarAction(desktopToolbarActions);
-    return () => setBreadcrumbToolbarAction(null);
-  }, [desktopToolbarActions, setBreadcrumbToolbarAction]);
+  useProjectPageHeader({
+    project,
+    canonicalProjectRef,
+    currentView: "chat",
+    projectChatAvailable: true,
+  });
 
   const noActiveAgents = !waitingForDefaultAgent && !agents.isPending && !activeAgent && agentsView.kind !== "error";
   useLayoutEffect(() => {
