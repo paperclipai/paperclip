@@ -45,6 +45,7 @@ import { deliverReconciledExecutions, markExecutionReconciliation } from "../ser
 import { workspaceOperationService, isNativeWorkspaceFinalizationOperationActive } from "../services/workspace-operations.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { recoveryService } from "../services/recovery/service.js";
+import { executionFailureRetryCount } from "../services/execution-recovery-attempt.js";
 import { buildConfigurationIncompleteRecoveryNoticeSeed } from "../services/recovery/stranded-notice.js";
 import { issueService } from "../services/issues.js";
 import { environmentService } from "../services/environments.js";
@@ -1758,6 +1759,45 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       monitorNotes: "Provider usage quota reached; retry the original assignee after the default recovery backoff.",
     });
     expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+  });
+
+  it("carries execution retry accounting into the provider-quota wait successor", async () => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    const runId = randomUUID();
+    const retryAt = new Date(Date.now() + 600_000);
+    const ledger = { version: 1, failureRetries: 2, maxTurnContinuations: 1 };
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId: coderId,
+      invocationSource: "manual",
+      status: "failed",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false }, providerQuotaRetryNotBefore: retryAt.toISOString() },
+      error: "You've hit your usage limit. Try again later.",
+      errorCode: "provider_quota",
+      scheduledRetryReason: "transient_failure",
+      scheduledRetryAttempt: 2,
+      startedAt: new Date("2026-07-15T20:00:00.000Z"),
+      finishedAt: new Date("2026-07-15T20:01:00.000Z"),
+      contextSnapshot: { issueId: sourceIssueId, executionRetryAccounting: ledger },
+    });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
+    const [latestRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const { scheduledRetryAttempt: _scheduledRetryAttempt, ...projectedRow } = latestRun!;
+    const projectedLatestRun = { ...projectedRow, contextSnapshot: { issueId: sourceIssueId } };
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+
+    await recovery.escalateStrandedAssignedIssue({ issue: issue!, previousStatus: "in_progress", latestRun: projectedLatestRun });
+
+    const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId));
+    expect(successor).toMatchObject({
+      status: "scheduled_retry",
+      scheduledRetryReason: "provider_quota_recovery",
+      scheduledRetryAttempt: 1,
+      contextSnapshot: { executionRetryAccounting: ledger },
+    });
+    expect(successor?.scheduledRetryAt).toEqual(retryAt);
+    expect(executionFailureRetryCount(successor!)).toBe(2);
   });
 
   it("classifies model lookup failures as configuration incomplete without waking a recovery owner", async () => {

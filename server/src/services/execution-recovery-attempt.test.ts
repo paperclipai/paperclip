@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { accountingForScheduledRetry, AGENT_DIRECTORY_WAIT_RETRY_REASON, executionFailureRetryCount, executionRetryAttemptCount, INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS, INTERRUPTED_PREPARATION_RETRY_REASON } from "./execution-recovery-attempt.js";
+import { accountingForScheduledRetry, AGENT_DIRECTORY_WAIT_RETRY_REASON, executionFailureRetryCount, executionRetryAccounting, executionRetryAttemptCount, INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS, INTERRUPTED_PREPARATION_RETRY_REASON } from "./execution-recovery-attempt.js";
 import { AGENT_DIRECTORY_BUSY_MAX_DEFERRALS } from "./heartbeat/agent-directory-busy.js";
 import { RUNNER_REVISION_WAIT_RETRY_REASON } from "./runner-revision-mismatch.js";
 import { isPreparationWaitRetryReason, RUNNER_REVISION_WAIT_RETRY_REASON as DISPATCH_RUNNER_REVISION_WAIT_RETRY_REASON,
@@ -32,7 +32,7 @@ describe("failure attempts across resource waits", () => {
 });
 
 describe("persisted independent accounting", () => {
-  it.each(["max_turns_continuation", "issue_disposition_repair", "workspace_busy", "ai_connection_busy", "ai_connection_pool_wait", "provider_limit_wait", "runner_revision_wait", "storage_unavailable_wait", "runtime_update_wait"])("%s cannot erase prior infrastructure debits or spend more", scheduledRetryReason => {
+  it.each(["max_turns_continuation", "issue_disposition_repair", "workspace_busy", "ai_connection_busy", "ai_connection_pool_wait", "provider_limit_wait", "provider_quota_recovery", "runner_revision_wait", "storage_unavailable_wait", "runtime_update_wait"])("%s cannot erase prior infrastructure debits or spend more", scheduledRetryReason => {
     expect(executionFailureRetryCount({ scheduledRetryReason, scheduledRetryAttempt: 20,
       contextSnapshot: { executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 1 } },
     })).toBe(2);
@@ -170,5 +170,22 @@ describe("updating-runtime waits", () => {
     expect(executionRetryAttemptCount(waited, "runtime_update_wait")).toBe(29);
     expect(accountingForScheduledRetry(waited, "runtime_update_wait", 30)).toMatchObject({ failureRetries: 1 });
     expect(executionFailureRetryCount(waited)).toBe(1);
+  });
+});
+
+describe("provider quota recovery waits", () => {
+  const ledger = { version: 1, failureRetries: 2, maxTurnContinuations: 1 };
+  it("preserve the chain ledger and never charge the wait attempt as a failure", () => {
+    const source = { scheduledRetryReason: "transient_failure", scheduledRetryAttempt: 2,
+      contextSnapshot: { executionRetryAccounting: ledger } };
+    const successor = { scheduledRetryReason: "provider_quota_recovery", scheduledRetryAttempt: 4,
+      contextSnapshot: { executionRetryAccounting: executionRetryAccounting(source) } };
+    expect(successor.contextSnapshot.executionRetryAccounting).toEqual(ledger);
+    expect(executionFailureRetryCount(successor)).toBe(2);
+    expect(executionRetryAttemptCount(successor, "provider_quota_recovery")).toBe(4);
+    expect(accountingForScheduledRetry(successor, "provider_quota_recovery", 5)).toMatchObject({ failureRetries: 2, maxTurnContinuations: 1 });
+  });
+  it("do not charge a historical quota successor without a saved ledger", () => {
+    expect(executionFailureRetryCount({ scheduledRetryReason: "provider_quota_recovery", scheduledRetryAttempt: 1 })).toBe(0);
   });
 });
