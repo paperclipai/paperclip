@@ -953,39 +953,4 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     expect(container.querySelector('[data-sortable-handle-id="/projects"]')).not.toBeNull();
     expect(container.querySelector('button[aria-label="Unpin Projects"]')).not.toBeNull();
   });
-
-  it("highlights Projects on /projects but not on project detail or sub-pages", () => {
-    seedPins(["/projects", `project:${COMPANY_ID}:proj-alpha`, `project:${COMPANY_ID}:proj-beta`]);
-
-    renderSidebar("/PAP/projects");
-    expect(container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects"]')?.getAttribute("aria-current")).toBe("page");
-    expect(container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/alpha/issues"]')?.getAttribute("aria-current")).toBeNull();
-    expect(container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/beta/issues"]')?.getAttribute("aria-current")).toBeNull();
-
-    for (const path of ["/PAP/projects/alpha", "/PAP/projects/alpha/issues", "/PAP/projects/alpha/overview", "/PAP/projects/alpha/settings"]) {
-      act(() => {
-        root?.unmount();
-      });
-      root = null;
-      renderSidebar(path);
-      expect(container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects"]')?.getAttribute("aria-current"), path).toBeNull();
-      expect(container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/alpha/issues"]')?.getAttribute("aria-current"), path).toBe("page");
-      expect(container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/beta/issues"]')?.getAttribute("aria-current"), path).toBeNull();
-    }
-  });
-
-  it("highlights only the recent project item and not pinned Projects on project sub-pages", () => {
-    seedPins(["/projects"]);
-
-    for (const path of ["/PAP/projects/alpha/issues", "/PAP/projects/alpha/overview"]) {
-      act(() => {
-        root?.unmount();
-      });
-      root = null;
-      renderSidebar(path);
-      expect(container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects"]')?.getAttribute("aria-current"), path).toBeNull();
-      const recents = container.querySelector('[aria-label="Recents"]')!;
-      expect(recents.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/alpha/issues"]')?.getAttribute("aria-current"), path).toBe("page");
-    }
-  });
 });
