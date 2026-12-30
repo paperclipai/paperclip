@@ -1364,7 +1364,12 @@ function toExecutionWorkspace(
 }
 
 function toExecutionWorkspaceSummary(
-  row: Pick<ExecutionWorkspaceRow, "id" | "name" | "mode" | "status" | "cwd" | "branchName" | "projectWorkspaceId" | "lastUsedAt">,
+  row: Pick<ExecutionWorkspaceRow, "id" | "name" | "mode" | "status" | "cwd" | "branchName" | "projectWorkspaceId" | "lastUsedAt"> & {
+    baseRef?: string | null;
+    updatedAt?: Date;
+    hasRuntimeConfig?: boolean;
+  },
+  runtimeServices?: WorkspaceRuntimeService[],
 ): ExecutionWorkspaceSummary {
   return {
     id: row.id,
@@ -1372,9 +1377,13 @@ function toExecutionWorkspaceSummary(
     mode: row.mode as ExecutionWorkspaceSummary["mode"],
     status: row.status as ExecutionWorkspaceSummary["status"],
     cwd: row.cwd ?? null,
+    ...(row.baseRef !== undefined ? { baseRef: row.baseRef ?? null } : {}),
     branchName: row.branchName ?? null,
     projectWorkspaceId: row.projectWorkspaceId ?? null,
     lastUsedAt: row.lastUsedAt,
+    ...(row.updatedAt !== undefined ? { updatedAt: row.updatedAt } : {}),
+    ...(row.hasRuntimeConfig !== undefined ? { hasRuntimeConfig: Boolean(row.hasRuntimeConfig) } : {}),
+    ...(runtimeServices !== undefined ? { runtimeServices } : {}),
   };
 }
 
@@ -1412,9 +1421,23 @@ function selectPrimaryOverviewService(services: WorkspaceRuntimeService[]) {
     ?? null;
 }
 
-function usesInheritedProjectRuntimeServices(row: ExecutionWorkspaceRow) {
+type ExecutionWorkspaceRuntimeProjectionRow = Pick<ExecutionWorkspaceRow, "id" | "mode" | "projectWorkspaceId"> & {
+  metadata?: Record<string, unknown> | null;
+  workspaceRuntime?: Record<string, unknown> | null;
+};
+
+function resolveExecutionRowWorkspaceRuntime(
+  row: ExecutionWorkspaceRuntimeProjectionRow,
+): Record<string, unknown> | null {
+  if ("workspaceRuntime" in row && row.workspaceRuntime !== undefined) {
+    return cloneRecord(row.workspaceRuntime);
+  }
+  return readExecutionWorkspaceConfig((row.metadata as Record<string, unknown> | null) ?? null)?.workspaceRuntime ?? null;
+}
+
+function usesInheritedProjectRuntimeServices(row: ExecutionWorkspaceRuntimeProjectionRow) {
   if (row.mode !== "shared_workspace" || !row.projectWorkspaceId) return false;
-  return !readExecutionWorkspaceConfig((row.metadata as Record<string, unknown> | null) ?? null)?.workspaceRuntime;
+  return !resolveExecutionRowWorkspaceRuntime(row);
 }
 
 function noActiveRuntimeServicesForWorkspaceCondition(row: ExecutionWorkspaceRow) {
@@ -1440,15 +1463,13 @@ function noActiveRuntimeServicesForWorkspaceCondition(row: ExecutionWorkspaceRow
 }
 
 export function selectEffectiveRuntimeServicesForExecutionWorkspace(
-  row: ExecutionWorkspaceRow,
+  row: ExecutionWorkspaceRuntimeProjectionRow,
   executionRuntimeServiceRows: WorkspaceRuntimeServiceRow[],
   projectRuntimeServiceRows: WorkspaceRuntimeServiceRow[],
   projectWorkspaceMetadata: Record<string, unknown> | null,
 ): Array<WorkspaceRuntimeServiceRow & { configIndex?: number | null }> {
   if (!usesInheritedProjectRuntimeServices(row)) {
-    const workspaceRuntime = readExecutionWorkspaceConfig(
-      (row.metadata as Record<string, unknown> | null) ?? null,
-    )?.workspaceRuntime ?? null;
+    const workspaceRuntime = resolveExecutionRowWorkspaceRuntime(row);
     return workspaceRuntime
       ? selectConfiguredRuntimeServiceRows(executionRuntimeServiceRows, workspaceRuntime, {
           fallbackScopeTypes: ["execution_workspace"],
@@ -1477,7 +1498,7 @@ export function selectEffectiveRuntimeServicesForExecutionWorkspace(
 async function loadEffectiveRuntimeServicesByExecutionWorkspace(
   db: RuntimeServiceReadDb,
   companyId: string,
-  rows: ExecutionWorkspaceRow[],
+  rows: ExecutionWorkspaceRuntimeProjectionRow[],
 ) {
   if (rows.length === 0) return new Map<string, Array<WorkspaceRuntimeServiceRow & { configIndex?: number | null }>>();
   const inheritedRows = rows.filter((row) => usesInheritedProjectRuntimeServices(row));
@@ -3423,6 +3444,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       projectWorkspaceId?: string;
       issueId?: string;
       status?: string;
+      excludeArchived?: boolean;
       reuseEligible?: boolean;
       selectableForTask?: boolean;
       readCondition?: SQL<boolean>;
@@ -3437,6 +3459,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       conditions.push(eq(executionWorkspaces.projectWorkspaceId, filters.projectWorkspaceId));
     }
     if (filters?.issueId) conditions.push(eq(executionWorkspaces.sourceIssueId, filters.issueId));
+    if (filters?.excludeArchived) conditions.push(ne(executionWorkspaces.status, "archived"));
     if (filters?.status) {
       const statuses = filters.status.split(",").map((value) => value.trim()).filter(Boolean);
       if (statuses.length === 1) conditions.push(eq(executionWorkspaces.status, statuses[0]!));
@@ -3716,6 +3739,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       projectWorkspaceId?: string;
       issueId?: string;
       status?: string;
+      excludeArchived?: boolean;
+      includeRuntimeServices?: boolean;
       reuseEligible?: boolean;
       selectableForTask?: boolean;
       readCondition?: SQL<boolean>;
@@ -3723,6 +3748,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     }, pagination?: { limit: number; cursor?: string }) => {
       const conditions = buildListConditions(companyId, filters);
       if (pagination?.cursor) conditions.push(gt(executionWorkspaces.id, pagination.cursor));
+      const includeRuntimeServices = filters?.includeRuntimeServices === true;
       const query = db
         .select({
           id: executionWorkspaces.id,
@@ -3730,16 +3756,37 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           mode: executionWorkspaces.mode,
           status: executionWorkspaces.status,
           cwd: executionWorkspaces.cwd,
+          baseRef: executionWorkspaces.baseRef,
           branchName: executionWorkspaces.branchName,
           projectWorkspaceId: executionWorkspaces.projectWorkspaceId,
           lastUsedAt: executionWorkspaces.lastUsedAt,
+          updatedAt: executionWorkspaces.updatedAt,
+          hasRuntimeConfig: sql<boolean>`coalesce(jsonb_typeof(${executionWorkspaces.metadata}->'config'->'workspaceRuntime') = 'object' and (${executionWorkspaces.metadata}->'config'->'workspaceRuntime') <> '{}'::jsonb, false)`,
+          ...(includeRuntimeServices
+            ? {
+                workspaceRuntime: sql<Record<string, unknown> | null>`case when jsonb_typeof(${executionWorkspaces.metadata}->'config'->'workspaceRuntime') = 'object' and (${executionWorkspaces.metadata}->'config'->'workspaceRuntime') <> '{}'::jsonb then ${executionWorkspaces.metadata}->'config'->'workspaceRuntime' else null end`,
+              }
+            : {}),
         })
         .from(executionWorkspaces)
         .where(and(...conditions));
       const rows = await (pagination
         ? query.orderBy(asc(executionWorkspaces.id)).limit(pagination.limit)
         : query.orderBy(desc(executionWorkspaces.lastUsedAt), desc(executionWorkspaces.createdAt)));
-      return rows.map((row) => toExecutionWorkspaceSummary(row));
+      if (!includeRuntimeServices || rows.length === 0) {
+        return rows.map((row) => toExecutionWorkspaceSummary(row, includeRuntimeServices ? [] : undefined));
+      }
+      const runtimeServicesByWorkspaceId = await loadEffectiveRuntimeServicesByExecutionWorkspace(
+        db,
+        companyId,
+        rows,
+      );
+      return rows.map((row) =>
+        toExecutionWorkspaceSummary(
+          row,
+          (runtimeServicesByWorkspaceId.get(row.id) ?? []).map(toRuntimeService),
+        ),
+      );
     },
 
     findGitWorktreeContention: async (input: {
