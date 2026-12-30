@@ -343,6 +343,15 @@ function TaskChatBubbleContent({
   const hydrationAttachments = item.referencedAttachments?.length
     ? [...attachments, ...item.referencedAttachments]
     : attachments;
+  const taskAttachmentIds = new Set(attachments.map((attachment) => attachment.id.toLowerCase()));
+  const canOpenInTextPanel = (ref: AttachmentRef) =>
+    Boolean(
+      openText &&
+        ref.id &&
+        taskAttachmentIds.has(ref.id.toLowerCase()) &&
+        !(ref.openPath ?? ref.url).toLowerCase().startsWith("/api/assets/") &&
+        isTextAttachment({ contentType: ref.contentType ?? "", originalFilename: ref.name }),
+    );
   const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, hydrationAttachments);
   const hydratedInlineRefs = hydrateAttachmentRefs(inlineImageRefs, hydrationAttachments);
   const hydratedEmbeddedRefs = hydrateAttachmentRefs(
@@ -555,8 +564,8 @@ function TaskChatBubbleContent({
                       <a
                         href={safeNavigableUrl(ref.openPath ?? ref.url) ?? undefined}
                         onClick={(event) => {
-                          if (openText && ref.id && isTextAttachment({ contentType: ref.contentType ?? "", originalFilename: ref.name }) && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
-                            event.preventDefault(); openText(ref.id, ref.name);
+                          if (canOpenInTextPanel(ref) && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+                            event.preventDefault(); openText?.(ref.id!, ref.name);
                           }
                         }}
                         target="_blank"
@@ -683,7 +692,7 @@ function TaskChatBubbleContent({
             {[...imageRefs, ...attachmentRefs].map((ref) => {
               const subject = subjectFromAttachmentRef(ref);
               const picture = isImageAttachment(ref) || isVideoLikeOutput(ref.contentType, ref.name);
-              const textTab = Boolean(openText && ref.id && isTextAttachment({ contentType: ref.contentType ?? "", originalFilename: ref.name }));
+              const textTab = canOpenInTextPanel(ref);
               if (picture) return <ArtifactRow key={ref.url} subject={subject} onClick={() => openImage(ref.url)} style={inlineRowStyle} />;
               // A text file keeps its link (modifier clicks, copying the address) while a plain click opens the text tab.
               if (textTab) return <ArtifactRow key={ref.url} subject={subject} href={ref.openPath ?? ref.url} external onClick={() => openText?.(ref.id!, ref.name)} style={inlineRowStyle} />;

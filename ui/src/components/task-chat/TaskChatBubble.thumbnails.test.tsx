@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "@/context/ThemeContext";
+import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { TaskChatBubble } from "./TaskChatBubble";
 import { TaskChatRunnerReply } from "./TaskChatRunnerTurn";
 
@@ -313,7 +314,7 @@ describe("TaskChatBubble media preview thumbnails", () => {
 
   it("renders extensionless linked record videos and images as typed Artifacts V1 thumbnails and opens the multi-item gallery on click", async () => {
     mockArtifactsV1Enabled = true;
-    const v1Id = "11111111-1111-4111-8111-111111111111";
+    const v1Id = "a1b2c3d4-1111-4111-8111-abcdef123456";
     const v2Id = "22222222-2222-4222-8222-222222222222";
     const v3Id = "33333333-3333-4333-8333-333333333333";
     const pngId = "44444444-4444-4444-8444-444444444444";
@@ -416,5 +417,89 @@ describe("TaskChatBubble media preview thumbnails", () => {
     const galleryVideo = dialog!.querySelector<HTMLVideoElement>("video");
     expect(galleryVideo).not.toBeNull();
     expect(galleryVideo?.getAttribute("src")).toBe(`/api/assets/${v1Id}/content`);
+  });
+
+  it("opens linked record text assets via their direct URL instead of calling openText, while task text attachments still open in the text panel", async () => {
+    mockArtifactsV1Enabled = true;
+    const assetTextId = "abcdef12-1111-4111-8111-1234567890ab";
+    const taskTextId = "fedcba98-2222-4222-8222-0987654321fe";
+    const openText = vi.fn();
+
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={new QueryClient()}>
+          <ThemeProvider>
+            <TextAttachmentContext.Provider value={openText}>
+              <TaskChatBubble
+                item={{
+                  kind: "message",
+                  id: "msg-text-asset",
+                  author: "agent",
+                  authorName: "Mayer",
+                  text: [
+                    `- [Campaign brief](/api/assets/${assetTextId}/content)`,
+                    `- [Task notes](/api/attachments/${taskTextId}/content)`,
+                  ].join("\n"),
+                  timestamp: "12:16 PM",
+                  referencedAttachments: [
+                    {
+                      id: assetTextId,
+                      contentType: "text/markdown",
+                      byteSize: 1024,
+                      originalFilename: "campaign-brief.md",
+                      contentPath: `/api/assets/${assetTextId}/content`,
+                      openPath: `/api/assets/${assetTextId}/content`,
+                      downloadPath: `/api/assets/${assetTextId}/content?download=1`,
+                    },
+                  ],
+                }}
+                attachments={[
+                  {
+                    id: taskTextId,
+                    companyId: "company-1",
+                    issueId: "issue-1",
+                    issueCommentId: null,
+                    assetId: "asset-task-notes",
+                    provider: "local_disk",
+                    objectKey: "company-1/issues/issue-1/task-notes.md",
+                    contentType: "text/markdown",
+                    byteSize: 512,
+                    sha256: "b".repeat(64),
+                    originalFilename: "task-notes.md",
+                    createdByAgentId: null,
+                    createdByUserId: "user-1",
+                    createdAt: new Date("2026-12-30T12:00:00Z"),
+                    contentPath: `/api/attachments/${taskTextId}/content`,
+                    openPath: `/api/attachments/${taskTextId}/content`,
+                    downloadPath: `/api/attachments/${taskTextId}/content?download=1`,
+                  },
+                ]}
+              />
+            </TextAttachmentContext.Provider>
+          </ThemeProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    const v1Strip = container.querySelector('[data-testid="task-chat-bubble-artifacts-v1"]');
+    expect(v1Strip).not.toBeNull();
+    const links = Array.from(v1Strip!.querySelectorAll<HTMLAnchorElement>('a[data-testid="artifact-v1-row-open"]'));
+    expect(links).toHaveLength(2);
+
+    const assetLink = links.find((link) => link.getAttribute("href") === `/api/assets/${assetTextId}/content`);
+    const taskLink = links.find((link) => link.getAttribute("href") === `/api/attachments/${taskTextId}/content`);
+    expect(assetLink).toBeDefined();
+    expect(taskLink).toBeDefined();
+
+    await act(async () => {
+      assetLink!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+    expect(openText).not.toHaveBeenCalled();
+
+    await act(async () => {
+      taskLink!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+    expect(openText).toHaveBeenCalledTimes(1);
+    expect(openText).toHaveBeenCalledWith(taskTextId, "task-notes.md");
   });
 });

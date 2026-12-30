@@ -70,7 +70,7 @@ describeEmbeddedPostgres("comment referenced attachment batched authorization", 
       issueId: issue!.id,
       assetId: asset!.id,
     }).returning();
-    return { issue: issue!, attachment: attachment! };
+    return { issue: issue!, asset: asset!, attachment: attachment! };
   }
 
   it("batches cross-task attachment authorization in constant DB statements and omits private task attachments", async () => {
@@ -365,5 +365,130 @@ describeEmbeddedPostgres("comment referenced attachment batched authorization", 
       .get(`/api/issues/${chatIssue!.id}/comments/${comment!.id}`)
       .expect(200);
     expect(singleRes.body?.referencedAttachments).toEqual(listRes.body[0]?.referencedAttachments);
+  }, 60_000);
+
+  it("batches cross-task /api/assets/<id>/content authorization in constant DB statements and omits private task assets", async () => {
+    const { host, port } = (ctx.db.$client as unknown as { options: { host: string[]; port: number[] } }).options;
+    const meter = meterDatabaseStatements(ctx.db, `postgres://${host[0]}:${port[0]}/comment-ref-attachments`);
+    try {
+      const company = await seedCompanyWithBoardAccess(ctx.db, "RefAssetBatch");
+      const otherUserId = `other-${randomUUID()}`;
+      const now = new Date();
+      await ctx.db.insert(authUsers).values([
+        {
+          id: company.userId,
+          name: "Reader",
+          email: `${company.userId}@example.test`,
+          emailVerified: true,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: otherUserId,
+          name: "Other",
+          email: `${otherUserId}@example.test`,
+          emailVerified: true,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ]);
+      const [project] = await ctx.db.insert(projects).values({
+        companyId: company.companyId,
+        name: "RefAssetBatch project",
+      }).returning();
+
+      const externalReadable = [];
+      for (let i = 0; i < 6; i += 1) {
+        externalReadable.push(
+          await seedIssueWithImageAttachment({
+            companyId: company.companyId,
+            projectId: project!.id,
+            createdByUserId: company.userId,
+            title: `Asset task ${i + 1}`,
+            filename: `asset-${i + 1}.png`,
+          }),
+        );
+      }
+      const externalPrivate = await seedIssueWithImageAttachment({
+        companyId: company.companyId,
+        projectId: null,
+        createdByUserId: otherUserId,
+        title: "Private asset task",
+        filename: "secret-asset.png",
+        visibility: "private",
+      });
+
+      const [chatIssueOne, chatIssueMany] = await ctx.db.insert(issues).values([
+        {
+          companyId: company.companyId,
+          projectId: project!.id,
+          title: "Chat issue (1 external asset)",
+          status: "in_progress",
+          createdByUserId: company.userId,
+        },
+        {
+          companyId: company.companyId,
+          projectId: project!.id,
+          title: "Chat issue (7 external assets)",
+          status: "in_progress",
+          createdByUserId: company.userId,
+        },
+      ]).returning();
+
+      await ctx.db.insert(issueComments).values([
+        {
+          companyId: company.companyId,
+          issueId: chatIssueOne!.id,
+          authorUserId: company.userId,
+          body: `[single asset](/api/assets/${externalReadable[0]!.asset.id}/content)`,
+        },
+        {
+          companyId: company.companyId,
+          issueId: chatIssueMany!.id,
+          authorUserId: company.userId,
+          body: [
+            ...externalReadable.map(
+              (entry, idx) => `[asset ${idx + 1}](/api/assets/${entry.asset.id}/content)`,
+            ),
+            `[private asset](/api/assets/${externalPrivate.asset.id}/content)`,
+          ].join("\n"),
+        },
+      ]);
+
+      const app = appFor(company.userId);
+      // Warm membership cache so we measure only the comment + referenced-asset read path.
+      await request(app).get(`/api/issues/${chatIssueOne!.id}/comments`).expect(200);
+
+      const beforeOne = meter.read();
+      const resOne = await request(app).get(`/api/issues/${chatIssueOne!.id}/comments`).expect(200);
+      const afterOne = meter.read();
+      const oneStatements = afterOne.statements - beforeOne.statements;
+
+      const beforeMany = meter.read();
+      const resMany = await request(app).get(`/api/issues/${chatIssueMany!.id}/comments`).expect(200);
+      const afterMany = meter.read();
+      const manyStatements = afterMany.statements - beforeMany.statements;
+
+      expect(resOne.body).toHaveLength(1);
+      expect(resOne.body[0]?.referencedAttachments).toHaveLength(1);
+      expect(resOne.body[0]?.referencedAttachments[0]).toMatchObject({
+        id: externalReadable[0]!.asset.id,
+        contentType: "image/png",
+        originalFilename: "asset-1.png",
+        contentPath: `/api/assets/${externalReadable[0]!.asset.id}/content`,
+      });
+
+      expect(resMany.body).toHaveLength(1);
+      const resolvedIds = (resMany.body[0]?.referencedAttachments ?? []).map((entry: { id: string }) => entry.id);
+      expect(resolvedIds).toEqual(externalReadable.map((entry) => entry.asset.id));
+      expect(resolvedIds).not.toContain(externalPrivate.asset.id);
+
+      // Linking /api/assets/<id>/content URLs from 7 distinct tasks must not add per-task queries.
+      expect(oneStatements).toBeGreaterThan(0);
+      expect(manyStatements).toBeGreaterThan(0);
+      expect(manyStatements).toBeLessThanOrEqual(oneStatements);
+    } finally {
+      meter.uninstall();
+    }
   }, 60_000);
 });
