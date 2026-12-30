@@ -10,10 +10,6 @@ import {
 interface UseSpeechDictationOptions {
   /** Receives each finished phrase. */
   onFinalText: (text: string) => void;
-  /** BCP 47 language tag. Defaults to the browser language. */
-  lang?: string;
-  /** Test seam: the recognition constructor. Defaults to the browser's. */
-  recognitionConstructor?: DictationRecognitionConstructor | null;
 }
 
 export interface SpeechDictation {
@@ -21,7 +17,6 @@ export interface SpeechDictation {
   listening: boolean;
   interimText: string;
   error: string | null;
-  start: () => void;
   /** Stops listening and keeps the phrase that is in progress. */
   stop: () => void;
   /** Stops listening and discards the phrase that is in progress. */
@@ -30,13 +25,8 @@ export interface SpeechDictation {
   clearError: () => void;
 }
 
-export function useSpeechDictation({
-  onFinalText,
-  lang,
-  recognitionConstructor,
-}: UseSpeechDictationOptions): SpeechDictation {
-  const [Recognition] = useState<DictationRecognitionConstructor | null>(() =>
-    recognitionConstructor !== undefined ? recognitionConstructor : getSpeechRecognitionConstructor());
+export function useSpeechDictation({ onFinalText }: UseSpeechDictationOptions): SpeechDictation {
+  const [Recognition] = useState<DictationRecognitionConstructor | null>(getSpeechRecognitionConstructor);
   const recognitionRef = useRef<DictationRecognition | null>(null);
   const onFinalTextRef = useRef(onFinalText);
   onFinalTextRef.current = onFinalText;
@@ -54,7 +44,7 @@ export function useSpeechDictation({
   const start = useCallback(() => {
     if (!Recognition || recognitionRef.current) return;
     const recognition = new Recognition();
-    recognition.lang = lang ?? (typeof navigator === "undefined" ? "" : navigator.language) ?? "";
+    recognition.lang = typeof navigator === "undefined" ? "" : navigator.language ?? "";
     recognition.continuous = true;
     recognition.interimResults = true;
     recognition.onresult = (event) => {
@@ -84,7 +74,7 @@ export function useSpeechDictation({
       setListening(false);
       setError("Dictation could not start. Try again.");
     }
-  }, [Recognition, detach, lang]);
+  }, [Recognition, detach]);
 
   const stop = useCallback(() => {
     // Keep the handlers so the browser can deliver the last final phrase before `end`.
@@ -119,7 +109,6 @@ export function useSpeechDictation({
     listening,
     interimText,
     error,
-    start,
     stop,
     cancel,
     toggle,
