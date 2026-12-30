@@ -9,7 +9,7 @@ import {
   ensureManagedProjectWorkspace as legacyEnsureManagedProjectWorkspace,
   WorkspaceValidationFailure as LegacyWorkspaceValidationFailure,
 } from "../heartbeat.js";
-import { resolveDefaultAgentWorkspaceDir } from "../../home-paths.js";
+import { resolveDefaultAgentWorkspaceDir, resolveManagedProjectWorkspaceDir } from "../../home-paths.js";
 import {
   createHeartbeatWorkspaceResolver,
   ensureManagedProjectWorkspace,
@@ -170,6 +170,32 @@ describe("heartbeat workspace module", () => {
       } },
     });
     expect(await fs.stat(missingCwd).catch(() => null)).toBeNull();
+  });
+
+  it("uses the project's own folder when the saved folder is only a name", async () => {
+    const savedCwd = "acorn-field-notes";
+    const database = databaseWithResults([workspace("selected", "project-one", savedCwd)]);
+    const result = await createHeartbeatWorkspaceResolver(database.db).resolveWorkspaceForRun(
+      agent(), { projectId: "project-one" }, null,
+    );
+    expect(result).toMatchObject({
+      cwd: resolveManagedProjectWorkspaceDir({ companyId: "company-one", projectId: "project-one" }),
+      source: "project_primary", projectId: "project-one", workspaceId: "selected",
+      unusedSavedFolder: { savedOn: "project", folder: savedCwd },
+    });
+    expect((await fs.stat(result.cwd)).isDirectory()).toBe(true);
+    expect(await fs.stat(savedCwd).catch(() => null)).toBeNull();
+  });
+
+  it("keeps using a saved relative folder that already works", async () => {
+    const savedCwd = path.relative(process.cwd(), await fs.mkdtemp(path.join(testRoot, "existing-")));
+    expect(path.isAbsolute(savedCwd)).toBe(false);
+    const database = databaseWithResults([workspace("selected", "project-one", savedCwd)]);
+    const result = await createHeartbeatWorkspaceResolver(database.db).resolveWorkspaceForRun(
+      agent(), { projectId: "project-one" }, null,
+    );
+    expect(result.cwd).toBe(savedCwd);
+    expect(result.unusedSavedFolder).toBeUndefined();
   });
 
   it("retains materialization diagnostics when a configured repository cannot be cloned", async () => {
