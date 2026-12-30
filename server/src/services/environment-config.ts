@@ -24,7 +24,7 @@ import {
   stampPersistedCloudSandboxBindingAuthority,
   withPersistedCloudSandboxConnectionValidationHint,
 } from "./aws-agentcore/environment-hydration.js";
-import { collectPluginDriverSecretRefs } from "./plugin-secrets-handler.js";
+import { collectPluginEnvironmentSecretRefs } from "./plugin-secrets-handler.js";
 import { secretService } from "./secrets.js";
 import {
   resolvePluginSandboxProviderConfigSchema,
@@ -451,7 +451,7 @@ export async function collectEnvironmentSecretRefs(input: {
     return refs;
   }
   if (parsed.driver === "plugin") {
-    return collectPluginDriverSecretRefs(parsed.config.driverConfig ?? {});
+    return collectPluginEnvironmentSecretRefs(input.db, parsed.config);
   }
   return [];
 }

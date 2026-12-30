@@ -27,6 +27,7 @@ import {
 } from "../services/native-runtime/azure-foundry-profile.js";
 import {
   AwsAgentCoreClientError,
+  authorizeCompanyAwsAgentCoreConnection,
   DEFAULT_AWS_STS_LAUNCH_MIN_REMAINING_MS,
   defaultAwsStsCredentialCache,
   hashAwsCredentialForCache,
@@ -404,11 +405,15 @@ async function handleStatelessRemoteAwsBedrockInferenceProxy(
     return;
   }
 
+  let runAgentId: string | null = null;
+  let runResponsibleUserId: string | null = null;
   if (claims.runId) {
     const [liveRun] = await db
       .select({
         id: heartbeatRuns.id,
         companyId: heartbeatRuns.companyId,
+        agentId: heartbeatRuns.agentId,
+        responsibleUserId: heartbeatRuns.responsibleUserId,
         status: heartbeatRuns.status,
       })
       .from(heartbeatRuns)
@@ -432,6 +437,8 @@ async function handleStatelessRemoteAwsBedrockInferenceProxy(
       );
       return;
     }
+    runAgentId = liveRun.agentId ?? null;
+    runResponsibleUserId = liveRun.responsibleUserId ?? null;
   }
 
   if (claims.probeLeaseId) {
@@ -563,6 +570,27 @@ async function handleStatelessRemoteAwsBedrockInferenceProxy(
       return;
     }
     secretVersion = secretRow.version;
+  }
+
+  if (claims.runId) {
+    try {
+      await authorizeCompanyAwsAgentCoreConnection(db, {
+        companyId: claims.companyId,
+        connectionId: claims.connectionId,
+        grantId: claims.grantId,
+        userId: runResponsibleUserId,
+        agentId: runAgentId,
+        allowSystemSharedWithoutUser: !runResponsibleUserId,
+      });
+    } catch {
+      writeJsonProxyError(
+        res,
+        401,
+        "AWS Bedrock & AgentCore connection access is no longer authorized for this run.",
+        "authentication_error",
+      );
+      return;
+    }
   }
 
   const awsCfg = routing.awsAgentcore;

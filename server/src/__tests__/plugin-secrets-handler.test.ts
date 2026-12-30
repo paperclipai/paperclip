@@ -17,6 +17,8 @@ import {
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
+  collectPluginDriverSecretRefs,
+  collectPluginEnvironmentSecretRefs,
   createPluginSecretsHandler,
   extractSecretRefBindingsFromConfig,
 } from "../services/plugin-secrets-handler.js";
@@ -285,5 +287,72 @@ describeEmbeddedPostgres("createPluginSecretsHandler shared vault integration", 
         secretRef: { type: "secret_ref", secretId: launcherSecret.id, version: "latest" },
       }),
     ).rejects.toThrow(/not bound/i);
+
+    // Also verifies bare UUID strings produced by validatePluginEnvironmentDriverConfig for schema-declared `format: "secret-ref"` paths
+    const schemaRefs = collectPluginDriverSecretRefs(
+      {
+        launcherOrigin: "https://computer.example.com",
+        launcherToken: launcherSecret.id,
+      },
+      {
+        type: "object",
+        properties: {
+          launcherOrigin: { type: "string" },
+          launcherToken: { type: "string", format: "secret-ref" },
+        },
+      },
+    );
+    expect(schemaRefs).toEqual([
+      {
+        secretId: launcherSecret.id,
+        configPath: "launcherToken",
+        versionSelector: "latest",
+      },
+    ]);
+
+    await db
+      .update(plugins)
+      .set({
+        manifestJson: {
+          id: "paperclip.plugin-secrets-test",
+          apiVersion: 1,
+          version: "0.0.1",
+          displayName: "Plugin Secrets Test",
+          description: "Test plugin",
+          author: "Paperclip",
+          categories: ["automation"],
+          capabilities: [],
+          entrypoints: { worker: "./dist/worker.js" },
+          environmentDrivers: [
+            {
+              driverKey: "byoc-computer",
+              kind: "environment_driver",
+              displayName: "BYOC Computer",
+              configSchema: {
+                type: "object",
+                properties: {
+                  launcherToken: { type: "string", format: "secret-ref" },
+                },
+              },
+            },
+          ],
+        },
+      })
+      .where(eq(plugins.id, pluginId));
+
+    const envExtractedRefs = await collectPluginEnvironmentSecretRefs(db, {
+      pluginKey: "paperclip.plugin-secrets-test",
+      driverKey: "byoc-computer",
+      driverConfig: {
+        launcherToken: launcherSecret.id,
+      },
+    });
+    expect(envExtractedRefs).toEqual([
+      {
+        secretId: launcherSecret.id,
+        configPath: "launcherToken",
+        versionSelector: "latest",
+      },
+    ]);
   });
 });

@@ -28,6 +28,7 @@ import {
 import { prepareAwsAgentCoreRuntime } from "../services/native-runtime/aws-agentcore-runtime.js";
 import { buildAwsAgentCoreRuntimeNativeProviderInput } from "../services/native-runtime/aws-agentcore-runtime-profile.js";
 import { resolvePaperclipRunnerProviderProfile } from "../services/native-runtime/provider-profile.js";
+import { signAwsBedrockProxyClaims } from "../services/aws-agentcore/index.js";
 
 const logActivityMock = vi.fn();
 const listConnectionsMock = vi.fn();
@@ -177,9 +178,17 @@ const RUNTIME_ARN =
           if (table === toolConnectionInstalls) {
             return withQueryChain([]);
           }
-          if (table === heartbeatRuns) {
-            return withQueryChain([{ responsibleUserId: userId }]);
-          }
+            if (table === heartbeatRuns) {
+              return withQueryChain([
+                {
+                  id: "11111111-1111-4111-8111-111111111111",
+                  companyId: COMPANY_A,
+                  agentId: AGENT_ID,
+                  status: runStatus,
+                  responsibleUserId: userId,
+                },
+              ]);
+            }
           if (table === instanceSettings) {
             return withQueryChain([
               {
@@ -749,5 +758,110 @@ describe("AWS Bedrock & AgentCore routes, experimental gates, ProviderApiPlaceme
       },
     );
     expect(allowedDuringSetup.connectionId).toBe(CONN_ID);
+  });
+
+  it("stops existing remote AWS Bedrock proxy tokens with 401 when the run's user or agent connection access is removed", async () => {
+    const proxyId = "22222222-2222-4222-8222-222222222222";
+    const grantId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const runId = "11111111-1111-4111-8111-111111111111";
+    const signedToken = signAwsBedrockProxyClaims({
+      v: 1,
+      proxyId,
+      companyId: COMPANY_A,
+      connectionId: CONN_ID,
+      grantId,
+      secretId: null,
+      secretEpoch: null,
+      runId,
+      pathPrefix: "/openai/v1",
+      exp: Math.floor(Date.now() / 1000) + 600,
+    });
+
+    const proxyDb = {
+      select: () => ({
+        from: (table: unknown) => ({
+          innerJoin: () => ({
+            where: () =>
+              Promise.resolve([
+                {
+                  connection: {
+                    id: CONN_ID,
+                    companyId: COMPANY_A,
+                    connectionPurpose: "ai",
+                    name: "AWS Account",
+                    enabled: true,
+                    status: "active",
+                    healthStatus: "ok",
+                    config: {
+                      ai: {
+                        provider: "openai",
+                        method: "api_key",
+                        routing: {
+                          kind: "aws-agentcore",
+                          protocol: "chat",
+                          models: [],
+                          awsAgentcore: {
+                            region: "us-east-1",
+                            authMode: "iam_role_oidc",
+                            roleArn: "arn:aws:iam::123456789012:role/test",
+                          },
+                        },
+                      },
+                    },
+                  },
+                  grant: {
+                    id: grantId,
+                    companyId: COMPANY_A,
+                    connectionId: CONN_ID,
+                    kind: "organization",
+                    subjectUserId: null,
+                    status: "active",
+                    credentialSecretRefs: [],
+                  },
+                },
+              ]),
+          }),
+          where: () => ({
+            limit: async () =>
+              table === heartbeatRuns
+                ? [
+                    {
+                      id: runId,
+                      companyId: COMPANY_A,
+                      agentId: AGENT_ID,
+                      responsibleUserId: "user-1",
+                      status: "running",
+                    },
+                  ]
+                : [],
+          }),
+        }),
+      }),
+    } as unknown as Db;
+
+    authorizeConnectionMock.mockRejectedValueOnce(
+      forbidden("This AWS Bedrock & AgentCore connection is not permitted for this agent."),
+    );
+
+    const app = express();
+    app.use(foundryMcpRoutes(proxyDb));
+    app.use(errorHandler);
+
+    const denied = await request(app)
+      .post(`/api/mcp/aws-bedrock-inference/${proxyId}/openai/v1/responses`)
+      .set("Authorization", `Bearer ${signedToken}`)
+      .send({ model: "us.openai.gpt-6-luna", input: "ping" });
+
+    expect(denied.status).toBe(401);
+    expect(authorizeConnectionMock).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        companyId: COMPANY_A,
+        connectionId: CONN_ID,
+        grantId,
+        userId: "user-1",
+        agentId: AGENT_ID,
+      }),
+    );
   });
 });

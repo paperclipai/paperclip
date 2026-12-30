@@ -127,17 +127,26 @@ export function extractSecretRefBindingsFromConfig(
 const PLUGIN_SECRET_URI_RE =
   /^secret:\/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\?version=(\d+|latest))?$/i;
 
-/** Collect both object-shaped `secret_ref` bindings and `secret://<uuid>` URIs from a `driver: "plugin"` environment `driverConfig`. */
+/**
+ * Collect object-shaped `secret_ref` bindings, `secret://<uuid>` URIs, and
+ * schema-declared `format: "secret-ref"` bare UUID strings from a
+ * `driver: "plugin"` environment `driverConfig`.
+ */
 export function collectPluginDriverSecretRefs(
   driverConfig: Record<string, unknown>,
+  configSchema?: Record<string, unknown> | null,
 ): Array<{ secretId: string; configPath: string; versionSelector?: SecretVersionSelector }> {
-  const refs: Array<{ secretId: string; configPath: string; versionSelector?: SecretVersionSelector }> = [];
+  const refsByPath = new Map<
+    string,
+    { secretId: string; configPath: string; versionSelector?: SecretVersionSelector }
+  >();
   function walkDriver(value: unknown, path: string): void {
+    const normalizedPath = path || "$";
     const binding = parseSecretRefBinding(value);
     if (binding) {
-      refs.push({
+      refsByPath.set(normalizedPath, {
         secretId: binding.secretId,
-        configPath: path || "$",
+        configPath: normalizedPath,
         versionSelector: binding.version ?? "latest",
       });
       return;
@@ -148,9 +157,9 @@ export function collectPluginDriverSecretRefs(
         const rawVer = uriMatch[2];
         const versionSelector: SecretVersionSelector =
           rawVer && rawVer !== "latest" ? Number(rawVer) : "latest";
-        refs.push({
+        refsByPath.set(normalizedPath, {
           secretId: uriMatch[1]!,
-          configPath: path || "$",
+          configPath: normalizedPath,
           versionSelector,
         });
       }
@@ -166,7 +175,51 @@ export function collectPluginDriverSecretRefs(
     }
   }
   walkDriver(driverConfig, "");
-  return refs;
+
+  if (configSchema) {
+    for (const schemaPath of collectSecretRefPaths(configSchema)) {
+      if (refsByPath.has(schemaPath)) continue;
+      const current = readConfigValueAtPath(driverConfig, schemaPath);
+      if (typeof current === "string" && isUuidSecretRef(current.trim())) {
+        refsByPath.set(schemaPath, {
+          secretId: current.trim(),
+          configPath: schemaPath,
+          versionSelector: "latest",
+        });
+      }
+    }
+  }
+
+  return [...refsByPath.values()];
+}
+
+export async function collectPluginEnvironmentSecretRefs(
+  db: Db,
+  config: {
+    pluginKey: string;
+    driverKey: string;
+    driverConfig?: Record<string, unknown> | null;
+  },
+): Promise<Array<{ secretId: string; configPath: string; versionSelector?: SecretVersionSelector }>> {
+  let configSchema: Record<string, unknown> | null = null;
+  try {
+    const [pluginRow] = await db
+      .select({ manifestJson: plugins.manifestJson, status: plugins.status })
+      .from(plugins)
+      .where(eq(plugins.pluginKey, config.pluginKey))
+      .limit(1);
+    if (pluginRow && pluginRow.status !== "uninstalled") {
+      const driver = pluginRow.manifestJson?.environmentDrivers?.find(
+        (candidate) => candidate.driverKey === config.driverKey,
+      );
+      if (isPlainRecord(driver?.configSchema)) {
+        configSchema = driver.configSchema;
+      }
+    }
+  } catch {
+    // Fall back to explicit binding/URI extraction when an isolated test mock omits the plugins table.
+  }
+  return collectPluginDriverSecretRefs(config.driverConfig ?? {}, configSchema);
 }
 
 // ---------------------------------------------------------------------------
