@@ -491,3 +491,26 @@ describe("deep per-agent queue: a recovery burst behind 20 busy slots (paperclip
     expect(agedOrder.findIndex((entry) => entry.id === monitorOnPersonTask.id)).toBe(OLDEST_DISPATCH_SHARE - 1);
   });
 });
+
+describe("direct user requests", () => {
+  it("runs a new reply on an in-review task before inherited in-progress work in the same tier", () => {
+    const background = run({ wakeReason: "issue_continuation_needed", requestedByUser: true, personTask: true,
+      cleanContinuation: true, readinessRank: 0, createdAt: minutesAgo(20) });
+    const reply = run({ wakeReason: "issue_commented", requestedByUser: true, askedDirectly: true,
+      readinessRank: 1, createdAt: minutesAgo(1) });
+    const input = { now, startsSinceRecovery: 0, startsSinceOldest: 0 };
+    for (const order of [orderQueuedRunsForDispatch, queuedRunDispatchLine]) {
+      expect(order([background, reply], input).map(r => r.id)).toEqual([reply.id, background.id]);
+    }
+  });
+  it("keeps blocked direct requests behind ready work", () => {
+    const blocked = run({ wakeReason: "issue_commented", requestedByUser: true, askedDirectly: true, readinessRank: 3 });
+    const ready = run({ wakeReason: "issue_assigned", readinessRank: 0 });
+    expect(orderQueuedRunsForDispatch([blocked, ready], { now, startsSinceRecovery: 0 })[0]?.id).toBe(ready.id);
+  });
+  it("still serves the oldest-run share during a stream of direct requests", () => {
+    const old = run({ wakeReason: "issue_assigned", personTask: true, createdAt: minutesAgo(120) });
+    const reply = run({ wakeReason: "issue_commented", requestedByUser: true, askedDirectly: true, createdAt: minutesAgo(1) });
+    expect(orderQueuedRunsForDispatch([reply, old], { now, startsSinceRecovery: 0, startsSinceOldest: OLDEST_DISPATCH_SHARE - 1 })[0]?.id).toBe(old.id);
+  });
+});

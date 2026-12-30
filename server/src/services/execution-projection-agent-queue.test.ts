@@ -157,7 +157,7 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     expect(elapsedMs).toBeLessThan(5_000);
   });
 
-  it("starts work on a task tree a person created ahead of a newer person assignment, and leaves an agent's tree behind it", async () => {
+  it("starts a direct person assignment before inherited task-tree work, and keeps the person's tree ahead of agent work", async () => {
     const f = await fixture({ maxConcurrentRuns: 1, running: 1 });
     const task = async (input: { createdByUserId?: string; parentId?: string }) => {
       const issueId = randomUUID();
@@ -186,10 +186,10 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     const newAssignment = await queueOn(await task({ createdByUserId: "board-user" }), "issue_assigned", 5, true);
 
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
-    expect(await agentQueuedRunLine(db, issueService(db), agent!, now)).toEqual([subtask, parentResume, newAssignment, agentTreeWork]);
+    expect(await agentQueuedRunLine(db, issueService(db), agent!, now)).toEqual([newAssignment, subtask, parentResume, agentTreeWork]);
   });
 
-  it("starts a person's task continuing after the tool-call loop limit with that person's work, and keeps failure recovery behind it", async () => {
+  it("keeps a clean task continuation in the person tier behind direct requests and ahead of failure recovery", async () => {
     const f = await fixture({ maxConcurrentRuns: 1, running: 1 });
     const personTask = async (status: "todo" | "in_progress") => {
       const issueId = randomUUID();
@@ -240,7 +240,7 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
 
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
     const line = await agentQueuedRunLine(db, issueService(db), agent!, now);
-    expect(line.slice(0, 3)).toEqual([continuation, ...people]);
+    expect(line.slice(0, 3)).toEqual([...people, continuation]);
     expect(line.slice(3).sort()).toEqual([failureRetry, chained, afterFailure].sort());
   });
 
@@ -252,4 +252,21 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     const projection = (await executionProjectionsForRuns(db, f.companyId, [mine], now)).get(mine);
     expect(projection?.agentQueue).toMatchObject({ position: 1, queuedCount: 1, runningCount: 1 });
   });
+  it("dispatches and displays an in-review user reply before background work on a person's task", async () => {
+    const f = await fixture({ maxConcurrentRuns: 1, running: 1 });
+    const background = await f.queue({ priority: "high", createdMinutesAgo: 20 });
+    const reply = await f.queue({ priority: "low", createdMinutesAgo: 1, wakeReason: "issue_commented" });
+    const [backgroundRun, replyRun] = await Promise.all([background, reply].map(async id =>
+      (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]!));
+    await db.update(issues).set({ createdByUserId: "user-1" }).where(eq(issues.id, backgroundRun!.issueId!));
+    await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, replyRun!.issueId!));
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
+      runId: reply, source: "automation", status: "coalesced", requestedByActorType: "user", requestedByActorId: "user-1" });
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    expect(await agentQueuedRunLine(db, issueService(db), agent!, now)).toEqual([reply, background]);
+    const projections = await executionProjectionsForRuns(db, f.companyId, [background, reply], now);
+    expect(projections.get(reply)?.agentQueue?.position).toBe(1);
+    expect(projections.get(background)?.agentQueue?.position).toBe(2);
+  });
+
 });
