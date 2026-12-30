@@ -314,6 +314,45 @@ export interface HeartbeatAdapterSessionInput {
   evaluateSessionCompaction: RunState["evaluateSessionCompaction"];
 }
 
+export function resolveEarlyHeartbeatCompactionSessionId(input: {
+  adapterType: string;
+  taskKey: string | null;
+  resetTaskSession: boolean;
+  runtimeSessionId: string | null;
+  explicitResumeSessionDisplayId: string | null;
+  taskSessionDisplayId: string | null | undefined;
+  sessionCodec: Pick<SessionCodec, "getDisplayId">;
+  previousSessionParams: Record<string, unknown> | null;
+}): string | null {
+  const runtimeFallback =
+    input.taskKey || input.resetTaskSession
+      ? null
+      : isCanonicalSessionIdForAdapter(input.adapterType, input.runtimeSessionId)
+        ? input.runtimeSessionId
+        : null;
+  const displayId = truncateDisplayId(
+    input.explicitResumeSessionDisplayId ??
+      input.taskSessionDisplayId ??
+      (input.sessionCodec.getDisplayId
+        ? input.sessionCodec.getDisplayId(input.previousSessionParams)
+        : null) ??
+      readNonEmptyString(input.previousSessionParams?.sessionId) ??
+      runtimeFallback,
+  );
+  const previousDisplayId = requiresCanonicalSessionIds(input.adapterType)
+    ? truncateDisplayId(
+        readNonEmptyString(input.previousSessionParams?.sessionId) ??
+          (isCanonicalSessionIdForAdapter(input.adapterType, displayId) ? displayId : null) ??
+          runtimeFallback,
+      )
+    : displayId;
+  return (
+    previousDisplayId ??
+    readNonEmptyString(input.previousSessionParams?.sessionId) ??
+    runtimeFallback
+  );
+}
+
 /** Resolves adapter identity after workspace preparation, retaining in-place context and delta updates. */
 export async function resolveHeartbeatAdapterSession(input: HeartbeatAdapterSessionInput) {
   const { agent, evaluateSessionCompaction } = input;

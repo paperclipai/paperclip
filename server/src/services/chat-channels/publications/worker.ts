@@ -32,6 +32,7 @@ import { chatCredentialMutationLease, CREDENTIAL_MUTATION_LEASE_TTL_MS, type Cre
 
 import { slackExplicitPublicationDuplicate } from "../../connectors/slack-publication.js";
 import { microsoftTeamsExplicitPublicationDuplicate } from "../../connectors/microsoft-teams-publication.js";
+import { discordExplicitPublicationDuplicate } from "../../connectors/discord-publication.js";
 
 import { PhotonError } from "../../photon/cloud.js";
 
@@ -412,6 +413,17 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
       await db.transaction(async (tx) => {
         await notifyChatPublicationWork(tx, publication);
         return tx.update(chatPublications).set({ state: "cancelled", redactedError: "Identical response already delivered by Microsoft Teams tool", updatedAt: new Date() }).where(and(eq(chatPublications.id, publication.id), inArray(chatPublications.state, ["pending", "retry"])));
+      });
+      return;
+    }
+    const explicitDiscordDelivery = await discordExplicitPublicationDuplicate(db, publication);
+    if (explicitDiscordDelivery === "unresolved") {
+      return;
+    }
+    if (explicitDiscordDelivery === "delivered") {
+      await db.transaction(async (tx) => {
+        await notifyChatPublicationWork(tx, publication);
+        return tx.update(chatPublications).set({ state: "cancelled", redactedError: "Identical response already delivered by Discord tool", updatedAt: new Date() }).where(and(eq(chatPublications.id, publication.id), inArray(chatPublications.state, ["pending", "retry"])));
       });
       return;
     }

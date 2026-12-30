@@ -110,11 +110,20 @@ function fixture() {
 }
 
 describe("Discord owned native-command registration", () => {
-  async function priorCopyFixture() {
+  async function priorCopyFixture(kind: "legacy_close_copy" | "three_option" = "legacy_close_copy") {
     const f = fixture();
     await reconcileDiscordCommandRegistration(f.options());
-    const prior = discordPaperclipCommandDefinition(f.stored.ownerId);
-    prior.options[2]!.description = "Close the current Paperclip task";
+    const current = discordPaperclipCommandDefinition(f.stored.ownerId);
+    const prior = {
+      ...current,
+      options: current.options
+        .filter((option) => option.name !== "stop")
+        .map((option) =>
+          kind === "legacy_close_copy" && option.name === "close"
+            ? { ...option, description: "Close the current Paperclip task" }
+            : { ...option },
+        ),
+    };
     if (f.stored.phase !== "registered") throw new Error("Missing receipt");
     f.stored = {
       ...f.stored,
@@ -136,27 +145,30 @@ describe("Discord owned native-command registration", () => {
     return f;
   }
 
-  it("upgrades the exact prior close description using its retained owner, command and version", async () => {
-    const f = await priorCopyFixture();
-    expect(parseDiscordCommandRegistration(f.stored, scope)).toBeNull();
-    expect(parseDiscordCommandRegistration(f.stored, scope, true)).toEqual(
-      f.stored,
-    );
-    await expect(
-      reconcileDiscordCommandRegistration(f.options()),
-    ).resolves.toMatchObject({ kind: "registered" });
-    expect(f.order).toEqual([
-      "GET",
-      "persist:attempted",
-      "PATCH",
-      "persist:registered",
-    ]);
-    expect(f.commands[0]).toEqual(f.unrelated);
-    expect(f.commands[1]).toMatchObject({
-      id: commandId,
-      ...discordPaperclipCommandDefinition(f.stored.ownerId),
-    });
-  });
+  it.each(["legacy_close_copy", "three_option"] as const)(
+    "upgrades the exact prior %s definition using its retained owner, command and version",
+    async (kind) => {
+      const f = await priorCopyFixture(kind);
+      expect(parseDiscordCommandRegistration(f.stored, scope)).toBeNull();
+      expect(parseDiscordCommandRegistration(f.stored, scope, true)).toEqual(
+        f.stored,
+      );
+      await expect(
+        reconcileDiscordCommandRegistration(f.options()),
+      ).resolves.toMatchObject({ kind: "registered" });
+      expect(f.order).toEqual([
+        "GET",
+        "persist:attempted",
+        "PATCH",
+        "persist:registered",
+      ]);
+      expect(f.commands[0]).toEqual(f.unrelated);
+      expect(f.commands[1]).toMatchObject({
+        id: commandId,
+        ...discordPaperclipCommandDefinition(f.stored.ownerId),
+      });
+    },
+  );
 
   it.each(["version", "custom", "foreign"])(
     "does not migrate prior copy over a %s remote change",
@@ -490,7 +502,13 @@ describe("Discord owned native-command registration", () => {
     const body = discordPaperclipCommandDefinition(f.stored.ownerId);
     expect(body.name.length).toBeLessThanOrEqual(32);
     expect(body.description.length).toBeLessThanOrEqual(100);
-    expect(body.options).toHaveLength(3);
+    expect(body.options).toHaveLength(4);
+    expect(body.options.map((option) => option.name)).toEqual([
+      "status",
+      "new",
+      "close",
+      "stop",
+    ]);
     expect(
       body.options.every(
         (option) =>

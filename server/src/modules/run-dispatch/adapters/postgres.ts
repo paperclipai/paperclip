@@ -1910,6 +1910,12 @@ export function createPostgresRunDispatchAdapter(
               SELECT 1 FROM ${budgetPolicies} AS bp
               WHERE bp.company_id = ${input.companyId}::uuid
                 AND bp.is_active = true
+                AND (
+                  bp.scope_type = 'company'
+                  OR (bp.scope_type = 'agent' AND bp.scope_id = ${agentId}::uuid)
+                  OR (${projectId !== null} AND bp.scope_type = 'project' AND bp.scope_id = ${projectId}::uuid)
+                  OR bp.scope_type NOT IN ('company', 'agent', 'project')
+                )
             )
             AND NOT EXISTS (
               SELECT 1 FROM ${budgetIncidents} AS bi

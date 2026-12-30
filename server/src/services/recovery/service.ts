@@ -5595,8 +5595,9 @@ export function recoveryService(
       if (
         agent?.status === "paused" &&
         agent.companyId === issue.companyId &&
-        agent.lifecycleHolds.includes("manual") &&
-        (issue.status === "todo" || issue.status === "in_progress") &&
+        (issue.status === "todo"
+          ? agent.lifecycleHolds.some((hold) => ["manual", "budget", "budget_unpriced"].includes(hold))
+          : issue.status === "in_progress" && agent.lifecycleHolds.includes("manual")) &&
         !latestRun
       ) {
         result.skipped += 1;

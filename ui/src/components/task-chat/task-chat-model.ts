@@ -1,6 +1,5 @@
 /**
- * Normalized presentation model for the chat-style task thread (the default
- * task view; the classic legacy view sits behind enableClassicTaskInterface).
+ * Normalized presentation model for the task chat thread.
  *
  * This is a deliberately small, protocol-agnostic model that the new render
  * layer consumes. Two producers feed it:
@@ -684,6 +683,7 @@ export interface TaskChatTurnItem {
   animateFold?: boolean;
   /** New-runner turns keep Worked/Stopped fixed above their ordered timeline. */
   standaloneHeader?: boolean;
+  runStatus?: string;
   /** This segment resumes the same native run after a steering input. */
   continuedAfterSteering?: boolean;
   runActive?: boolean;

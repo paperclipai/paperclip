@@ -165,19 +165,21 @@ export function hydrateAttachmentRefs(
   refs: AttachmentRef[],
   attachments: readonly AttachmentRecord[],
 ): AttachmentRef[] {
-  const byId = new Map(attachments.map((attachment) => [attachment.id, attachment]));
+  const byId = new Map(attachments.map((attachment) => [attachment.id.toLowerCase(), attachment]));
   const byPath = new Map(
     attachments.flatMap((attachment) => [
-      [attachment.contentPath, attachment] as const,
-      ...(attachment.openPath ? [[attachment.openPath, attachment] as const] : []),
+      [attachment.contentPath.split("?")[0]!.toLowerCase(), attachment] as const,
+      ...(attachment.openPath
+        ? [[attachment.openPath.split("?")[0]!.toLowerCase(), attachment] as const]
+        : []),
     ]),
   );
 
   return refs.map((ref) => {
-    const cleanUrl = ref.url.split("?")[0];
+    const cleanUrl = ref.url.split("?")[0]!.toLowerCase();
     const record =
       byPath.get(cleanUrl) ??
-      byId.get(attachmentIdFromUrl(ref.url) ?? "");
+      byId.get(attachmentIdFromUrl(ref.url)?.toLowerCase() ?? "");
     if (!record) return ref;
     return {
       ...ref,

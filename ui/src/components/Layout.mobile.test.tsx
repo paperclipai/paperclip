@@ -385,6 +385,27 @@ describe("Layout mobile drawer & contextual navigation", () => {
       dispatchTouch("touchend", 120, 205);
       expect(mockSidebarState.setSidebarOpen).not.toHaveBeenCalled();
 
+      // Open sidebar: horizontal swipe left starting on a drag handle or inside Edit mode does not close it.
+      const editSurface = document.createElement("div");
+      editSurface.setAttribute("data-sidebar-edit", "true");
+      const dragHandle = document.createElement("button");
+      dragHandle.setAttribute("data-sortable-handle-id", "/projects");
+      editSurface.appendChild(dragHandle);
+      container.appendChild(editSurface);
+      const dispatchTouchOn = (target: EventTarget, type: "touchstart" | "touchend", x: number, y: number) => {
+        const event = new Event(type, { bubbles: true, cancelable: true }) as unknown as TouchEvent;
+        const point = [{ clientX: x, clientY: y }];
+        Object.defineProperty(event, "touches", { value: type === "touchstart" ? point : [] });
+        Object.defineProperty(event, "changedTouches", { value: point });
+        target.dispatchEvent(event);
+      };
+      dispatchTouchOn(dragHandle, "touchstart", 200, 200);
+      dispatchTouchOn(dragHandle, "touchend", 120, 205);
+      dispatchTouchOn(editSurface, "touchstart", 200, 200);
+      dispatchTouchOn(editSurface, "touchend", 120, 205);
+      expect(mockSidebarState.setSidebarOpen).not.toHaveBeenCalled();
+      editSurface.remove();
+
       // Open sidebar: horizontal swipe left closes it.
       dispatchTouch("touchstart", 200, 200);
       dispatchTouch("touchend", 120, 205);

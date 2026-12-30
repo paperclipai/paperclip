@@ -1845,7 +1845,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         return {
           accepted: true,
           feedback,
-          nextAction: "This turn’s first accepted report is final. Follow the feedback and send your final response without further tool calls.",
+          nextAction: "This turn’s first accepted report is final. Follow the feedback. If it tells you to withdraw an outdated request, do that first. Then send your final response without further tool calls.",
         };
       } catch (error) {
         // A rejected semantic call still completes its tool activity item.
