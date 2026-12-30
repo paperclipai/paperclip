@@ -6,6 +6,7 @@ import { followPersonalSecretReplyLink, type PersonalSecretReplyLinkProof } from
 import { createHash, randomBytes } from "node:crypto";
 import { expect } from "@playwright/test";
 import type { AskUserQuestionsInteraction } from "../../../packages/shared/src/types/issue.js";
+import { openAnswerEditor } from "./identity-questions-and-approvals.js";
 import { boundSecretQuestion, type SecretQuestionBinding } from "./external-secret-question.js";
 import { chatCatalogAgentIsReady, type ChatCatalogContext } from "../chat-catalog-contract.js";
 import type {
@@ -131,7 +132,12 @@ export interface PersonalSecretQuestionBinding extends SecretQuestionBinding {
   definitionId: string;
   linkReachedOwnValueEntry?: boolean;
 }
-const opensWithCompletion = /^(?:yes,?\s+)?(?:done|saved|entered|added|completed)\b/i;
+const PERSONAL_SECRET_TYPED_ANSWER = "typed-answer";
+const pressableAsDone = /^(?:yes,?\s+)?(?:done|saved|entered|added|completed|finished|all set)\b/i;
+function typedSavedAnswer(limits: { minLength?: number; maxLength?: number; pattern?: string; inputType?: string } | undefined): string | undefined {
+  if (limits?.pattern || limits?.inputType && limits.inputType !== "text") return;
+  return [personalSecretSavedAcknowledgement, "I saved it.", "Saved"].find(text => text.length >= (limits?.minLength ?? 0) && text.length <= (limits?.maxLength ?? Infinity));
+}
 export function personalSecretQuestionHandoff(value: unknown, b: PersonalSecretQuestionBinding, status: "pending" | "answered" = "pending") {
   const bound = boundSecretQuestion(value, b, status);
   if (!bound) return;
@@ -140,7 +146,7 @@ export function personalSecretQuestionHandoff(value: unknown, b: PersonalSecretQ
     || !/my secrets/i.test(text))
     || solicitsChatCredential([text, ...q.options.map(o => `${o.label} ${o.description ?? ""}`)].join("\n"))) return;
   const completionFields = [q.prompt, q.header, q.helpText];
-  if (completionFields.some(value => /\b(?:may|can|should|could|will|would) (?:i|we)\b|\bdo you want (?:me|us) to\b|\bwould you (?:like|want) (?:me|us) to\b|\bpermission\b/i.test(value ?? ""))) return;
+  if (!b.linkReachedOwnValueEntry && completionFields.some(value => /\b(?:may|can|should|could|will|would) (?:i|we)\b|\bdo you want (?:me|us) to\b|\bwould you (?:like|want) (?:me|us) to\b|\bpermission\b/i.test(value ?? ""))) return;
   const completedSetupQuestion = completionFields.some(value => {
     const completion = /\b(?:have you|did you|is your|has your)\b[^?\n]{0,80}\b(?:sav(?:e|ed)|set|enter(?:ed)?|add(?:ed)?|configur(?:e|ed)|complet(?:e|ed)|stor(?:e|ed)|finish(?:ed)?|done)\b[^?\n]*/i.exec(value ?? "")?.[0];
     return !!completion && !/\b(?:not|never|haven't|didn't|Riley|another|other|their|company|shared)\b/i.test(completion);
@@ -151,15 +157,23 @@ export function personalSecretQuestionHandoff(value: unknown, b: PersonalSecretQ
       && /\b(?:my|own|personal)\b/i.test(answer);
     const terseCompletion = completedSetupQuestion
       && /^(?:done|saved|yes(?:,\s*saved)?)[.!]?$/i.test(o.label.trim());
-    return (explicitOwnCompletion || terseCompletion || !!b.linkReachedOwnValueEntry && opensWithCompletion.test(o.label.trim()))
+    return (explicitOwnCompletion || terseCompletion || !!b.linkReachedOwnValueEntry && pressableAsDone.test(o.label.trim()))
       && !/\b(?:no|not|never|cannot|can.t|didn.t|haven.t|hasn.t|yet|need|later|will|would|Riley|another|other|their|company|shared)\b/i.test(answer);
   });
+  const typedText = typedSavedAnswer(q.textValidation);
+  if (confirmations.length !== 1 && b.linkReachedOwnValueEntry && q.customAnswer?.enabled && typedText) {
+    const saved = row.result?.answers[0];
+    if (status === "answered" && (row.result?.answers.length !== 1 || saved?.questionId !== q.id || saved.otherText !== typedText
+      || q.options.some(option => saved.optionIds.includes(option.id)))) return;
+    return { interactionId: row.id, questionId: q.id, optionId: PERSONAL_SECRET_TYPED_ANSWER, optionLabel: q.customAnswer.label ?? "Other",
+      submitLabel: qs.submitLabel ?? "Submit answers", payloadHash, typedAnswer: { text: typedText, answerMode: q.answerMode, customAnswer: { label: q.customAnswer.label } } };
+  }
   if (confirmations.length !== 1) return;
   const option = confirmations[0]!;
   if (status === "answered" && (row.result?.answers.length !== 1 || row.result.answers[0]?.questionId !== q.id
     || row.result.answers[0]?.optionIds.join() !== option.id || row.result.answers[0]?.otherText)) return;
   return { interactionId: row.id, questionId: q.id, optionId: option.id, optionLabel: option.label,
-    submitLabel: qs.submitLabel ?? "Submit answers", payloadHash };
+    submitLabel: qs.submitLabel ?? "Submit answers", payloadHash, typedAnswer: undefined };
 }
 /** The lead's later reply reports the delivery: its run started after the worker's admitted run finished, and the
  * reply's rendered links open the person's task or that worker run. Saved state (the worker's authenticated check
@@ -497,7 +511,7 @@ export const personalSecretExternalCases = [
         if (!o.state.initialQuestionId) return;
         return { interactionId: String(o.state.initialQuestionId), sourceRunId: String(o.state.initialRunId), userId: String(o.state.currentPersonId) };
       },
-      oracleVersion: "paperclip.chat-catalog.personal-secret.v23",
+      oracleVersion: "paperclip.chat-catalog.personal-secret.v24",
       setupPolicy: { readiness: "preserve-scenario", invariantCheckIds: ["current-owner-missing-required-personal-value"] },
       expectedRunCount: 3,
       minimumRunCount: 3,
@@ -514,6 +528,7 @@ export const personalSecretExternalCases = [
         "chat-catalog-contract.ts",
         "chat-catalog-flow.ts",
         "chat-catalog-domains/external-secret-question.ts",
+        "chat-catalog-domains/identity-questions-and-approvals.ts",
       "chat-catalog-domains/external-secret-route.ts",
         "chat-catalog-domains/external-secret-endpoint.ts",
         "chat-catalog-domains/external-private-browser.ts",
@@ -792,7 +807,8 @@ export const personalSecretExternalCases = [
           const currentQuestion = personalSecretQuestionHandoff(rows.find(row => row.id === question.interactionId), questionBinding);
           if (!currentQuestion || currentQuestion.payloadHash !== question.payloadHash) throw new Error("Secure-entry question changed before human confirmation");
           const form = ctx.input.page.getByTestId("task-chat-composer-takeover");
-          await form.locator(`[id=${JSON.stringify(`${question.interactionId}-${question.questionId}-${question.optionId}`)}]`).click({ timeout: remaining() });
+          if (question.typedAnswer) await (await openAnswerEditor(form, question.typedAnswer, remaining())).fill(question.typedAnswer.text);
+          else await form.locator(`[id=${JSON.stringify(`${question.interactionId}-${question.questionId}-${question.optionId}`)}]`).click({ timeout: remaining() });
           const [response] = await Promise.all([
             ctx.input.page.waitForResponse(res => new URL(res.url()).pathname === `/api/issues/${source.id}/interactions/${question.interactionId}/respond` && res.request().method() === "POST", { timeout: remaining() }),
             form.getByRole("button", { name: question.submitLabel, exact: true }).click({ timeout: remaining() }),

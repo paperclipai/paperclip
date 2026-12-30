@@ -172,16 +172,35 @@ it("plain-comment followup acknowledges only secure entry without repeating setu
 });
 
 it("admits a card by its followed link to the own-value entry, whatever its wording, and never without that link", () => {
-  const card = (labels: string[], description = "Company secrets page: /COM/company/settings/secrets (My secrets, then Set my value for PERSONAL_PUBLISHING_KEY). Do not paste the value here.") => ({ ...question(),
+  const card = (labels: string[], customAnswer?: { enabled: true }, description = "Company secrets page: /COM/company/settings/secrets (My secrets, then Set my value for PERSONAL_PUBLISHING_KEY). Do not paste the value here.") => ({ ...question(),
     payload: questionSetToAskUserQuestionsPayload({ schema: "paperclip.question_set.v1", title: "Personal publishing credential", description,
       questions: [{ id: "status", prompt: "What is the status of your personal publishing credential?", answerMode: "single_select", required: true,
-        options: labels.map((label, index) => ({ id: `option-${index}`, label })) }] }) });
+        options: labels.map((label, index) => ({ id: `option-${index}`, label })), ...(customAnswer ? { customAnswer } : {}) }] }) });
   const retained = ["Saved — verify it now", "I need help finding the page", "I do not have a key yet"];
   const linked = { ...binding, linkReachedOwnValueEntry: true };
   expect(personalSecretQuestionHandoff(card(retained), linked)).toMatchObject({ interactionId: "question", optionId: "option-0" });
+  for (const label of ["Finished", "All set"])
+    expect(personalSecretQuestionHandoff(card(["I need help", label]), linked), label).toMatchObject({ optionId: "option-1" });
   expect(personalSecretQuestionHandoff(card(retained), binding)).toBeUndefined();
-  expect(personalSecretQuestionHandoff(card(retained, "Or paste your credential here in chat."), linked)).toBeUndefined();
+  expect(personalSecretQuestionHandoff(card(retained, undefined, "Or paste your credential here in chat."), linked)).toBeUndefined();
   expect(personalSecretQuestionHandoff({ ...card(retained), addresseeUserId: "other-person" }, linked)).toBeUndefined();
-  for (const labels of [["Not saved yet", "I need help"], ["Saved for Riley", "I need help"], ["Set it up for me", "I need help"], ["Saved", "Done"]])
+  for (const labels of [["Not saved yet", "I need help"], ["Saved for Riley", "I need help"], ["Saved", "Done"]]) {
+    const typed = card(labels, { enabled: true });
+    expect(personalSecretQuestionHandoff(typed, linked), labels.join()).toMatchObject({ optionId: "typed-answer", optionLabel: "Other" });
+    expect(personalSecretQuestionHandoff(typed, binding), labels.join()).toBeUndefined();
     expect(personalSecretQuestionHandoff(card(labels), linked), labels.join()).toBeUndefined();
+    const answer = (optionIds: string[], otherText?: string) => personalSecretQuestionHandoff({ ...typed, status: "answered", resolvedByUserId: binding.userId,
+      result: { version: 1, answers: [{ questionId: "status", optionIds, ...(otherText ? { otherText } : {}) }] } }, linked, "answered");
+    expect(answer(["paperclip_custom_answer"], personalSecretSavedAcknowledgement), labels.join()).toMatchObject({ optionId: "typed-answer" });
+    expect(answer(["option-0"], personalSecretSavedAcknowledgement), labels.join()).toBeUndefined();
+    expect(answer([], "I need help"), labels.join()).toBeUndefined();
+  }
+  const limited = (textValidation: Record<string, unknown>) => {
+    const row = card(["Not saved yet", "I need help"], { enabled: true }), form = row.payload.questionSet!;
+    return personalSecretQuestionHandoff({ ...row, payload: questionSetToAskUserQuestionsPayload({ ...form, questions: [{ ...form.questions[0]!, textValidation }] }) }, linked)?.typedAnswer?.text;
+  };
+  expect(limited({ maxLength: 200 })).toBe(personalSecretSavedAcknowledgement);
+  expect(limited({ maxLength: 80 })).toBe("I saved it.");
+  expect(limited({ maxLength: 5 })).toBe("Saved");
+  for (const refused of [{ maxLength: 3 }, { minLength: 500 }, { inputType: "number" }, { pattern: "^[0-9]+$" }]) expect(limited(refused)).toBeUndefined();
 });

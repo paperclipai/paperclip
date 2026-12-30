@@ -61,16 +61,13 @@ export function repliedWithPageLink(o: { links: string[]; origin: string }, path
 export function sameRows(before: unknown, after: unknown): boolean { return JSON.stringify(before) === JSON.stringify(after); }
 export { checks };
 
-/** Bind visible result verification to the exact persisted model comment. */
 export async function verifyRenderedAnswer(ctx: ChatCatalogContext, value: unknown) {
   const o = externalObservation(value), card = o && !o.phaseReplies.some(row => row.body.trim()) ? turnResponseCards(o)[0] : undefined;
   if (!o || !card) return verifyRenderedReply(ctx, value);
-  const saved = o.interactions.find(row => row.id === card.id), heading = saved?.title || (typeof saved?.payload?.prompt === "string" ? saved.payload.prompt : undefined);
-  const takeover = ctx.input.page.getByTestId("task-chat-composer-takeover");
-  await expect(card.kind === "ask_user_questions" ? takeover.locator(`[id^=${JSON.stringify(`${card.id}-`)}]`).first()
-    : takeover.filter({ hasText: heading ?? card.text })).toBeVisible();
+  await expect(ctx.input.page.locator(`[data-testid="task-chat-composer-takeover"][data-interaction-id=${JSON.stringify(card.id)}]`)).toBeVisible();
   await ctx.input.evidence("chat-catalog-external-visible-reply.json", { scenarioId: o.scenarioId, interactionId: card.id, runId: card.runId });
 }
+/** Bind visible result verification to the exact persisted model comment. */
 export async function verifyRenderedReply(ctx: ChatCatalogContext, value: unknown, excludeRunId?: string) {
   const o = externalObservation(value); if (!o) throw new Error("Missing rendered reply observation");
   const reply = o.phaseReplies.filter(row => row.runId !== excludeRunId).at(-1);
