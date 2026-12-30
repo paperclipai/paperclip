@@ -469,6 +469,7 @@ describe("TaskChatBubble media preview thumbnails", () => {
                     createdByAgentId: null,
                     createdByUserId: "user-1",
                     createdAt: new Date("2026-12-30T12:00:00Z"),
+                    updatedAt: new Date("2026-12-30T12:00:00Z"),
                     contentPath: `/api/attachments/${taskTextId}/content`,
                     openPath: `/api/attachments/${taskTextId}/content`,
                     downloadPath: `/api/attachments/${taskTextId}/content?download=1`,
