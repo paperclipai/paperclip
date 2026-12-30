@@ -63,6 +63,12 @@ test("real selected execution reuses passes and invalidates source, environment,
   assert.match(config.text, /vitest.config.mjs/);
 });
 
+test("throwaway repositories disable automatic Git maintenance locally", t => {
+  const f = fixture(t);
+  assert.equal(f.git("config", "--local", "--bool", "maintenance.auto"), "false");
+  assert.equal(f.git("config", "--local", "--int", "gc.auto"), "0");
+});
+
 test("working tree comparison includes commits, staging, deletion, rename and untracked files", t => {
   const f = fixture(t);
   f.git("add", "ui/src/leaf.ts");

@@ -44,7 +44,10 @@ export function fixture(t) {
   write("ui/src/unrelated.test.ts", 'import {test,expect} from "vitest"; import {other} from "./other"; test("unrelated full-suite control",()=>expect(other).toBe(123456));');
   write("cli/src/independent.test.ts", 'import {test,expect} from "vitest"; test("unchanged consumer project",()=>expect(1).toBe(1));');
   const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-  git("init", "-q"); git("add", ".");
+  git("init", "-q");
+  git("config", "--local", "maintenance.auto", "false");
+  git("config", "--local", "gc.auto", "0");
+  git("add", ".");
   git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "baseline");
   const base = git("rev-parse", "HEAD");
   write("ui/src/leaf.ts", "export const value = 2;\n");
