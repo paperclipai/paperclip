@@ -2005,7 +2005,6 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
       const recipientAgentId = await seedAgent({ companyId });
       const issueId = await seedIssue({ companyId, assigneeAgentId: agentId });
       const runId = await seedRun({ companyId, agentId, status: "running", contextSnapshot: { issueId } });
-      // The wake reads the run first; the run hands its task off before the wake writes.
       const [staleRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       expect(await recordAgentSelfHandoff(db, { companyId, runId, agentId, issueId, assigneeAgentId: recipientAgentId })).toBe(true);
       await db.transaction(async (tx) => createWakeAdmissionWriter(tx, companyId).coalesceIntoActiveExecutionRun({
