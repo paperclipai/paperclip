@@ -3,7 +3,7 @@ import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
+import { createNativeSshCommandRunner, nativeSshBase64MaxBufferBytes } from "./native-ssh-command-runner.js";
 import { MAX_REMOTE_DELIVERABLE_BYTES, readVerifiedRemoteWorkspaceFile } from "./remote-deliverable-file.js";
 
 describe("native SSH deliverable output budget", () => {
@@ -63,5 +63,28 @@ describe("native SSH deliverable output budget", () => {
     const result = await createRunner().execute({ command: "node", args: ["unused"], stdin, timeoutMs: 5000 });
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toBe(createHash("sha256").update(stdin).digest("hex"));
+  });
+
+  it("allows callers to raise maxBufferBytes for large base64 checkpoints without changing the default", async () => {
+    const oversizedBytes = 4 * Math.ceil(MAX_REMOTE_DELIVERABLE_BYTES / 3) + 128;
+    const body = Buffer.alloc(oversizedBytes, 65);
+    await writeFile(join(root, "response"), body);
+
+    const defaultResult = await createRunner().execute({ command: "node", args: ["unused"], timeoutMs: 10_000 });
+    expect(defaultResult.exitCode).not.toBe(0);
+    expect(defaultResult.stderr).toMatch(/maxBuffer/i);
+
+    const checkpointRunner = createNativeSshCommandRunner({
+      spec: {
+        host: "fixture.invalid", port: 22, username: "fixture",
+        remoteWorkspacePath: "/workspace", remoteCwd: "/workspace",
+        privateKey: null, knownHosts: null, strictHostKeyChecking: true,
+      },
+      defaultCwd: "/workspace",
+      maxBufferBytes: nativeSshBase64MaxBufferBytes(MAX_REMOTE_DELIVERABLE_BYTES + 1024),
+    });
+    const checkpointResult = await checkpointRunner.execute({ command: "node", args: ["unused"], timeoutMs: 10_000 });
+    expect(checkpointResult.exitCode).toBe(0);
+    expect(checkpointResult.stdout.length).toBe(oversizedBytes);
   });
 });

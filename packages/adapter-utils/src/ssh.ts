@@ -113,11 +113,12 @@ export function createSshCommandManagedRuntimeRunner(input: {
           killed?: unknown;
         };
         const stdout = typeof failure.stdout === "string" ? failure.stdout : "";
-        const stderr = typeof failure.stderr === "string"
-          ? failure.stderr
-          : error instanceof Error
-            ? error.message
-            : String(error);
+        const stderr =
+          typeof failure.stderr === "string" && failure.stderr.length > 0
+            ? failure.stderr
+            : error instanceof Error
+              ? error.message
+              : String(error);
         if (stdout) await commandInput.onLog?.("stdout", stdout);
         if (stderr) await commandInput.onLog?.("stderr", stderr);
         return {

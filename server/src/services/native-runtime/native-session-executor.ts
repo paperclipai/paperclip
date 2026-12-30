@@ -326,7 +326,7 @@ import {
 } from "../../vendor/paperclip-runner/index.js";
 import { adapterExecutionTargetEnablesSandboxDuplexBridge, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { streamDirectoryToSsh, streamFileToSsh } from "@paperclipai/adapter-utils/ssh";
-import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
+import { createNativeSshCommandRunner, nativeSshBase64MaxBufferBytes } from "./native-ssh-command-runner.js";
 import { createRemoteAttachmentStager } from "./remote-attachment-staging.js";
 import { createRunnerAttachmentGrant, runnerAttachmentDownloadUrl } from "./runner-attachment-download.js";
 import type { NativeRunnerAttachmentDownload, NativeRunnerAttachmentStage } from "./native-runner-file-handoff.js";
@@ -20686,7 +20686,9 @@ async function remoteRunnerPathExists(input: {
 
 async function assertSafeRemoteCheckpointArchive(archive: Buffer): Promise<void> {
   if (archive.length > MAX_REMOTE_CHECKPOINT_ARCHIVE_BYTES) {
-    throw new Error("runner_remote_checkpoint_archive_too_large");
+    throw new Error(
+      `runner_remote_checkpoint_archive_too_large: ${archive.length} bytes exceeds limit of ${MAX_REMOTE_CHECKPOINT_ARCHIVE_BYTES} bytes`,
+    );
   }
   let names: string[];
   let verboseEntries: string[];
@@ -20951,6 +20953,12 @@ export async function syncRemoteRunnerDirectoryOut(input: {
     timeoutMs: 120_000,
   });
   if (result.exitCode !== 0 || result.timedOut) {
+    const detail = `${result.stderr ?? ""}`.trim();
+    if (/ERR_CHILD_PROCESS_STDIO_MAXBUFFER|maxBuffer/i.test(detail)) {
+      throw new Error(
+        `runner_remote_checkpoint_archive_too_large: checkpoint stdout exceeded SSH buffer limit (${detail.slice(0, 200)})`,
+      );
+    }
     throw new Error("runner_remote_checkpoint_failed");
   }
   const archive = Buffer.from(result.stdout.replace(/\s+/g, ""), "base64");
@@ -25388,13 +25396,23 @@ async function createRunnerdBackendWithinSessionClaim(
                   throw new Error("runner_harness_state_mismatch: checkpoint_identity_incomplete");
                 }
                 mkdirSync(pendingRoot, { recursive: true, mode: 0o700 });
+                const checkpointRunner =
+                  remoteTarget?.transport === "ssh"
+                    ? createNativeSshCommandRunner({
+                        spec: remoteTarget.spec,
+                        defaultCwd: remoteTarget.remoteCwd,
+                        maxBufferBytes: nativeSshBase64MaxBufferBytes(
+                          MAX_REMOTE_CHECKPOINT_ARCHIVE_BYTES,
+                        ),
+                      })
+                    : activeRemoteRunner;
                 for (const directory of persistenceProfile.directories) {
                   const sourcePath = remotePersistencePath(directory);
                   if (!sourcePath)
                     throw new Error("runner_harness_state_mismatch: checkpoint_source_unavailable");
                   const targetPath = resolve(pendingRoot, directory.name);
                   await syncRemoteRunnerDirectoryOut({
-                    runner: activeRemoteRunner,
+                    runner: checkpointRunner,
                     sourcePath,
                     targetPath,
                     mode: 0o700,
