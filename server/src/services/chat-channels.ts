@@ -1,6 +1,8 @@
 import { registerPhotonRemovalOwner, createPhotonRemovalDelegate } from "./chat-channels/imessage-photon/company-retirement.js";
 import { preparedStatement, preparedStatements, supportsPreparedStatements } from "./prepared-statements.js";
 import { createPhotonConnectorAccess, createPhotonExternalRuntimeOwner, stagePhotonExternalConfiguration } from "./chat-channels/imessage-photon/external-runtime.js";
+import { instanceSettingsService } from "./instance-settings.js";
+import { discordTaskService } from "./chat-discord-task.js";
 import { retrySlackFormAcknowledgement } from "./chat-channels/slack/form-retry.js";
 import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
 import { createSlackFormConnectorAccess, registerSlackFormWorkOwner, reconcilePendingSlackFormWork, stageSlackFormOwnerConfiguration } from "./chat-channels/slack/form-owner.js";
@@ -4146,6 +4148,15 @@ return {
     runtime,
     list,
     get,
+    ...discordTaskService(db, {
+      fetch: fetchImpl,
+      endpoint: async id => {
+        if (shuttingDown || !(await instanceSettingsService(db).getExperimentalReadOnly()).enableChatConnectors) return undefined;
+        return (await endpointRecord(id))?.endpoint;
+      },
+      lease: withCredentialMutationLease,
+      resolve: resolveCredentials,
+    }),
     create,
     update,
     generateSetupSecret,

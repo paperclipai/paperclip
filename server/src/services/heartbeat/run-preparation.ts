@@ -3,6 +3,7 @@ export { deriveTaskKey };
 import type { DurableIssueWake } from "../durable-issue-wakeup.js";
 import { withReplyContext } from "../comment-replies.js";
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
+import { discordConnectionsForRun, discordThreadEntry } from "../connectors/discord-catalog.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
@@ -1094,6 +1095,10 @@ export async function buildPaperclipRuntimeMcpServers(input: {
         }).then((tools) => new Set(tools.map((tool) => tool.connectionId)))
       : Promise.resolve(new Set<string>()),
   ]);
+  const hasDiscordReader = effective.allowedTools.some(tool => tool.toolName === discordThreadEntry.toolName);
+  const discordConnectionIds = hasDiscordReader
+    ? await discordConnectionsForRun(input.db, input.agent, input.runId, runIdentity ?? undefined, effective.allowedTools)
+    : new Set<string>();
   const permittedConnectionIds = new Set([
     ...effective.entries
       .filter((entry) => entry.effect === "include" && entry.connectionId)
@@ -1120,7 +1125,7 @@ export async function buildPaperclipRuntimeMcpServers(input: {
       // Keep this transport list equal to the native runtime assignment
       // digest in native-runtime/runtime-context.ts.
       (connection.transport === "mcp_remote" ||
-        connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection) || githubBotConnectionIds.has(connection.id) || spekoConnectionIds.has(connection.id)),
+        connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection) || githubBotConnectionIds.has(connection.id) || spekoConnectionIds.has(connection.id) || discordConnectionIds.has(connection.id)),
   );
   const assignedConnectionIds = new Set(
     assignedConnections.map((connection) => connection.id),

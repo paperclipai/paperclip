@@ -25,6 +25,7 @@ import {
   type TreeSnapshotEntry,
 } from "./skill-asset-cache.js";
 import { recordFileManifestVerification, relocateFileManifestVerification, type FileManifestEntry } from "../file-manifest-cache.js";
+import { discordConnectionsForRun, discordThreadEntry } from "../connectors/discord-catalog.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
 import { githubBotConnectionIdsForRun } from "../chat-github-tools.js";
@@ -920,7 +921,8 @@ export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pi
     return config.sourceTemplateKey === "github" || transportConfig.sourceTemplateKey === "github";
   });
   const hasVoiceConnection = effective.installedConnections.some(connection => connection.transport === "voice");
-  const [runIdentity] = hasGitHubConnection || hasVoiceConnection
+  const hasDiscordReader = effective.allowedTools.some(tool => tool.toolName === discordThreadEntry.toolName);
+  const [runIdentity] = hasGitHubConnection || hasVoiceConnection || hasDiscordReader
     ? await input.db.select({ issueId: boundRunIssueIdSql(), responsibleUserId: heartbeatRuns.responsibleUserId, activeIdentityContextId: heartbeatRuns.activeIdentityContextId })
       .from(heartbeatRuns)
       .where(and(
@@ -946,6 +948,9 @@ export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pi
       ? spekoToolsForSession(input.db, { companyId: input.agent.companyId, agentId: input.agent.id, runId: input.runId, issueId: runIdentity?.issueId ?? null, identityContextId: runIdentity?.activeIdentityContextId })
       : Promise.resolve([]),
   ]);
+  const discordConnectionIds = hasDiscordReader
+    ? await discordConnectionsForRun(input.db, input.agent, input.runId, runIdentity ?? undefined, effective.allowedTools)
+    : new Set<string>();
   const spekoConnectionIds = new Set(spekoTools.map(tool => tool.connectionId));
   const availableConnectionIds = new Set(resolvedInstalledConnections.filter((connection) =>
     permitted.has(connection.id)
@@ -956,7 +961,7 @@ export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pi
       || connection.transport === "plugin"
       || !isToolConnectionAttentionHealth(connection.healthStatus))
     // Keep this transport list equal to buildPaperclipRuntimeMcpServers.
-    && (["mcp_remote", "local_stdio", "plugin"].includes(connection.transport) || isBrowserUseConnection(connection) || restConnectorFor(connection) || githubBotConnectionIds.has(connection.id) || spekoConnectionIds.has(connection.id))
+    && (["mcp_remote", "local_stdio", "plugin"].includes(connection.transport) || isBrowserUseConnection(connection) || restConnectorFor(connection) || githubBotConnectionIds.has(connection.id) || spekoConnectionIds.has(connection.id) || discordConnectionIds.has(connection.id))
   ).map((connection) => connection.id));
   const assignment = {
     version: 1,
