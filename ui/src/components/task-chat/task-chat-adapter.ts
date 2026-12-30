@@ -267,7 +267,11 @@ export function groupFastReplies(
     let hoistedReportedTasks = receipt.reportedTasks;
     let hoistedReportedTaskIds: Set<string> | undefined;
     let hoistedReplyTo = receipt.replyTo;
-    grouped[receiptIndex] = { ...receipt, hasContinuation: true };
+    grouped[receiptIndex] = {
+      ...receipt,
+      hasContinuation: true,
+      ...(!current ? { isTailOpening: true } : {}),
+    };
     const opening = [receipt.text];
     if (!current) {
       tailOpening = receipt.text;

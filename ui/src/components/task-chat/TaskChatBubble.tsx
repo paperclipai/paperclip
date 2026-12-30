@@ -497,7 +497,7 @@ function TaskChatBubbleContent({
       {isHuman && item.replyTo ? (
         <MessageReplyLine target={item.replyTo} side={isOwnMessage ? "right" : "left"} />
       ) : null}
-      {!isHuman && !hideAgentIdentity && item.origin === "fast_response" && item.hasContinuation ? (
+      {!isHuman && !hideAgentIdentity && item.isTailOpening ? (
         <FastResponseIdentityHeader item={item} sourceTask={sourceTask} coordinator={coordinator} />
       ) : !isHuman && item.authorName && !hideAgentIdentity ? (
         <div className="flex w-full min-w-0 flex-col">
