@@ -57,7 +57,7 @@ export function DotConnectionChecks({ state }: { state: DotConnectionState }) {
   const completed = state.problem === "offline" ? 0 : { waiting: 0, connected: 1, subscribed: 2, testing: 2, finishing: 3, ready: 3 }[state.phase];
   const message = state.problem === "agent_unavailable" ? "Connection checks passed, but this agent cannot receive tasks. Resolve the agent’s setup blocker in Paperclip."
     : state.problem === "offline" ? "Connection updates paused. Reconnect to check the latest status."
-    : state.problem === "prompt_unavailable" ? "This setup prompt was replaced in another window. Create a fresh prompt to continue."
+    : state.problem === "prompt_unavailable" ? "A setup prompt already exists for this Dot. Use it if you still have it, or create a new one to replace it."
     : state.problem === "subscription_expired" ? dotSubscriptionRenewal
     : state.problem === "event_timeout" ? "Your Dot connected, but hasn’t confirmed the test event. Ask it to check Paperclip, then retry."
     : state.phase === "finishing" ? "Your Dot confirmed the test event. Paperclip is finishing agent setup."
@@ -224,6 +224,7 @@ export function ExternalAgentInviteContent({
               : connection.problem === "agent_unavailable" ? "Your Dot is connected. This agent must be available in Paperclip before it can receive assignments."
               : connection.phase === "finishing" ? "Your Dot has connected and confirmed task updates. Paperclip is preparing it for assignments."
               : connecting ? "Your Dot has connected. We’re checking that task updates can travel both ways."
+              : dot && connection.problem === "prompt_unavailable" ? "Finish connecting your Dot in ChatGPT."
               : dot ? "Copy the setup prompt and send it to your Dot in ChatGPT. If Dot needs help adding the plugin, follow the manual steps below."
               : `Copy the invitation prompt and send it to your ${preset === "hermes" ? "Hermes " : ""}agent. Approve its join request in Paperclip when it’s ready.`}
           </DialogDescription>

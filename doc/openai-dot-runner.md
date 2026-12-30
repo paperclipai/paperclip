@@ -42,10 +42,11 @@ for request routing and qualification across providers.
    `paperclip_dot_inbox` to verify access, then subscribes to
    `paperclip.dot.mailbox_updated` with the setup company and inbox binding IDs.
    Its callback must pass the signed webhook verification. The prompt stays
-   only in page memory. An open invitation prepares a fresh prompt when the
-   code expires. After leaving the invitation, use **Create a new prompt** in
-   the same agent’s **Harness / Runtime** settings. Reuse any plugin already
-   added for that agent in ChatGPT.
+   only in page memory. The invitation that created the prompt renews it when
+   its code expires and the same pairing is still pending. Reopening the invite
+   keeps the pending code valid until it expires or you choose **Create a new
+   prompt**. This action replaces the old code. It is also available in
+   **Harness / Runtime**. Reuse any plugin already added for that agent in ChatGPT.
 5. Choose **Test event delivery**. Dot drains `paperclip_dot_inbox` and confirms
    the readiness challenge. Readiness requires this round trip, not just an
    HTTP acknowledgement from the callback.
