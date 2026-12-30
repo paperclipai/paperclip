@@ -932,7 +932,9 @@ describeEmbeddedPostgres("companySearchService", () => {
     // lower(${token}) the "Éclat" token counts zero here too.
     const foldedName = `paperclip_folded_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const baseUrl = externalDatabaseUrl ?? tempDb!.connectionString;
-    const foldedUrl = baseUrl.replace(/\/[^/]+$/, `/${foldedName}`);
+    const foldedBase = new URL(baseUrl);
+    foldedBase.pathname = foldedBase.pathname.replace(/[^/]+$/, foldedName);
+    const foldedUrl = foldedBase.toString();
     await db.execute(sql.raw(`CREATE DATABASE "${foldedName}" TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'und'`));
     let foldedDb: ReturnType<typeof createDb> | null = null;
     try {
