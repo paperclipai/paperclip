@@ -8,12 +8,14 @@ interface TaskChatComposerDockProps {
   streamlined: boolean;
   concealed?: boolean;
   placeholder?: boolean;
+  docked?: boolean;
+  waiting?: boolean;
 }
 
-export function TaskChatComposerDock({ children, mobile, streamlined, concealed = false, placeholder = false }: TaskChatComposerDockProps) {
+export function TaskChatComposerDock({ children, mobile, streamlined, concealed = false, placeholder = false, docked = true, waiting = false }: TaskChatComposerDockProps) {
   const dockRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    if (placeholder) return;
+    if (placeholder || !docked) return;
     const dock = dockRef.current;
     const thread = dock?.closest<HTMLElement>('[data-testid="task-chat-thread"]');
     if (!dock || !thread) return;
@@ -40,28 +42,35 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
       scroller.scrollBy({ left: deltaX * horizontalUnit, top: deltaY * verticalUnit, behavior: "instant" });
     };
     if (coordinator) dock.addEventListener("wheel", forwardGapWheel, { passive: false });
-    const measure = () => thread.style.setProperty("--task-composer-dock-height", `${dock.getBoundingClientRect().height}px`);
+    const measure = () => {
+      if (thread.dataset.takeoverScrollScrub === "true") return;
+      thread.style.setProperty("--task-composer-dock-height", `${dock.getBoundingClientRect().height}px`);
+    };
     measure();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
     observer?.observe(dock);
     return () => {
       dock.removeEventListener("wheel", forwardGapWheel);
       observer?.disconnect();
-      thread.style.removeProperty("--task-composer-dock-height");
+      queueMicrotask(() => {
+        if (thread.querySelector('[data-testid="task-chat-composer-dock"]:not([aria-hidden])')) return;
+        thread.style.removeProperty("--task-composer-dock-height");
+      });
     };
-  }, [placeholder, mobile]);
+  }, [placeholder, mobile, docked]);
   return <div
     ref={dockRef}
     data-testid={placeholder ? "task-chat-loading-composer" : "task-chat-composer-dock"}
     data-conversation-typography=""
-    inert={concealed || placeholder}
-    aria-hidden={concealed || placeholder || undefined}
+    inert={concealed || placeholder || !docked || waiting}
+    aria-hidden={concealed || placeholder || !docked || undefined}
     className={cn(
       "task-chat-composer-dock flex max-w-(--tc-shell-max-w) shrink-0 flex-col gap-2",
       // Customer content (queued messages, turn status, drafts): masked in
       // session replay. The task chat container itself carries no mask.
       ANALYTICS_MASK_CLASS,
       concealed && "invisible",
+      !docked && "hidden",
       mobile
         ? cn("w-auto px-1 pb-1", streamlined ? "-mx-2" : "mx-2")
         : "mx-auto w-full px-1 pb-1 md:px-4 md:pb-2",

@@ -2,7 +2,7 @@ import type { RunnerApi } from "../api.js";
 
 export const invitationIncident = Object.freeze({
   // #20343 carries #17848 (invitation bearer path redaction in HTTP logs) onto
-  // master after #13742 changed the redactor. Pin the bytes that redact
+  // master after #13742 changed the redactor; #24544 is its last change. Pin the bytes that redact
   // /invites/<token> paths and referrers; any other redactor stays blocked.
   corePr: "https://github.com/paperclipai/paperclip/pull/20343",
   priorProof: "tests/runner-e2e/results/chat-catalog-campaign/operations/agent-feedback-privacy-cause-68e.json",
@@ -11,7 +11,7 @@ export const invitationIncident = Object.freeze({
   affectedRedactorSha256: "f1fde1590128fe2fc95a6752e1daf4fe8e0a1478328a50944945597a6aa21315",
   // Master after #13742, before #20343: still logs invitation bearer paths.
   affectedRedactorSha256s: Object.freeze(["f1fde1590128fe2fc95a6752e1daf4fe8e0a1478328a50944945597a6aa21315", "741003f00a55a164074df3e22fca4d060e1177fbdf71e758bb2697f941703c05"]),
-  fixedRedactorSha256: "87f49fbaaf0e0659d09830532d79509179ade230553a8335d2b16cd4d9bd4762",
+  fixedRedactorSha256: "c2b9ffb5be9dd0ec59af93cab97f6ca364443fe43629f2f1052ad75178641dfb",
 });
 export interface InvitationRuntimeProof {
   apiOrigin: string;

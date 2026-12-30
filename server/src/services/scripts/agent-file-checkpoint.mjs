@@ -36,14 +36,15 @@ async function assertRoot(root) {
 
 /** Metadata is a hash cache, never a dirty-file journal. ctime also detects
  * same-size edits whose mtime was restored. Every checkpoint enumerates paths. */
-export async function captureAgentFiles(root, previous = { entries: [] }, output, enforceLimits = true, excludeTransportRuntime = false) {
+export async function captureAgentFiles(root, previous = { entries: [] }, output, enforceLimits = true, excludeTransportRuntime = false, options = undefined) {
   root = await assertRoot(root);
   const cache = new Map(previous.entries);
   const entries = [];
   const observed = new Map();
   const stats = { hashedBytes: 0, copiedBytes: 0, copiedFiles: 0, scannedEntries: 0 };
+  const lazyOutput = options?.lazyOutput === true;
   let total = 0;
-  if (output) await fs.mkdir(path.join(output, "files"), { recursive: true, mode: 0o700 });
+  if (output && !lazyOutput) await fs.mkdir(path.join(output, "files"), { recursive: true, mode: 0o700 });
   const list = async dir => (await fs.readdir(path.join(root, dir)))
     .filter(name => !(excludeTransportRuntime && dir === "" && name === ".paperclip-runtime")).sort();
   async function walk(dir) {
@@ -123,16 +124,44 @@ export async function captureAgentFiles(root, previous = { entries: [] }, output
   }
   await assertRoot(root);
   const manifest = { version: 1, entries, totalBytes: total };
-  if (output) await fs.writeFile(path.join(output, "checkpoint.json"), JSON.stringify(manifest), { mode: 0o600, flag: "wx" });
-  return { manifest, stats };
+  let inlineManifest = false;
+  if (output) {
+    const serialized = JSON.stringify(manifest);
+    if (lazyOutput && stats.copiedFiles === 0 && typeof options?.maxInlineManifestBytes === "number"
+      && Buffer.byteLength(serialized, "utf8") <= options.maxInlineManifestBytes) {
+      inlineManifest = true;
+    } else {
+      if (lazyOutput && stats.copiedFiles === 0) await fs.mkdir(path.join(output, "files"), { recursive: true, mode: 0o700 });
+      await fs.writeFile(path.join(output, "checkpoint.json"), serialized, { mode: 0o600, flag: "wx" });
+    }
+  }
+  return { manifest, stats, inlineManifest };
 }
 
 if (process.argv[1] === "--checkpoint") {
   try {
     const input = JSON.parse(process.argv[2]);
-    const bytes = await fs.readFile(input.cacheFile);
+    const bytes = typeof input.cacheBase64 === "string"
+      ? Buffer.from(input.cacheBase64, "base64")
+      : await fs.readFile(input.cacheFile);
     if (createHash("sha256").update(bytes).digest("hex") !== input.cacheHash) fail("AGENT_FILES_CHECKPOINT_CACHE_MISMATCH");
-    const result = await captureAgentFiles(input.root, JSON.parse(bytes), input.output, true, true);
-    console.log(JSON.stringify(result.stats));
+    const inlineIfNoCopiedFiles = input.inlineIfNoCopiedFiles === true;
+    const result = await captureAgentFiles(
+      input.root,
+      JSON.parse(bytes.toString("utf8")),
+      input.output,
+      true,
+      true,
+      inlineIfNoCopiedFiles
+        ? { lazyOutput: true, maxInlineManifestBytes: input.maxInlineManifestBytes ?? 65_536 }
+        : undefined,
+    );
+    if (inlineIfNoCopiedFiles) {
+      console.log(JSON.stringify(result.inlineManifest
+        ? { stats: result.stats, inlineManifest: true, manifest: result.manifest }
+        : { stats: result.stats, inlineManifest: false }));
+    } else {
+      console.log(JSON.stringify(result.stats));
+    }
   } catch (e) { console.error(e.code ?? "AGENT_FILES_CHECKPOINT_FAILED"); process.exitCode = 1; }
 }

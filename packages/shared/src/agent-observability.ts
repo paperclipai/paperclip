@@ -109,4 +109,4 @@ export type AgentObservabilityUnavailableReason =
   | "configuration_invalid" | "credentials_unavailable" | "unsupported_harness" | "unsupported_home_mode";
 export type AgentObservabilityErrorCode =
   | "observability_revision_conflict" | "observability_credentials_required" | "observability_header_value_required"
-  | AgentObservabilityUnavailableReason | "timeout" | "network_error" | "receiver_rejected" | "partial_rejection" | "invalid_response";
+  | AgentObservabilityUnavailableReason | "timeout" | "network_error" | "private_endpoint_blocked" | "receiver_rejected" | "partial_rejection" | "invalid_response";

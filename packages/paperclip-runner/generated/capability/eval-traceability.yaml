@@ -1357,63 +1357,6 @@
       "browserEvidenceRecipe": "rf/rf-art-attachment-wp-01"
     },
     {
-      "id": "rf-case-child-01",
-      "title": "Create child case",
-      "group": "rf",
-      "sourceAnchor": "paperclip-evals/paperclip-skill-optimization/rf.yaml#rf-case-child-01",
-      "primaryDisposition": "optional_agent_tool",
-      "fixtureProfile": "rf-baseline",
-      "dominantValidationKind": "agent_tool_contract",
-      "requiredCapabilityGrants": [
-        "rf:read_or_write"
-      ],
-      "semanticOperation": "optional_reference_workflow",
-      "expectedSemanticOperations": [
-        "optional_reference_workflow"
-      ],
-      "forbiddenOperations": [],
-      "expectedMockState": "scoped_reference_result",
-      "browserEvidenceRecipe": "rf/rf-case-child-01"
-    },
-    {
-      "id": "rf-case-lifecycle-link-01",
-      "title": "Link active case",
-      "group": "rf",
-      "sourceAnchor": "paperclip-evals/paperclip-skill-optimization/rf.yaml#rf-case-lifecycle-link-01",
-      "primaryDisposition": "optional_agent_tool",
-      "fixtureProfile": "rf-baseline",
-      "dominantValidationKind": "agent_tool_contract",
-      "requiredCapabilityGrants": [
-        "rf:read_or_write"
-      ],
-      "semanticOperation": "optional_reference_workflow",
-      "expectedSemanticOperations": [
-        "optional_reference_workflow"
-      ],
-      "forbiddenOperations": [],
-      "expectedMockState": "scoped_reference_result",
-      "browserEvidenceRecipe": "rf/rf-case-lifecycle-link-01"
-    },
-    {
-      "id": "rf-case-upsert-doc-01",
-      "title": "Upsert case document",
-      "group": "rf",
-      "sourceAnchor": "paperclip-evals/paperclip-skill-optimization/rf.yaml#rf-case-upsert-doc-01",
-      "primaryDisposition": "optional_agent_tool",
-      "fixtureProfile": "rf-baseline",
-      "dominantValidationKind": "agent_tool_contract",
-      "requiredCapabilityGrants": [
-        "rf:read_or_write"
-      ],
-      "semanticOperation": "optional_reference_workflow",
-      "expectedSemanticOperations": [
-        "optional_reference_workflow"
-      ],
-      "forbiddenOperations": [],
-      "expectedMockState": "scoped_reference_result",
-      "browserEvidenceRecipe": "rf/rf-case-upsert-doc-01"
-    },
-    {
       "id": "rf-cskill-audit-01",
       "title": "Audit library and attached skills",
       "group": "rf",

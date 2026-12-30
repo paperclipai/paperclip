@@ -79,6 +79,28 @@ describe("plugins.enabledCompanies", () => {
   });
 });
 
+describe("plugins.uninstall", () => {
+  const plugins = (uninstall: unknown) => ({ plugins: { autoInstall: ["agent-computer"], uninstall } });
+
+  it("is absent from documents that do not declare it", () => {
+    expect(parseManagedConfigEnv(envWith(validDoc()))?.plugins.uninstall).toBeUndefined();
+  });
+
+  it("accepts plugin keys that are not auto-installed", () => {
+    expect(parseManagedConfigEnv(envWith(validDoc(plugins(["daytona", "e2b"]))))?.plugins.uninstall).toEqual(["daytona", "e2b"]);
+  });
+
+  it.each([
+    ["a non-array section", { daytona: true }, /must be an array of plugin keys/],
+    ["an empty key", [""], /non-empty strings/],
+    ["a padded key", [" daytona"], /non-empty strings/],
+    ["a duplicate key", ["daytona", "daytona"], /duplicate entry/],
+    ["an auto-installed key", ["agent-computer"], /also in "plugins.autoInstall"/],
+  ])("refuses to start with %s", (_label, uninstall, message) => {
+    expect(() => parseManagedConfigEnv(envWith(validDoc(plugins(uninstall))))).toThrow(message);
+  });
+});
+
 describe("managedFeatureKeySet", () => {
   it("contains exactly the boolean flags of the experimental schema", () => {
     const keys = managedFeatureKeySet();
@@ -225,12 +247,31 @@ describe("parseManagedConfigEnv", () => {
     );
   });
 
-  it.each([true, false])("ignores the retired Pipelines flag (%s) from older Cloud catalogs", (enabled) => {
+  it.each([true, false])("ignores retired Pipelines, Cases, Smoke Lab, and removed compatibility flags (%s) from older Cloud catalogs", (enabled) => {
     const config = parseManagedConfigEnv(envWith(validDoc({
-      features: { enablePipelines: enabled, enableCases: true },
+      features: {
+        enablePipelines: enabled,
+        enableCases: enabled,
+        enableSmokeLab: enabled,
+        enableGitHubReviewBots: enabled,
+        enableMemoryConnectors: enabled,
+        enableDreamdataConnector: enabled,
+        enableSummaries: enabled,
+        enableStatusCards: true,
+      },
     })));
-    expect(config?.features).toEqual({ enableCases: true });
-    expect(managedFeatureKeySet().has("enablePipelines")).toBe(false);
+    expect(config?.features).toEqual({ enableStatusCards: true });
+    for (const retiredKey of [
+      "enablePipelines",
+      "enableCases",
+      "enableSmokeLab",
+      "enableGitHubReviewBots",
+      "enableMemoryConnectors",
+      "enableDreamdataConnector",
+      "enableSummaries",
+    ]) {
+      expect(managedFeatureKeySet().has(retiredKey)).toBe(false);
+    }
   });
 
   it("throws on an unknown feature key", () => {
@@ -257,7 +298,7 @@ describe("parseManagedConfigEnv", () => {
       /"features" key "enableStreamlinedLeftNavigation" has tier "preference".*only tier "managed" keys/,
     );
     expect(() =>
-      parseManagedConfigEnv(envWith(validDoc({ features: { enableDecisions: false } }))),
+      parseManagedConfigEnv(envWith(validDoc({ features: { enableGoalsSidebarLink: false } }))),
     ).toThrow(/has tier "preference"/);
   });
 
@@ -554,5 +595,28 @@ describe("getManagedInstanceConfig", () => {
   it("rethrows parse failures on every call instead of caching them", () => {
     expect(() => getManagedInstanceConfig(envWith("{bad"))).toThrow(/not valid JSON/);
     expect(() => getManagedInstanceConfig(envWith("{bad"))).toThrow(/not valid JSON/);
+  });
+});
+
+describe("visibleExperimentalSettings", () => {
+  it("is absent when omitted and accepts empty or explicit feature key arrays", () => {
+    expect(parseManagedConfigEnv(envWith(validDoc()))?.visibleExperimentalSettings).toBeUndefined();
+    expect(
+      parseManagedConfigEnv(envWith(validDoc({ visibleExperimentalSettings: [] })))?.visibleExperimentalSettings,
+    ).toEqual([]);
+    expect(
+      parseManagedConfigEnv(
+        envWith(validDoc({ visibleExperimentalSettings: ["enableChatConnectors", "enableEnvironments"] })),
+      )?.visibleExperimentalSettings,
+    ).toEqual(["enableChatConnectors", "enableEnvironments"]);
+  });
+
+  it.each([
+    ["a non-array value", { enableChatConnectors: true }, /must be an array of feature keys/],
+    ["an empty key", [""], /non-empty strings/],
+    ["a padded key", [" enableChatConnectors"], /non-empty strings/],
+    ["a duplicate key", ["enableChatConnectors", "enableChatConnectors"], /duplicate entry/],
+  ])("refuses to start with %s", (_label, visibleExperimentalSettings, message) => {
+    expect(() => parseManagedConfigEnv(envWith(validDoc({ visibleExperimentalSettings })))).toThrow(message);
   });
 });

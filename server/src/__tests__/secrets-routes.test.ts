@@ -19,6 +19,7 @@ const mockSecretService = vi.hoisted(() => ({
   checkProviderConfigHealth: vi.fn(),
   getById: vi.fn(),
   list: vi.fn(),
+  listCatalog: vi.fn(),
   getByKey: vi.fn(),
   create: vi.fn(),
   rotate: vi.fn(),
@@ -1097,7 +1098,8 @@ describe("secret routes", () => {
       status: "deleted",
     };
     mockSecretService.getById.mockResolvedValue(secret);
-    mockSecretService.remove.mockResolvedValue(secret);
+    const removedRuntimeBindings = [{ configPath: "env.OPENAI_API_KEY", targetType: "agent", targetId: "agent-1" }];
+    mockSecretService.remove.mockResolvedValue({ ...secret, removedRuntimeBindings });
 
     const res = await request(createApp()).delete(
       "/api/secrets/33333333-3333-4333-8333-333333333333",
@@ -1107,7 +1109,11 @@ describe("secret routes", () => {
     expect(res.body).toEqual({ ok: true });
     expect(mockSecretService.remove).toHaveBeenCalledWith(
       "33333333-3333-4333-8333-333333333333",
-      { beforeDelete: expect.any(Function) },
+      {
+        authorizeRuntimeRemoval: expect.any(Function),
+        beforeDelete: expect.any(Function),
+        protectConnectionSignIn: true,
+      },
     );
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
@@ -1115,9 +1121,39 @@ describe("secret routes", () => {
         action: "secret.deleted",
         companyId: "company-1",
         entityId: secret.id,
+        details: { name: secret.name, removedRuntimeBindings },
       }),
     );
   });
+
+  it.each(["project", "environment", "agent"] as const)(
+    "denies deletion when the caller cannot edit the bound %s",
+    async (targetType) => {
+      const secretId = "33333333-3333-4333-8333-333333333333";
+      const targetId = "44444444-4444-4444-8444-444444444444";
+      mockSecretService.getById.mockResolvedValue({ id: secretId, companyId: "company-1", scope: "company" });
+      mockAccessService.decide.mockResolvedValue({ allowed: false });
+      mockSecretService.remove.mockImplementation(async (_id, options) => {
+        await options.authorizeRuntimeRemoval?.({}, [{ targetType, targetId, configPath: "env.TEST_CREDENTIAL" }]);
+        return { id: secretId, companyId: "company-1", removedRuntimeBindings: [] };
+      });
+
+      const res = await request(createApp()).delete(`/api/secrets/${secretId}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error).toContain("permission");
+      expect(mockLogActivity).not.toHaveBeenCalled();
+      if (targetType === "project") {
+        expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+          action: "project:read", resource: { type: "project", companyId: "company-1", projectId: targetId },
+        }));
+      } else if (targetType === "agent") {
+        expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+          action: "agent_config:update", resource: { type: "agent", companyId: "company-1", agentId: targetId },
+        }));
+      }
+    },
+  );
 
   describe("GET /companies/:companyId/secrets/catalog", () => {
     const fullSecrets = [
@@ -1144,11 +1180,13 @@ describe("secret routes", () => {
     ];
 
     it("returns id/name/key/status only for board callers", async () => {
-      mockSecretService.list.mockResolvedValue(fullSecrets);
+      mockSecretService.listCatalog.mockResolvedValue(fullSecrets);
 
       const res = await request(createApp()).get("/api/companies/company-1/secrets/catalog");
 
       expect(res.status).toBe(200);
+      expect(mockSecretService.listCatalog).toHaveBeenCalledWith("company-1");
+      expect(mockSecretService.list).not.toHaveBeenCalled();
       expect(res.body).toEqual([
         { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", name: "MY_API_KEY", key: "my_api_key", status: "active" },
         { id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", name: "DB_PASSWORD", key: "db_password", status: "active" },
@@ -1158,7 +1196,7 @@ describe("secret routes", () => {
     });
 
     it("returns id/name/key/status only for agent callers in the same company", async () => {
-      mockSecretService.list.mockResolvedValue(fullSecrets);
+      mockSecretService.listCatalog.mockResolvedValue(fullSecrets);
 
       const agentApp = createApp({
         type: "agent",
@@ -1168,6 +1206,8 @@ describe("secret routes", () => {
       const res = await request(agentApp).get("/api/companies/company-1/secrets/catalog");
 
       expect(res.status).toBe(200);
+      expect(mockSecretService.listCatalog).toHaveBeenCalledWith("company-1");
+      expect(mockSecretService.list).not.toHaveBeenCalled();
       expect(res.body).toHaveLength(2);
       expect(res.body[0]).toMatchObject({ id: expect.any(String), name: "MY_API_KEY", key: "my_api_key", status: "active" });
     });
@@ -1190,6 +1230,7 @@ describe("secret routes", () => {
         })).get("/api/companies/company-1/secrets/catalog");
 
         expect(res.status).toBe(403);
+        expect(mockSecretService.listCatalog).not.toHaveBeenCalled();
         expect(mockSecretService.list).not.toHaveBeenCalled();
         expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
           action: "secrets:read",

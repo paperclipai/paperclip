@@ -255,7 +255,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         and(
           eq(issueRecoveryActions.companyId, companyId),
           eq(issueRecoveryActions.sourceIssueId, sourceIssueId),
-          inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]),
+          sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         ),
       )
       .orderBy(desc(issueRecoveryActions.updatedAt))
@@ -276,7 +276,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         and(
           eq(issueRecoveryActions.companyId, companyId),
           inArray(issueRecoveryActions.sourceIssueId, [...new Set(sourceIssueIds)]),
-          inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]),
+          sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         ),
       )
       .orderBy(desc(issueRecoveryActions.updatedAt));

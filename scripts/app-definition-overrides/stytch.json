@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "slug": "stytch",
+  "name": "Stytch",
+  "description": "Search and manage Stytch B2B SaaS organizations and members via Stytch's B2B REST API.",
+  "categories": [
+    "developer",
+    "data"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/stytch.svg"
+  },
+  "urlPatterns": [
+    "https://api.stytch.com/*",
+    "https://test.stytch.com/*"
+  ],
+  "docsUrl": "https://stytch.com/docs/b2b/api/overview",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "stytch_search_organizations",
+      "stytch_get_organization",
+      "stytch_search_members",
+      "stytch_get_member"
+    ],
+    "write": [
+      "stytch_create_organization",
+      "stytch_create_member"
+    ]
+  },
+  "agentInstructions": {
+    "id": "stytch-default-v1",
+    "version": 1,
+    "text": "When working with Stytch: start with read calls to inspect B2B organizations and members before making changes, keeping page limits small; treat stytch_create_organization and stytch_create_member as stateful writes that provision real B2B auth records, and verify whether the connected project is test or live before writing. Send only the specific organization IDs, member IDs, names, slugs, and email addresses needed for the task—never passwords, MFA secrets, or unrelated credentials. If a call fails, is rate-limited, or a write times out with an unknown outcome, report the error cleanly and search organizations or members before retrying so duplicates are not created."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "Stytch Project ID & Secret",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect a Stytch B2B Test or Live project using your Project ID and Secret from the Stytch Dashboard.",
+      "defaults": {
+        "serverUrl": "https://api.stytch.com"
+      },
+      "tenantFields": [
+        {
+          "key": "projectId",
+          "label": "Project ID",
+          "type": "text",
+          "required": true,
+          "placeholder": "project-test-...",
+          "helperMd": "Find your Project ID (project-test-... or project-live-...) in Stytch Dashboard -> API Keys. Test projects automatically route to test.stytch.com.",
+          "validation": {
+            "pattern": "^project-(?:test|live)-[0-9a-f-]{8,64}$",
+            "maxLength": 100
+          }
+        }
+      ],
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "Project Secret",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "secret-test-...",
+          "helperMd": "Copy your Stytch Project Secret from Stytch Dashboard -> API Keys."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Inspect and provision Stytch B2B organizations and members using your Stytch Project ID and vaulted Secret.",
+      "riskTier": "S3",
+      "consoleLinks": {
+        "docs": "https://stytch.com/docs/b2b/api/overview",
+        "keys": "https://stytch.com/dashboard/api-keys"
+      }
+    }
+  ]
+}

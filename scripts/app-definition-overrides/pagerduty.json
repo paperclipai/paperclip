@@ -1,0 +1,130 @@
+{
+  "schemaVersion": 1,
+  "slug": "pagerduty",
+  "name": "PagerDuty",
+  "description": "Inspect incidents, on-call schedules, services, teams, escalation policies, and change events, and manage PagerDuty operations from your Paperclip agents.",
+  "categories": [
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/pagerduty.svg"
+  },
+  "urlPatterns": [
+    "https://*.pagerduty.com/*",
+    "https://mcp.pagerduty.com/*",
+    "https://mcp.eu.pagerduty.com/*"
+  ],
+  "docsUrl": "https://support.pagerduty.com/main/docs/pagerduty-mcp-server",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "browse_activity",
+      "browse_alert_grouping",
+      "browse_change_events",
+      "browse_escalation_policies",
+      "browse_event_orchestrations",
+      "browse_incidents",
+      "browse_schedules",
+      "browse_services",
+      "browse_status_pages",
+      "browse_teams",
+      "browse_users"
+    ],
+    "write": [
+      "manage_alert_grouping",
+      "manage_event_orchestrations",
+      "manage_incidents",
+      "manage_schedules",
+      "manage_services",
+      "manage_status_pages",
+      "manage_teams"
+    ],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "pagerduty-default-v1",
+    "version": 1,
+    "text": "When working with PagerDuty:\n- Inspect active incidents, services, teams, and on-call schedules before taking any operational action.\n- Never trigger, acknowledge, resolve, or reassign live incidents or modify escalation policies unless explicitly requested by the user.\n- Verify service and team IDs from read queries before submitting write changes."
+  },
+  "methods": [
+    {
+      "key": "mcp-api-key-us",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Use a restricted customer-owned key when browser sign-in is not suitable.",
+      "defaults": {
+        "serverUrl": "https://mcp.pagerduty.com/mcp"
+      },
+      "guidanceMd": "Use a customer-created PagerDuty key. A PagerDuty API token; choose the regional endpoint that hosts the account.",
+      "riskTier": "S4",
+      "label": "US service region",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "PagerDuty API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your PagerDuty API token",
+          "secret": true,
+          "helperMd": "Incident and on-call changes require a full-access API key and role access. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Token token="
+      },
+      "consoleLinks": {
+        "keys": "https://support.pagerduty.com/main/docs/pagerduty-mcp-server",
+        "docs": "https://support.pagerduty.com/main/docs/pagerduty-mcp-server"
+      },
+      "warnings": [
+        "A PagerDuty API token; choose the regional endpoint that hosts the account."
+      ]
+    },
+    {
+      "key": "mcp-api-key-eu",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Use a restricted customer-owned key when browser sign-in is not suitable.",
+      "defaults": {
+        "serverUrl": "https://mcp.eu.pagerduty.com/mcp"
+      },
+      "guidanceMd": "Use a customer-created PagerDuty key. A PagerDuty API token; choose the regional endpoint that hosts the account.",
+      "riskTier": "S4",
+      "label": "EU service region",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "PagerDuty API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your PagerDuty API token",
+          "secret": true,
+          "helperMd": "Incident and on-call changes require a full-access API key and role access. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Token token="
+      },
+      "consoleLinks": {
+        "keys": "https://support.pagerduty.com/main/docs/pagerduty-mcp-server",
+        "docs": "https://support.pagerduty.com/main/docs/pagerduty-mcp-server"
+      },
+      "warnings": [
+        "A PagerDuty API token; choose the regional endpoint that hosts the account."
+      ]
+    }
+  ]
+}

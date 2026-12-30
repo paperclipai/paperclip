@@ -1,0 +1,118 @@
+{
+  "schemaVersion": 1,
+  "slug": "apollo",
+  "name": "Apollo",
+  "description": "Search and enrich B2B contacts and companies, manage accounts and lists, and inspect sequences through Apollo's official MCP server.",
+  "categories": [
+    "data",
+    "communication"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/apollo.svg"
+  },
+  "urlPatterns": [
+    "https://mcp.apollo.io/*",
+    "https://app.apollo.io/*",
+    "https://api.apollo.io/*"
+  ],
+  "docsUrl": "https://docs.apollo.io/",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "apollo-default-v1",
+    "version": 1,
+    "text": "When using Apollo, be mindful of workspace enrichment credits: prefer narrow filters and small page sizes before bulk enrichment. Confirm existing contacts/accounts before creating duplicates, and never send outbound sequence emails unless the user explicitly asks."
+  },
+  "methods": [
+    {
+      "key": "mcp-api-key",
+      "label": "Use an Apollo API key",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect headlessly with an Apollo master API key from Settings → Integrations → API.",
+      "defaults": {
+        "serverUrl": "https://mcp.apollo.io/mcp"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Apollo API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Apollo API key",
+          "secret": true,
+          "helperMd": "Create a scoped Apollo API key in Settings -> Integrations -> API Keys."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "x-api-key",
+        "prefix": ""
+      },
+      "guidanceMd": "Create an API key in Apollo Settings → Integrations → API and paste it here.",
+      "consoleLinks": {
+        "keys": "https://app.apollo.io/#/settings/integrations/api",
+        "docs": "https://docs.apollo.io/"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Access Apollo MCP tools with your workspace API key."
+      }
+    },
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Apollo",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in for Apollo's official hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.apollo.io/mcp",
+        "scopesHint": [
+          "read_user_profile",
+          "app_scopes",
+          "mcp_scope"
+        ]
+      },
+      "guidanceMd": "Sign in to Apollo and approve access. All discovered tools start Allowed and can be narrowed anytime on Permissions.",
+      "warnings": [
+        "An Apollo account (Free or paid). Enrichment actions consume workspace credits based on your Apollo plan."
+      ],
+      "consoleLinks": {
+        "docs": "https://docs.apollo.io/"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Search, enrich, and manage contacts, accounts, lists, and campaigns in Apollo."
+      }
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-12",
+    "sourceUrl": "https://docs.apollo.io/",
+    "read": [
+      "apollo_mixed_companies_search",
+      "apollo_mixed_people_api_search",
+      "apollo_organizations_enrich",
+      "apollo_users_api_profile"
+    ],
+    "write": [
+      "apollo_contacts_create",
+      "apollo_accounts_create"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  }
+}

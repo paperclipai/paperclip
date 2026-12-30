@@ -20,6 +20,7 @@ export interface AdapterCapabilities {
   supportsLocalAgentJwt: boolean;
   requiresMaterializedRuntimeSkills: boolean;
   supportsAcp: boolean;
+  needsNoManagedSandbox?: boolean;
   /** Present only when the adapter declares an interactive login capability. */
   login?: AdapterLoginProjection;
 }
@@ -38,6 +39,8 @@ export interface AdapterInfo {
   candidateHarnesses?: Array<{ agent: "antigravity"; model: string }>;
   supportedRunners?: import("@paperclipai/shared").AgentRunner[];
   supportedAdapters?: string[];
+  /** The only harnesses the requested plugin environment keeps warm; others run one turn at a time, whatever lifecycle is saved. */
+  warmAdapters?: string[];
   defaultRunner?: import("@paperclipai/shared").AgentRunner;
   type: string;
   label: string;

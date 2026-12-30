@@ -90,9 +90,6 @@ export function createReceiptReactions(db: Db, options: ReceiptReactionsOptions)
     runtimeContext?: LifecycleRuntimeFence;
     thread: Thread;
   }): Promise<void> {
-    // GitHub acknowledges through one editable response comment. Continue to
-    // drain legacy eyes removals, but never create new eyes for these requests.
-    if (input.endpoint.provider === "github") return;
     const record = await endpointRecord(input.endpoint.id);
     if (!record) return;
     // A live SDK object remains bound to the credentials that authenticated
@@ -120,7 +117,6 @@ export function createReceiptReactions(db: Db, options: ReceiptReactionsOptions)
     messageId: string;
     runtimeContext: LifecycleRuntimeFence;
   }): Promise<string | null> {
-    if (input.endpoint.provider === "github") return null;
     await notifyChatActionWork(tx, "receipt_reaction");
     const [inserted] = await tx
         .insert(chatActions)
@@ -544,7 +540,8 @@ export function createReceiptReactions(db: Db, options: ReceiptReactionsOptions)
       }
       const disposition = classifyChatPublicationError(error, attempt);
       const retryable =
-        disposition.kind === "retry" ||
+        (disposition.kind === "retry" &&
+          (disposition.providerRateLimit === true || attempt < 5)) ||
         (disposition.kind === "delivery_unknown" && attempt < 3);
       const retryAfterMs =
         disposition.kind === "retry"

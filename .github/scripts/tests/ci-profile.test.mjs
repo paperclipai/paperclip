@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildTrace, normalizeChecks, pendingChecks, traceUrl } from "../../../scripts/ci-profile/trace.mjs";
-import { sendEvents, settledChecks } from "../../../scripts/ci-profile/export.mjs";
+import { createEtagPaginatedClient, fetchAttemptJobs, ghWithRetry, resolveHoneycombConfig, runJobsPageSize, sendEvents, settledChecks } from "../../../scripts/ci-profile/export.mjs";
+import { buildProfileStepSummary } from "../../../scripts/ci-profile/initialize.mjs";
 import { associatedOwnerPr, associatedProfilePr, ciOwners, exportMode, sampleRate, trustedOwnerIds } from "../../../scripts/ci-profile/authorize.mjs";
 
 const at = (seconds) => new Date(1_800_000_000_000 + seconds * 1000).toISOString();
@@ -336,6 +337,50 @@ test("profiling uses only infrastructure CODEOWNERS resolved at trusted master",
   ]);
 });
 
+test("CODEOWNERS resolve in two queries and fall back to REST without weakening checks", () => {
+  const sha = "a".repeat(40);
+  const people = { owner: 123, second: 456 };
+  const answer = (overrides = {}) => {
+    const calls = [];
+    const query = (text, variables) => {
+      calls.push(variables);
+      if (variables.expression) {
+        return { repository: overrides.source ?? {
+          databaseId: 1170821064, object: { text: ".github/** @owner @second\n", isTruncated: false },
+        } };
+      }
+      return Object.fromEntries(Object.entries(variables).map(([key, login]) => [key,
+        overrides.user ? overrides.user(login) : { __typename: "User", databaseId: people[login], login }]));
+    };
+    return { calls, query };
+  };
+  const restCalls = [];
+  const rest = (endpoint) => {
+    restCalls.push(endpoint);
+    if (endpoint.includes("CODEOWNERS")) return { encoding: "base64", content: Buffer.from(".github/** @owner\n").toString("base64") };
+    return { id: 789, type: "User" };
+  };
+  const primary = answer();
+  assert.deepEqual(trustedOwnerIds(rest, sha, primary.query), [123, 456]);
+  assert.deepEqual(primary.calls, [{ expression: `${sha}:.github/CODEOWNERS` }, { u0: "owner", u1: "second" }]);
+  assert.deepEqual(restCalls, []);
+
+  const rejected = [
+    { source: { databaseId: 999, object: { text: ".github/** @owner\n", isTruncated: false } } },
+    { source: { databaseId: 1170821064, object: null } },
+    { source: { databaseId: 1170821064, object: { text: ".github/** @owner\n", isTruncated: true } } },
+    { source: { databaseId: 1170821064, object: { text: ".github/** @org/team\n", isTruncated: false } } },
+    { user: () => null },
+    { user: (login) => ({ __typename: "Bot", databaseId: 1, login }) },
+    { user: () => ({ __typename: "User", databaseId: 1, login: "someone-else" }) },
+    { user: (login) => ({ __typename: "User", databaseId: 0, login }) },
+  ];
+  for (const overrides of rejected) {
+    assert.deepEqual(trustedOwnerIds(rest, sha, answer(overrides).query), [789], JSON.stringify(overrides));
+    assert.throws(() => trustedOwnerIds(() => { throw new Error("REST quota exhausted"); }, sha, answer(overrides).query));
+  }
+});
+
 test("export paces batches and retries only rejected transient events", async () => {
   const events = Array.from({ length: 501 }, () => ({ data: {} }));
   const sizes = [];
@@ -360,6 +405,23 @@ test("export paces batches and retries only rejected transient events", async ()
   assert.deepEqual(retried, [[1, 2], [2]]);
   assert.equal(pauses.at(-1), 1000);
   await assert.rejects(sendEvents([events[0]], "test-only", "paperclip-ci", async () => ({ ok: true, json: async () => [{ status: 400 }] })), /status 400/);
+  await assert.rejects(sendEvents([events[0]], "test-only", ""), /HONEYCOMB_CI_DATASET is not configured/);
+  assert.throws(() => resolveHoneycombConfig({}, { dryRun: false }), /HONEYCOMB_CI_DATASET is not configured/);
+  assert.deepEqual(resolveHoneycombConfig({}, { dryRun: true }), { dataset: "", team: "", environment: "" });
+  assert.deepEqual(
+    resolveHoneycombConfig({ HONEYCOMB_CI_DATASET: "ds", HONEYCOMB_TEAM: "org", HONEYCOMB_ENVIRONMENT: "prod" }),
+    { dataset: "ds", team: "org", environment: "prod" },
+  );
+  const envSummary = buildProfileStepSummary({
+    GITHUB_REPOSITORY: "example/repo", GITHUB_RUN_ID: "42", GITHUB_RUN_ATTEMPT: "1",
+    HONEYCOMB_TEAM: "org", HONEYCOMB_ENVIRONMENT: "staging", HONEYCOMB_CI_DATASET: "ci-ds",
+  }, 1_800_000_000);
+  assert.match(envSummary, /https:\/\/ui\.honeycomb\.io\/org\/environments\/staging\/datasets\/ci-ds\/trace\?/);
+  const fallbackSummary = buildProfileStepSummary({
+    GITHUB_REPOSITORY: "example/repo", GITHUB_RUN_ID: "42", GITHUB_RUN_ATTEMPT: "1",
+  }, 1_800_000_000);
+  assert.doesNotMatch(fallbackSummary, /ui\.honeycomb\.io/);
+  assert.match(fallbackSummary, /Trace ID: `[a-f0-9]{32}`/);
 });
 
 function secretReference(text, includeQuoted = false) {
@@ -497,4 +559,216 @@ test("artifact parsing never extracts paths or executes files and rejects oversi
     execFileSync("python3", ["-c", "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],'w'); z.writestr('large.ndjson', 'x'*33000); z.close()", archive]);
     assert.notEqual(spawnSync("python3", [reader, archive]).status, 0);
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("createEtagPaginatedClient reuses cached bodies on 304 and backs off on rate limits", async () => {
+  const seen = [];
+  const waits = [];
+  let clock = 1_000_000;
+  let calls = 0;
+  const fetchImpl = async (url, init) => {
+    seen.push({ url, ifNoneMatch: init.headers["If-None-Match"] });
+    calls += 1;
+    if (calls === 1) {
+      return new Response(JSON.stringify({ check_runs: [{ id: 1 }] }), {
+        status: 200,
+        headers: { etag: 'W/"etag-1"' },
+      });
+    }
+    if (calls === 2) {
+      return new Response(null, { status: 304 });
+    }
+    if (calls === 3) {
+      return new Response("", {
+        status: 429,
+        headers: { "retry-after": "5" },
+      });
+    }
+    return new Response(JSON.stringify({ check_runs: [{ id: 2 }] }), {
+      status: 200,
+      headers: { etag: 'W/"etag-2"' },
+    });
+  };
+  const fetchPages = createEtagPaginatedClient({
+    token: "test-token",
+    fetchImpl,
+    pause: async (ms) => { waits.push(ms); clock += ms; },
+    now: () => clock,
+  });
+  assert.deepEqual(await fetchPages("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"), [{ id: 1 }]);
+  assert.deepEqual(await fetchPages("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"), [{ id: 1 }]);
+  assert.deepEqual(await fetchPages("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"), [{ id: 2 }]);
+  assert.equal(seen[1].ifNoneMatch, 'W/"etag-1"');
+  assert.equal(seen[2].ifNoneMatch, 'W/"etag-1"');
+  assert.deepEqual(waits, [5000]);
+});
+
+test("createEtagPaginatedClient uses minute-based backoff for headerless 429 and honors caller deadline", async () => {
+  const waits = [];
+  let clock = 1_000_000;
+  let calls = 0;
+  const fetchPages = createEtagPaginatedClient({
+    token: "test-token",
+    fetchImpl: async () => {
+      calls += 1;
+      if (calls === 1) return new Response("", { status: 429 });
+      return new Response(JSON.stringify({ check_runs: [{ id: 9 }] }), { status: 200 });
+    },
+    pause: async (ms) => { waits.push(ms); clock += ms; },
+    now: () => clock,
+    deadlineAt: () => 1_000_000 + 200_000,
+  });
+  assert.deepEqual(await fetchPages("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"), [{ id: 9 }]);
+  assert.deepEqual(waits, [60_000]);
+
+  const boundedWaits = [];
+  let boundedClock = 1_000_000;
+  const bounded = createEtagPaginatedClient({
+    token: "test-token",
+    fetchImpl: async () => new Response("", { status: 429 }),
+    pause: async (ms) => { boundedWaits.push(ms); boundedClock += ms; },
+    now: () => boundedClock,
+    deadlineAt: () => 1_000_000 + 30_000,
+  });
+  await assert.rejects(
+    bounded("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"),
+    /HTTP 429/,
+  );
+  assert.deepEqual(boundedWaits, []);
+
+  const crossOrigin = createEtagPaginatedClient({
+    token: "test-token",
+    fetchImpl: async () => new Response(JSON.stringify({ check_runs: [{ id: 1 }] }), {
+      status: 200,
+      headers: { link: '<https://evil.example/repos/paperclipai/paperclip/commits/abc/check-runs?page=2>; rel="next"' },
+    }),
+  });
+  await assert.rejects(
+    crossOrigin("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"),
+    /Refusing unexpected pagination URL/,
+  );
+});
+
+test("createEtagPaginatedClient follows canonical /repositories/1170821064/ Link pagination and rejects foreign repositories", async () => {
+  const requestedUrls = [];
+  const paginated = createEtagPaginatedClient({
+    token: "test-token",
+    fetchImpl: async (url) => {
+      requestedUrls.push(url);
+      if (requestedUrls.length === 1) {
+        return new Response(JSON.stringify({ check_runs: [{ id: 1 }] }), {
+          status: 200,
+          headers: {
+            link: '<https://api.github.com/repositories/1170821064/commits/abc/check-runs?per_page=100&page=2>; rel="next", <https://api.github.com/repositories/1170821064/commits/abc/check-runs?per_page=100&page=3>; rel="last"',
+          },
+        });
+      }
+      if (requestedUrls.length === 2) {
+        return new Response(JSON.stringify({ check_runs: [{ id: 2 }] }), {
+          status: 200,
+          headers: {
+            link: '<https://api.github.com/repositories/1170821064/commits/abc/check-runs?per_page=100&page=1>; rel="prev", <https://api.github.com/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100&page=3>; rel="next"',
+          },
+        });
+      }
+      return new Response(JSON.stringify({ check_runs: [{ id: 3 }] }), { status: 200 });
+    },
+  });
+  assert.deepEqual(
+    await paginated("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"),
+    [{ id: 1 }, { id: 2 }, { id: 3 }],
+  );
+  assert.deepEqual(requestedUrls, [
+    "https://api.github.com/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100",
+    "https://api.github.com/repositories/1170821064/commits/abc/check-runs?per_page=100&page=2",
+    "https://api.github.com/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100&page=3",
+  ]);
+
+  for (const untrustedNext of [
+    "https://api.github.com/repositories/999/commits/abc/check-runs?per_page=100&page=2",
+    "https://api.github.com/repositories/11708210649/commits/abc/check-runs?per_page=100&page=2",
+    "https://api.github.com/repositories/1170821064/../999/commits/abc/check-runs?per_page=100&page=2",
+    "https://api.github.com/repos/paperclipai/other-repo/commits/abc/check-runs?per_page=100&page=2",
+  ]) {
+    const client = createEtagPaginatedClient({
+      token: "test-token",
+      fetchImpl: async () => new Response(JSON.stringify({ check_runs: [{ id: 1 }] }), {
+        status: 200,
+        headers: { link: `<${untrustedNext}>; rel="next"` },
+      }),
+    });
+    await assert.rejects(
+      client("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"),
+      /Refusing unexpected pagination URL/,
+      untrustedNext,
+    );
+  }
+
+  const looping = createEtagPaginatedClient({
+    token: "test-token",
+    maxPages: 3,
+    fetchImpl: async () => new Response(JSON.stringify({ check_runs: [{ id: 1 }] }), {
+      status: 200,
+      headers: {
+        link: '<https://api.github.com/repositories/1170821064/commits/abc/check-runs?per_page=100&page=2>; rel="next"',
+      },
+    }),
+  });
+  await assert.rejects(
+    looping("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"),
+    /Refusing excessive pagination/,
+  );
+});
+
+test("ghWithRetry retries transient 5xx gh api failures and fetchAttemptJobs paginates in 30-job pages", () => {
+  assert.equal(runJobsPageSize, 30);
+  const allJobs = Array.from({ length: 85 }, (_, index) => ({ id: index + 1 }));
+  const seenEndpoints = [];
+  const fetched = fetchAttemptJobs(52422321427, 2, (endpoint) => {
+    seenEndpoints.push(endpoint);
+    assert.doesNotMatch(endpoint, /per_page=(?:50|100)\b/);
+    const page = Number(new URL(`https://api.github.com${endpoint}`).searchParams.get("page"));
+    return { jobs: allJobs.slice((page - 1) * 30, page * 30) };
+  });
+  assert.equal(fetched.length, 85);
+  assert.deepEqual(seenEndpoints, [
+    "/repos/paperclipai/paperclip/actions/runs/52422321427/attempts/2/jobs?per_page=30&page=1",
+    "/repos/paperclipai/paperclip/actions/runs/52422321427/attempts/2/jobs?per_page=30&page=2",
+    "/repos/paperclipai/paperclip/actions/runs/52422321427/attempts/2/jobs?per_page=30&page=3",
+  ]);
+
+  const sleeps = [];
+  let attempts = 0;
+  const recovered = ghWithRetry(["/repos/paperclipai/paperclip/actions/runs/1/attempts/1/jobs?per_page=30&page=1"], {
+    run: () => {
+      attempts += 1;
+      if (attempts < 3) {
+        throw Object.assign(new Error("Command failed: gh api"), {
+          status: 1,
+          stderr: Buffer.from("gh: Server Error (HTTP 502)\n"),
+        });
+      }
+      return Buffer.from('{"jobs":[]}');
+    },
+    sleep: (ms) => sleeps.push(ms),
+    baseDelayMs: 50,
+  });
+  assert.equal(recovered.toString(), '{"jobs":[]}');
+  assert.equal(attempts, 3);
+  assert.deepEqual(sleeps, [50, 100]);
+
+  for (const permanent of [
+    Object.assign(new Error("Command failed: gh api"), { status: 1, stderr: Buffer.from("gh: Not Found (HTTP 404)\n") }),
+    Object.assign(new Error("timed out"), { code: "ETIMEDOUT", signal: "SIGTERM", killed: true, stderr: "" }),
+  ]) {
+    let count = 0;
+    assert.throws(() => ghWithRetry(["/repos/paperclipai/paperclip/actions/runs/999"], {
+      run: () => { count += 1; throw permanent; },
+      sleep: () => { throw new Error("must not sleep on permanent or killed error"); },
+    }));
+    assert.equal(count, 1);
+  }
+
+  const exportSource = readFileSync(new URL("../../../scripts/ci-profile/export.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(exportSource, /\/jobs\?per_page=(?:50|100)\b/);
 });

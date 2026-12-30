@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { Profiler, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, MessageSquarePlus } from "lucide-react";
 import type {
@@ -578,7 +579,7 @@ export function DocumentAnnotationLayer({
                 key={`tail-${rect.threadId}-${index}`}
                 aria-hidden="true"
                 data-thread-id={rect.threadId}
-                className="paperclip-doc-annotation-tail pointer-events-none absolute inline-flex items-center justify-center rounded-sm bg-amber-500/95 text-amber-50 shadow-sm dark:bg-amber-500/90 dark:text-amber-50"
+                className={`paperclip-doc-annotation-tail pointer-events-none absolute inline-flex items-center justify-center rounded-sm ${uiStyle("bg-amber-500/95 text-amber-50 shadow-sm dark:bg-amber-500/90 dark:text-amber-50", "bg-warning text-background shadow-sm")}`}
                 style={{
                   top: rect.top + Math.max(0, rect.height / 2 - 8),
                   left: rect.left + rect.width + 2,

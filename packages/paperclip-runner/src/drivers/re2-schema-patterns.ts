@@ -131,6 +131,12 @@ const COMPACT_DROPPED_SCHEMA_KEYWORDS = new Set([
   "maxItems",
   "minimum",
   "maximum",
+  "uniqueItems",
+  "allOf",
+  "if",
+  "then",
+  "else",
+  "not",
 ]);
 
 const DEFAULT_COMPACT_DESCRIPTION_MAX_LENGTH = 120;
@@ -164,6 +170,316 @@ export function compactToolDescription(
   return `${trimmed}...`;
 }
 
+const DEFAULT_ARRAY_ITEM_SCHEMA: Record<string, Json> = { type: "object" };
+const MAX_REF_DEPTH = 8;
+const MAX_REF_EXPANSIONS = 128;
+const MAX_SINGLE_REF_EXPANSION_NODES = 256;
+const MAX_REF_EXPANSION_NODES = 2_048;
+
+interface CompactSchemaContext {
+  root: Json;
+  refExpansions: number;
+  refExpandedNodes: number;
+  activeRefNodes: number;
+  expandingRef: boolean;
+  normalizedRefCache: Map<string, { schema: Record<string, Json>; nodeCount: number }>;
+}
+
+function isRefBudgetExceeded(ctx: CompactSchemaContext): boolean {
+  return (
+    ctx.refExpandedNodes > MAX_REF_EXPANSION_NODES ||
+    ctx.activeRefNodes > MAX_SINGLE_REF_EXPANSION_NODES
+  );
+}
+
+function consumeRefNodes(ctx: CompactSchemaContext, count: number): boolean {
+  ctx.refExpandedNodes += count;
+  ctx.activeRefNodes += count;
+  return isRefBudgetExceeded(ctx);
+}
+
+function isPlainSchemaObject(value: Json): value is Record<string, Json> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isArraySchemaType(type: Json): boolean {
+  return type === "array" || (Array.isArray(type) && type.includes("array"));
+}
+
+function inferJsonSchemaType(value: Json): string | null {
+  if (typeof value === "string") return "string";
+  if (typeof value === "number") return "number";
+  if (typeof value === "boolean") return "boolean";
+  if (Array.isArray(value)) return "array";
+  if (value !== null && typeof value === "object") return "object";
+  return null;
+}
+
+function nonNullSchemaTypes(type: Json): string[] {
+  if (typeof type === "string") return type === "null" ? [] : [type];
+  if (Array.isArray(type)) {
+    return type.filter((entry): entry is string => typeof entry === "string" && entry !== "null");
+  }
+  return [];
+}
+
+function resolveLocalRef(ref: string, root: Json): Record<string, Json> | null {
+  if (!ref.startsWith("#/") || !isPlainSchemaObject(root)) return null;
+  let current: Json = root;
+  for (const segment of ref.slice(2).split("/")) {
+    if (!isPlainSchemaObject(current)) return null;
+    const decoded = segment.replace(/~1/g, "/").replace(/~0/g, "~");
+    if (!Object.prototype.hasOwnProperty.call(current, decoded)) return null;
+    current = current[decoded];
+  }
+  return isPlainSchemaObject(current) ? current : null;
+}
+
+function extractStringEnumValues(schema: Json): string[] | null {
+  if (!isPlainSchemaObject(schema)) return null;
+  if (Array.isArray(schema.enum) && schema.enum.length > 0 && schema.enum.every((value): value is string => typeof value === "string")) {
+    return schema.enum;
+  }
+  if (typeof schema.const === "string") {
+    return [schema.const];
+  }
+  return null;
+}
+
+function resolveSimpleItemType(schema: Json): string | null {
+  if (!isPlainSchemaObject(schema)) return null;
+  const types = nonNullSchemaTypes(schema.type);
+  if (types.length === 1) return types[0]!;
+  if (extractStringEnumValues(schema)) return "string";
+  if ("const" in schema) return inferJsonSchemaType(schema.const);
+  if (isPlainSchemaObject(schema.properties)) return "object";
+  return null;
+}
+
+function normalizeArrayItemsFromBranches(
+  branches: Json[],
+  ctx: CompactSchemaContext,
+  seenRefs: ReadonlySet<string>,
+): Record<string, Json> {
+  const nonNullBranches = branches.filter(
+    (branch) => !(isPlainSchemaObject(branch) && branch.type === "null"),
+  );
+  if (nonNullBranches.length === 0) return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+  const seenBranchRefs = new Set<string>();
+  const uniqueBranches = nonNullBranches.filter((branch) => {
+    if (isPlainSchemaObject(branch) && typeof branch.$ref === "string") {
+      if (seenBranchRefs.has(branch.$ref)) return false;
+      seenBranchRefs.add(branch.$ref);
+    }
+    return true;
+  });
+  if (uniqueBranches.length === 1) {
+    return normalizeArrayItems(uniqueBranches[0], ctx, seenRefs);
+  }
+  const resolvedBranches = uniqueBranches.map((branch) =>
+    isPlainSchemaObject(branch) && typeof branch.$ref === "string"
+      ? normalizeArrayItems(branch, ctx, seenRefs)
+      : branch,
+  );
+  const enumParts = resolvedBranches.map(extractStringEnumValues);
+  if (enumParts.every((part): part is string[] => part !== null)) {
+    const merged = Array.from(new Set(enumParts.flat()));
+    return { enum: merged };
+  }
+  const resolvedTypes = resolvedBranches.map(resolveSimpleItemType);
+  const firstType = resolvedTypes[0];
+  if (firstType && resolvedTypes.every((entry) => entry === firstType)) {
+    return firstType === "array"
+      ? { type: "array", items: { ...DEFAULT_ARRAY_ITEM_SCHEMA } }
+      : { type: firstType };
+  }
+  const firstResolvableIndex = resolvedTypes.findIndex((entry) => entry !== null);
+  if (firstResolvableIndex >= 0) {
+    return normalizeArrayItems(resolvedBranches[firstResolvableIndex], ctx, seenRefs);
+  }
+  return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+}
+
+function normalizeArrayItems(
+  value: Json,
+  ctx: CompactSchemaContext,
+  seenRefs: ReadonlySet<string>,
+): Record<string, Json> {
+  if (Array.isArray(value)) {
+    return normalizeArrayItemsFromBranches(value, ctx, seenRefs);
+  }
+  if (!isPlainSchemaObject(value) || Object.keys(value).length === 0) {
+    return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+  }
+  if (typeof value.$ref === "string" && value.$ref.length > 0) {
+    if (
+      seenRefs.has(value.$ref) ||
+      seenRefs.size >= MAX_REF_DEPTH ||
+      ctx.refExpansions >= MAX_REF_EXPANSIONS ||
+      ctx.refExpandedNodes >= MAX_REF_EXPANSION_NODES ||
+      (ctx.expandingRef && ctx.activeRefNodes >= MAX_SINGLE_REF_EXPANSION_NODES)
+    ) {
+      return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+    }
+    const cached = seenRefs.size === 0 ? ctx.normalizedRefCache.get(value.$ref) : undefined;
+    if (cached) {
+      if (ctx.refExpandedNodes + cached.nodeCount > MAX_REF_EXPANSION_NODES) {
+        return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+      }
+      ctx.refExpansions += 1;
+      ctx.refExpandedNodes += cached.nodeCount;
+      return structuredClone(cached.schema);
+    }
+    const target = resolveLocalRef(value.$ref, ctx.root);
+    if (!target) {
+      return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+    }
+    ctx.refExpansions += 1;
+    const nextSeen = new Set(seenRefs);
+    nextSeen.add(value.$ref);
+    const prevExpanding = ctx.expandingRef;
+    const nodesBefore = ctx.refExpandedNodes;
+    if (!prevExpanding) {
+      ctx.activeRefNodes = 0;
+    }
+    ctx.expandingRef = true;
+    const compactedTarget = compactSchemaNode(target, ctx, nextSeen);
+    const normalized = isRefBudgetExceeded(ctx)
+      ? { ...DEFAULT_ARRAY_ITEM_SCHEMA }
+      : normalizeArrayItems(compactedTarget, ctx, nextSeen);
+    const exceeded = isRefBudgetExceeded(ctx);
+    ctx.expandingRef = prevExpanding;
+    if (!prevExpanding) {
+      ctx.activeRefNodes = 0;
+    }
+    if (exceeded) {
+      return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+    }
+    if (seenRefs.size === 0) {
+      ctx.normalizedRefCache.set(value.$ref, {
+        schema: structuredClone(normalized),
+        nodeCount: Math.max(1, ctx.refExpandedNodes - nodesBefore),
+      });
+    }
+    return normalized;
+  }
+  if (typeof value.type === "string" && value.type !== "null") {
+    return value;
+  }
+  if (Array.isArray(value.enum) && value.enum.length > 0) {
+    return value;
+  }
+  if (isPlainSchemaObject(value.properties)) {
+    return { ...value, type: "object" };
+  }
+  if (Array.isArray(value.type)) {
+    const types = nonNullSchemaTypes(value.type);
+    if (types.length >= 1) {
+      const normalized: Record<string, Json> = { ...value, type: types[0]! };
+      if (types[0] === "array") {
+        normalized.items = normalizeArrayItems(normalized.items, ctx, seenRefs);
+      }
+      return normalized;
+    }
+    return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+  }
+  if ("const" in value) {
+    const inferredType = inferJsonSchemaType(value.const);
+    if (!inferredType) return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+    const normalized: Record<string, Json> = { ...value, type: inferredType };
+    if (inferredType === "array") {
+      normalized.items = normalizeArrayItems(normalized.items, ctx, seenRefs);
+    }
+    return normalized;
+  }
+  const unionBranches = Array.isArray(value.anyOf)
+    ? value.anyOf
+    : Array.isArray(value.oneOf)
+      ? value.oneOf
+      : null;
+  if (unionBranches) {
+    return normalizeArrayItemsFromBranches(unionBranches, ctx, seenRefs);
+  }
+  return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+}
+
+function compactSchemaNode(
+  schema: Json,
+  ctx: CompactSchemaContext,
+  seenRefs: ReadonlySet<string>,
+): Json {
+  if (ctx.expandingRef && consumeRefNodes(ctx, 1)) {
+    return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+  }
+  if (Array.isArray(schema)) {
+    const out: Json[] = [];
+    for (const entry of schema) {
+      if (ctx.expandingRef && isRefBudgetExceeded(ctx)) break;
+      out.push(compactSchemaNode(entry, ctx, seenRefs));
+    }
+    return out;
+  }
+  if (schema === null || typeof schema !== "object") return schema;
+  const record = schema as Record<string, Json>;
+  const hasStringEnumOrConst =
+    (Array.isArray(record.enum) && record.enum.length > 0 && record.enum.every((value) => typeof value === "string")) ||
+    typeof record.const === "string";
+  const result: Record<string, Json> = {};
+  const deferredDefs: Array<[string, Json]> = [];
+  for (const [key, value] of Object.entries(record)) {
+    if (ctx.expandingRef && isRefBudgetExceeded(ctx)) {
+      return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+    }
+    if (COMPACT_DROPPED_SCHEMA_KEYWORDS.has(key)) continue;
+    if (key === "additionalProperties" && typeof value === "boolean") continue;
+    if (key === "type" && value === "string" && hasStringEnumOrConst) continue;
+    if (key === "$defs" || key === "definitions") {
+      deferredDefs.push([key, value]);
+      continue;
+    }
+    if (LITERAL_DATA_SCHEMA_KEYWORDS.has(key)) {
+      if (ctx.expandingRef && consumeRefNodes(ctx, Array.isArray(value) ? value.length : 1)) {
+        return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+      }
+      result[key] = structuredClone(value);
+    } else if ((key === "patternProperties" || SCHEMA_MAP_KEYWORDS.has(key)) && value !== null && typeof value === "object" && !Array.isArray(value)) {
+      const entries: Record<string, Json> = {};
+      for (const [propName, propSchema] of Object.entries(value as Record<string, Json>)) {
+        if (ctx.expandingRef && isRefBudgetExceeded(ctx)) {
+          return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+        }
+        entries[propName] = compactSchemaNode(propSchema, ctx, seenRefs);
+      }
+      result[key] = entries;
+    } else {
+      result[key] = compactSchemaNode(value, ctx, seenRefs);
+    }
+  }
+  for (const [key, value] of deferredDefs) {
+    if (ctx.expandingRef && isRefBudgetExceeded(ctx)) {
+      return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+    }
+    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+      const entries: Record<string, Json> = {};
+      for (const [propName, propSchema] of Object.entries(value as Record<string, Json>)) {
+        if (ctx.expandingRef && isRefBudgetExceeded(ctx)) {
+          return { ...DEFAULT_ARRAY_ITEM_SCHEMA };
+        }
+        const entrySeen = new Set(seenRefs);
+        entrySeen.add(`#/${key}/${propName.replace(/~/g, "~0").replace(/\//g, "~1")}`);
+        entries[propName] = compactSchemaNode(propSchema, ctx, entrySeen);
+      }
+      result[key] = entries;
+    } else {
+      result[key] = compactSchemaNode(value, ctx, seenRefs);
+    }
+  }
+  if (isArraySchemaType(result.type)) {
+    result.items = normalizeArrayItems(result.items, ctx, seenRefs);
+  }
+  return result;
+}
+
 /**
  * Compact a JSON Schema for MCP clients with a tight total tool-declaration
  * byte budget (e.g., Antigravity CLI, which packs MCP tools smallest-first and
@@ -174,24 +490,13 @@ export function compactToolDescription(
  * lists. Calls are still validated against the original full schema.
  */
 export function compactToolInputSchema(schema: Json): Json {
-  if (Array.isArray(schema)) return schema.map(compactToolInputSchema);
-  if (schema === null || typeof schema !== "object") return schema;
-  const record = schema as Record<string, Json>;
-  const result: Record<string, Json> = {};
-  for (const [key, value] of Object.entries(record)) {
-    if (COMPACT_DROPPED_SCHEMA_KEYWORDS.has(key)) continue;
-    if (key === "additionalProperties" && value === false) continue;
-    if (LITERAL_DATA_SCHEMA_KEYWORDS.has(key)) {
-      result[key] = structuredClone(value);
-    } else if ((key === "patternProperties" || SCHEMA_MAP_KEYWORDS.has(key)) && value !== null && typeof value === "object" && !Array.isArray(value)) {
-      const entries: Record<string, Json> = {};
-      for (const [propName, propSchema] of Object.entries(value as Record<string, Json>)) {
-        entries[propName] = compactToolInputSchema(propSchema);
-      }
-      result[key] = entries;
-    } else {
-      result[key] = compactToolInputSchema(value);
-    }
-  }
-  return result;
+  const ctx: CompactSchemaContext = {
+    root: schema,
+    refExpansions: 0,
+    refExpandedNodes: 0,
+    activeRefNodes: 0,
+    expandingRef: false,
+    normalizedRefCache: new Map(),
+  };
+  return compactSchemaNode(schema, ctx, new Set());
 }

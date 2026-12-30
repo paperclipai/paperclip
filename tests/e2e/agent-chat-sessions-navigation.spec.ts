@@ -109,14 +109,16 @@ test("Coordinator agent switching preserves drafts and opens one conversation on
     await page.goto(f.route);
     await expect(page.getByRole("navigation", { name: "Workspace navigation" })).toBeVisible();
     const editor = page.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]');
-    const contacts = page.getByRole("complementary", { name: "Chat contacts", exact: true });
+    const switcher = page.locator('[data-desktop-contextual-nav="agent-chat"]');
     const switchTo = async (name: string) => {
-      const contact = contacts.getByRole("link", { name: `Open chat with ${name}`, exact: true });
-      await contact.click();
-      await expect(contact).toHaveAttribute("aria-current", "page");
+      await switcher.click();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toBeVisible();
+      await dialog.getByRole("option", { name: new RegExp(`^${name}\\b`) }).click();
+      await expect(switcher).toHaveAccessibleName(`Switch agent. Currently ${name}`);
     };
-    await expect(page.getByRole("heading", { name: "Chat", exact: true })).toBeVisible();
-    await expect(contacts.getByRole("button", { name: "Add chat", exact: true })).toHaveCount(0);
+    await expect(switcher).toHaveAccessibleName("Switch agent. Currently Alpha");
+    await expect(page.getByRole("complementary", { name: "Chat contacts", exact: true })).toHaveCount(0);
     await editor.fill("Unsent Coordinator draft for Alpha");
     await switchTo("Beta");
     await expect(editor).toHaveText("");
@@ -163,66 +165,66 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     expect(await json(await request.get(`/api/companies/${f.company.id}/primary-agent/me`))).toMatchObject({
       primaryAgentId: f.agents[0].id, initialized: true,
     });
-    const sidebar = page.getByRole("complementary", { name: "Chat contacts", exact: true });
-    const nav = sidebar.getByRole("navigation", { name: "Agent conversations" });
-    const chatLinks = nav.getByRole("link");
+    const switcher = page.locator('[data-desktop-contextual-nav="agent-chat"]');
     const chatNames = ["Alpha", "Beta", "Delta", "Epsilon", "Gamma", "Zeta"];
-    const alphaLink = nav.getByRole("link", { name: "Open chat with Alpha", exact: true });
-    const betaLink = nav.getByRole("link", { name: "Open chat with Beta", exact: true });
-    await expect(alphaLink).toHaveAttribute("aria-current", "page");
+    await expect(switcher).toHaveAccessibleName("Switch agent. Currently Alpha");
+    await expect(page.getByRole("navigation", { name: "Agent conversations" })).toHaveCount(0);
     expect(await json(await request.get(f.chatPath))).toBeNull();
     expect(await json(await request.get(`/api/companies/${f.company.id}/heartbeat-runs`))).toHaveLength(0);
-    await expect(chatLinks).toHaveCount(chatNames.length);
-    for (const [index, name] of chatNames.entries()) {
-      await expect(chatLinks.nth(index)).toHaveAccessibleName(`Open chat with ${name}`);
+
+    const openPicker = async () => {
+      await switcher.click();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toBeVisible();
+      return dialog;
+    };
+    const switchAgent = async (name: string) => {
+      const dialog = await openPicker();
+      await dialog.getByRole("option", { name: new RegExp(`^${name}\\b`) }).click();
+      await expect(switcher).toHaveAccessibleName(`Switch agent. Currently ${name}`);
+    };
+
+    const initialDialog = await openPicker();
+    for (const name of chatNames) {
+      await expect(initialDialog.getByRole("option", { name: new RegExp(`^${name}\\b`) })).toBeVisible();
     }
-    const landingBounds = await sidebar.boundingBox();
+    await page.keyboard.press("Escape");
+
     const chatListPath = `/api/companies/${f.company.id}/chats`;
     const betaPath = `${chatListPath}/${f.agents[1].id}`;
-    await nav.getByText("Beta", { exact: true }).click({ force: true });
-    await expect(betaLink).toHaveAttribute("aria-current", "page");
-    expect(await sidebar.boundingBox()).toEqual(landingBounds);
+    await switchAgent("Beta");
     expect(await json(await request.get(betaPath))).toBeNull();
     expect(await json(await request.get(chatListPath))).toHaveLength(0);
     expect(await json(await request.get(`/api/companies/${f.company.id}/heartbeat-runs`))).toHaveLength(0);
-    await betaLink.click();
-    expect(await json(await request.get(betaPath))).toBeNull();
     await send(page, "Beta conversation acceptance");
     const beta = await idle(request, betaPath);
     expect(beta.conversationAgentId).toBe(f.agents[1].id);
     expect(await json(await request.get(chatListPath))).toHaveLength(1);
-    await alphaLink.click();
-    await expect(alphaLink).toHaveAttribute("aria-current", "page");
-    await betaLink.click();
-    await expect(betaLink).toHaveAttribute("aria-current", "page");
+    await switchAgent("Alpha");
+    await switchAgent("Beta");
     expect((await json(await request.get(betaPath))).id).toBe(beta.id);
     expect(await json(await request.get(chatListPath))).toHaveLength(1);
-    await alphaLink.click();
-    await expect(alphaLink).toHaveAttribute("aria-current", "page");
-    await expect(chatLinks).toHaveCount(chatNames.length);
+    await switchAgent("Alpha");
     const editor = page.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]');
     await editor.fill("Unsent draft for Alpha");
-    await betaLink.click();
+    await switchAgent("Beta");
     await expect(editor).toHaveText("");
-    await alphaLink.click();
+    await switchAgent("Alpha");
     await expect(editor).toContainText("Unsent draft for Alpha");
 
-    const search = sidebar.getByRole("textbox", { name: "Search chats", exact: true });
+    const searchDialog = await openPicker();
+    const search = searchDialog.getByPlaceholder("Search by name or role…");
     await search.fill("No matching agent");
-    await expect(sidebar.getByText("No agents found", { exact: true })).toBeVisible();
+    await expect(searchDialog.getByText("No agents match “No matching agent”", { exact: true })).toBeVisible();
     await search.fill("Beta");
-    await expect(chatLinks).toHaveCount(1);
-    await expect(betaLink).toBeVisible();
-    await search.press("Escape");
-    await expect(chatLinks).toHaveCount(chatNames.length);
+    await expect(searchDialog.getByRole("option", { name: /^Beta\b/ })).toBeVisible();
+    await page.keyboard.press("Escape");
     await page.reload();
     await expect(editor).toContainText("Unsent draft for Alpha");
-    await expect(chatLinks).toHaveCount(chatNames.length);
 
     await page.getByRole("link", { name: /^Chat(?:\s|$)/ }).click();
-    await expect(alphaLink).toHaveAttribute("aria-current", "page");
+    await expect(switcher).toHaveAccessibleName("Switch agent. Currently Alpha");
     await expect(editor).toContainText("Unsent draft for Alpha");
-    expect(await sidebar.boundingBox()).toEqual(landingBounds);
     await page.goto(`/${f.company.issuePrefix}/dashboard`);
     await expect(page).toHaveURL(/\/dashboard$/);
     await json(await request.post(`/api/issues/${beta.id}/comments`, {
@@ -233,23 +235,52 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     }));
     await idle(request, betaPath);
     await page.getByRole("link", { name: /^Chat(?:\s|$)/ }).click();
-    await expect(alphaLink).toHaveAttribute("aria-current", "page");
-    await betaLink.click();
-    await expect(betaLink).toHaveAttribute("aria-current", "page");
+    await expect(switcher).toHaveAccessibleName("Switch agent. Currently Alpha");
+    await switchAgent("Beta");
     await expect(page.getByText("Background activity", { exact: true })).toBeVisible();
     expect((await json(await request.get(betaPath))).id).toBe(beta.id);
     expect(await json(await request.get(chatListPath))).toHaveLength(1);
     await json(await request.post(`/api/agents/${f.agents[1].id}/terminate`));
     await page.goto(`/${f.company.issuePrefix}/chats`);
-    const betaRow = nav.locator(".agent-contact-row").filter({
-      has: page.getByRole("link", { name: "Open chat with Beta", exact: true }),
-    });
-    await expect(betaRow).toContainText("Terminated");
-    await betaLink.click();
+    const postTerminateDialog = await openPicker();
+    await expect(postTerminateDialog.getByRole("option", { name: /^Alpha\b/ })).toBeVisible();
+    await expect(postTerminateDialog.getByRole("option", { name: /^Beta\b/ })).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await page.goto(`/${f.company.issuePrefix}/chats/${f.agents[1].id}`);
     await expect(page).toHaveURL(new RegExp(`/chats/${f.agents[1].id}$`));
     await expect(page.getByText("Background activity", { exact: true })).toBeVisible();
     await page.reload();
     await expect(page.getByText("Background activity", { exact: true })).toBeVisible();
+  } finally {
+    await f.restore();
+  }
+});
+
+test("chat top-nav kebab menu opens the agent tasks and configuration pages", async ({
+  page,
+  request,
+}) => {
+  const f = await setup(request, { agentCount: 2 });
+  try {
+    await page.goto(`/${f.company.issuePrefix}/chats/${f.agents[1].urlKey}`);
+    const betaMenuButton = page.getByRole("button", { name: "More actions for Beta", exact: true });
+    await expect(betaMenuButton).toBeVisible();
+
+    await betaMenuButton.click();
+    const menuItems = page.getByRole("menuitem");
+    await expect(menuItems).toHaveCount(2);
+    await expect(menuItems.nth(0)).toHaveText("Configure Beta");
+    await expect(menuItems.nth(1)).toHaveText("View Beta's Tasks");
+    await menuItems.nth(1).click();
+    await expect(page).toHaveURL(/\/issues\?participantAgentId=[^&]+&view=all$/);
+    await expect(page.getByRole("heading", { level: 1, name: "Beta's Tasks" })).toBeVisible();
+    await expect(page.locator('button[title="Filters: 1"]')).toBeVisible();
+
+    await page.goto(`/${f.company.issuePrefix}/chats/${f.agents[1].urlKey}`);
+    await betaMenuButton.click();
+    await menuItems.nth(0).click();
+    await expect(page).toHaveURL(/\/agents\/[^/]+\/runtime$/);
+    await expect(page.getByRole("heading", { name: "Harness / Runtime", exact: true })).toBeVisible();
   } finally {
     await f.restore();
   }

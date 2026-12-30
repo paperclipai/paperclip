@@ -12,7 +12,7 @@ export function inboxAgentPolicyRoutes(db: Db) {
   const policies = inboxAgentPolicyService(db);
 
   function selfUserId(req: Request) {
-    if (req.actor.type !== "board" || !req.actor.userId) throw unauthorized("Board user context required");
+    if (req.actor.type !== "board" || !req.actor.userId) throw unauthorized("User context required");
     return req.actor.userId;
   }
 
@@ -20,7 +20,7 @@ export function inboxAgentPolicyRoutes(db: Db) {
     assertCompanyAccess(req, companyId);
     if (req.actor.type === "board") {
       if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
-      if (!req.actor.userId) throw unauthorized("Board user context required");
+      if (!req.actor.userId) throw unauthorized("User context required");
       if (await access.canUser(companyId, req.actor.userId, "users:manage_permissions")) return;
     } else if (
       req.actor.type === "agent"

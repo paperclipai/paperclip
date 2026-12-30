@@ -16,7 +16,7 @@ export function linkPreviewQueryOptions(context: LinkPreviewLoader, target: Link
       try { return await context.load(target); } catch { return { preview: client.getQueryData<LinkPreviewResult>(queryKey)?.preview ?? null, maxAgeMs: 60_000 }; }
     },
     staleTime: (query: { state: { data?: LinkPreviewResult } }) => query.state.data?.maxAgeMs ?? 60_000,
-    gcTime: 5 * 60_000,
+    gcTime: 30 * 60_000,
     retry: false as const, // query-error-ok: Optional previews preserve saved status and cache failure backoff; automatic retries would exceed the lookup budget.
     refetchOnMount: false as const,
     refetchOnWindowFocus: false as const, refetchOnReconnect: false as const,

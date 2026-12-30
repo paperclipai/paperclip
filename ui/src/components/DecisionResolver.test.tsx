@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import type { AttentionItem } from "@paperclipai/shared";
+import { DecisionInboxColumns } from "./coordinator/DecisionInboxColumns";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -122,6 +124,28 @@ describe("DecisionResolver", () => {
       "removed-blocker-1",
     ]));
 
+    flushSync(() => root.unmount());
+  });
+
+  it("retains a compact choice after selecting a different inbox row", () => {
+    const root = createRoot(container);
+    const items = ["one", "two"].map(id => ({
+      id, sourceKind: "decision", activityAt: new Date().toISOString(),
+      subject: { id, kind: "decision", title: id, metadata: {} },
+    } as AttentionItem));
+    const show = (id: string) => flushSync(() => root.render(
+      <DecisionInboxColumns groups={[{ label: "", items }]} selectedId={id}
+        select={vi.fn()} settlingIds={new Set()} more={null}
+        renderCard={item => <DecisionResolver companyId="company-1" decisionId={item.id} leading={<span />} />} />,
+    ));
+    const choice = () => container.querySelector<HTMLButtonElement>('div:not([hidden]) > [data-decision-state] [role="radio"]')!;
+    show("one");
+    flushSync(() => choice().click());
+    expect(choice().getAttribute("aria-checked")).toBe("true");
+    show("two");
+    expect(choice().getAttribute("aria-checked")).toBe("false");
+    show("one");
+    expect(choice().getAttribute("aria-checked")).toBe("true");
     flushSync(() => root.unmount());
   });
 

@@ -3,15 +3,13 @@ import type { InstanceExperimentalSettings } from "@paperclipai/shared";
 import { QueryClient, QueryClientContext, useQuery } from "@tanstack/react-query";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { queryKeys } from "@/lib/queryKeys";
-import { resolveStreamlinedUiEnabled } from "./useStreamlinedUiEnabled";
 import { useCoordinatorWorkspaceEnabled } from "./useCoordinatorWorkspaceEnabled";
 
-/** On only when opted in and the streamlined shell (which hosts it) is on. */
+/** On by default unless explicitly opted out (`enableCombinedInboxTasks: false`). */
 export function resolveCombinedInboxTasksEnabled(
   settings: Partial<Pick<InstanceExperimentalSettings, "enableCombinedInboxTasks" | "enableStreamlinedUi">> | null | undefined,
 ): boolean {
-  return settings?.enableCombinedInboxTasks === true
-    && resolveStreamlinedUiEnabled({ enableStreamlinedUi: settings.enableStreamlinedUi ?? true });
+  return settings?.enableCombinedInboxTasks !== false;
 }
 
 let detachedClient: QueryClient | null = null;
@@ -21,12 +19,10 @@ function getDetachedClient(): QueryClient {
 }
 
 /**
- * Combined Inbox + Task List (Settings > Experimental): Inbox becomes views
- * inside Tasks — no Inbox nav row, the unread badge on Tasks, a Views menu on
- * /issues and /inbox/* redirects. Off by default — and off when rendered outside a query
- * client, as the app root is in some harnesses — so every surface renders as
- * before until an instance opts in. The merged Tasks page only exists in the
- * streamlined shell, so the legacy shell always reports it off.
+ * Combined Inbox + Task List: Inbox is a set of views inside Tasks — no Inbox
+ * nav row, the unread badge on Tasks, a Views menu on /issues, and /inbox/*
+ * redirects. On by default unless an instance re-enables the legacy separate
+ * Inbox in Settings > Experimental > Legacy (`enableCombinedInboxTasks: false`).
  */
 export function useCombinedInboxTasksEnabled(): { enabled: boolean; loaded: boolean } {
   const contextClient = useContext(QueryClientContext);
@@ -40,7 +36,7 @@ export function useCombinedInboxTasksEnabled(): { enabled: boolean; loaded: bool
     contextClient ?? getDetachedClient(),
   );
 
-  if (!contextClient) return { enabled: false, loaded: true };
+  if (!contextClient) return { enabled: true, loaded: true };
 
   return {
     enabled: coordinator.enabled || resolveCombinedInboxTasksEnabled(query.data),

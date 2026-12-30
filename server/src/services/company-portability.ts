@@ -1,10 +1,12 @@
-import { publishActivity, type ActivityPublication } from "./activity-log.js";
+import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { reconcileAgentsBudgetHolds } from "./budgets.js";
+import { logger } from "../middleware/logger.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { createAgentLifecycle, requestAgentHireInTransaction, initializeImportedAgentConfigurationInTransaction, scheduleAgentLifecycle } from "./agent-lifecycle.js";
-import { agentAppearanceSchema, agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
+import { agentAppearanceSchema, agentHarnessType, isAwsAgentCoreRuntimeAgentConfig, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
 import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -79,9 +81,9 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { requireOpenCodeModelId } from "@paperclipai/adapter-opencode-local/server";
 import { findServerAdapter } from "../adapters/index.js";
-import { formatAttachmentSize, MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
+import { formatAttachmentSize, MAX_BUFFERED_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { forbidden, notFound, unprocessable } from "../errors.js";
-import { ghFetch, gitHubApiBase, resolveRawGitHubUrl } from "./github-fetch.js";
+import { ghFetch, gitHubApiBase, readBoundedResponseBuffer, readBoundedResponseJson, readBoundedResponseText, resolveRawGitHubUrl } from "./github-fetch.js";
 import type { StorageService } from "../storage/types.js";
 import { accessService } from "./access.js";
 import { agentService } from "./agents.js";
@@ -95,7 +97,9 @@ import { companyService } from "./companies.js";
 import { validateCron } from "./cron.js";
 import { documentService } from "./documents.js";
 import { issueService } from "./issues.js";
+import { environmentService } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { assertDotWorkspaceAccessAllowed } from "./managed-sandbox-host-floor.js";
 import { projectService } from "./projects.js";
 import { workProductService } from "./work-products.js";
 import { routineService } from "./routines.js";
@@ -119,6 +123,7 @@ import {
   PaperclipRunnerProviderProfileError,
   resolvePaperclipRunnerProviderProfile,
   validatePaperclipRunnerDotConfig,
+  validatePaperclipRunnerDuetConfig,
   validatePaperclipRunnerMuseConfig,
 } from "./native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "./managed-agent-profiles.js";
@@ -606,6 +611,10 @@ function normalizeProjectIconName(value: string | null | undefined): string | nu
   return value && PROJECT_ICON_NAMES.includes(value as typeof PROJECT_ICON_NAMES[number]) ? value : null;
 }
 
+function omittedSecretWarning(warningPrefix: string, key: string) {
+  return `${warningPrefix} secret ${key} was omitted from export. Provide it again after import.`;
+}
+
 function extractPortableScopedEnvInputs(
   scope: {
     label: string;
@@ -626,7 +635,13 @@ function extractPortableScopedEnvInputs(
       continue;
     }
 
+    if (isPlainRecord(binding) && binding.type === "user_secret_ref") {
+      warnings.push(omittedSecretWarning(scope.warningPrefix, key));
+      continue;
+    }
+
     if (isPlainRecord(binding) && binding.type === "secret_ref") {
+      warnings.push(omittedSecretWarning(scope.warningPrefix, key));
       inputs.push({
         key,
         description: `Provide ${key} for ${scope.label}`,
@@ -646,7 +661,9 @@ function extractPortableScopedEnvInputs(
       const portability = defaultValue && isAbsoluteCommand(defaultValue)
         ? "system_dependent"
         : "portable";
-      if (portability === "system_dependent") {
+      if (isSensitive) {
+        if (defaultValue) warnings.push(omittedSecretWarning(scope.warningPrefix, key));
+      } else if (portability === "system_dependent") {
         warnings.push(`${scope.warningPrefix} env ${key} default was exported as system-dependent.`);
       }
       inputs.push({
@@ -663,8 +680,11 @@ function extractPortableScopedEnvInputs(
     }
 
     if (typeof binding === "string") {
+      const isSensitive = isSensitiveEnvKey(key);
       const portability = isAbsoluteCommand(binding) ? "system_dependent" : "portable";
-      if (portability === "system_dependent") {
+      if (isSensitive) {
+        if (binding.trim()) warnings.push(omittedSecretWarning(scope.warningPrefix, key));
+      } else if (portability === "system_dependent") {
         warnings.push(`${scope.warningPrefix} env ${key} default was exported as system-dependent.`);
       }
       inputs.push({
@@ -672,9 +692,9 @@ function extractPortableScopedEnvInputs(
         description: `Optional default for ${key} on ${scope.label}`,
         agentSlug: scope.agentSlug,
         projectSlug: scope.projectSlug,
-        kind: isSensitiveEnvKey(key) ? "secret" : "plain",
+        kind: isSensitive ? "secret" : "plain",
         requirement: "optional",
-        defaultValue: isSensitiveEnvKey(key) ? "" : binding,
+        defaultValue: isSensitive ? "" : binding,
         portability,
       });
     }
@@ -1395,51 +1415,7 @@ function derivePortableProjectWorkspaceKey(
   return uniqueSlug(baseKey, usedKeys);
 }
 
-function exportPortableProjectExecutionWorkspacePolicy(
-  projectSlug: string,
-  policy: unknown,
-  workspaceKeyById: Map<string, string>,
-  warnings: string[],
-) {
-  const next = clonePortableRecord(policy);
-  if (!next) return null;
-  const defaultWorkspaceId = asString(next.defaultProjectWorkspaceId);
-  if (defaultWorkspaceId) {
-    const defaultWorkspaceKey = workspaceKeyById.get(defaultWorkspaceId);
-    if (defaultWorkspaceKey) {
-      next.defaultProjectWorkspaceKey = defaultWorkspaceKey;
-    } else {
-      warnings.push(`Project ${projectSlug} default workspace ${defaultWorkspaceId} was omitted from export because that workspace is not portable.`);
-    }
-    delete next.defaultProjectWorkspaceId;
-  }
-  const cleaned = stripEmptyValues(next);
-  return isPlainRecord(cleaned) ? cleaned : null;
-}
-
-function importPortableProjectExecutionWorkspacePolicy(
-  projectSlug: string,
-  policy: Record<string, unknown> | null | undefined,
-  workspaceIdByKey: Map<string, string>,
-  warnings: string[],
-) {
-  const next = clonePortableRecord(policy);
-  if (!next) return null;
-  const defaultWorkspaceKey = asString(next.defaultProjectWorkspaceKey);
-  if (defaultWorkspaceKey) {
-    const defaultWorkspaceId = workspaceIdByKey.get(defaultWorkspaceKey);
-    if (defaultWorkspaceId) {
-      next.defaultProjectWorkspaceId = defaultWorkspaceId;
-    } else {
-      warnings.push(`Project ${projectSlug} references missing workspace key ${defaultWorkspaceKey}; imported execution workspace policy without a default workspace.`);
-    }
-  }
-  delete next.defaultProjectWorkspaceKey;
-  const cleaned = stripEmptyValues(next);
-  return isPlainRecord(cleaned) ? cleaned : null;
-}
-
-function stripPortableProjectExecutionWorkspaceRefs(policy: Record<string, unknown> | null | undefined) {
+function stripPortableProjectExecutionWorkspaceRefs(policy: unknown) {
   const next = clonePortableRecord(policy);
   if (!next) return null;
   delete next.defaultProjectWorkspaceId;
@@ -1991,10 +1967,24 @@ function bufferToPortableBinaryFile(buffer: Buffer, contentType: string | null):
   };
 }
 
-async function streamToBuffer(stream: NodeJS.ReadableStream) {
+async function streamToBuffer(
+  stream: NodeJS.ReadableStream,
+  maxBytes = MAX_BUFFERED_ATTACHMENT_BYTES,
+) {
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of stream) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.length;
+    if (totalBytes > maxBytes) {
+      if ("destroy" in stream && typeof stream.destroy === "function") {
+        stream.destroy();
+      }
+      throw new Error(
+        `exceeds the portable export size limit of ${formatAttachmentSize(maxBytes)}`,
+      );
+    }
+    chunks.push(buf);
   }
   return Buffer.concat(chunks);
 }
@@ -2288,7 +2278,7 @@ function normalizePortableConfig(
       key === "bootstrapPromptTemplate" || // deprecated — kept for backward compat
       key === "paperclipSkillSync"
     ) continue;
-    if (key === "env") continue;
+    if (key === "env" || (input.provider === "claude_duet" && key === "externalBindingId")) continue;
     next[key] = entry;
   }
 
@@ -2906,7 +2896,7 @@ async function fetchText(url: string) {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return response.text();
+  return readBoundedResponseText(response);
 }
 
 async function fetchOptionalText(url: string) {
@@ -2915,7 +2905,7 @@ async function fetchOptionalText(url: string) {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return response.text();
+  return readBoundedResponseText(response);
 }
 
 async function fetchBinary(url: string) {
@@ -2923,7 +2913,7 @@ async function fetchBinary(url: string) {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return Buffer.from(await response.arrayBuffer());
+  return readBoundedResponseBuffer(response);
 }
 
 async function fetchJson<T>(url: string): Promise<T> {
@@ -2935,7 +2925,7 @@ async function fetchJson<T>(url: string): Promise<T> {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return response.json() as Promise<T>;
+  return readBoundedResponseJson<T>(response);
 }
 
 function dedupeEnvInputs(values: CompanyPortabilityManifest["envInputs"]) {
@@ -3632,6 +3622,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     companyId: string,
     adapterType: string,
     adapterConfig: Record<string, unknown>,
+    defaultEnvironmentId?: string | null,
   ) {
     if (adapterType === "paperclip_runner") {
       let profile;
@@ -3640,8 +3631,19 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           validatePaperclipRunnerMuseConfig(adapterConfig, false);
           return;
         }
+        if (adapterConfig.provider === "claude_duet") {
+          validatePaperclipRunnerDuetConfig(adapterConfig, false);
+          return;
+        }
         if (adapterConfig.provider === "openai_dot") {
           validatePaperclipRunnerDotConfig(adapterConfig, false);
+          await assertDotWorkspaceAccessAllowed({
+            adapterType,
+            adapterConfig,
+            instanceSettings: instanceSettingsService(db),
+            environments: environmentService(db),
+            defaultEnvironmentId,
+          });
           return;
         }
         profile = resolvePaperclipRunnerProviderProfile(adapterConfig);
@@ -3656,7 +3658,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           companyId,
           profile.managedProfileId,
         );
-      } else if (profile.provider === "aws_agentcore") {
+      } else if (
+        profile.provider === "aws_agentcore" &&
+        profile.backend === "aws_agentcore_harness_api"
+      ) {
         await remoteAgentProfileService(db).requireQualified(
           companyId,
           profile.agentCoreProfileId,
@@ -3710,6 +3715,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       companyId,
       effectiveAdapterType,
       normalizedAdapterConfig,
+      defaultEnvironmentId,
     );
     return {
       adapterType: effectiveAdapterType,
@@ -3835,7 +3841,12 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const apiBase = gitHubApiBase(parsed.hostname);
     const tree = await fetchJson<{ tree?: Array<{ path: string; type: string }> }>(
       `${apiBase}/repos/${parsed.owner}/${parsed.repo}/git/trees/${ref}?recursive=1`,
-    ).catch(() => ({ tree: [] }));
+    ).catch((err) => {
+      if (err instanceof Error && /exceeds maximum allowed size/i.test(err.message)) {
+        throw err;
+      }
+      return { tree: [] };
+    });
     const basePrefix = parsed.basePath ? `${parsed.basePath.replace(/^\/+|\/+$/g, "")}/` : "";
     const candidatePaths = (tree.tree ?? [])
       .filter((entry) => entry.type === "blob")
@@ -3851,12 +3862,41 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           relative === ".paperclip.yml"
         );
       });
-    for (const repoPath of candidatePaths) {
+    const MAX_GITHUB_PORTABILITY_FILES = 200;
+    const MAX_GITHUB_PORTABILITY_TOTAL_BYTES = 25 * 1024 * 1024;
+    let totalFetchedFiles = 1;
+    let totalFetchedBytes = Buffer.byteLength(companyMarkdown, "utf8");
+    const assertPackageBudget = (additionalBytes: number) => {
+      totalFetchedFiles += 1;
+      if (totalFetchedFiles > MAX_GITHUB_PORTABILITY_FILES) {
+        throw unprocessable(
+          `GitHub company package contains too many files (maximum is ${MAX_GITHUB_PORTABILITY_FILES})`,
+        );
+      }
+      totalFetchedBytes += additionalBytes;
+      if (totalFetchedBytes > MAX_GITHUB_PORTABILITY_TOTAL_BYTES) {
+        throw unprocessable(
+          `GitHub company package exceeds maximum total size (${MAX_GITHUB_PORTABILITY_TOTAL_BYTES} bytes)`,
+        );
+      }
+    };
+    const remainingCandidatePaths = candidatePaths.filter((repoPath) => {
+      const relativePath = basePrefix ? repoPath.slice(basePrefix.length) : repoPath;
+      return files[relativePath] === undefined && files[normalizePortablePath(relativePath)] === undefined;
+    });
+    if (remainingCandidatePaths.length + totalFetchedFiles > MAX_GITHUB_PORTABILITY_FILES) {
+      throw unprocessable(
+        `GitHub company package contains too many files (${remainingCandidatePaths.length + totalFetchedFiles}; maximum is ${MAX_GITHUB_PORTABILITY_FILES})`,
+      );
+    }
+    for (const repoPath of remainingCandidatePaths) {
       const relativePath = basePrefix ? repoPath.slice(basePrefix.length) : repoPath;
       if (files[relativePath] !== undefined) continue;
-      files[normalizePortablePath(relativePath)] = await fetchText(
+      const content = await fetchText(
         resolveRawGitHubUrl(parsed.hostname, parsed.owner, parsed.repo, ref, repoPath),
       );
+      assertPackageBudget(Buffer.byteLength(content, "utf8"));
+      files[normalizePortablePath(relativePath)] = content;
     }
     const companyDoc = parseFrontmatterMarkdown(companyMarkdown);
     const includeEntries = readIncludeEntries(companyDoc.frontmatter);
@@ -3865,9 +3905,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       const relativePath = normalizePortablePath(includeEntry.path);
       if (files[relativePath] !== undefined) continue;
       if (!(repoPath.endsWith(".md") || repoPath.endsWith(".yaml") || repoPath.endsWith(".yml"))) continue;
-      files[relativePath] = await fetchText(
+      const content = await fetchText(
         resolveRawGitHubUrl(parsed.hostname, parsed.owner, parsed.repo, ref, repoPath),
       );
+      assertPackageBudget(Buffer.byteLength(content, "utf8"));
+      files[relativePath] = content;
     }
 
     const resolved = buildManifestFromPackageFiles(files);
@@ -3878,8 +3920,12 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         const binary = await fetchBinary(
           resolveRawGitHubUrl(parsed.hostname, parsed.owner, parsed.repo, ref, repoPath),
         );
+        assertPackageBudget(binary.byteLength);
         resolved.files[companyLogoPath] = bufferToPortableBinaryFile(binary, inferContentTypeFromPath(companyLogoPath));
       } catch (err) {
+        if (err instanceof Error && /too many files|exceeds maximum total size/i.test(err.message)) {
+          throw err;
+        }
         warnings.push(`Failed to fetch company logo ${companyLogoPath} from GitHub: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
@@ -4154,10 +4200,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           warnings.push(`Skipped company logo ${company.logoAssetId} because the asset record was not found.`);
         } else if (await isRunnerApiResponseAsset(db, logoAsset)) {
           warnings.push("Skipped private API response snapshot used as a company logo.");
+        } else if (logoAsset.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES) {
+          warnings.push(
+            `Skipped company logo ${company.logoAssetId} because it exceeds the portable export size limit of ${formatAttachmentSize(MAX_BUFFERED_ATTACHMENT_BYTES)}.`,
+          );
         } else {
           try {
             const object = await storage.getObject(company.id, logoAsset.objectKey);
-            const body = await streamToBuffer(object.stream);
+            const body = await streamToBuffer(object.stream, MAX_BUFFERED_ATTACHMENT_BYTES);
             companyLogoPath = `images/${COMPANY_LOGO_FILE_NAME}${resolveCompanyLogoExtension(logoAsset.contentType, logoAsset.originalFilename)}`;
             files[companyLogoPath] = bufferToPortableBinaryFile(body, logoAsset.contentType);
           } catch (err) {
@@ -4219,7 +4269,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             const fileDetail = await companySkills
               .readFile(companyId, skill.id, inventoryEntry.path)
               .catch(() => null);
-            if (!fileDetail) return null;
+            if (!fileDetail) return inventoryEntry.path === "SKILL.md" ? withSkillSourceMetadata(skill, skill.markdown) : null;
             return inventoryEntry.path === "SKILL.md"
               ? withSkillSourceMetadata(skill, fileDetail.content)
               : fileDetail.content;
@@ -4245,7 +4295,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       }
       const agentInstructionsById = new Map(
         await mapWithConcurrency(agentRows, EXPORT_READ_CONCURRENCY, async (agent) => (
-          [agent.id, await instructions.exportFiles(agent)] as const
+          // One agent with unmigrated files must not block the whole package.
+          [agent.id, await instructions.exportFiles(agent, { savedRevisionsWhenFilesUnavailable: true })] as const
         )),
       );
       for (const agent of agentRows) {
@@ -4369,12 +4420,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         color: project.color ?? null,
         icon: project.icon ?? null,
         status: project.status,
-        executionWorkspacePolicy: exportPortableProjectExecutionWorkspacePolicy(
-          slug,
-          project.executionWorkspacePolicy,
-          portableWorkspaces.workspaceKeyById,
-          warnings,
-        ) ?? undefined,
+        executionWorkspacePolicy: stripPortableProjectExecutionWorkspaceRefs(project.executionWorkspacePolicy) ?? undefined,
         workspaces: portableWorkspaces.extension,
       });
       if (isPlainRecord(extension) && projectEnvInputs.length > 0) {
@@ -4522,10 +4568,16 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         warnings.push(`Skipped ${attachmentRows.length} attachment${attachmentRows.length === 1 ? "" : "s"} on task ${taskSlug} because storage is unavailable.`);
       } else if (storage) {
         for (const attachment of attachmentRows) {
+          if (attachment.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES) {
+            warnings.push(
+              `Skipped attachment ${attachment.originalFilename ?? attachment.sha256} on task ${taskSlug} because it exceeds the portable export size limit of ${formatAttachmentSize(MAX_BUFFERED_ATTACHMENT_BYTES)}.`,
+            );
+            continue;
+          }
           let body: Buffer;
           try {
             const object = await storage.getObject(companyId, attachment.objectKey);
-            body = await streamToBuffer(object.stream);
+            body = await streamToBuffer(object.stream, MAX_BUFFERED_ATTACHMENT_BYTES);
           } catch (err) {
             warnings.push(`Skipped attachment ${attachment.originalFilename ?? attachment.sha256} on task ${taskSlug} because its stored object could not be read: ${err instanceof Error ? err.message : String(err)}`);
             continue;
@@ -4710,10 +4762,16 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           unownedEmbeddedAssetRefCount += 1;
           continue;
         }
+        if (asset.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES) {
+          warnings.push(
+            `Skipped embedded image asset ${asset.originalFilename ?? assetId} because it exceeds the portable export size limit of ${formatAttachmentSize(MAX_BUFFERED_ATTACHMENT_BYTES)}.`,
+          );
+          continue;
+        }
         let body: Buffer;
         try {
           const object = await storage.getObject(companyId, asset.objectKey);
-          body = await streamToBuffer(object.stream);
+          body = await streamToBuffer(object.stream, MAX_BUFFERED_ATTACHMENT_BYTES);
         } catch (err) {
           warnings.push(`Skipped embedded image asset ${asset.originalFilename ?? assetId} because its stored object could not be read: ${err instanceof Error ? err.message : String(err)}`);
           continue;
@@ -5298,7 +5356,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         });
       });
       for (const publication of publications) publishActivity(publication);
-      for (const agent of result.agents) if (agent.action === "created" && agent.id) scheduleAgentLifecycle(db, agent.id);
+      const createdAgentIds = result.agents.flatMap(agent => agent.action === "created" && agent.id ? [agent.id] : []);
+      for (const agentId of createdAgentIds) scheduleAgentLifecycle(db, agentId);
+      if (createdAgentIds.length > 0) await reconcileAgentsBudgetHolds(db, result.company.id, createdAgentIds).catch((err) => {
+        logger.warn({ err, companyId: result.company.id }, "Budget holds for imported agents remain pending");
+      });
       return result;
     }
     // The importing board user brings a CEO's recorded hiring denial with the
@@ -5382,16 +5444,25 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         for (const agent of runnerSelections) {
           const config = input.adapterOverrides?.[agent.slug]?.adapterConfig ?? agent.adapterConfig;
           if (config.provider === "muse") {
-            if (experimental.enableMuse !== true || experimental.enableNativeRunner !== true) throw unprocessable("Muse and Paperclip Runner must be enabled before importing a Muse agent.", {code:"paperclip_runner_muse_disabled"});
+            if (experimental.enableMuse !== true) throw unprocessable("Muse must be enabled before importing a Muse agent.", {code:"paperclip_runner_muse_disabled"});
+          } else if (config.provider === "claude_duet") {
+            if (!experimental.enableClaudeDuet) throw unprocessable("Enable Claude Duet before importing this agent.", {
+              code: "paperclip_runner_duet_disabled",
+            });
           } else if (config.provider === "openai_dot") {
             if (experimental.enableOpenAiDot !== true) throw unprocessable(
               "OpenAI Dot is experimental and disabled on this instance.",
               { code: "paperclip_runner_dot_disabled" },
             );
-          } else if (config.provider !== "codex" && config.provider !== "opencode" && config.provider !== undefined && !["claude_local", "pi_local", "grok_local"].includes(agentHarnessType("paperclip_runner", config)) && experimental.enableNativeRunner !== true) {
-            throw unprocessable(
-              "Paperclip Runner is experimental and disabled on this instance.",
-              { code: "paperclip_runner_rollout_disabled" },
+          } else if (config.provider === "azure_foundry") {
+            if (experimental.enableAzureFoundry !== true) throw unprocessable(
+              "Azure Foundry is experimental and disabled on this instance.",
+              { code: "paperclip_runner_azure_foundry_disabled" },
+            );
+          } else if (config.provider === "aws_agentcore" && isAwsAgentCoreRuntimeAgentConfig(config)) {
+            if (experimental.enableAwsAgentcore !== true) throw unprocessable(
+              "AWS Bedrock & AgentCore is experimental and disabled on this instance.",
+              { code: "paperclip_runner_aws_agentcore_disabled" },
             );
           }
         }
@@ -5742,6 +5813,15 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               if (retainedNative.adapterConfig[field] !== undefined) baseAdapterConfig[field] = retainedNative.adapterConfig[field];
             }
           }
+          // A connector belongs to the target agent. A manifest cannot supply or replace it.
+          if (selectedAdapterType === "paperclip_runner" && baseAdapterConfig.provider === "claude_duet") {
+            delete baseAdapterConfig.externalBindingId;
+            if (existingImportAgent?.adapterType === "paperclip_runner" &&
+                existingImportAgent.adapterConfig.provider === "claude_duet" &&
+                typeof existingImportAgent.adapterConfig.externalBindingId === "string") {
+              baseAdapterConfig.externalBindingId = existingImportAgent.adapterConfig.externalBindingId;
+            }
+          }
           const normalizedAdapter = await prepareImportedAgentAdapter(
             targetCompany.id,
             selectedAdapterType,
@@ -5837,6 +5917,13 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             ...automationPausePatch,
             status: pauseAutomations ? "paused" : "idle",
           }, { createdByUserId: actorUserId, createdByAgentId: actorAgentId, createdByAgentCompanyId: actorAgentCompanyId ?? undefined });
+          if (actorAgentId) {
+            const { publication } = await persistActivity(db, {
+              companyId: targetCompany.id, actorType: "agent", actorId: actorAgentId, action: "agent.created",
+              entityType: "agent", entityId: created.id, details: { name: created.name, role: created.role, imported: true },
+            });
+            options?.interactionPublications?.push(publication);
+          }
           created = await applyImportedCeoHiringDenial(targetCompany.id, created, manifestAgent.permissions) ?? created;
           await access.ensureMembership(targetCompany.id, "agent", created.id, "member", "active");
           await access.setPrincipalPermission(
@@ -6025,16 +6112,15 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           }
           importedProjectWorkspaceIdByProjectSlug.set(planProject.slug, projectWorkspaceIdByKey);
 
-          const hydratedProjectExecutionWorkspacePolicy = importPortableProjectExecutionWorkspacePolicy(
-            planProject.slug,
-            manifestProject.executionWorkspacePolicy,
-            projectWorkspaceIdByKey,
-            warnings,
-          );
-          if (hydratedProjectExecutionWorkspacePolicy) {
-            await projects.update(projectId, {
-              executionWorkspacePolicy: hydratedProjectExecutionWorkspacePolicy,
-            });
+          // Packages exported before the policy default was folded into isPrimary still carry this key.
+          const legacyDefaultWorkspaceKey = asString(manifestProject.executionWorkspacePolicy?.defaultProjectWorkspaceKey);
+          if (legacyDefaultWorkspaceKey) {
+            const legacyDefaultWorkspaceId = projectWorkspaceIdByKey.get(legacyDefaultWorkspaceKey);
+            if (legacyDefaultWorkspaceId) {
+              await projects.updateWorkspace(projectId, legacyDefaultWorkspaceId, { isPrimary: true });
+            } else {
+              warnings.push(`Project ${planProject.slug} references missing workspace key ${legacyDefaultWorkspaceKey}; imported without changing the primary workspace.`);
+            }
           }
         }
       }
@@ -6147,6 +6233,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               variables: null,
               triggers: [],
             };
+            // `requester: null` below is safe: the import routes refuse support sessions, and
+            // "agent_safe" mode, which a catalog team uses, allows nobody a webhook trigger.
             const createdRoutine = await routines.create(targetCompany.id, {
               projectId,
               goalId: null,
@@ -6198,6 +6286,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                   agentId: actorAgentId ?? null,
                   agentCompanyId: actorAgentCompanyId ?? undefined,
                   userId: actorUserId ?? null,
+                  requester: null,
                 });
                 continue;
               }
@@ -6215,6 +6304,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                   agentId: actorAgentId ?? null,
                   agentCompanyId: actorAgentCompanyId ?? undefined,
                   userId: actorUserId ?? null,
+                  requester: null,
                 });
                 continue;
               }
@@ -6226,6 +6316,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                 agentId: actorAgentId ?? null,
                 agentCompanyId: actorAgentCompanyId ?? undefined,
                 userId: actorUserId ?? null,
+                requester: null,
               });
             }
             continue;
@@ -6370,8 +6461,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             if (sha256HexOfBytes(body) !== attachmentEntry.sha256) {
               throw unprocessable(`Attachment blob ${blobPath} does not match its declared sha256; the package is corrupted or was tampered with.`);
             }
-            if (body.length > MAX_ATTACHMENT_BYTES) {
-              warnings.push(`Task ${manifestIssue.slug} attachment ${attachmentLabel} was skipped because it exceeds this deployment's attachment size limit of ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)}.`);
+            if (body.length > MAX_BUFFERED_ATTACHMENT_BYTES) {
+              warnings.push(`Task ${manifestIssue.slug} attachment ${attachmentLabel} was skipped because it exceeds this deployment's attachment size limit of ${formatAttachmentSize(MAX_BUFFERED_ATTACHMENT_BYTES)}.`);
               continue;
             }
             let issueCommentId: string | null = null;

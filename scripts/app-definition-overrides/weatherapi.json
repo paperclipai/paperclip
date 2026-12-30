@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "slug": "weatherapi",
+  "name": "WeatherAPI",
+  "description": "Look up live current weather, multi-day forecasts, alerts, astronomy, timezones, and location autocomplete via WeatherAPI.",
+  "categories": [
+    "data"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/weatherapi.svg"
+  },
+  "urlPatterns": [
+    "https://api.weatherapi.com/v1/*"
+  ],
+  "docsUrl": "https://www.weatherapi.com/docs/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://www.weatherapi.com/docs/",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "weatherapi_get_current",
+      "weatherapi_get_forecast",
+      "weatherapi_search_locations",
+      "weatherapi_get_astronomy",
+      "weatherapi_get_timezone"
+    ],
+    "write": [],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "weatherapi-default-v1",
+    "version": 1,
+    "title": "Tell agents to use WeatherAPI",
+    "text": "Use WeatherAPI for read-only weather conditions, multi-day forecasts, weather alerts, sunrise/sunset astronomy, and location timezones. Use location search first when a city name is ambiguous."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect WeatherAPI",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect a WeatherAPI account with its API key.",
+      "defaults": {
+        "serverUrl": "https://api.weatherapi.com/v1"
+      },
+      "guidanceMd": "Copy your API key from the WeatherAPI account dashboard. Paperclip stores the key in the encrypted vault and attaches it securely on upstream requests.",
+      "riskTier": "S2",
+      "askFirstRiskLevels": [],
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Your WeatherAPI key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Enter WeatherAPI key",
+          "secret": true,
+          "helperMd": "Copy your API key from https://www.weatherapi.com/my/."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://www.weatherapi.com/my/",
+        "docs": "https://www.weatherapi.com/docs/"
+      }
+    }
+  ]
+}

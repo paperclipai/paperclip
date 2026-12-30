@@ -11,7 +11,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -19,12 +19,16 @@ import {
   agents,
   agentTaskSessions,
   agentWakeupRequests,
+  assets,
   companyMemberships,
   companies,
   createDb,
   heartbeatRuns,
-  issueComments,
+  issueAttachments,
+  issueCommentReactions, issueComments,
+  fastResponseRequests,
   issueTreeHolds,
+  issueReferenceMentions,
   issueThreadInteractions,
   issueRecoveryActions,
   issues,
@@ -34,6 +38,11 @@ import {
   startRecoveryPostgres,
 } from "./helpers/recovery-postgres.js";
 import { issueService } from "../services/issues.js";
+import { withReplyContext } from "../services/comment-replies.js";
+import { activityService } from "../services/activity.js";
+import { taskSessionContainsUndoneTurn } from "../services/message-undo.js";
+import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
+import { getIssueContinuationSummaryDocument, refreshIssueContinuationSummary } from "../services/issue-continuation-summary.js";
 import { documentService } from "../services/documents.js";
 import { getTaskPlanContext } from "../services/task-plan-context.js";
 import { terminalizeLegacyExecution, LEGACY_RECOVERY_CAUSE } from "../services/legacy-execution-recovery.js";
@@ -42,6 +51,7 @@ import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-uti
 import { instanceSettingsService } from "../services/instance-settings.js";
 import {
   AGENT_CHAT_DIRECTIVE,
+  renderAgentChatDirective,
   conversationNativeDecision,
   deliverConversationComments,
   conversationReplay,
@@ -286,6 +296,9 @@ import {
       expect(addedEvents).toHaveLength(1);
 
       expect((await db.select().from(issueTreeHolds).where(eq(issueTreeHolds.id, pause.id)))[0].status).toBe("released");
+      const sent = await request(app).post(`/api/issues/${chatId}/comments`).send({ body: "Hello", clientRequestId: randomUUID() });
+      expect(sent.status).toBe(201);
+      expect(await db.select().from(fastResponseRequests).where(eq(fastResponseRequests.issueId, chatId))).toHaveLength(0);
       const local = await request(appFor()).post(path);
       expect(local.body.conversationUserId).toBe("local-board");
       await instanceSettingsService(db).updateExperimental({
@@ -299,6 +312,72 @@ import {
         enableAgentChat: true,
       });
     });
+    it("keeps replies, reactions and the update setting inside one person's chat", async () => {
+      const user = randomUUID();
+      const chat = await create(user), otherChat = await create();
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: user, status: "active", membershipRole: "operator" });
+      await ensureHumanRoleDefaultGrants(db, { companyId, principalId: user, membershipRole: "operator", grantedByUserId: null });
+      const [asked, answered] = await db.insert(issueComments).values([
+        { companyId, issueId: chat.id, authorType: "user", authorUserId: user, body: "Which date?" },
+        { companyId, issueId: chat.id, authorType: "agent", authorAgentId: agentId, body: "Friday works." },
+      ]).returning();
+      const [foreign] = await db.insert(issueComments).values({ companyId, issueId: otherChat.id, authorType: "user", authorUserId: otherChat.conversationUserId, body: "Elsewhere" }).returning();
+      const appAs = (actor: Record<string, unknown>) => {
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => { req.actor = actor as typeof req.actor; next(); });
+        app.use("/api", issueRoutes(db, {} as never));
+        app.use(errorHandler);
+        return app;
+      };
+      const board = (userId: string, companyIds = [companyId]) => ({ type: "board", userId, source: "session", companyIds,
+        memberships: companyIds.map(id => ({ companyId: id, status: "active", membershipRole: "owner" })) });
+      const run = await runFor(chat.id, asked.id), taskRun = await runFor(otherChat.id, foreign.id);
+      const agent = (runId: string) => ({ type: "agent", agentId, companyId, source: "agent_jwt", runId });
+      const owner = appAs(board(user)), reactions = `/api/issues/${chat.id}/comment-reactions`, settings = `/api/issues/${chat.id}/chat-settings`;
+
+      expect((await request(owner).post(reactions).send({ commentId: answered.id, emoji: "👍" })).body)
+        .toMatchObject({ commentId: answered.id, reactions: [{ emoji: "👍", actors: [{ type: "user", id: user }] }] });
+      expect((await request(owner).post(reactions).send({ commentId: answered.id, emoji: "👍" })).body.reactions[0].actors).toHaveLength(1);
+      expect((await request(appAs(agent(run.id))).post(reactions).send({ emoji: "🎉" })).body).toMatchObject({ commentId: asked.id });
+      const listed = (await request(owner).get(`/api/issues/${chat.id}/comments`)).body;
+      expect(listed.find((comment: { id: string }) => comment.id === asked.id).reactions).toMatchObject([{ emoji: "🎉", actors: [{ type: "agent" }] }]);
+      expect((await request(owner).post(reactions).send({ commentId: answered.id, emoji: "👍", remove: true })).body.reactions).toEqual([]);
+      expect((await request(owner).post(reactions).send({ commentId: answered.id, emoji: "not an emoji" })).status).toBe(400);
+      expect((await request(owner).post(reactions).send({ commentId: foreign.id, emoji: "👍" })).status).toBe(422);
+      expect((await request(appAs(board(randomUUID(), []))).post(reactions).send({ commentId: answered.id, emoji: "👍" })).status).toBe(404);
+
+      const [otherTask] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
+      const [note] = await db.insert(issueComments).values({ companyId, issueId: otherTask.id, authorType: "user", authorUserId: user, body: "Thanks" }).returning();
+      const react = async (runId: string, remove: boolean) => (await request(appAs(agent(runId))).post(`/api/issues/${otherTask.id}/comment-reactions`)
+        .send({ commentId: note.id, emoji: "👍", remove })).status;
+      const statuses: number[] = [];
+      for (let turn = 0; turn < 21; turn += 1) statuses.push(await react(run.id, turn % 2 === 1));
+      expect(statuses).toEqual([...Array(20).fill(200), 429]);
+      expect(await react(randomUUID(), false)).toBeGreaterThanOrEqual(400);
+      expect(await db.select().from(issueCommentReactions).where(eq(issueCommentReactions.commentId, note.id))).toEqual([]);
+
+      expect((await request(owner).get(settings)).body).toMatchObject({ updateLevel: "results", updateNote: null });
+      expect((await request(appAs(agent(run.id))).put(settings).send({ updateLevel: "needs_me", updateNote: "only if you need me" })).body)
+        .toMatchObject({ updateLevel: "needs_me", updateNote: "only if you need me", updatedByType: "agent" });
+      expect((await request(appAs(agent(taskRun.id))).put(settings).send({ updateLevel: "results" })).status).toBe(403);
+      expect((await request(appAs(board(randomUUID(), []))).put(settings).send({ updateLevel: "results" })).status).toBe(404);
+      expect((await request(owner).get(settings)).body.updateLevel).toBe("needs_me");
+
+      const reply = await issueService(db).addComment(chat.id, "Then Friday.", { userId: user }, { replyToCommentId: answered.id });
+      expect(reply.replyToCommentId).toBe(answered.id);
+      expect((await withReplyContext(db, { companyId }, [{ id: reply.id, body: reply.body }]))[0].body).toContain('your message: "Friday works."');
+      await expect(issueService(db).addComment(chat.id, "Wrong chat", { userId: user }, { replyToCommentId: foreign.id })).rejects.toMatchObject({ status: 422 });
+
+      const [task] = await db.insert(issues).values({ companyId, title: "Book the hall", status: "backlog", createdByUserId: user }).returning();
+      const [question] = await db.insert(issueComments).values({ companyId, issueId: task.id, authorType: "agent", authorAgentId: agentId, body: "Which hall?" }).returning();
+      const update = (body: Record<string, unknown>) => request(owner).patch(`/api/issues/${task.id}`).send(body);
+      expect((await update({ comment: "The big one.", assigneeUserId: user, replyToCommentId: question.id })).body.comment).toMatchObject({ replyToCommentId: question.id });
+      expect((await update({ comment: "Lost.", title: "Changed", replyToCommentId: foreign.id })).status).toBe(422);
+      expect((await issueService(db).getById(task.id))?.title).toBe("Book the hall");
+      expect((await update({ title: "Changed", replyToCommentId: question.id })).status).toBe(400);
+    });
+
     it("deduplicates concurrent message retries and preserves recoverable delivery", async () => {
       const issue = await create();
       const clientRequestId = randomUUID();
@@ -513,25 +592,6 @@ import {
         issueId: conversation.id, key: "plan", format: "markdown", body: "Pre-reset chat draft",
       });
       expect(await getTaskPlanContext({ db, companyId, issueId: conversation.id })).toBeNull();
-      await documentService(db).upsertIssueDocument({
-        issueId: task.id,
-        key: "plan",
-        format: "markdown",
-        body: "QUARANTINED_PLAN_BODY",
-        baseRevisionId: revision.latestRevisionId,
-        sourceTrust: {
-          preset: "low_trust_review",
-          disposition: "quarantined",
-          sourceIssueId: task.id,
-          sourceRunId: randomUUID(),
-          sourceAgentId: agentId,
-        },
-      });
-      expect((await getTaskPlanContext({ db, companyId, issueId: task.id }))?.body)
-        .not.toContain("QUARANTINED_PLAN_BODY");
-      expect((await getTaskPlanContext({
-        db, companyId, issueId: task.id, exposeLowTrustRaw: true,
-      }))?.body).toBe("QUARANTINED_PLAN_BODY");
     });
     it("keeps concurrent delivery and multiple resets in separate ordered queue entries", async () => {
       const issue = await create();
@@ -877,7 +937,7 @@ import {
       if (!scenario.ordinary) expect(after.conversationSessionGeneration).toBe(scenario.generation);
     });
 
-    it.each(["answered", "new-message", "response-less", "failed", "stale-session", "failed-gap", "missing-gap"])("settles a historical question using completed conversation progress (%s)", async scenario => {
+    it.each(["answered", "steered-answer", "reacted", "new-message", "response-less", "failed", "stale-session", "failed-gap", "missing-gap"])("settles a historical question using completed conversation progress (%s)", async scenario => {
       const chat = await create();
       const svc = issueService(db);
       const first = await svc.addComment(chat.id, "Which color?", { userId: "local-board" });
@@ -892,9 +952,14 @@ import {
           await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, failed.id));
         }
       }
+      const opener = scenario === "steered-answer"
+        ? await svc.addComment(chat.id, "Think about Europe.", { userId: "local-board" }) : null;
       const newer = await svc.addComment(chat.id, "What is the capital of France?", { userId: "local-board" });
-      const replyRun = await runFor(chat.id, newer.id, { conversationSessionGeneration: 0 });
-      if (scenario !== "response-less") await svc.addComment(chat.id, "Paris.", { agentId, runId: replyRun.id });
+      const replyRun = await runFor(chat.id, (opener ?? newer).id, { conversationSessionGeneration: 0 });
+      if (opener) await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
+        [newer.id]: { status: "acknowledged" } } } }).where(eq(heartbeatRuns.id, replyRun.id));
+      if (scenario === "reacted") await db.insert(issueCommentReactions).values({ companyId, issueId: chat.id, commentId: newer.id, agentId, emoji: "👍", createdByRunId: replyRun.id });
+      else if (scenario !== "response-less") await svc.addComment(chat.id, "Paris.", { agentId, runId: replyRun.id });
       await db.update(heartbeatRuns).set({ status: scenario === "failed" ? "failed" : "succeeded",
         ...(scenario === "stale-session" ? { contextSnapshot: { ...replyRun.contextSnapshot, conversationSessionGeneration: 99 } } : {}) }).where(eq(heartbeatRuns.id, replyRun.id));
       const answerRun = await runFor(chat.id, first.id, { source: "issue.interaction.respond", interactionId: question.id,
@@ -902,7 +967,7 @@ import {
       const prepared = await prepareConversationTurn(db, answerRun);
       const preparedContext: Record<string, unknown> = prepared.context;
       expect(preparedContext.wakeCommentId).toBe(first.id);
-      expect(preparedContext.conversationReplyBoundaryCommentId).toBe(["answered", "new-message"].includes(scenario) ? newer.id : first.id);
+      expect(preparedContext.conversationReplyBoundaryCommentId).toBe(["answered", "steered-answer", "reacted", "new-message"].includes(scenario) ? newer.id : first.id);
       // A retry reuses the frozen boundary, even if another message has arrived.
       if (scenario === "new-message") await svc.addComment(chat.id, "New instructions while you answer", { userId: "local-board" });
       const retry = await prepareConversationTurn(db, { ...answerRun, contextSnapshot: prepared.context });
@@ -911,13 +976,13 @@ import {
       await svc.addComment(chat.id, "You chose Blue.", { agentId, runId: answerRun.id });
       expect(await settleConversationTurn(db, { ...answerRun, status: "succeeded", contextSnapshot: prepared.context })).toBe(true);
       const [settled] = await db.select().from(issues).where(eq(issues.id, chat.id));
-      expect(settled.conversationState).toBe(scenario === "answered" ? "waiting" : "active");
+      expect(settled.conversationState).toBe(["answered", "steered-answer", "reacted"].includes(scenario) ? "waiting" : "active");
       expect(retryContext.conversationReplayThroughCommentId).toBe(preparedContext.conversationReplayThroughCommentId);
       const replay = await conversationReplay(db, companyId, chat.id, first.id,
         preparedContext.conversationReplayThroughCommentId as string);
-      if (["answered", "new-message"].includes(scenario)) {
+      if (["answered", "steered-answer", "reacted", "new-message"].includes(scenario)) {
         expect(replay).toContain("What is the capital of France?");
-        expect(replay).toContain("Paris.");
+        if (scenario !== "reacted") expect(replay).toContain("Paris.");
       } else {
         expect(replay).not.toContain("What is the capital of France?");
         expect(replay).not.toContain("Paris.");
@@ -925,6 +990,24 @@ import {
       expect(replay).not.toContain("This request still needs an answer.");
       expect(replay).not.toContain("New instructions while you answer");
       expect(replay).not.toContain("You chose Blue.");
+    });
+
+    it("parks a turn that only reacted to the message", async () => {
+      const issue = await create();
+      const message = await issueService(db).addComment(issue.id, "Perfect, thanks!", { userId: "local-board" });
+      const run = await runFor(issue.id, message.id);
+      const prepared = await prepareConversationTurn(db, run);
+      const succeeded = { ...run, contextSnapshot: prepared.context, status: "succeeded" };
+      const react = (emoji: string, createdByRunId: string | null) => db.insert(issueCommentReactions)
+        .values({ companyId, issueId: issue.id, commentId: message.id, agentId, emoji, createdByRunId });
+      await react("🎉", null);
+      await react("👀", run.id);
+      expect(await settleConversationTurn(db, succeeded)).toBe(false);
+      await react("👍", run.id);
+      expect(await settleConversationTurn(db, { ...succeeded, status: "failed" })).toBe(false);
+      expect(await settleConversationTurn(db, succeeded)).toBe(true);
+      const [idle] = await db.select().from(issues).where(eq(issues.id, issue.id));
+      expect(isWaitingConversation(idle)).toBe(true);
     });
 
     it("only parks answered turns and preserves idle across recovery classification", async () => {
@@ -969,6 +1052,249 @@ import {
         }),
       ).toBeNull();
     });
+
+    describe("undoing the last message", () => {
+      const at = (minute: number) => new Date(Date.UTC(2026, 0, 5, 9, minute));
+      const appFor = (userId: string, actor: Record<string, unknown> = {}) => {
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => {
+          req.actor = { type: "board", source: "session", userId, companyIds: [companyId], ...actor } as typeof req.actor;
+          next();
+        });
+        app.use("/api", issueRoutes(db, { wakeup: async () => null } as never));
+        app.use(errorHandler);
+        return app;
+      };
+      async function member() {
+        const userId = randomUUID();
+        await db.insert(companyMemberships).values({
+          companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "operator",
+        });
+        await ensureHumanRoleDefaultGrants(db, { companyId, principalId: userId, membershipRole: "operator", grantedByUserId: null });
+        return userId;
+      }
+      const task = () => issueService(db).create(companyId, { title: "Undo", assigneeAgentId: agentId, status: "in_progress" });
+      async function say(issueId: string, body: string, minute: number, author: Partial<typeof issueComments.$inferInsert>) {
+        return (await db.insert(issueComments).values({
+          companyId, issueId, body, createdAt: at(minute), updatedAt: at(minute),
+          authorType: author.authorAgentId ? "agent" : "user", ...author,
+        }).returning())[0]!;
+      }
+      async function work(issueId: string, minute: number, overrides: Partial<typeof heartbeatRuns.$inferInsert> = {}) {
+        return (await db.insert(heartbeatRuns).values({
+          companyId, agentId, issueId, status: "succeeded", runtimeMode: "legacy",
+          createdAt: at(minute), startedAt: at(minute), finishedAt: at(minute + 1),
+          contextSnapshot: { issueId, taskKey: issueId }, ...overrides,
+        }).returning())[0]!;
+      }
+      async function attach(issueId: string, issueCommentId: string, originalFilename: string) {
+        const [asset] = await db.insert(assets).values({
+          companyId, provider: "local_disk", objectKey: randomUUID(), contentType: "text/plain", byteSize: 4,
+          sha256: "0".repeat(64), originalFilename,
+        }).returning();
+        return (await db.insert(issueAttachments).values({ companyId, issueId, issueCommentId, assetId: asset!.id }).returning())[0]!;
+      }
+      const undo = (userId: string, issueId: string, commentId: string) =>
+        request(appFor(userId)).post(`/api/issues/${issueId}/comments/${commentId}/undo`);
+      const comment = async (id: string) => (await db.select().from(issueComments).where(eq(issueComments.id, id)))[0]!;
+      const undoEntries = (issueId: string) => db.select().from(activityLog).where(and(
+        eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.message_undone"),
+      ));
+
+      it("returns the message to its author and takes the turn out of the conversation", async () => {
+        const user = await member();
+        const issue = await task();
+        const first = await say(issue.id, "Draft the brief", 0, { authorUserId: user });
+        const firstRun = await work(issue.id, 1, { resultJson: { summary: "Drafted the brief" } });
+        const firstReply = await say(issue.id, "Here is the brief", 2, { authorAgentId: agentId, createdByRunId: firstRun.id });
+        const last = await say(issue.id, "Now rewrite it as a poem\n\n[notes.txt](/x)", 10, { authorUserId: user });
+        const file = await attach(issue.id, last.id, "notes.txt");
+        const lastRun = await work(issue.id, 11, { status: "cancelled", resultJson: { summary: "Half a poem" } });
+        const lastReply = await say(issue.id, "Roses are red", 12, { authorAgentId: agentId, createdByRunId: lastRun.id });
+        const otherTask = await task();
+        const otherRun = await work(otherTask.id, 12);
+        const bystander = await say(issue.id, "Linked from another task", 13, { authorAgentId: agentId, createdByRunId: otherRun.id });
+        const [question] = await db.insert(issueThreadInteractions).values({
+          companyId, issueId: issue.id, kind: "ask_user_questions", createdByAgentId: agentId, sourceRunId: lastRun.id,
+          payload: { version: 1, questions: [{ id: "form", prompt: "Which form?", selectionMode: "single", options: [{ id: "a", label: "Sonnet" }] }] },
+          createdAt: at(12),
+        }).returning();
+        const [session] = await db.insert(agentTaskSessions).values({
+          companyId, agentId, adapterType: "process", taskKey: issue.id, lastRunId: lastRun.id, sessionParamsJson: { sessionId: "s" },
+        }).returning();
+        const fence = (value = session!) =>
+          taskSessionContainsUndoneTurn(db, { companyId, agentId, issueId: issue.id, session: value });
+        expect(await fence()).toBe(false);
+
+        const response = await undo(user, issue.id, last.id);
+        expect(response.status).toBe(200);
+        expect(response.body).toMatchObject({
+          commentId: last.id, body: "Now rewrite it as a poem\n\n[notes.txt](/x)", undoneReplyIds: [lastReply.id],
+          attachments: [{ id: file.id, issueCommentId: null, originalFilename: "notes.txt", contentPath: `/api/attachments/${file.id}/content` }],
+        });
+
+        for (const id of [last.id, lastReply.id]) {
+          expect(await comment(id)).toMatchObject({ deletedByUserId: user, undoneAt: expect.any(Date), deletedAt: expect.any(Date) });
+        }
+        for (const id of [first.id, firstReply.id, bystander.id]) {
+          expect(await comment(id)).toMatchObject({ deletedAt: null, undoneAt: null });
+        }
+        expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, question!.id)))[0])
+          .toMatchObject({ status: "expired", result: { outcome: "withdrawn" } });
+
+        const runs = await activityService(db).runsForIssue(companyId, issue.id, user, undefined, undefined, { skipLivenessBackfill: true });
+        expect(Object.fromEntries(runs.map((run) => [run.runId, run.undoneFrom && new Date(run.undoneFrom)]))).toMatchObject({
+          [firstRun.id]: null, [lastRun.id]: last.createdAt,
+        });
+
+        const [entry] = await undoEntries(issue.id);
+        expect(entry).toMatchObject({
+          actorType: "user", actorId: user,
+          details: {
+            commentId: last.id, undoneReplyIds: [lastReply.id], undoneRunIds: [lastRun.id],
+            attachmentIds: [file.id], withdrawnInteractionIds: [question!.id],
+          },
+        });
+
+        expect(await fence()).toBe(true);
+        const handoff = await buildNativeSessionHandoff({ db, companyId, issueId: issue.id, agentId, before: new Date() });
+        expect(handoff).toContain("Draft the brief");
+        expect(handoff).toContain("Drafted the brief");
+        expect(handoff).not.toMatch(/poem|Roses/);
+        const nextRun = await work(issue.id, 20, { createdAt: new Date(), startedAt: new Date(), finishedAt: null });
+        expect(await fence({ ...session!, lastRunId: nextRun.id })).toBe(false);
+
+        const resent = await issueService(db).addComment(issue.id, "As a haiku", { userId: user }, { attachmentIds: [file.id] });
+        expect((await db.select().from(issueAttachments).where(eq(issueAttachments.id, file.id)))[0]!.issueCommentId).toBe(resent.id);
+
+        expect(await undo(user, issue.id, last.id)).toMatchObject({ status: 200, body: { body: null, attachments: [] } });
+        expect(await undoEntries(issue.id)).toHaveLength(1);
+      });
+
+      it("rewinds only what followed a message that joined a run already in progress", async () => {
+        const user = await member();
+        const issue = await task();
+        await say(issue.id, "Draft the brief", 0, { authorUserId: user });
+        const run = await work(issue.id, 1, { status: "cancelled", finishedAt: at(15), resultJson: { summary: "Limerick" } });
+        const before = await say(issue.id, "Outline is ready", 5, { authorAgentId: agentId, createdByRunId: run.id });
+        const last = await say(issue.id, "Make it a limerick", 10, { authorUserId: user });
+        const after = await say(issue.id, "There once was a brief", 12, { authorAgentId: agentId, createdByRunId: run.id });
+        const later = await say(issue.id, "Whose limerick was short", 13, { authorAgentId: agentId, createdByRunId: run.id });
+        const referenced = await task();
+        await db.insert(issueReferenceMentions).values([before, after, later].map((source) => ({
+          companyId, sourceIssueId: issue.id, targetIssueId: referenced.id, sourceKind: "comment" as const, sourceRecordId: source.id,
+        })));
+        await db.insert(activityLog).values({
+          companyId, actorType: "user", actorId: user, action: "issue.queued_comment_steered", entityType: "issue", entityId: issue.id,
+          details: { commentId: last.id, targetRunId: run.id, duplicate: false },
+        });
+        expect((await undo(user, issue.id, last.id)).body.undoneReplyIds.sort()).toEqual([after.id, later.id].sort());
+        expect((await comment(before.id)).deletedAt).toBeNull();
+        expect(await comment(last.id)).toMatchObject({ undoneAt: expect.any(Date), undoneRunId: run.id });
+        for (const reply of [after, later]) {
+          expect(await comment(reply.id)).toMatchObject({ undoneAt: expect.any(Date), undoneRunId: null, deletedByUserId: user });
+        }
+        const mentions = await db.select({ id: issueReferenceMentions.sourceRecordId }).from(issueReferenceMentions)
+          .where(inArray(issueReferenceMentions.sourceRecordId, [before.id, after.id, later.id]));
+        expect(mentions).toEqual([{ id: before.id }]);
+        const [projected] = await activityService(db).runsForIssue(companyId, issue.id, user, undefined, undefined, { skipLivenessBackfill: true });
+        expect({ ...projected, undoneFrom: new Date(projected!.undoneFrom!) }).toMatchObject({ runId: run.id, undoneFrom: last.createdAt });
+        expect(await taskSessionContainsUndoneTurn(db, {
+          companyId, agentId, issueId: issue.id, session: { lastRunId: run.id, updatedAt: at(15) },
+        })).toBe(true);
+        const handoff = await buildNativeSessionHandoff({ db, companyId, issueId: issue.id, agentId, before: new Date() });
+        expect(handoff).toContain("Outline is ready");
+        expect(handoff).not.toMatch(/limerick|There once/i);
+      });
+
+      it("keeps the reply to an earlier message that arrived while this one was waiting", async () => {
+        const user = await member();
+        const issue = await task();
+        await say(issue.id, "Draft the brief", 0, { authorUserId: user });
+        const first = await work(issue.id, 1, { finishedAt: at(12), resultJson: { summary: "Drafted the brief" } });
+        const last = await say(issue.id, "Then translate it", 10, { authorUserId: user });
+        const firstReply = await say(issue.id, "Here is the brief", 11, { authorAgentId: agentId, createdByRunId: first.id });
+        const second = await work(issue.id, 12, { status: "cancelled", startedAt: null });
+        const response = await undo(user, issue.id, last.id);
+        expect(response).toMatchObject({ status: 200, body: { undoneReplyIds: [] } });
+        expect((await comment(firstReply.id)).deletedAt).toBeNull();
+        expect((await undoEntries(issue.id))[0]!.details).toMatchObject({ undoneRunIds: [second.id] });
+        expect(await taskSessionContainsUndoneTurn(db, {
+          companyId, agentId, issueId: issue.id, session: { lastRunId: first.id, updatedAt: at(12) },
+        })).toBe(false);
+        expect(await buildNativeSessionHandoff({ db, companyId, issueId: issue.id, agentId, before: new Date() })).toContain("Drafted the brief");
+      });
+
+      it("keeps a session that never saw the undone message", async () => {
+        const user = await member();
+        const issue = await task();
+        const earlier = await work(issue.id, 1);
+        const last = await say(issue.id, "Never mind", 10, { authorUserId: user });
+        await work(issue.id, 10, { status: "cancelled", startedAt: null, finishedAt: at(11) });
+        expect((await undo(user, issue.id, last.id)).status).toBe(200);
+        expect(await taskSessionContainsUndoneTurn(db, {
+          companyId, agentId, issueId: issue.id, session: { lastRunId: earlier.id, updatedAt: at(2) },
+        })).toBe(false);
+      });
+
+      it("ignores a continuation summary that an undone run wrote", async () => {
+        const user = await member();
+        const issue = await task();
+        const agent = { id: agentId, name: "Planner", adapterType: "process" };
+        const summarize = async (minute: number, error: string, createdAt = at(minute)) => {
+          const run = await work(issue.id, minute, { status: "failed", createdAt });
+          return refreshIssueContinuationSummary({ db, issueId: issue.id, agent, run: { id: run.id, status: "failed", error } });
+        };
+        const summary = async () => (await getIssueContinuationSummaryDocument(db, issue.id))!.body;
+        await summarize(1, "kept-failure");
+        const last = await say(issue.id, "Try the other way", 10, { authorUserId: user });
+        await summarize(11, "undone-failure");
+        expect(await summary()).toContain("undone-failure");
+        expect((await undo(user, issue.id, last.id)).status).toBe(200);
+        expect(await summary()).toContain("kept-failure");
+        expect(await summary()).not.toContain("undone-failure");
+        const handoff = await buildNativeSessionHandoff({ db, companyId, issueId: issue.id, agentId, before: new Date() });
+        expect(handoff).toContain("kept-failure");
+        expect(handoff).not.toContain("undone-failure");
+        expect(await summarize(20, "later-failure", new Date())).not.toBeNull();
+        expect(await summary()).toContain("later-failure");
+      });
+
+      it("refuses anything but the sender's own last message, and only once the agent has stopped", async () => {
+        const [user, colleague] = [await member(), await member()];
+        const issue = await task();
+        const older = await say(issue.id, "First", 0, { authorUserId: user });
+        const reply = await say(issue.id, "Sure", 1, { authorAgentId: agentId });
+        const last = await say(issue.id, "Second", 10, { authorUserId: user });
+        const running = await work(issue.id, 11, { status: "running", finishedAt: null });
+        const path = `/api/issues/${issue.id}/comments/${last.id}/undo`;
+
+        expect((await undo(colleague, issue.id, last.id)).status).toBe(403);
+        expect((await undo(user, issue.id, reply.id)).status).toBe(403);
+        expect((await undo(user, issue.id, randomUUID())).status).toBe(404);
+        expect((await undo(user, (await task()).id, last.id)).status).toBe(404);
+        expect((await request(appFor(user, { companyIds: [] })).post(path)).status).toBe(404);
+        expect((await request(appFor(user, { type: "agent", agentId, companyId, source: "agent_key" })).post(path)).status).toBe(403);
+        expect(await undo(user, issue.id, older.id)).toMatchObject({ status: 409, body: { details: { code: "not_last_message" } } });
+        expect(await undo(user, issue.id, last.id)).toMatchObject({
+          status: 409, body: { details: { code: "undo_run_active", runIds: [running.id] } },
+        });
+        await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: at(12) }).where(eq(heartbeatRuns.id, running.id));
+        const [answered] = await db.insert(issueThreadInteractions).values({
+          companyId, issueId: issue.id, kind: "ask_user_questions", status: "answered", createdByAgentId: agentId,
+          payload: { version: 1, questions: [] }, createdAt: at(11), resolvedAt: at(12), resolvedByUserId: user,
+        }).returning();
+        expect(await undo(user, issue.id, last.id)).toMatchObject({ status: 409, body: { details: { code: "answered_since" } } });
+        await db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.id, answered!.id));
+        expect((await comment(last.id)).deletedAt).toBeNull();
+        expect(await undoEntries(issue.id)).toHaveLength(0);
+        expect((await undo(user, issue.id, last.id)).status).toBe(200);
+
+        const reset = await say(issue.id, "/new", 20, { authorUserId: user });
+        expect(await undo(user, issue.id, reset.id)).toMatchObject({ status: 409, body: { details: { code: "message_not_undoable" } } });
+      });
+    });
   },
 );
 
@@ -987,6 +1313,16 @@ describe("conversation execution wake policy", () => {
 });
 
 describe("chat prompt policy", () => {
+  it("renders one canonical company-prefixed chat directive and isolates its foldable reference", () => {
+    const rendered = renderAgentChatDirective("ACME");
+    expect(rendered.text).toBe(AGENT_CHAT_DIRECTIVE.replaceAll("/<prefix>/", "/ACME/"));
+    expect(rendered.reference).toContain("Write replies for the person, not for the API.");
+    expect(rendered.reference).not.toContain("When the person asks for a terminal or CLI command,");
+    expect(rendered.text.startsWith(rendered.reference)).toBe(true);
+    expect(rendered.text.slice(rendered.reference.length)).toMatch(/^\n\nWhen the person asks for a terminal or CLI command,/);
+    expect(renderAgentChatDirective().text).toBe(AGENT_CHAT_DIRECTIVE);
+  });
+
   it("tells chat to name records the way the person sees them instead of raw IDs, internal codes, tool names or server paths", () => {
     expect(AGENT_CHAT_DIRECTIVE).toContain("give the specific reason returned by the platform, in plain words");
     expect(AGENT_CHAT_DIRECTIVE).toContain("Write replies for the person, not for the API.");
@@ -1084,7 +1420,7 @@ describe("chat prompt policy", () => {
     expect(AGENT_CHAT_DIRECTIVE).toContain("instead of doing the work yourself, saving a file in your workspace or writing curl");
     expect(AGENT_CHAT_DIRECTIVE).toContain("Fill in values you can read here, such as this company's id");
     expect(AGENT_CHAT_DIRECTIVE).toContain("Write the Paperclip address as <your Paperclip URL>");
-    expect(AGENT_CHAT_DIRECTIVE).toContain("npx paperclipai run cancel <runId> stops a queued or running one (board users only)");
+    expect(AGENT_CHAT_DIRECTIVE).toContain("npx paperclipai run cancel <runId> stops a queued or running one (users only)");
     expect(AGENT_CHAT_DIRECTIVE).toContain("a command whose output is piped cannot open the sign-in prompt");
     const prompt = buildPaperclipTaskMarkdown({ issue: { id: "chat", identifier: "RUN-1", title: "Chat", workMode: "ask", conversationAgentId: "agent" } });
     expect(prompt).toContain("npx paperclipai issue document:get <task id or identifier> <key> --json | jq -r .body > <file name>");
@@ -1102,7 +1438,7 @@ describe("chat prompt policy", () => {
   });
 
   it("tells chat overviews to state their observation time from the message timestamp", () => {
-    expect(AGENT_CHAT_DIRECTIVE).toContain("say when that picture is from as a clock time in UTC, such as \"As of 15:26 UTC\"");
+    expect(AGENT_CHAT_DIRECTIVE).toContain("say when that picture is from as a clock time in the person's time zone when this prompt names it, such as \"As of 10:26 AM\", and otherwise in UTC, such as \"As of 15:26 UTC\"");
     expect(AGENT_CHAT_DIRECTIVE).toContain("Use the time of the person's latest message, which this prompt lists with each new comment");
   });
 
@@ -1114,7 +1450,7 @@ describe("chat prompt policy", () => {
   });
 
   it("says how to read the company link prefix from a task identifier so agent links are not guessed", () => {
-    expect(AGENT_CHAT_DIRECTIVE).toContain("The company prefix is the part of a task identifier before its final hyphen and number: for task RUN-1 the prefix is RUN.");
+    expect(AGENT_CHAT_DIRECTIVE).toContain("If none is stated, it is the part of a task identifier before its final hyphen and number: for task RUN-1 the prefix is RUN.");
     expect(AGENT_CHAT_DIRECTIVE).toContain("Never build a prefix from the company name");
     const prompt = buildPaperclipTaskMarkdown({ issue: { id: "chat", identifier: "RUN-1", title: "Chat", workMode: "ask", conversationAgentId: "agent" } });
     expect(prompt).toContain("for task RUN-1 the prefix is RUN");
@@ -1174,11 +1510,11 @@ describe("chat prompt policy", () => {
     expect(prompt).toContain("/<prefix>/projects/<projectId>");
   });
 
-  it("says the task-chat lab exists only under pnpm dev in the person's own checkout", () => {
-    expect(AGENT_CHAT_DIRECTIVE).toContain("Some developer labs, including the task-chat interaction lab at /<prefix>/dev/task-chat-lab, are registered only in a development build of the UI");
+  it("says dev-only and retired developer labs are absent from production builds", () => {
+    expect(AGENT_CHAT_DIRECTIVE).toContain("Some developer labs are registered only in a development build of the UI, and historical dev routes such as /<prefix>/dev/task-chat-lab have been retired");
     expect(AGENT_CHAT_DIRECTIVE).not.toContain("Developer labs, such as");
-    expect(AGENT_CHAT_DIRECTIVE).toContain("the design guide and the ux-lab pages, are registered in every build");
-    expect(AGENT_CHAT_DIRECTIVE).toContain("running pnpm dev in their own Paperclip checkout and visiting /<prefix>/dev/task-chat-lab");
+    expect(AGENT_CHAT_DIRECTIVE).toContain("The design guide at /<prefix>/design-guide is registered in every build");
+    expect(AGENT_CHAT_DIRECTIVE).toContain("Tell the person that /<prefix>/dev/task-chat-lab is not available in production builds");
     const prompt = buildPaperclipTaskMarkdown({ issue: { id: "chat", identifier: null, title: "Chat", workMode: "ask", conversationAgentId: "agent" } });
     expect(prompt).toContain("/<prefix>/dev/task-chat-lab");
   });
@@ -1186,13 +1522,16 @@ describe("chat prompt policy", () => {
   it("links reference pages for a component or chat state instead of creating a real card or a mock", () => {
     const app = readFileSync(new URL("../../../ui/src/App.tsx", import.meta.url), "utf8");
     expect(app).toMatch(/<Route\s+path="design-guide"/);
-    for (const lab of ["responsible-user-denial", "bootstrap-setup", "cross-issue-collaboration"]) {
-      expect(app).toMatch(new RegExp(`<Route\\s+path="ux-lab/${lab}"`));
-      expect(AGENT_CHAT_DIRECTIVE).toContain(`/ux-lab/${lab}`);
-    }
+    expect(app).toMatch(/import\.meta\.env\.DEV[\s\S]*?<Route\s+path="tests\/perf\/long-thread"[\s\S]*?<Route\s+path="ux-lab\/responsible-user-denial"/);
+    expect(app).not.toMatch(/<Route\s+path="dev\/task-chat-lab"/);
+    expect(app).not.toMatch(/<Route\s+path="ux-lab\/bootstrap-setup"/);
+    expect(app).not.toMatch(/<Route\s+path="ux-lab\/cross-issue-collaboration"/);
+    expect(AGENT_CHAT_DIRECTIVE).toContain("/ux-lab/responsible-user-denial");
+    expect(AGENT_CHAT_DIRECTIVE).not.toContain("/ux-lab/bootstrap-setup");
+    expect(AGENT_CHAT_DIRECTIVE).not.toContain("/ux-lab/cross-issue-collaboration");
     expect(AGENT_CHAT_DIRECTIVE).toContain("link its existing reference page instead of creating a real card, request or record and instead of drawing a mock");
     expect(AGENT_CHAT_DIRECTIVE).toContain("the design guide at /<prefix>/design-guide shows the standard components, including the pending question card");
-    expect(AGENT_CHAT_DIRECTIVE).toContain("The ux-lab pages take no company prefix.");
+    expect(AGENT_CHAT_DIRECTIVE).toContain("takes no company prefix");
     expect(AGENT_CHAT_DIRECTIVE).toContain("synthetic presentation fixtures, not proof that the live flow works");
   });
 

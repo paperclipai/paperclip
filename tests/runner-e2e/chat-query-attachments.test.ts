@@ -44,14 +44,13 @@ it("independently resolves declared receipt IDs and rejects undeclared, duplicat
 });
 
 it.each([
-  ["status-cards.explain-card", "selected-status-card.md"], ["status-cards.archive-card", "selected-status-card.md"],
   ["routines.webhook-trigger", "selected-routine.md"],
   ["developer-labs.gated-lab", "historical-lab-link.md"],
   ["documents-artifacts.resolve-feedback", "selected-source.md"], ["documents-artifacts.restore-document", "selected-source.md"],
   ["documents-artifacts.produce-download", "selected-source.md"], ["documents-artifacts.revise-delivery", "selected-source.md"],
   ["skills.author-skill", "skill-context.md"], ["skills.studio-test", "skill-context.md"], ["skills.review-update", "skill-context.md"],
   ["skills.find-and-install", "skill-context.md"], ["skills.fork-read-only", "skill-context.md"],
-  ["cases.create-case", "customer-bug-brief.md"], ["app-permissions.ask-before-action", "launch-update.md"], ["connection-setup.secure-api-key", "provider-account.md"],
+  ["app-permissions.ask-before-action", "launch-update.md"], ["connection-setup.secure-api-key", "provider-account.md"],
 ])("binds only the exact factual file for %s", async (scenarioId, filename) => {
   const actual = { ...receipt, originalFilename: filename };
   const ctx = { scenario: { id: scenarioId }, refreshIssue: async () => {}, issue: () => ({ id: "source" }), input: {
@@ -75,7 +74,7 @@ it("also matches the active TaskChatComposer for its one declared upload", () =>
   const source = readFileSync(new URL("../../ui/src/components/task-chat/TaskChatComposer.tsx", import.meta.url), "utf8");
   const escapeBody = source.match(/function escapeMarkdownLabel\(name: string\): string \{\s*([^}]+)\}/)![1]!;
   const escape = new Function("name", escapeBody);
-  const template = source.match(/const refLines = attachedRefs\s*\.map\(\(item\) => (`[^`]+`)\)/)![1]!;
+  const template = source.match(/const refLines = submittedRefs\s*\.map\(\(item\) => (`[^`]+`)\)/)![1]!;
   const production = new Function("trimmed", "attachedRefs", "escapeMarkdownLabel", "isImage", `return [trimmed,attachedRefs.map(item => ${template}).join("\\n")].filter(Boolean).join("\\n\\n")`) as (query: string, refs: Array<{ name: string; contentPath: string }>, escape: Function, isImage: Function) => string;
   // The composer marks images with `!`; the declared uploads are Markdown documents.
   expect(source).toContain("function isImage(item: ComposerAttachment)");

@@ -1,5 +1,5 @@
-import { and, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
-import { inUuidArray } from "../database-id-filter.js";
+import { and, desc, eq, gt, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 import {
   agents,
   heartbeatRuns,
@@ -21,23 +21,96 @@ import { workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
 import { readTaskDrain } from "./task-admission.js";
 import { getStartupRecoveryState, startupQueuedRunPassOutstanding } from "../startup-recovery-state.js";
 import { pendingRunCleanupRunIds } from "./execution-blocker.js";
+import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
+import { isExternalRunnerControllerHandoff } from "./native-runtime/native-runner-recovery-contract.js";
+import { activeNativeReviewRunIds, readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
+import { duetPickupStatesForRuns, museOfferHeldSql, museQueueWaitsByAgent, type MuseQueueWait } from "../modules/external-agents/index.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
+import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
+import { ACPX_STALLED_TOOL_ERROR_CODE } from "./native-runtime/native-provider-failure.js";
 import {
   executionRunColumns,
   type ExecutionProjectionRunInput,
 } from "./live-run-projection-columns.js";
+import { preparedStatement } from "./prepared-statements.js";
 export type { ExecutionProjectionRunInput } from "./live-run-projection-columns.js";
+
+function supportsPreparedStatements(db: Pick<Db, "select">): boolean {
+  return typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
 const MAX_PREDECESSOR_CLEANUP_CHECKS = 16;
 const ANOTHER_ROUTINE_TASK = "another task in this routine";
 const STRICT_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const text = (v: unknown) => (typeof v === "string" ? v : null);
 export type ExecutionProjectionPhase = "finalizations" | "queue_lines" | "predecessor_cleanup";
 type Run = ExecutionProjectionRunInput;
-type Coordinator = typeof nativeRunFinalizations.$inferSelect;
-type WaitingExternalProvider = "muse" | "openai_dot";
+const coordinatorColumns = {
+  runId: nativeRunFinalizations.runId,
+  issueId: nativeRunFinalizations.issueId,
+  phase: nativeRunFinalizations.phase,
+  attempt: nativeRunFinalizations.attempt,
+  leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
+  resultId: nativeRunFinalizations.resultId,
+  decisionId: nativeRunFinalizations.decisionId,
+  failureCode: nativeRunFinalizations.failureCode,
+  failureDetail: nativeRunFinalizations.failureDetail,
+  controlDeadlineAt: nativeRunFinalizations.controlDeadlineAt,
+  nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+};
+type Coordinator = Pick<typeof nativeRunFinalizations.$inferSelect, keyof typeof coordinatorColumns>;
+
+const executionProjectionRunsStatement = preparedStatement((db: Db) =>
+  db
+    .select(executionRunColumns)
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+        sql`${heartbeatRuns.id} = any(${sql.placeholder("runIds")}::uuid[])`,
+      ),
+    )
+    .prepare("execution_projection_runs_by_ids"),
+);
+
+const executionProjectionCoordinatorsStatement = preparedStatement((db: Db) =>
+  db
+    .select(coordinatorColumns)
+    .from(nativeRunFinalizations)
+    .where(
+      and(
+        eq(nativeRunFinalizations.companyId, sql.placeholder("companyId")),
+        sql`${nativeRunFinalizations.runId} = any(${sql.placeholder("runIds")}::uuid[])`,
+      ),
+    )
+    .prepare("execution_projection_coordinators_by_run_ids"),
+);
+
+const executionProjectionRunningAgentCountsStatement = preparedStatement((db: Db) =>
+  db
+    .select({ agentId: heartbeatRuns.agentId, count: sql<number>`count(*)::int` })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+        sql`${heartbeatRuns.agentId} = any(${sql.placeholder("agentIds")}::uuid[])`,
+        sql`${heartbeatRuns.status} = 'running'`,
+      ),
+    )
+    .groupBy(heartbeatRuns.agentId)
+    .prepare("execution_projection_running_agent_counts"),
+);
+const externalProviderLabels = {
+  muse: "Muse",
+  openai_dot: "Dot",
+  grok_bot: "Grok Bot",
+  claude_duet: "Claude Duet",
+} as const;
+type ExternalProviderWait =
+  | { provider: keyof typeof externalProviderLabels; offeredAt?: Date; reconnecting?: false; held?: boolean }
+  | { provider: "grok_bot"; reconnecting: true };
 type Recovery = Pick<
   typeof issueRecoveryActions.$inferSelect,
   "cause" | "nextAction"
@@ -78,15 +151,21 @@ export async function executionProjectionsForRuns(
     : null;
   const runs = preloadedById && uniqueRunIds.every((id) => preloadedById.has(id))
     ? uniqueRunIds.map((id) => preloadedById.get(id)!)
-    : await read(async () => db
-      .select(executionRunColumns)
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, companyId),
-          inUuidArray(heartbeatRuns.id, uniqueRunIds),
-        ),
-      ));
+    : await read(async () =>
+      supportsPreparedStatements(db)
+        ? executionProjectionRunsStatement(db).execute({
+            companyId,
+            runIds: uniqueRunIds,
+          })
+        : db
+            .select(executionRunColumns)
+            .from(heartbeatRuns)
+            .where(
+              and(
+                eq(heartbeatRuns.companyId, companyId),
+                inUuidArray(heartbeatRuns.id, uniqueRunIds),
+              ),
+            ));
   if (!runs.length) return projections;
 
   const issueIdOf = (run: Run) => run.nativeIssueId ?? text(run.contextSnapshot?.issueId);
@@ -109,18 +188,41 @@ export async function executionProjectionsForRuns(
   const externalRunIds = (driverKind: string) => runs
     .filter((run) => run.status === "running" && run.runtimeMode === "native" && run.driverKind === driverKind)
     .map((run) => run.id);
+  const nativeRunIds = [...new Set(runs.filter((run) => run.runtimeMode === "native").map((run) => run.id))];
+  const coordinatorTargetRunIds = options.preloadedRuns
+    ? nativeRunIds
+    : (nativeRunIds.length ? nativeRunIds : uniqueRunIds);
   const museRunIds = externalRunIds("muse_external");
-  const dotRunIds = externalRunIds("openai_dot_mcp");
+  const dotJournalProviderByRun = new Map<string, typeof dotAgentBindings.$inferSelect.providerKind>();
+  for (const id of externalRunIds("openai_dot_mcp")) dotJournalProviderByRun.set(id, "openai_dot");
+  for (const id of externalRunIds("grok_bot_mcp")) dotJournalProviderByRun.set(id, "grok_bot");
+  for (const id of externalRunIds("claude_duet_mcp")) dotJournalProviderByRun.set(id, "claude_duet");
+  const dotAssignmentOffered = and(eq(dotRunnerAssignments.status, "offered"), isNull(dotRunnerAssignments.acceptedAt));
+  const liveGrokAssignment = and(
+    eq(dotAgentBindings.providerKind, "grok_bot"), eq(dotAgentBindings.status, "ready"),
+    gt(dotRunnerAssignments.expiresAt, now),
+    or(and(dotAssignmentOffered, gt(dotRunnerAssignments.acceptBy, now)),
+      and(eq(dotRunnerAssignments.status, "accepted"), isNotNull(dotRunnerAssignments.acceptedAt))),
+  );
   const queuedRuns = runs.filter((run) => run.status === "queued");
   const unstartedQueuedRuns = queuedRuns.filter((run) => !run.startedAt);
   const unstartedAgentIds = [...new Set(unstartedQueuedRuns.map((run) => run.agentId))];
-  const unstartedIssueIds = [...new Set(unstartedQueuedRuns.map(issueIdOf).filter((id): id is string => !!id))];
-  const queuedIssueIds = [...new Set(queuedRuns.map(issueIdOf).filter((id): id is string => !!id))];
-  const queuedAgentIds = [...new Set(queuedRuns.map((run) => run.agentId))];
+  const unstartedIssueIds = [...new Set(unstartedQueuedRuns.map(issueIdOf).filter((id): id is string => !!id && STRICT_UUID_PATTERN.test(id)))];
+  const queuedPairMap = new Map<string, { agentId: string; issueId: string }>();
+  for (const run of queuedRuns) {
+    const issueId = issueIdOf(run);
+    if (!issueId) continue;
+    const key = `${run.agentId}:${issueId}`;
+    if (!queuedPairMap.has(key)) queuedPairMap.set(key, { agentId: run.agentId, issueId });
+  }
+  const queuedPairs = [...queuedPairMap.values()];
+  const queuedIssueIds = [...new Set(queuedPairs.map((pair) => pair.issueId))];
   const uuidQueuedIssueIds = queuedIssueIds.filter((id) => STRICT_UUID_PATTERN.test(id));
   const responseWaitRuns = runs.filter((run) => run.status === "succeeded"
     && run.resultJson?.finalizationReasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON && issueIdOf(run));
-  const responseWaitIssueIds = [...new Set(responseWaitRuns.map((run) => issueIdOf(run)!))];
+  const responseWaitIssueIds = [...new Set(responseWaitRuns.map((run) => issueIdOf(run)!).filter((id) => STRICT_UUID_PATTERN.test(id)))];
+  const combinedLookupIssueIds = [...new Set([...uuidQueuedIssueIds, ...responseWaitIssueIds])];
+  const runIdsText = runs.map((run) => run.id);
 
   // Wave 1: run every independent projection lookup in parallel instead of
   // serializing 7+ sequential database round-trips.
@@ -129,23 +231,30 @@ export async function executionProjectionsForRuns(
     pending,
     recovery,
     museOffered,
-    dotOffered,
+    dotJournalAssignments,
     unstartedAgentRows,
     runningAgentRows,
     routineHolders,
-    owners,
+    lookedUpIssues,
     latestSettled,
-    responseWaitIssues,
   ] = await timePhase("finalizations", () => Promise.all([
-    read(async () => db
-      .select()
-      .from(nativeRunFinalizations)
-      .where(
-        and(
-          eq(nativeRunFinalizations.companyId, companyId),
-          inUuidArray(nativeRunFinalizations.runId, uniqueRunIds),
-        ),
-      )),
+    coordinatorTargetRunIds.length
+      ? read(async () =>
+        supportsPreparedStatements(db)
+          ? executionProjectionCoordinatorsStatement(db).execute({
+              companyId,
+              runIds: coordinatorTargetRunIds,
+            })
+          : db
+              .select(coordinatorColumns)
+              .from(nativeRunFinalizations)
+              .where(
+                and(
+                  eq(nativeRunFinalizations.companyId, companyId),
+                  inUuidArray(nativeRunFinalizations.runId, coordinatorTargetRunIds),
+                ),
+              ))
+      : Promise.resolve([]),
     succeededIssueIds.length
       ? read(async () => db
         .select({
@@ -175,11 +284,9 @@ export async function executionProjectionsForRuns(
           and(
             eq(issueRecoveryActions.companyId, companyId),
             inUuidArray(issueRecoveryActions.sourceIssueId, issueIds),
-            inArray(issueRecoveryActions.status, [
-              "active",
-              "escalated",
-              "resolved",
-            ]),
+            sql`${issueRecoveryActions.status} in ('active', 'escalated', 'resolved')`,
+            sql`(${issueRecoveryActions.evidence}->>'runId' = any(${sql.param(runIdsText)}::text[])
+              or ${issueRecoveryActions.evidence}->>'sourceRunId' = any(${sql.param(runIdsText)}::text[]))`,
           ),
         )
         .orderBy(desc(issueRecoveryActions.updatedAt)))
@@ -188,7 +295,7 @@ export async function executionProjectionsForRuns(
     // Read each provider journal once for the batch, never once per task.
     museRunIds.length
       ? read(async () => db
-        .select({ runId: museRunnerAssignments.runId })
+        .select({ runId: museRunnerAssignments.runId, offeredAt: museRunnerAssignments.offeredAt, held: museOfferHeldSql() })
         .from(museRunnerAssignments)
         .innerJoin(museAgentBindings, and(
           eq(museAgentBindings.id, museRunnerAssignments.bindingId),
@@ -200,13 +307,30 @@ export async function executionProjectionsForRuns(
         .where(and(
           eq(museRunnerAssignments.companyId, companyId),
           inUuidArray(museRunnerAssignments.runId, museRunIds),
-          inArray(museRunnerAssignments.status, ["offered", "claimed"]),
+          sql`${museRunnerAssignments.status} in ('offered', 'claimed')`,
           isNull(museRunnerAssignments.nativeAcceptedAt),
         )))
       : Promise.resolve([]),
-    dotRunIds.length
+    dotJournalProviderByRun.size
       ? read(async () => db
-        .select({ runId: dotRunnerAssignments.runId })
+        .select({
+          runId: dotRunnerAssignments.runId,
+          bindingId: dotRunnerAssignments.bindingId,
+          provider: dotAgentBindings.providerKind,
+          offeredAt: dotRunnerAssignments.createdAt,
+          offered: sql<boolean>`(${dotAssignmentOffered})`,
+          assignmentControllerGeneration: dotRunnerAssignments.controllerGeneration,
+          controllerGeneration: nativeRunFinalizations.controllerGeneration,
+          recoveryState: nativeRunFinalizations.recoveryState,
+          leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
+          phase: nativeRunFinalizations.phase,
+          lastRecoveryDisposition: sql<string | null>`${nativeRunFinalizations.recoveryHistory} -> -1 ->> 'disposition'`,
+          lastRecoveryAt: sql<string | null>`${nativeRunFinalizations.recoveryHistory} -> -1 ->> 'at'`,
+          matchingGrokSession: sql<boolean>`${heartbeatRuns.id} is not null`,
+          ownsTask: sql<boolean>`${issues.id} is not null`,
+          nativeReviewInteractionId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'nativeReviewInteractionId'`,
+          nativeReviewDecisionId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'nativeReviewDecisionId'`,
+        })
         .from(dotRunnerAssignments)
         .innerJoin(dotAgentBindings, and(
           eq(dotAgentBindings.id, dotRunnerAssignments.bindingId),
@@ -215,11 +339,33 @@ export async function executionProjectionsForRuns(
           eq(dotAgentBindings.generation, dotRunnerAssignments.bindingGeneration),
           isNull(dotAgentBindings.revokedAt),
         ))
+        .leftJoin(nativeRunFinalizations, and(
+          liveGrokAssignment,
+          eq(nativeRunFinalizations.runId, dotRunnerAssignments.runId),
+          eq(nativeRunFinalizations.companyId, dotRunnerAssignments.companyId),
+          eq(nativeRunFinalizations.recoveryState, "awaiting_runner_reattach"),
+          eq(nativeRunFinalizations.phase, "observed"),
+          isNull(nativeRunFinalizations.resultId),
+          isNull(nativeRunFinalizations.failureCode),
+        ))
+        .leftJoin(heartbeatRuns, and(
+          eq(heartbeatRuns.id, nativeRunFinalizations.runId),
+          eq(heartbeatRuns.nativeIssueId, nativeRunFinalizations.issueId),
+          eq(heartbeatRuns.companyId, dotRunnerAssignments.companyId),
+          eq(heartbeatRuns.agentId, dotRunnerAssignments.agentId),
+          eq(heartbeatRuns.nativeSessionId, textAsUuid(dotRunnerAssignments.normalizedSessionId)),
+          sql`coalesce(${heartbeatRuns.nativePhase}, '') not in ('terminal_failure', 'turn_stopping', 'turn_stopped')`,
+          isNull(heartbeatRuns.errorCode),
+        ))
+        .leftJoin(issues, and(
+          eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, heartbeatRuns.companyId),
+          eq(issues.assigneeAgentId, heartbeatRuns.agentId),
+          or(eq(issues.checkoutRunId, heartbeatRuns.id), eq(issues.executionRunId, heartbeatRuns.id)),
+        ))
         .where(and(
           eq(dotRunnerAssignments.companyId, companyId),
-          inUuidArray(dotRunnerAssignments.runId, dotRunIds),
-          eq(dotRunnerAssignments.status, "offered"),
-          isNull(dotRunnerAssignments.acceptedAt),
+          inUuidArray(dotRunnerAssignments.runId, [...dotJournalProviderByRun.keys()]),
+          or(dotAssignmentOffered, isNotNull(heartbeatRuns.id)),
         )))
       : Promise.resolve([]),
     unstartedAgentIds.length
@@ -229,15 +375,21 @@ export async function executionProjectionsForRuns(
         .where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, unstartedAgentIds))))
       : Promise.resolve([]),
     unstartedAgentIds.length
-      ? read(async () => db
-        .select({ agentId: heartbeatRuns.agentId, count: sql<number>`count(*)::int` })
-        .from(heartbeatRuns)
-        .where(and(
-          eq(heartbeatRuns.companyId, companyId),
-          inUuidArray(heartbeatRuns.agentId, unstartedAgentIds),
-          eq(heartbeatRuns.status, "running"),
-        ))
-        .groupBy(heartbeatRuns.agentId))
+      ? read(async () =>
+        supportsPreparedStatements(db)
+          ? executionProjectionRunningAgentCountsStatement(db).execute({
+              companyId,
+              agentIds: unstartedAgentIds,
+            })
+          : db
+              .select({ agentId: heartbeatRuns.agentId, count: sql<number>`count(*)::int` })
+              .from(heartbeatRuns)
+              .where(and(
+                eq(heartbeatRuns.companyId, companyId),
+                inUuidArray(heartbeatRuns.agentId, unstartedAgentIds),
+                sql`${heartbeatRuns.status} = 'running'`,
+              ))
+              .groupBy(heartbeatRuns.agentId))
       : Promise.resolve([]),
     // A routine runs one execution at a time (issues_open_routine_execution_uq):
     // a never-started run of a routine task waits while another open task of
@@ -260,60 +412,104 @@ export async function executionProjectionsForRuns(
           and waiting.origin_id is not null
           and ${inUuidArray(sql`waiting.id`, unstartedIssueIds)}`))
       : Promise.resolve([]),
-    queuedIssueIds.length
+    combinedLookupIssueIds.length
       ? read(async () => db
-        .select({ id: issues.id, executionRunId: issues.executionRunId })
+        .select({
+          id: issues.id,
+          executionRunId: issues.executionRunId,
+          status: issues.status,
+          lastStatusDecisionId: issues.lastStatusDecisionId,
+        })
         .from(issues)
-        .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, queuedIssueIds))))
+        .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, combinedLookupIssueIds))))
       : Promise.resolve([]),
-    // Split coalesce(native_issue_id::text, context_snapshot->>'issueId') into
-    // two disjoint index-backed branches (heartbeat_runs_company_native_issue_id_uq
-    // and heartbeat_runs_company_ctx_issue_created_idx) so queued-run projections
-    // never scan the agent's full historical run table.
-    queuedIssueIds.length
+    // Probe the newest settled run per distinct queued (agentId, issueId) pair via
+    // LATERAL ... LIMIT 1 against heartbeat_runs_company_native_issue_created_idx
+    // and heartbeat_runs_company_ctx_issue_created_idx instead of scanning full
+    // historical run logs on long-lived chat/routine issues.
+    queuedPairs.length
       ? read(async () => {
-        const nativeBranch = uuidQueuedIssueIds.length
-          ? sql`
-            select ${heartbeatRuns.id} as id, ${heartbeatRuns.agentId} as "agentId",
-              ${heartbeatRuns.nativeIssueId}::text as "issueId", ${heartbeatRuns.createdAt} as "createdAt"
-            from ${heartbeatRuns}
-            where ${heartbeatRuns.companyId} = ${companyId}
-              and ${inUuidArray(heartbeatRuns.nativeIssueId, uuidQueuedIssueIds)}
-              and ${inUuidArray(heartbeatRuns.agentId, queuedAgentIds)}
-              and ${heartbeatRuns.status} in ('succeeded', 'failed', 'cancelled', 'timed_out')
-          `
-          : null;
-        const contextBranch = sql`
-          select ${heartbeatRuns.id} as id, ${heartbeatRuns.agentId} as "agentId",
-            ${heartbeatRuns.contextSnapshot}->>'issueId' as "issueId", ${heartbeatRuns.createdAt} as "createdAt"
-          from ${heartbeatRuns}
-          where ${heartbeatRuns.companyId} = ${companyId}
-            and ${heartbeatRuns.nativeIssueId} is null
-            and (${heartbeatRuns.contextSnapshot}->>'issueId') = any(${sql.param(queuedIssueIds)}::text[])
-            and ${inUuidArray(heartbeatRuns.agentId, queuedAgentIds)}
-            and ${heartbeatRuns.status} in ('succeeded', 'failed', 'cancelled', 'timed_out')
-        `;
-        const combined = nativeBranch ? sql`${nativeBranch} union all ${contextBranch}` : contextBranch;
+        const pairAgentIds = queuedPairs.map((pair) => pair.agentId);
+        const pairIssueIds = queuedPairs.map((pair) => pair.issueId);
         const rows = await db.execute<{ id: string; agentId: string; issueId: string }>(sql`
-          select distinct on (settled."agentId", settled."issueId")
-            settled.id, settled."agentId", settled."issueId"
-          from (${combined}) settled
-          order by settled."agentId", settled."issueId", settled."createdAt" desc
+          select
+            case
+              when native_hit.id is null then ctx_hit.id
+              when ctx_hit.id is null then native_hit.id
+              when native_hit.created_at > ctx_hit.created_at then native_hit.id
+              when ctx_hit.created_at > native_hit.created_at then ctx_hit.id
+              when native_hit.id >= ctx_hit.id then native_hit.id
+              else ctx_hit.id
+            end as id,
+            t.agent_id as "agentId",
+            t.issue_id as "issueId"
+          from unnest(
+            ${sql.param(pairAgentIds)}::uuid[],
+            ${sql.param(pairIssueIds)}::text[]
+          ) as t(agent_id, issue_id)
+          cross join lateral (
+            select ${textAsUuid(sql`lower(t.issue_id)`)} as native_issue_uuid
+          ) parsed
+          left join lateral (
+            select hr.id, hr.created_at
+            from ${heartbeatRuns} hr
+            where parsed.native_issue_uuid is not null
+              and hr.company_id = ${companyId}::uuid
+              and hr.native_issue_id = parsed.native_issue_uuid
+              and hr.native_issue_id is not null
+              -- Intentional planner fence: keep agent_id non-sargable so PostgreSQL probes
+              -- heartbeat_runs_company_native_issue_created_idx per issue rather than scanning
+              -- an entire busy agent's run history via heartbeat_runs_company_agent_created_id_idx.
+              and coalesce(hr.agent_id, hr.agent_id) = t.agent_id
+              and hr.status in ('succeeded', 'failed', 'cancelled', 'timed_out')
+            order by hr.created_at desc, hr.id desc
+            limit 1
+          ) native_hit on true
+          left join lateral (
+            select hr.id, hr.created_at
+            from ${heartbeatRuns} hr
+            where hr.company_id = ${companyId}::uuid
+              and hr.native_issue_id is null
+              and (hr.context_snapshot ->> 'issueId') = t.issue_id
+              -- Intentional planner fence: keep agent_id non-sargable so PostgreSQL probes
+              -- heartbeat_runs_company_ctx_issue_created_idx per issue rather than scanning
+              -- an entire busy agent's run history via heartbeat_runs_company_agent_created_id_idx.
+              and coalesce(hr.agent_id, hr.agent_id) = t.agent_id
+              and hr.status in ('succeeded', 'failed', 'cancelled', 'timed_out')
+            order by hr.created_at desc, hr.id desc
+            limit 1
+          ) ctx_hit on true
+          where coalesce(native_hit.id, ctx_hit.id) is not null
         `);
         return [...rows];
       })
       : Promise.resolve([]),
-    responseWaitIssueIds.length
-      ? read(async () => db
-        .select({ id: issues.id, status: issues.status, lastStatusDecisionId: issues.lastStatusDecisionId })
-        .from(issues)
-        .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, responseWaitIssueIds))))
-      : Promise.resolve([]),
   ]));
 
-  const waitingByRun = new Map<string, WaitingExternalProvider>();
-  for (const row of museOffered) waitingByRun.set(row.runId, "muse");
-  for (const row of dotOffered) waitingByRun.set(row.runId, "openai_dot");
+  const duetOffers = new Map<string, string>();
+  const coordinatorByRun = new Map(coordinators.map(row => [row.runId, row]));
+  const waitingByRun = new Map<string, ExternalProviderWait>();
+  for (const { runId, offeredAt, held } of museOffered) waitingByRun.set(runId, { provider: "muse", offeredAt, held });
+  const reviewHandoffs: string[] = [];
+  for (const assignment of dotJournalAssignments) {
+    const { runId, provider, offeredAt, offered, matchingGrokSession, controllerGeneration, phase } = assignment;
+    if (dotJournalProviderByRun.get(runId) !== provider) continue;
+    if (offered) {
+      waitingByRun.set(runId, { provider, offeredAt });
+      if (provider === "claude_duet") duetOffers.set(runId, assignment.bindingId);
+    }
+    const coordinator = coordinatorByRun.get(runId);
+    if (provider === "grok_bot" && matchingGrokSession && controllerGeneration !== null && phase && coordinator &&
+        !coordinator.resultId && !coordinator.failureCode &&
+        isExternalRunnerControllerHandoff({ ...assignment, controllerGeneration, phase, now })) {
+      if (readNativeReviewAssignmentContext(assignment)) reviewHandoffs.push(runId);
+      else if (assignment.ownsTask) waitingByRun.set(runId, { provider, reconnecting: true });
+    }
+  }
+  if (reviewHandoffs.length) {
+    const valid = await read(() => activeNativeReviewRunIds(db, companyId, reviewHandoffs));
+    for (const runId of valid) waitingByRun.set(runId, { provider: "grok_bot", reconnecting: true });
+  }
 
   const setupByAgent = new Map(unstartedAgentRows.map((agent) => {
     const op = agent.lifecycleOperation && typeof agent.lifecycleOperation === "object" && !Array.isArray(agent.lifecycleOperation)
@@ -332,7 +528,7 @@ export async function executionProjectionsForRuns(
   // A queued turn cannot start while its predecessor's cleanup is pending
   // (for example a stopped run whose runner has not released yet). Name that
   // wait instead of an unexplained "Queued".
-  const ownerByIssue = new Map(owners.map((row) => [row.id, row.executionRunId]));
+  const ownerByIssue = new Map(lookedUpIssues.map((row) => [row.id, row.executionRunId]));
   const latestByAgentIssue = new Map(latestSettled.map((row) => [`${row.agentId}:${row.issueId}`, row.id]));
   const candidatesByRun = new Map<string, string[]>();
   for (const run of queuedRuns) {
@@ -345,9 +541,20 @@ export async function executionProjectionsForRuns(
     ].filter((id): id is string => !!id && id !== run.id))]);
   }
   const distinctPredecessors = [...new Set([...candidatesByRun.values()].flat())];
+  const revisionWaitParentRuns = runs.filter((run) => {
+    if (run.status !== "failed") return false;
+    const coordinator = coordinatorByRun.get(run.id);
+    if (text(coordinator?.failureDetail?.successorRunId)) return false;
+    return (
+      run.errorCode === RUNNER_REVISION_MISMATCH_CODE ||
+      coordinator?.failureCode === RUNNER_REVISION_MISMATCH_CODE
+    );
+  });
+  const revisionWaitParentIds = revisionWaitParentRuns.map((run) => run.id);
+  const revisionWaitAgentIds = [...new Set(revisionWaitParentRuns.map((run) => run.agentId))];
 
   // Wave 2: overlap full-agent queue line computation with batched predecessor cleanup.
-  const [agentQueueByRun, pendingPredecessorIds] = await Promise.all([
+  const [agentQueueByRun, pendingPredecessorIds, revisionWaitSuccessors, duetStates, museWaits] = await Promise.all([
     unstartedQueuedRuns.length
       ? timePhase("queue_lines", () =>
         read(() => agentQueueLinesForRuns(db, companyId, unstartedQueuedRuns, now, {
@@ -359,15 +566,54 @@ export async function executionProjectionsForRuns(
     distinctPredecessors.length > 0 && distinctPredecessors.length <= MAX_PREDECESSOR_CLEANUP_CHECKS
       ? timePhase("predecessor_cleanup", () => read(() => pendingRunCleanupRunIds(db, companyId, distinctPredecessors)))
       : Promise.resolve(new Set<string>()),
+    revisionWaitParentIds.length
+      ? read(async () => db
+        .select({
+          id: heartbeatRuns.id,
+          retryOfRunId: heartbeatRuns.retryOfRunId,
+        })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, companyId),
+            inUuidArray(heartbeatRuns.agentId, revisionWaitAgentIds),
+            inUuidArray(heartbeatRuns.retryOfRunId, revisionWaitParentIds),
+            isNotNull(heartbeatRuns.retryOfRunId),
+            sql`${heartbeatRuns.scheduledRetryReason} = 'runner_revision_wait'`,
+          ),
+        )
+        .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)))
+      : Promise.resolve([]),
+    read(() => duetPickupStatesForRuns(db, companyId, {
+      runs, unstartedQueuedRuns, unstartedAgentRows, offeredBindings: duetOffers,
+    })),
+    read(() => museQueueWaitsByAgent(db, companyId, unstartedAgentRows, now)),
   ]);
 
+  const revisionWaitSuccessorByRun = new Map<string, string>();
+  for (const row of revisionWaitSuccessors) {
+    if (row.retryOfRunId && !revisionWaitSuccessorByRun.has(row.retryOfRunId)) {
+      revisionWaitSuccessorByRun.set(row.retryOfRunId, row.id);
+    }
+  }
+
   const settlingPredecessorKeys = new Set<string>();
+  const cleanupRequiredKeys = new Set<string>();
   for (const [runId, candidates] of candidatesByRun) {
     if (candidates.some((id) => pendingPredecessorIds.has(id))) settlingPredecessorKeys.add(runId);
   }
+  for (const run of queuedRuns) {
+    const issueId = issueIdOf(run);
+    if (!issueId) continue;
+    const cleanupBlock = nativeSessionCleanupBlock({ companyId, issueId });
+    if (cleanupBlock === "operator_required") {
+      cleanupRequiredKeys.add(run.id);
+    } else if (cleanupBlock === "pending") {
+      settlingPredecessorKeys.add(run.id);
+    }
+  }
 
-  const coordinatorByRun = new Map(coordinators.map((row) => [row.runId, row]));
-  const responseWaitIssueById = new Map(responseWaitIssues.map((row) => [row.id, row]));
+  const responseWaitIssueById = new Map(lookedUpIssues.map((row) => [row.id, row]));
   const currentResponseWait = (run: Run) => {
     const issue = responseWaitIssueById.get(issueIdOf(run) ?? "");
     const decisionId = coordinatorByRun.get(run.id)?.decisionId;
@@ -397,6 +643,10 @@ export async function executionProjectionsForRuns(
         currentResponseWait(run),
         agentQueueByRun.get(run.id),
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
+        cleanupRequiredKeys.has(run.id),
+        revisionWaitSuccessorByRun.get(run.id) ?? null,
+        duetStates.get(run.id) ?? null,
+        museWaits.get(run.agentId),
       ),
     );
   }
@@ -420,16 +670,20 @@ export function projectExecution(
   pending: Array<{ kind: string }>,
   recoveryAction: Recovery | undefined,
   now = new Date(),
-  waitingForProvider?: WaitingExternalProvider,
+  waitingForProvider?: ExternalProviderWait,
   waitingForPredecessor = false,
   setupAgent?: { lifecycleState: string; lifecycleHolds: readonly string[]; retryRequired?: boolean },
   responseWaitCurrent = false,
   agentQueue?: ExecutionProjection["agentQueue"],
   /** The open task of the same routine that holds the routine's one execution. */
   routineHolder?: string,
+  predecessorCleanupRequired = false,
+  retrySuccessorRunId: string | null = null,
+  duetState: "pickup" | "unavailable" | "access" | null = null,
+  museWait?: MuseQueueWait,
 ): ExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
-  const successorRunId = text(detail.successorRunId);
+  const successorRunId = text(detail.successorRunId) ?? retrySuccessorRunId ?? null;
   const projection: ExecutionProjection = {
     // A live run is always stoppable by the board (POST /heartbeat-runs/:id/cancel);
     // a failed native run is stoppable only while its retry is still pending.
@@ -459,6 +713,18 @@ export function projectExecution(
   };
   const set = (phase: ExecutionProjection["phase"], label: string) =>
     Object.assign(projection, { phase, label });
+  const duetUnavailable = () => {
+    projection.cause = "agent_setup_failed";
+    projection.recoveryOwner = "board";
+    projection.nextAction = "Check that Claude Duet is enabled in experimental settings and reconnect the agent with an authorized operator.";
+    return set("recovery_needed", "Claude Duet connection unavailable");
+  };
+  const duetAccess = () => {
+    projection.cause = "duet_task_access";
+    projection.recoveryOwner = "board";
+    projection.nextAction = "Check task access for Claude Duet, the person who connected it and the person responsible for this run. Stop the run if access should stay restricted.";
+    return set(run.status === "queued" ? "queued" : "waiting_for_provider", "Claude Duet needs task access");
+  };
   if (recoveryAction?.status === "resolved" && recoveryAction.evidence?.automaticRecovery) {
     projection.cause = recoveryAction.cause;
     projection.nextAction = workspaceRecoveryDisplay(recoveryAction.evidence, run.id, { status: run.status, retryOffered: false })?.message
@@ -543,8 +809,10 @@ export function projectExecution(
     projection.nextAction = "Waiting for the AI subscription's current execution to finish; the scheduled check will revalidate access.";
     return set("retry_scheduled", "Waiting for AI subscription");
   }
-  if (run.status === "scheduled_retry" && run.scheduledRetryReason === "ai_connection_pool_wait"
-      && run.contextSnapshot?.wakeReason === "provider_limit_retry") {
+  if (run.status === "scheduled_retry"
+      && (run.scheduledRetryReason === "provider_limit_wait"
+        || (run.scheduledRetryReason === "ai_connection_pool_wait"
+          && run.contextSnapshot?.wakeReason === "provider_limit_retry"))) {
     const recheckAt = run.scheduledRetryAt ? ` at ${new Date(run.scheduledRetryAt).toISOString()}` : " when its scheduled check is due";
     projection.nextAction = `Paperclip will recheck the agent's provider usage limit${recheckAt} before starting work. The provider may still refuse it. To continue sooner, restore the provider allowance or change the agent's AI connection, then start a manual run.`;
     return set("retry_scheduled", "Waiting for provider usage");
@@ -583,7 +851,8 @@ export function projectExecution(
   if (coordinator?.phase === "terminal_failure" || recoveryAction || cleanupQuarantined) {
     if (
       !cleanupQuarantined &&
-      coordinator?.failureCode === "native_provider_terminal_failed" &&
+      (coordinator?.failureCode === "native_provider_terminal_failed" ||
+        coordinator?.failureCode === ACPX_STALLED_TOOL_ERROR_CODE) &&
       !detail.replacementDenied &&
       run.finishedAt &&
       now.getTime() - run.finishedAt.getTime() < EXECUTION_CONTROL_DEADLINE_MS
@@ -643,9 +912,24 @@ export function projectExecution(
         /* No execution confirmation. */
       }
     }
-    if (leaseConfirmed && waitingForProvider) {
-      projection.nextAction = "The assignment is offered. Waiting for the external agent to accept it.";
-      return set("waiting_for_provider", `Waiting for ${waitingForProvider === "muse" ? "Muse" : "Dot"}`);
+    if (waitingForProvider?.reconnecting) return set("reconnecting", "Reconnecting");
+    if (waitingForProvider && (leaseConfirmed || (waitingForProvider.provider === "muse" && !coordinator))) {
+      projection.nextAction = waitingForProvider.provider === "muse"
+        ? "Muse has not accepted this assignment yet."
+        : "The assignment is offered. Waiting for the external agent to accept it.";
+      if (waitingForProvider.offeredAt) projection.lastConfirmedActivityAt = waitingForProvider.offeredAt.toISOString();
+      if (waitingForProvider.provider === "claude_duet") {
+        if (duetState === "unavailable") return duetUnavailable();
+        if (duetState === "access") return duetAccess();
+        projection.manualPickup = "claude_duet";
+        projection.nextAction = "Ask Claude Duet to read and accept the current Paperclip assignment.";
+      }
+      if (waitingForProvider.provider === "muse" && waitingForProvider.held) {
+        projection.cause = "muse_offer_held";
+        projection.nextAction = "Check the notice in Muse’s main chat and use Stop in Paperclip.";
+        return set("waiting_for_provider", "Muse paused for review");
+      }
+      return set("waiting_for_provider", `Waiting for ${externalProviderLabels[waitingForProvider.provider]}`);
     }
     return leaseConfirmed || processConfirmed
       ? set("working", "Working")
@@ -657,8 +941,20 @@ export function projectExecution(
     projection.cause = needsRepair ? "agent_setup_failed" : "agent_setup_pending";
     projection.nextAction = needsRepair
       ? "Open the agent's Harness / Runtime settings to repair its configuration, then retry verification."
+      : duetState ? "Finish setup and verification, then ask Claude Duet to collect this work."
       : "This turn starts automatically after the agent finishes setup and verification.";
     return set("queued", needsRepair ? "Agent setup needs attention" : "Waiting for agent setup");
+  }
+  if (run.status === "queued" && !run.startedAt && duetState && !predecessorCleanupRequired) {
+    if (duetState === "unavailable") return duetUnavailable();
+    if (duetState === "access") return duetAccess();
+    projection.manualPickup = "claude_duet";
+    projection.cause = agentQueue ? "agent_at_capacity" : "manual_pickup";
+    if (agentQueue) projection.agentQueue = agentQueue;
+    projection.nextAction = agentQueue
+      ? `This turn is ${agentQueue.position} of ${agentQueue.queuedCount} in line. When the current work finishes, ask Claude Duet to collect this turn.`
+      : "Ask Claude Duet to collect this turn from Paperclip.";
+    return set("queued", "Waiting for Claude Duet pickup");
   }
   if (run.status === "queued" && !run.startedAt && readTaskDrain(now)) {
     projection.cause = "task_drain";
@@ -674,6 +970,12 @@ export function projectExecution(
       ? "The server is restarting for an update. This turn starts automatically on the replacement server."
       : "The server restarted and is finishing recovery. This turn starts automatically when recovery completes.";
     return set("queued", "Waiting for server restart");
+  }
+  if (run.status === "queued" && predecessorCleanupRequired) {
+    projection.cause = "previous_run_cleanup_required";
+    projection.recoveryOwner = "board";
+    projection.nextAction = "The previous run's cleanup did not finish automatically. Inspect or reconcile the previous run before this turn can start.";
+    return set("recovery_needed", "Previous run cleanup needs attention");
   }
   if (run.status === "queued" && waitingForPredecessor) {
     projection.cause = "previous_run_settling";
@@ -691,6 +993,18 @@ export function projectExecution(
     projection.agentQueue = agentQueue;
     projection.nextAction = `${agentQueue.agentName} is running ${agentQueue.runningCount} of ${agentQueue.maxConcurrentRuns} tasks at once. This task is ${agentQueue.position} of ${agentQueue.queuedCount} in line and starts automatically when a slot frees.`;
     return set("queued", `Waiting for ${agentQueue.agentName}`);
+  }
+  if (run.status === "queued" && !run.startedAt && !projection.cause && museWait) {
+    if (museWait !== "receiver") {
+      projection.cause = "muse_stop_wait";
+      projection.nextAction = museWait === "effects"
+        ? "Review the previous run's unresolved operations in the Muse connection before starting new work."
+        : "Verify that the previous worker stopped, then confirm the exact assignment in the Muse connection.";
+      return set("queued", museWait === "effects" ? "Review unresolved Muse effects" : "Confirm earlier Muse worker stopped");
+    }
+    projection.cause = "muse_receiver_wait";
+    projection.nextAction = "Check the Muse connection on the agent's Runtime page. Paperclip keeps this run queued.";
+    return set("queued", "Waiting for Muse connection");
   }
   return projection;
 }

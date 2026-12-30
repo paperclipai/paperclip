@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { useState, type ReactElement } from "react";
 import type { Agent } from "@paperclipai/shared";
@@ -54,7 +55,7 @@ export function ReportsToPicker({
           type="button"
           className={cn(
             "inline-flex max-w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-md border border-border px-2 py-1 text-xs hover:bg-accent/50 transition-colors",
-            terminatedManager && "border-amber-600/45 bg-amber-500/5",
+            terminatedManager && uiStyle("border-amber-600/45 bg-amber-500/5", "border-warning/30 bg-warning-surface"),
             disabled && "opacity-60 cursor-not-allowed",
           )}
           disabled={disabled}
@@ -70,7 +71,7 @@ export function ReportsToPicker({
               <span
                 className={cn(
                   "min-w-0 truncate",
-                  terminatedManager && "text-amber-900 dark:text-amber-200",
+                  terminatedManager && uiStyle("text-amber-900 dark:text-amber-200", "text-warning"),
                 )}
               >
                 {`Reports to ${current.name}${terminatedManager ? " (terminated)" : ""}`}

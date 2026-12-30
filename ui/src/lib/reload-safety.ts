@@ -19,3 +19,14 @@ export function subscribePendingWrites(listener: () => void): () => void {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }
+
+const pageNavigationListeners = new Set<() => void>();
+
+export function notifyPageNavigation(): void {
+  for (const listener of pageNavigationListeners) listener();
+}
+
+export function subscribePageNavigation(listener: () => void): () => void {
+  pageNavigationListeners.add(listener);
+  return () => { pageNavigationListeners.delete(listener); };
+}

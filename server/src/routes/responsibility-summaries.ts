@@ -9,7 +9,8 @@ import {
   issueReadSqlCondition,
   projectReadSqlCondition,
 } from "../services/authorization.js";
-import { accessService, instanceSettingsService } from "../services/index.js";
+import { accessService, instanceSettingsService, resolveRecordServiceActor } from "../services/index.js";
+import { assertResponsibilityCoordinationAccessInTx } from "../services/coordination/responsibility-access.js";
 import { responsibilityService, type ResponsibilityReadScope } from "../services/responsibilities.js";
 import {
   responsibilitySummaryService,
@@ -39,7 +40,7 @@ export function responsibilitySummaryRoutes(db: Db, opts: { summaries?: Responsi
 
   async function assertCompanyRead(req: Request, companyId: string) {
     assertCompanyAccess(req, companyId);
-    if (req.actor.type !== "board" && req.actor.type !== "agent") throw forbidden("Board or agent access required");
+    if (req.actor.type !== "board" && req.actor.type !== "agent") throw forbidden("User or agent access required");
     if (req.actor.type !== "agent") return;
     const decision = await access.decide({
       actor: req.actor,
@@ -80,7 +81,19 @@ export function responsibilitySummaryRoutes(db: Db, opts: { summaries?: Responsi
     const row = await getAccessibleResource(req, res, responsibilities.getById(req.params.id as string), NOT_FOUND);
     if (!row) return;
     await assertCompanyRead(req, row.companyId);
-    await dashboardOwner(db, req, row.companyId, row.ownerUserId);
+    const isTeamOrRestricted = Boolean(row.ownerTeamId) || row.accessMode === "restricted";
+    if (isTeamOrRestricted) {
+      const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
+      await assertResponsibilityCoordinationAccessInTx({
+        tx: db,
+        responsibilityId: row.id,
+        companyId: row.companyId,
+        actor: coordActor,
+        action: "read",
+      });
+    } else {
+      await dashboardOwner(db, req, row.companyId, row.ownerUserId);
+    }
     const detail = await responsibilities.detail(row, await readScope(req), { actor: req.actor });
     res.json(await summaries.affectingTheNumber({ detail, actor: req.actor }));
   });

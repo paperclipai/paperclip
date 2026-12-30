@@ -93,8 +93,8 @@ describeEmbeddedPostgres("native runner restart recovery: checkpoint-cost", () =
         measuring = false;
         const elapsedMs = performance.now() - started;
         const [walEnd] = await fixture.db.execute(sql`select pg_wal_lsn_diff(pg_current_wal_insert_lsn(), ${String(walStart.lsn)}::pg_lsn)::text as bytes`);
-        const checkpointWrites = statements.filter(query => /^\s*(insert|update|delete)\b/i.test(query)
-          && query.includes("native_runner_checkpoints")).length;
+        const checkpointWrites = statements.filter(query =>
+          /\b(insert into|update|delete from) "native_runner_checkpoints"/i.test(query)).length;
         expect(checkpointWrites).toBeGreaterThan(0); // The collector must see real control writes.
         const snapshot = { chunks, checkpointWrites, transactions, changedRows, checkpointBytes,
           walBytes: Number(walEnd.bytes), elapsedMs, idleSql: 0, renewalSql: renewalStatements.length,

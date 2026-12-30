@@ -6,6 +6,7 @@ import { agentFileRoots, agentInstructionWorkingCopies, agents, companies, compa
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { assertEphemeralServerData, readEphemeralServerDataEligibility } from "../services/ephemeral-server-contract.js";
 import { initializeDurableAgentFiles } from "../services/agent-file-durability.js";
+import { createHeadlessAgentInTransaction } from "../services/agent-lifecycle.js";
 vi.mock("../storage/index.js", () => ({ getStorageService: () => ({ provider: "s3" }) }));
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -121,10 +122,68 @@ it("recognizes a Runner workspace owned by its selected plugin environment", asy
   }
 });
 
+it("keeps a Runner task workspace provider-owned after its agent changes adapter", async () => {
+  vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true"); vi.stubEnv("PAPERCLIP_DURABLE_AGENT_FILES", "true");
+  const companyId = randomUUID(), agentId = randomUUID(), environmentId = randomUUID();
+  const owner = { agentId, environmentId, pluginKey: "fixture.task-storage", driverKey: "tasks" };
+  await db.insert(companies).values({ id: companyId, name: "Switched adapter", issuePrefix: "SWAD" });
+  await db.insert(environments).values({ id: environmentId, name: `Task provider ${environmentId}`,
+    driver: "plugin", config: { pluginKey: owner.pluginKey, driverKey: owner.driverKey } });
+  await db.insert(agents).values({ id: agentId, companyId, name: "Former Runner", adapterType: "paperclip_runner" });
+  await db.transaction(tx => initializeDurableAgentFiles(tx as unknown as Db, { id: agentId, companyId }));
+  const [workspace] = await db.insert(executionWorkspaces).values({ companyId, name: "Provider task",
+    mode: "isolated_workspace", strategyType: "project_primary", providerType: "adapter_managed",
+    cwd: `/workspaces/${randomUUID()}`, metadata: { runnerTaskWorkspaceOwner: owner } }).returning();
+  try {
+    await db.update(agents).set({ adapterType: "headless" }).where(eq(agents.id, agentId));
+    expect((await readEphemeralServerDataEligibility(db, { purpose: "startup" })).blockers)
+      .not.toContain("workspaces_require_migration");
+  } finally {
+    await db.delete(executionWorkspaces).where(eq(executionWorkspaces.id, workspace!.id));
+  }
+});
+
+it("names the workspace and the failed owner check when it refuses a start", async () => {
+  vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true"); vi.stubEnv("PAPERCLIP_DURABLE_AGENT_FILES", "true");
+  const companyId = randomUUID(), agentId = randomUUID(), environmentId = randomUUID();
+  const owner = { agentId, environmentId, pluginKey: "fixture.task-storage", driverKey: "tasks" };
+  await db.insert(companies).values({ id: companyId, name: "Named refusal", issuePrefix: "NREF" });
+  await db.insert(environments).values({ id: environmentId, name: `Task provider ${environmentId}`,
+    driver: "plugin", config: { pluginKey: owner.pluginKey, driverKey: "other" } });
+  await db.insert(agents).values({ id: agentId, companyId, name: "Runner", adapterType: "paperclip_runner" });
+  await db.transaction(tx => initializeDurableAgentFiles(tx as unknown as Db, { id: agentId, companyId }));
+  const [workspace] = await db.insert(executionWorkspaces).values({ companyId, name: "Provider task",
+    mode: "isolated_workspace", strategyType: "project_primary", providerType: "adapter_managed",
+    cwd: `/workspaces/${randomUUID()}`, metadata: { runnerTaskWorkspaceOwner: owner } }).returning();
+  const expectRefusal = async (reason: string) => {
+    const refusal = await assertEphemeralServerData(db).then(() => null, (error: Error) => error.message);
+    expect(refusal).toContain(`workspaces_require_migration (workspace ${workspace!.id}: ${reason})`);
+    expect(refusal).not.toContain(workspace!.cwd!);
+  };
+  try {
+    await expectRefusal("adapter_managed, runner owner environment keys differ");
+    await db.update(environments).set({ driver: "sandbox" }).where(eq(environments.id, environmentId));
+    await expectRefusal("adapter_managed, runner owner environment is not a plugin environment");
+    await db.update(executionWorkspaces).set({ metadata: { runnerTaskWorkspaceOwner: { ...owner, environmentId: randomUUID() } } })
+      .where(eq(executionWorkspaces.id, workspace!.id));
+    await expectRefusal("adapter_managed, runner owner environment is missing");
+    await db.update(executionWorkspaces).set({ metadata: { runnerTaskWorkspaceOwner: { ...owner, agentId: randomUUID() } } })
+      .where(eq(executionWorkspaces.id, workspace!.id));
+    await expectRefusal("adapter_managed, runner owner agent is not in this company");
+    await db.update(executionWorkspaces).set({ metadata: { runnerTaskWorkspaceOwner: { agentId } } })
+      .where(eq(executionWorkspaces.id, workspace!.id));
+    await expectRefusal("adapter_managed, runner owner binding is incomplete");
+    await db.update(executionWorkspaces).set({ providerType: "local_fs", metadata: {} }).where(eq(executionWorkspaces.id, workspace!.id));
+    await expectRefusal("local_fs, no runner owner binding");
+  } finally {
+    await db.delete(executionWorkspaces).where(eq(executionWorkspaces.id, workspace!.id));
+  }
+});
+
 it("keeps local workspaces and invalid provider ownership as migration blockers", async () => {
   vi.stubEnv("PAPERCLIP_DURABLE_AGENT_FILES", "true");
   const companyId = randomUUID(), foreignCompanyId = randomUUID(), agentId = randomUUID(), foreignAgentId = randomUUID();
-  const localAgentId = randomUUID(), environmentId = randomUUID(), localEnvironmentId = randomUUID(), emptyEnvironmentId = randomUUID();
+  const environmentId = randomUUID(), localEnvironmentId = randomUUID(), emptyEnvironmentId = randomUUID();
   const owner = { agentId, environmentId, pluginKey: "fixture.task-storage", driverKey: "tasks" };
   await db.insert(companies).values([{ id: companyId, name: "Workspace guards", issuePrefix: "OWNR" },
     { id: foreignCompanyId, name: "Foreign owner", issuePrefix: "OTHR" }]);
@@ -136,9 +195,8 @@ it("keeps local workspaces and invalid provider ownership as migration blockers"
   await db.insert(agents).values([
     { id: agentId, companyId, name: "Runner owner", adapterType: "paperclip_runner" },
     { id: foreignAgentId, companyId: foreignCompanyId, name: "Foreign Runner", adapterType: "paperclip_runner" },
-    { id: localAgentId, companyId, name: "Local process", adapterType: "process" },
   ]);
-  for (const agent of [{ id: agentId, companyId }, { id: foreignAgentId, companyId: foreignCompanyId }, { id: localAgentId, companyId }]) {
+  for (const agent of [{ id: agentId, companyId }, { id: foreignAgentId, companyId: foreignCompanyId }]) {
     await db.transaction(tx => initializeDurableAgentFiles(tx as unknown as Db, agent));
   }
   const [workspace] = await db.insert(executionWorkspaces).values({ companyId, name: "Retained local dependency",
@@ -150,7 +208,6 @@ it("keeps local workspaces and invalid provider ownership as migration blockers"
     { name: "empty marker", owner: {} },
     { name: "array marker", owner: [owner] },
     { name: "foreign company", owner: { ...owner, agentId: foreignAgentId } },
-    { name: "local adapter", owner: { ...owner, agentId: localAgentId } },
     { name: "non-plugin environment", owner: { ...owner, environmentId: localEnvironmentId } },
     { name: "missing environment", owner: { ...owner, environmentId: "not-a-uuid" } },
     { name: "different plugin", owner: { ...owner, pluginKey: "fixture.other-storage" } },
@@ -166,5 +223,26 @@ it("keeps local workspaces and invalid provider ownership as migration blockers"
     }
   } finally {
     await db.delete(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+  }
+});
+
+// Production, 2026-12-11: a headless agent (pc CLI / SDK identity) was created
+// without the durable file root every other agent gets at hire, so the next
+// volume-free start refused with agent_files_require_migration.
+it("commits a headless agent's durable file root with the agent row", async () => {
+  vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true"); vi.stubEnv("PAPERCLIP_DURABLE_AGENT_FILES", "true");
+  const companyId = randomUUID();
+  await db.insert(companies).values({ id: companyId, name: "Headless identity", issuePrefix: "HDLS" });
+  try {
+    const agent = await db.transaction(tx => createHeadlessAgentInTransaction(tx as unknown as Db,
+      { companyId, name: "pc-cli", role: "general", createdByUserId: null }));
+    expect(await db.select({ agentId: agentFileRoots.agentId, entries: agentFileRoots.entries }).from(agentFileRoots)
+      .where(eq(agentFileRoots.agentId, agent.id))).toEqual([{ agentId: agent.id, entries: [] }]);
+    // Earlier tests here leave unrelated blockers; only this one is in scope.
+    expect((await readEphemeralServerDataEligibility(db, { purpose: "startup" })).blockers).not.toContain("agent_files_require_migration");
+  } finally {
+    await db.delete(agentFileRoots).where(eq(agentFileRoots.companyId, companyId));
+    await db.delete(agents).where(eq(agents.companyId, companyId));
+    await db.delete(companies).where(eq(companies.id, companyId));
   }
 });

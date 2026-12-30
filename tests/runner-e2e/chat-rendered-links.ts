@@ -8,7 +8,7 @@ export interface RenderedConversationLink {
 }
 export interface ConversationLinkInput {
   origin: string; companyId: string; companyPrefix?: string | null; sourceId: string; leadId: string;
-  comments: Row[]; runs: ChatRun[]; projects: Row[]; activity: Row[];
+  comments: Row[]; runs: ChatRun[]; projects: Row[]; activity: Row[]; pluginPagePaths?: readonly string[];
 }
 /** Markdown link targets written in saved text, e.g. a reply body: inline [label](target), reference
  * definitions ([label]: target) and autolinks (<https://...>). */
@@ -45,29 +45,30 @@ export function unresolvedLinkTarget(href: string): boolean {
 /** First path segments the board app routes, as declared in ui/src/App.tsx. A company-prefixed page is
  * /<prefix>/<root>/...; the server serves its API only at /api. */
 export const APP_ROUTE_ROOTS: readonly string[] = ["activity", "agents", "approvals", "apps", "artifacts", "assistant-connections", "audit", "auth",
-  "board-chat", "board-claim", "budgets", "cases", "chat-identity", "chats", "cli-auth", "companies", "company", "costs", "dashboard", "decisions",
-  "design-guide", "dev", "dot-connect", "execution-workspaces", "goals", "inbox", "instance", "invite", "issues", "mcp-connect", "mcp-device",
-  "oauth-handoff", "onboarding", "org", "plugins", "projects", "responsibilities", "routines", "runs", "search", "settings", "skills", "status", "status-cards", "tasks",
-  "tests", "timeline", "tools", "u", "ux-lab", "workspaces"];
+  "board-chat", "board-claim", "budgets", "chat-identity", "chats", "cli-auth", "companies", "company", "costs", "dashboard", "decisions",
+  "design-guide", "dot-connect", "execution-workspaces", "goals", "inbox", "instance", "invite", "issues", "mcp-connect", "mcp-device",
+  "oauth-handoff", "onboarding", "org", "plugins", "projects", "records", "requirements", "responsibilities", "routines", "runs", "search", "settings", "skills", "tasks",
+  "teams", "tests", "timeline", "tools", "u", "ux-lab", "workspaces"];
 export type UnservedLinkReason = "protocol-relative" | "not-a-served-route";
 /** Why a rendered same-origin link opens nothing the product serves, or undefined when it does. `savedTargets` are the
  * Markdown targets of the saved reply that rendered it: the board repairs `//PREFIX/...` to `/PREFIX/...`, but the saved
  * reply is also what notifications, chat channels and the API deliver, where a protocol-relative target leaves the app. */
-export function unservedLinkReason(href: string, origin: string, savedTargets: readonly string[] = []): UnservedLinkReason | undefined {
+export function unservedLinkReason(href: string, origin: string, savedTargets: readonly string[] = [], pluginPagePaths: readonly string[] = []): UnservedLinkReason | undefined {
   if (href.trim().startsWith("//") || !savedTargets.includes(href) && savedTargets.some(target => target.startsWith("//") && target.slice(1) === href)) return "protocol-relative";
   let url: URL;
   try { url = new URL(href, origin); } catch { return "not-a-served-route"; }
   if (url.origin !== new URL(origin).origin) return undefined;
+  if (pluginPagePaths.includes(url.pathname)) return undefined;
   const parts = url.pathname.split("/").filter(Boolean).map(part => part.toLowerCase());
   if (!parts.length || parts[0] === "api" || APP_ROUTE_ROOTS.includes(parts[0]!)) return undefined;
   return parts.length === 1 || APP_ROUTE_ROOTS.includes(parts[1]!) ? undefined : "not-a-served-route";
 }
 /** Split rendered links into those that open a served app page or API route and those that do not. */
-export function partitionServedConversationLinks(rows: readonly RenderedConversationLink[], input: Pick<ConversationLinkInput, "origin" | "comments">) {
+export function partitionServedConversationLinks(rows: readonly RenderedConversationLink[], input: Pick<ConversationLinkInput, "origin" | "comments" | "pluginPagePaths">) {
   const links: RenderedConversationLink[] = [], rejected: Array<RenderedConversationLink & { reason: UnservedLinkReason }> = [];
   for (const row of rows) {
     const body = row.commentId ? input.comments.find(comment => comment.id === row.commentId)?.body : undefined;
-    const reason = unservedLinkReason(row.href, input.origin, body ? markdownLinkTargets(body) : []);
+    const reason = unservedLinkReason(row.href, input.origin, body ? markdownLinkTargets(body) : [], input.pluginPagePaths);
     if (reason) rejected.push({ ...row, reason }); else links.push(row);
   }
   return { links, rejected };

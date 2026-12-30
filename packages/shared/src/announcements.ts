@@ -55,6 +55,12 @@ export const announcementManifestSchema = z.object({
   schemaVersion: z.literal(1),
   announcement: announcementSchema.nullable(),
 }).strict();
+export const currentAnnouncementQuerySchema = z.object({ companyId: z.string().uuid().optional() }).strict();
+
+export function isConnectorAnnouncement(announcement: Announcement): boolean {
+  return announcement.primaryAction.kind === "route" && announcement.primaryAction.path === "/apps";
+}
+
 export const dismissAnnouncementSchema = z.object({ companyId: z.string().uuid() }).strict();
 export type AnnouncementAction = z.infer<typeof announcementActionSchema>;
 export type Announcement = z.infer<typeof announcementSchema>;

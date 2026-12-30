@@ -9,13 +9,15 @@ import { invocationEnv } from "./ci-profile/record.mjs";
 import { vitestRetryArgs } from "./ci/vitest-retry.mjs";
 import {
   PR_WORKFLOW_NAME,
+  affectedNightlySuites,
   isNightlyExclusionEnabled,
   loadNightlyOnlySuites,
+  parseChangedFilesFromEnv,
   resolveNightlyOnlySuitesPath,
 } from "./ci/nightly-only-suites.mjs";
 import { runUnderSharedPostgres, shouldWrapWithSharedPostgres } from "./ci/vitest-shared-postgres.mjs";
 import { resolveServerParallelWorkers, resolveWorkspaceParallelWorkers } from "./ci/vitest-workers.mjs";
-import { selectWorkspaceProjectsShard } from "./ci/workspaces-b-shard.mjs";
+import { selectWorkspacesBShardPlan } from "./ci/workspaces-b-shard.mjs";
 import { loadSelection, selectedShard } from "./ci/test-selection-manifest.mjs";
 
 const repoRoot = process.cwd();
@@ -33,6 +35,7 @@ const serverTestsDir = path.join(repoRoot, "server", "src", "__tests__");
 const serverScriptsDir = path.join(repoRoot, "server", "scripts");
 const nonServerProjects = [
   "@paperclipai/shared",
+  "@paperclipai/routines-catalog",
   "@paperclipai/skills-catalog",
   "@paperclipai/db",
   "@paperclipai/adapter-utils",
@@ -118,6 +121,7 @@ const nativeRunnerSuites = [
   "server/src/services/native-runtime/native-ingress-bootstrap-retry.integration.test.ts",
   "server/src/services/native-runtime/native-ingress-bootstrap-retry-opencode.integration.test.ts",
   "server/src/__tests__/dot-runner.test.ts",
+  "server/src/__tests__/dot-runner-part-2.test.ts",
   // These process cases otherwise skip in server shards without Runner binaries.
   "server/src/services/native-runtime/native-runner-restart-recovery.integration.test.ts",
   "server/src/services/native-runtime/native-runner-restart-lease-renewal.integration.test.ts",
@@ -136,17 +140,13 @@ const nativeRunnerSuites = [
   "server/src/services/native-runtime/plugin-runner-eviction-codex-abrupt.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-eviction-claude-retired.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-eviction-claude-abrupt.integration.test.ts",
+  "server/src/services/native-runtime/plugin-runner-warm-to-per-turn.integration.test.ts",
 ];
-// In the PR workflow (pr.yml, the caller of pr-trusted.yml — reusable
-// workflows inherit the caller's GITHUB_WORKFLOW), the last Verify Paperclip
-// Runner vitest shard runs the native-runner group instead, because those
-// lanes restore the shared release-runner-v2 Rust cache (see
-// packages/paperclip-runner/scripts/run-pr-vitest-lane.mjs). Every other
-// caller of the same group keeps the suite in the server shards, so a renamed or
-// unknown workflow degrades to today's slower-but-covered behavior rather
-// than dropping the suite.
-const prWorkflowName = PR_WORKFLOW_NAME;
-const nativeRunnerSuiteRunsInRustCachedLane = process.env.GITHUB_WORKFLOW === prWorkflowName;
+// Both callers of pr-trusted.yml run the native suites in dedicated Runner
+// lanes that restore the Rust cache. Reusable workflows inherit the caller's
+// GITHUB_WORKFLOW. Other callers keep these suites in the general server group.
+const nativeRunnerSuiteRunsInRustCachedLane = process.env.GITHUB_WORKFLOW === PR_WORKFLOW_NAME
+  || process.env.GITHUB_WORKFLOW === "Merge queue checks";
 const nightlyOnlySuitesPath = resolveNightlyOnlySuitesPath({ repoRoot });
 const strictlySerialServerTests = new Set([]);
 
@@ -157,7 +157,17 @@ try {
   fail(error.message);
 }
 const nightlyExclusionActive = isNightlyExclusionEnabled();
-const activeNightlyOnlySuites = nightlyExclusionActive ? allNightlyOnlySuites : new Set();
+const changedFilesForNightlyRetention = nightlyExclusionActive ? parseChangedFilesFromEnv() : [];
+const retainedNightlyOnlySuites = nightlyExclusionActive
+  ? affectedNightlySuites({
+      repoRoot,
+      nightlySuites: allNightlyOnlySuites,
+      changedFiles: changedFilesForNightlyRetention,
+    })
+  : new Set();
+const activeNightlyOnlySuites = nightlyExclusionActive
+  ? new Set([...allNightlyOnlySuites].filter((suite) => !retainedNightlyOnlySuites.has(suite)))
+  : new Set();
 
 function activeNativeRunnerSuites() {
   return nativeRunnerSuites.filter((file) => !activeNightlyOnlySuites.has(file));
@@ -693,12 +703,15 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
   }
 
   if (groupName === generalWorkspacesBGroupName) {
-    const projects = selectWorkspaceProjectsShard(generalWorkspacesBProjects, shardIndex, shardCount);
-    if (projects.length === 0) {
-      console.log(`\n[test:run] ${groupName} shard ${shardIndex + 1}/${shardCount}: 0 projects; skipping`);
+    const plan = selectWorkspacesBShardPlan(generalWorkspacesBProjects, shardIndex, shardCount, repoRoot);
+    if (plan.runs.length === 0) {
+      console.log(`\n[test:run] ${groupName} shard ${shardIndex + 1}/${shardCount}: 0 suites; skipping`);
       return;
     }
-    await runProjectGroup(projects, groupName);
+    const maxWorkersArgs = shardCount !== null && shardCount > 1 ? [`--maxWorkers=${resolveWorkspaceParallelWorkers()}`] : [];
+    for (const step of plan.runs) {
+      await runProjectGroup(step.projects, groupName, null, null, step.excludedFiles, maxWorkersArgs);
+    }
     return;
   }
 
@@ -815,8 +828,9 @@ const selectionProjects =
     : options.group === generalWorkspacesAGroupName ? generalWorkspacesAProjects
       : options.group === generalWorkspacesBGroupName ? generalWorkspacesBProjects
         : options.group === generalWorkspacesCGroupName ? generalWorkspacesCProjects : [];
-const selection = process.env.PAPERCLIP_CI_TEST_SELECTION
-  ? selectedShard(loadSelection(), options, selectionProjects) : null;
+const selectionManifest = process.env.PAPERCLIP_CI_TEST_SELECTION ? loadSelection() : null;
+const selection = selectionManifest
+  ? selectedShard(selectionManifest, options, selectionProjects) : null;
 if (selection?.["@paperclipai/server"]) {
   const owned = new Set(
     options.mode === serializedModeName
@@ -829,9 +843,10 @@ if (selection?.["@paperclipai/server"]) {
     if (!owned.has(file)) fail(`Selected test belongs to another server lane: ${file}`);
   }
 }
+const manifestRetainedNightlySuites = new Set(selectionManifest?.retainedNightlySuites ?? []);
 if (selection && activeNightlyOnlySuites.size > 0) {
   for (const [project, files] of Object.entries(selection)) {
-    selection[project] = files.filter((file) => !activeNightlyOnlySuites.has(file));
+    selection[project] = files.filter((file) => !activeNightlyOnlySuites.has(file) || manifestRetainedNightlySuites.has(file));
   }
 }
 if (selection && options.dryRun) {
@@ -914,7 +929,7 @@ if (options.dryRun) {
           options.group === generalWorkspacesAGroupName
             ? generalWorkspacesAProjects
             : options.group === generalWorkspacesBGroupName
-              ? selectWorkspaceProjectsShard(generalWorkspacesBProjects, options.shardIndex, options.shardCount)
+              ? selectWorkspacesBShardPlan(generalWorkspacesBProjects, options.shardIndex, options.shardCount, repoRoot).projects
               : options.group === generalWorkspacesCGroupName
                 ? generalWorkspacesCProjects
                 : null,

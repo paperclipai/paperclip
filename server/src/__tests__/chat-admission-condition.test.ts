@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, asc, eq } from "drizzle-orm";
-import { agentWakeupRequests, agents, chatActions, chatConversations, createDb, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, agents, chatActions, chatConversations, chatDeliveries, createDb, issues, type Db } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { seedGitHubReviewWait } from "./helpers/github-review-wait.js";
 import { dueChatAction, nextChatActionAt } from "../services/chat-action-work.js";
 import { githubResponseCommentService } from "../services/chat-github-response-comments.js";
 import { githubChatReviewService } from "../services/chat-github-reviews.js";
+import { newerAdmittedInboundWakeupQuery } from "../services/chat-channels/failed-run-retry.js";
+import { registerGitHubAcknowledgementWork } from "../services/chat-channels/github/acknowledgement-work.js";
+import { registerGitHubReviewCheckWork } from "../services/chat-channels/github/review-check-work.js";
+import { registerGitHubTerminalResponseWork } from "../services/chat-channels/github/terminal-response-work.js";
 import { githubRunReplyState } from "../services/chat-run-publications.js";
 import { CHAT_ACTION_QUEUES, type ScheduledChatAction } from "../services/chat-work-notifications.js";
 import { unadmittedChatWakeupCondition } from "../services/durable-chat-wakeup.js";
@@ -376,6 +380,244 @@ describe("unadmitted chat wakeup condition", () => {
       expect(dueRetryPlan.indexScans.some((scan) => scan.endsWith(":chat_actions_pending_work_idx"))).toBe(true);
     } finally {
       await db.delete(chatActions).where(eq(chatActions.companyId, s.companyId));
+    }
+  });
+
+  it("uses chat_actions partial indexes under force_generic_plan for GitHub work sweeps and failed-run retry", async () => {
+    const s = await seed();
+    const deliveryId = randomUUID();
+    const terminalId = randomUUID();
+    const ackId = randomUUID();
+    const reviewCheckId = randomUUID();
+    const sourceWakeId = randomUUID();
+    const newerWakeId = randomUUID();
+    const earlier = new Date(Date.now() - 10_000);
+
+    const sqlLiteral = (value: unknown, type: string) => {
+      if (value === null || value === undefined) return `NULL::${type}`;
+      if (typeof value === "number") return `${value}::${type}`;
+      const str = value instanceof Date ? value.toISOString() : String(value);
+      return `'${str.replace(/'/g, "''")}'::${type}`;
+    };
+
+    const explainGenericChatActions = async (querySql: string, params: unknown[], paramTypes: string[]) => {
+      const stmtName = `stmt_${randomUUID().replace(/-/g, "_")}`;
+      const typesClause = paramTypes.length > 0 ? `(${paramTypes.join(", ")})` : "";
+      const argsClause = params.length > 0
+        ? `(${params.map((p, i) => sqlLiteral(p, paramTypes[i]!)).join(", ")})`
+        : "";
+      const [row] = await db.$client.begin(async (tx) => {
+        await tx.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
+        await tx.unsafe(`PREPARE ${stmtName} ${typesClause} AS ${querySql}`);
+        const plan = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE ${stmtName}${argsClause}`);
+        await tx.unsafe(`DEALLOCATE ${stmtName}`);
+        return plan;
+      });
+      const scans: string[] = [];
+      const walk = (node: Record<string, unknown>) => {
+        if (node["Relation Name"] === "chat_actions") {
+          scans.push(`${String(node["Node Type"] ?? "")}:${String(node["Index Name"] ?? "")}`);
+        }
+        for (const child of (node.Plans as Array<Record<string, unknown>> | undefined) ?? []) walk(child);
+      };
+      walk((row!["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan);
+      return scans;
+    };
+
+    const captureSelects = async (fn: () => Promise<void>) => {
+      const captured: Array<{ sql: string; params: unknown[] }> = [];
+      const previousDebug = db.$client.options.debug;
+      db.$client.options.debug = (_conn: number, text: string, params: unknown[]) => {
+        if (/^select\b/i.test(text.trim()) && text.includes('"chat_actions"')) {
+          captured.push({ sql: text, params: [...params] });
+        }
+      };
+      try {
+        await fn();
+      } finally {
+        db.$client.options.debug = previousDebug;
+      }
+      return captured;
+    };
+
+    try {
+      await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, s.issueId));
+      await db.insert(chatDeliveries).values({
+        id: deliveryId,
+        companyId: s.companyId,
+        endpointId: s.endpointId,
+        conversationId: s.conversationId,
+        providerEventId: `evt-${deliveryId}`,
+        deduplicationKey: `dedupe-${deliveryId}`,
+        eventKind: "message",
+        normalizedEvent: {},
+        state: "processed",
+      });
+      await db.$client.unsafe(
+        `insert into chat_actions (company_id, endpoint_id, kind, provider_action_id, status, payload, result)
+         select $1::uuid, $2::uuid,
+           case when g % 3 = 0 then 'github_response_comment' when g % 3 = 1 then 'inbound_wakeup' else 'github_review_check' end,
+           'generic-noise-' || g, 'processed',
+           jsonb_build_object('issueId', gen_random_uuid()::text, 'body', repeat('x', 200)),
+           jsonb_build_object('final', true)
+         from generate_series(1, 5000) g`,
+        [s.companyId, s.endpointId],
+      );
+      await db.insert(chatActions).values([
+        {
+          id: terminalId,
+          companyId: s.companyId,
+          endpointId: s.endpointId,
+          deliveryId,
+          conversationId: s.conversationId,
+          kind: "github_response_comment",
+          providerActionId: `terminal-${terminalId}`,
+          status: "processed",
+          payload: {},
+          result: { final: false },
+        },
+        {
+          id: ackId,
+          companyId: s.companyId,
+          endpointId: s.endpointId,
+          deliveryId,
+          conversationId: s.conversationId,
+          kind: "github_response_comment",
+          providerActionId: `ack-${ackId}`,
+          status: "received",
+          payload: {},
+          result: { final: false },
+        },
+        {
+          id: reviewCheckId,
+          companyId: s.companyId,
+          endpointId: s.endpointId,
+          kind: "github_review_check",
+          providerActionId: `check-${reviewCheckId}`,
+          status: "failed",
+          payload: { event: { repositoryId: "repo-1", pullNumber: 1 } },
+          result: { retryable: true, retryAt: new Date(Date.now() + 60_000).toISOString() },
+        },
+        {
+          id: sourceWakeId,
+          companyId: s.companyId,
+          endpointId: s.endpointId,
+          conversationId: s.conversationId,
+          kind: "inbound_wakeup",
+          providerActionId: `inbound-${sourceWakeId}`,
+          status: "processed",
+          payload: { issueId: s.issueId, agentId: s.agentId },
+          createdAt: earlier,
+        },
+        {
+          id: newerWakeId,
+          companyId: s.companyId,
+          endpointId: s.endpointId,
+          conversationId: s.conversationId,
+          kind: "inbound_wakeup",
+          providerActionId: `inbound-${newerWakeId}`,
+          status: "processed",
+          payload: { issueId: s.issueId, agentId: s.agentId },
+          createdAt: new Date(),
+        },
+      ]);
+      await s.admit(sourceWakeId, "completed");
+      await s.admit(newerWakeId, "queued");
+      await db.$client.unsafe("analyze chat_actions, chat_conversations, chat_deliveries, agent_wakeup_requests, issues");
+
+      const runRegisteredSweep = async (
+        register: (coordinator: never) => void,
+      ) => {
+        let task: { run: (signal: AbortSignal) => Promise<unknown> } | undefined;
+        register({
+          register: (_queue: unknown, registered: { run: (signal: AbortSignal) => Promise<unknown> }) => {
+            task = registered;
+          },
+        } as never);
+        expect(task).toBeDefined();
+        return captureSelects(async () => {
+          await task!.run(new AbortController().signal);
+        });
+      };
+
+      const terminalQueries = await runRegisteredSweep((coordinator) =>
+        registerGitHubTerminalResponseWork(db, coordinator, async () => {}, () => true),
+      );
+      expect(terminalQueries.length).toBeGreaterThanOrEqual(1);
+      const terminalQuery = terminalQueries[0]!;
+      const terminalScans = await explainGenericChatActions(
+        terminalQuery.sql,
+        terminalQuery.params,
+        terminalQuery.params.map((p) => (typeof p === "number" ? "int" : "text")),
+      );
+      expect(
+        terminalScans.some(
+          (scan) =>
+            scan === "Index Scan:chat_actions_github_terminal_work_idx" ||
+            scan === "Index Scan:chat_actions_github_terminal_company_work_idx",
+        ),
+      ).toBe(true);
+      expect(terminalScans.some((scan) => scan.startsWith("Seq Scan") || scan.endsWith(":chat_actions_provider_action_uq"))).toBe(false);
+
+      const ackQueries = await runRegisteredSweep((coordinator) =>
+        registerGitHubAcknowledgementWork(db, coordinator, async () => {}, () => true),
+      );
+      expect(ackQueries.length).toBeGreaterThanOrEqual(1);
+      const ackQuery = ackQueries[0]!;
+      const ackScans = await explainGenericChatActions(
+        ackQuery.sql,
+        ackQuery.params,
+        ackQuery.params.map((p) => (typeof p === "number" ? "int" : "text")),
+      );
+      expect(
+        ackScans.some(
+          (scan) =>
+            scan === "Index Scan:chat_actions_github_ack_work_idx" ||
+            scan === "Index Scan:chat_actions_github_ack_company_work_idx",
+        ),
+      ).toBe(true);
+      expect(ackScans.some((scan) => scan.startsWith("Seq Scan"))).toBe(false);
+
+      const reviewCheckQueries = await runRegisteredSweep((coordinator) =>
+        registerGitHubReviewCheckWork(db, coordinator, async () => {}, () => true),
+      );
+      expect(reviewCheckQueries.length).toBeGreaterThanOrEqual(1);
+      const reviewCheckQuery = reviewCheckQueries[0]!;
+      const reviewCheckScans = await explainGenericChatActions(
+        reviewCheckQuery.sql,
+        reviewCheckQuery.params,
+        reviewCheckQuery.params.map((p) => (typeof p === "number" ? "int" : "text")),
+      );
+      expect(
+        reviewCheckScans.some(
+          (scan) =>
+            scan === "Index Scan:chat_actions_github_check_work_idx" ||
+            scan === "Index Scan:chat_actions_github_check_company_work_idx",
+        ),
+      ).toBe(true);
+      expect(reviewCheckScans.some((scan) => scan.startsWith("Seq Scan"))).toBe(false);
+
+      const newerQuery = newerAdmittedInboundWakeupQuery(db, {
+        companyId: s.companyId,
+        issueId: s.issueId,
+        conversationId: s.conversationId,
+        sourceActionIds: [sourceWakeId],
+        newestSource: earlier,
+      });
+      const newerRows = await newerQuery;
+      expect(newerRows.map((row) => row.id)).toEqual([newerWakeId]);
+      const newerSql = newerQuery.toSQL();
+      const newerScans = await explainGenericChatActions(
+        newerSql.sql,
+        newerSql.params,
+        ["uuid", "text", "uuid", "uuid", "timestamptz", "text", "int"],
+      );
+      expect(newerScans.some((scan) => scan.endsWith(":chat_actions_company_issue_kind_idx"))).toBe(true);
+      expect(newerScans.some((scan) => scan.startsWith("Seq Scan"))).toBe(false);
+    } finally {
+      await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, s.companyId));
+      await db.delete(chatActions).where(eq(chatActions.companyId, s.companyId));
+      await db.delete(chatDeliveries).where(eq(chatDeliveries.companyId, s.companyId));
     }
   });
 });

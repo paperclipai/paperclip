@@ -29,6 +29,7 @@ export type RunSnapshot = {
    * or an agent pause. Release must not immediately re-queue such a run.
    */
   operatorStopped?: boolean;
+  configurationRestored?: boolean;
   retryableBeforeProviderWork?: boolean;
   executionRetryAccounting?: Record<string, unknown> | null;
 };
@@ -76,7 +77,7 @@ export type IssueReopenedEffect = {
   kind: "issue_reopened";
   companyId: string;
   agentId: string;
-  runId: string;
+  runId: string | null;
   issueId: string;
   identifier: string;
   reopenedFrom: string;

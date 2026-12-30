@@ -98,6 +98,7 @@ export class FakeEndpointRuntime {
   private nextPostId = 0;
   postError: Error | null = null;
   editError: Error | null = null;
+  editHook: (() => Promise<void>) | undefined;
   postHook: (() => Promise<void>) | undefined;
   webhookHook: ((request: Request) => Promise<void>) | undefined;
   webhookRequest: Request | null = null;
@@ -298,6 +299,7 @@ export class FakeEndpointRuntime {
           editedMessage: unknown,
         ) => {
           this.editAttempts.push({ threadId: editedThreadId, messageId });
+          await this.editHook?.();
           if (this.editError) throw this.editError;
           if (this.postError) throw this.postError;
           const text =
@@ -641,7 +643,10 @@ export function fakeSlackFetch(botId = `U-BOT-${randomUUID()}`) {
     if (url === "https://slack.com/api/users.info") {
       return Promise.resolve(Response.json({ ok: true, user: { id: args.get("user"), team_id: "T-PAPERCLIP" } }));
     }
-    if (url === "https://slack.com/api/agents.sessions.setStatus") {
+    if (
+      url === "https://slack.com/api/agents.sessions.setStatus" ||
+      url === "https://slack.com/api/assistant.threads.setStatus"
+    ) {
       return Promise.resolve(Response.json({ ok: true }));
     }
     throw new Error(`Unexpected provider request: ${url}`);
@@ -776,6 +781,7 @@ export function makeThread(input: {
 export function makeMessage(input: {
   attachments?: Attachment[];
   id: string;
+  threadId?: string;
   raw?: unknown;
   text: string;
   mentioned?: boolean;
@@ -784,6 +790,7 @@ export function makeMessage(input: {
 }) {
   return {
     id: input.id,
+    ...(input.threadId ? { threadId: input.threadId } : {}),
     raw: input.raw,
     text: input.text,
     isMention: input.mentioned ?? false,

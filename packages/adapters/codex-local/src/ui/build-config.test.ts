@@ -65,6 +65,27 @@ describe("buildCodexLocalConfig", () => {
       .toThrow("antigravity requires an explicit provider model");
   });
 
+  it.each(["antigravity", "copilot", "cursor", "pi", "kimi"] as const)(
+    "allows incomplete setup drafts for %s without inventing a Claude model",
+    (acpxAgent) => {
+      const draft = buildPaperclipRunnerConfig(
+        makeValues({ model: "", adapterSchemaValues: { provider: "acpx", acpxAgent } }),
+        { allowIncompleteModel: true },
+      );
+      expect(draft).toMatchObject({ provider: "acpx", acpxAgent });
+      expect(draft).not.toHaveProperty("model");
+    },
+  );
+
+  it("allows incomplete setup drafts for cursor_cloud without throwing", () => {
+    const draft = buildPaperclipRunnerConfig(
+      makeValues({ model: "", adapterSchemaValues: { provider: "cursor_cloud" } }),
+      { allowIncompleteModel: true },
+    );
+    expect(draft).toMatchObject({ provider: "cursor_cloud", lifecycleMode: "per_turn" });
+    expect(draft).not.toHaveProperty("model");
+  });
+
   it("preserves explicitly disabled hosted search in native Codex configuration", () => {
     expect(buildPaperclipRunnerConfig(makeValues({ search: false }))).toHaveProperty("search", false);
     expect(buildPaperclipRunnerConfig(makeValues({ search: true }))).not.toHaveProperty("search");
@@ -163,6 +184,14 @@ describe("buildCodexLocalConfig", () => {
 });
 
 describe("buildPaperclipRunnerConfig", () => {
+  it("keeps the Duet binding without carrying model, workspace or attachment permissions across", () => {
+    const config = buildPaperclipRunnerConfig(makeValues({ adapterType: "paperclip_runner", adapterSchemaValues: {
+      provider: "claude_duet", externalBindingId: "duet-binding", allowUnmeteredProvider: true,
+      dotWorkspaceAccess: true, dotAttachmentAccess: true, model: "unused",
+    } }));
+    expect(config).toEqual({ provider: "claude_duet", externalBindingId: "duet-binding",
+      allowUnmeteredProvider: true, lifecycleMode: "per_turn" });
+  });
   it.each(["codex", "claude"])("preserves, overrides and explicitly clears saved %s reasoning effort", harness => {
     const profile = harness === "codex" ? { provider: "codex" } : { provider: "acpx", acpxAgent: "claude" };
     const values = makeValues({ adapterSchemaValues: { ...profile, modelReasoningEffort: "high", reasoningEffort: "low", effort: "low" } });
@@ -386,7 +415,7 @@ describe("buildPaperclipRunnerConfig", () => {
       paperclipRunnerIdleTimeoutMs: 86_400_001,
     }))).toMatchObject({
       lifecycleMode: "warm",
-      idleTimeoutMs: 300_000,
+      idleTimeoutMs: 1_800_000,
     });
   });
 

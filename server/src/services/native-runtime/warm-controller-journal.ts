@@ -38,9 +38,38 @@ function sameIdentity(left: unknown, right: unknown): boolean {
   return IDENTITY_FIELDS.every(field => typeof a[field] === "string" && a[field] === b[field]);
 }
 
-export function controllerJournalExtends(saved: readonly JournalEntry[], projected: readonly JournalEntry[]): boolean {
-  return saved.length >= projected.length && projected.every((entry, index) =>
-    saved[index]?.commandId === entry.commandId && saved[index]?.controllerSeq === entry.controllerSeq);
+function compactedThrough(state: Record<string, unknown>): number {
+  const value = state.compactedThroughControllerSeq;
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
+export function controllerJournalExtends(
+  saved: readonly JournalEntry[],
+  projected: readonly JournalEntry[],
+  savedCompactedThrough = 0,
+  projectedCompactedThrough = 0,
+): boolean {
+  if (savedCompactedThrough < projectedCompactedThrough) return false;
+  const savedHighest = highestSeq(saved);
+  const projectedHighest = highestSeq(projected);
+  if (savedHighest < projectedHighest) return false;
+  const savedBySeq = new Map(saved.map(entry => [entry.controllerSeq, entry.commandId]));
+  const projectedBySeq = new Map(projected.map(entry => [entry.controllerSeq, entry.commandId]));
+  if (savedBySeq.size !== saved.length || projectedBySeq.size !== projected.length) return false;
+  for (const entry of projected) {
+    const savedId = savedBySeq.get(entry.controllerSeq);
+    if (savedId !== undefined) {
+      if (savedId !== entry.commandId) return false;
+    } else if (entry.controllerSeq > savedCompactedThrough) {
+      return false;
+    }
+  }
+  for (const entry of saved) {
+    if (entry.controllerSeq <= projectedHighest && entry.controllerSeq > projectedCompactedThrough) {
+      if (projectedBySeq.get(entry.controllerSeq) !== entry.commandId) return false;
+    }
+  }
+  return true;
 }
 
 async function readCanonicalControlState(db: Db, binding: Binding, normalizedSessionId: string) {
@@ -48,10 +77,20 @@ async function readCanonicalControlState(db: Db, binding: Binding, normalizedSes
   if (!checkpoint || checkpoint.recoveryEvidence.normalizedSessionId !== normalizedSessionId) return null;
   try {
     const header = record(JSON.parse(checkpoint.records.get("header") ?? "null"));
+    const headerState = record(header.state);
     const commands = [...checkpoint.records].filter(([part]) => /^command:\d+$/.test(part))
       .map(([, contents]) => record(JSON.parse(contents)))
       .sort((left, right) => Number(left.controllerSeq) - Number(right.controllerSeq));
-    return { checkpoint, state: { identity: record(header.state).identity, commands } as Record<string, unknown> };
+    return {
+      checkpoint,
+      state: {
+        identity: headerState.identity,
+        ...(headerState.compactedThroughControllerSeq !== undefined
+          ? { compactedThroughControllerSeq: headerState.compactedThroughControllerSeq }
+          : {}),
+        commands,
+      } as Record<string, unknown>,
+    };
   } catch {
     return null;
   }
@@ -71,11 +110,17 @@ export async function refreshRetiredWarmOwnerProjection(input: ControllerProject
   if (!projected || record(projected.identity).runId !== input.binding.runId) return "unchanged";
   const canonical = await readCanonicalControlState(input.db, input.binding, input.normalizedSessionId);
   if (!canonical) return "unchanged";
+  const canonicalJournal = journal(canonical.state);
+  const projectedJournal = journal(projected);
+  const canonicalCompacted = compactedThrough(canonical.state);
+  const projectedCompacted = compactedThrough(projected);
   if (!sameIdentity(canonical.state.identity, projected.identity)
-    || !controllerJournalExtends(journal(canonical.state), journal(projected))) {
+    || !controllerJournalExtends(canonicalJournal, projectedJournal, canonicalCompacted, projectedCompacted)) {
     throw new Error("native_runner_checkpoint_projection_held:retired_owner_journal_diverged");
   }
-  if (journal(canonical.state).length === journal(projected).length) return "unchanged";
+  if (highestSeq(canonicalJournal) === highestSeq(projectedJournal)
+    && canonicalCompacted === projectedCompacted
+    && canonicalJournal.length === projectedJournal.length) return "unchanged";
   if (input.readControlState() !== projectedText) throw new Error("native_runner_checkpoint_projection_held:journal_changed");
   canonical.checkpoint.restoreSessionDirectory(input.root);
   return "refreshed";
@@ -109,7 +154,12 @@ export async function reconcileControllerJournalWithRunner(input: ControllerProj
   if (!missing) return "unchanged";
   const canonical = await readCanonicalControlState(input.db, input.binding, input.normalizedSessionId);
   if (!canonical || !sameIdentity(canonical.state.identity, projected.identity)
-    || !controllerJournalExtends(journal(canonical.state), [...projectedJournal, ...missing])
+    || !controllerJournalExtends(
+      journal(canonical.state),
+      [...projectedJournal, ...missing],
+      compactedThrough(canonical.state),
+      compactedThrough(projected),
+    )
     || highestSeq(journal(canonical.state)) !== runnerSeq) {
     throw new Error(CONTROLLER_JOURNAL_BEHIND_RUNNER);
   }

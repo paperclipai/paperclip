@@ -20,11 +20,15 @@ type NativeUsageDeliveryInput = {
   companyId: string; runId: string; runnerInstanceId: string;
   provider: NativeExecutionInput["provider"];
   billing: Pick<AdapterUsageCheckpoint, "provider" | "biller" | "billingType">;
+  preboundInClaim?: boolean;
 };
 
-export async function createNativeUsageDelivery(db: Db, input: NativeUsageDeliveryInput) {
-  const sourceId = uuid(`${input.runId}:${input.runnerInstanceId}`);
-  const [bound] = await db.update(heartbeatRuns).set({ usageJson: sql`
+export function nativeUsageDeliveryProducerSourceId(runId: string, runnerInstanceId: string): string {
+  return uuid(`${runId}:${runnerInstanceId}`);
+}
+
+export function nativeUsageDeliveryBindingSql(sourceId: string) {
+  return sql`
     coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || '{"accountingReceiptOwner":"native_producer"}'::jsonb ||
     case when ${heartbeatRuns.usageJson}->>'accountingReceiptSourceId' = ${sourceId}
       then '{}'::jsonb else
@@ -34,11 +38,24 @@ export async function createNativeUsageDelivery(db: Db, input: NativeUsageDelive
             || jsonb_build_object(${heartbeatRuns.usageJson}->>'accountingReceiptSourceId',
               coalesce(${heartbeatRuns.usageJson}->'accountingReceiptSequence', '0'::jsonb)))
           else '{}'::jsonb end
-        || ${JSON.stringify({ accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0, accountingReceiptReady: false })}::jsonb end`
-  }).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId),
-    isNull(heartbeatRuns.costAccountedAt))).returning({ id: heartbeatRuns.id });
+        || ${JSON.stringify({ accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0, accountingReceiptReady: false })}::jsonb end`;
+}
+
+export async function createNativeUsageDelivery(db: Db, input: NativeUsageDeliveryInput) {
+  const sourceId = nativeUsageDeliveryProducerSourceId(input.runId, input.runnerInstanceId);
+  if (input.preboundInClaim) {
+    return createNativeUsageReceiver(db, input, sourceId, []);
+  }
+  const [[bound], saved] = await Promise.all([
+    db.update(heartbeatRuns)
+      .set({ usageJson: nativeUsageDeliveryBindingSql(sourceId) })
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId),
+        isNull(heartbeatRuns.costAccountedAt)))
+      .returning({ id: heartbeatRuns.id }),
+    loadNativeUsageReceipts(db, input, sourceId),
+  ]);
   if (!bound) throw new Error("native_usage_run_not_available");
-  return createNativeUsageReceiver(db, input, sourceId, await loadNativeUsageReceipts(db, input, sourceId));
+  return createNativeUsageReceiver(db, input, sourceId, saved);
 }
 
 /** Drain the authenticated previous producer's accounting without acquiring or
@@ -201,7 +218,7 @@ function createNativeUsageReceiver(db: Db, input: NativeUsageDeliveryInput, sour
         costUsd: usage ? nativeUsageCostUsd(snapshot.usage, input.provider) ?? null : null,
         costUsdExact: typeof snapshot.usage?.accountingCostUsdExact === "string" ? snapshot.usage.accountingCostUsdExact : undefined,
         costStatus: usage === undefined || snapshot.usage?.accountingCostIncomplete === true ? "unpriced"
-          : input.provider.kind === "aws_agentcore" ? "estimated" : undefined,
+          : input.provider.kind === "aws_agentcore" || input.provider.kind === "azure_foundry" ? "estimated" : undefined,
         ...(snapshot.usage?.accountingUsageLost === true ? { pricingProvenance: {
           source: typeof snapshot.usage.accountingCostUsdExact === "string" ? "provider_reported" as const : "unknown" as const,
           version: "accounting-receipt/v1", evidence: NATIVE_LOST_TURN_USAGE_EVIDENCE } } : {}),

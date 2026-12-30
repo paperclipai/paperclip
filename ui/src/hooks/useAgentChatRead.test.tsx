@@ -24,8 +24,18 @@ async function render(ids = [first], companyId = "company-1", userId = "human-1"
 }
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  vi.stubGlobal("requestAnimationFrame", vi.fn(() => 1));
-  vi.stubGlobal("cancelAnimationFrame", vi.fn());
+  let rafId = 0;
+  const cancelledFrames = new Set<number>();
+  vi.stubGlobal("requestAnimationFrame", vi.fn((cb: FrameRequestCallback) => {
+    const id = ++rafId;
+    queueMicrotask(() => {
+      if (!cancelledFrames.has(id)) cb(16);
+    });
+    return id;
+  }));
+  vi.stubGlobal("cancelAnimationFrame", vi.fn((id: number) => {
+    cancelledFrames.add(id);
+  }));
   focused = true; latest = true; visible = true;
   vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
   vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visible ? "visible" : "hidden");
@@ -43,6 +53,15 @@ it("reads only visible foreground messages at the bottom, including arrivals sha
   latest = true; await render(); expect(markRead).toHaveBeenLastCalledWith("chat-1", first);
   await render([first, second]); expect(markRead).toHaveBeenLastCalledWith("chat-1", second);
   await render([first, second]); expect(markRead).toHaveBeenCalledTimes(2);
+});
+it("does not measure a message inside a row that is far from the viewport", async () => {
+  focused = false; await render();
+  const row = container.querySelector(".task-chat-scroll-viewport > div")!;
+  const measure = vi.spyOn(row, "getBoundingClientRect");
+  row.setAttribute("data-offscreen-row", "");
+  focused = true; await render(); expect(measure).not.toHaveBeenCalled(); expect(markRead).not.toHaveBeenCalled();
+  row.removeAttribute("data-offscreen-row");
+  await render(); expect(markRead).toHaveBeenLastCalledWith("chat-1", first);
 });
 it("does not clear concurrent unseen arrivals while a read request is pending", async () => {
   let finish!: () => void;

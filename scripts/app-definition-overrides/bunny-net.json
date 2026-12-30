@@ -1,0 +1,86 @@
+{
+  "schemaVersion": 1,
+  "slug": "bunny-net",
+  "name": "Bunny.net",
+  "description": "Inspect CDN pull zones, Edge Storage zones, DNS zones, and regions, and purge cached assets in Bunny.net.",
+  "categories": [
+    "developer",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/bunny-net.png"
+  },
+  "urlPatterns": [
+    "https://bunny.net/*",
+    "https://dash.bunny.net/*",
+    "https://api.bunny.net/*"
+  ],
+  "docsUrl": "https://docs.bunny.net/reference/bunnynet-api-overview",
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true,
+    "read": [
+      "bunny_net_list_pull_zones",
+      "bunny_net_list_storage_zones",
+      "bunny_net_get_storage_zone",
+      "bunny_net_list_dns_zones",
+      "bunny_net_list_regions"
+    ],
+    "write": [
+      "bunny_net_purge_pull_zone_cache",
+      "bunny_net_purge_url"
+    ],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "bunny-net-default-v1",
+    "version": 1,
+    "title": "Bunny.net CDN & Edge Storage Guidance",
+    "text": "Inspect pull zones, storage zones, DNS zones, and regions before purging CDN caches, target specific URLs or cache tags instead of full-zone purges when possible, and verify cache state before retrying if a purge returns an unknown outcome."
+  },
+  "methods": [
+    {
+      "key": "bunny-net-api-key",
+      "label": "Connect Bunny.net",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Bunny.net CDN pull zones, Edge Storage, DNS zones, and cache purges using your Bunny.net API key.",
+      "defaults": {
+        "serverUrl": "https://api.bunny.net"
+      },
+      "guidanceMd": "Create or copy an API key in [Bunny.net Account → API](https://dash.bunny.net/account/api-key) and paste it below. Paperclip stores it in your encrypted vault and authenticates requests via the `AccessKey` header.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Bunny.net API Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Bunny.net API key",
+          "secret": true,
+          "helperMd": "Find or create a scoped API key in Bunny.net Account → API (https://dash.bunny.net/account/api-key). Paperclip stores it in its encrypted vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://dash.bunny.net/account/api-key",
+        "docs": "https://docs.bunny.net/reference/bunnynet-api-overview"
+      }
+    }
+  ]
+}

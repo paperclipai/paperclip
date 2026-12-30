@@ -1,11 +1,12 @@
 import { useId, useState, type MouseEvent } from "react";
 import { ArrowUpRight, X } from "lucide-react";
-import type { Announcement, AnnouncementAction } from "@paperclipai/shared";
+import { ANNOUNCEMENT_ANIMATION_CSP, type Announcement, type AnnouncementAction } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 import { useAnnouncementAnimation } from "@/hooks/useAnnouncementAnimation";
+import { SandboxedDocumentFrame } from "./SandboxedDocumentFrame";
 
 export interface AnnouncementCardProps {
   announcement: Announcement;
@@ -46,7 +47,7 @@ export function AnnouncementCard({ announcement, onDismiss, imageSrc, animationS
       {(showImage || animationDocument) && <div className="relative h-(--announcement-image-mobile-height) w-full shrink-0 overflow-hidden bg-muted md:h-(--announcement-image-height)">
         {showImage && <img src={src} alt={showAnimation ? "" : announcement.image!.alt} referrerPolicy="no-referrer" onError={() => setFailedImage(src)} className="h-full w-full object-cover" />}
         {showAnimation && <div role="img" aria-label={announcement.animation!.alt} className="pointer-events-none absolute inset-0">
-          <iframe title={announcement.animation!.alt} aria-hidden="true" tabIndex={-1} sandbox="" referrerPolicy="no-referrer" srcDoc={animationDocument!} className="h-full w-full border-0" />
+          <SandboxedDocumentFrame title={announcement.animation!.alt} aria-hidden="true" tabIndex={-1} scripts={false} referrerPolicy="no-referrer" html={animationDocument!} policy={ANNOUNCEMENT_ANIMATION_CSP} className="h-full w-full border-0" />
         </div>}
       </div>}
       <Button variant="secondary" size="icon" aria-label="Dismiss announcement" onClick={onDismiss} className="absolute right-2 top-2 z-10 size-8 max-md:size-(--sz-44px) rounded-full shadow-sm">

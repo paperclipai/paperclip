@@ -280,8 +280,8 @@ export function registerAgentCommands(program: Command): void {
   addCommonClientOptions(
     agent
       .command("inbox-mine")
-      .description("List current agent inbox items touched or archived by a board user")
-      .requiredOption("--user-id <id>", "Board user ID")
+      .description("List current agent inbox items touched or archived by a user")
+      .requiredOption("--user-id <id>", "User ID")
       .option("--status <csv>", "Comma-separated issue statuses")
       .action(async (opts: AgentInboxMineOptions) => {
         try {
@@ -523,7 +523,7 @@ export function registerAgentCommands(program: Command): void {
   for (const [command, enabled] of [["permission:grant", true], ["permission:revoke", false]] as const) {
     addCommonClientOptions(
       agent.command(command)
-        .description(`${enabled ? "Grant" : "Revoke"} one agent permission (Board permission manager only)`)
+        .description(`${enabled ? "Grant" : "Revoke"} one agent permission (User with permission to manage access only)`)
         .argument("<agentId>", "Agent UUID")
         .argument("<permissionKey>", "Permission key, such as commentary:view")
         .action(async (agentId: string, permissionKey: string, opts: BaseClientOptions) => {

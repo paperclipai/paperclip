@@ -4,6 +4,8 @@ import { mcpEventDeliveries as deliveries, mcpEventSubscriptions as subscription
 import type { DeadlineReconciliationSnapshot } from "../deadline-reconciliation.js";
 import { idleDeadlineRowLimit, isFutureIdleDeadline, type IdleDeadlineSnapshot } from "../idle-deadline-types.js";
 
+export const waitingForDotPickup = "delivered_waiting_for_pickup";
+
 export interface IdleMcpEventDeadlineRow {
   id: string;
   subscriptionId: string;
@@ -41,10 +43,11 @@ export function projectIdleMcpEventSchedule(rows: IdleMcpEventDeadlineRow[], inp
     input.budget?.check();
     const owner = row.taskId !== null && row.bindingId === null ? input.personal
       : row.bindingId !== null && row.taskId === null ? input.dot : undefined;
+    const pickupReminder = row.bindingId !== null && row.outcome === waitingForDotPickup;
     if (!owner?.reconciled || !owner.revision || !grants.has(row.grantId) || row.sourceMatches !== true
       || row.subscriptionStoppedAt !== null || row.subscriptionExpiresAt.getTime() <= input.now
-      || !Number.isSafeInteger(row.attempts) || row.attempts < 1 || row.attempts >= 6
-      || !(row.outcome === "network_error" || row.outcome === "http_408" || row.outcome === "http_429" || /^http_5[0-9][0-9]$/.test(row.outcome ?? ""))
+      || !Number.isSafeInteger(row.attempts) || row.attempts < 1 || row.attempts > (pickupReminder ? 6 : 5)
+      || !(pickupReminder || row.outcome === "network_error" || row.outcome === "http_408" || row.outcome === "http_429" || /^http_5[0-9][0-9]$/.test(row.outcome ?? ""))
       || !isFutureIdleDeadline(row.nextAttemptAt.getTime(), input.now)) return blocked();
     state.push([row.id, row.subscriptionId, row.companyId, row.grantId, row.taskId, row.bindingId,
       row.subscriptionExpiresAt.toISOString(), row.nextAttemptAt.toISOString(), row.attempts, row.outcome, owner.revision]);

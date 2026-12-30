@@ -3,6 +3,7 @@ import type {
   CompanyArtifact,
   CompanyArtifactGroupBy,
   CompanyArtifactMediaKind,
+  CompanyArtifactsPickerResponse,
   CompanyArtifactsResponse,
 } from "@paperclipai/shared";
 
@@ -11,6 +12,8 @@ export type {
   CompanyArtifactGroup,
   CompanyArtifactGroupBy as ArtifactGroupBy,
   CompanyArtifactMediaKind as ArtifactMediaKind,
+  CompanyArtifactPickerItem,
+  CompanyArtifactsPickerResponse,
   CompanyArtifactsResponse,
   CompanyArtifactSource as ArtifactSource,
 } from "@paperclipai/shared";
@@ -29,10 +32,11 @@ export type {
  * frontend and server stay synchronized as the contract evolves.
  */
 
-export type ArtifactKindFilter = Exclude<CompanyArtifactMediaKind, "empty"> | "all";
+export type ArtifactKindFilter = Exclude<CompanyArtifactMediaKind, "empty"> | "upload" | "all";
 
 export interface ListArtifactsParams {
   kind?: ArtifactKindFilter;
+  scope?: "artifacts" | "library";
   projectId?: string;
   /** Only artifacts attributed to this agent. */
   agentId?: string;
@@ -48,6 +52,7 @@ export interface ListArtifactsParams {
 function buildArtifactsQuery(params?: ListArtifactsParams): string {
   const search = new URLSearchParams();
   if (params?.kind && params.kind !== "all") search.set("kind", params.kind);
+  if (params?.scope === "library") search.set("scope", params.scope);
   if (params?.projectId) search.set("projectId", params.projectId);
   if (params?.agentId) search.set("agentId", params.agentId);
   if (params?.q) search.set("q", params.q);
@@ -79,10 +84,33 @@ function normalizeArtifactsResponse(
 }
 
 export const artifactsApi = {
-  list: async (companyId: string, params?: ListArtifactsParams): Promise<CompanyArtifactsResponse> => {
-    const raw = await api.get<CompanyArtifactsResponse | CompanyArtifact[]>(
-      `/companies/${companyId}/artifacts${buildArtifactsQuery(params)}`,
-    );
+  list: async (
+    companyId: string,
+    params?: ListArtifactsParams,
+    options?: { signal?: AbortSignal },
+  ): Promise<CompanyArtifactsResponse> => {
+    const path = `/companies/${companyId}/artifacts${buildArtifactsQuery(params)}`;
+    const raw = await (options?.signal
+      ? api.get<CompanyArtifactsResponse | CompanyArtifact[]>(path, { signal: options.signal })
+      : api.get<CompanyArtifactsResponse | CompanyArtifact[]>(path));
     return normalizeArtifactsResponse(raw);
+  },
+
+  listPicker: async (
+    companyId: string,
+    params?: Pick<ListArtifactsParams, "q" | "limit" | "cursor" | "projectId" | "kind">,
+    options?: { signal?: AbortSignal },
+  ): Promise<CompanyArtifactsPickerResponse> => {
+    const search = new URLSearchParams();
+    search.set("view", "picker");
+    if (params?.kind && params.kind !== "all") search.set("kind", params.kind);
+    if (params?.projectId) search.set("projectId", params.projectId);
+    if (params?.q) search.set("q", params.q);
+    if (params?.limit != null) search.set("limit", String(params.limit));
+    if (params?.cursor) search.set("cursor", params.cursor);
+    const path = `/companies/${companyId}/artifacts?${search.toString()}`;
+    return options?.signal
+      ? api.get<CompanyArtifactsPickerResponse>(path, { signal: options.signal })
+      : api.get<CompanyArtifactsPickerResponse>(path);
   },
 };

@@ -550,10 +550,32 @@ export function environmentCustomImageTemplateFromRow(row: TemplateRow): Environ
   };
 }
 
-export async function resolveActiveEnvironmentCustomImageTemplateForRuntime(
+/** Throttle `last_used_at` writes on hot warm turns so back-to-back runs skip a synchronous UPDATE. */
+export const ENVIRONMENT_CUSTOM_IMAGE_LAST_USED_REFRESH_INTERVAL_MS = 5 * 60_000;
+
+export type EnvironmentCustomImageTemplateRow = typeof environmentCustomImageTemplates.$inferSelect;
+
+export async function fetchActiveEnvironmentCustomImageTemplateRow(
+  db: Db,
+  environmentId: string,
+  provider: string,
+): Promise<EnvironmentCustomImageTemplateRow | null> {
+  return db
+    .select()
+    .from(environmentCustomImageTemplates)
+    .where(and(
+      eq(environmentCustomImageTemplates.environmentId, environmentId),
+      eq(environmentCustomImageTemplates.provider, provider),
+      eq(environmentCustomImageTemplates.status, "active"),
+    ))
+    .orderBy(desc(environmentCustomImageTemplates.capturedAt), desc(environmentCustomImageTemplates.createdAt))
+    .then((rows) => rows[0] ?? null);
+}
+
+export async function applyActiveEnvironmentCustomImageTemplateRowForRuntime(
   db: Db,
   input: {
-    environmentId: string;
+    row: EnvironmentCustomImageTemplateRow | null;
     baseConfig: SandboxEnvironmentConfig;
     runtimeConfig: SandboxEnvironmentConfig;
     secretRefExcludePaths?: Iterable<string>;
@@ -562,16 +584,7 @@ export async function resolveActiveEnvironmentCustomImageTemplateForRuntime(
     onResolvedTemplate?: (identity: { id: string; capturedAt: string | null; templateKind: string; bindingField: string }) => void;
   },
 ): Promise<SandboxEnvironmentConfig> {
-  const row = await db
-    .select()
-    .from(environmentCustomImageTemplates)
-    .where(and(
-      eq(environmentCustomImageTemplates.environmentId, input.environmentId),
-      eq(environmentCustomImageTemplates.provider, input.baseConfig.provider),
-      eq(environmentCustomImageTemplates.status, "active"),
-    ))
-    .orderBy(desc(environmentCustomImageTemplates.capturedAt), desc(environmentCustomImageTemplates.createdAt))
-    .then((rows) => rows[0] ?? null);
+  const { row } = input;
   if (!row) return input.runtimeConfig;
 
   const active = environmentCustomImageTemplateFromRow(row);
@@ -592,9 +605,39 @@ export async function resolveActiveEnvironmentCustomImageTemplateForRuntime(
   const now = input.now ?? new Date();
   input.onResolvedTemplate?.({ id: row.id, capturedAt: row.capturedAt?.toISOString() ?? null,
     templateKind: row.templateKind ?? "unknown", bindingField: resolveEnvironmentCustomImageRuntimeConfigBinding(row).field });
-  if (!input.readOnly) await db
-    .update(environmentCustomImageTemplates)
-    .set({ lastUsedAt: now, updatedAt: now })
-    .where(eq(environmentCustomImageTemplates.id, active.id));
+  const lastUsedAt = active.lastUsedAt;
+  const lastUsedIsRecent = lastUsedAt instanceof Date
+    && now.getTime() - lastUsedAt.getTime() >= 0
+    && now.getTime() - lastUsedAt.getTime() < ENVIRONMENT_CUSTOM_IMAGE_LAST_USED_REFRESH_INTERVAL_MS;
+  if (!input.readOnly && !lastUsedIsRecent) {
+    await db
+      .update(environmentCustomImageTemplates)
+      .set({ lastUsedAt: now, updatedAt: now })
+      .where(eq(environmentCustomImageTemplates.id, active.id));
+  }
   return applyCustomImageTemplateToSandboxConfig(input.runtimeConfig, active);
+}
+
+export async function resolveActiveEnvironmentCustomImageTemplateForRuntime(
+  db: Db,
+  input: {
+    environmentId: string;
+    baseConfig: SandboxEnvironmentConfig;
+    runtimeConfig: SandboxEnvironmentConfig;
+    secretRefExcludePaths?: Iterable<string>;
+    now?: Date;
+    readOnly?: boolean;
+    onResolvedTemplate?: (identity: { id: string; capturedAt: string | null; templateKind: string; bindingField: string }) => void;
+  },
+): Promise<SandboxEnvironmentConfig> {
+  const row = await fetchActiveEnvironmentCustomImageTemplateRow(db, input.environmentId, input.baseConfig.provider);
+  return applyActiveEnvironmentCustomImageTemplateRowForRuntime(db, {
+    row,
+    baseConfig: input.baseConfig,
+    runtimeConfig: input.runtimeConfig,
+    secretRefExcludePaths: input.secretRefExcludePaths,
+    now: input.now,
+    readOnly: input.readOnly,
+    onResolvedTemplate: input.onResolvedTemplate,
+  });
 }

@@ -32,20 +32,13 @@ sidebar aggregate counts also remain company-wide: they may include private
 work in totals, but do not expose titles, descriptions, or identifiers. The
 issue list/count APIs themselves are viewer-filtered.
 
-## Audited break-glass
+## Admin access and break-glass
 
-Company owners and admins do not silently inherit private-task access. A normal
-task detail request still returns `404`. When an owner or admin has a legitimate
-emergency need, they must deliberately request the task with
-`?breakGlass=true`.
-
-Every successful break-glass read writes both:
-
-- an `issue.break_glass_read` audit row containing the actor, task id, and time;
-- a warning system notice on the private task so its owners can see that access occurred.
-
-The flag does not change the canonical read predicate, create a grant, or make
-future reads implicit. Non-admin members and agents cannot use it.
+Company owners and admins do not inherit private-task access, and there is no
+`?breakGlass=true` query parameter bypass. Private tasks, private projects,
+private teams, and other private resources remain strictly private unless access
+is explicitly granted — matching Slack's default private-channel model. Explicit
+opt-in enterprise break-glass may be added later as a separate governed feature.
 
 Cloud customer-success inspection is a separate operator capability. When an
 operator enables it, the dedicated Cloud-signed permit can read private task
@@ -53,7 +46,7 @@ content within its company scope. Ordinary users, agent API keys, and plugins
 cannot use that permit. Cloud enforces the inspection grant, expiration,
 revocation, replay protection, and audit trail; this path does not create a task
 grant or a task break-glass notice. Operators who require task ACLs on every
-content read must leave `PAPERCLIP_CUSTOMER_SUCCESS_INSPECTION_ENABLED` disabled.
+content read must not enable an `inspection.authority.provide` plugin for that company.
 See [Cloud customer-success inspection support](CUSTOMER-SUCCESS-INSPECTION.md).
 
 ## Agent runs and shared-agent residual risk
@@ -199,9 +192,15 @@ Project read membership alone never allows publishing the project or changing
 its audience. Legacy projects recover ownership from their creation audit event;
 when that evidence is missing, an administrator manages their privacy.
 
-### Task privacy management hints
+### Task privacy management hints and low-trust write locks
 
-`GET /api/issues/:id/privacy-constraints` is available only to a principal who can read and manage that task. It returns the blocked scope kind and whether publishing leaves a personal project. It does not return protected parent or project names, identifiers, owners, or contents. This lets task owners manage their task without requiring access to its surrounding project. Visibility writes still enforce the canonical rules under the privacy-tree lock; these hints do not authorize a write.
+`GET /api/issues/:id/privacy-constraints` is available only to a principal who can read and manage that task. It returns the blocked scope kind, whether publishing leaves a personal project, and (for private tasks) `assignedLowTrustAgent`, `descendantLowTrustAssignees`, `shareDescendantLowTrustAgentNames`, `privateSubtaskCount`, `referencedPrivateIssues`, and `linkedRestrictedDatabases` (filtered to caller-readable/manageable items). It does not return protected parent or project names, identifiers, owners, or contents. This lets task owners manage their task via the Task Properties **Share…** and **Make public** controls without requiring access to its surrounding project. Visibility writes still enforce the canonical rules under the privacy-tree lock; these hints do not authorize a write.
+
+Private tasks also serve as the outbound quarantine boundary for `low_trust_review` agents (see [Low-Trust Agents](low-trust-agents.md)):
+- Tasks created by a low-trust agent default to `visibility: "private"` (explicit `visibility: "open"` is rejected with `403`).
+- Low-trust writes are allowed only while the task is private and no standard-trust agent can read it (via assignment, active grants on the task or private ancestors, or membership in its private project/channel). Otherwise writes fail closed with `403 low_trust_mixed_trust_write_blocked`.
+- Sharing a private task or private project with a standard-trust agent, or making a task public (optionally with `cascadePrivateSubtasks: true`), atomically auto-unassigns low-trust assignees in the affected subtree and logs `issue.low_trust_auto_unassigned`. Revoking the standard-trust grant on a still-private task re-enables low-trust writes.
+- Follow-up untrusted rounds under an open parent use a private subtask, which hides all private child metadata from standard-trust agents.
 
 ## Rollout switch and run-history reads
 

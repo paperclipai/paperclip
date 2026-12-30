@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "slug": "boundless",
+  "name": "Boundless",
+  "description": "Run open and frontier models through Boundless with Zero Data Retention and one API key.",
+  "categories": [
+    "ai"
+  ],
+  "branding": {
+    "logoUrl": "/brands/apps/boundless.svg",
+    "darkLogoUrl": "/brands/apps/boundless-dark.svg"
+  },
+  "urlPatterns": [
+    "https://api.inference.boundless.network/*"
+  ],
+  "methods": [
+    {
+      "key": "ai-api_key",
+      "label": "Boundless API key",
+      "purpose": "ai",
+      "transport": "runtime_auth",
+      "auth": "api_key",
+      "ai": {
+        "provider": "openai",
+        "method": "api_key"
+      },
+      "grantKinds": [
+        "user",
+        "organization"
+      ],
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Run open and frontier models through Boundless with Zero Data Retention and one API key.",
+      "guidanceMd": "Use your personal account or an explicitly shared company account.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Enter API key",
+          "secret": true
+        }
+      ],
+      "keyPlacement": {
+        "location": "env",
+        "name": "BOUNDLESS_API_KEY"
+      }
+    }
+  ],
+  "tags": [
+    "model-provider"
+  ]
+}

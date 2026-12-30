@@ -1,10 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { QueryClient } from "@tanstack/react-query";
 import type { ExternalObjectSummary } from "@paperclipai/shared";
 import { externalObjectsApi } from "../api/externalObjects";
 import {
   EXTERNAL_OBJECT_SUMMARY_BATCH_SIZE,
+  EXTERNAL_OBJECT_SUMMARY_CACHE_MAX_ENTRIES,
   fetchIssueExternalObjectSummariesInBatches,
+  fetchIssueExternalObjectSummariesWithCache,
+  invalidateIssueExternalObjectSummaryCache,
 } from "../hooks/useIssueExternalObjects";
+import { queryKeys } from "./queryKeys";
 import {
   dominantExternalObjectTone,
   externalObjectCategoryLabel,
@@ -85,6 +90,130 @@ describe("fetchIssueExternalObjectSummariesInBatches", () => {
     ]);
     expect(Object.keys(result.summaries)).toHaveLength(issueIds.length);
     expect(result.summaries["issue-0"]?.total).toBe(1);
+  });
+});
+
+describe("fetchIssueExternalObjectSummariesWithCache", () => {
+  afterEach(() => {
+    vi.mocked(externalObjectsApi.getIssueSummaries).mockReset();
+  });
+
+  it("reuses cached per-issue summaries for growing and subset batches, coalesces in-flight calls, and clears on invalidation", async () => {
+    const client = new QueryClient();
+    vi.mocked(externalObjectsApi.getIssueSummaries).mockImplementation(async (_companyId, ids) => ({
+      summaries: Object.fromEntries(
+        ids
+          .filter((id) => id !== "issue-empty")
+          .map((id) => [id, { ...emptySummary, total: id === "issue-1" ? 2 : 1 }]),
+      ),
+    }));
+
+    const first = await fetchIssueExternalObjectSummariesWithCache(client, "company-1", [
+      "issue-1",
+      "issue-empty",
+    ]);
+    expect(externalObjectsApi.getIssueSummaries).toHaveBeenCalledTimes(1);
+    expect(externalObjectsApi.getIssueSummaries).toHaveBeenCalledWith("company-1", [
+      "issue-1",
+      "issue-empty",
+    ]);
+    expect(first.summaries["issue-1"]?.total).toBe(2);
+    expect(first.summaries["issue-empty"]).toBeUndefined();
+
+    // Growing batch only fetches the newly added uncached issueId
+    const second = await fetchIssueExternalObjectSummariesWithCache(client, "company-1", [
+      "issue-1",
+      "issue-2",
+      "issue-empty",
+    ]);
+    expect(externalObjectsApi.getIssueSummaries).toHaveBeenCalledTimes(2);
+    expect(externalObjectsApi.getIssueSummaries).toHaveBeenLastCalledWith("company-1", ["issue-2"]);
+    expect(second.summaries["issue-1"]?.total).toBe(2);
+    expect(second.summaries["issue-2"]?.total).toBe(1);
+    expect(second.summaries["issue-empty"]).toBeUndefined();
+
+    // Overlapping subset makes 0 network calls
+    const third = await fetchIssueExternalObjectSummariesWithCache(client, "company-1", [
+      "issue-1",
+      "issue-2",
+    ]);
+    expect(externalObjectsApi.getIssueSummaries).toHaveBeenCalledTimes(2);
+    expect(third.summaries["issue-1"]?.total).toBe(2);
+    expect(third.summaries["issue-2"]?.total).toBe(1);
+
+    // Concurrent overlapping in-flight requests coalesce shared IDs
+    let resolveInFlight!: (value: { summaries: Record<string, ExternalObjectSummary> }) => void;
+    vi.mocked(externalObjectsApi.getIssueSummaries).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveInFlight = resolve; }),
+    );
+    const p1 = fetchIssueExternalObjectSummariesWithCache(client, "company-1", ["issue-3", "issue-4"]);
+    const p2 = fetchIssueExternalObjectSummariesWithCache(client, "company-1", ["issue-3", "issue-4", "issue-5"]);
+    expect(externalObjectsApi.getIssueSummaries).toHaveBeenCalledTimes(4);
+    expect(vi.mocked(externalObjectsApi.getIssueSummaries).mock.calls[2]?.[1]).toEqual(["issue-3", "issue-4"]);
+    expect(vi.mocked(externalObjectsApi.getIssueSummaries).mock.calls[3]?.[1]).toEqual(["issue-5"]);
+    resolveInFlight({
+      summaries: {
+        "issue-3": { ...emptySummary, total: 3 },
+        "issue-4": { ...emptySummary, total: 4 },
+      },
+    });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.summaries["issue-3"]?.total).toBe(3);
+    expect(r2.summaries["issue-4"]?.total).toBe(4);
+    expect(r2.summaries["issue-5"]?.total).toBe(1);
+
+    // Invalidation clears the company cache
+    client.setQueryData(
+      queryKeys.externalObjects.issueSummaries("company-1", ["issue-1"]),
+      { summaries: { "issue-1": { ...emptySummary, total: 2 } } },
+    );
+    await client.invalidateQueries({ queryKey: ["external-objects", "issue-summaries", "company-1"] });
+    await fetchIssueExternalObjectSummariesWithCache(client, "company-1", ["issue-1"]);
+    expect(externalObjectsApi.getIssueSummaries).toHaveBeenCalledTimes(5);
+    expect(externalObjectsApi.getIssueSummaries).toHaveBeenLastCalledWith("company-1", ["issue-1"]);
+    client.clear();
+  });
+
+  it("ignores pre-invalidation in-flight results on explicit refetch and bounds cached entries", async () => {
+    const client = new QueryClient();
+    let resolveStale!: (value: { summaries: Record<string, ExternalObjectSummary> }) => void;
+    vi.mocked(externalObjectsApi.getIssueSummaries)
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveStale = resolve; }))
+      .mockResolvedValueOnce({
+        summaries: { "issue-1": { ...emptySummary, total: 9 } },
+      });
+
+    const stalePromise = fetchIssueExternalObjectSummariesWithCache(client, "company-1", ["issue-1"]);
+    // Explicit refetch invalidates both entries and in-flight state
+    invalidateIssueExternalObjectSummaryCache(client, "company-1", ["issue-1"]);
+    const freshPromise = fetchIssueExternalObjectSummariesWithCache(client, "company-1", ["issue-1"]);
+
+    expect(externalObjectsApi.getIssueSummaries).toHaveBeenCalledTimes(2);
+
+    const freshResult = await freshPromise;
+    expect(freshResult.summaries["issue-1"]?.total).toBe(9);
+
+    // Late resolution of the pre-invalidation request must not overwrite the fresh cache entry
+    resolveStale({ summaries: { "issue-1": { ...emptySummary, total: 1 } } });
+    await stalePromise;
+
+    const afterStale = await fetchIssueExternalObjectSummariesWithCache(client, "company-1", ["issue-1"]);
+    expect(externalObjectsApi.getIssueSummaries).toHaveBeenCalledTimes(2);
+    expect(afterStale.summaries["issue-1"]?.total).toBe(9);
+
+    // Cache bounds memory to EXTERNAL_OBJECT_SUMMARY_CACHE_MAX_ENTRIES
+    vi.mocked(externalObjectsApi.getIssueSummaries).mockImplementation(async (_companyId, ids) => ({
+      summaries: Object.fromEntries(ids.map((id) => [id, { ...emptySummary, total: 1 }])),
+    }));
+    const overflowIds = Array.from(
+      { length: EXTERNAL_OBJECT_SUMMARY_CACHE_MAX_ENTRIES + 5 },
+      (_, index) => `overflow-${index}`,
+    );
+    await fetchIssueExternalObjectSummariesWithCache(client, "company-1", overflowIds);
+    const callsBeforeEvictedRead = vi.mocked(externalObjectsApi.getIssueSummaries).mock.calls.length;
+    await fetchIssueExternalObjectSummariesWithCache(client, "company-1", ["overflow-0"]);
+    expect(vi.mocked(externalObjectsApi.getIssueSummaries).mock.calls.length).toBe(callsBeforeEvictedRead + 1);
+    client.clear();
   });
 });
 
@@ -181,6 +310,7 @@ describe("external-objects helpers", () => {
   it("maps provider-controlled icon keys through host-owned icons", () => {
     expect(externalObjectIconForKey("github")?.displayName ?? "").toMatch(/Github/i);
     expect(externalObjectIconForKey("git-pull-request")?.displayName ?? "").toMatch(/GitPullRequest/i);
+    expect(externalObjectIconForKey("git-merge-queue")?.displayName ?? "").toMatch(/GitPullRequestArrow/i);
     expect(externalObjectIconForKey("unknown-provider-icon")).toBeNull();
   });
 

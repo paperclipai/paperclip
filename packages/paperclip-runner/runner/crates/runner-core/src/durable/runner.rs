@@ -48,6 +48,10 @@ enum CommandLifecycle {
 
 const TERMINAL_RESULT_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 const HOST_PARK_PREPARATION_BUDGET: Duration = Duration::from_secs(20);
+const IDLE_PREPARATION_BUDGET: Duration = Duration::from_secs(12);
+const IDLE_PREPARATION_QUIET: Duration = Duration::from_millis(400);
+const IDLE_PREPARATION_RETRY: Duration = Duration::from_secs(1);
+const IDLE_PREPARATION_ATTEMPTS: u8 = 5;
 const CUMULATIVE_ACK_PERSIST_INTERVAL: usize = 16;
 
 fn reconnect_delay(base: Duration, max_delay: Duration, attempt: &mut u32) -> Duration {
@@ -307,6 +311,41 @@ fn apply_authority_rotation(
     }
 }
 
+fn complete_in_place_authority_rotation<E: CommandExecutor>(
+    state: &mut DurableState,
+    store: &DurableStateStore,
+    config: &mut DurableRunnerConfig,
+    endpoint: &mut RunnerTransportEndpoint,
+    executor: &mut E,
+    next: DurableRunnerConfig,
+    protocol_version: u64,
+) -> Result<(), DurableRunnerError> {
+    apply_authority_rotation(state, store, config, endpoint, next)?;
+    let mut activated = state.clone();
+    activated.warm_transition = None;
+    activated.schema = "paperclip.runner.durable.state.v1".to_owned();
+    activated.lifecycle = "ready".to_owned();
+    activated.recoverable_failure = None;
+    activated.last_connection_protocol_version = Some(protocol_version);
+    store.save(&activated)?;
+    *state = activated;
+    executor.rotate_authority(config);
+    Ok(())
+}
+
+fn command_requests_external_next_authority(command: &Command) -> bool {
+    command
+        .payload
+        .pointer("/paperclipNextAuthority/connection/mode")
+        .and_then(Value::as_str)
+        == Some("external")
+        && command
+            .payload
+            .pointer("/paperclipNextAuthority/staged")
+            .and_then(Value::as_bool)
+            != Some(true)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalDeliveryReconciliation {
     CleanupCompleted,
@@ -321,6 +360,10 @@ pub trait CommandExecutor {
 
     fn prepare_for_park(&mut self, _deadline: Instant) -> Result<bool, DurableRunnerError> {
         Ok(false)
+    }
+
+    fn prepare_idle_provider(&mut self, _deadline: Instant) -> Result<bool, DurableRunnerError> {
+        Ok(true)
     }
 
     fn prepare_next_turn(&mut self) -> Result<(), DurableRunnerError> {
@@ -399,6 +442,10 @@ pub trait CommandExecutor {
 
     fn provider_poll_is_live(&self) -> bool {
         false
+    }
+
+    fn retained_output_command_seq(&self) -> Option<u64> {
+        None
     }
 
     /// Removes the prefix returned by `poll_events` after every event in that
@@ -529,10 +576,32 @@ impl HostedRunnerControl {
 }
 
 pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
+    config: DurableRunnerConfig,
+    bootstrap_ticket: BootstrapTicket,
+    executor: E,
+    host_control: Option<HostControl>,
+) -> Result<(), DurableRunnerError> {
+    let mut opened = None;
+    let outcome = run_durable_runner_session(
+        config,
+        bootstrap_ticket,
+        executor,
+        host_control,
+        &mut opened,
+    );
+    if let (Err(error), Some(store)) = (&outcome, opened) {
+        store.record_exit_reason(error);
+    }
+    outcome
+}
+
+/// `opened` receives the state store once this Runner owns the state in it.
+fn run_durable_runner_session<E: CommandExecutor>(
     mut config: DurableRunnerConfig,
     bootstrap_ticket: BootstrapTicket,
     mut executor: E,
     #[allow(unused_variables)] host_control: Option<HostControl>,
+    opened: &mut Option<DurableStateStore>,
 ) -> Result<(), DurableRunnerError> {
     #[cfg(unix)]
     let mut host_control = host_control.map(HostedRunnerControl::new);
@@ -560,6 +629,7 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
         executor.observe_fresh_durable_state()?;
     }
     let (mut state, recovered) = store.load_or_create(&config)?;
+    *opened = Some(store.clone());
     #[cfg(unix)]
     if let Some(control) = host_control
         .as_mut()
@@ -897,6 +967,8 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                         DurableRunnerError::invalid("warm transition target disappeared")
                     })?;
                 let mut sent = state.acked_source_seq;
+                let allow_pipelined = welcome.warm_transition_in_place_version == Some(1)
+                    && command_requests_external_next_authority(&transition.command);
                 match deliver_warm_attachment(
                     &mut transport,
                     &mut state,
@@ -907,8 +979,24 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                     &transition.command,
                     &transition.result,
                     &mut sent,
+                    allow_pipelined,
                 ) {
-                    Ok(()) => {
+                    Ok(in_place) if in_place && allow_pipelined => {
+                        complete_in_place_authority_rotation(
+                            &mut state,
+                            &store,
+                            &mut config,
+                            &mut endpoint,
+                            &mut executor,
+                            next,
+                            connection.protocol_version,
+                        )?;
+                        #[cfg(unix)]
+                        if let Some(control) = host_control.as_mut() {
+                            control.finish_attachment();
+                        }
+                    }
+                    Ok(_) => {
                         apply_authority_rotation(
                             &mut state,
                             &store,
@@ -920,16 +1008,18 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                         if let Some(control) = host_control.as_mut() {
                             control.finish_attachment();
                         }
+                        disconnected_since = Some(Instant::now());
+                        continue;
                     }
                     Err(error) => {
                         state.record_diagnostic(format!(
                             "warm attachment receipt replay interrupted: {error}"
                         ));
                         store.save(&state)?;
+                        disconnected_since = Some(Instant::now());
+                        continue;
                     }
                 }
-                disconnected_since = Some(Instant::now());
-                continue;
             }
         }
         if state.pending_terminal_delivery.is_some() {
@@ -951,11 +1041,12 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
             notifications.poll(&config, &mut state, &store);
         }
         let mut sent_source_seq = state.acked_source_seq;
-        let replayed_through_source_seq = state.highest_source_seq();
+        let mut replayed_through_source_seq = state.highest_source_seq();
+        let mut quiet_through_command_seq = state.last_controller_command_seq;
         let mut ack_persistence = CumulativeAckPersistence::default();
 
         let mut lifecycle_after_reply = CommandLifecycle::Continue;
-        let mut authority_rotation = None;
+        let mut authority_rotation: Option<(DurableRunnerConfig, bool)> = None;
         let mut disconnected = false;
         for command in welcome.pending_commands {
             let next_authority = next_authority_config(&command, &config)?;
@@ -966,9 +1057,21 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
             )?;
             #[cfg(unix)]
             admit_host_claim(host_control.as_ref(), &command, next_authority.as_ref())?;
-            let (result, lifecycle) =
-                process_command(&mut state, &store, &config, &mut executor, &command)?;
+            let allow_pipelined = welcome.warm_transition_in_place_version == Some(1)
+                && command_requests_external_next_authority(&command);
+            let defer_save_to_warm_transition = allow_pipelined && next_authority.is_some();
+            let (result, lifecycle) = process_command_with_save(
+                &mut state,
+                &store,
+                &config,
+                &mut executor,
+                &command,
+                defer_save_to_warm_transition,
+            )?;
             let next_authority = next_authority.filter(|_| completed_attachment(&result));
+            if defer_save_to_warm_transition && next_authority.is_none() {
+                store.save(&state)?;
+            }
             if let Some(durable_lifecycle) = lifecycle.durable_state() {
                 persist_lifecycle_before_command_delivery(
                     &mut state,
@@ -978,9 +1081,10 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                 )?;
             }
             lifecycle_after_reply = lifecycle_after_reply.merge(lifecycle);
+            let mut rotated_in_place = false;
             let delivery = (|| {
                 if let Some(next) = &next_authority {
-                    return deliver_warm_attachment(
+                    rotated_in_place = deliver_warm_attachment(
                         &mut transport,
                         &mut state,
                         &store,
@@ -990,7 +1094,9 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                         &command,
                         &result,
                         &mut sent_source_seq,
-                    );
+                        allow_pipelined,
+                    )?;
+                    return Ok(());
                 } else if result.status == "failed" {
                     send_outbox(
                         &mut transport,
@@ -1034,19 +1140,39 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                 // then release the executor without observing later commands.
                 break;
             }
-            if next_authority.is_some() {
-                authority_rotation = next_authority;
+            if let Some(next) = next_authority {
+                authority_rotation = Some((next, rotated_in_place && allow_pipelined));
                 break;
             }
         }
-        if let Some(next) = authority_rotation {
-            apply_authority_rotation(&mut state, &store, &mut config, &mut endpoint, next)?;
-            #[cfg(unix)]
-            if let Some(control) = host_control.as_mut() {
-                control.finish_attachment();
+        if let Some((next, in_place)) = authority_rotation {
+            if in_place {
+                complete_in_place_authority_rotation(
+                    &mut state,
+                    &store,
+                    &mut config,
+                    &mut endpoint,
+                    &mut executor,
+                    next,
+                    connection.protocol_version,
+                )?;
+                #[cfg(unix)]
+                if let Some(control) = host_control.as_mut() {
+                    control.finish_attachment();
+                }
+                sent_source_seq = state.acked_source_seq;
+                replayed_through_source_seq = state.highest_source_seq();
+                quiet_through_command_seq = state.last_controller_command_seq;
+                ack_persistence = CumulativeAckPersistence::default();
+            } else {
+                apply_authority_rotation(&mut state, &store, &mut config, &mut endpoint, next)?;
+                #[cfg(unix)]
+                if let Some(control) = host_control.as_mut() {
+                    control.finish_attachment();
+                }
+                disconnected_since = Some(Instant::now());
+                continue;
             }
-            disconnected_since = Some(Instant::now());
-            continue;
         }
         if !disconnected {
             if let Err(error) = send_outbox(
@@ -1109,6 +1235,8 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
             continue;
         }
         let mut control_frame_consumed = false;
+        let mut authority_rotated = false;
+        let mut idle_preparation = IdlePreparation::default();
         let mut quiet_through_source_seq = replayed_through_source_seq;
         loop {
             if !config.max_runtime.is_zero() && started.elapsed() >= config.max_runtime {
@@ -1120,10 +1248,8 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                 &mut sent_source_seq,
                 connection.protocol_version,
             ) {
-                disconnected_since.get_or_insert_with(Instant::now);
                 state.record_diagnostic(error.to_string());
-                state.reconnect_count = state.reconnect_count.saturating_add(1);
-                store.save(&state)?;
+                schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                 break;
             }
             if current_unix_ms()? >= connection.expires_at_unix_ms {
@@ -1160,10 +1286,8 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                         "connectionLeaseRevocationEpoch": connection.revocation_epoch,
                     }),
                 )) {
-                    disconnected_since.get_or_insert_with(Instant::now);
                     state.record_diagnostic(format!("lease renewal reconnect scheduled: {error}"));
-                    state.reconnect_count = state.reconnect_count.saturating_add(1);
-                    store.save(&state)?;
+                    schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                     break;
                 }
                 // Retry a lost reply before expiry without flooding the channel.
@@ -1208,19 +1332,23 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                     }
                 }
             }
-            let control_message = if control_frame_consumed
+            let live_output = control_frame_consumed
                 && state.highest_source_seq() > quiet_through_source_seq
-                && executor.provider_poll_is_live()
-            {
+                && executor.provider_poll_is_live();
+            let can_poll_provider = state.pending_provider_cleanup.is_none()
+                && state.acked_source_seq >= sent_source_seq;
+            let retained_output = can_poll_provider
+                && executor
+                    .retained_output_command_seq()
+                    .is_some_and(|seq| seq > quiet_through_command_seq);
+            let control_message = if live_output || retained_output {
                 transport.receive_queued_json()
             } else {
                 transport.receive_json()
             };
             control_frame_consumed = matches!(control_message, Ok(Some(_)));
             let source_seq_before_poll = state.highest_source_seq();
-            let polls_provider = matches!(control_message, Ok(None))
-                && state.pending_provider_cleanup.is_none()
-                && state.acked_source_seq >= sent_source_seq;
+            let polls_provider = can_poll_provider && matches!(control_message, Ok(None));
             poll_executor_events_when_control_idle(
                 &mut state,
                 &store,
@@ -1231,25 +1359,25 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
             )?;
             if polls_provider {
                 quiet_through_source_seq = source_seq_before_poll;
+                quiet_through_command_seq = state.last_controller_command_seq;
+                if !config.turn_scoped {
+                    idle_preparation.poll(&mut state, &store, &mut executor)?;
+                }
             }
             let message = match control_message {
                 Ok(Some(message)) => message,
                 Ok(None) => continue,
                 Err(error) => {
-                    disconnected_since.get_or_insert_with(Instant::now);
                     state.record_diagnostic(error.to_string());
-                    state.reconnect_count = state.reconnect_count.saturating_add(1);
-                    store.save(&state)?;
+                    schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                     break;
                 }
             };
             if let Err(error) = validate_control_identity(&message, &state, Some(&connection)) {
-                disconnected_since.get_or_insert_with(Instant::now);
                 state.record_diagnostic(format!(
                     "control identity mismatch closed the connection: {error}"
                 ));
-                state.reconnect_count = state.reconnect_count.saturating_add(1);
-                store.save(&state)?;
+                schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                 break;
             }
             match message.get("kind").and_then(Value::as_str) {
@@ -1289,9 +1417,21 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                     )?;
                     #[cfg(unix)]
                     admit_host_claim(host_control.as_ref(), &command, next_authority.as_ref())?;
-                    let (result, lifecycle) =
-                        process_command(&mut state, &store, &config, &mut executor, &command)?;
+                    let allow_pipelined = welcome.warm_transition_in_place_version == Some(1)
+                        && command_requests_external_next_authority(&command);
+                    let defer_save_to_warm_transition = allow_pipelined && next_authority.is_some();
+                    let (result, lifecycle) = process_command_with_save(
+                        &mut state,
+                        &store,
+                        &config,
+                        &mut executor,
+                        &command,
+                        defer_save_to_warm_transition,
+                    )?;
                     let next_authority = next_authority.filter(|_| completed_attachment(&result));
+                    if defer_save_to_warm_transition && next_authority.is_none() {
+                        store.save(&state)?;
+                    }
                     if let Some(durable_lifecycle) = lifecycle.durable_state() {
                         persist_lifecycle_before_command_delivery(
                             &mut state,
@@ -1300,9 +1440,10 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                             &result,
                         )?;
                     }
+                    let mut rotated_in_place = false;
                     let delivery = (|| {
                         if let Some(next) = &next_authority {
-                            return deliver_warm_attachment(
+                            rotated_in_place = deliver_warm_attachment(
                                 &mut transport,
                                 &mut state,
                                 &store,
@@ -1312,7 +1453,9 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                                 &command,
                                 &result,
                                 &mut sent_source_seq,
-                            );
+                                allow_pipelined,
+                            )?;
+                            return Ok(());
                         } else if result.status == "failed" {
                             send_outbox(
                                 &mut transport,
@@ -1336,10 +1479,8 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                                 error,
                             );
                         }
-                        disconnected_since.get_or_insert_with(Instant::now);
                         state.record_diagnostic(error.to_string());
-                        state.reconnect_count = state.reconnect_count.saturating_add(1);
-                        store.save(&state)?;
+                        schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                         break;
                     }
                     if lifecycle.durable_state().is_some() {
@@ -1359,6 +1500,27 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                         }
                     }
                     if let Some(next) = next_authority {
+                        if rotated_in_place && allow_pipelined {
+                            complete_in_place_authority_rotation(
+                                &mut state,
+                                &store,
+                                &mut config,
+                                &mut endpoint,
+                                &mut executor,
+                                next,
+                                connection.protocol_version,
+                            )?;
+                            #[cfg(unix)]
+                            if let Some(control) = host_control.as_mut() {
+                                control.finish_attachment();
+                            }
+                            sent_source_seq = state.acked_source_seq;
+                            quiet_through_source_seq = state.highest_source_seq();
+                            quiet_through_command_seq = state.last_controller_command_seq;
+                            ack_persistence = CumulativeAckPersistence::default();
+                            idle_preparation = IdlePreparation::default();
+                            continue;
+                        }
                         apply_authority_rotation(
                             &mut state,
                             &store,
@@ -1371,6 +1533,7 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                             control.finish_attachment();
                         }
                         disconnected_since = Some(Instant::now());
+                        authority_rotated = true;
                         break;
                     }
                     if let Err(error) = send_outbox(
@@ -1435,7 +1598,7 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                     return Ok(());
                 }
                 Some("ping") => {
-                    transport.send_json(&control_envelope(
+                    if let Err(error) = transport.send_json(&control_envelope(
                         &state,
                         &connection,
                         "pong",
@@ -1444,15 +1607,17 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                             "ackedSourceSeq": state.acked_source_seq,
                             "outboxBytes": state.outbox_bytes(),
                         }),
-                    ))?;
+                    )) {
+                        state.record_diagnostic(error.to_string());
+                        schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
+                        break;
+                    }
                 }
                 _ => {
-                    disconnected_since.get_or_insert_with(Instant::now);
                     state.record_diagnostic(
                         "malformed or unsupported control frame closed the connection",
                     );
-                    state.reconnect_count = state.reconnect_count.saturating_add(1);
-                    store.save(&state)?;
+                    schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                     break;
                 }
             }
@@ -1466,11 +1631,24 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                 .as_ref()
                 .map(|credential| credential.expires_at_unix_ms),
         );
+        let retry_delay = if authority_rotated {
+            Duration::ZERO
+        } else {
+            endpoint.retry_delay(config.reconnect_delay)
+        };
         next_connection_attempt = Instant::now()
-            + endpoint
-                .retry_delay(config.reconnect_delay)
-                .min(reconnect_deadline.saturating_duration_since(Instant::now()));
+            + retry_delay.min(reconnect_deadline.saturating_duration_since(Instant::now()));
     }
+}
+
+fn schedule_transport_reconnect(
+    state: &mut DurableState,
+    store: &DurableStateStore,
+    disconnected_since: &mut Option<Instant>,
+) -> Result<(), DurableRunnerError> {
+    disconnected_since.get_or_insert_with(Instant::now);
+    state.reconnect_count = state.reconnect_count.saturating_add(1);
+    store.save(state)
 }
 
 #[cfg(unix)]
@@ -1621,7 +1799,6 @@ fn host_park_cut_matches(
         && host_park_checkpoint_is_settled(state)
 }
 
-#[cfg(unix)]
 fn host_park_checkpoint_is_settled(state: &DurableState) -> bool {
     state.outbox.is_empty()
         && state.acked_source_seq == state.highest_source_seq()
@@ -1999,14 +2176,24 @@ fn deliver_warm_attachment(
     command: &Command,
     result: &StoredCommandResult,
     sent_source_seq: &mut u64,
-) -> Result<(), DurableRunnerError> {
-    wait_for_old_authority_outbox_ack(transport, state, store, connection, sent_source_seq)?;
+    allow_pipelined_outbox: bool,
+) -> Result<bool, DurableRunnerError> {
+    let target = state.highest_source_seq();
+    let use_pipelined_outbox = allow_pipelined_outbox && state.warm_transition.is_none();
+    if !use_pipelined_outbox {
+        wait_for_old_authority_outbox_ack(transport, state, store, connection, sent_source_seq)?;
+    }
+    let final_acked_seq = if use_pipelined_outbox {
+        target
+    } else {
+        state.acked_source_seq
+    };
     let receipt = WarmRunTransition::new(
         config,
         next,
         command,
         result,
-        state.acked_source_seq,
+        final_acked_seq,
         connection.lease_id.clone(),
         connection.expires_at_unix_ms,
         connection.revocation_epoch,
@@ -2038,6 +2225,14 @@ fn deliver_warm_attachment(
         store.save(&prepared)?;
         *state = prepared;
     }
+    if use_pipelined_outbox {
+        send_outbox(
+            transport,
+            state,
+            sent_source_seq,
+            connection.protocol_version,
+        )?;
+    }
     transport.send_json(&command_result_envelope(
         state,
         result,
@@ -2046,6 +2241,7 @@ fn deliver_warm_attachment(
     let expected = serde_json::to_value(&receipt)
         .map_err(|error| DurableRunnerError::invalid(error.to_string()))?;
     let deadline = Instant::now() + TERMINAL_RESULT_ACK_TIMEOUT;
+    let mut ack_persistence = CumulativeAckPersistence::default();
     loop {
         if Instant::now() >= deadline {
             return Err(DurableRunnerError::invalid(
@@ -2074,7 +2270,19 @@ fn deliver_warm_attachment(
                         == Some("completed")
                     && message.pointer("/payload/warmTransition") == Some(&expected) =>
             {
-                return Ok(())
+                if state.acked_source_seq < target {
+                    return Err(DurableRunnerError::invalid(
+                        "warm attachment result acknowledged before old authority outbox",
+                    ));
+                }
+                let in_place = message
+                    .pointer("/payload/inPlaceActivated")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                if use_pipelined_outbox && !in_place {
+                    store.save(state)?;
+                }
+                return Ok(in_place);
             }
             Some("ping") => transport.send_json(&control_envelope(
                 state,
@@ -2082,11 +2290,19 @@ fn deliver_warm_attachment(
                 "pong",
                 json!({"warmTransitionId": receipt.transition_id}),
             ))?,
-            Some("ack")
-                if message
+            Some("ack") => {
+                let acked = message
                     .pointer("/payload/ackedSourceSeq")
                     .and_then(Value::as_u64)
-                    == Some(state.acked_source_seq) => {}
+                    .ok_or_else(|| DurableRunnerError::invalid("ACK cursor is required"))?;
+                if use_pipelined_outbox && state.acked_source_seq < target {
+                    ack_persistence.apply(state, store, acked, connection.protocol_version)?;
+                } else if acked != state.acked_source_seq {
+                    return Err(DurableRunnerError::invalid(
+                        "warm attachment result fence received unexpected ACK cursor",
+                    ));
+                }
+            }
             _ => {
                 return Err(DurableRunnerError::invalid(
                     "warm attachment result fence received unrelated control",
@@ -2269,6 +2485,56 @@ fn poll_executor_events_after_controller_ack<E: CommandExecutor>(
     Ok(())
 }
 
+#[derive(Default)]
+struct IdlePreparation {
+    cut: Option<(u64, u64)>,
+    due: Option<Instant>,
+    attempts: u8,
+}
+
+impl IdlePreparation {
+    fn poll<E: CommandExecutor>(
+        &mut self,
+        state: &mut DurableState,
+        store: &DurableStateStore,
+        executor: &mut E,
+    ) -> Result<(), DurableRunnerError> {
+        if !host_park_checkpoint_is_settled(state) {
+            *self = Self::default();
+            return Ok(());
+        }
+        let cut = (
+            state.last_controller_command_seq,
+            state.highest_source_seq(),
+        );
+        if self.cut != Some(cut) {
+            *self = Self {
+                cut: Some(cut),
+                due: Some(Instant::now() + IDLE_PREPARATION_QUIET),
+                attempts: 0,
+            };
+            return Ok(());
+        }
+        if self.due.is_none_or(|due| Instant::now() < due) {
+            return Ok(());
+        }
+        self.attempts += 1;
+        self.due = None;
+        match executor.prepare_idle_provider(Instant::now() + IDLE_PREPARATION_BUDGET) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.due = (self.attempts < IDLE_PREPARATION_ATTEMPTS)
+                    .then(|| Instant::now() + IDLE_PREPARATION_RETRY);
+            }
+            Err(error) => {
+                state.record_diagnostic(format!("idle provider preparation failed: {error}"));
+                store.save(state)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn poll_executor_events_when_control_idle<E: CommandExecutor>(
     state: &mut DurableState,
     store: &DurableStateStore,
@@ -2420,6 +2686,17 @@ fn process_command<E: CommandExecutor>(
     config: &DurableRunnerConfig,
     executor: &mut E,
     command: &Command,
+) -> Result<(StoredCommandResult, CommandLifecycle), DurableRunnerError> {
+    process_command_with_save(state, store, config, executor, command, false)
+}
+
+fn process_command_with_save<E: CommandExecutor>(
+    state: &mut DurableState,
+    store: &DurableStateStore,
+    config: &DurableRunnerConfig,
+    executor: &mut E,
+    command: &Command,
+    defer_completion_save: bool,
 ) -> Result<(StoredCommandResult, CommandLifecycle), DurableRunnerError> {
     if let Some(pending) = state.pending_provider_cleanup.as_ref() {
         let fresh_stop =
@@ -2579,7 +2856,9 @@ fn process_command<E: CommandExecutor>(
     if cleanup_proven {
         state.pending_provider_cleanup = None;
     }
-    store.save(state)?;
+    if !defer_completion_save {
+        store.save(state)?;
+    }
     Ok((result, CommandLifecycle::for_terminal(command)))
 }
 
@@ -3359,6 +3638,63 @@ mod tests {
         ));
         assert_eq!(executor.shutdowns, 1);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn an_idle_provider_is_prepared_once_per_quiet_settled_cut() {
+        struct IdleExecutor(Vec<Result<bool, DurableRunnerError>>, usize);
+        impl CommandExecutor for IdleExecutor {
+            fn execute(&mut self, _: &Command) -> Result<CommandExecution, DurableRunnerError> {
+                panic!("idle preparation cannot execute PRP commands");
+            }
+            fn prepare_idle_provider(&mut self, _: Instant) -> Result<bool, DurableRunnerError> {
+                self.1 += 1;
+                self.0.remove(0)
+            }
+        }
+        let directory =
+            std::env::temp_dir().join(format!("paperclip-idle-prepare-{}", uuid::Uuid::new_v4()));
+        let config = config(directory.clone());
+        let store = DurableStateStore::new(&config.state_dir).unwrap();
+        let mut state = DurableState::new(&config);
+        let mut executor = IdleExecutor(
+            vec![
+                Ok(false),
+                Ok(true),
+                Err(DurableRunnerError::invalid("replacement provider failed")),
+            ],
+            0,
+        );
+        let mut idle = IdlePreparation::default();
+        idle.poll(&mut state, &store, &mut executor).unwrap();
+        idle.poll(&mut state, &store, &mut executor).unwrap();
+        assert_eq!(executor.1, 0, "a settled cut must stay quiet first");
+        let mut elapse = |idle: &mut IdlePreparation, state: &mut DurableState| {
+            if idle.due.is_some() {
+                idle.due = Some(Instant::now());
+            }
+            idle.poll(state, &store, &mut executor).unwrap();
+            executor.1
+        };
+        assert_eq!(elapse(&mut idle, &mut state), 1);
+        assert_eq!(elapse(&mut idle, &mut state), 2, "not ready is retried");
+        assert_eq!(elapse(&mut idle, &mut state), 2, "prepared is not repeated");
+        state.last_controller_command_seq += 1;
+        assert_eq!(
+            elapse(&mut idle, &mut state),
+            2,
+            "new work restarts the wait"
+        );
+        assert_eq!(elapse(&mut idle, &mut state), 3);
+        assert_eq!(
+            elapse(&mut idle, &mut state),
+            3,
+            "a failure is not repeated"
+        );
+        assert!(serde_json::to_string(&state)
+            .unwrap()
+            .contains("idle provider preparation failed"));
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

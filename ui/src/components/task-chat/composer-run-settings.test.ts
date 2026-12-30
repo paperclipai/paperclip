@@ -36,6 +36,20 @@ describe("composer run settings", () => {
     expect(composerDefaultModel(configured)).toBe("exact-kimi-model");
     expect(composerEfforts(configured, "exact-kimi-model", ["exact-kimi-model"])).toEqual([]);
   });
+  it.each(["antigravity", "copilot", "cursor", "pi"] as const)(
+    "returns empty default model for explicit-model ACPX agent %s instead of Claude default",
+    (acpxAgent) => {
+      const native = { ...agent("paperclip_runner", "acpx"), adapterConfig: { provider: "acpx", acpxAgent } };
+      expect(composerDefaultModel(native)).toBe("");
+      const configured = { ...native, adapterConfig: { ...native.adapterConfig, model: "exact-model" } };
+      expect(composerDefaultModel(configured)).toBe("exact-model");
+    },
+  );
+  it("keeps Claude default model for ACPX Claude agents", () => {
+    expect(composerDefaultModel({ ...agent("paperclip_runner", "acpx"), adapterConfig: { provider: "acpx", acpxAgent: "claude" } }))
+      .toBe("claude-opus-5-5");
+    expect(composerDefaultModel(agent("paperclip_runner", "acpx"))).toBe("claude-opus-5-5");
+  });
   it("shows only effort levels known for the selected harness and model", () => {
     expect(composerEfforts(agent("codex_local"), "gpt-6-astra", [])).toContain("ultra");
     expect(composerEfforts(agent("paperclip_runner", "codex"), "gpt-6-astra", [])).toContain("ultra");

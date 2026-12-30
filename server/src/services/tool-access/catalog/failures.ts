@@ -3,6 +3,8 @@ import {
   type ToolConnectionHealthStatus,
 } from "@paperclipai/shared";
 import { HttpError, unprocessable } from "../../../errors.js";
+import { isUpstreamCredentialRejection } from "../../connectors/rest-transport.js";
+import { CREDENTIAL_DESTINATION_CHANGED } from "../../connection-credential-destination.js";
 import { mcpConnectionFailureReason, retainMcpConnectionFailure } from "../../mcp-connection-failure.js";
 import type { ActorInfo } from "../types.js";
 
@@ -33,6 +35,9 @@ export function isCallerAuthorizationFailure(error: unknown, actor?: ActorInfo):
     && asRecord(error.details).code === "agent_authorization_required";
 }
 
+/** A reviewed REST provider answered 401 or 403 to the connection's token. */
+export const CONNECTOR_CREDENTIAL_REJECTED_CODE = "connector_credential_rejected";
+
 export function healthFailureHttpStatus(failure: {
   status: ToolConnectionHealthStatus;
   code: string;
@@ -47,12 +52,15 @@ export function healthFailureHttpStatus(failure: {
   if (failure.code === "agent_authorization_required" || failure.code === "agent_authorization_ambiguous") return 422;
   if (failure.code === "github_installation_required") return 422;
   if (failure.code === "composio_broker_retired") return 422;
+  if (failure.code === CREDENTIAL_DESTINATION_CHANGED) return 422;
   if (failure.code === "tool_connection_transport_unsupported") return 422;
   if (failure.code === "cognee_access_unverified" || failure.code === "memory_api_key_rejected") return 422;
   if (failure.code.endsWith("_endpoint_rejected")) return 422;
   if (isAwsConfigurationFailureCode(failure.code)) return 422;
+  if (isGitHubAppConfigurationFailureCode(failure.code)) return 422;
   if (ONEPASSWORD_CREDENTIAL_FAILURE_CODES.has(failure.code)) return 422;
   if (OAUTH_CLIENT_SETUP_FAILURE_CODES.has(failure.code)) return 422;
+  if (failure.code === CONNECTOR_CREDENTIAL_REJECTED_CODE) return 422;
   return 502;
 }
 
@@ -75,6 +83,10 @@ const ONEPASSWORD_CREDENTIAL_FAILURE_CODES: ReadonlySet<string> = new Set([
 
 function isAwsConfigurationFailureCode(code: string): boolean {
   return code.startsWith("aws_") && code !== "aws_unavailable";
+}
+
+function isGitHubAppConfigurationFailureCode(code: string): boolean {
+  return code.startsWith("github_app_") && code !== "github_app_unavailable";
 }
 
 export const UNSUPPORTED_TOOL_CONNECTION_TRANSPORT_MESSAGE =
@@ -110,7 +122,7 @@ export function sanitizeHttpFailure(error: unknown): {
     if (code === "tool_connection_transport_unsupported") {
       return { status: "error", message: error.message, code };
     }
-    if (code === "composio_broker_retired") {
+    if (code === "composio_broker_retired" || code === CREDENTIAL_DESTINATION_CHANGED) {
       return { status: "error", message: error.message, code };
     }
     if (typeof code === "string" && code.startsWith("remote_http_")) {
@@ -143,6 +155,9 @@ export function sanitizeHttpFailure(error: unknown): {
     if (typeof code === "string" && isAwsConfigurationFailureCode(code)) {
       return { status: "error", message: error.message, code };
     }
+    if (typeof code === "string" && isGitHubAppConfigurationFailureCode(code)) {
+      return { status: "error", message: error.message, code };
+    }
     if (typeof code === "string" && ONEPASSWORD_CREDENTIAL_FAILURE_CODES.has(code)) {
       return { status: "error", message: error.message, code };
     }
@@ -150,6 +165,13 @@ export function sanitizeHttpFailure(error: unknown): {
       return { status: "error", message: error.message, code };
     }
     if (code === "aws_unavailable") return { status: "degraded", message: error.message, code };
+    if (code === "github_app_unavailable") return { status: "degraded", message: error.message, code };
+    // A reviewed REST provider refused the customer's token. Keep the
+    // provider's reconnect message; the HTTP status says it is setup, not a
+    // Paperclip outage.
+    if (isUpstreamCredentialRejection(error)) {
+      return { status: "error", message: error.message, code: CONNECTOR_CREDENTIAL_REJECTED_CODE };
+    }
     if (typeof code === "string" && code.startsWith("vercel_connect_")) {
       return {
         status:

@@ -156,6 +156,17 @@ describe("company import Cloud floor", () => {
     expectNoImportWork();
   });
 
+  it("refuses every import route to a support session before any import work", async () => {
+    const app = await createApp({ ...boardAdmin, source: "cloud_tenant", supportSession: true });
+
+    for (const route of IMPORT_ROUTES) {
+      const res = await request(app)[route.method](route.path).send({});
+      expect(res.status, `${route.method.toUpperCase()} ${route.path}`).toBe(403);
+      expect(res.body).toMatchObject({ code: "support_session_credentials_restricted" });
+    }
+    expectNoImportWork();
+  });
+
   it("keeps import open when only other company pages are hidden", async () => {
     process.env.PAPERCLIP_HIDDEN_SETTINGS = "company.secrets,company.members";
     const app = await createApp(boardAdmin);

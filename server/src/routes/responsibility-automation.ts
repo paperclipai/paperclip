@@ -36,6 +36,7 @@ import { automationConversationService } from "../services/responsibility-automa
 import { standingCheckService } from "../services/routine-standing-checks.js";
 import { routineSuggestionService, type RoutineSuggestionResponsibilityFiling } from "../services/routine-suggestions.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
+import { assertAgentCanMutateRoutines } from "./agent-person-authz.js";
 import { getReadableIssue } from "./readable-issue.js";
 
 const automationQuerySchema = listResponsibilitiesQuerySchema.pick({ ownerUserId: true });
@@ -73,7 +74,7 @@ export function responsibilityAutomationRoutes(
 
   async function assertCompanyRead(req: Request, companyId: string) {
     assertCompanyAccess(req, companyId);
-    if (req.actor.type !== "board" && req.actor.type !== "agent") throw forbidden("Board or agent access required");
+    if (req.actor.type !== "board" && req.actor.type !== "agent") throw forbidden("User or agent access required");
     if (req.actor.type !== "agent") return;
     const decision = await access.decide({
       actor: req.actor,
@@ -234,6 +235,7 @@ export function responsibilityAutomationRoutes(
     if (req.actor.type !== "agent" || !req.actor.agentId) {
       throw forbidden("Only the agent in this automation conversation can propose an automation");
     }
+    await assertAgentCanMutateRoutines(db, req, issue.companyId);
     const { interaction, replacedIds } = await conversations.propose(issue, req.body, {
       agentId: req.actor.agentId,
       runId: req.actor.runId ?? null,
@@ -260,6 +262,7 @@ export function responsibilityAutomationRoutes(
       const accepted = await conversations.accept(issue, req.params.interactionId as string, req.body, {
         userId: boardUserId(req),
         runId: req.actor.runId ?? null,
+        requester: req.actor,
       });
       const sourceIssueId = accepted.interaction.payload.sourceIssueId;
       await log(req, {

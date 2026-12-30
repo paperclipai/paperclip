@@ -220,10 +220,12 @@ async function inspectLocalEncryptedHealth(): Promise<SecretProviderHealthCheck>
   };
 }
 
-function encryptValue(masterKey: Buffer, value: string): LocalEncryptedMaterial {
+function encryptBytesValue(masterKey: Buffer, plain: Buffer): LocalEncryptedMaterial {
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", masterKey, iv);
-  const ciphertext = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
+  const encrypted = cipher.update(plain);
+  const final = cipher.final();
+  const ciphertext = final.length === 0 ? encrypted : Buffer.concat([encrypted, final]);
   const tag = cipher.getAuthTag();
   return {
     scheme: "local_encrypted_v1",
@@ -233,15 +235,20 @@ function encryptValue(masterKey: Buffer, value: string): LocalEncryptedMaterial 
   };
 }
 
-function decryptValue(masterKey: Buffer, material: LocalEncryptedMaterial): string {
+function encryptValue(masterKey: Buffer, value: string): LocalEncryptedMaterial {
+  return encryptBytesValue(masterKey, Buffer.from(value, "utf8"));
+}
+
+function decryptBytesValue(masterKey: Buffer, material: LocalEncryptedMaterial): Buffer {
   const iv = Buffer.from(material.iv, "base64");
   const tag = Buffer.from(material.tag, "base64");
   const ciphertext = Buffer.from(material.ciphertext, "base64");
   const decipher = createDecipheriv("aes-256-gcm", masterKey, iv);
   decipher.setAuthTag(tag);
   try {
-    const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-    return plain.toString("utf8");
+    const decrypted = decipher.update(ciphertext);
+    const final = decipher.final();
+    return final.length === 0 ? decrypted : Buffer.concat([decrypted, final]);
   } catch (err) {
     const keyFingerprint = createHash("sha256").update(masterKey).digest("hex").slice(0, 12);
     throw new Error(
@@ -250,6 +257,10 @@ function decryptValue(masterKey: Buffer, material: LocalEncryptedMaterial): stri
         `Original error: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+}
+
+function decryptValue(masterKey: Buffer, material: LocalEncryptedMaterial): string {
+  return decryptBytesValue(masterKey, material).toString("utf8");
 }
 
 function asLocalEncryptedMaterial(value: StoredSecretVersionMaterial): LocalEncryptedMaterial {
@@ -279,6 +290,8 @@ function resolveLocalEncryptedValue<T>(operation: () => T): T {
   }
 }
 
+const LOCAL_ENCRYPTED_MASTER_KEY = Symbol("local_encrypted_master_key");
+
 /** Reuse one resolved key within a single batch; reload it for the next operation. */
 export function createLocalEncryptedCipher(mode: "read" | "write",options:{readOnly?:boolean}={}) {
   if(mode==="write"&&options.readOnly)throw badRequest("Read-only inspection cannot create an encryption writer");
@@ -286,13 +299,32 @@ export function createLocalEncryptedCipher(mode: "read" | "write",options:{readO
     ? loadOrCreateMasterKey()
     : resolveLocalEncryptedValue(() => loadOrCreateMasterKey(false,process.env,options));
   return {
+    [LOCAL_ENCRYPTED_MASTER_KEY]: masterKey,
     encrypt(value: string): StoredSecretVersionMaterial {
       return encryptValue(masterKey, value);
+    },
+    encryptBytes(plain: Buffer): StoredSecretVersionMaterial {
+      return encryptBytesValue(masterKey, plain);
     },
     decrypt(material: StoredSecretVersionMaterial): string {
       return resolveLocalEncryptedValue(() => decryptValue(masterKey, asLocalEncryptedMaterial(material)));
     },
+    decryptBytes(material: StoredSecretVersionMaterial): Buffer {
+      return resolveLocalEncryptedValue(() => decryptBytesValue(masterKey, asLocalEncryptedMaterial(material)));
+    },
   };
+}
+
+/**
+ * Return an independent copy of the resolved master key for off-thread worker
+ * pools that transfer and zeroize their own buffer. Returns `null` for test
+ * doubles that do not originate from `createLocalEncryptedCipher`.
+ */
+export function copyLocalEncryptedCipherKey(
+  cipher: ReturnType<typeof createLocalEncryptedCipher>,
+): Uint8Array | null {
+  const key = (cipher as { [LOCAL_ENCRYPTED_MASTER_KEY]?: Buffer })[LOCAL_ENCRYPTED_MASTER_KEY];
+  return key ? new Uint8Array(key) : null;
 }
 
 export const localEncryptedProvider: SecretProviderModule = {

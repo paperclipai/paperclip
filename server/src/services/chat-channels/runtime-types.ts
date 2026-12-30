@@ -45,7 +45,10 @@ export type SlackCallbackObservation = { url: string; observedAt: string };
 
 export type InternalSetupState = ChatEndpointSetupState & {
   photonIntakeAfter?: string;
+  photonExternalSubject?: string;
   runtimeGeneration?: number;
+  /** SHA-256 hex digest of the verified Telegram webhook secret_token; never exposed in public APIs. */
+  webhookSecretSha256?: string | null;
   /** Binds pre-install URL verification to the signing secret later configured. */
   slackVerificationSigningFingerprint?: string;
 
@@ -90,6 +93,7 @@ export type VerifiedProviderIdentity = {
   botExternalId?: string | null;
   botUsername?: string | null;
   botLabel?: string | null;
+  canReadAllGroupMessages?: boolean;
 };
 
 export type PreparedProviderInventory = {
@@ -113,7 +117,7 @@ export type DiscordGatewayOwnership = {
   context: RuntimeContext;
   endpointId: string;
   expiresAt: Date;
-  leaseKey: "discord_gateway_runtime" | "photon_receiver_runtime";
+  leaseKey: "discord_gateway_runtime" | "photon_receiver_runtime" | "telegram_polling_runtime";
   renewTimer: ReturnType<typeof setInterval> | null;
   renewal: Promise<void> | null;
   stopPromise: Promise<void> | null;

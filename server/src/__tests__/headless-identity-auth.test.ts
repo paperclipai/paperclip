@@ -12,6 +12,8 @@ import {
   channels,
   cliAuthChallenges,
   companies,
+  companySkills,
+  folders,
   companyMemberships,
   createDb,
   getEmbeddedPostgresTestSupport,
@@ -67,6 +69,8 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
     await db.delete(agents);
     await db.delete(principalPermissionGrants);
     await db.delete(companyMemberships);
+    await db.delete(companySkills);
+    await db.delete(folders);
     await db.delete(companies);
     await db.delete(instanceUserRoles);
     await db.delete(authUsers);

@@ -105,7 +105,7 @@ describeEmbeddedPostgres("subtasks never share an ancestor's execution workspace
     await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
     await db.insert(projects).values({ id: projectId, companyId, name: "Workspace project", status: "in_progress" });
     await db.insert(projectWorkspaces).values({
-      id: projectWorkspaceId, companyId, projectId, name: "Primary workspace", isPrimary: true, sharedWorkspaceKey: "workspace-key",
+      id: projectWorkspaceId, companyId, projectId, name: "Primary workspace", cwd: "/workspaces/primary", isPrimary: true, sharedWorkspaceKey: "workspace-key",
     });
     await db.insert(issues).values({
       id: parentIssueId, companyId, projectId, projectWorkspaceId, title: "Parent issue", status: "in_progress", priority: "medium",

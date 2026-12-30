@@ -5,6 +5,7 @@ import {
   DEPLOYMENT_EXPOSURES,
   DEPLOYMENT_MODES,
   SECRET_PROVIDERS,
+  INSTANCE_STORAGE_PROVIDERS,
   STORAGE_PROVIDERS,
 } from "./constants.js";
 import { validateConfiguredBindMode } from "./network-bind.js";
@@ -75,7 +76,7 @@ export const storageS3ConfigSchema = z.object({
 }).passthrough();
 
 export const storageConfigSchema = z.object({
-  provider: z.enum(STORAGE_PROVIDERS).default("local_disk"),
+  provider: z.enum(INSTANCE_STORAGE_PROVIDERS).default("local_disk"),
   localDisk: storageLocalDiskConfigSchema.default({
     baseDir: "~/.paperclip/instances/default/data/storage",
   }),

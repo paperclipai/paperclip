@@ -180,7 +180,7 @@ describe("Codex ACPX harness driver", () => {
     const interim = events.find(event => event.eventType === "item.delta" && event.payload.text === "EXACT_MARKER");
     expect(interim).toBeDefined();
     expect(events.some(event => event.eventType === "item.delta" && event.payload.text === "Info: native session activity")).toBe(true);
-    const commentary = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "commentary");
+    const commentary = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "progress" && event.payload.providerPhase === "commentary");
     expect(commentary.map(event => event.payload.text)).toEqual(["EXACT_MARKER"]);
     expect(commentary[0]!.itemId).toBe(interim!.itemId);
     const final = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "final");
@@ -216,8 +216,12 @@ describe("Codex ACPX harness driver", () => {
     await session.startTurn({ message: { role: "user", text: "Answer exactly" } });
     fixture.finishTurn({ status: scenario === "cancelled" ? "cancelled" : "completed" });
     const events = await collectUntil(session.events(), scenario === "missing-end" ? "turn.failed" : scenario === "cancelled" ? "turn.interrupted" : "turn.completed");
-    expect(events.some(event => event.eventType === "item.delta" && event.payload.text === "Calling finish.")).toBe(true);
-    const final = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage");
+    const progressDelta = events.find(event => event.eventType === "item.delta" && event.payload.text === "Calling finish.");
+    expect(progressDelta).toBeDefined();
+    const progress = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "progress");
+    expect(progress.map(event => event.payload.text)).toEqual(["Calling finish."]);
+    expect(progress[0]?.itemId).toBe(progressDelta?.itemId);
+    const final = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "final");
     expect(final.map(event => event.payload.text)).toEqual(scenario === "exact-final" ? ["EXACT_MARKER"] : []);
     await session.close({ reason: "native attribution verified" });
   });
@@ -251,7 +255,7 @@ describe("Codex ACPX harness driver", () => {
     const progress = events.find(event => event.eventType === "item.delta" && event.payload.text === "Calling finish.")!;
     expect(progress).toBeDefined();
     expect(progress.itemId).toBe(`${turnId}:assistant-message:${id(1)}`);
-    const commentary = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "commentary");
+    const commentary = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "progress" && event.payload.providerPhase === "commentary");
     expect(commentary.filter(event => event.payload.text === "Calling finish.")).toHaveLength(1);
     expect(commentary[0]!.itemId).toBe(progress.itemId);
     const final = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "final");
@@ -285,6 +289,64 @@ describe("Codex ACPX harness driver", () => {
     for (const event of events) expect(validatePrpEvent(event).ok).toBe(true);
     await expect(session.steer!({ turnId, message: { role: "user", text: "Already settled" } })).rejects.toThrow();
     await session.close({ reason: "controls verified" });
+  });
+
+  it("records each user message that Claude reads as a userMessage item", async () => {
+    const read = { type: "status", tag: "session_info_update", text: "", userInputRead: true };
+    const direct = { type: "status", tag: "session_info_update", text: "", _meta: { claudeCode: { userInputRead: true } } };
+    const fixture = driverFixture({ agent: "claude", model: "explicit-test-model" }, { runtimeEvents: [read, { type: "status", tag: "session_info_update", text: "title" }, direct] as never });
+    const session = await fixture.driver.openSession({ runId: "run-reads", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Work" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    const reads = events.filter(event => event.eventType === "item.started" && event.payload.kind === "userMessage");
+    expect(reads).toHaveLength(2);
+    expect(new Set(reads.map(event => event.itemId)).size).toBe(2);
+    for (const event of reads) expect(validatePrpEvent(event).ok).toBe(true);
+    await session.close({ reason: "input reads verified" });
+  });
+
+  it("starts a new assistant message for the answer to each live message", async () => {
+    const read = { type: "status", tag: "session_info_update", text: "", userInputRead: true };
+    const say = (text: string) => ({ type: "text_delta", stream: "output", text });
+    const fixture = driverFixture({ agent: "antigravity", model: "explicit-test-model" }, { runtimeEvents: [
+      read, { type: "tool_call", tag: "tool_call", toolCallId: "build", title: "npm run build", kind: "execute", status: "in_progress", text: "npm run build" },
+      say("Waiting."), read, say("Got it."), read, say("Understood."), read,
+    ] as never });
+    const session = await fixture.driver.openSession({ runId: "run-answers", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Work" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    const completed = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage");
+    expect(completed.map(event => [event.payload.channel, event.payload.text])).toEqual([
+      ["progress", "Waiting."], ["progress", "Got it."], ["final", "Understood."],
+    ]);
+    expect(new Set(completed.map(event => event.itemId)).size).toBe(3);
+    await session.close({ reason: "answers verified" });
+  });
+
+  it("keeps the complete answer to each message of a turn in the final text", async () => {
+    const read = { type: "status", tag: "session_info_update", text: "", userInputRead: true };
+    const say = (text: string) => ({ type: "text_delta", stream: "output", text });
+    const tool = (toolCallId: string, title: string, status: string) => ({ type: "tool_call", tag: "tool_call", toolCallId, title, kind: "other", status, text: title });
+    const taglines = "1. Walks made easy\n2. Happy tails\n3. Paws on time\n4. Every dog, every day\n5. Out and about with friends who love to walk and play";
+    const final = async (runtimeEvents: unknown[]) => {
+      const fixture = driverFixture({ agent: "grok", model: "explicit-test-model" }, { runtimeEvents: runtimeEvents as never });
+      const session = await fixture.driver.openSession({ runId: "run-complete", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+      await session.startTurn({ message: { role: "user", text: "Work" } });
+      fixture.finishTurn({ status: "completed" });
+      const events = await collectUntil(session.events(), "turn.completed");
+      await session.close({ reason: "answers verified" });
+      return events.filter(event => event.eventType === "item.completed" && event.payload.channel === "final").map(event => event.payload.text);
+    };
+    expect(await final([read, tool("seen", "react_to_message", "completed"), say("36."), read, say("Canberra.")])).toEqual(["36.\n\nCanberra."]);
+    expect(await final([read, say("36."), tool("seen", "react_to_message", "completed"), read, say("Canberra.")])).toEqual(["36.\n\nCanberra."]);
+    expect(await final([read, say("36."), tool("seen", "use_tool", "in_progress"), tool("seen", "paperclip__react_to_message", "completed"), read, say("Canberra.")])).toEqual(["36.\n\nCanberra."]);
+    expect(await final([read, say("Looking."), tool("list", "list_documents", "completed"), read, say("Canberra.")])).toEqual(["Canberra."]);
+    expect(await final([read, tool("list", "list_documents", "completed"), say(taglines), read, say("The email is ready.")])).toEqual([`${taglines}\n\nThe email is ready.`]);
+    expect(await final([read, say("That is 36."), read, say("That is 36. The capital is Canberra.")])).toEqual(["That is 36. The capital is Canberra."]);
+    expect(await final([read, tool("list", "list_documents", "completed"), say("It costs 1250 euros."), read, say("It costs 2500 euros.")])).toEqual(["It costs 1250 euros.\n\nIt costs 2500 euros."]);
+    expect(await final([read, say("Let me look."), tool("list", "list_documents", "completed"), read, say("Found it.")])).toEqual(["Found it."]);
   });
 
   it("rejects unnegotiated controls and retains ambiguous delivery attempts", async () => {
@@ -482,6 +544,127 @@ describe("Codex ACPX harness driver", () => {
     await session.close({ reason: "banners classified" });
   });
 
+  it("breaks a Claude compaction thrashing loop mid-turn with context_window_exhausted", async () => {
+    const fixture = driverFixture({ agent: "claude", model: "claude-sonnet-5-5" }, {
+      runtimeEvents: [
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\n\nCompacting completed." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+      ],
+    });
+    const session = await fixture.driver.openSession({ runId: "run-claude-compact-loop", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Continue Figma updates" } });
+    fixture.finishTurn({ status: "cancelled", stopReason: "cancelled" });
+    const events = await collectUntil(session.events(), "turn.failed");
+    for (const event of events) validatePrpEvent(event);
+    expect(fixture.host.interruptActiveTurn).toHaveBeenCalledWith("context_window_exhausted");
+    const failed = events.find(e => e.eventType === "turn.failed");
+    expect(failed?.payload).toMatchObject({
+      status: "failed",
+      error: {
+        code: "context_window_exhausted",
+      },
+    });
+    await session.close({ reason: "compaction loop broken" });
+  });
+
+  it("allows repeated Claude compactions when real tool progress occurs between them", async () => {
+    const fixture = driverFixture({ agent: "claude", model: "claude-sonnet-5-5" }, {
+      runtimeEvents: [
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\n\nCompacting completed." },
+        { type: "tool_call", tag: "tool_call", toolCallId: "tc-figma-1", title: "Figma", kind: "execute", status: "completed", text: "Figma (completed)" } as AcpRuntimeEvent,
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\n\nCompacting completed." },
+        { type: "text_delta", stream: "output", messageId: "m1", text: "Finished updating the page." },
+      ],
+    });
+    const session = await fixture.driver.openSession({ runId: "run-claude-compact-progress", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Update Figma" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    for (const event of events) validatePrpEvent(event);
+    expect(fixture.host.interruptActiveTurn).not.toHaveBeenCalled();
+    await session.close({ reason: "compaction with progress completed" });
+  });
+
+  it("does not abort an in-flight Claude compaction on 30-second Compacting... keepalive banners", async () => {
+    const fixture = driverFixture({ agent: "claude", model: "claude-fable-5-2" }, {
+      runtimeEvents: [
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "thought", tag: "agent_thought_chunk", text: "Interleaved thought chunk." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\n\nCompacting completed." },
+        { type: "text_delta", stream: "output", messageId: "m1", text: "All ten frames render." },
+      ],
+    });
+    const session = await fixture.driver.openSession({ runId: "run-claude-compact-keepalive", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Render Phase 1 frames" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    for (const event of events) validatePrpEvent(event);
+    expect(fixture.host.interruptActiveTurn).not.toHaveBeenCalled();
+    const notices = events
+      .filter(e => e.eventType === "provider.notice.recorded" && e.payload.category === "context_compaction")
+      .map(e => e.payload);
+    expect(notices.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(notices.map(n => n.noticeId)).size).toBe(1);
+    expect(notices.at(-1)).toMatchObject({
+      category: "context_compaction",
+      details: [{ name: "Phase", value: "completed" }],
+    });
+    const final = events.find(e => e.eventType === "item.completed" && e.payload.channel === "final");
+    expect(final?.payload.text).toBe("All ten frames render.");
+    await session.close({ reason: "in-flight compaction keepalive completed" });
+  });
+
+  it("emits completed progress agentMessage at mid-turn text-to-tool boundaries", async () => {
+    const fixture = driverFixture({ agent: "claude", model: "claude-sonnet-5" }, {
+      runtimeEvents: [
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "I've cloned the repository. " },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Checking UI dependencies next." },
+        { type: "tool_call", tag: "tool_call", toolCallId: "tc-1", title: "Bash", kind: "execute", status: "in_progress", text: "Bash (in_progress)" } as AcpRuntimeEvent,
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "All checks pass." },
+      ],
+    });
+    const session = await fixture.driver.openSession({ runId: "run-claude-progress", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Check it" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    for (const event of events) validatePrpEvent(event);
+    const progress = events.filter(e => e.eventType === "item.completed" && e.payload.kind === "agentMessage" && e.payload.channel === "progress");
+    expect(progress).toHaveLength(1);
+    expect(progress[0]!.payload).toMatchObject({
+      kind: "agentMessage",
+      channel: "progress",
+      providerPhase: "commentary",
+      text: "I've cloned the repository. Checking UI dependencies next.",
+    });
+    const firstDeltas = events.filter(e => e.eventType === "item.delta" && e.payload.kind === "agentMessage").slice(0, 2);
+    expect(progress[0]!.itemId).toBe(firstDeltas[0]!.itemId);
+    await session.close({ reason: "mid-turn progress verified" });
+  });
+
+  it("preserves mid-turn progress segments longer than 4,000 characters without truncating saved transcripts", async () => {
+    const longSegment = `Summary: ${"x".repeat(4_500)}`;
+    const fixture = driverFixture({ agent: "claude", model: "claude-sonnet-5" }, {
+      runtimeEvents: [
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: longSegment },
+        { type: "tool_call", tag: "tool_call", toolCallId: "tc-1", title: "Bash", kind: "execute", status: "in_progress", text: "Bash (in_progress)" } as AcpRuntimeEvent,
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Done." },
+      ],
+    });
+    const session = await fixture.driver.openSession({ runId: "run-claude-long-progress", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Check it" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    for (const event of events) validatePrpEvent(event);
+    const progress = events.filter(e => e.eventType === "item.completed" && e.payload.kind === "agentMessage" && e.payload.channel === "progress");
+    expect(progress).toHaveLength(1);
+    expect(progress[0]!.payload.text).toBe(longSegment);
+    await session.close({ reason: "long progress preserved" });
+  });
+
   it("opens the qualified Claude profile through the shared driver", async () => {
     const fixture = driverFixture({
       agent: "claude",
@@ -583,13 +766,15 @@ describe("Codex ACPX harness driver", () => {
           event.eventType === "item.completed") &&
         event.payload.kind === "agentMessage",
     );
-    expect(assistantEvents).toHaveLength(2);
+    expect(assistantEvents).toHaveLength(3);
     expect(assistantEvents.map((event) => event.itemId)).toEqual([
       `${turnId}:assistant-message`,
       `${turnId}:assistant-message`,
+      `${turnId}:assistant-message:segment:1`,
     ]);
     expect(assistantEvents.map((event) => event.payload.channel)).toEqual([
       "unknown",
+      "progress",
       "final",
     ]);
     await expect(session.snapshot()).resolves.toMatchObject({
@@ -3113,6 +3298,38 @@ describe("Codex ACPX harness driver", () => {
     expect(fixture.readRecoveryWorkspace).not.toHaveBeenCalled();
     expect(fixture.openHost).toHaveBeenCalledOnce();
     await session.close({ reason: "bounded recovery rejected" });
+  });
+
+  it("preserves the original typed cause when ACPX recovery fails", async () => {
+    const mismatchError = Object.assign(
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+      {
+        data: { schema: "paperclip/environment-task-error-code/v1", errorCode: "runner_revision_mismatch" },
+        pluginTaskError: { operation: "prepare", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    const fixture = driverFixture(
+      {},
+      {
+        readRecoveryWorkspace: async () => {
+          throw mismatchError;
+        },
+      },
+    );
+    const session = await fixture.driver.openSession({
+      runId: "run-acpx-recovery-cause",
+      normalizedSessionId: "session-1",
+      workingDirectory: "/workspace",
+    });
+    const snapshot = await session.snapshot();
+    await session.close({ reason: "prepare acpx recovery cause" });
+
+    const recovery = await fixture.driver.recoverSession!(snapshot);
+    expect(recovery).toEqual({
+      recovered: false,
+      reason: mismatchError.message,
+    });
+    expect(recovery.cause).toBe(mismatchError);
   });
 });
 

@@ -7,6 +7,7 @@ import {
   companies,
   companyMemberships,
   createDb,
+  heartbeatRuns,
   instanceUserRoles,
   issueAccessGrants,
   issueComments,
@@ -25,7 +26,10 @@ import {
   authorizationService,
   canActorReadIssuePrivacy,
   issuePrivacyMode,
+  issueReadSqlCondition,
   plainDelegatedUserDenial,
+  projectReadSqlCondition,
+  resolveBoardIssueReadShape,
   type AuthorizationActor,
 } from "../services/authorization.js";
 import { logger } from "../middleware/logger.js";
@@ -3196,6 +3200,143 @@ describeEmbeddedPostgres("authorization service", () => {
     }
   });
 
+  it("does not allow instance admins (cloud_tenant or session) to silently bypass issue or project privacy", async () => {
+    const previousMode = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+    process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
+    try {
+      const company = await createCompany(db, "InstanceAdminNoPrivacyBypass");
+      const ownerId = await createUser(db);
+      const cloudOwnerAdminId = await createUser(db);
+      const sessionInstanceAdminId = await createUser(db);
+      await db.insert(companyMemberships).values([
+        { companyId: company.id, principalType: "user", principalId: ownerId, status: "active", membershipRole: "owner" },
+        { companyId: company.id, principalType: "user", principalId: cloudOwnerAdminId, status: "active", membershipRole: "owner" },
+        { companyId: company.id, principalType: "user", principalId: sessionInstanceAdminId, status: "active", membershipRole: "owner" },
+      ]);
+      await db.insert(instanceUserRoles).values({
+        userId: sessionInstanceAdminId,
+        role: "instance_admin",
+      });
+
+      const openProject = await createProject(db, company.id, "Open", "open");
+      const privateProject = await createProject(db, company.id, "Private", "private");
+      await db.insert(projectAccessMembers).values({
+        companyId: company.id,
+        projectId: privateProject.id,
+        subjectType: "user",
+        subjectId: ownerId,
+      });
+
+      const openIssue = await createIssue(db, company.id, { projectId: openProject.id, responsibleUserId: ownerId });
+      const privateProjectIssue = await createIssue(db, company.id, {
+        projectId: privateProject.id,
+        visibility: "private",
+        responsibleUserId: ownerId,
+        createdByUserId: ownerId,
+      });
+      const standalonePrivateId = randomUUID();
+      const standalonePrivateIssue = await createIssue(db, company.id, {
+        id: standalonePrivateId,
+        visibility: "private",
+        privacyRootIssueId: standalonePrivateId,
+        responsibleUserId: ownerId,
+        createdByUserId: ownerId,
+      });
+
+      const authz = authorizationService(db);
+      const cloudOwnerAdmin: AuthorizationActor = {
+        type: "board",
+        userId: cloudOwnerAdminId,
+        companyIds: [company.id],
+        isInstanceAdmin: true,
+        source: "cloud_tenant",
+      };
+      const sessionInstanceAdmin: AuthorizationActor = {
+        type: "board",
+        userId: sessionInstanceAdminId,
+        companyIds: [company.id],
+        isInstanceAdmin: true,
+        source: "session",
+      };
+      const localImplicitBoard: AuthorizationActor = {
+        type: "board",
+        userId: "local-board",
+        isInstanceAdmin: true,
+        source: "local_implicit",
+      };
+
+      for (const adminActor of [cloudOwnerAdmin, sessionInstanceAdmin]) {
+        // Open resources remain readable.
+        await expect(authz.decide({
+          actor: adminActor,
+          action: "project:read",
+          resource: { type: "project", companyId: company.id, projectId: openProject.id },
+        })).resolves.toMatchObject({ allowed: true });
+        await expect(authz.decide({
+          actor: adminActor,
+          action: "issue:read",
+          resource: { type: "issue", companyId: company.id, issueId: openIssue.id },
+        })).resolves.toMatchObject({ allowed: true });
+
+        // Private project and private issues must be denied (no silent bypass).
+        await expect(authz.decide({
+          actor: adminActor,
+          action: "project:read",
+          resource: { type: "project", companyId: company.id, projectId: privateProject.id },
+        })).resolves.toMatchObject({ allowed: false, reason: "deny_project_private" });
+        await expect(authz.decide({
+          actor: adminActor,
+          action: "issue:read",
+          resource: { type: "issue", companyId: company.id, issueId: privateProjectIssue.id },
+        })).resolves.toMatchObject({ allowed: false, reason: "deny_issue_private" });
+        await expect(authz.decide({
+          actor: adminActor,
+          action: "issue:read",
+          resource: { type: "issue", companyId: company.id, issueId: standalonePrivateIssue.id },
+        })).resolves.toMatchObject({ allowed: false, reason: "deny_issue_private" });
+
+        // Batched decideReads must also enforce privacy (no allBypassPrivacy shortcut).
+        const batched = await authz.decideReads(adminActor, [
+          { type: "project", companyId: company.id, projectId: privateProject.id },
+          { type: "issue", companyId: company.id, issueId: privateProjectIssue.id },
+          { type: "issue", companyId: company.id, issueId: openIssue.id },
+        ]);
+        expect(batched[0]).toMatchObject({ allowed: false, reason: "deny_project_private" });
+        expect(batched[1]).toMatchObject({ allowed: false, reason: "deny_issue_private" });
+        expect(batched[2]).toMatchObject({ allowed: true });
+
+        // SQL read predicates and board read shape must not bypass privacy.
+        await expect(resolveBoardIssueReadShape(db, adminActor)).resolves.toBe("board:user");
+        const visibleIssueRows = await db
+          .select({ id: issues.id })
+          .from(issues)
+          .where(and(eq(issues.companyId, company.id), await issueReadSqlCondition(db, adminActor)));
+        expect(visibleIssueRows.map((row) => row.id)).toEqual([openIssue.id]);
+        const visibleProjectRows = await db
+          .select({ id: projects.id })
+          .from(projects)
+          .where(and(eq(projects.companyId, company.id), await projectReadSqlCondition(db, adminActor)));
+        expect(visibleProjectRows.map((row) => row.id)).toEqual([openProject.id]);
+      }
+
+      // Single-user local_implicit mode retains direct access.
+      await expect(resolveBoardIssueReadShape(db, localImplicitBoard)).resolves.toBe("board:bypass");
+      await expect(authz.decide({
+        actor: localImplicitBoard,
+        action: "project:read",
+        resource: { type: "project", companyId: company.id, projectId: privateProject.id },
+      })).resolves.toMatchObject({ allowed: true, reason: "allow_local_board" });
+      await expect(authz.decide({
+        actor: localImplicitBoard,
+        action: "issue:read",
+        resource: { type: "issue", companyId: company.id, issueId: privateProjectIssue.id },
+      })).resolves.toMatchObject({ allowed: true, reason: "allow_local_board" });
+    } finally {
+      if (previousMode === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+      else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = previousMode;
+    }
+  });
+
 
   it("denies secrets proposals for scoped tokens regardless of request source", async () => {
     const company = await createCompany(db, "SecretProposalScopes");
@@ -3222,6 +3363,149 @@ describeEmbeddedPostgres("authorization service", () => {
     ]) {
       await expect(authz.decide({ actor, action: "secrets:propose", resource }))
         .resolves.toMatchObject({ allowed: false, reason: "deny_scope" });
+    }
+  });
+
+  it("allows low_trust_review actors to access their own agent_conversation issue from another task while denying other chats and out-of-boundary issues", async () => {
+    const company = await createCompany(db, "LowTrustOwnChat");
+    const project = await createProject(db, company.id, "InBoundary");
+    const outProject = await createProject(db, company.id, "OutOfBoundary");
+    const userA = await createUser(db);
+    const userB = await createUser(db);
+    await db.insert(companyMemberships).values([userA, userB].map((principalId) => ({
+      companyId: company.id,
+      principalType: "user",
+      principalId,
+      status: "active",
+      membershipRole: "operator",
+    })));
+    const lowTrustAgent = await createAgent(db, company.id, {
+      permissions: {
+        trustPreset: LOW_TRUST_REVIEW_PRESET,
+        authorizationPolicy: {
+          trustBoundary: {
+            mode: LOW_TRUST_REVIEW_PRESET,
+            companyId: company.id,
+            projectIds: [project.id],
+          },
+        },
+      },
+    });
+    const otherAgent = await createAgent(db, company.id);
+
+    const [routineIssue] = await db.insert(issues).values({
+      companyId: company.id,
+      projectId: project.id,
+      title: "Routine execution",
+      status: "in_progress",
+      assigneeAgentId: lowTrustAgent.id,
+    }).returning();
+    const [routineRun] = await db.insert(heartbeatRuns).values({
+      companyId: company.id,
+      agentId: lowTrustAgent.id,
+      status: "running",
+      contextSnapshot: { issueId: routineIssue.id },
+    }).returning();
+    const [ownConversationA] = await db.insert(issues).values({
+      companyId: company.id,
+      title: "Chat with LowTrust",
+      status: "in_review",
+      assigneeAgentId: lowTrustAgent.id,
+      conversationAgentId: lowTrustAgent.id,
+      conversationUserId: userA,
+      conversationState: "waiting",
+      responsibleUserId: userA,
+    }).returning();
+    const [ownConversationB] = await db.insert(issues).values({
+      companyId: company.id,
+      title: "Chat with LowTrust (User B)",
+      status: "in_review",
+      assigneeAgentId: lowTrustAgent.id,
+      conversationAgentId: lowTrustAgent.id,
+      conversationUserId: userB,
+      conversationState: "waiting",
+      responsibleUserId: userB,
+    }).returning();
+    const [otherAgentConversation] = await db.insert(issues).values({
+      companyId: company.id,
+      title: "Chat with Other",
+      status: "in_review",
+      assigneeAgentId: otherAgent.id,
+      conversationAgentId: otherAgent.id,
+      conversationUserId: userA,
+      conversationState: "waiting",
+      responsibleUserId: userA,
+    }).returning();
+    const [outOfBoundaryIssue] = await db.insert(issues).values({
+      companyId: company.id,
+      projectId: outProject.id,
+      title: "Out of boundary issue",
+      status: "todo",
+      assigneeAgentId: lowTrustAgent.id,
+    }).returning();
+
+    const authz = authorizationService(db);
+    const actorForUserA: AuthorizationActor = {
+      type: "agent",
+      agentId: lowTrustAgent.id,
+      companyId: company.id,
+      runId: routineRun.id,
+      onBehalfOfUserId: userA,
+      source: "agent_jwt",
+    };
+
+    try {
+      for (const action of ["issue:read", "issue:comment", "issue:mutate"] as const) {
+        await expect(authz.decide({
+          actor: actorForUserA,
+          action,
+          resource: {
+            type: "issue",
+            companyId: company.id,
+            issueId: ownConversationA.id,
+            projectId: null,
+            assigneeAgentId: lowTrustAgent.id,
+          },
+        })).resolves.toMatchObject({ allowed: true });
+
+        await expect(authz.decide({
+          actor: actorForUserA,
+          action,
+          resource: {
+            type: "issue",
+            companyId: company.id,
+            issueId: ownConversationB.id,
+            projectId: null,
+            assigneeAgentId: lowTrustAgent.id,
+          },
+        })).resolves.toMatchObject({ allowed: false, reason: "deny_low_trust_boundary" });
+
+        await expect(authz.decide({
+          actor: actorForUserA,
+          action,
+          resource: {
+            type: "issue",
+            companyId: company.id,
+            issueId: otherAgentConversation.id,
+            projectId: null,
+            assigneeAgentId: otherAgent.id,
+          },
+        })).resolves.toMatchObject({ allowed: false, reason: "deny_low_trust_boundary" });
+
+        await expect(authz.decide({
+          actor: actorForUserA,
+          action,
+          resource: {
+            type: "issue",
+            companyId: company.id,
+            issueId: outOfBoundaryIssue.id,
+            projectId: outProject.id,
+            assigneeAgentId: lowTrustAgent.id,
+          },
+        })).resolves.toMatchObject({ allowed: false, reason: "deny_low_trust_boundary" });
+      }
+    } finally {
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, routineRun.id));
     }
   });
 });

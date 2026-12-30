@@ -367,10 +367,12 @@ describe.skipIf(!support.supported)("agent timer owned deadlines", () => {
     let firstAttemptSettled = false;
     const intercepted = vi.spyOn(db, "transaction").mockImplementation(async (work, config) => {
       const result = await transaction(work, config);
-      if (result === null && !firstAttemptSettled) {
+      const updatedRow = result && typeof result === "object" && "row" in result
+        ? (result as { row: unknown }).row
+        : result;
+      if (updatedRow === null && !firstAttemptSettled) {
         firstAttemptSettled = true;
         intercepted.mockRestore();
-
 
         await quiet();
         await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, oldRun.id));

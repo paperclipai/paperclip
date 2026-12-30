@@ -55,7 +55,9 @@ front-facing identity portraits minimize the difference from WebGL.
 ## Components
 
 - `AgentAvatar`: image only; pass the agent record or appearance and a semantic
-  size. No per-agent queries, live-renderer imports, or circle cropping.
+  size. A preset loads lazily the first time. Once it loads, other instances
+  of the same variant can display it immediately from the browser cache.
+  Custom uploads load lazily. No per-agent queries, live-renderer imports, or circle cropping.
 - `AgentIdentity`: agent avatar and name. Human identities keep `Identity`.
 - `AgentCharacter`: lazy live hero with state and optional tracking-region
   props, plus an explicit `trackingScope="page"` for onboarding and agent headers. One live renderer per view; other instances keep their still image.

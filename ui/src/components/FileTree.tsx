@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import type { CSSProperties, KeyboardEvent, ReactNode } from "react";
 import { useMemo, useRef, useState } from "react";
 import { cn } from "../lib/utils";
@@ -55,7 +56,7 @@ const TREE_ROW_HEIGHT_CLASS = "min-h-9";
 
 const fileTreeToneClass: Record<FileTreeTone, string | undefined> = {
   default: undefined,
-  warning: "bg-amber-500/5 text-amber-700 dark:text-amber-300",
+  warning: uiStyle("bg-amber-500/5 text-amber-700 dark:text-amber-300", "bg-warning-surface text-warning"),
   error: "bg-destructive/5 text-destructive",
   muted: "opacity-50",
 };

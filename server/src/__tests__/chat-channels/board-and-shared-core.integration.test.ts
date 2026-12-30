@@ -112,12 +112,13 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
       endpoint.id,
       principal.id,
       1_800,
+      null,
     );
     const linkToken = new URL(linkIntent.confirmationUrl).searchParams.get(
       "token",
     );
     if (!linkToken) throw new Error("Telegram identity token was absent");
-    await service.confirmIdentityLink(linkToken, linkedUserId);
+    await service.confirmIdentityLink(linkToken, linkedUserId, null);
 
     const interaction = await issueThreadInteractionService(db).create(
       {
@@ -971,6 +972,11 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
           const [principal] = await db.insert(chatExternalPrincipals).values({ companyId: fixture.companyId, provider: "slack", providerAccountId: "T-PAPERCLIP", externalId: "UBOARD" }).returning();
           await db.insert(chatIdentityLinks).values({ companyId: fixture.companyId, endpointId: context.endpoint.id, principalId: principal.id, paperclipUserId: "owner-user", status: "linked", confirmedAt: new Date() });
         }
+        if (provider === "microsoft-teams") {
+          const configured = await context.service.get(context.endpoint.id);
+          const [principal] = await db.insert(chatExternalPrincipals).values({ companyId: fixture.companyId, provider: "microsoft-teams", providerAccountId: configured.providerAccountId!, externalId: `teams-board-${randomUUID()}` }).returning();
+          await db.insert(chatIdentityLinks).values({ companyId: fixture.companyId, endpointId: context.endpoint.id, principalId: principal.id, paperclipUserId: "owner-user", status: "linked", confirmedAt: new Date() });
+        }
         const teamsChannel = `teams:${Buffer.from("19:long-publication@thread.tacv2").toString("base64url")}:${Buffer.from("https://smba.trafficmanager.net/amer/").toString("base64url")}`;
         if (provider === "microsoft-teams") {
           await db.insert(chatEndpointResources).values({
@@ -1116,7 +1122,7 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
             "@here ".repeat(1_000) +
             "END-OF-RICH-BOARD";
           expect(body.length).toBeLessThanOrEqual(100_000);
-          const safe = projectSafeChatPublicationText(provider === "slack" ? `**Owner User (via Paperclip)**\n\n${body}` : body);
+          const safe = projectSafeChatPublicationText(provider === "slack" || provider === "microsoft-teams" ? `**Owner User (via Paperclip)**\n\n${body}` : body);
           const publication = await service.publishBoardMessage(
             endpoint.id,
             conversation.id,

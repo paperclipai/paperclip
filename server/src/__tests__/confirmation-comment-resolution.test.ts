@@ -52,15 +52,23 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await pendingNativeGovernance({ db, ...f, executionState: null })).toBeNull();
     expect((await readCard(f.card.id)).status).toBe("pending");
     await db.update(issueThreadInteractions).set({ sourceRunId: f.runId }).where(eq(issueThreadInteractions.id, f.card.id));
-    // A later human message makes ordinary questions historical even when
-    // they came from the current run; confirmations still require a decision.
+    // A later human message makes all deferrable conversational interactions
+    // (ordinary questions and plain confirmations) historical even when they
+    // came from the current run; without a later human message they still gate.
+    expect(await pendingNativeGovernance({ db, ...f, executionState: null })).toBeNull();
+    await db.delete(issueComments).where(eq(issueComments.id, f.comment.id));
     expect(await pendingNativeGovernance({ db, ...f, executionState: null }))
-      .toEqual(kind === "ask_user_questions" ? null : { kind: "interaction", id: f.card.id });
+      .toEqual({ kind: "interaction", id: f.card.id });
   });
 
-  it.each(["ordinary-task", "human_only", "toolAction", "secretProposal", "connectionAuthorization"])("preserves the existing %s completion gate", async kind => {
+  it.each(["ordinary-task", "human_only", "policy_clamped", "toolAction", "secretProposal", "connectionAuthorization"])("preserves the existing %s completion gate", async kind => {
     const f = await seed(false, kind !== "ordinary-task");
+    if (kind === "ordinary-task" || kind === "human_only") {
+      // Unanswered plain confirmations gate completion until the user replies.
+      await db.delete(issueComments).where(eq(issueComments.id, f.comment.id));
+    }
     if (kind === "human_only") await db.update(issueThreadInteractions).set({ effectiveResolverPolicy: "human_only" }).where(eq(issueThreadInteractions.id, f.card.id));
+    else if (kind === "policy_clamped") await db.update(issueThreadInteractions).set({ effectiveResolverPolicy: "human_only", effectiveResolverPolicySource: "company_cap" }).where(eq(issueThreadInteractions.id, f.card.id));
     else if (kind !== "ordinary-task") await db.update(issueThreadInteractions).set({ payload: { ...f.card.payload, [kind]: {} } }).where(eq(issueThreadInteractions.id, f.card.id));
     expect(await pendingNativeGovernance({ db, ...f, executionState: null })).toEqual({ kind: "interaction", id: f.card.id });
     expect(await pendingNativeGovernance({ db, ...f, executionState: { status: "pending" } })).toEqual({ kind: "execution_stage", id: f.runId });

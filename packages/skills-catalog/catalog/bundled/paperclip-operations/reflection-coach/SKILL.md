@@ -49,7 +49,7 @@ Optional:
 
 Every proposal must satisfy all of these:
 
-- **No same-run apply.** Discovery and application are separate runs. You produce a diff plus an assignment plan; a human or the board accepts it through an interaction before anything is applied.
+- **No same-run apply.** Discovery and application are separate runs. You produce a diff plus an assignment plan; a user accepts it through an interaction before anything is applied.
 - **Size caps.** Skills ≤ 15KB. Tool descriptions ≤ 500 chars. `AGENTS.md` may grow by **at most +20%** per proposal. Want more? Split proposals.
 - **Trajectory-backed or drop it.** Every proposed rule cites at least one concrete quote or issue id from the target's recent record. No evidence, no rule.
 - **Not your code.** Only propose changes to the target's instructions, their skills, or their tool descriptions. Never to code they do not own or to shared infra.

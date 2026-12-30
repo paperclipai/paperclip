@@ -190,4 +190,42 @@ describe("S3 transient failures on saved files", () => {
     await expect(readAll(object.stream)).rejects.toMatchObject({ name: "PreconditionFailed" });
     expect(seen.map(entry => entry.ifMatch)).toEqual([null, '"v1"']);
   });
+
+  it("streams multi-megabyte downloads with backpressure and resumes mid-stream without corruption", async () => {
+    const content = Buffer.alloc(1024 * 1024, 0x61);
+    for (let i = 0; i < content.length; i += 4096) content[i] = i & 0xff;
+    const cutAt = 384 * 1024;
+    respond = (req, res, _body, index) => {
+      if (index === 0) {
+        res.writeHead(200, { "content-length": String(content.length), etag: '"big-v1"' });
+        res.write(content.subarray(0, cutAt));
+        setTimeout(() => res.socket?.destroy(), 20);
+        return;
+      }
+      const [, from, to] = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? "")!;
+      const start = Number(from);
+      const end = to ? Number(to) : content.length - 1;
+      res.writeHead(206, {
+        "content-length": String(end - start + 1),
+        etag: '"big-v1"',
+        "content-range": `bytes ${start}-${end}/${content.length}`,
+      });
+      res.end(content.subarray(start, end + 1));
+    };
+
+    const object = await provider().getObject({ objectKey: "company/big-restore.pcws" });
+    const chunks: Buffer[] = [];
+    for await (const chunk of object.stream) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      // Exercise backpressure pause/resume periodically
+      if (chunks.length % 4 === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    const received = Buffer.concat(chunks);
+    expect(received.length).toBe(content.length);
+    expect(received.equals(content)).toBe(true);
+    expect(seen.map(entry => [entry.method, entry.range, entry.ifMatch])).toEqual([
+      ["GET", null, null],
+      ["GET", `bytes=${cutAt}-${content.length - 1}`, '"big-v1"'],
+    ]);
+  });
 });

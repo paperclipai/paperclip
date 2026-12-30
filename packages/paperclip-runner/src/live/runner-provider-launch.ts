@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { parseNativeRuntimeContext, retargetNativeSystemInstructions } from "../contracts/runtime-context.js";
-import { resolve } from "node:path";
+import { resolve, sep } from "node:path";
 import { codexExecutableReadOnlyRoots } from "../drivers/codex/codex-security-config.js";
 import { createIsolatedCodexAppServerArgs } from "../drivers/codex/codex-app-server-driver.js";
 import { validatePreparedLaunchWorkingDirectory } from "../drivers/codex/codex-boundaries.js";
@@ -10,6 +10,8 @@ import { resolveAcpxProviderMode } from "../drivers/acpx/provider-mode.js";
 import type { DurableRecoveryIdentity } from "../contracts/durable-recovery.js";
 import type { NativeRuntimeContextSnapshot } from "../contracts/runtime-context.js";
 import type { CapabilityRunnerdCodexTransportOptions } from "./runnerd-codex-transport.js";
+import { isExternalBotProvider, type ExternalBotProviderKind } from "../contracts/external-provider.js";
+import type { PreparedLaunchPolicy } from "../control-plane/durable-prp-control-plane.js";
 
 // Environment plugins may advertise managed GitHub commands only with the
 // matching Runner source that preserves helper selectors through Claude ACPX.
@@ -19,7 +21,7 @@ export const RUNNER_GITHUB_LAUNCHER_VERSION = 1;
 export interface RunnerProviderLaunchRequirements {
   schema: "paperclip.runner.launch-requirements.v1";
   identity: DurableRecoveryIdentity;
-  provider: NonNullable<CapabilityRunnerdCodexTransportOptions["provider"]>;
+  provider: NonNullable<CapabilityRunnerdCodexTransportOptions["provider"]> | ExternalBotProviderKind | "muse";
   model: string | null;
   approvalPolicy: "never" | "on-request" | "untrusted";
   readOnly: boolean;
@@ -27,7 +29,7 @@ export interface RunnerProviderLaunchRequirements {
   includeCollaborationModeInstructions: boolean;
   settings: Pick<CapabilityRunnerdCodexTransportOptions,
     "acpxAgent" | "acpxMode" | "acpxPermissionMode" | "acpxPermissionModePinned" |
-    "piThinkingLevel" | "claudeEffort" | "grokEffort" | "grokDisableWebSearch" | "managedProfile" | "agentCoreProfile" | "opencodePermissionMode" | "disableCodexWebSearch" | "disableCodexProjectInstructions">;
+    "piThinkingLevel" | "claudeEffort" | "grokEffort" | "grokDisableWebSearch" | "managedProfile" | "agentCoreProfile" | "awsAgentCoreRuntimeProfile" | "azureFoundryProfile" | "opencodePermissionMode" | "disableCodexWebSearch" | "disableCodexProjectInstructions">;
   instructions: string;
   runtimeContext: NativeRuntimeContextSnapshot | null;
 }
@@ -61,7 +63,7 @@ export function runnerProviderLaunchRequirements(
       acpxPermissionMode: options.acpxPermissionMode,
       acpxPermissionModePinned: options.acpxPermissionModePinned,
       piThinkingLevel: options.piThinkingLevel, claudeEffort: options.claudeEffort, grokEffort: options.grokEffort, grokDisableWebSearch: options.grokDisableWebSearch,
-      managedProfile: options.managedProfile, agentCoreProfile: options.agentCoreProfile,
+      managedProfile: options.managedProfile, agentCoreProfile: options.agentCoreProfile, awsAgentCoreRuntimeProfile: options.awsAgentCoreRuntimeProfile, azureFoundryProfile: options.azureFoundryProfile,
       opencodePermissionMode: options.opencodePermissionMode,
       ...(options.disableCodexWebSearch === true ? { disableCodexWebSearch: true } : {}),
       ...(options.disableCodexProjectInstructions === true ? { disableCodexProjectInstructions: true } : {}),
@@ -74,6 +76,38 @@ export function runnerProviderLaunchRequirements(
   };
   // PRP hashes strict JSON; absent settings must not remain undefined properties.
   return JSON.parse(JSON.stringify(requirements)) as RunnerProviderLaunchRequirements;
+}
+
+/** The requirements a launch's provider descriptor may omit, kept with its durable configuration binding. */
+export function preparedLaunchPolicy(requirements: RunnerProviderLaunchRequirements): PreparedLaunchPolicy {
+  return {
+    approvalPolicy: requirements.approvalPolicy,
+    readOnly: requirements.readOnly,
+    preparedConversation: requirements.preparedConversation,
+    includeCollaborationModeInstructions: requirements.includeCollaborationModeInstructions,
+  };
+}
+
+/**
+ * The thread parameters a controller rebuilds a launch's requirements from when it no longer has them: the policy kept
+ * with the launch's configuration binding, or, for a binding saved before that, what the recorded provider descriptor
+ * shows. Only Codex and OpenCode descriptors record the whole policy; ACPX records none of it.
+ */
+export function recoveredRunnerLaunchParams(
+  provider: Record<string, unknown>,
+  policy?: PreparedLaunchPolicy,
+): Record<string, unknown> {
+  const providerPolicy = provider.providerPolicy;
+  const readOnly = policy ? policy.readOnly : provider.readOnly === true || provider.collaborationMode === "plan"
+    || (typeof providerPolicy === "object" && providerPolicy !== null && (providerPolicy as Record<string, unknown>).readOnly === true);
+  return {
+    model: provider.model,
+    approvalPolicy: policy ? policy.approvalPolicy : provider.approvalPolicy,
+    permissions: readOnly ? "paperclip-runner-workspace-read-only" : "paperclip-runner-workspace-only",
+    conversationMode: policy ? (policy.preparedConversation ? "prepared" : "task") : provider.conversationMode,
+    config: { include_collaboration_mode_instructions: policy
+      ? policy.includeCollaborationModeInstructions : provider.includeCollaborationModeInstructions !== false },
+  };
 }
 
 /** Resolve assigned resource locations without changing their policy or content identities. */
@@ -161,8 +195,19 @@ export function validatePreparedRunnerLaunch(
     || prepared.requirementsDigest !== runnerLaunchRequirementsDigest(requirements)
     || !prepared.provider || typeof prepared.provider !== "object") reject();
   const descriptor = prepared.provider;
+  if (isExternalBotProvider(requirements.provider) || requirements.provider === "muse") {
+    if (descriptor.kind !== requirements.provider || descriptor.model !== null || Object.keys(descriptor).length !== 2
+      || requirements.model !== null || requirements.runtimeContext !== null || requirements.instructions !== ""
+      || requirements.approvalPolicy !== "never" || !requirements.readOnly || Object.keys(requirements.settings).length) reject();
+    return;
+  }
   if (!requirements.runtimeContext && descriptor.runtimeContext != null) reject();
-  if (descriptor.kind !== requirements.provider || descriptor.model !== requirements.model) reject();
+  if (descriptor.kind !== requirements.provider) reject();
+  if (
+    requirements.provider !== "azure_foundry" &&
+    !(requirements.provider === "aws_agentcore" && Boolean(requirements.settings.awsAgentCoreRuntimeProfile)) &&
+    descriptor.model !== requirements.model
+  ) reject();
   if (requirements.provider === "codex" && (descriptor.approvalPolicy !== requirements.approvalPolicy
     || Boolean(descriptor.readOnly) !== requirements.readOnly)) reject();
   if (requirements.provider === "codex" && (requirements.settings.disableCodexWebSearch === true
@@ -210,6 +255,39 @@ export function validatePreparedRunnerLaunch(
 }
 
 /**
+ * Retargets an already-validated prepared provider descriptor onto a follow-up
+ * run in the same session lineage when the underlying launch policy/config is
+ * unchanged, then re-validates fail-closed against the target requirements.
+ */
+export function retargetPreparedRunnerProviderLaunch(
+  prepared: PreparedRunnerProviderLaunch,
+  requirements: RunnerProviderLaunchRequirements,
+): PreparedRunnerProviderLaunch {
+  const provider = structuredClone(prepared.provider);
+  if (requirements.provider === "acpx") {
+    provider.runId = requirements.identity.runId;
+  }
+  if (
+    requirements.runtimeContext !== null &&
+    typeof provider.runtimeContext === "object" &&
+    provider.runtimeContext !== null
+  ) {
+    provider.runtimeContext = {
+      ...(provider.runtimeContext as Record<string, unknown>),
+      mcp: structuredClone(requirements.runtimeContext.mcp),
+      aggregateDigest: requirements.runtimeContext.aggregateDigest,
+    };
+  }
+  const retargeted: PreparedRunnerProviderLaunch = {
+    configurationId: prepared.configurationId,
+    requirementsDigest: runnerLaunchRequirementsDigest(requirements),
+    provider,
+  };
+  validatePreparedRunnerLaunch(requirements, retargeted);
+  return retargeted;
+}
+
+/**
  * The directory that the environment resolved for the provider. Core records
  * it for session metadata and recovery; runnerd checks it on its filesystem.
  * Providers without a filesystem working directory return null.
@@ -241,6 +319,7 @@ export function createRunnerProviderLaunch(
   input: RunnerProviderLaunchEnvironment,
 ): Record<string, unknown> {
   const { identity, instructions: baseInstructions, runtimeContext, settings, provider } = requirements;
+  if (isExternalBotProvider(provider) || provider === "muse") return { kind: provider, model: null };
   if (provider === "cursor_cloud") {
     if (input.options.runnerFilesystemRoot || !requirements.model || requirements.readOnly) {
       throw new Error("cursor_cloud_local_controller_required: experimental Cursor Cloud supports standard tasks with a local controller");
@@ -263,6 +342,8 @@ export function createRunnerProviderLaunch(
       : null;
   const managedProfile = settings.managedProfile;
   const agentCoreProfile = settings.agentCoreProfile;
+  const awsAgentCoreRuntimeProfile = settings.awsAgentCoreRuntimeProfile;
+  const azureFoundryProfile = settings.azureFoundryProfile;
   if (provider === "claude_managed") {
     if (!managedProfile) {
       throw new Error(
@@ -276,14 +357,23 @@ export function createRunnerProviderLaunch(
     }
   }
   if (provider === "aws_agentcore") {
-    if (!agentCoreProfile) {
-      throw new Error(
-        "AWS AgentCore runner transport requires a qualified AgentCore profile",
-      );
+    if (!awsAgentCoreRuntimeProfile) {
+      if (!agentCoreProfile) {
+        throw new Error(
+          "AWS AgentCore runner transport requires a qualified AgentCore profile",
+        );
+      }
+      if (requestedModel !== agentCoreProfile.model) {
+        throw new Error(
+          "AWS AgentCore requested model does not match its qualified profile",
+        );
+      }
     }
-    if (requestedModel !== agentCoreProfile.model) {
+  }
+  if (provider === "azure_foundry") {
+    if (!azureFoundryProfile) {
       throw new Error(
-        "AWS AgentCore requested model does not match its qualified profile",
+        "Azure Foundry runner transport requires an Azure Foundry agent profile",
       );
     }
   }
@@ -341,6 +431,23 @@ export function createRunnerProviderLaunch(
                 instructions: baseInstructions,
                 runtimeContext,
               }
+            : provider === "aws_agentcore" && awsAgentCoreRuntimeProfile
+              ? {
+                  kind: "aws_agentcore",
+                  profileId: awsAgentCoreRuntimeProfile.profileId,
+                  connectionId: awsAgentCoreRuntimeProfile.connectionId,
+                  region: awsAgentCoreRuntimeProfile.region,
+                  runtimeArn: awsAgentCoreRuntimeProfile.runtimeArn,
+                  agentName: awsAgentCoreRuntimeProfile.agentName,
+                  ...(awsAgentCoreRuntimeProfile.qualifier ? { qualifier: awsAgentCoreRuntimeProfile.qualifier } : {}),
+                  protocol: awsAgentCoreRuntimeProfile.protocol,
+                  ...(awsAgentCoreRuntimeProfile.consoleUrl ? { consoleUrl: awsAgentCoreRuntimeProfile.consoleUrl } : {}),
+                  enablePaperclipMcp: awsAgentCoreRuntimeProfile.enablePaperclipMcp,
+                  maxEstimatedSessionCostUsd: awsAgentCoreRuntimeProfile.maxEstimatedSessionCostUsd,
+                  companyContextInstructions: awsAgentCoreRuntimeProfile.companyContextInstructions ?? "",
+                  instructions: baseInstructions,
+                  runtimeContext,
+                }
             : provider === "aws_agentcore"
               ? {
                   kind: "aws_agentcore",
@@ -370,6 +477,22 @@ export function createRunnerProviderLaunch(
                   instructions: baseInstructions,
                   runtimeContext,
                 }
+              : provider === "azure_foundry"
+                ? {
+                    kind: "azure_foundry",
+                    profileId: azureFoundryProfile!.profileId,
+                    connectionId: azureFoundryProfile!.connectionId,
+                    projectEndpoint: azureFoundryProfile!.projectEndpoint,
+                    agentName: azureFoundryProfile!.agentName,
+                    ...(azureFoundryProfile!.agentVersion ? { agentVersion: azureFoundryProfile!.agentVersion } : {}),
+                    protocol: azureFoundryProfile!.protocol,
+                    ...(azureFoundryProfile!.foundryPortalUrl ? { foundryPortalUrl: azureFoundryProfile!.foundryPortalUrl } : {}),
+                    enablePaperclipMcp: azureFoundryProfile!.enablePaperclipMcp,
+                    maxEstimatedSessionCostUsd: azureFoundryProfile!.maxEstimatedSessionCostUsd,
+                    companyContextInstructions: azureFoundryProfile!.companyContextInstructions ?? "",
+                    instructions: baseInstructions,
+                    runtimeContext,
+                  }
               : {
                   kind: provider,
                   provider,
@@ -401,15 +524,11 @@ export function createRunnerProviderLaunch(
                             ...trustedRuntimeReadOnlyRoots(
                               input.options.environment,
                             ),
-                            ...(runtimeContext
-                              ? [
-                                  resolve(codexHome, "skills"),
-                                  runtimeContext.instructions.bundle.rootPath,
-                                  ...runtimeContext.skills.map(
-                                    (skill) => skill.bundle.rootPath,
-                                  ),
-                                ]
-                              : []),
+                            ...codexRuntimeContextReadOnlyRoots(
+                              codexHome,
+                              runtimeContext,
+                              input.options.runnerFilesystemRoot,
+                            ),
                           ],
                         }),
                   cwd: input.cwd,
@@ -463,6 +582,35 @@ export function resolveRunnerdAcpxPermissionMode(
   configured: CapabilityRunnerdCodexTransportOptions["acpxPermissionMode"],
 ): NonNullable<CapabilityRunnerdCodexTransportOptions["acpxPermissionMode"]> {
   return configured ?? "approve-all";
+}
+
+export function codexRuntimeContextReadOnlyRoots(
+  codexHome: string,
+  runtimeContext: NativeRuntimeContextSnapshot | null,
+  runnerFilesystemRoot?: string,
+): string[] {
+  if (!runtimeContext) return [];
+  const sessionSkillsRoot = runnerFilesystemRoot
+    ? resolve(runnerFilesystemRoot, "context", "skills")
+    : null;
+  const sessionSkillsPrefix = sessionSkillsRoot ? `${sessionSkillsRoot}${sep}` : null;
+  const roots = new Set<string>([
+    resolve(codexHome, "skills"),
+    runtimeContext.instructions.bundle.rootPath,
+  ]);
+  for (const skill of runtimeContext.skills) {
+    const skillRoot = resolve(skill.bundle.rootPath);
+    if (
+      sessionSkillsRoot &&
+      sessionSkillsPrefix &&
+      (skillRoot === sessionSkillsRoot || skillRoot.startsWith(sessionSkillsPrefix))
+    ) {
+      roots.add(sessionSkillsRoot);
+    } else {
+      roots.add(skill.bundle.rootPath);
+    }
+  }
+  return [...roots];
 }
 
 export function trustedRuntimeReadOnlyRoots(

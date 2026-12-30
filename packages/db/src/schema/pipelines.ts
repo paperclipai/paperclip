@@ -3,6 +3,7 @@ import { boolean, check, index, integer, jsonb, pgTable, text, timestamp, unique
 import { agents } from "./agents.js";
 import { companies } from "./companies.js";
 import { projects } from "./projects.js";
+import { teams } from "./teams.js";
 
 export const pipelines = pgTable(
   "pipelines",
@@ -10,6 +11,8 @@ export const pipelines = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
     projectId: uuid("project_id").references(() => projects.id, { onDelete: "set null" }),
+    ownerTeamId: uuid("owner_team_id").references(() => teams.id, { onDelete: "set null" }),
+    visibility: text("visibility").notNull().default("open"),
     key: text("key").notNull(),
     name: text("name").notNull(),
     description: text("description"),
@@ -24,6 +27,10 @@ export const pipelines = pgTable(
     companyKeyUq: uniqueIndex("pipelines_company_key_uq").on(table.companyId, table.key),
     companyIdx: index("pipelines_company_idx").on(table.companyId),
     companyProjectIdx: index("pipelines_company_project_idx").on(table.companyId, table.projectId),
+    companyOwnerTeamIdx: index("pipelines_company_owner_team_idx")
+      .on(table.companyId, table.ownerTeamId)
+      .concurrently(),
+    visibilityCheck: check("pipelines_visibility_check", sql`${table.visibility} in ('open', 'private')`),
   }),
 );
 

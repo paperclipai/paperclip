@@ -33,6 +33,15 @@ describe("withRemoteRunnerTurnProof", () => {
       reason: "process_not_running", providerTurnIssued: false });
   });
 
+  it("records the proof when a continued session ran only run.attach and session setup", async () => {
+    const root = await journal(
+      [{ type: "run.attach", status: "failed" }, { type: "runner.suspend", status: "pending" }],
+      ["session.resumed", "run.attached"],
+    );
+    expect(readRemoteRunnerRecoveryError(withRemoteRunnerTurnProof(exited(), root))).toMatchObject({
+      reason: "process_not_running", providerTurnIssued: false });
+  });
+
   it.each([
     ["a turn command was issued", [{ type: "session.open", status: "completed" }, { type: "turn.start", status: "pending" }], ["session.started"]],
     ["a turn event was committed", [{ type: "session.open", status: "completed" }], ["session.started", "turn.started"]],
