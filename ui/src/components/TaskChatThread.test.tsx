@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import type { ComponentProps, ReactElement } from "react";
-import { act, forwardRef, useImperativeHandle, type ForwardedRef } from "react";
+import { act, forwardRef, Profiler, useImperativeHandle, useSyncExternalStore, type ForwardedRef } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -89,18 +89,33 @@ vi.mock("@/components/transcript/useLiveRunTranscripts", () => ({
     };
   },
 }));
-vi.mock("@/components/transcript/useNativeRunTranscripts", () => ({
-  useNativeRunTranscripts: (runs: { id: string; status: string }[]) => {
-    transcriptHookRuns.native.push(runs);
-    return {
-      transcriptByRun: new Map(nativeTranscriptState.transcriptByRun),
-      errorsByRun: new Map(nativeTranscriptState.errorsByRun),
-      hydratedRunIds: nativeTranscriptState.hydratedRunIds,
-      terminalHydratedRunIds: nativeTranscriptState.terminalHydratedRunIds ??
-        new Set(runs.filter((run) => run.status !== "running" && run.status !== "queued").map((run) => run.id)),
-    };
-  },
-}));
+// Stands in for a query cache: a notification re-renders the thread through
+// useSyncExternalStore, as TanStack Query does for the thread's own queries.
+const threadStore = vi.hoisted(() => {
+  let version = 0;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => version,
+    subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    notify: () => { version += 1; for (const listener of listeners) listener(); },
+  };
+});
+vi.mock("@/components/transcript/useNativeRunTranscripts", async () => {
+  const { useSyncExternalStore } = await import("react");
+  return {
+    useNativeRunTranscripts: (runs: { id: string; status: string }[]) => {
+      useSyncExternalStore(threadStore.subscribe, threadStore.get);
+      transcriptHookRuns.native.push(runs);
+      return {
+        transcriptByRun: new Map(nativeTranscriptState.transcriptByRun),
+        errorsByRun: new Map(nativeTranscriptState.errorsByRun),
+        hydratedRunIds: nativeTranscriptState.hydratedRunIds,
+        terminalHydratedRunIds: nativeTranscriptState.terminalHydratedRunIds ??
+          new Set(runs.filter((run) => run.status !== "running" && run.status !== "queued").map((run) => run.id)),
+      };
+    },
+  };
+});
 vi.mock("@/context/SidebarContext", () => ({
   useSidebar: () => ({ isMobile: sidebarState.isMobile }),
 }));
@@ -1906,6 +1921,47 @@ describe("TaskChatThread draft pass-through", () => {
     expect(
       container.querySelector('[data-assignee-trigger-avatar="user-1"]'),
     ).not.toBeNull();
+  });
+});
+
+describe("TaskChatThread nested updates", () => {
+  // PAPERCLIP-FRONTEND-3H / -1R: an update that the thread schedules for itself
+  // after every commit leaves work pending, so a busy live stream drove React
+  // past its nested update limit. New but equal props must not cause one.
+  it("commits once per parent render while a reported native run is still marked legacy", () => {
+    const saved = [{ runId: "native-run", runtimeMode: "native" as const, status: "running", agentId: "agent-1",
+      adapterType: "paperclip_runner", createdAt: "2026-08-25T18:00:00.000Z", startedAt: "2026-08-25T18:00:00.000Z" }];
+    const reported = { ...nativeRunningRun(), runtimeMode: "legacy" as const };
+    let commits = 0;
+    const renderParent = () => render(
+      <Profiler id="thread" onRender={() => { commits += 1; }}>
+        <TaskChatThread issueId="native-live" companyId="company" comments={[]} onAdd={async () => {}}
+          issueStatus="in_progress" linkedRuns={saved.filter(() => true)} liveRuns={[reported]} activeRun={reported} />
+      </Profiler>,
+    );
+    renderParent();
+    renderParent();
+    commits = 0;
+    for (let index = 0; index < 5; index += 1) renderParent();
+    expect(commits).toBe(5);
+  });
+
+  it("renders once per store notification when the parent copies unchanged pending inputs", () => {
+    const interactions = [genericPendingRequestConfirmationInteraction];
+    function Parent() {
+      useSyncExternalStore(threadStore.subscribe, threadStore.get);
+      return (
+        <TaskChatThread issueId="issue-1" companyId="company" comments={[]} onAdd={async () => {}}
+          issueStatus="in_progress" interactions={interactions.filter(() => true)} />
+      );
+    }
+    render(<Parent />);
+    act(() => threadStore.notify());
+    const before = transcriptHookRuns.native.length;
+    for (let index = 0; index < 5; index += 1) act(() => threadStore.notify());
+    // An extra render here is a nested update. During a live stream they chain
+    // across commits until React throws "Maximum update depth exceeded".
+    expect(transcriptHookRuns.native.length - before).toBe(5);
   });
 });
 

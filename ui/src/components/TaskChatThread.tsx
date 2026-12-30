@@ -3444,7 +3444,20 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const inputSelectionVersionRef = useRef(0);
   const knownPendingKeysRef = useRef<Set<string>>(new Set());
   const lastInputUserCommentRef = useRef(latestUserComment);
+  // The input lists are rebuilt whenever the thread renders with new but equal
+  // props. Reconcile the selection only when the inputs change: an update from
+  // this effect after every commit re-rendered the thread each time, and during
+  // a live stream those renders chained until React threw "Maximum update depth
+  // exceeded" (PAPERCLIP-FRONTEND-3H, PAPERCLIP-FRONTEND-1R).
+  const inputSelectionSignatureRef = useRef<string | null>(null);
   useEffect(() => {
+    const signature = JSON.stringify([
+      pendingComposerInputs.map((input) => input.key),
+      currentPendingInputs.map((input) => input.key),
+      latestUserComment?.id ?? null,
+    ]);
+    if (signature === inputSelectionSignatureRef.current) return;
+    inputSelectionSignatureRef.current = signature;
     const currentKeys = new Set(
       pendingComposerInputs.map((input) => input.key),
     );
