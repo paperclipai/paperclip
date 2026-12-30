@@ -2,9 +2,12 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DotRunnerConnection } from "./DotRunnerConnection";
+import { createConnectivityStore } from "../lib/connectivity";
+import { isVisibilityReconciledQuery } from "../lib/live-reconcile";
+import { createAppQueryClient } from "../lib/query-client";
 import { buildDotSetupPrompt } from "../lib/dot-setup-prompt";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -37,10 +40,14 @@ describe("DotRunnerConnection", () => {
     apiMock.delete.mockReset();
   });
 
-  async function renderConnection() {
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
+  function runtimeQueryClient() {
+    return createAppQueryClient(
+      { connectivity: createConnectivityStore({ browserOnline: true }) },
+      { defaultOptions: { queries: { staleTime: 30_000, gcTime: 5 * 60_000, refetchOnWindowFocus: true } } },
+    );
+  }
+
+  async function renderConnection(queryClient = runtimeQueryClient()) {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -97,16 +104,26 @@ describe("DotRunnerConnection", () => {
 
   it("rechecks on tab return and pauses after a failed read until refreshed", async () => {
     vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval"] });
+    const client = runtimeQueryClient();
     const binding = { status: "ready", connected: true };
+    let failRead!: () => void;
     apiMock.get.mockResolvedValueOnce({ binding: { ...binding, subscriptionVerified: true, subscriptionExpiresInMs: 10_000 } })
-      .mockRejectedValueOnce(new Error("Unavailable"))
+      .mockImplementationOnce(() => new Promise((_, reject) => {
+        failRead = () => reject(Object.assign(new Error("Access denied"), { status: 403 }));
+      }))
       .mockResolvedValue({ binding: { ...binding, subscriptionVerified: false, subscriptionExpired: true } });
-    const el = await renderConnection();
+    const el = await renderConnection(client);
     focusManager.setFocused(false);
     await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
     expect(apiMock.get).toHaveBeenCalledTimes(1);
     await act(async () => {
       focusManager.setFocused(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(apiMock.get).toHaveBeenCalledTimes(2);
+      const reconcile = client.invalidateQueries({ type: "active", predicate: isVisibilityReconciledQuery }, { cancelRefetch: false });
+      expect(apiMock.get).toHaveBeenCalledTimes(2);
+      failRead();
+      await reconcile;
       await new Promise(resolve => setTimeout(resolve, 10));
     });
     expect(el.textContent).toContain("Connection updates paused");
