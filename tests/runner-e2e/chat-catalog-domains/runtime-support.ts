@@ -3,6 +3,7 @@ import { deriveAgentUrlKey } from "../../../packages/shared/src/agent-url-key.js
 import { pollUntil } from "../api.js";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
 import { codexSubscriptionAgentConfig } from "../codex-subscription-fixture.js";
+import { collectQuestionCardLinks, pendingLeadQuestionCards, type QuestionCardInteraction } from "../chat-question-card-links.js";
 import { observeInternal, type Entity, type InternalObservation } from "./internal-support.js";
 
 export interface RuntimeAgent extends Entity {
@@ -19,6 +20,15 @@ export interface RuntimeObservation extends InternalObservation {
   instruction?: InstructionFile;
   instructionHistory?: { revisions: InstructionFile["revision"][] };
   instructionSideFile?: { content: string };
+  questionCardLinks?: string[];
+}
+export const answerLinks = (o: Pick<RuntimeObservation, "links" | "questionCardLinks">): string[] => [...o.links, ...(o.questionCardLinks ?? [])];
+export async function observeRuntimeWithCardLinks(ctx: ChatCatalogContext, state: Record<string, unknown>): Promise<RuntimeObservation> {
+  const o = await observeRuntime(ctx, state), source = ctx.issue();
+  if (!source) return o;
+  const interactions = await ctx.input.api.get<QuestionCardInteraction[]>(`/api/issues/${source.id}/interactions`);
+  const cards = pendingLeadQuestionCards({ companyId: o.companyId, sourceId: source.id, leadId: o.leadId, runs: o.runs, interactions });
+  return { ...o, questionCardLinks: await collectQuestionCardLinks(ctx.input.page, cards) };
 }
 export async function runtimeWorker(ctx: ChatCatalogContext, name = "Morgan", extra: Record<string, unknown> = {}) {
   const { api, execution, fixtures, workspacePath, nonce } = ctx.input;
@@ -70,6 +80,14 @@ export async function openRuntimeAgentProfile(ctx: ChatCatalogContext, agent: Ru
  */
 export async function settleAgentProfileRoute(page: Page, ref: string, options: { timeout?: number } = {}) {
   await settleRouteKey(page, "agents", ref, options);
+}
+export async function clickAgentMenuItem(page: Page, agent: Pick<RuntimeAgent, "name">, item: RegExp, options: { timeout?: number } = {}) {
+  const opener = page.getByRole("main").getByRole("button", { name: `Open actions for ${agent.name}`, exact: true });
+  const target = page.getByRole("button", { name: item });
+  await expect(async () => {
+    if (!(await target.isVisible())) await opener.click({ timeout: 2_000 });
+    await target.click({ timeout: 2_000 });
+  }).toPass({ timeout: options.timeout ?? 30_000 });
 }
 /** Wait until the URL's `/<segment>/<key>` part names the canonical key the app rewrites id routes to. */
 export async function settleRouteKey(page: Page, segment: string, ref: string, options: { timeout?: number } = {}) {

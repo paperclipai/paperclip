@@ -712,7 +712,7 @@ export const acceptResponsibilityBarProposalSchema = z
   .strict();
 export type AcceptResponsibilityBarProposal = z.infer<typeof acceptResponsibilityBarProposalSchema>;
 
-export const declineResponsibilityBarProposalSchema = z.object({}).strict();
+export const declineResponsibilityBarProposalSchema = z.object({}).strict().default({});
 export type DeclineResponsibilityBarProposal = z.infer<typeof declineResponsibilityBarProposalSchema>;
 
 /** Start (or reopen) the conversation about a responsibility's bar. Omit agentId for the default agent. */

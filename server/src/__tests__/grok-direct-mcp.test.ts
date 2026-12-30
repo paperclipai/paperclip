@@ -968,4 +968,28 @@ describe("direct paired agent MCP through the task routes", () => {
     expect(await db.select().from(issues).where(eq(issues.companyId, f.companyId))).toHaveLength(0);
     expect(await db.select().from(issues).where(eq(issues.companyId, dot.companyId))).toHaveLength(0);
   });
+
+  it("advertises the inline Dot finish only to Dot and preserves the Duet finish schema", async () => {
+    const dot = await fixture("openai_dot");
+    const duet = await fixture("claude_duet");
+    const grok = await fixture();
+    const app = makeApp();
+    const list = async (token: string) => {
+      const response = await rpc(app, token, "tools/list", {});
+      expect(response.status).toBe(200);
+      return response.body.result.tools as Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }>;
+    };
+    const dotFinish = (await list(dot.token)).find(tool => tool.name === "paperclip_dot_finish");
+    expect(dotFinish?.inputSchema.properties).toMatchObject({ report: expect.any(Object), reportRequestId: expect.any(Object) });
+    const duetTools = await list(duet.token);
+    const duetFinish = duetTools.find(tool => tool.name === "paperclip_duet_finish");
+    expect(duetFinish?.inputSchema.properties).toMatchObject({ result: expect.any(Object) });
+    expect(duetFinish?.inputSchema.properties).not.toHaveProperty("report");
+    expect(duetTools).not.toEqual(expect.arrayContaining([expect.objectContaining({ name: "paperclip_dot_finish" })]));
+    expect((await list(grok.token)).some(tool => tool.name === "paperclip_dot_finish")).toBe(false);
+    for (const token of [duet.token, grok.token]) {
+      const response = await send(app, token, "paperclip_dot_finish", { assignmentId: randomUUID(), requestId: randomUUID() });
+      expect(response.body.result).toMatchObject({ isError: true });
+    }
+  });
 });

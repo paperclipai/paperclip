@@ -22,6 +22,7 @@ import { storageFailureDiagnosticsFor } from "../storage/failure-diagnostics.js"
 import { redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
 import {
   readNativeAcpxStalledToolDiagnostic,
+  readNativeAcpxToolCallRetiredDiagnostic,
   readNativeModelRejectionDiagnostic,
   readNativeTurnFailureDiagnostic,
 } from "./native-runtime/native-provider-failure.js";
@@ -525,7 +526,8 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
   const provider = scalars(read(result, "terminalSessionFailure"), ["category", "title", "details"]);
   const nativeProviderFailure =
     readNativeModelRejectionDiagnostic(read(result, "nativeProviderFailure")) ??
-    readNativeAcpxStalledToolDiagnostic(read(result, "nativeProviderFailure"));
+    readNativeAcpxStalledToolDiagnostic(read(result, "nativeProviderFailure")) ??
+    readNativeAcpxToolCallRetiredDiagnostic(read(result, "nativeProviderFailure"));
   if (nativeProviderFailure) Object.assign(provider, nativeProviderFailure);
   const nativeTurnFailure = readNativeTurnFailureDiagnostic(read(result, "nativeTurnFailure"));
   if (nativeTurnFailure) Object.assign(provider, nativeTurnFailure);

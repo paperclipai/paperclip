@@ -203,7 +203,7 @@ export const acceptDashboardChangeSetSchema = z
   .strict();
 export type AcceptDashboardChangeSet = z.infer<typeof acceptDashboardChangeSetSchema>;
 
-export const declineDashboardChangeSetSchema = z.object({}).strict();
+export const declineDashboardChangeSetSchema = z.object({}).strict().default({});
 export type DeclineDashboardChangeSet = z.infer<typeof declineDashboardChangeSetSchema>;
 
 /** Start (or reopen) a person's dashboard conversation. Board: `ownerUserId` defaults to the acting user. */
@@ -217,7 +217,7 @@ export const startDashboardConversationSchema = z
 export type StartDashboardConversation = z.infer<typeof startDashboardConversationSchema>;
 
 /** Go back to a saved version. */
-export const restoreDashboardVersionSchema = z.object({}).strict();
+export const restoreDashboardVersionSchema = z.object({}).strict().default({});
 export type RestoreDashboardVersion = z.infer<typeof restoreDashboardVersionSchema>;
 
 export const responsibilityDashboardQuerySchema = z.object({
