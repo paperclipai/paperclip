@@ -201,6 +201,11 @@ export interface PreloadedTaskWorkspaceExecutionAccess {
     companyId: string;
     executionWorkspacePolicy: typeof projects.$inferSelect["executionWorkspacePolicy"];
   }>;
+  selectedSources?: ReadonlyArray<{
+    id: string;
+    companyId: string;
+    projectId: string;
+  }>;
   readDecisions?: {
     issueId: string;
     projectIds: readonly string[];
@@ -304,8 +309,26 @@ export async function assertTaskWorkspaceExecutionAccess(
         ? preliminarySelection.kind === "configured_source" ? preliminarySelection.projectWorkspaceId : workspace?.projectWorkspaceId ?? null
         : input.projectWorkspaceId ?? workspace?.projectWorkspaceId ?? task.projectWorkspaceId;
 
-    const [source] = isUuid(selectedSourceId) ? await measureRunPhase("workspace.access.source_read", async () => db.select({ id: projectWorkspaces.id, projectId: projectWorkspaces.projectId })
-      .from(projectWorkspaces).where(and(eq(projectWorkspaces.id, selectedSourceId), eq(projectWorkspaces.companyId, companyId)))) : [];
+    const preloadedSource = isUuid(selectedSourceId)
+      ? preloaded?.selectedSources?.find(
+          (entry) => entry.id === selectedSourceId && entry.companyId === companyId,
+        )
+      : undefined;
+    const [source] = isUuid(selectedSourceId)
+      ? preloadedSource
+        ? [{ id: preloadedSource.id, projectId: preloadedSource.projectId }]
+        : await measureRunPhase("workspace.access.source_read", async () =>
+            db
+              .select({ id: projectWorkspaces.id, projectId: projectWorkspaces.projectId })
+              .from(projectWorkspaces)
+              .where(
+                and(
+                  eq(projectWorkspaces.id, selectedSourceId),
+                  eq(projectWorkspaces.companyId, companyId),
+                ),
+              ),
+          )
+      : [];
 
     const projectIds = [...new Set([task.projectId, workspace?.projectId, source?.projectId].filter((id): id is string => Boolean(id)))];
     const preloadedProjectMap = new Map(

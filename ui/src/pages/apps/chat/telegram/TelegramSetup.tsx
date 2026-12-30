@@ -264,6 +264,7 @@ export function TelegramSetup() {
     viewedStep !== null && viewedStep <= navState.availableStep
       ? viewedStep
       : navState.defaultStep;
+  const stepKind = navState.stepKinds[step] ?? "agent";
 
   const setupAlreadyComplete =
     endpoint?.setup?.step === "complete" && endpoint.status === "active";
@@ -273,7 +274,7 @@ export function TelegramSetup() {
     queryFn: () => chatEndpointsApi.setupTestStatus(endpoint!.id),
     enabled: Boolean(
       endpoint?.id &&
-        step === 4 &&
+        stepKind === "try" &&
         identityReady &&
         !setupAlreadyComplete,
     ),
@@ -309,7 +310,8 @@ export function TelegramSetup() {
       markTelegramAvatarDone(endpoint.companyId, endpoint.id);
     }
     setAvatarDone(true);
-    setViewedStep(3);
+    const identityIndex = navState.stepKinds.indexOf("identity");
+    setViewedStep(identityIndex >= 0 ? identityIndex : 3);
   };
 
   const handleFinish = () => {
@@ -383,7 +385,7 @@ export function TelegramSetup() {
         }}
       />
 
-      {step === 0 && (
+      {stepKind === "agent" && (
         <div className="space-y-5">
           <div>
             <h1 className="text-xl font-bold">
@@ -430,7 +432,7 @@ export function TelegramSetup() {
         </div>
       )}
 
-      {step === 1 && endpoint && (
+      {stepKind === "connect" && endpoint && (
         <div className="space-y-5">
           <div>
             <h1 className="text-xl font-bold">
@@ -579,7 +581,12 @@ export function TelegramSetup() {
               }
               onClick={() => {
                 if (canContinueWithSavedCredentials) {
-                  setViewedStep(avatarDone ? 3 : 2);
+                  const nextKind =
+                    navState.avatarAutoSynced || avatarDone
+                      ? "identity"
+                      : "avatar";
+                  const nextIdx = navState.stepKinds.indexOf(nextKind);
+                  setViewedStep(nextIdx >= 0 ? nextIdx : 2);
                   return;
                 }
                 const trimmed = botToken.trim();
@@ -602,7 +609,7 @@ export function TelegramSetup() {
         </div>
       )}
 
-      {step === 2 && endpoint && (
+      {stepKind === "avatar" && endpoint && (
         <div className="space-y-5">
           <div>
             <h1 className="text-xl font-bold">Set your bot&apos;s avatar</h1>
@@ -634,7 +641,7 @@ export function TelegramSetup() {
         </div>
       )}
 
-      {step === 3 && endpoint && (
+      {stepKind === "identity" && endpoint && (
         <TelegramIdentityStep
           endpointId={endpoint.id}
           botUsername={endpoint.botUsername}
@@ -642,13 +649,14 @@ export function TelegramSetup() {
           allowSkipForReconnect={allowIdentitySkip}
           onLinkedChange={setIdentityReady}
           onConnected={() => {
-            setViewedStep(4);
+            const tryIndex = navState.stepKinds.indexOf("try");
+            setViewedStep(tryIndex >= 0 ? tryIndex : navState.availableStep);
           }}
           onSaveExit={() => navigate("/apps")}
         />
       )}
 
-      {step === 4 && endpoint && (
+      {stepKind === "try" && endpoint && (
         <div className="space-y-5">
           <div>
             <h1 className="text-xl font-bold">
@@ -706,12 +714,33 @@ export function TelegramSetup() {
               <strong>
                 {cleanBotUsername ? `@${cleanBotUsername}` : "the bot"}
               </strong>{" "}
-              to the chat, enable it in Allowed Chats &amp; Groups, and start
-              work with{" "}
-              <code className="font-mono">
-                /task@{cleanBotUsername ?? "bot_username"} &lt;request&gt;
-              </code>{" "}
-              or reply directly to a bot message.
+              to the chat, enable it in Allowed Chats &amp; Groups, and{" "}
+              {endpoint.setup?.canReadAllGroupMessages ? (
+                <>
+                  mention{" "}
+                  <code className="font-mono">
+                    @{cleanBotUsername ?? "bot_username"}
+                  </code>
+                  , use{" "}
+                  <code className="font-mono">
+                    /task@{cleanBotUsername ?? "bot_username"} &lt;request&gt;
+                  </code>
+                  , or reply directly to a bot message.
+                </>
+              ) : (
+                <>
+                  start work with{" "}
+                  <code className="font-mono">
+                    /task@{cleanBotUsername ?? "bot_username"} &lt;request&gt;
+                  </code>{" "}
+                  or reply directly to a bot message (or disable Group Privacy
+                  in @BotFather / make the bot a group admin to use{" "}
+                  <code className="font-mono">
+                    @{cleanBotUsername ?? "bot_username"}
+                  </code>{" "}
+                  mentions).
+                </>
+              )}
             </li>
           </ol>
 

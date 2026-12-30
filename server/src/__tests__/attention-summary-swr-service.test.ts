@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { beforeAll, expect, it } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { agents, agentWakeupRequests, approvals, heartbeatRunEvents, heartbeatRuns, type createDb } from "@paperclipai/db";
+import { agents, agentWakeupRequests, approvals, assets, heartbeatRunEvents, heartbeatRuns, type createDb } from "@paperclipai/db";
+import { logActivity } from "../services/activity-log.js";
 import { attentionNeutralRunUpdate } from "../services/attention-live-invalidation.js";
 import { attentionService, invalidateAttentionSummaryCache } from "../services/attention.js";
 import { createAttentionReadTiming } from "../services/attention-read-timing.js";
@@ -191,5 +192,69 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
     expect(settledTiming.header()).toContain('attention_cleared;desc="');
     expect(settledTiming.header()).toContain("heartbeat_runs.update(status):all=1");
     expect(settledTiming.header()).toContain("attention_sources;");
+  });
+
+  it("preserves warm summary cache across asset.created uploads while invalidating on attention-affecting activity.logged events", async () => {
+    const { companyId } = await h.seedCompany("AST");
+    const userId = "owner-asset-cache";
+
+    let currentNow = Date.parse("2026-09-01T14:00:00.000Z");
+    const svc = attentionService(db, { now: () => currentNow });
+
+    const coldTiming = createAttentionReadTiming();
+    await svc.summary(companyId, { userId, timing: coldTiming });
+    expect(coldTiming.header()).toContain("attention_sources;");
+
+    const [asset] = await db
+      .insert(assets)
+      .values({
+        companyId,
+        provider: "local_disk",
+        objectKey: `${companyId}/assets/general/${randomUUID()}-diagram.png`,
+        contentType: "image/png",
+        byteSize: 256,
+        sha256: "a".repeat(64),
+        originalFilename: "diagram.png",
+        createdByUserId: userId,
+      })
+      .returning({ id: assets.id });
+
+    await logActivity(db, {
+      companyId,
+      actorType: "user",
+      actorId: userId,
+      action: "asset.created",
+      entityType: "asset",
+      entityId: asset!.id,
+      details: {
+        originalFilename: "diagram.png",
+        contentType: "image/png",
+        byteSize: 256,
+      },
+    });
+
+    currentNow += 250;
+    const warmAfterAssetTiming = createAttentionReadTiming();
+    await svc.summary(companyId, { userId, timing: warmAfterAssetTiming });
+    expect(warmAfterAssetTiming.header()).not.toContain("attention_sources;");
+
+    await logActivity(db, {
+      companyId,
+      actorType: "user",
+      actorId: userId,
+      action: "attention.transferred",
+      entityType: "issue",
+      entityId: randomUUID(),
+      details: {
+        sourceId: randomUUID(),
+        transferredToUserId: "other-user",
+      },
+    });
+
+    currentNow += 250;
+    const controlInvalidationTiming = createAttentionReadTiming();
+    await svc.summary(companyId, { userId, timing: controlInvalidationTiming });
+    expect(controlInvalidationTiming.header()).toContain("attention_sources;");
+    expect(controlInvalidationTiming.header()).toContain("event.activity.logged(attention.transferred)=1");
   });
 });

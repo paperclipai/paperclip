@@ -690,4 +690,169 @@ describe.skipIf(!supported)("Round 16 and Round 2 queue, budget reservation, and
       expect(cancelledRun?.errorCode).toBe("issue_terminal_status");
     }
   });
+
+  it("fast-paths recordRunAttempt and markRunAttemptPreLeaseFailed in 1 lock-free read without blocking behind companies FOR SHARE when no active attempted_runs policy exists", async () => {
+    const { db, readCombinedMeter, seedFixture } = harness;
+    const fixture = await seedFixture({ runStatus: "queued" });
+    const budgets = budgetService(db);
+
+    let releaseCompanyShareLock!: () => void;
+    const companyShareLockHeld = new Promise<void>((resolve) => {
+      releaseCompanyShareLock = resolve;
+    });
+    let markLockAcquired!: () => void;
+    const lockAcquired = new Promise<void>((resolve) => {
+      markLockAcquired = resolve;
+    });
+
+    const lockHolder = db.transaction(async (tx) => {
+      await tx
+        .select({ id: companies.id })
+        .from(companies)
+        .where(eq(companies.id, fixture.companyId))
+        .for("share");
+      markLockAcquired();
+      await companyShareLockHeld;
+    });
+
+    const pendingOps: Promise<unknown>[] = [];
+    const raceBounded = async <T>(label: string, op: Promise<T>): Promise<T> => {
+      pendingOps.push(op);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          op,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`${label} blocked behind companies FOR SHARE`)), 5_000);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    await lockAcquired;
+    try {
+      const attemptBefore = readCombinedMeter();
+      const attemptResult = await raceBounded(
+        "recordRunAttempt",
+        budgets.recordRunAttempt(fixture.companyId, {
+          agentId: fixture.agentId,
+          heartbeatRunId: fixture.runId,
+          triggerKind: "manual",
+        }),
+      );
+      const attemptAfter = readCombinedMeter();
+      expect(attemptResult).toEqual({ allowed: true, block: null });
+      expect(attemptAfter.statements - attemptBefore.statements).toBe(1);
+      expect(attemptAfter.waits - attemptBefore.waits).toBe(1);
+      expect(attemptAfter.transactions - attemptBefore.transactions).toBe(0);
+
+      const preLeaseBefore = readCombinedMeter();
+      await raceBounded(
+        "markRunAttemptPreLeaseFailed",
+        budgets.markRunAttemptPreLeaseFailed(fixture.companyId, {
+          agentId: fixture.agentId,
+          heartbeatRunId: fixture.runId,
+          triggerKind: "manual",
+        }),
+      );
+      const preLeaseAfter = readCombinedMeter();
+      expect(preLeaseAfter.statements - preLeaseBefore.statements).toBe(1);
+      expect(preLeaseAfter.waits - preLeaseBefore.waits).toBe(1);
+      expect(preLeaseAfter.transactions - preLeaseBefore.transactions).toBe(0);
+    } finally {
+      releaseCompanyShareLock();
+      await Promise.allSettled([lockHolder, ...pendingOps]);
+    }
+
+    await expect(
+      budgets.recordRunAttempt(randomUUID(), {
+        agentId: fixture.agentId,
+        triggerKind: "manual",
+      }),
+    ).rejects.toThrow("Company not found");
+    await expect(
+      budgets.markRunAttemptPreLeaseFailed(randomUUID(), {
+        agentId: fixture.agentId,
+        triggerKind: "manual",
+      }),
+    ).rejects.toThrow("Company not found");
+  });
+
+  it("keeps reserveRunBudget and dispatchResolvedInteractionIfCurrent on the 1-wait CTE fast path when only an unrelated agent has an active budget policy", async () => {
+    const { db, readCombinedMeter, seedFixture } = harness;
+    const fixture = await seedFixture({ runStatus: "running" });
+    await db
+      .update(issues)
+      .set({ executionRunId: fixture.runId })
+      .where(eq(issues.id, fixture.issueId));
+
+    const unrelatedAgentId = randomUUID();
+    const now = new Date();
+    await db.insert(agents).values({
+      id: unrelatedAgentId,
+      companyId: fixture.companyId,
+      name: "Unrelated Canary Agent",
+      role: "engineer",
+      status: "idle",
+      adapterType: "paperclip_runner",
+      adapterConfig: {},
+      runtimeConfig: {},
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const budgets = budgetService(db);
+    await budgets.upsertPolicy(
+      fixture.companyId,
+      {
+        scopeType: "agent",
+        scopeId: unrelatedAgentId,
+        metric: "billed_cents",
+        windowKind: "calendar_month_utc",
+        amount: 1000,
+        warnPercent: 80,
+        hardStopEnabled: true,
+      },
+      fixture.userId,
+    );
+
+    const resBefore = readCombinedMeter();
+    const reservation = await reserveRunBudget(
+      db,
+      fixture.companyId,
+      fixture.runId,
+      null,
+      { issueId: fixture.issueId },
+      undefined,
+      fixture.agentId,
+    );
+    const resAfter = readCombinedMeter();
+    expect(reservation.state).toBe("held");
+    expect(reservation.reused).toBe(false);
+    expect(resAfter.statements - resBefore.statements).toBe(1);
+    expect(resAfter.waits - resBefore.waits).toBe(1);
+    expect(resAfter.transactions - resBefore.transactions).toBe(0);
+
+    const adapter = createPostgresRunDispatchAdapter(db);
+    const gateBefore = readCombinedMeter();
+    const outcome = await adapter.dispatchResolvedInteractionIfCurrent({
+      companyId: fixture.companyId,
+      runId: fixture.runId,
+      expectedStatus: "running",
+      reservationId: reservation.id,
+      enforceContinuationOwnership: false,
+      now: new Date(),
+      dispatch: async () => "fast-dispatched",
+    });
+    const gateAfter = readCombinedMeter();
+    expect(outcome.dispatched).toBe(true);
+    if (outcome.dispatched) {
+      expect(await outcome.resultPromise).toBe("fast-dispatched");
+    }
+    expect(gateAfter.statements - gateBefore.statements).toBe(1);
+    expect(gateAfter.waits - gateBefore.waits).toBe(1);
+    expect(gateAfter.transactions - gateBefore.transactions).toBe(0);
+  });
 });

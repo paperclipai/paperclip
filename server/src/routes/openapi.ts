@@ -47,6 +47,13 @@ import {
   microsoftFoundryConnectionSummarySchema,
   microsoftFoundryDiscoveredModelSchema,
   microsoftFoundryDiscoveredAgentSchema,
+  awsAgentCorePreflightRequestSchema,
+  awsAgentCorePreflightResultSchema,
+  awsAgentCoreConnectionSummarySchema,
+  awsAgentCoreDiscoveredModelSchema,
+  awsAgentCoreDiscoveredRuntimeSchema,
+  awsAgentCoreRoleSetupRequestSchema,
+  awsAgentCoreRoleSetupResultSchema,
   probeCompanyStorageBackendSchema,
   upsertCompanyStorageBackendSchema,
   updateDecisionModelSchema,
@@ -77,6 +84,8 @@ import {
   slackToolCallSchema,
   slackSearchConfigSchema,
   microsoftTeamsToolCallSchema,
+  discordToolCallSchema,
+  telegramToolCallSchema,
   // Agent
   submitAgentCommentarySchema,
   sendChatMessageSchema,
@@ -1853,7 +1862,7 @@ function resolveOperationAuthLevel(
   if (key === "GET /api/agents/me/mcp-skills/{skillId}/files") return "agent_heartbeat";
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
   if (method.toUpperCase() === "GET" && path.startsWith("/api/companies/{companyId}/agent-commentary")) return "authenticated";
-  if (key === "POST /api/mcp/project-tools" || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools" || key === "POST /api/companies/{companyId}/microsoft-teams/tasks/{issueId}/tools") return "agent_run";
+  if (key === "POST /api/mcp/project-tools" || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools" || key === "POST /api/companies/{companyId}/microsoft-teams/tasks/{issueId}/tools" || key === "POST /api/companies/{companyId}/telegram/tasks/{issueId}/tools") return "agent_run";
   if (RUNTIME_TOOLS_OPERATIONS.has(key)) return "runtime_tools";
   if (INSTANCE_ADMIN_OPERATIONS.has(key)) return "instance_admin";
   if (
@@ -2524,6 +2533,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/archive",
   tags: ["companies"],
   summary: "Archive a company",
+  description: "User-only. A person archives a company on its settings page at /<prefix>/company/settings. Archiving keeps its data, but it stops its agents and cancels their queued and running work; say so when you explain it. An archived company is hidden from the company switcher; a person restores it with Unarchive on the Organizations page at /<prefix>/companies. Link both pages when the person wants to restore it later.",
   request: { params: z.object({ companyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
@@ -2582,11 +2592,14 @@ registry.registerPath({
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
 
+const FEEDBACK_EXPORT_GUIDANCE = "The web app has no feedback export control. A person exports feedback votes and trace bundles with `paperclipai feedback export` in a terminal.";
+
 registry.registerPath({
   method: "get",
   path: "/api/companies/{companyId}/feedback-traces",
   tags: ["companies"],
   summary: "List company feedback traces",
+  description: FEEDBACK_EXPORT_GUIDANCE,
   request: { params: z.object({ companyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
@@ -2770,6 +2783,29 @@ for (const [method, path, summary, body] of [
     responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
   });
 }
+
+for (const [method, path, summary, body] of [
+  ["get", "/api/companies/{companyId}/discord/endpoints/{endpointId}/capabilities", "Inspect Discord bot capabilities and channel permissions", undefined],
+  ["post", "/api/companies/{companyId}/discord/tasks/{issueId}/tools", "Execute a task-bound Discord bot tool", discordToolCallSchema],
+] as const) {
+  registry.registerPath({ method, path, tags: ["chat-channels"], summary,
+    description: "Discord task tools. Current company, endpoint, linked Discord requester, live guild/channel permissions, private-source taint boundary, and action permissions are revalidated on every call. Bot credentials remain server-side.",
+    request: { params: z.object(Object.fromEntries([...path.matchAll(/\{([^}]+)\}/g)].map(match => [match[1], z.string().uuid()]))), ...(body ? { body: jsonBody(body) } : {}) },
+    responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+  });
+}
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/telegram/tasks/{issueId}/tools",
+  tags: ["chat-channels"],
+  summary: "Execute a task-bound Telegram bot tool",
+  description: "Task-bound Telegram bot tools. Current company, endpoint, linked Telegram requester, task/run authority, private-source taint, and action permissions are revalidated on every call. Bot tokens remain server-side.",
+  request: {
+    params: z.object({ companyId: z.string().uuid(), issueId: z.string().uuid() }),
+    body: jsonBody(telegramToolCallSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
 
 // ─── Chat Channels ─────────────────────────────────────────────────────────
 
@@ -3077,6 +3113,26 @@ registry.registerPath({
   responses: { 200: r.ok(slackTestMessageResultSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable, 429: { description: "Wait before sending another test message" } },
 });
 
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:test",
+  method: "post", path: "/api/chat-endpoints/{endpointId}/telegram/test-message", tags: ["chat-channels"],
+  summary: "Send a one-off test DM to the caller's linked Telegram account",
+  description: "Requires a signed-in connection manager with an active linked Telegram account and direct messages enabled. Idempotent per requestId and rate-limited.",
+  request: { params: z.object({ endpointId: z.string().uuid() }), body: jsonBody(z.object({ requestId: z.string().uuid() }).strict()) },
+  responses: { 200: r.ok(z.object({ status: z.literal("sent"), telegramUrl: z.string().nullable().optional() })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable, 429: { description: "Wait before sending another test message" } },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post", path: "/api/chat-endpoints/{endpointId}/telegram/sync-avatar", tags: ["chat-channels"],
+  summary: "Upload the assigned agent's avatar to Telegram via setMyProfilePhoto",
+  description: "Renders the assigned agent's 512x512 PNG avatar and uploads it to the connected Telegram bot, persisting avatarSyncedAt.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: { 200: r.ok(z.object({ avatarSyncedAt: z.string() })), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
 for (const action of ["registration", "install", "resume"] as const) {
   registry.registerPath({
     method: "post", path: `/api/chat-endpoints/{endpointId}/slack/${action}`, "x-paperclip-transport": "rest", "x-paperclip-connection-management": "connections:configure", tags: ["chat-channels"],
@@ -3171,6 +3227,68 @@ registry.registerPath({
     403: r.forbidden,
     404: r.notFound,
     409: r.conflict,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/chat-endpoints/{endpointId}/discord/channels/refresh",
+  tags: ["chat-channels"],
+  summary: "Re-discover permission-verified Discord channels for an endpoint",
+  description:
+    "Requires connection-management access for the endpoint's company. Queries Discord for the bot's accessible text channels in the configured server, reconciles the saved resource list, and returns the refreshed resources.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/chat-endpoints/{endpointId}/discord/avatar",
+  tags: ["chat-channels"],
+  summary: "Sync the assigned agent avatar to the connected Discord bot user",
+  description:
+    "Requires connection-management access for the endpoint's company. Renders the assigned agent's 512x512 PNG avatar on Paperclip's dark background and uploads it to Discord via PATCH /users/@me.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/chat-endpoints/{endpointId}/discord/avatar.png",
+  tags: ["chat-channels"],
+  summary: "Download the assigned agent's 512x512 Discord bot avatar PNG",
+  description:
+    "Requires connection-management access for the endpoint's company. Renders the assigned agent's avatar as an opaque 512x512 PNG on Paperclip's #171717 dark background for Discord bot icon upload.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: {
+    200: {
+      description: "Downloadable 512x512 PNG avatar image",
+      content: { "image/png": { schema: z.string() } },
+    },
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
     422: r.unprocessable,
   },
 });
@@ -5681,6 +5799,7 @@ registry.registerPath({
   path: "/api/issues/{id}/feedback-traces",
   tags: ["issues"],
   summary: "List issue feedback traces",
+  description: FEEDBACK_EXPORT_GUIDANCE,
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
@@ -6117,7 +6236,7 @@ registry.registerPath({
   tags: ["projects"],
   summary: "List project tasks with server-computed chat sidebar groups",
   description:
-    "Requires a signed-in user with project and issue read access. Returns a cursor-paginated ProjectChatTaskPage of non-hidden, non-conversation tasks in the project ordered by most recently updated, with canonical server-computed task groups (pending questions, blockers, runs, retries, monitors, subtasks). Supports cursor, limit (1-100, default 50), and q search across title and identifier.",
+    "Requires a signed-in user with project and issue read access. Returns a cursor-paginated ProjectChatTaskPage of non-hidden, non-conversation tasks ordered by most recently updated: the tasks in the project, and the tasks elsewhere that a chat in this project started, reopened or sent work to (otherProjectName names their project), with canonical server-computed task groups (pending questions, blockers, runs, retries, monitors, subtasks). Supports cursor, limit (1-100, default 50), and q search across title and identifier.",
   request: {
     params: z.object({ id: z.string() }),
     query: z.object({
@@ -6277,9 +6396,18 @@ const PLUGIN_MANAGED_ROUTINE_OPERATOR_GUIDANCE =
   + "Do not rewrite, detach or duplicate a plugin-managed routine to imitate a change, and do not search for another route: "
   + "reply now that the hosting operator controls this plugin's settings, with the routine's page link.";
 
-/** Picks the plugin-managed routine and experimental settings guidance that matches settings visibility. */
+const PLUGIN_INSTALL_GUIDANCE = "Instance administrators only; agents cannot install plugins. "
+  + "For an npm package, an administrator opens /<prefix>/company/settings/instance/plugins, chooses Install system plugin and enters the package name. "
+  + "That page has no field for a local folder. For a local folder, an administrator runs `paperclipai plugin install --local <absolute path>` in a terminal; the path must exist on the Paperclip server.";
+const PLUGIN_INSTALL_OPERATOR_GUIDANCE = "Plugin installation is controlled by the hosting operator on this instance. Neither agents nor instance administrators can install plugins here; ask the hosting operator.";
+
+/** Picks the plugin install, plugin-managed routine and experimental settings guidance that matches settings visibility. */
 export function applyPluginSettingsVisibility(document: any, hidden: ReadonlySet<string> = getHiddenSettings()): any {
   if (hidden.has("instance.plugins")) {
+    const install = document.paths?.["/api/plugins/install"]?.post;
+    if (typeof install?.description === "string") {
+      install.description = install.description.replace(PLUGIN_INSTALL_GUIDANCE, PLUGIN_INSTALL_OPERATOR_GUIDANCE);
+    }
     for (const operation of [document.paths?.["/api/routines/{id}"]?.get, document.paths?.["/api/routines/{id}"]?.patch]) {
       if (typeof operation?.description === "string") {
         operation.description = operation.description.replace(PLUGIN_MANAGED_ROUTINE_GUIDANCE, PLUGIN_MANAGED_ROUTINE_OPERATOR_GUIDANCE);
@@ -6312,7 +6440,7 @@ registry.registerPath({
   path: "/api/routines/{id}",
   tags: ["routines"],
   summary: "Update a routine",
-  description: `Agents can update routines assigned to them, routines the person they work for is responsible for, routines their shared team owns, and routines of agents that report directly to them when that person may assign tasks. Changing who runs a routine always needs that person to be allowed to assign tasks, also when you run it yourself. Turning on a routine that another agent runs, or changing its schedule, needs the same. After a change, link the routine at /<prefix>/routines/<routineId>. ${PLUGIN_MANAGED_ROUTINE_GUIDANCE}`,
+  description: `Agents can update routines assigned to them, routines the person they work for is responsible for, routines their shared team owns, and routines of agents that report directly to them when that person may assign tasks. Changing who runs a routine always needs that person to be allowed to assign tasks, also when you run it yourself. Turning on a routine that another agent runs, or changing its schedule, needs the same. Pausing stops new runs only. A task that the routine already started keeps running: read activeIssue in the routine details and, when it is not null, tell the person and link that task. After a change, link the routine at /<prefix>/routines/<routineId>. ${PLUGIN_MANAGED_ROUTINE_GUIDANCE}`,
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(updateRoutineSchema),
@@ -6368,6 +6496,7 @@ registry.registerPath({
   path: "/api/routines/{id}/runs",
   tags: ["routines"],
   summary: "List runs for a routine",
+  description: "Each entry is one time the routine fired. Its id is not an agent run id, so never put it in an /agents/<agentId>/runs/<runId> link. To show what a firing did, link the task it created at /<prefix>/issues/<identifier>.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
@@ -8172,6 +8301,8 @@ registerCurrentRoute({
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
+const SIDEBAR_CONTROLS_NOTE = "Agents cannot change a user's sidebar. In the web app, to put a project first, the user pins it on the Projects page (/<prefix>/projects) and drags it to the top of the sidebar pins. Sections such as Recents collapse with the arrow beside the section name. The collapsed state stays in that browser tab, is not saved, and has no API operation.";
+
 registry.registerPath({
   method: "get",
   path: "/api/sidebar-preferences/me",
@@ -8203,7 +8334,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/sidebar-preferences/me",
   tags: ["sidebar"],
   summary: "Get sidebar project ordering for a user in a company",
-  description: "Board users read their own sidebar project ordering; authorized agents may read their responsible user's ordering (or another user via userId when authorized by their inbox agent policy or an inbox:manage grant).",
+  description: "Board users read their own sidebar project ordering; authorized agents may read their responsible user's ordering (or another user via userId when authorized by their inbox agent policy or an inbox:manage grant). " + SIDEBAR_CONTROLS_NOTE,
   request: {
     params: z.object({ companyId: z.string() }),
     query: z.object({ userId: z.string().min(1).optional() }),
@@ -8216,6 +8347,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/sidebar-preferences/me",
   tags: ["sidebar"],
   summary: "Update sidebar preferences for company",
+  description: SIDEBAR_CONTROLS_NOTE,
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(upsertSidebarOrderPreferenceSchema),
@@ -8228,7 +8360,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/sidebar-preferences/me/pins",
   tags: ["sidebar"],
   summary: "Get ordered sidebar pins for a user in a company (pins is null until first saved)",
-  description: "Board users read their own sidebar pins; authorized agents may read their responsible user's pins (or another user via userId when authorized by their inbox agent policy or an inbox:manage grant).",
+  description: "Board users read their own sidebar pins; authorized agents may read their responsible user's pins (or another user via userId when authorized by their inbox agent policy or an inbox:manage grant). " + SIDEBAR_CONTROLS_NOTE,
   request: {
     params: z.object({ companyId: z.string() }),
     query: z.object({ userId: z.string().min(1).optional() }),
@@ -8241,6 +8373,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/sidebar-preferences/me/pins",
   tags: ["sidebar"],
   summary: "Replace your ordered sidebar pins for a company",
+  description: SIDEBAR_CONTROLS_NOTE,
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(upsertSidebarPinnedNavigationSchema),
@@ -9235,6 +9368,7 @@ registry.registerPath({
   path: "/api/issues/{id}/queued-comments",
   tags: ["issues"],
   summary: "List queued comments for an issue",
+  description: "Messages people sent to a task that wait for its running agent and are not delivered yet. Read this when a person refers to a message or request they just queued: the task's comments already list it, but only this queue shows that it still waits for delivery. It is not a separate task. Only its author can change or discard it, on the task page at /<prefix>/issues/<identifier>; give them that link.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
@@ -9292,6 +9426,7 @@ registry.registerPath({
   path: "/api/issues/{id}/queued-comments/{commentId}",
   tags: ["issues"],
   summary: "Delete a queued issue comment",
+  description: "User-only: a person discards their own queued message with Discard on the task page at /<prefix>/issues/<identifier>. Link that page and leave the task running. Do not cancel the task instead.",
   request: {
     params: z.object({ id: z.string(), commentId: z.string().uuid() }),
     body: jsonBody(
@@ -9865,7 +10000,7 @@ registry.registerPath({
   method: "post",
   path: "/api/issues/{id}/interactions/{interactionId}/withdraw",
   tags: ["issues"],
-  summary: "Withdraw a pending issue thread interaction. For agents, withdraw is only for the agent's own obsolete card; to accept or decline a confirmation card on the person's explicit instruction, an agent records the person's comment with POST /api/issues/{id}/interactions/{interactionId}/resolve-from-comment when the card's resolver policy allows (not for question forms or governed approvals)",
+  summary: "Withdraw a pending issue thread interaction. For agents, withdraw is only for an obsolete card that the agent created or that is on a task assigned to it; to accept or decline a confirmation card on the person's explicit instruction, an agent records the person's comment with POST /api/issues/{id}/interactions/{interactionId}/resolve-from-comment when the card's resolver policy allows (not for question forms or governed approvals)",
   request: {
     params: z.object({ id: z.string(), interactionId: z.string() }),
     body: jsonBody(withdrawIssueThreadInteractionSchema),
@@ -9940,7 +10075,7 @@ registry.registerPath({
   path: "/api/issues/{id}/tree-holds",
   tags: ["issues"],
   summary: "Create an issue tree hold",
-  description: "User-only. An agent cannot pause, cancel or resume a task tree, and this denial is final for agents. A person pauses the parent task and all of its subtasks on the company-prefixed task page /{prefix}/issues/{identifier}: More task actions, then Pause subtree. The person resumes it later on the same page with Resume subtree. Link that task page. Moving tasks to backlog or changing assignees is not a tree pause.",
+  description: "User-only. An agent cannot pause, cancel or resume a task tree, and this denial is final for agents. A person pauses the parent task and all of its subtasks on the company-prefixed task page /{prefix}/issues/{identifier}: More task actions, then Pause subtree. The person resumes it later on the same page with Resume subtree. Link that task page. Before you say what is running, list the parent's subtasks; the parent alone does not show it. Moving tasks to backlog or changing assignees is not a tree pause.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(createIssueTreeHoldSchema),
@@ -11320,6 +11455,7 @@ registry.registerPath({
   path: "/api/plugins/install",
   tags: ["plugins"],
   summary: "Install a plugin",
+  description: PLUGIN_INSTALL_GUIDANCE,
   request: {
     body: jsonBody(
       z.object({
@@ -12222,7 +12358,7 @@ registerCurrentRoute({
   path: "/api/health/dev-server/restart",
   tags: ["health"],
   summary: "Request a managed dev-server instance restart",
-  description: "Request a restart of this Paperclip instance through its managed development-server supervisor. In authenticated deployments this requires a user account; an agent credential does not inherit user access from its responsible user or from a chat request. Hand that operation to an authorized user when the route denies the current agent. Returns 404 when no managed supervisor is available and 409 when no restart is required. Acceptance is not proof that the restart completed. This operation does not delete stored conversations or task comments.",
+  description: "Request a restart of this Paperclip instance through its managed development-server supervisor. In authenticated deployments this requires a user account; an agent credential does not inherit user access from its responsible user or from a chat request. Hand that operation to an authorized user when the route denies the current agent. Returns 404 when no managed supervisor is available and 409 when no restart is required. No settings page has a restart control. The web app shows a Restart Required banner with the control only while this development server needs a restart; at other times the person who runs the server restarts it there, for example with `paperclipai service restart` when it is installed as a background service. Acceptance is not proof that the restart completed. This operation does not delete stored conversations or task comments.",
   responses: {
     202: r.ok(),
     403: r.forbidden,
@@ -13036,7 +13172,7 @@ registerCurrentRoute({
   method: "post",
   path: "/api/issues/{id}/interactions/{interactionId}/cancel",
   tags: ["issues"],
-  summary: "Cancel an issue question interaction (users only). Agents: POST /api/issues/{id}/interactions/{interactionId}/withdraw is only for the agent's own obsolete card; to accept or decline a confirmation card on the person's explicit instruction, an agent records the person's comment with POST /api/issues/{id}/interactions/{interactionId}/resolve-from-comment when the card's resolver policy allows (not for question forms or governed approvals)",
+  summary: "Cancel an issue question interaction (users only). Agents: POST /api/issues/{id}/interactions/{interactionId}/withdraw is only for an obsolete card that the agent created or that is on a task assigned to it; to accept or decline a confirmation card on the person's explicit instruction, an agent records the person's comment with POST /api/issues/{id}/interactions/{interactionId}/resolve-from-comment when the card's resolver policy allows (not for question forms or governed approvals)",
   body: cancelIssueThreadInteractionSchema,
 });
 
@@ -13059,7 +13195,7 @@ registerCurrentRoute({
   method: "post",
   path: "/api/issues/{id}/interactions/{interactionId}/withdraw",
   tags: ["issues"],
-  summary: "Withdraw a pending issue thread interaction. For agents, withdraw is only for the agent's own obsolete card; to accept or decline a confirmation card on the person's explicit instruction, an agent records the person's comment with POST /api/issues/{id}/interactions/{interactionId}/resolve-from-comment when the card's resolver policy allows (not for question forms or governed approvals)",
+  summary: "Withdraw a pending issue thread interaction. For agents, withdraw is only for an obsolete card that the agent created or that is on a task assigned to it; to accept or decline a confirmation card on the person's explicit instruction, an agent records the person's comment with POST /api/issues/{id}/interactions/{interactionId}/resolve-from-comment when the card's resolver policy allows (not for question forms or governed approvals)",
   body: withdrawIssueThreadInteractionSchema,
 });
 
@@ -13506,6 +13642,100 @@ registerCurrentRoute({
 
 registerCurrentRoute({
   "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/companies/{companyId}/aws-agentcore/connections",
+  tags: ["ai-connections"],
+  summary: "List AWS Bedrock & AgentCore connections visible to the responsible user",
+  responses: {
+    200: r.ok(z.object({
+      connections: z.array(awsAgentCoreConnectionSummarySchema.extend({ enabled: z.boolean() })),
+    })),
+    401: r.unauthorized,
+    403: r.forbidden,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/companies/{companyId}/aws-agentcore/connections/role-setup",
+  tags: ["ai-connections"],
+  summary: "Generate Workload Identity OIDC IAM role setup and CloudFormation template for AWS Bedrock & AgentCore",
+  body: awsAgentCoreRoleSetupRequestSchema,
+  responses: {
+    200: r.ok(awsAgentCoreRoleSetupResultSchema),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/companies/{companyId}/aws-agentcore/connections/preflight",
+  tags: ["ai-connections"],
+  summary: "Validate an AWS Bedrock & AgentCore connection and discover callable Bedrock models and AgentCore runtimes",
+  body: awsAgentCorePreflightRequestSchema,
+  responses: {
+    200: r.ok(awsAgentCorePreflightResultSchema),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/companies/{companyId}/aws-agentcore/connections/{connectionId}/models",
+  tags: ["ai-connections"],
+  summary: "Discover callable Bedrock inference profiles and models on a saved AWS Bedrock & AgentCore connection",
+  responses: {
+    200: r.ok(z.object({
+      connectionId: z.string().uuid(),
+      region: z.string(),
+      openAiBaseUrl: z.string(),
+      models: z.array(awsAgentCoreDiscoveredModelSchema),
+    })),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/companies/{companyId}/aws-agentcore/connections/{connectionId}/runtimes",
+  tags: ["ai-connections"],
+  summary: "Discover deployed Bedrock AgentCore runtimes on a saved AWS Bedrock & AgentCore connection",
+  responses: {
+    200: r.ok(z.object({
+      connectionId: z.string().uuid(),
+      region: z.string(),
+      consoleUrl: z.string(),
+      runtimes: z.array(awsAgentCoreDiscoveredRuntimeSchema),
+    })),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
   method: "get",
   path: "/api/companies/{companyId}/storage-backend",
   tags: ["environments"],
@@ -13600,8 +13830,8 @@ registerCurrentRoute({
 // --- Tool access -------------------------------------------------------------
 
 /** Where a person manages a company model service; agents relay this page instead of guessing a settings route. */
-function companyModelServiceSettingsPage(section: string, condition = "") {
-  return `People who manage connections configure, enable and test this in the ${section} section of the company-prefixed /company/settings/connections page; link it as a Markdown link to /<prefix>/company/settings/connections, not the general /company/settings page.${condition} Agent credentials cannot change or test it.`;
+function companyModelServiceSettingsPage(section: string) {
+  return `People who manage connections configure, enable and test this in the ${section} section of the company-prefixed /company/settings/connections page; link it as a Markdown link to /<prefix>/company/settings/connections, not the general /company/settings page. Agent credentials cannot change or test it.`;
 }
 
 for (const [method, suffix, summary] of [
@@ -13626,7 +13856,7 @@ for (const [method, suffix, summary] of [
   ["post", "/test", "Generate a fixed billed fast response sample"],
   ["get", "/history", "List fast response accounting and publication outcomes"],
 ] as const) registerCurrentRoute({ method, path: `/api/companies/{companyId}/fast-response${suffix}`, tags: ["fast-responses"], summary,
-  description: companyModelServiceSettingsPage("Fast response", " The section is shown only while an instance admin has fast responses turned on in /<prefix>/company/settings/instance/experimental."),
+  description: companyModelServiceSettingsPage("Fast response"),
   ...(method === "put" ? { body: updateFastResponseSchema } : {}), responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable } });
 
 const observabilitySignalReceiptSchema = z.object({
@@ -15891,6 +16121,7 @@ for (const route of [
     method: "post",
     path: "/api/issues/{id}/cancel",
     summary: "Cancel a task and release any active lease",
+    description: "Cancels the whole task. A person who cancels a message they queued on a task does not mean the task: see GET /api/issues/{id}/queued-comments.",
     status: 200,
   },
   {
@@ -15917,6 +16148,7 @@ for (const route of [
     path: route.path,
     tags: ["headless"],
     summary: route.summary,
+    ...("description" in route ? { description: route.description } : {}),
     ...("query" in route ? { query: route.query } : {}),
     ...("body" in route ? { body: route.body } : {}),
     responses: {

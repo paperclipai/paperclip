@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ChatEndpoint } from "@/api/chatEndpoints";
 import {
   TELEGRAM_SETUP_LABELS,
+  TELEGRAM_SETUP_LABELS_AUTO_AVATAR,
   telegramBotLink,
   telegramSetupState,
   telegramWebhookUrlSupport,
@@ -100,6 +101,47 @@ describe("Telegram setup state and validation", () => {
         allowIdentitySkip: true,
       }),
     ).toMatchObject({ availableStep: 4, defaultStep: 3, connected: true });
+  });
+
+  it("skips the manual Bot avatar step (4-step wizard) when avatarSyncedAt is set", () => {
+    expect(TELEGRAM_SETUP_LABELS_AUTO_AVATAR).toHaveLength(4);
+    const synced = makeEndpoint({
+      status: "verifying",
+      providerAccountId: "123456",
+      botUsername: "ada_bot",
+      setup: {
+        step: "test",
+        webhookVerifiedAt: "2026-12-08T00:00:00Z",
+        avatarSyncedAt: "2026-12-08T00:00:01Z",
+      },
+    });
+    expect(
+      telegramSetupState({
+        endpoint: synced,
+        repairing: false,
+        avatarDone: false,
+        identityReady: false,
+      }),
+    ).toMatchObject({
+      labels: [...TELEGRAM_SETUP_LABELS_AUTO_AVATAR],
+      avatarAutoSynced: true,
+      availableStep: 2,
+      defaultStep: 2,
+      connected: true,
+    });
+    expect(
+      telegramSetupState({
+        endpoint: synced,
+        repairing: false,
+        avatarDone: false,
+        identityReady: true,
+      }),
+    ).toMatchObject({
+      avatarAutoSynced: true,
+      availableStep: 3,
+      defaultStep: 3,
+      connected: true,
+    });
   });
 
   it("builds safe t.me links with optional start deep-link parameter", () => {

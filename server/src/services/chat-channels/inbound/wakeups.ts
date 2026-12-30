@@ -27,6 +27,16 @@ type WakeupOptions = Pick<ReturnType<typeof createInboundWakeAuthority>, "author
   redactError: (error: unknown) => string;
   fetchImpl: typeof globalThis.fetch;
   readonly heartbeat: IssueAssignmentWakeupDeps;
+  resumeDeferredTelegramBoardWake?: (
+    scope: {
+      companyId: string;
+      agentId: string;
+      issueId: string;
+      requestId: string;
+      recoverySweep?: boolean;
+    },
+    saved: typeof chatActions.$inferSelect,
+  ) => Promise<DeferredChatWakeDecline | void>;
 };
 export function createInboundWakeups(db: Db, options: WakeupOptions) {
   const { authorizeInboundWakeup, authorizeInboundWorkStart, attachmentOmissionDetail, isExternalActionAuthorizationChange, redactError, fetchImpl } = options;
@@ -486,7 +496,11 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
     const saved = await db.select().from(chatActions).where(and(
       eq(chatActions.id, scope.requestId), eq(chatActions.companyId, scope.companyId),
     )).then(rows => rows[0] ?? null);
-    if (!saved || saved.kind !== "inbound_wakeup") return;
+    if (!saved) return;
+    if (saved.kind === "telegram_board_message") {
+      return options.resumeDeferredTelegramBoardWake?.(scope, saved);
+    }
+    if (saved.kind !== "inbound_wakeup") return;
     const source = saved;
     const [receipt] = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.id, scope.requestId), eq(agentWakeupRequests.companyId, scope.companyId),

@@ -307,6 +307,19 @@ If you only have the club name, audience, and tone, that is enough to begin; I c
       await expect(collectChatRunEvidence({ get, getRunObservation: get }, { ...suppressed, ...patch })).rejects.toThrow("Run log not found");
     }
   });
+  it("retains a held answer run's events without requesting a log it never had, and still requires every other log", async () => {
+    const get = vi.fn().mockResolvedValue([{ seq: 1, eventType: "lifecycle" }]);
+    const held = { ...run, status: "cancelled", errorCode: "issue_not_in_progress", startedAt: null, logStore: null, logRef: null, resultJson: { stopReason: "issue_not_in_progress" },
+      contextSnapshot: { issueId: "task", source: "issue.interaction.respond", interactionId: "card", interactionStatus: "answered" } };
+    expect(await collectChatRunEvidence({ get, getRunObservation: get }, held)).toMatchObject({
+      runId: run.id, log: null, logOmissionReason: "task_held_before_start", events: [{ seq: 1, eventType: "lifecycle" }],
+    });
+    expect(get.mock.calls).toEqual([[`/api/heartbeat-runs/${run.id}/events?afterSeq=0&limit=1000`]]);
+    get.mockRejectedValue(new Error("Run log not found"));
+    for (const patch of [{ startedAt: "2026-12-30T04:30:21Z" }, { status: "failed" }, { errorCode: "cancelled" }, { resultJson: {} }, { nativeIssueId: "task" }, { logRef: "log" }, { logStore: "local" },
+      { contextSnapshot: { ...held.contextSnapshot, source: "issue.comment" } }, { contextSnapshot: { ...held.contextSnapshot, interactionStatus: "pending" } }])
+      await expect(collectChatRunEvidence({ get, getRunObservation: get }, { ...held, ...patch })).rejects.toThrow("Run log not found");
+  });
   it("retains a skipped completion report without requesting a log it never had, and still requires every other log", async () => {
     const get = vi.fn().mockResolvedValue([]);
     const skipped = { ...run, status: "succeeded", logStore: null, logRef: null, resultJson: { chatCompletionAlreadyReported: true },

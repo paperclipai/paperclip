@@ -29,7 +29,7 @@ export interface RunnerProviderLaunchRequirements {
   includeCollaborationModeInstructions: boolean;
   settings: Pick<CapabilityRunnerdCodexTransportOptions,
     "acpxAgent" | "acpxMode" | "acpxPermissionMode" | "acpxPermissionModePinned" |
-    "piThinkingLevel" | "claudeEffort" | "grokEffort" | "grokDisableWebSearch" | "managedProfile" | "agentCoreProfile" | "azureFoundryProfile" | "opencodePermissionMode" | "disableCodexWebSearch" | "disableCodexProjectInstructions">;
+    "piThinkingLevel" | "claudeEffort" | "grokEffort" | "grokDisableWebSearch" | "managedProfile" | "agentCoreProfile" | "awsAgentCoreRuntimeProfile" | "azureFoundryProfile" | "opencodePermissionMode" | "disableCodexWebSearch" | "disableCodexProjectInstructions">;
   instructions: string;
   runtimeContext: NativeRuntimeContextSnapshot | null;
 }
@@ -63,7 +63,7 @@ export function runnerProviderLaunchRequirements(
       acpxPermissionMode: options.acpxPermissionMode,
       acpxPermissionModePinned: options.acpxPermissionModePinned,
       piThinkingLevel: options.piThinkingLevel, claudeEffort: options.claudeEffort, grokEffort: options.grokEffort, grokDisableWebSearch: options.grokDisableWebSearch,
-      managedProfile: options.managedProfile, agentCoreProfile: options.agentCoreProfile, azureFoundryProfile: options.azureFoundryProfile,
+      managedProfile: options.managedProfile, agentCoreProfile: options.agentCoreProfile, awsAgentCoreRuntimeProfile: options.awsAgentCoreRuntimeProfile, azureFoundryProfile: options.azureFoundryProfile,
       opencodePermissionMode: options.opencodePermissionMode,
       ...(options.disableCodexWebSearch === true ? { disableCodexWebSearch: true } : {}),
       ...(options.disableCodexProjectInstructions === true ? { disableCodexProjectInstructions: true } : {}),
@@ -203,7 +203,11 @@ export function validatePreparedRunnerLaunch(
   }
   if (!requirements.runtimeContext && descriptor.runtimeContext != null) reject();
   if (descriptor.kind !== requirements.provider) reject();
-  if (requirements.provider !== "azure_foundry" && descriptor.model !== requirements.model) reject();
+  if (
+    requirements.provider !== "azure_foundry" &&
+    !(requirements.provider === "aws_agentcore" && Boolean(requirements.settings.awsAgentCoreRuntimeProfile)) &&
+    descriptor.model !== requirements.model
+  ) reject();
   if (requirements.provider === "codex" && (descriptor.approvalPolicy !== requirements.approvalPolicy
     || Boolean(descriptor.readOnly) !== requirements.readOnly)) reject();
   if (requirements.provider === "codex" && (requirements.settings.disableCodexWebSearch === true
@@ -338,6 +342,7 @@ export function createRunnerProviderLaunch(
       : null;
   const managedProfile = settings.managedProfile;
   const agentCoreProfile = settings.agentCoreProfile;
+  const awsAgentCoreRuntimeProfile = settings.awsAgentCoreRuntimeProfile;
   const azureFoundryProfile = settings.azureFoundryProfile;
   if (provider === "claude_managed") {
     if (!managedProfile) {
@@ -352,15 +357,17 @@ export function createRunnerProviderLaunch(
     }
   }
   if (provider === "aws_agentcore") {
-    if (!agentCoreProfile) {
-      throw new Error(
-        "AWS AgentCore runner transport requires a qualified AgentCore profile",
-      );
-    }
-    if (requestedModel !== agentCoreProfile.model) {
-      throw new Error(
-        "AWS AgentCore requested model does not match its qualified profile",
-      );
+    if (!awsAgentCoreRuntimeProfile) {
+      if (!agentCoreProfile) {
+        throw new Error(
+          "AWS AgentCore runner transport requires a qualified AgentCore profile",
+        );
+      }
+      if (requestedModel !== agentCoreProfile.model) {
+        throw new Error(
+          "AWS AgentCore requested model does not match its qualified profile",
+        );
+      }
     }
   }
   if (provider === "azure_foundry") {
@@ -424,6 +431,23 @@ export function createRunnerProviderLaunch(
                 instructions: baseInstructions,
                 runtimeContext,
               }
+            : provider === "aws_agentcore" && awsAgentCoreRuntimeProfile
+              ? {
+                  kind: "aws_agentcore",
+                  profileId: awsAgentCoreRuntimeProfile.profileId,
+                  connectionId: awsAgentCoreRuntimeProfile.connectionId,
+                  region: awsAgentCoreRuntimeProfile.region,
+                  runtimeArn: awsAgentCoreRuntimeProfile.runtimeArn,
+                  agentName: awsAgentCoreRuntimeProfile.agentName,
+                  ...(awsAgentCoreRuntimeProfile.qualifier ? { qualifier: awsAgentCoreRuntimeProfile.qualifier } : {}),
+                  protocol: awsAgentCoreRuntimeProfile.protocol,
+                  ...(awsAgentCoreRuntimeProfile.consoleUrl ? { consoleUrl: awsAgentCoreRuntimeProfile.consoleUrl } : {}),
+                  enablePaperclipMcp: awsAgentCoreRuntimeProfile.enablePaperclipMcp,
+                  maxEstimatedSessionCostUsd: awsAgentCoreRuntimeProfile.maxEstimatedSessionCostUsd,
+                  companyContextInstructions: awsAgentCoreRuntimeProfile.companyContextInstructions ?? "",
+                  instructions: baseInstructions,
+                  runtimeContext,
+                }
             : provider === "aws_agentcore"
               ? {
                   kind: "aws_agentcore",

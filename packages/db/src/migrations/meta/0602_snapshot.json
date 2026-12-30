@@ -1,5 +1,5 @@
 {
-  "id": "bb758300-9128-4511-8922-d0cc9ea37f30",
+  "id": "d512b8ef-f290-4f13-8674-46ebfff590d1",
   "prevId": "663fdaa6-5577-4083-8bef-1819586d3e74",
   "version": "7",
   "dialect": "postgresql",
@@ -15886,6 +15886,13 @@
           "type": "uuid",
           "primaryKey": false,
           "notNull": true
+        },
+        "origin": {
+          "name": "origin",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'followed'"
         },
         "source_comment_id": {
           "name": "source_comment_id",
@@ -44711,28 +44718,6 @@
           ],
           "isUnique": false,
           "where": "(\"heartbeat_runs\".\"usage_json\"->>'accountingLateReceiptPending') = 'true'",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
-        "heartbeat_runs_company_retry_of_idx": {
-          "name": "heartbeat_runs_company_retry_of_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "retry_of_run_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"heartbeat_runs\".\"retry_of_run_id\" IS NOT NULL",
           "concurrently": true,
           "method": "btree",
           "with": {}

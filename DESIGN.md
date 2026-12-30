@@ -81,7 +81,7 @@ Build from the 4px spacing unit. Task rows keep an 8px gap and 16px horizontal p
 
 In the refreshed sidebar, use the production uppercase group style for Recents and the task Properties section headings. Unselected navigation labels and navigation icons share the Connect apps foreground. Keep the selected label at full contrast and preserve status and avatar colors. Center a 24px agent portrait in the 16px navigation slot to match the visible size of a task icon. In dark mode, use a white switch thumb on gray and green tracks.
 
-Keep New task, Chat, Tasks and Inbox above one scroll region for pinned shortcuts, More and Recents in the Coordinator sidebar. Keep the account and Connect apps controls below it. When content scrolls behind Inbox, show a full-width divider using `--border` with six pixels of clearance from the navigation highlight. Fade the scrolling rows into the sidebar surface using the existing edge-fade width. At the top, hide the divider and top fade.
+Keep New task, Chat, Tasks and Inbox above one scroll region for pinned shortcuts, More and Recents in the Coordinator sidebar on desktop. Keep the account and Connect apps controls below it. When content scrolls behind Inbox on desktop, show a full-width divider using `--border` with six pixels of clearance from the navigation highlight. Fade the scrolling rows into the sidebar surface using the existing edge-fade width. At the top, hide the divider and top fade. On mobile (`< 768px`), remove the fixed top split and horizontal divider so the full sidebar navigation scrolls together as one unified scroll region.
 
 Fit the company mark inside a rounded square. In mixed task header pairs, overlap the agent avatar on the right, above the user avatar. Use `--muted-foreground` for the animated page-loading paperclip in both themes.
 
@@ -309,6 +309,11 @@ specific server holds, such as `Waiting for maintenance`, agent setup, or anothe
 open task of the same routine, visible during admission. Admission normally starts a run within seconds,
 so this startup feedback lasts at most 30 seconds: a turn still queued after that
 with no named hold says `Waiting to start`, without spinner or shimmer.
+For a native Runner turn, keep the live `Working` clock counting from the
+run's creation when the worker claims it. Start a new clock at the latest
+steering message's conversation anchor or at the next run's creation.
+Keep provider pickup, connection guidance and reported run durations on
+their own clocks.
 A queued turn's hold is named once, in the turn header; the turn body adds no
 second line for it. This also applies to `Taking longer than usual…` while
 the submitted message is still waiting for a run.
