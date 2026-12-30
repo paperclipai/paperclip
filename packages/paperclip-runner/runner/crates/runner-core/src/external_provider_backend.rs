@@ -497,6 +497,8 @@ pub struct ExternalCommandExecutor {
     restored: bool,
     codec: ExternalProviderCodec,
     recover_external_bot: bool,
+    // In-memory scheduling only. Restoring a checkpoint never arms the hint.
+    retained_output_command_seq: Option<u64>,
 }
 
 impl ExternalCommandExecutor {
@@ -517,6 +519,7 @@ impl ExternalCommandExecutor {
             restored: false,
             codec,
             recover_external_bot: false,
+            retained_output_command_seq: None,
         }
     }
 
@@ -1083,6 +1086,14 @@ impl CommandExecutor for ExternalCommandExecutor {
         let outcome = self.execute_inner(command).and_then(|result| {
             if self.state != prior {
                 self.save()?;
+                let previous_len = prior.as_ref().map_or(0, |state| state.events.len());
+                if self
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| state.events.len() > previous_len)
+                {
+                    self.retained_output_command_seq = Some(command.controller_seq);
+                }
             }
             Ok(CommandExecution::result(result))
         });
@@ -1093,6 +1104,10 @@ impl CommandExecutor for ExternalCommandExecutor {
     }
     fn rotate_authority(&mut self, config: &DurableRunnerConfig) {
         self.config = config.clone();
+        self.retained_output_command_seq = None;
+    }
+    fn retained_output_command_seq(&self) -> Option<u64> {
+        self.retained_output_command_seq
     }
     fn poll_events(&mut self) -> Result<Vec<PolledEvent>, DurableRunnerError> {
         self.restore()?;
@@ -1146,6 +1161,9 @@ impl CommandExecutor for ExternalCommandExecutor {
             ));
         }
         s.events.drain(..count);
+        if s.events.is_empty() {
+            self.retained_output_command_seq = None;
+        }
         self.save()
     }
     fn can_reconcile_result_delivery(&mut self) -> Result<bool, DurableRunnerError> {
@@ -1266,6 +1284,40 @@ mod tests {
         );
         call(&mut executor, "session.open", json!({}));
         executor
+    }
+
+    #[test]
+    fn retained_command_output_hint_tracks_only_newly_saved_events() {
+        for codec in [
+            ExternalProviderCodec::Dot,
+            ExternalProviderCodec::Grok,
+            ExternalProviderCodec::Muse,
+            ExternalProviderCodec::Duet,
+        ] {
+            let dir = TestDirectory::new();
+            let mut executor = open_codec(dir.path(), codec);
+            assert_eq!(executor.retained_output_command_seq(), Some(1));
+            let mut start = command("turn.start", json!({"text":"Save a report"}));
+            start.controller_seq = 2;
+            executor.execute(&start).unwrap();
+            assert_eq!(executor.retained_output_command_seq(), Some(2));
+            start.controller_seq = 3;
+            executor.execute(&start).unwrap();
+            assert_eq!(executor.retained_output_command_seq(), Some(2));
+            executor.acknowledge_events(1).unwrap();
+            assert_eq!(executor.retained_output_command_seq(), Some(2));
+            drop(executor);
+
+            let mut restored =
+                ExternalCommandExecutor::with_codec(dir.path(), &config(dir.path()), codec);
+            assert_eq!(restored.poll_events().unwrap().len(), 1);
+            assert_eq!(restored.retained_output_command_seq(), None);
+            accept(&mut restored);
+            assert_eq!(restored.retained_output_command_seq(), Some(1));
+            let count = restored.poll_events().unwrap().len();
+            restored.acknowledge_events(count).unwrap();
+            assert_eq!(restored.retained_output_command_seq(), None);
+        }
     }
 
     #[test]
