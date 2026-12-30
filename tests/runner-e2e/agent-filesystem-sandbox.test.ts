@@ -85,9 +85,10 @@ describe("agent filesystem sandbox selection", () => {
   });
 
   it("keeps a sandboxed attempt's root out of the shared temporary directory", () => {
-    const parent = agentTemporaryParent(true, "/work/paperclip");
-    if (process.platform === "linux") expect(parent).toBe(realpathSync("/var/tmp"));
-    expect(agentTemporaryParent(false, "/work/paperclip")).toBe(realpathSync(os.tmpdir()));
+    const shared = realpathSync(os.tmpdir());
+    const checkout = path.join(shared, "checkouts", "paperclip");
+    expect(agentTemporaryParent(true, checkout)).toBe(realpathSync("/var/tmp"));
+    expect(agentTemporaryParent(false, checkout)).toBe(shared);
   });
 
   it("keeps /var/tmp usable by placing the root in the highest writable directory above the hidden checkout", () => {
