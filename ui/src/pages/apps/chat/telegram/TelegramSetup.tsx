@@ -75,6 +75,7 @@ export function TelegramSetup() {
   const [identityReady, setIdentityReady] = useState(false);
   const [starterCopied, setStarterCopied] = useState(false);
   const [starterCopyError, setStarterCopyError] = useState(false);
+  const [tokenHelpOpen, setTokenHelpOpen] = useState(false);
 
   useEffect(() => {
     setBreadcrumbs([
@@ -181,6 +182,18 @@ export function TelegramSetup() {
     setEndpoint(next);
     queryClient.setQueryData(["chat-endpoint-setup-resume", next.id], next);
     queryClient.setQueryData(queryKeys.chatEndpoints.detail(next.id), next);
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.chatEndpoints.list(next.companyId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.apps.gallery(next.companyId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.apps.attention(next.companyId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: ["tools", next.companyId],
+    });
   };
 
   const createEndpoint = useMutation({
@@ -191,11 +204,14 @@ export function TelegramSetup() {
       }),
     onSuccess: (next, { exit }) => {
       syncEndpointSnapshot(next);
-      setViewedStep(exit ? 0 : 1);
+      if (exit) {
+        navigate("/apps");
+        return;
+      }
+      setViewedStep(1);
       const resumed = new URLSearchParams(params);
       resumed.set("resume", next.id);
       setParams(resumed, { replace: true });
-      if (exit) navigate("/apps");
     },
     onError: (error) =>
       pushToast({
@@ -524,11 +540,12 @@ export function TelegramSetup() {
               >
                 Bot token
               </label>
-              <Tooltip>
+              <Tooltip open={tokenHelpOpen} onOpenChange={setTokenHelpOpen}>
                 <TooltipTrigger asChild>
                   <button
                     type="button"
                     aria-label="BotFather API token instructions"
+                    onClick={() => setTokenHelpOpen((open) => !open)}
                     className="inline-flex text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
                   >
                     <CircleHelp className="size-4" />
