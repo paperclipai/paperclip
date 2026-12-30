@@ -66,6 +66,12 @@ When a task or chat says **Waiting for Muse connection**, choose **View Muse con
 
 The first eligible check after a gap saves contact immediately and asks the queue to recheck the waiting work. During pairing or repair the queue waits for the authenticated background reply. All normal permission, capacity and budget checks still apply. A temporary loss of operator or agent access with otherwise active credentials returns HTTP 403, so the detector can retry after access is restored. A revoked binding, expired credential or elapsed qualification deadline still returns HTTP 410. Reconnect an expired connection from the agent’s settings.
 
+### When a previous Stop blocks pickup
+
+If you see **Confirm earlier Muse worker stopped**, choose **View Muse connection**. The previous worker can report that it stopped. Paperclip still needs an operator to verify the exact assignment and run in Muse. Check for any review notice before proceeding. Cancel any queued request you no longer want. After independent verification, choose **Attest this worker stopped**, compare the assignment and run, then confirm. Leave the hold in place if you cannot verify the stop.
+
+If you see **Review unresolved Muse effects**, check the earlier run and the saved changes before taking any further action. Confirming that the worker stopped leaves unresolved operations blocked. Once the stop hold clears, Paperclip rechecks the original queued message under the usual admission rules. Do not send it again.
+
 Paperclip cannot restart a suspended detector. A public check alone cannot accept work. If Muse goes offline after a run starts, its existing offer can still expire. Check the original run and any pending effects before retrying. Paperclip does not replay an expired offer on the next check.
 
 Approve Paperclip's hostname through Muse's permission UI. Read the permission scope shown by Muse. Its standing approval may cover a parent domain and all its subdomains. Paperclip cannot grant this permission on Muse's behalf.

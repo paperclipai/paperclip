@@ -223,9 +223,10 @@ export function TaskChatRunnerHeader({
     workingWithAction ? props.startedAtMs : pickupStartedAtMs,
     workingWithAction ? 60_000 : undefined,
   );
-  const museReceiverWait = props.status === "queued" && props.execution?.cause === "muse_receiver_wait";
+  const museConnectionWait = props.status === "queued"
+    && (props.execution?.cause === "muse_receiver_wait" || props.execution?.cause === "muse_stop_wait");
   const delayedWait = providerDelayed || (waitingToStart && waitingLabel === WAITING_TO_START_LABEL);
-  const showWaitAction = !agentQueue && (museReceiverWait || (!statusContent && delayedWait));
+  const showWaitAction = !agentQueue && (museConnectionWait || (!statusContent && delayedWait));
   const waitingAction = showWaitAction ? waitAction : null;
   const replySlot = props.agentName ? (
     <AgentReplyReference
