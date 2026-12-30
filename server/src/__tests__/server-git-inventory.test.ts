@@ -152,7 +152,6 @@ function findHiddenErrors(files: readonly string[], readText: (file: string) => 
       .map((entry) => ({ name: entry.local!.name!, original: entry.imported!.name!, from: fileOf(file, String(part.source!.value)) }))
       : part.type === "VariableDeclarator" && part.init ? everyPart(part.init).filter(({ type }) => type === "ImportExpression").flatMap(({ source }) =>
         everyPart(part.id!).filter(({ type, value }) => type === "Property" && isSyntax(value)).map((entry) => ({ name: (entry.value as Syntax).name!, original: entry.key!.name!, from: fileOf(file, String(source!.value)) }))) : []);
-    // Resolve names across files without keeping every source tree alive.
     return { file, handlers: uncheckedHandlers(parts, text), functions, imported, startsGit: new Set(started) };
   });
   const byFile = new Map(entries.map((entry) => [entry.file, entry]));
