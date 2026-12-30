@@ -95,7 +95,12 @@ describe("chat share composer", () => {
     Object.values(api).forEach((mock) => mock.mockReset());
     api.checkRecipients.mockResolvedValue({ blocked: [] });
     // The server answers with the share, which names its recipients.
-    api.create.mockImplementation(async (_companyId: string, input: { recipients: unknown[]; note: string | null }) => ({ id: "s1", recipients: input.recipients, note: input.note }));
+    api.create.mockImplementation(async (_companyId: string, input: { recipients: unknown[]; note: string | null; items: Array<{ type: string; id: string }> }) => ({
+      id: "s1",
+      recipients: input.recipients,
+      note: input.note,
+      items: input.items.map((item, position) => ({ type: item.type, sourceId: item.id, position })),
+    }));
     api.ensure.mockResolvedValue({ id: "chat-1" });
     api.addComment.mockResolvedValue({ id: "c-new" });
     api.agents.mockResolvedValue([{ id: "buyer", name: "Print Buyer", status: "idle" }]);
@@ -180,7 +185,7 @@ describe("chat share composer", () => {
       );
     }
     api.issue.mockResolvedValue({ id: "i1", identifier: "ACM-3", title: "Brand deck", visibility: "open" });
-    let finishFirstSend: (value: { id: string; recipients: unknown[]; note: string | null }) => void = () => {};
+    let finishFirstSend: (value: { id: string; recipients: unknown[]; note: string | null; items: unknown[] }) => void = () => {};
     api.create.mockReturnValueOnce(new Promise((resolve) => { finishFirstSend = resolve; }));
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -209,7 +214,7 @@ describe("chat share composer", () => {
       note()!.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
-    await act(async () => { finishFirstSend({ id: "s1", recipients: [{ type: "user", id: "maya" }], note: null }); });
+    await act(async () => { finishFirstSend({ id: "s1", recipients: [{ type: "user", id: "maya" }], note: null, items: [{ type: "comment", sourceId: COMMENT, position: 0 }] }); });
     await settle();
     expect(api.pushToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Sent to Maya Okafor" }));
     expect(note()?.value).toBe("Second share");
@@ -421,7 +426,7 @@ describe("chat share composer", () => {
     // The first save reached the server with the first note, and its answer was lost.
     // The retry gets that share back.
     api.create.mockRejectedValueOnce(new Error("network down"));
-    api.create.mockResolvedValueOnce({ id: "s1", recipients: [{ type: "agent", id: "buyer" }], note: "First note" });
+    api.create.mockResolvedValueOnce({ id: "s1", recipients: [{ type: "agent", id: "buyer" }], note: "First note", items: [{ type: "comment", sourceId: COMMENT, position: 0 }] });
     await mount("open");
     await add("print", "Print Buyer");
     const noteField = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Note"], [aria-label="Note"]')!;
@@ -444,11 +449,80 @@ describe("chat share composer", () => {
     expect(api.addComment.mock.calls[0]![1]).not.toContain("Edited note");
   });
 
+  it("sends an agent the messages of the first save when the selection is changed after a lost answer", async () => {
+    const SECOND = "22222222-2222-4222-8222-222222222222";
+    const two: TaskChatItem[] = [
+      { id: COMMENT, kind: "message", author: "agent", authorName: "Designer", text: "First message." },
+      { id: SECOND, kind: "message", author: "agent", authorName: "Designer", text: "Second message." },
+    ];
+    function Harness() {
+      const selection = useChatShareSelection()!;
+      const text = () => selection.picked.map((item) => (item.kind === "message" ? item.text : "")).join("\n");
+      return (
+        <>
+          <button data-testid="share-now" onClick={() => { selection.begin(COMMENT); selection.setStage("share"); }}>share</button>
+          <button data-testid="swap" onClick={() => { selection.toggle(COMMENT); selection.toggle(SECOND); }}>swap</button>
+          {selection.stage === "share" ? (
+            <ChatShareComposer companyId="c1" issueId="i1" currentUserId="me" mobile={false} streamlined selectionText={text} />
+          ) : null}
+        </>
+      );
+    }
+    api.issue.mockResolvedValue({ id: "i1", identifier: "ACM-3", title: "Brand deck", visibility: "open" });
+    // The first save reached the server with the first message, and its answer was lost.
+    api.create.mockRejectedValueOnce(new Error("network down"));
+    api.create.mockResolvedValueOnce({ id: "s1", recipients: [{ type: "agent", id: "buyer" }], note: null, items: [{ type: "comment", sourceId: COMMENT, position: 0 }] });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ChatShareSelectionProvider items={two}>
+            <Harness />
+          </ChatShareSelectionProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await click(container.querySelector('[data-testid="share-now"]'));
+    await add("print", "Print Buyer");
+    await click(container.querySelector('button[aria-label="Send"]'));
+    await click(container.querySelector('[data-testid="swap"]'));
+    await click(container.querySelector('button[aria-label="Send"]'));
+
+    expect(api.create).toHaveBeenCalledTimes(2);
+    expect(api.create.mock.calls[1]![1].items).toEqual([{ type: "comment", id: SECOND }]);
+    expect(api.addComment).toHaveBeenCalledTimes(1);
+    expect(api.addComment.mock.calls[0]![1]).toContain("First message.");
+    expect(api.addComment.mock.calls[0]![1]).not.toContain("Second message.");
+  });
+
+  it("saves a share for new recipients when all recipients were replaced after a lost answer", async () => {
+    // The first save reached the server for Maya, and its answer was lost.
+    api.create.mockRejectedValueOnce(new Error("network down"));
+    api.create.mockResolvedValueOnce({ id: "s1", recipients: [{ type: "user", id: "maya" }], note: null, items: [{ type: "comment", sourceId: COMMENT, position: 0 }] });
+    await mount("open");
+    await add("may", "Maya Okafor");
+    await click(container.querySelector('button[aria-label="Send"]'));
+    await click(container.querySelector('button[aria-label="Remove Maya Okafor"]'));
+    await add("print", "Print Buyer");
+    await click(container.querySelector('button[aria-label="Send"]'));
+
+    expect(container.querySelector("[role=alert]")).toBeNull();
+    expect(api.create).toHaveBeenCalledTimes(3);
+    const calls = api.create.mock.calls.map((call) => call[1]);
+    expect(calls[2].clientRequestId).not.toBe(calls[1].clientRequestId);
+    expect(calls[2].recipients).toEqual([{ type: "agent", id: "buyer" }]);
+    expect(api.addComment).toHaveBeenCalledTimes(1);
+    expect(api.pushToast).toHaveBeenCalledTimes(1);
+  });
+
   it("saves a recipient added before a retry, when the first save had reached the server", async () => {
     // The first save reached the server and its answer was lost. The retry
     // gets that share back: it names Maya only.
     api.create.mockRejectedValueOnce(new Error("network down"));
-    api.create.mockResolvedValueOnce({ id: "s1", recipients: [{ type: "user", id: "maya" }], note: null });
+    api.create.mockResolvedValueOnce({ id: "s1", recipients: [{ type: "user", id: "maya" }], note: null, items: [{ type: "comment", sourceId: COMMENT, position: 0 }] });
     await mount("open");
     await add("may", "Maya Okafor");
     await click(container.querySelector('button[aria-label="Send"]'));
