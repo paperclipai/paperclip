@@ -421,7 +421,11 @@ export function AgentChat() {
   const holdingPreSurfaceGate = waitingForInitialContext || (!failed && Boolean(effectiveAgent) && waitingForChat);
   const rendersSurface = !waitingForInitialContext && !failed && Boolean(effectiveAgent) && !waitingForChat;
   const surfaceOwnsReadinessGate = rendersSurface && Boolean(effectiveChat?.id);
-  usePageContentReady(!holdingPreSurfaceGate, null, { enabled: !surfaceOwnsReadinessGate });
+  const readinessScopeKey = `${companyPrefix ? companyPrefix.toLowerCase() : (selectedCompanyId ?? "")}:${agentRef}`;
+  usePageContentReady(!holdingPreSurfaceGate, null, {
+    enabled: !surfaceOwnsReadinessGate,
+    scopeKey: readinessScopeKey,
+  });
   if (waitingForInitialContext)
     return (
       <p className="text-sm text-muted-foreground">Loading conversation…</p>

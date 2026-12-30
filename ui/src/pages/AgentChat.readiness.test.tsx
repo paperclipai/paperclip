@@ -2,9 +2,10 @@ import { createRequire } from "node:module";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue } from "@paperclipai/shared";
+import { queryKeys } from "@/lib/queryKeys";
 import {
   readPageContentGates,
   resetPageContentGatesForTest,
@@ -38,6 +39,7 @@ Object.defineProperties(globalThis, {
 const COMPANY_ID = "11111111-1111-4111-8111-111111111111";
 const USER_ID = "user-1";
 const AGENT_ID = "22222222-2222-4222-8222-222222222222";
+const SECOND_AGENT_ID = "44444444-4444-4444-8444-444444444444";
 const ISSUE_ID = "33333333-3333-4333-8333-333333333333";
 
 const mocks = vi.hoisted(() => ({
@@ -381,5 +383,86 @@ describe("AgentChat page readiness gate", () => {
     expect(errorGates.contentCount).toBe(1);
     expect(errorGates.pendingContentCount).toBe(0);
     expect(errorGates.lastContentReadyAt).not.toBeNull();
+  });
+
+  it("resets the content gate and records a fresh paint timestamp on mounted navigation between cached draft chats", async () => {
+    const secondAgent: Agent = {
+      id: SECOND_AGENT_ID,
+      companyId: COMPANY_ID,
+      name: "CTO",
+      urlKey: "cto",
+      role: "cto",
+      status: "idle",
+    } as unknown as Agent;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 60_000 } },
+    });
+    queryClient.setQueryData(queryKeys.agents.list(COMPANY_ID), [makeAgent(), secondAgent]);
+    queryClient.setQueryData(["auth", "session"], { user: { id: USER_ID } });
+    queryClient.setQueryData(queryKeys.agentChats.detail(COMPANY_ID, USER_ID, AGENT_ID), null);
+    queryClient.setQueryData(queryKeys.agentChats.detail(COMPANY_ID, USER_ID, SECOND_AGENT_ID), null);
+
+    let navigateTo!: (path: string) => void;
+    function NavigationDriver() {
+      const navigate = useNavigate();
+      navigateTo = (path: string) => {
+        navigate(path);
+      };
+      return null;
+    }
+
+    let nowValue = 500;
+    vi.spyOn(performance, "now").mockImplementation(() => nowValue);
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/ACME/chats/ceo"]}>
+            <NavigationDriver />
+            <Routes>
+              <Route path="/:companyPrefix/chats/:agentRef" element={<AgentChat />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushMicrotasks();
+
+    expect(readPageContentGates()).toEqual({
+      blockingCount: 0,
+      contentCount: 1,
+      pendingContentCount: 1,
+      lastContentReadyAt: null,
+    });
+
+    nowValue = 620;
+    await flushTwoAnimationFrames();
+    expect(readPageContentGates()).toEqual({
+      blockingCount: 0,
+      contentCount: 1,
+      pendingContentCount: 0,
+      lastContentReadyAt: 620,
+    });
+
+    act(() => {
+      navigateTo("/ACME/chats/cto");
+    });
+
+    expect(readPageContentGates()).toEqual({
+      blockingCount: 0,
+      contentCount: 1,
+      pendingContentCount: 1,
+      lastContentReadyAt: null,
+    });
+
+    nowValue = 910;
+    await flushTwoAnimationFrames();
+    expect(readPageContentGates()).toEqual({
+      blockingCount: 0,
+      contentCount: 1,
+      pendingContentCount: 0,
+      lastContentReadyAt: 910,
+    });
   });
 });
