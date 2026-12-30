@@ -37,7 +37,12 @@ import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection
 import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { findPluginRunnerTaskCleanupPendingError, isRetryablePluginTaskCleanupReason } from "./plugin-runner-task-cleanup-pending-error.js";
-import { isNonRetryablePluginTaskError, readPluginTaskError } from "./plugin-task-error.js";
+import {
+  classifyPluginTaskRpcError,
+  isNonRetryablePluginTaskError,
+  readPluginRpcErrorCodeName,
+  readPluginTaskError,
+} from "./plugin-task-error.js";
 import { ConfigurationIncompleteFailure } from "./configuration-incomplete.js";
 import { SSH_WORKSPACE_PATH_UNAVAILABLE, SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import { newTaskHostRunHarness } from "./native-runtime/native-warm-capability.js";
@@ -561,16 +566,20 @@ export function environmentRunOrchestrator(
         const diagnostic = (error as { cleanupDiagnostic?: Record<string, unknown> } | null)?.cleanupDiagnostic;
         const reason = typeof diagnostic?.reason === "string" ? diagnostic.reason : null;
         const pluginTaskError = readPluginTaskError(error);
+        const rpcErrorCode = readPluginRpcErrorCodeName(error);
+        const rpcClassification = classifyPluginTaskRpcError(error, rpcErrorCode, null, null);
         if (
           reason === "termination_unconfirmed" ||
           reason === "cleanup_failed" ||
           (reason !== null && !isRetryablePluginTaskCleanupReason(reason)) ||
-          (pluginTaskError !== null && isNonRetryablePluginTaskError(pluginTaskError))
+          (pluginTaskError !== null && isNonRetryablePluginTaskError(pluginTaskError)) ||
+          rpcClassification.retryable === false
         ) {
           return false;
         }
         if (findPluginRunnerTaskCleanupPendingError(error) !== null) return true;
         if (pluginTaskError !== null && pluginTaskError.retryable === true) return true;
+        if (rpcClassification.retryable === true) return true;
         if (
           error instanceof Error &&
           (error.message === "Pending cleanup plugin worker is unavailable." ||
