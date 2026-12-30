@@ -7,8 +7,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MuseRunnerConnection } from "./MuseRunnerConnection";
 
-const { connection, pair, attestDetectorCleanup } = vi.hoisted(() => ({ connection: vi.fn(), pair: vi.fn(), attestDetectorCleanup: vi.fn() }));
-vi.mock("@/api/museInvitations", () => ({ museInvitationsApi: { connection, pair, attestDetectorCleanup } }));
+const { connection, pair, attestStop, attestDetectorCleanup } = vi.hoisted(() => ({
+  connection: vi.fn(), pair: vi.fn(), attestStop: vi.fn(), attestDetectorCleanup: vi.fn(),
+}));
+vi.mock("@/api/museInvitations", () => ({ museInvitationsApi: { connection, pair, attestStop, attestDetectorCleanup } }));
 vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ userId: "user", settled: true, failed: false }) }));
 
 const bindingId = "10000000-0000-4000-8000-000000000001";
@@ -39,6 +41,7 @@ describe("Muse connection settings", () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     connection.mockReset().mockResolvedValue(snapshot);
     pair.mockReset();
+    attestStop.mockReset();
     attestDetectorCleanup.mockReset().mockResolvedValue(undefined);
     host = document.body.appendChild(document.createElement("div"));
     root = createRoot(host);
@@ -82,6 +85,40 @@ describe("Muse connection settings", () => {
       change("Detector removal observed at (UTC)", observedAt);
     });
   }
+
+  it("requires independent worker confirmation and keeps unresolved effects visible after attestation", async () => {
+    const boundary = {
+      bindingId, generation: 1, assignmentId: "10000000-0000-4000-8000-000000000002",
+      runId: "10000000-0000-4000-8000-000000000003", turnId: "turn",
+      assignmentRevision: 3, stopNonce: "10000000-0000-4000-8000-000000000004", operationBoundary: "operation",
+    };
+    const binding: NonNullable<MuseConnection["binding"]> = {
+      ...snapshot.binding!, status: "ready", credentialState: "active",
+      cleanup: { ...snapshot.binding!.cleanup, pending: false, attestationEligible: false },
+      stop: { status: "worker_reported", nativeEffectsUnknown: true, boundary, bindingRevision: 2 },
+    };
+    connection.mockResolvedValue({ ...snapshot, agentStatus: "idle", binding });
+    attestStop.mockImplementation(async () => {
+      connection.mockResolvedValue({
+        ...snapshot, agentStatus: "idle",
+        binding: { ...binding, revision: 3, stop: { ...binding.stop, status: "operator_attested", bindingRevision: 3 } },
+      });
+    });
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(button("Attest this worker stopped")).toBeDefined());
+    expect(host.textContent).toContain("blocked until an operator confirms");
+    expect(attestStop).not.toHaveBeenCalled();
+
+    await act(async () => button("Attest this worker stopped").click());
+    expect(host.textContent).toContain(boundary.runId);
+    expect(button("Confirm worker stopped").disabled).toBe(true);
+    await act(async () => checkbox().click());
+    await act(async () => button("Confirm worker stopped").click());
+    expect(attestStop).toHaveBeenCalledExactlyOnceWith("company", "agent", { boundary, expectedRevision: 2, workerStopped: true });
+    await vi.waitFor(() => expect(host.textContent).toContain("You attested that this assignment’s Muse worker stopped."));
+    expect(host.textContent).toContain("New Muse assignments stay blocked after worker confirmation");
+    expect(button("Attest this worker stopped")).toBeUndefined();
+  });
 
   it("distinguishes OAuth issuance from client registration and waits for detector contact before testing", async () => {
     const grant: MuseConnection = {

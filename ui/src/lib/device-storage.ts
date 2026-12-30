@@ -16,7 +16,6 @@ export const DEVICE_STORAGE_KEYS = {
   chunkLoadReloadAttempts: "paperclip:chunk-load-reload-attempts",
   sharedPollPrefix: "paperclip:shared-poll:",
   legacyUi: "paperclip.legacy-ui",
-  experimentalDecChatLayout: "paperclip.experimental-dec-chat-layout",
   experimentalMinichat: "paperclip.experimental-minichat",
   experimentalProjectBasedChats: "paperclip.experimental-project-based-chats",
   theme: "paperclip.theme",

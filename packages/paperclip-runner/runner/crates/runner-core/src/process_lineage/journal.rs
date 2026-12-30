@@ -117,6 +117,8 @@ struct JournalRecord {
 struct WriterMarker {
     schema: String,
     writer: ProcessIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coalition: Option<u64>,
 }
 
 /// One supervised process's journal file.
@@ -233,6 +235,7 @@ pub fn enable_journal(state_dir: &Path) -> io::Result<()> {
     let marker = serde_json::to_vec(&WriterMarker {
         schema: WRITER_SCHEMA.to_owned(),
         writer,
+        coalition: paperclip_process_table::coalition(writer.pid),
     })
     .map_err(io::Error::other)?;
     write_private_atomically(
@@ -300,6 +303,7 @@ pub fn reap_journals(
         deadline,
         read_process_table,
         owned_by_this_user,
+        coalition_of,
     )
 }
 
@@ -310,6 +314,7 @@ fn reap_journals_from<T: ProcessTable>(
     deadline: Duration,
     mut read_table: impl FnMut() -> Option<T>,
     owned: impl Fn(i32) -> bool,
+    coalition: impl Fn(&ProcessEntry) -> Option<u64>,
 ) -> ReapReport {
     let directory = state_dir.join(JOURNAL_DIRECTORY_NAME);
     let marker_path = directory.join(format!("writer-{runner_pid}.json"));
@@ -323,6 +328,13 @@ fn reap_journals_from<T: ProcessTable>(
     if marker.writer.is_alive() {
         return ReapReport::refused("runner_alive");
     }
+    let attributable = |entry: &ProcessEntry| {
+        owned(entry.pid)
+            && !marker
+                .coalition
+                .zip(coalition(entry))
+                .is_some_and(|(writer, other)| writer != other)
+    };
     let Ok(listing) = fs::read_dir(&directory) else {
         return ReapReport::refused("journal_unreadable");
     };
@@ -393,7 +405,7 @@ fn reap_journals_from<T: ProcessTable>(
             // cannot be proven either way, so it is never signalled, and the
             // proof is refused.
             if let Some(since) = unsampled_since {
-                let escaped = unattributed_orphans(&table, since, &journals, &owned);
+                let escaped = unattributed_orphans(&table, since, &journals, &attributable);
                 let roots: Vec<ProcessEntry> = table
                     .entries()
                     .iter()
@@ -480,7 +492,7 @@ fn unattributed_orphans(
     table: &dyn ProcessTable,
     since: u64,
     journals: &[(PathBuf, LineageState)],
-    owned: &dyn Fn(i32) -> bool,
+    attributable: &dyn Fn(&ProcessEntry) -> bool,
 ) -> Vec<i32> {
     let alive: HashMap<i32, u64> = table
         .entries()
@@ -505,12 +517,20 @@ fn unattributed_orphans(
                 && !journals
                     .iter()
                     .any(|(_, state)| state.members.get(&entry.pid) == Some(&entry.started))
-                && owned(entry.pid)
+                && attributable(entry)
         })
         .map(|entry| entry.pid)
         .collect();
     pids.sort_unstable();
     pids
+}
+
+fn coalition_of(entry: &ProcessEntry) -> Option<u64> {
+    let coalition = paperclip_process_table::coalition(entry.pid)?;
+    paperclip_process_table::read(entry.pid)
+        .entry()
+        .filter(|now| now.started == entry.started)
+        .map(|_| coalition)
 }
 
 #[cfg(target_os = "linux")]

@@ -8,6 +8,15 @@ If the user wants to hire their existing Dot, Grok Bot or Muse to act as a
 named Paperclip agent, start with the [personal agent playbook](../PERSONAL-AGENT-PLAYBOOK.md).
 Use the tracks below when an app supplies capabilities to Paperclip agents.
 
+If the integration is a **full cloud agent platform** spanning model inference,
+remote or bring-your-own-cloud (BYOC) execution environments, hired
+provider-hosted agents, or customer object storage, pair the connector track
+below with [AI-CONNECTIONS.md](./AI-CONNECTIONS.md),
+[PLUGIN_ENVIRONMENT_TASKS.md](../plugins/PLUGIN_ENVIRONMENT_TASKS.md),
+[AWS.md](./AWS.md) (when reusing company Workload Identity OIDC
+`AssumeRoleWithWebIdentity`), and
+[external-provider-and-environment-boundaries.mdc](../../rules/external-provider-and-environment-boundaries.mdc).
+
 > **How to use this playbook:** Start with **Phase 0 (Research-First, Then Interview)** to establish what users actually expect and choose the right **Track** before writing any code. Then load **only** the track guide(s) that match your connector.
 >
 > For one-command agent execution, invoke the [`create-connector`](../../.agents/skills/create-connector/SKILL.md) skill.

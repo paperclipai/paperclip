@@ -1,10 +1,30 @@
-import { and, eq, sql } from "drizzle-orm";
-import { agents, budgetReservations, companies, heartbeatRuns, nativeRunFinalizations, projects, type Db } from "@paperclipai/db";
+import { types as utilTypes } from "node:util";
+import { and, eq, is, sql } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
+import {
+  accountingDb,
+  agents,
+  budgetEvaluationWork,
+  budgetIncidents,
+  budgetPolicies,
+  budgetReservations,
+  companies,
+  heartbeatRuns,
+  nativeRunFinalizations,
+  projects,
+  type Db,
+} from "@paperclipai/db";
+import {
+  DATABASE_WORK_CHANNEL,
+  withSingleStatementDatabaseWork,
+} from "@paperclipai/db/work-signals";
 import { centsToUnits, unitsToCents } from "@paperclipai/shared";
 import { conflict, HttpError, notFound } from "../errors.js";
 import { withOperationAccountingTransaction, withPipelinedCompanyLockAccountingTransaction } from "./accounting-transaction.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { lockBudgetAdmissionControls } from "./budget-admission-controls.js";
+import { ensureCostSpendReadCacheHooks } from "./cost-spend-read-cache.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import {
   agentScopeFields,
   budgetServiceInTransaction,
@@ -62,6 +82,275 @@ export function peekBudgetReservationScopeHint(
     return null;
   }
   return { agentId: entry.agentId, projectId: entry.projectId };
+}
+
+function isLockNotAvailableError(error: unknown): boolean {
+  const seen = new Set<object>();
+  let current: unknown = error;
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    const candidate = current as { code?: unknown; cause?: unknown };
+    if (candidate.code === "55P03") return true;
+    current = candidate.cause;
+  }
+  return false;
+}
+
+function canUseSingleStatementAccountingFastPath(db: Db): boolean {
+  const txFn = (db as { transaction?: unknown }).transaction;
+  const hasMockTx = typeof txFn === "function" && "mock" in txFn;
+  return (
+    !is(db, PgTransaction) &&
+    !hasMockTx &&
+    !utilTypes.isProxy(db) &&
+    typeof (db as { execute?: unknown })?.execute === "function"
+  );
+}
+
+async function trySingleCteReserveRunBudget(
+  db: Db,
+  companyId: string,
+  runId: string,
+  projectId: string | null,
+  ledgerScope: Record<string, unknown>,
+  agentIdHint: string,
+): Promise<(typeof budgetReservations.$inferSelect & { reused: false }) | null> {
+  if (!canUseSingleStatementAccountingFastPath(db)) return null;
+  const targetDb = accountingDb(db);
+  ensureCostSpendReadCacheHooks(targetDb);
+  const zeroAmountCents = unitsToCents(0n);
+  const mergedLedgerScopePatchJson = JSON.stringify({ ...ledgerScope, projectId });
+
+  let row:
+    | {
+        id: string;
+        company_id: string;
+        run_id: string | null;
+        agent_id: string | null;
+        project_id: string | null;
+        amount_cents: string;
+        state: typeof budgetReservations.$inferSelect.state;
+        provider_started_at: Date | string | null;
+        settled_at: Date | string | null;
+        created_at: Date | string;
+      }
+    | undefined;
+  try {
+    row = await withSingleStatementDatabaseWork(
+      targetDb,
+      async (workConn, { statementFenceToken, getCommitNotifications }) => {
+        await notifyDeliveryWork(workConn, DELIVERY_QUEUES.budgetEnforcement, companyId);
+        const commitNotifications = getCommitNotifications();
+        const rawRows = await targetDb.execute<{
+          id: string;
+          company_id: string;
+          run_id: string | null;
+          agent_id: string | null;
+          project_id: string | null;
+          amount_cents: string;
+          state: typeof budgetReservations.$inferSelect.state;
+          provider_started_at: Date | string | null;
+          settled_at: Date | string | null;
+          created_at: Date | string;
+        }>(sql`
+          WITH statement_fence AS MATERIALIZED (
+            SELECT pg_advisory_xact_lock(hashtextextended(${statementFenceToken}, 0)) AS fenced
+          ),
+          snap_company AS MATERIALIZED (
+            SELECT c.id, c.xmin AS snap_xmin
+            FROM ${companies} AS c
+            WHERE EXISTS (SELECT 1 FROM statement_fence)
+              AND c.id = ${companyId}::uuid
+          ),
+          locked_company AS MATERIALIZED (
+            SELECT c.id, c.status, c.paused_at
+            FROM ${companies} AS c
+            INNER JOIN snap_company AS sc ON sc.id = c.id
+            WHERE c.id = ${companyId}::uuid
+              AND c.xmin = sc.snap_xmin
+            FOR SHARE NOWAIT
+          ),
+          locked_project AS MATERIALIZED (
+            SELECT p.id, p.paused_at
+            FROM ${projects} AS p
+            WHERE ${projectId !== null}
+              AND EXISTS (SELECT 1 FROM locked_company)
+              AND p.id = ${projectId}::uuid
+              AND p.company_id = ${companyId}::uuid
+            FOR SHARE NOWAIT
+          ),
+          locked_agent AS MATERIALIZED (
+            SELECT a.id, a.status, a.lifecycle_state, a.lifecycle_holds
+            FROM ${agents} AS a
+            WHERE EXISTS (SELECT 1 FROM locked_company)
+              AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project))
+              AND a.company_id = ${companyId}::uuid
+              AND a.id = ${agentIdHint}::uuid
+            FOR SHARE NOWAIT
+          ),
+          locked_run AS MATERIALIZED (
+            SELECT
+              hr.id,
+              hr.company_id,
+              hr.agent_id,
+              hr.status,
+              hr.cost_accounted_at,
+              (hr.result_json->'cancellation' IS NOT NULL OR hr.result_json->'startupCancellation' IS NOT NULL) AS has_cancellation,
+              CASE
+                WHEN jsonb_typeof(hr.usage_json->'ledgerScope') = 'object' THEN hr.usage_json->'ledgerScope'
+                ELSE '{}'::jsonb
+              END AS prior_ledger_scope
+            FROM ${heartbeatRuns} AS hr
+            WHERE EXISTS (SELECT 1 FROM locked_company)
+              AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project))
+              AND EXISTS (SELECT 1 FROM locked_agent)
+              AND hr.id = ${runId}::uuid
+              AND hr.company_id = ${companyId}::uuid
+            FOR UPDATE NOWAIT
+          ),
+          admitted AS MATERIALIZED (
+            SELECT lr.*
+            FROM locked_run AS lr
+            INNER JOIN locked_company AS lc ON lc.id = lr.company_id
+            INNER JOIN locked_agent AS la ON la.id = lr.agent_id
+            WHERE lc.status <> 'paused'
+              AND lc.paused_at IS NULL
+              AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project AS lp WHERE lp.paused_at IS NULL))
+              AND lr.agent_id = ${agentIdHint}::uuid
+              AND la.lifecycle_state = 'ready'
+              AND la.status NOT IN ('paused', 'terminated', 'pending_approval')
+              AND coalesce(jsonb_array_length(la.lifecycle_holds), 0) = 0
+              AND lr.cost_accounted_at IS NULL
+              AND lr.status IN ('queued', 'running')
+              AND NOT lr.has_cancellation
+              AND NOT EXISTS (
+                SELECT 1 FROM ${budgetReservations} AS br
+                WHERE br.company_id = ${companyId}::uuid
+                  AND br.run_id = ${runId}::uuid
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM ${budgetPolicies} AS bp
+                WHERE bp.company_id = ${companyId}::uuid
+                  AND bp.is_active = true
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM ${budgetIncidents} AS bi
+                WHERE bi.company_id = ${companyId}::uuid
+                  AND bi.status = 'open'
+              )
+          ),
+          inserted_reservation AS (
+            INSERT INTO ${budgetReservations} (
+              company_id,
+              run_id,
+              agent_id,
+              project_id,
+              amount_cents,
+              provider_started_at
+            )
+            SELECT
+              ${companyId}::uuid,
+              lr.id,
+              lr.agent_id,
+              ${projectId}::uuid,
+              ${zeroAmountCents},
+              now()
+            FROM admitted AS lr
+            RETURNING
+              id,
+              company_id,
+              run_id,
+              agent_id,
+              project_id,
+              amount_cents,
+              state,
+              provider_started_at,
+              settled_at,
+              created_at
+          ),
+          updated_run AS (
+            UPDATE ${heartbeatRuns} AS hr
+            SET
+              cost_accounting_pending = true,
+              usage_json = coalesce(hr.usage_json, '{}'::jsonb) || jsonb_build_object(
+                'accountingReceiptReady',
+                false,
+                'ledgerScope',
+                lr.prior_ledger_scope || ${mergedLedgerScopePatchJson}::jsonb
+              )
+            FROM admitted AS lr
+            WHERE hr.id = lr.id
+            RETURNING hr.id
+          ),
+          queued_eval AS (
+            INSERT INTO ${budgetEvaluationWork} (company_id, agent_id, project_id)
+            SELECT ${companyId}::uuid, lr.agent_id, ${projectId}::uuid
+            FROM admitted AS lr
+            RETURNING id
+          ),
+          notified AS (
+            SELECT count((pg_notify(${DATABASE_WORK_CHANNEL}, payload))::text) AS notified_count
+            FROM admitted
+            CROSS JOIN jsonb_array_elements_text(${JSON.stringify(commitNotifications)}::jsonb) AS notification(payload)
+          )
+          SELECT
+            ir.id,
+            ir.company_id,
+            ir.run_id,
+            ir.agent_id,
+            ir.project_id,
+            ir.amount_cents,
+            ir.state,
+            ir.provider_started_at,
+            ir.settled_at,
+            ir.created_at
+          FROM inserted_reservation AS ir
+          CROSS JOIN admitted AS lr
+          LEFT JOIN updated_run AS ur ON ur.id = lr.id
+          LEFT JOIN queued_eval AS qe ON true
+          CROSS JOIN notified AS nf
+        `);
+        const rows = Array.isArray(rawRows)
+          ? rawRows
+          : ((rawRows as { rows?: Array<Record<string, unknown>> } | null | undefined)?.rows ?? []);
+        return rows[0] as typeof row;
+      },
+    );
+  } catch (error) {
+    if (isLockNotAvailableError(error)) return null;
+    throw error;
+  }
+
+  if (!row) return null;
+  const reservation: typeof budgetReservations.$inferSelect & { reused: false } = {
+    id: row.id,
+    companyId: row.company_id,
+    runId: row.run_id,
+    promptInjectionInvocationId: null,
+    decisionInvocationId: null,
+    fastResponseRequestId: null,
+    responsibilitySummaryInvocationId: null,
+    agentId: row.agent_id,
+    projectId: row.project_id ?? null,
+    amountCents: String(row.amount_cents),
+    state: row.state,
+    providerStartedAt:
+      row.provider_started_at == null
+        ? null
+        : row.provider_started_at instanceof Date
+          ? row.provider_started_at
+          : new Date(row.provider_started_at),
+    settledAt: row.settled_at == null ? null : row.settled_at instanceof Date ? row.settled_at : new Date(row.settled_at),
+    createdAt: row.created_at instanceof Date ? row.created_at : new Date(row.created_at),
+    reused: false,
+  };
+  rememberBudgetReservationScopeHint(
+    companyId,
+    runId,
+    reservation.agentId ?? agentIdHint,
+    reservation.projectId ?? null,
+  );
+  return reservation;
 }
 /** Native finalization takes its coordinator before issue/run locks. Recovery
  * admission uses the same order after the company accounting lock, so its
@@ -290,20 +579,35 @@ export async function reserveRunBudget(db: Db, companyId: string, runId: string,
     ]);
     if (recoveryLeaseOwner && !await extendOwnNativeRecoveryClaimInTransaction(tx, { companyId, runId, leaseOwner: recoveryLeaseOwner }))
       throw conflict("Native recovery no longer owns provider dispatch");
-    return { ...reservation, reused: false };
+    return {
+      ...reservation,
+      reused: false,
+    };
   };
 
   const result = await withBudgetSpan("budget.admission.reserve", async () => {
+    if (agentIdHint && !recoveryLeaseOwner) {
+      const fastReserved = await trySingleCteReserveRunBudget(
+        db,
+        companyId,
+        runId,
+        projectId,
+        ledgerScope,
+        agentIdHint,
+      );
+      if (fastReserved) return fastReserved;
+    }
     return agentIdHint && !recoveryLeaseOwner
       ? withPipelinedCompanyLockAccountingTransaction(
           db,
           companyId,
           async (tx) => {
-            // Pipeline company existence/share lock + project/agent share locks +
-            // run update lock + existing reservation + candidate policies in one
-            // single round-trip wave in strict lock order:
-            // companies -> projects -> agents -> heartbeat_runs.
-            const [companyRows, projectRows, agentRows, runRows, existingRows, candidatePolicies] = await Promise.all([
+            // Acquire company/project/agent share locks + run update lock first in
+            // strict lock order (`companies -> projects -> agents -> heartbeat_runs`),
+            // then read existing reservations and candidate policies in a fresh
+            // post-lock statement snapshot so an overlapping policy publication sees
+            // its newly committed `reservationCents`.
+            const [companyRows, projectRows, agentRows, runRows] = await Promise.all([
               tx.select({ id: companies.id, ...companyScopeFields }).from(companies).where(eq(companies.id, companyId)).for("share"),
               projectId
                 ? tx.select({ id: projects.id, ...projectScopeFields }).from(projects)
@@ -313,6 +617,8 @@ export async function reserveRunBudget(db: Db, companyId: string, runId: string,
                 .where(and(eq(agents.companyId, companyId), eq(agents.id, agentIdHint))).for("share"),
               tx.select(RESERVATION_RUN_COLUMNS).from(heartbeatRuns)
                 .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).for("update"),
+            ]);
+            const [existingRows, candidatePolicies] = await Promise.all([
               tx.select().from(budgetReservations)
                 .where(and(eq(budgetReservations.companyId, companyId), eq(budgetReservations.runId, runId))),
               buildCandidateBudgetPoliciesQuery(tx, companyId, agentIdHint, projectId),

@@ -1,9 +1,30 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, chatActions, heartbeatRuns, issues, projectWorkspaces } from "@paperclipai/db";
+import { publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
+import {
+  agents,
+  chatActions,
+  heartbeatRuns,
+  issues,
+  projectWorkspaces,
+} from "@paperclipai/db";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
 import { retryIdempotentDatabaseOperation, retryIdempotentDatabaseWave } from "../../database-retry.js";
 import { parseObject } from "../../adapters/utils.js";
+import { deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
+import { deriveTaskKeyWithHeartbeatFallback } from "./run-state.js";
+import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
+import { readHeartbeatWakeComments } from "./run-preparation.js";
+import { defaultWarmTurnPrepareCache, type WarmTurnEarlyFingerprintPrefetch } from "./warm-turn-prepare-cache.js";
+import {
+  loadWarmAttemptWave1Sidecar,
+  type WarmAttemptWave1SidecarResult,
+} from "./warm-attempt-sidecar.js";
+
+export {
+  loadWarmAttemptWave1Sidecar,
+  type WarmAttemptWave1SidecarResult,
+} from "./warm-attempt-sidecar.js";
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
@@ -113,7 +134,76 @@ export async function readWakeupActionIsFailedRunRetry(
   );
 }
 
-export type InitialRunAttemptResult =
+/**
+ * 1-RTT atomic checkout adoption for an already `in_progress` non-conversation
+ * task assigned to `agentId` whose preflight guards (assignable org chain, no
+ * active subtree pause hold, no unresolved dependency blockers) were verified
+ * in Wave 1. Returns `null` if any row predicate changed concurrently so the
+ * caller falls back fail-closed to `issuesSvc.checkout(...)`.
+ */
+export async function adoptInProgressIssueCheckoutFast(
+  db: Db,
+  params: {
+    companyId: string;
+    issueId: string;
+    agentId: string;
+    runId: string;
+  },
+): Promise<typeof issues.$inferSelect | null> {
+  const now = new Date();
+  const [updated] = await db
+    .update(issues)
+    .set({
+      checkoutRunId: params.runId,
+      executionRunId: params.runId,
+      executionLockedAt: now,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(issues.id, params.issueId),
+        eq(issues.companyId, params.companyId),
+        eq(issues.status, "in_progress"),
+        eq(issues.assigneeAgentId, params.agentId),
+        sql`(${issues.checkoutRunId} IS NULL OR ${issues.checkoutRunId} = ${params.runId}::uuid)`,
+        sql`(${issues.executionRunId} IS NULL OR ${issues.executionRunId} = ${params.runId}::uuid)`,
+      ),
+    )
+    .returning();
+  if (updated) {
+    publishDatabaseWorkSettled(db, "live_run_recovery");
+  }
+  return updated ?? null;
+}
+
+export type InitialRunAttemptPrefetchedWave1<
+  TIssueContext = unknown,
+  TRuntimeState = unknown,
+  TTaskSession = unknown,
+  TEnvironment = unknown,
+  TWakeComments = unknown,
+> = {
+  hintedIssueId: string | null;
+  hintedTaskKey: string | null;
+  hintedWakeCommentIds: string[];
+  hintedCandidateEnvironmentId: string | null;
+  issueContext: TIssueContext | null;
+  sidecar: WarmAttemptWave1SidecarResult;
+  runtimeState: TRuntimeState;
+  taskSession: TTaskSession | null;
+  candidateEnvironment: TEnvironment | null;
+  localEnvironment: TEnvironment | null;
+  wakeComments: TWakeComments;
+  readByEarlierTurnCommentIds: Set<string> | undefined;
+};
+
+export type InitialRunAttemptResult<
+  TIssueContext = unknown,
+  TRuntimeState = unknown,
+  TTaskSession = unknown,
+  TEnvironment = unknown,
+  TWakeComments = unknown,
+> =
   | { status: "suppressed" }
   | { status: "missing" }
   | {
@@ -122,9 +212,22 @@ export type InitialRunAttemptResult =
       prefetchedAgent: ClaimedAgentRow | null;
       conversationIdentity: ConversationIdentityRow | null | undefined;
       wakeupActionIsFailedRunRetry: boolean | undefined;
+      prefetchedWave1?: InitialRunAttemptPrefetchedWave1<
+        TIssueContext,
+        TRuntimeState,
+        TTaskSession,
+        TEnvironment,
+        TWakeComments
+      >;
     };
 
-export async function loadInitialRunAttempt(params: {
+export async function loadInitialRunAttempt<
+  TIssueContext = unknown,
+  TRuntimeState = unknown,
+  TTaskSession = unknown,
+  TEnvironment = unknown,
+  TWakeComments = unknown,
+>(params: {
   db: Db;
   runId: string;
   attemptStartedAtMs: number;
@@ -135,7 +238,31 @@ export async function loadInitialRunAttempt(params: {
   releaseSuppressedRun: (runId: string) => Promise<void>;
   getRun: (runId: string) => Promise<ClaimedRunRow | null>;
   timeInitialWave: <T>(work: () => Promise<T>) => Promise<T>;
-}): Promise<InitialRunAttemptResult> {
+  buildWarmWave1Loaders?: (prefetched: ClaimedRunPrefetchEntry) => {
+    hintedIssueId: string | null;
+    hintedTaskKey: string | null;
+    hintedWakeCommentIds: string[];
+    hintedCandidateEnvironmentId: string | null;
+    checkFailedRetry: boolean;
+    loadIssueContext: () => Promise<TIssueContext | null>;
+    loadRuntimeState: () => Promise<TRuntimeState>;
+    loadTaskSession: () => Promise<TTaskSession | null>;
+    loadCandidateEnvironment: () => Promise<TEnvironment | null>;
+    loadLocalEnvironment?: () => Promise<TEnvironment | null>;
+    loadWakeComments: () => Promise<TWakeComments>;
+    loadReadByEarlierTurn: () => Promise<Set<string> | undefined>;
+    onWave1Started?: () => void;
+    onWave1Aborted?: () => Promise<void>;
+  } | null;
+}): Promise<
+  InitialRunAttemptResult<
+    TIssueContext,
+    TRuntimeState,
+    TTaskSession,
+    TEnvironment,
+    TWakeComments
+  >
+> {
   const prefetched = params.prefetchCache.take(params.runId, {
     nowMs: params.attemptStartedAtMs,
     nativeLeaseOwner: params.nativeLeaseOwner,
@@ -143,6 +270,131 @@ export async function loadInitialRunAttempt(params: {
   });
 
   if (prefetched) {
+    const warmLoaders = params.buildWarmWave1Loaders?.(prefetched) ?? null;
+    if (warmLoaders) {
+      warmLoaders.onWave1Started?.();
+      const [
+        suppressionRes,
+        runRes,
+        issueContextRes,
+        sidecarRes,
+        runtimeRes,
+        taskSessionRes,
+        candidateEnvRes,
+        localEnvRes,
+        wakeCommentsRes,
+        readByEarlierRes,
+      ] = await params.timeInitialWave(() =>
+        retryIdempotentDatabaseWave([
+          () => params.getSchedulingSuppression(),
+          () => params.getRun(params.runId),
+          () => warmLoaders.loadIssueContext(),
+          () =>
+            loadWarmAttemptWave1Sidecar(params.db, {
+              companyId: prefetched.run.companyId,
+              agentId: prefetched.agent.id,
+              adapterType: prefetched.agent.adapterType,
+              taskKey: warmLoaders.hintedTaskKey,
+              runId: params.runId,
+              runResponsibleUserId: prefetched.run.responsibleUserId,
+              issueId: warmLoaders.hintedIssueId,
+              wakeupRequestId: prefetched.run.wakeupRequestId,
+              checkFailedRetry: warmLoaders.checkFailedRetry,
+              wakeCommentIds: warmLoaders.hintedWakeCommentIds,
+              nowMs: params.attemptStartedAtMs,
+            }),
+          () => warmLoaders.loadRuntimeState(),
+          () => warmLoaders.loadTaskSession(),
+          () => warmLoaders.loadCandidateEnvironment(),
+          () =>
+            warmLoaders.loadLocalEnvironment
+              ? warmLoaders.loadLocalEnvironment()
+              : Promise.resolve(null),
+          () => warmLoaders.loadWakeComments(),
+          () => warmLoaders.loadReadByEarlierTurn(),
+        ]),
+      );
+      if (suppressionRes.status === "rejected") {
+        await warmLoaders.onWave1Aborted?.();
+        throw suppressionRes.reason;
+      }
+      if (suppressionRes.value.suppressed) {
+        await warmLoaders.onWave1Aborted?.();
+        await params.releaseSuppressedRun(params.runId);
+        return { status: "suppressed" };
+      }
+      if (runRes.status === "rejected") {
+        await warmLoaders.onWave1Aborted?.();
+        throw runRes.reason;
+      }
+      if (!runRes.value) {
+        await warmLoaders.onWave1Aborted?.();
+        return { status: "missing" };
+      }
+      const freshRun = runRes.value;
+      const freshContext = parseObject(freshRun.contextSnapshot);
+      const freshIssueId = readNonEmptyString(freshContext.issueId);
+      const matchesHintedAgent = freshRun.agentId === prefetched.agent.id;
+      const matchesHintedIssue = freshIssueId === warmLoaders.hintedIssueId;
+      const matchesHintedWakeup = freshRun.wakeupRequestId === prefetched.run.wakeupRequestId;
+      const loadedIssue =
+        matchesHintedIssue && issueContextRes.status === "fulfilled"
+          ? (issueContextRes.value as (TIssueContext & Partial<ConversationIdentityRow>) | null)
+          : null;
+      const canUseWave1 =
+        matchesHintedAgent &&
+        matchesHintedIssue &&
+        matchesHintedWakeup &&
+        freshRun.status === "running" &&
+        issueContextRes.status === "fulfilled" &&
+        sidecarRes.status === "fulfilled" &&
+        runtimeRes.status === "fulfilled" &&
+        taskSessionRes.status === "fulfilled" &&
+        candidateEnvRes.status === "fulfilled" &&
+        localEnvRes.status === "fulfilled" &&
+        wakeCommentsRes.status === "fulfilled" &&
+        readByEarlierRes.status === "fulfilled";
+      if (!canUseWave1) {
+        await warmLoaders.onWave1Aborted?.();
+      }
+      return {
+        status: "ready",
+        run: freshRun,
+        prefetchedAgent: matchesHintedAgent ? prefetched.agent : null,
+        conversationIdentity:
+          matchesHintedIssue && issueContextRes.status === "fulfilled"
+            ? loadedIssue
+              ? {
+                  conversationAgentId: loadedIssue.conversationAgentId ?? null,
+                  conversationUserId: loadedIssue.conversationUserId ?? null,
+                }
+              : null
+            : undefined,
+        wakeupActionIsFailedRunRetry:
+          matchesHintedWakeup && sidecarRes.status === "fulfilled"
+            ? sidecarRes.value.wakeupActionIsFailedRunRetry
+            : undefined,
+        ...(canUseWave1
+          ? {
+              prefetchedWave1: {
+                hintedIssueId: warmLoaders.hintedIssueId,
+                hintedTaskKey: warmLoaders.hintedTaskKey,
+                hintedWakeCommentIds: warmLoaders.hintedWakeCommentIds,
+                hintedCandidateEnvironmentId: warmLoaders.hintedCandidateEnvironmentId,
+                issueContext: issueContextRes.value,
+                sidecar: sidecarRes.value,
+                runtimeState: runtimeRes.value,
+                taskSession: taskSessionRes.value,
+                candidateEnvironment: candidateEnvRes.value,
+                localEnvironment: localEnvRes.value,
+                wakeComments: wakeCommentsRes.value,
+                readByEarlierTurnCommentIds: readByEarlierRes.value,
+              },
+            }
+          : {}),
+      };
+    }
+
     const hintedContext = parseObject(prefetched.run.contextSnapshot);
     const hintedIssueId = readNonEmptyString(hintedContext.issueId);
     const hintedHasChatFailedRunRetryKey = Object.hasOwn(hintedContext, "chatFailedRunRetry");
@@ -381,25 +633,43 @@ export function loadPostCheckoutWorkspaceReads<TBoundWorkspace, TProjectContext>
   timeWorkspaceContext: <T>(work: () => Promise<T>) => Promise<T>;
   getStoredExecutionWorkspace: (companyId: string, executionWorkspaceId: string) => Promise<TBoundWorkspace | null>;
   loadProjectContext: (projectId: string | null | undefined) => Promise<TProjectContext>;
+  preloadedWorkspaceSelection?: typeof issues.$inferSelect["workspaceSelection"] | undefined;
+  hasPreloadedWorkspaceSelection?: boolean;
+  preloadedBoundWorkspacePromise?: Promise<TBoundWorkspace | null>;
+  preloadedProjectContextPromise?: Promise<TProjectContext>;
 }) {
-  const { db, companyId, issueId, externalProvider, scope, timeWorkspaceContext, getStoredExecutionWorkspace, loadProjectContext } = params;
+  const {
+    db,
+    companyId,
+    issueId,
+    externalProvider,
+    scope,
+    timeWorkspaceContext,
+    getStoredExecutionWorkspace,
+    loadProjectContext,
+  } = params;
   return Promise.all([
     issueId && !externalProvider
-      ? timeWorkspaceContext(() =>
-          retryIdempotentDatabaseOperation(() =>
-            db
-              .select({ intent: issues.workspaceSelection })
-              .from(issues)
-              .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))),
-          ),
-        )
+      ? params.hasPreloadedWorkspaceSelection
+        ? timeWorkspaceContext(() =>
+            Promise.resolve([{ intent: params.preloadedWorkspaceSelection ?? null }]),
+          )
+        : timeWorkspaceContext(() =>
+            retryIdempotentDatabaseOperation(() =>
+              db
+                .select({ intent: issues.workspaceSelection })
+                .from(issues)
+                .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))),
+            ),
+          )
       : Promise.resolve([]),
     !externalProvider && scope.executionWorkspaceId
-      ? timeWorkspaceContext(() =>
+      ? (params.preloadedBoundWorkspacePromise ??
+        timeWorkspaceContext(() =>
           retryIdempotentDatabaseOperation(() =>
             getStoredExecutionWorkspace(companyId, scope.executionWorkspaceId!),
           ),
-        )
+        ))
       : Promise.resolve(null as TBoundWorkspace | null),
     !externalProvider && !scope.executionWorkspaceId && scope.projectWorkspaceId
       ? timeWorkspaceContext(() =>
@@ -411,7 +681,7 @@ export function loadPostCheckoutWorkspaceReads<TBoundWorkspace, TProjectContext>
           ),
         )
       : Promise.resolve([]),
-    loadProjectContext(scope.taskProjectId),
+    params.preloadedProjectContextPromise ?? loadProjectContext(scope.taskProjectId),
   ]);
 }
 
@@ -425,22 +695,34 @@ export async function runTaskWorkspaceSelectionAtAdmission<TReadiness extends { 
   applyPendingSelection: () => Promise<boolean>;
   releaseAncestorBinding: () => Promise<boolean>;
   reconcileStaleProjectWorkspace: () => Promise<boolean>;
+  preloadedIssueProbe?: {
+    projectId: string | null;
+    executionWorkspaceId: string | null;
+    projectWorkspaceId: string | null;
+    workspaceSelection: typeof issues.$inferSelect["workspaceSelection"];
+    workspacePendingSelection: typeof issues.$inferSelect["workspacePendingSelection"];
+    boundWorkspaceSourceIssueId?: string | null;
+  } | null;
 }): Promise<{ readiness: TReadiness; selectionChanged: boolean }> {
   const [readiness, issueWorkspaceProbe] = await Promise.all([
     params.readReadiness(),
     params.canApplyWorkspaceSelection && params.issueId
-      ? params.db
-          .select({
-            projectId: issues.projectId,
-            executionWorkspaceId: issues.executionWorkspaceId,
-            projectWorkspaceId: issues.projectWorkspaceId,
-            workspaceSelection: issues.workspaceSelection,
-            workspacePendingSelection: issues.workspacePendingSelection,
-          })
-          .from(issues)
-          .where(and(eq(issues.id, params.issueId), eq(issues.companyId, params.companyId)))
-          .limit(1)
-          .then((rows) => rows[0] ?? null)
+      ? params.preloadedIssueProbe !== undefined
+        ? Promise.resolve(params.preloadedIssueProbe)
+        : params.db
+            .select({
+              projectId: issues.projectId,
+              executionWorkspaceId: issues.executionWorkspaceId,
+              projectWorkspaceId: issues.projectWorkspaceId,
+              workspaceSelection: issues.workspaceSelection,
+              workspacePendingSelection: issues.workspacePendingSelection,
+            })
+            .from(issues)
+            .where(and(eq(issues.id, params.issueId), eq(issues.companyId, params.companyId)))
+            .limit(1)
+            .then((rows) =>
+              rows[0] ? { ...rows[0], boundWorkspaceSourceIssueId: undefined } : null,
+            )
       : Promise.resolve(null),
   ]);
   if (!params.canApplyWorkspaceSelection || !params.issueId) {
@@ -450,7 +732,13 @@ export async function runTaskWorkspaceSelectionAtAdmission<TReadiness extends { 
     issueWorkspaceProbe?.workspacePendingSelection != null
       ? await params.applyPendingSelection()
       : false;
+  const boundToOwnIssue =
+    !changed &&
+    issueWorkspaceProbe?.executionWorkspaceId != null &&
+    issueWorkspaceProbe.boundWorkspaceSourceIssueId !== undefined &&
+    issueWorkspaceProbe.boundWorkspaceSourceIssueId === params.issueId;
   const needsAncestorReleaseCheck =
+    !boundToOwnIssue &&
     params.processLossRetryCount === 0 &&
     !(readiness && readiness.mode !== "fresh_isolated_workspace") &&
     (changed || issueWorkspaceProbe?.executionWorkspaceId != null);
@@ -471,5 +759,123 @@ export async function runTaskWorkspaceSelectionAtAdmission<TReadiness extends { 
   return {
     readiness,
     selectionChanged: changed || released || reconciledProjectWorkspace,
+  };
+}
+
+export function createWarmAttemptWave1Loaders<
+  TIssueContext,
+  TRuntimeState,
+  TTaskSession,
+  TEnvironment,
+  TSettings,
+>(params: {
+  db: Db;
+  runId: string;
+  timeIssueContext: <T>(work: () => Promise<T>) => Promise<T>;
+  timeRuntimeState: <T>(work: () => Promise<T>) => Promise<T>;
+  getIssueExecutionContext: (companyId: string, issueId: string) => Promise<TIssueContext | null>;
+  ensureRuntimeState: (agent: ClaimedAgentRow) => Promise<TRuntimeState>;
+  getTaskSession: (
+    companyId: string,
+    agentId: string,
+    adapterType: string,
+    taskKey: string,
+  ) => Promise<TTaskSession | null>;
+  getEnvironmentById: (id: string) => Promise<TEnvironment | null>;
+  ensureLocalEnvironment: () => Promise<TEnvironment>;
+  loadInstanceSettings: () => Promise<TSettings>;
+  onSettingsPrefetched: (promise: Promise<TSettings>) => void;
+  onEarlyFingerprintPrefetch: (prefetch: WarmTurnEarlyFingerprintPrefetch | null) => void;
+  getEarlyFingerprintPrefetch: () => WarmTurnEarlyFingerprintPrefetch | null;
+}) {
+  return (prefetched: ClaimedRunPrefetchEntry) => {
+    if (needsChatCompletionPreparation(prefetched.run)) return null;
+    const hintedContext = parseObject(prefetched.run.contextSnapshot);
+    const hintedIssueId = readNonEmptyString(hintedContext.issueId);
+    const hintedTaskKey = deriveTaskKeyWithHeartbeatFallback(hintedContext, null);
+    const hintedDerivedCommentId = deriveCommentId(hintedContext, null);
+    const hintedWakeCommentIds = [
+      ...new Set([
+        ...extractWakeCommentIds(hintedContext),
+        ...(hintedDerivedCommentId ? [hintedDerivedCommentId] : []),
+      ]),
+    ];
+    const hintedCandidateEnvironmentId = prefetched.agent.defaultEnvironmentId ?? null;
+    const checkFailedRetry = !Object.hasOwn(hintedContext, "chatFailedRunRetry");
+    let sharedLocalEnvPromise: Promise<TEnvironment> | null = null;
+    const getLocalEnvOnce = () => {
+      sharedLocalEnvPromise ??= params.ensureLocalEnvironment();
+      return sharedLocalEnvPromise;
+    };
+    return {
+      hintedIssueId,
+      hintedTaskKey,
+      hintedWakeCommentIds,
+      hintedCandidateEnvironmentId,
+      checkFailedRetry,
+      loadIssueContext: () =>
+        hintedIssueId
+          ? params.timeIssueContext(() =>
+              params.getIssueExecutionContext(prefetched.run.companyId, hintedIssueId),
+            )
+          : Promise.resolve(null),
+      loadRuntimeState: () =>
+        params.timeRuntimeState(() => params.ensureRuntimeState(prefetched.agent)),
+      loadTaskSession: () =>
+        hintedTaskKey
+          ? params.getTaskSession(
+              prefetched.run.companyId,
+              prefetched.agent.id,
+              prefetched.agent.adapterType,
+              hintedTaskKey,
+            )
+          : Promise.resolve(null),
+      loadCandidateEnvironment: () =>
+        hintedCandidateEnvironmentId
+          ? params.getEnvironmentById(hintedCandidateEnvironmentId)
+          : getLocalEnvOnce(),
+      loadLocalEnvironment: () => getLocalEnvOnce(),
+      loadWakeComments: () =>
+        readHeartbeatWakeComments(
+          params.db,
+          prefetched.run.companyId,
+          hintedIssueId,
+          hintedWakeCommentIds,
+        ),
+      loadReadByEarlierTurn: () =>
+        hintedIssueId &&
+        hintedWakeCommentIds.length > 0 &&
+        hintedWakeCommentIds.length <= 8
+          ? readByEarlierTurnCommentIds(params.db, {
+              companyId: prefetched.run.companyId,
+              issueId: hintedIssueId,
+              agentId: prefetched.agent.id,
+              commentIds: hintedWakeCommentIds,
+              currentRunId: params.runId,
+            }).catch(() => new Set<string>())
+          : Promise.resolve(undefined),
+      onWave1Started: () => {
+        const settingsPromise = params.loadInstanceSettings();
+        settingsPromise.catch(() => {});
+        params.onSettingsPrefetched(settingsPromise);
+        if (hintedIssueId) {
+          params.onEarlyFingerprintPrefetch(
+            defaultWarmTurnPrepareCache.startEarlyFingerprintPrefetch(params.db, {
+              key: {
+                companyId: prefetched.run.companyId,
+                agentId: prefetched.agent.id,
+                issueId: hintedIssueId,
+              },
+              selectedEnvironmentId: hintedCandidateEnvironmentId ?? undefined,
+              wakeCommentIds: hintedWakeCommentIds,
+            }),
+          );
+        }
+      },
+      onWave1Aborted: async () => {
+        await params.getEarlyFingerprintPrefetch()?.drain();
+        params.onEarlyFingerprintPrefetch(null);
+      },
+    };
   };
 }

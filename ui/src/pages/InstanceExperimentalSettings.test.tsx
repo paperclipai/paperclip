@@ -102,7 +102,7 @@ describe("InstanceExperimentalSettings", () => {
     await vi.waitFor(() => expect(container.querySelector("#experimental-enableCodeMode")).not.toBeNull());
     expect(container.querySelector('[role="alert"]')).toBe(warning);
     expect(container.querySelector('#experimental-legacy-ui')).toBe(first);
-    expect(container.querySelector('#experimental-dec-chat-layout')).not.toBeNull();
+    expect(container.querySelector('#experimental-dec-chat-layout')).toBeNull();
     expect(container.querySelector('#experimental-pinned-agent-grid')).toBeNull();
     expect(container.querySelector('#experimental-project-based-chats')).not.toBeNull();
     expect(container.querySelectorAll("h1")).toHaveLength(1);
