@@ -208,8 +208,8 @@ vi.mock("@/hooks/useArtifactsV1Enabled", () => ({
   useArtifactsV1Enabled: () => ({ enabled: false }),
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => false,
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => null,
 }));
 
 vi.mock("@/hooks/useHiddenSettings", () => ({
@@ -580,7 +580,7 @@ describe("Core pages content readiness gates", () => {
     expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 1 });
 
     state.chatAgents = makeQueryStub<Agent[]>({
-      data: [agentFixture],
+      data: [{ ...agentFixture, status: "terminated" }],
       status: "success",
       isPending: false,
       isLoading: false,
@@ -668,6 +668,16 @@ describe("Core pages content readiness gates", () => {
     await renderPage(<AgentChats />);
     expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 1 });
 
+    state.chatAgents = makeQueryStub<Agent[]>({
+      data: [{ ...agentFixture, status: "terminated" }],
+      status: "success",
+      fetchStatus: "idle",
+      isPending: false,
+      isLoading: false,
+      isFetching: false,
+      isFetched: true,
+      isSuccess: true,
+    });
     state.chatHistory = makeQueryStub<unknown[]>({
       data: [],
       status: "success",
@@ -684,6 +694,7 @@ describe("Core pages content readiness gates", () => {
       expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
     });
 
+    state.chatAgents = settledAgents;
     state.chatRecentIds = ["agent-1"];
     await renderPage(<AgentChats />);
     expect(state.navigate).toHaveBeenCalledWith("/chats/builder", { replace: true });

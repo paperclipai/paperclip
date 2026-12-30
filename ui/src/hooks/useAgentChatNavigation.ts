@@ -9,6 +9,7 @@ import { issuesApi } from "@/api/issues";
 import type { ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { useCompany } from "@/context/CompanyContext";
 import { useSidebar } from "@/context/SidebarContext";
+import { agentChatsListQuery } from "@/lib/agent-chats-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { useNavigate } from "@/lib/router";
@@ -31,11 +32,8 @@ export function useAgentChatNavigation() {
     refetchOnWindowFocus: false,
   });
   const chats = useQuery({
-    queryKey: queryKeys.agentChats.list(companyId, userId),
-    queryFn: ({ signal }) => agentChatsApi.list(companyId!, { signal }),
+    ...agentChatsListQuery(companyId ?? "", userId),
     enabled: enabled && !!companyId && sessionCurrent && chatChromeReady,
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
   });
   return { companyId, userId, enabled, loaded, agents, chats, session };
 }

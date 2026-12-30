@@ -15,6 +15,7 @@ it("uses inline feedback before falling back to history and checks receipts only
   const prompt = buildGrokRoutinePrompt("binding-fixture", "Grok fixture");
 
   expect(prompt).toMatch(/inline correction.*missing feedback.*get_task_history once/);
+  expect(prompt).toMatch(/nextCursor.*arguments\.feedbackCursor.*feedbackReceipt.*Remove feedbackCursor/);
   expect(prompt).toMatch(/paperclip_grok_operation_status only for pending operations or lost responses.*original request IDs/);
   expect(prompt).toMatch(/leaves feedback checks to you.*paperclip_grok_inbox.*50 items and nextCursor advances/);
 });
@@ -27,20 +28,32 @@ it("keeps idle task and managed intake guidance in connection setup", () => {
     expect(accessPrompt).toContain(`paperclip_grok_${tool}`);
     expect(routinePrompt).not.toContain(`paperclip_grok_${tool}`);
   }
-  expect(accessPrompt).toMatch(/paperclip_grok_request_turn.*already assigned.*paperclip_grok_request_work.*same request ID and arguments/);
+  expect(accessPrompt).toMatch(/paperclip_grok_request_turn.*stable UUID.*already assigned.*paperclip_grok_request_work/);
+  expect(accessPrompt).toMatch(/retryAfterMs before each check.*pickupCall unchanged.*receiptOnly: true.*original task and request IDs/);
+  expect(accessPrompt).toContain("Do not send the intake prompt again.");
+  expect(accessPrompt).toMatch(/schema lacks receiptOnly.*paperclip_grok_inbox only for an assignment whose runId exactly matches the receipt's runId/);
+  expect(accessPrompt).toContain("If this fallback is needed and the receipt has no runId, share taskUrl and stop.");
+  expect(accessPrompt).toMatch(/Stop checking when an offer or terminal admission receipt arrives.*Count pickup and inbox checks together.*five checks.*forbid status checks.*share taskUrl.*stop/);
+  expect(accessPrompt).toMatch(/returned offer.*assignment\.id.*Accept only if it is still offered.*this conversation.*without waiting for a routine wake/);
   expect(routinePrompt).not.toContain("paperclip_grok_request_turn");
   expect(routinePrompt).not.toContain("paperclip_grok_request_work");
 });
 
 it("checks the saved tools before requesting a single refresh and keeps discovery read-only", () => {
-  const prompt = GROK_BOT_REFRESH_TOOLS_PROMPT;
+  const [discovery, refresh, safety] = GROK_BOT_REFRESH_TOOLS_PROMPT.split("\n\n");
 
-  expect(prompt).toMatch(/paperclip_grok_get_task.*paperclip_grok_create_task.*status.*backlog.*todo.*If any tool or status option is missing or cannot be confirmed.*all installed MCP servers.*RestartMcpServers once/s);
-  expect(prompt).toContain("existing Paperclip connection");
-  expect(prompt).toContain("paperclip_grok_search_tasks");
-  expect(prompt).toContain("paperclip_grok_create_task");
-  expect(prompt).toContain("paperclip_grok_comment_task");
-  expect(prompt).toContain("paperclip_grok_update_task");
-  expect(prompt).toMatch(/Do not call any task tool.*paperclip_grok_request_turn.*assignment.*tool from another app/s);
-  expect(prompt).toContain("use those direct tools by default");
+  for (const tool of ["get_task", "search_tasks", "create_task", "comment_task", "update_task", "request_work"]) {
+    expect(discovery).toContain(`paperclip_grok_${tool}`);
+  }
+  expect(discovery).toContain("existing Paperclip connection");
+  expect(discovery).toContain('paperclip_grok_create_task accepts both "backlog" and "todo" for status');
+  expect(discovery).toContain("paperclip_grok_get_task accepts includeAttachments: true");
+  expect(discovery).toContain("paperclip_grok_request_work accepts receiptOnly: true");
+  expect(refresh).toMatch(/all checks pass.*skip the restart.*missing or cannot be confirmed.*all installed MCP servers/);
+  expect(refresh).toContain("The restart may affect other Bots.");
+  expect(refresh).toMatch(/other work is active on any affected connection or Bot.*cannot confirm the restart scope or that every affected connection and Bot is idle.*stop.*RestartMcpServers once/);
+  expect(refresh.split("Then recheck")[1]).toMatch(/all listed tools.*status options.*includeAttachments: true.*receiptOnly: true.*existing Paperclip connection/);
+  expect(safety).toMatch(/Do not call any task tool.*paperclip_grok_request_turn.*assignment.*tool from another app/);
+  expect(safety).toContain("Do not revoke access, re-pair");
+  expect(safety).toContain("use those direct tools by default");
 });

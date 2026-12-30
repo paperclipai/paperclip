@@ -121,12 +121,18 @@ rollout mode, and fails closed with the cap in the error once enforcement is
 active. Writes to the run's own source issue are not counted. Assignee self-comments do not
 wake the assignee, and a non-assignee comment cannot mint a mention grant.
 
-Direct task changes from an idle, verified Grok connection have no heartbeat
+Direct task changes from an idle, verified Dot or Grok connection have no heartbeat
 run. Paperclip admits up to 20 new creates, comments or edits per agent in a
 rolling minute. This shared limit counts attempts before task dispatch. Reusing
 a request ID with the same arguments reads the receipt without another attempt.
 Agent and authorizing user permissions both apply. Direct tools cannot resolve
-review decisions or take over a running task. See [Grok Bot](grok-bot-agent.md).
+review decisions or take over a running task. See [Dot](openai-dot-runner.md#using-paperclip-from-a-dot-conversation)
+and [Grok Bot](grok-bot-agent.md).
+
+[Muse](muse-personal-agent.md#requests-from-a-muse-conversation) has its own
+authenticated task reads, creation and comments. See the
+[personal agent playbook](PERSONAL-AGENT-PLAYBOOK.md) for each provider's
+authority and wake requirements.
 
 Agent @-mentions are context links only: they do not wake the mentioned agent,
 assign work, or forward comments to another task. Normal comment feedback still

@@ -19,14 +19,19 @@ import { getExecutionBlocker } from "../../../services/execution-blocker.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
 import { getNativeReviewAssignment } from "../../../services/native-runtime/native-review-participant.js";
-import { and, asc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { types as utilTypes } from "node:util";
+import { and, asc, eq, gte, inArray, is, isNull, lte, or, sql } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
   agents,
+  budgetIncidents,
+  budgetPolicies,
   budgetReservations,
   companies,
   connectionIntentDeliveries,
+  environmentLeases,
   heartbeatRuns,
   issueRecoveryActions,
   issueComments,
@@ -55,7 +60,11 @@ import {
   recheckAdmittedRunBudgetReadOnly,
   type RetainedBudgetScopeRows,
 } from "../../../services/budgets.js";
-import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInTransaction } from "../../../services/budget-reservations.js";
+import {
+  lockRunBudgetRecoveryOwnerInTransaction,
+  peekBudgetReservationScopeHint,
+  recheckRunBudgetReservationInTransaction,
+} from "../../../services/budget-reservations.js";
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isAuthorizedIssueTimerWake } from "../../../services/issue-timers.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
@@ -1726,9 +1735,227 @@ export function createPostgresRunDispatchAdapter(
     );
   }
 
+  function isLockNotAvailableError(error: unknown): boolean {
+    const seen = new Set<object>();
+    let current: unknown = error;
+    while (current && typeof current === "object" && !seen.has(current)) {
+      seen.add(current);
+      const candidate = current as { code?: unknown; cause?: unknown };
+      if (candidate.code === "55P03") return true;
+      current = candidate.cause;
+    }
+    return false;
+  }
+
+  function canUseSingleStatementDispatchFastPath(): boolean {
+    const txFn = (db as { transaction?: unknown }).transaction;
+    const hasMockTx = typeof txFn === "function" && "mock" in txFn;
+    return (
+      !is(db, PgTransaction) &&
+      !hasMockTx &&
+      !utilTypes.isProxy(db) &&
+      typeof (db as { execute?: unknown })?.execute === "function"
+    );
+  }
+
+  async function trySingleCteDispatchResolvedInteraction<T>(
+    input: DispatchResolvedInteractionInput<T>,
+  ): Promise<DispatchResolvedInteractionOutcome<T> | null> {
+    // Only take the single-statement dispatch CTE when continuation ownership /
+    // staleness gating is not requested (`enforceContinuationOwnership === false`,
+    // which is the steady-state warm chat and ordinary run path) AND the run is a
+    // coordinator-fenced native `paperclip_runner` execution (`runtime_mode = 'native'`
+    // with an active `native_run_finalizations` coordinator row).
+    //
+    // Why native-only is cancellation-safe without holding the DB row lock across
+    // synchronous callback entry:
+    // - Legacy adapters (such as `http`) neither call `onCancellationReady` nor
+    //   re-check durable DB cancellation before sending remote work, so they rely
+    //   on `withRunOwnershipLocks` holding `heartbeat_runs FOR UPDATE` through
+    //   synchronous `input.dispatch()` entry. All `runtime_mode !== 'native'` runs
+    //   fall back to `withRunOwnershipLocks`.
+    // - On `runtime_mode = 'native'` (`paperclip_runner`), cross-server Stop never
+    //   completes before controller acknowledgement (`native_stop_pending`), and
+    //   `executePaperclipNativeSession` immediately enters `native.coordinator.claim`,
+    //   which locks `native_run_finalizations` and `heartbeat_runs` `FOR UPDATE`
+    //   and aborts with `NativeCancellationPendingRecoveryError` before opening
+    //   any session or sending any remote provider work if Stop was recorded while
+    //   this CTE response was in transit.
+    if (
+      input.recoveryLeaseOwner ||
+      input.enforceContinuationOwnership !== false ||
+      !canUseSingleStatementDispatchFastPath()
+    ) {
+      return null;
+    }
+    const scopeHint = peekBudgetReservationScopeHint(input.companyId, input.runId);
+    if (!scopeHint) return null;
+
+    const projectId = scopeHint.projectId;
+    const agentId = scopeHint.agentId;
+    const nowIso = new Date().toISOString();
+    const claimPatchJson = JSON.stringify({
+      budgetDispatch: {
+        reservationId: input.reservationId,
+        recoveryLeaseOwner: null,
+        admittedAt: nowIso,
+        handedOffAt: nowIso,
+      },
+    });
+
+    let rawRows: unknown;
+    try {
+      rawRows = await db.execute<{ id: string }>(sql`
+        WITH snap_company AS MATERIALIZED (
+          SELECT c.id, c.xmin AS snap_xmin
+          FROM ${companies} AS c
+          WHERE c.id = ${input.companyId}::uuid
+        ),
+        locked_company AS MATERIALIZED (
+          SELECT c.id, c.status, c.paused_at
+          FROM ${companies} AS c
+          INNER JOIN snap_company AS sc ON sc.id = c.id
+          WHERE c.id = ${input.companyId}::uuid
+            AND c.xmin = sc.snap_xmin
+          FOR SHARE NOWAIT
+        ),
+        locked_project AS MATERIALIZED (
+          SELECT p.id, p.paused_at
+          FROM ${projects} AS p
+          WHERE ${projectId !== null}
+            AND EXISTS (SELECT 1 FROM locked_company)
+            AND p.id = ${projectId}::uuid
+            AND p.company_id = ${input.companyId}::uuid
+          FOR SHARE NOWAIT
+        ),
+        locked_agent AS MATERIALIZED (
+          SELECT a.id, a.adapter_type, a.status, a.lifecycle_state, a.lifecycle_holds
+          FROM ${agents} AS a
+          WHERE EXISTS (SELECT 1 FROM locked_company)
+            AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project))
+            AND a.company_id = ${input.companyId}::uuid
+            AND a.id = ${agentId}::uuid
+          FOR SHARE NOWAIT
+        ),
+        locked_run AS MATERIALIZED (
+          SELECT
+            ${heartbeatRuns.id} AS id,
+            ${heartbeatRuns.companyId} AS company_id,
+            ${heartbeatRuns.agentId} AS agent_id,
+            ${heartbeatRuns.status} AS status,
+            ${heartbeatRuns.runtimeMode} AS runtime_mode,
+            ${heartbeatRuns.nativeIssueId} AS native_issue_id,
+            ${heartbeatRuns.costAccountedAt} AS cost_accounted_at,
+            ${heartbeatRuns.resultJson} AS result_json,
+            ${heartbeatRuns.usageJson} AS usage_json
+          FROM ${heartbeatRuns}
+          LEFT JOIN ${budgetReservations}
+            ON ${budgetReservations.runId} = ${heartbeatRuns.id}
+           AND ${budgetReservations.companyId} = ${heartbeatRuns.companyId}
+           AND ${budgetReservations.id} = ${input.reservationId}::uuid
+          WHERE EXISTS (SELECT 1 FROM locked_company)
+            AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project))
+            AND EXISTS (SELECT 1 FROM locked_agent)
+            AND ${heartbeatRuns.id} = ${input.runId}::uuid
+            AND ${heartbeatRuns.companyId} = ${input.companyId}::uuid
+          FOR UPDATE OF ${heartbeatRuns} NOWAIT
+        ),
+        locked_reservation AS MATERIALIZED (
+          SELECT br.id, br.project_id
+          FROM ${budgetReservations} AS br
+          WHERE EXISTS (SELECT 1 FROM locked_run)
+            AND br.id = ${input.reservationId}::uuid
+            AND br.company_id = ${input.companyId}::uuid
+            AND br.run_id = ${input.runId}::uuid
+            AND br.agent_id = ${agentId}::uuid
+            AND br.state = 'held'
+          FOR UPDATE NOWAIT
+        ),
+        admitted AS MATERIALIZED (
+          SELECT lr.id, lr.company_id
+          FROM locked_run AS lr
+          INNER JOIN locked_company AS lc ON lc.id = lr.company_id
+          INNER JOIN locked_agent AS la ON la.id = lr.agent_id
+          INNER JOIN locked_reservation AS lres ON lres.id = ${input.reservationId}::uuid
+          WHERE lc.status = 'active'
+            AND lc.paused_at IS NULL
+            AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project AS lp WHERE lp.paused_at IS NULL))
+            AND lres.project_id IS NOT DISTINCT FROM ${projectId}::uuid
+            AND lr.agent_id = ${agentId}::uuid
+            AND la.adapter_type = 'paperclip_runner'
+            AND la.lifecycle_state = 'ready'
+            AND la.status NOT IN ('paused', 'terminated', 'pending_approval')
+            AND coalesce(jsonb_array_length(la.lifecycle_holds), 0) = 0
+            AND lr.status = ${input.expectedStatus}
+            AND lr.runtime_mode = 'native'
+            AND lr.native_issue_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM ${nativeRunFinalizations} AS nrf
+              WHERE nrf.company_id = lr.company_id
+                AND nrf.run_id = lr.id
+                AND nrf.issue_id = lr.native_issue_id
+                AND nrf.result_id IS NULL
+                AND nrf.phase NOT IN ('terminal_failure', 'committed', 'applied')
+            )
+            AND lr.cost_accounted_at IS NULL
+            AND lr.result_json->'cancellation' IS NULL
+            AND lr.result_json->'startupCancellation' IS NULL
+            AND lr.result_json->'nativeCancellation' IS NULL
+            AND lr.result_json->'executionCancellation' IS NULL
+            AND NOT (
+              coalesce(lr.usage_json->'budgetDispatch'->>'reservationId', '') = ${input.reservationId}
+              AND lr.usage_json->'budgetDispatch'->>'recoveryLeaseOwner' IS NULL
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM ${budgetPolicies} AS bp
+              WHERE bp.company_id = ${input.companyId}::uuid
+                AND bp.is_active = true
+                AND (
+                  bp.scope_type = 'company'
+                  OR (bp.scope_type = 'agent' AND bp.scope_id = ${agentId}::uuid)
+                  OR (${projectId !== null} AND bp.scope_type = 'project' AND bp.scope_id = ${projectId}::uuid)
+                  OR bp.scope_type NOT IN ('company', 'agent', 'project')
+                )
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM ${budgetIncidents} AS bi
+              WHERE bi.company_id = ${input.companyId}::uuid
+                AND bi.status = 'open'
+            )
+        )
+        UPDATE ${heartbeatRuns} AS hr
+        SET usage_json = coalesce(hr.usage_json, '{}'::jsonb) || ${claimPatchJson}::jsonb
+        FROM admitted
+        WHERE hr.id = admitted.id
+          AND hr.company_id = admitted.company_id
+        RETURNING hr.id
+      `);
+    } catch (error) {
+      if (isLockNotAvailableError(error)) return null;
+      throw error;
+    }
+
+    const rows = Array.isArray(rawRows)
+      ? rawRows
+      : ((rawRows as { rows?: Array<{ id: string }> } | null | undefined)?.rows ?? []);
+    if (rows.length === 0) return null;
+
+    let resultPromise: Promise<T>;
+    try {
+      resultPromise = Promise.resolve(input.dispatch(() => {}));
+    } catch (error) {
+      resultPromise = Promise.reject(error);
+    }
+    void resultPromise.catch(() => {});
+    return { dispatched: true as const, resultPromise };
+  }
+
   async function dispatchResolvedInteractionIfCurrent<T>(
     input: DispatchResolvedInteractionInput<T>,
   ): Promise<DispatchResolvedInteractionOutcome<T>> {
+    const fastDispatched = await trySingleCteDispatchResolvedInteraction(input);
+    if (fastDispatched) return fastDispatched;
+
     const dispatchLockedRun = async (
       tx: Db,
       run: HeartbeatRun,

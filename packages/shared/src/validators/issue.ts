@@ -2803,7 +2803,7 @@ export const upsertIssueDocumentSchema = z.object({
   baseRevisionId: z.string().guid().nullable().optional(),
 });
 
-export const restoreIssueDocumentRevisionSchema = z.object({});
+export const restoreIssueDocumentRevisionSchema = z.object({}).default({});
 
 export type IssueDocumentFormat = z.infer<typeof issueDocumentFormatSchema>;
 export type UpsertIssueDocument = z.infer<typeof upsertIssueDocumentSchema>;

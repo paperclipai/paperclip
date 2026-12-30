@@ -68,6 +68,7 @@ const mockInstanceSettingsService = vi.hoisted(() => ({
     enableNativeRunner?: boolean;
     enableMuse?: boolean;
     enableGrokBot?: boolean;
+    enableClaudeDuet?: boolean;
   }> => ({ enableManagedSandboxOnly: false })),
 }));
 
@@ -520,10 +521,10 @@ describe("agent test-environment route", () => {
     }
   });
 
-  it.each(["muse", "grok_bot"])("checks the managed sandbox for %s without requiring an AI connection", async provider => {
+  it.each(["muse", "grok_bot", "claude_duet"])("checks the managed sandbox for %s without requiring an AI connection", async provider => {
     const id = "11111111-1111-4111-8111-111111111111";
     mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: false,
-      enableNativeRunner: true, enableMuse: true, enableGrokBot: true });
+      enableNativeRunner: true, enableMuse: true, enableGrokBot: true, enableClaudeDuet: true });
     mockEnvironmentService.getById.mockResolvedValue({ id, companyId: "company-1", name: "Managed sandbox", driver: "plugin",
       config: { pluginKey: "test.plugin", driverKey: "tasks", driverConfig: {} } });
     mockPluginRunnerTaskDriver.mockResolvedValue({ driverKey: "tasks", supportedAdapters: [provider] });
@@ -558,6 +559,18 @@ describe("agent test-environment route", () => {
       expect(mockEnvironmentRuntime.acquireRunLease).not.toHaveBeenCalled();
       expect(testEnvironmentSpy).not.toHaveBeenCalled();
     } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("leaves Duet verification to its authenticated connector without probing the host", async () => {
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({
+      enableManagedSandboxOnly: false, enableClaudeDuet: true,
+    });
+    const res = await request(await createApp()).post("/api/companies/company-1/adapters/paperclip_runner/test-environment")
+      .send({ adapterConfig: { provider: "claude_duet", allowUnmeteredProvider: true } });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body).toMatchObject({ status: "warn", checks: [{ code: "external_runner_connection", level: "warn" }] });
+    expect(mockEnvironmentRuntime.acquireRunLease).not.toHaveBeenCalled();
+    expect(testEnvironmentSpy).not.toHaveBeenCalled();
   });
 
   it("reports a dot_workspace error when dotWorkspaceAccess is enabled on a managed or sandbox Dot environment", async () => {

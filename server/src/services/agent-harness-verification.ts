@@ -66,7 +66,7 @@ export function harnessVerificationDigest(input: {
 export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
   const verified = result.checks.some(check => check.level === "info" &&
     (/hello_probe_(passed|succeeded)$/.test(check.code) || check.code === "ai_connection_api_key_reverified" || check.code === "copilot_metadata_verified"
-      || (result.adapterType === "paperclip_runner" && (check.code === "cursor_cloud_account_ready" || check.code === "azure_foundry_profile_selected"))));
+      || (result.adapterType === "paperclip_runner" && (check.code === "cursor_cloud_account_ready" || check.code === "azure_foundry_profile_selected" || check.code === "aws_agentcore_runtime_profile_selected"))));
   const authenticationFailed = result.checks.some(check =>
     check.code === ADAPTER_AUTH_MISSING_CHECK_CODE || check.code === "COPILOT_AUTH_REQUIRED" || /_hello_probe_auth_required$/.test(check.code));
   const incomplete = !verified && (result.status === "warn" || result.checks.some(check => check.code.includes("hello_probe")));
@@ -98,8 +98,15 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
   async function verify(snapshot: LifecycleAgent): Promise<"complete" | "pending" | "waiting"> {
     const [agent] = await db.select().from(agents).where(and(eq(agents.id, snapshot.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion)));
     if (!agent) return "pending";
-    if (agent.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot"].includes(String(agent.adapterConfig.provider))) {
-      const binding = await dotRunnerBroker(db).bindingForAgent(agent.companyId, agent.id);
+    if (agent.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot", "claude_duet"].includes(String(agent.adapterConfig.provider))) {
+      const broker = dotRunnerBroker(db);
+      if (agent.adapterConfig.provider === "claude_duet" && !await broker.enabled("claude_duet")) return "waiting";
+      const binding = await broker.bindingForAgent(agent.companyId, agent.id);
+      if (agent.adapterConfig.provider === "claude_duet") {
+        // A connector check requests verification in the same transaction that records readiness.
+        return binding?.providerKind === "claude_duet" && binding.connected && binding.status === "ready" && binding.readyAt &&
+          binding.id === agent.adapterConfig.externalBindingId ? "complete" : "waiting";
+      }
       return binding?.status === "ready" && binding.wakeVerified && binding.id === agent.adapterConfig[agent.adapterConfig.provider === "grok_bot" ? "externalBindingId" : "dotBindingId"] ? "complete" : "pending";
     }
     if (agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "muse") {

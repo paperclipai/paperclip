@@ -6,8 +6,8 @@ import { BatchSpanProcessor, InMemorySpanExporter, TracerProvider, type SpanProc
 const sdk = vi.hoisted(() => ({ options: [] as Array<Record<string, unknown>>, start: vi.fn(), shutdown: vi.fn(async () => {}) }));
 vi.mock('../peer-version-check.js', () => ({ checkExactPeerVersions: () => ({ ok: true }) }));
 vi.mock('@opentelemetry/sdk-node', async () => {
-  const { BatchSpanProcessor } = await import('@opentelemetry/sdk-trace');
-  return { tracing: { BatchSpanProcessor: class extends BatchSpanProcessor {
+  const { BatchSpanProcessor, RandomIdGenerator, TraceIdRatioBasedSampler } = await import('@opentelemetry/sdk-trace');
+  return { tracing: { RandomIdGenerator, TraceIdRatioBasedSampler, BatchSpanProcessor: class extends BatchSpanProcessor {
     constructor(exporter: InMemorySpanExporter) { super({ exporter }); }
   } }, NodeSDK: class {
   constructor(options: Record<string, unknown>) { sdk.options.push(options); }
@@ -41,6 +41,10 @@ it('configures current plural SDK signal options so an opted-in trace exporter c
   await instrumentation.instrumentationReady;
   expect(sdk.options).toHaveLength(1);
   expect(sdk.options[0]).toMatchObject({ metricReaders: [], logRecordProcessors: [], traceExporter: expect.any(Object) });
+  expect(sdk.options[0].idGenerator).toMatchObject({
+    generateTraceId: expect.any(Function),
+    generateSpanId: expect.any(Function),
+  });
   expect(sdk.options[0]).not.toHaveProperty('metricReader');
   expect(sdk.options[0]).not.toHaveProperty('logRecordProcessor');
   expect(sdk.start).toHaveBeenCalledOnce();

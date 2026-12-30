@@ -23,7 +23,7 @@ const stubs = {
   "@/components/environment-variables-editor": "export const EnvironmentVariablesEditor = () => null;",
   "@/components/ScheduleEditor": `export const ScheduleEditor = () => null;
     export const describeSchedule = () => 'Every minute';`,
-  "@/hooks/useCloudHarnessPolicy": `export const useCloudHarnessPolicy = () => ({ isCloudHarnessAllowed: () => true });`,
+  "@/hooks/useHarnessPolicy": `export const useHarnessPolicy = () => ({ isCloudHarnessAllowed: () => true });`,
   "./composer-run-settings.css": "",
 };
 const compiled = await build({

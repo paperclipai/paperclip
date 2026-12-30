@@ -39,7 +39,6 @@ import {
   type MDXEditorMethods,
   headingsPlugin,
   imagePlugin,
-  linkDialogPlugin,
   linkPlugin,
   listsPlugin,
   markdownShortcutPlugin,
@@ -74,6 +73,7 @@ import { unescapeIntrawordUnderscores } from "../lib/underscore-markdown";
 import { unescapeEqualsSigns } from "../lib/equals-markdown";
 import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
 import { getProjectIcon } from "../lib/project-icons";
+import { applyTextareaPasteLink } from "../lib/paste-link";
 import { pasteNormalizationPlugin } from "../lib/paste-normalization";
 import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -1068,7 +1068,6 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       quotePlugin(),
       tablePlugin(),
       linkPlugin({ validateUrl: isSafeMarkdownLinkUrl }),
-      linkDialogPlugin(),
       mentionDeletionPlugin(),
       listEditingPlugin({ submitKeyRef }),
       pasteNormalizationPlugin(),
@@ -1546,6 +1545,29 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             autoSizeFallbackTextarea(event.target);
           }}
           onBlur={() => onBlur?.()}
+          onPaste={(event) => {
+            if (readOnly) return;
+            const pastedText = event.clipboardData?.getData("text/plain");
+            if (!pastedText) return;
+            const textarea = event.currentTarget;
+            const next = applyTextareaPasteLink(
+              {
+                value,
+                selectionStart: textarea.selectionStart ?? value.length,
+                selectionEnd: textarea.selectionEnd ?? value.length,
+              },
+              pastedText,
+            );
+            if (!next) return;
+            event.preventDefault();
+            onChange(next.value);
+            requestAnimationFrame(() => {
+              if (fallbackTextareaRef.current) {
+                fallbackTextareaRef.current.setSelectionRange(next.selectionStart, next.selectionEnd);
+                autoSizeFallbackTextarea(fallbackTextareaRef.current);
+              }
+            });
+          }}
           onKeyDown={(event) => {
             if (onSubmit && isSubmitShortcut(event)) {
               event.preventDefault();

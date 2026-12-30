@@ -5,7 +5,7 @@ import { ArrowLeft, Check, ChevronDown, Plus, RotateCcw, Search, UserRound, X, Z
 import { aiRuntimeConnectionBindingSchema, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
 import { agentDisplayAdapterType, getAdapterLabel } from "@/adapters/adapter-display-registry";
 import { agentsApi, type AdapterModel } from "@/api/agents";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { queryKeys } from "@/lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "@/lib/native-model-catalog";
 import { captureComposerModelCacheOwner, composerModelCacheScope, readCachedComposerModels, writeCachedComposerModels } from "@/lib/composer-model-cache";
@@ -86,6 +86,7 @@ function harnessLabel(agent: Agent | undefined): string {
 function unavailableModelReason(agent: Agent | undefined): string {
   if (!agent) return "Choose an agent to select its model and effort.";
   if (agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "muse") return "Muse chooses its model and effort. Paperclip has no per-task override.";
+  if (agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "claude_duet") return "Manage model and effort in Claude Duet.";
   if (agent?.adapterType === "process") return "This agent runs a command. Its harness does not expose a model or effort setting.";
   if (agent?.adapterType === "http") return "This agent calls an HTTP endpoint. The destination service chooses its model.";
   return "This gateway chooses its model remotely; Paperclip has no per-task model setting for it.";
@@ -133,16 +134,16 @@ export function ComposerRunSettingsPicker({
   const mobileViewportStyle = useMobileEntityPickerViewportStyle();
   const agentId = assigneeValue.startsWith("agent:") ? assigneeValue.slice(6) : "";
   const agent = agents.get(agentId);
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
   const modelSupported = supportsComposerModel(agent) && Boolean(agent && harnessPolicy.isCloudHarnessAllowed(agent.adapterType, agent.adapterConfig));
   const view = (requestedView === "models" && !modelSupported) || (requestedView === "agents" && !allowAssigneeChange)
     ? "settings"
     : requestedView;
   const provider = composerCatalogProvider(agent);
-  const isMuseRunner = agent?.adapterType === "paperclip_runner" && provider === "muse";
+  const providerControlsModel = agent?.adapterType === "paperclip_runner" && !supportsComposerModel(agent);
   useEffect(() => {
-    if (isMuseRunner && settings !== null) onSettingsChange(null);
-  }, [isMuseRunner, settings, onSettingsChange]);
+    if (providerControlsModel && settings !== null) onSettingsChange(null);
+  }, [providerControlsModel, settings, onSettingsChange]);
   const binding = aiRuntimeConnectionBindingSchema.safeParse(agent?.runtimeConfig?.aiConnection).data;
   const poolId = binding?.mode === "router" ? binding.connectionId : undefined;
   const nativeCatalog = nativeTaskModelCatalogOptions(agent);

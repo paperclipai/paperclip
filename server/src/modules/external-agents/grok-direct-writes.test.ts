@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import type { McpPrincipal } from "../../services/public-mcp/oauth.js";
-import { grokDirectWrites } from "./grok-direct-writes.js";
+import { directTaskWrites } from "./direct-task-writes.js";
 
-const create = grokDirectWrites.find((tool) => tool.name === "paperclip_grok_create_task")!;
-const comment = grokDirectWrites.find((tool) => tool.name === "paperclip_grok_comment_task")!;
-const update = grokDirectWrites.find((tool) => tool.name === "paperclip_grok_update_task")!;
+const create = directTaskWrites("paperclip_grok", "Grok Bot", "grok-mcp").find((tool) => tool.name === "paperclip_grok_create_task")!;
+const comment = directTaskWrites("paperclip_grok", "Grok Bot", "grok-mcp").find((tool) => tool.name === "paperclip_grok_comment_task")!;
+const update = directTaskWrites("paperclip_grok", "Grok Bot", "grok-mcp").find((tool) => tool.name === "paperclip_grok_update_task")!;
 const companyId = randomUUID();
 const agentId = randomUUID();
 const userId = randomUUID();
@@ -49,12 +49,19 @@ describe("Grok direct write capabilities", () => {
   });
 
   it("uses ordinary comment and update routes, with agent attribution and no run metadata", async () => {
-    const api = vi.fn().mockResolvedValueOnce({ id: "comment-1", issueId: taskId, authorAgentId: agentId, body: "Done" })
+    const commentId = randomUUID();
+    const api = vi.fn().mockResolvedValueOnce({ id: commentId, issueId: taskId, authorAgentId: agentId, body: "Done" })
       .mockResolvedValueOnce({ id: taskId, status: "done" });
     const a = comment.schema.parse({ taskId, requestId, body: "Done" });
-    expect(await comment.run(principal, { ...a, companyId }, api, origin)).toEqual({ comment: { id: "comment-1", issueId: taskId, authorAgentId: agentId } });
+    expect(await comment.run(principal, { ...a, companyId }, api, origin)).toEqual({
+      comment: { id: commentId, issueId: taskId, authorAgentId: agentId },
+      url: `${origin}/GROK/issues/${taskId}#comment-${commentId}`,
+    });
     const b = update.schema.parse({ taskId, requestId, status: "done" });
-    expect(await update.run(principal, { ...b, companyId }, api, origin)).toEqual({ task: { id: taskId, status: "done" } });
+    expect(await update.run(principal, { ...b, companyId }, api, origin)).toEqual({
+      task: { id: taskId, status: "done" },
+      url: `${origin}/GROK/issues/${taskId}`,
+    });
     expect(api.mock.calls).toEqual([
       [principal, "POST", `/issues/${taskId}/comments`, { body: "Done" }],
       [principal, "PATCH", `/issues/${taskId}`, { status: "done" }],

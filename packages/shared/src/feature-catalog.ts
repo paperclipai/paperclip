@@ -132,6 +132,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableClaudeDuet: {
+    title: "Claude Duet",
+    description: "Connect an existing Claude Duet to a named Paperclip agent. Requires an authenticated public HTTPS instance. Claude manages the model and does not report spending.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableGrokBot: {
     title: "Grok Bot",
     description: "Connect an existing Grok Bot as a Paperclip agent. Requires Paperclip Runner and an authenticated public HTTPS instance. Provider spending is not reported.",
@@ -156,6 +163,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     title: "Microsoft Teams Bot",
     description:
       "Show Microsoft Teams Bot setup and task conversation controls. Existing connections keep running when hidden; aggregator Microsoft Teams tool connections are unaffected.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
+  enableTelegramBot: {
+    title: "Telegram Bot",
+    description:
+      "Show Telegram Bot setup and task conversation controls independently of other experimental chat connectors. Existing connections keep running when hidden.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
@@ -196,6 +211,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableAwsAgentcore: {
+    title: "AWS Bedrock & AgentCore",
+    description:
+      "Show AWS Bedrock & AgentCore connections (Workload Identity OIDC or IAM keys) in Onboarding and Connectors, allow hiring custom AgentCore runtimes, and enable AWS AgentCore Runtime and BYO EKS + EFS environments.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableByocStorage: {
     title: "Company BYO Object Storage",
     description:
@@ -221,10 +244,10 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableCombinedInboxTasks: {
     title: "Combined Inbox + Task List",
     description:
-      "Inbox becomes a set of views inside Tasks: one Tasks row in the nav carries the unread badge, and a Views menu reaches every inbox and task view.",
+      "Enabled by default: Inbox is a set of views inside Tasks, one Tasks row in the nav carries the unread badge, and a Views menu reaches every inbox and task view. Set to false to restore the legacy separate Inbox.",
     tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
+    cloudDefault: true,
+    selfHostedDefault: true,
   },
   enableArtifactsV1: {
     title: "Artifacts V1",
@@ -235,10 +258,10 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     selfHostedDefault: true,
   },
   enableClassicTaskInterface: {
-    title: "Classic Task Interface",
+    title: "Classic Task Interface (compatibility)",
     description:
-      "Restore the pre-chat task detail page: the page-level header with inline description editor, the plain comment thread, and the fixed Properties sidebar. Chat-only features (streaming activity folding, inline plan/question cards, the three-mode composer) are unavailable in the classic view.",
-    tier: "preference",
+      "Deprecated compatibility key. Classic Task Interface has been removed; stored and managed values are ignored.",
+    tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
   },
