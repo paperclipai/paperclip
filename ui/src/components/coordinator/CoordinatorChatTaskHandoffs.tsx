@@ -36,6 +36,21 @@ export function getViewerScopedChatProjection<T>(
   });
 }
 
+/** All tasks of a chat's Tasks list, and of those the handoffs: the work that the chat itself started or sent.
+ * The other tasks only asked something in the chat, so its messages do not show them as its work. */
+export function splitChatTasks(pages: readonly ConversationTaskHandoffPage[], onVisit?: () => void) {
+  const tasks = new Map<string, ConversationTaskHandoff>();
+  const handoffs = new Map<string, ConversationTaskHandoff>();
+  for (const page of pages) {
+    for (const item of page.items) {
+      onVisit?.();
+      tasks.set(item.id, item);
+      if (item.origin !== "asked") handoffs.set(item.id, item);
+    }
+  }
+  return { tasks: [...tasks.values()], handoffs: [...handoffs.values()] };
+}
+
 /** Bounded, viewer-scoped source-chat projection, shared by chat and its Tasks tab. */
 export function useCoordinatorChatTaskHandoffs(issueId: string | null, conversationMode = true) {
   const queryClient = useQueryClient();
@@ -57,11 +72,11 @@ export function useCoordinatorChatTaskHandoffs(issueId: string | null, conversat
     getNextPageParam: page => page.nextCursor,
     });
   const accessUnavailable = !!query.error && "status" in query.error && [401, 403, 404].includes(Number(query.error.status));
-  const handoffs = useMemo(() => {
-    if (!enabled || !conversationMode || accessUnavailable) return [];
-    return [...new Map((query.data?.pages ?? []).flatMap(page => page.items).map(item => [item.id, item])).values()];
-  }, [enabled, conversationMode, query.data, accessUnavailable]);
-  return { ...query, handoffs, enabled: active };
+  const { tasks, handoffs } = useMemo(
+    () => splitChatTasks(!enabled || !conversationMode || accessUnavailable ? [] : query.data?.pages ?? []),
+    [enabled, conversationMode, query.data, accessUnavailable],
+  );
+  return { ...query, tasks, handoffs, enabled: active };
 }
 
 export function standaloneChatHandoffs(handoffs: ConversationTaskHandoff[], interactions: IssueThreadInteraction[]) {

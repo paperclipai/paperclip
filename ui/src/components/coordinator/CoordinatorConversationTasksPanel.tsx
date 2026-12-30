@@ -518,8 +518,8 @@ export function CoordinatorConversationTasksPanel({ conversationIssueId, company
   const tasksView = useQueryView(tasks);
   const waiting = ["loading", "reconnecting"].includes(tasksView.kind);
   const hasAssignedAgents = useMemo(
-    () => tasks.handoffs.some((task) => Boolean(task.assigneeAgentId)),
-    [tasks.handoffs],
+    () => tasks.tasks.some((task) => Boolean(task.assigneeAgentId)),
+    [tasks.tasks],
   );
   const agentById = useCompanyAgentMap(companyId, hasAssignedAgents);
   const reducedMotion = useChatTasksReducedMotion();
@@ -544,11 +544,11 @@ export function CoordinatorConversationTasksPanel({ conversationIssueId, company
   );
 
   const groups = useMemo(() => {
-    const visible = tasks.handoffs
+    const visible = tasks.tasks
       .filter(task => matchesTaskSearch({ identifier: task.identifier ?? null, title: task.title }, needle))
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
     return TASK_GROUPS.map(group => ({ group, tasks: visible.filter(task => (task.group ?? "working") === group) })).filter(entry => entry.tasks.length);
-  }, [tasks.handoffs, needle]);
+  }, [tasks.tasks, needle]);
 
   // Track only task IDs actually rendered within each open group's current page so
   // paged-out cross-section moves keep their normal exit animation instead of disappearing.
@@ -629,7 +629,7 @@ export function CoordinatorConversationTasksPanel({ conversationIssueId, company
 
     const nextById = new Map<string, TaskSnapshot>();
     let maxCreatedAtMs = tracker.newestCreatedAtMs;
-    for (const task of tasks.handoffs) {
+    for (const task of tasks.tasks) {
       const group: TaskGroup = task.group ?? "working";
       const createdAtMs = Date.parse(task.createdAt) || 0;
       if (createdAtMs > maxCreatedAtMs) maxCreatedAtMs = createdAtMs;
@@ -793,7 +793,7 @@ export function CoordinatorConversationTasksPanel({ conversationIssueId, company
     tracker.initialized = true;
   }, [
     conversationIssueId,
-    tasks.handoffs,
+    tasks.tasks,
     waiting,
     reducedMotion,
     openGroups,
