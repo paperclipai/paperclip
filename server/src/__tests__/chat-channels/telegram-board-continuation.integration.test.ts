@@ -19,6 +19,7 @@ import {
   issueTreeHolds,
 } from "@paperclipai/db";
 import { chatHistoryActionBlocks } from "../helpers/chat-history-proof.js";
+import { resumeDeferredChatWake } from "../../services/durable-chat-wakeup.js";
 import { initializeRunIdentity } from "../../services/run-identity.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { issueService } from "../../services/issues.js";
@@ -36,7 +37,10 @@ describeEmbeddedPostgres("chat channels: telegram board continuation", () => {
   let db!: TestDb;
   beforeAll(async () => {
     db = h.db;
-    await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
+    await instanceSettingsService(db).updateExperimental({
+      enableChatConnectors: true,
+      enableTelegramBot: true,
+    });
   });
 
   const {
@@ -420,17 +424,34 @@ describeEmbeddedPostgres("chat channels: telegram board continuation", () => {
     expect(pubs[1]!.state).toBe("published");
     expect(pubs[1]!.payload.attachmentIds).toEqual([attachment.id]);
 
-    // Insert a finished agent_wakeup_requests row matching the wakeup key and verify idleChatHistoryChecks
-    await db.insert(agentWakeupRequests).values({
+    // Simulate deferred_issue_execution hold: resumeDeferredChatWake must
+    // recheck authorization and resume the exact same durableChatRequest receipt.
+    await db
+      .update(agentWakeupRequests)
+      .set({
+        status: "deferred_issue_execution",
+        runId: null,
+        finishedAt: null,
+      })
+      .where(eq(agentWakeupRequests.id, boardAction!.id));
+    const wakeCountBeforeDeferred = wakeup.mock.calls.length;
+    await resumeDeferredChatWake(db, {
       companyId: fixture.companyId,
       agentId: fixture.assignedAgentId,
-      source: "automation",
-      triggerDetail: "system",
-      reason: "issue_commented",
-      idempotencyKey: `telegram-board-comment:${boardAction!.id}`,
-      status: "completed",
-      finishedAt: new Date(),
+      issueId: forumConv.issueId,
+      requestId: boardAction!.id,
+      recoverySweep: true,
     });
+    expect(wakeup.mock.calls.length).toBe(wakeCountBeforeDeferred + 1);
+    const deferredResumeCall = wakeup.mock.calls.at(-1)!;
+    expect(deferredResumeCall[1]?.durableChatRequest?.id).toBe(boardAction!.id);
+    expect(deferredResumeCall[1]?.durableChatRequest?.resumeDeferred).toBe(true);
+
+    // Mark the wakeup request completed and verify idleChatHistoryChecks
+    await db
+      .update(agentWakeupRequests)
+      .set({ status: "completed", finishedAt: new Date() })
+      .where(eq(agentWakeupRequests.id, boardAction!.id));
     expect(await chatHistoryActionBlocks(db, boardAction!.id)).toBe(false);
 
     // Agent reply return-path routes back to the exact Telegram forum topic

@@ -1018,7 +1018,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { publicationFiles } = createOutboundAttachments(db, { get storage() { return options.storage; } });
   const { authorizeInboundWakeup, authorizeGitHubTaskRetryBatch, authorizeInboundWorkStart, authorizeFastResponse } = createInboundWakeAuthority(db, { runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization });
   const { ingestAttachments, attachmentOmissionDetail } = createInboundAttachments(db, { authorizeInboundWakeup, lifecycleRuntimeFence, sanitizeFilename, issuesSvc, isExternalActionAuthorizationChange, redactError, resolveCredentials, fetchImpl, get storage() { return options.storage; } });
-  const { stageInboundWakeup, acceptInboundWakeup, settleRejectedInboundWakeups, processInboundWakeup, unregisterDeferredWakeOwner } = createInboundWakeups(db, { authorizeInboundWakeup, authorizeInboundWorkStart, attachmentOmissionDetail, isExternalActionAuthorizationChange, redactError, fetchImpl, get heartbeat() { return options.heartbeat; } });
+  const { stageInboundWakeup, acceptInboundWakeup, settleRejectedInboundWakeups, processInboundWakeup, unregisterDeferredWakeOwner } = createInboundWakeups(db, { authorizeInboundWakeup, authorizeInboundWorkStart, attachmentOmissionDetail, isExternalActionAuthorizationChange, redactError, fetchImpl, get heartbeat() { return options.heartbeat; }, resumeDeferredTelegramBoardWake: (scope, saved) => resumeDeferredTelegramBoardWake(scope, saved) });
   const { settleTelegramAttachmentOnlyFailure } = createTelegramAttachmentFailure(db, {
     attachmentOmissionDetail, runtimeContextForRecord, endpointRecord, stageProviderEffect, scheduleProviderEffect,
   });
@@ -1054,7 +1054,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { resolveSlackTaskStart } = createSlackTaskStartResolution(db, { endpointRecord, withCredentialMutationLease, runtimeFor, runtimeContextForRecord, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, sponsorAllowsGuest, nonDirectDestinationAllowed, finalizeSlackTaskStartFailure, admitConfirmedSlackTaskStart, get deferWebhookProcessing() { return options.deferWebhookProcessing; } });
   const { processPendingSlackBoardMessages } = createSlackBoardMessages(db, { endpointRecord, resolveCredentials, fetchImpl, get heartbeat() { return options.heartbeat; } });
   const { processPendingTeamsBoardMessages } = createTeamsBoardMessages(db, { endpointRecord, fetchImpl, get heartbeat() { return options.heartbeat; } });
-  const { processPendingTelegramBoardMessages } = createTelegramBoardMessages(db, { endpointRecord, fetchImpl, get heartbeat() { return options.heartbeat; } });
+  const { processPendingTelegramBoardMessages, resumeDeferredTelegramBoardWake } = createTelegramBoardMessages(db, { endpointRecord, fetchImpl, get heartbeat() { return options.heartbeat; } });
   const { handleSlackSlashCommand } = createSlackCommands(db, {
     runtime, runtimeFor, handleSdkMessage, stageProviderEffect, scheduleProviderEffect, ensurePrincipal,
     runtimeCallbackEndpoint, getPublicBaseUrl, canonicalProviderResourceId, nonDirectDestinationAllowed,

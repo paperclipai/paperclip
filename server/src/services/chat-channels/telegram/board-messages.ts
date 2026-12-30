@@ -7,10 +7,14 @@ import { withSlackBoardLease } from "../../slack-board-lease.js";
 import { slackBoardReplyBindings } from "../../slack-board-messages.js";
 import { authorizeTelegramBoardPublication } from "./board-authority.js";
 import { assertSlackBoardWorkAllowed } from "../../slack-board-resume.js";
-import { createDurableChatWakeupRequest } from "../../durable-chat-wakeup.js";
+import {
+  createDurableChatWakeupRequest,
+  type DeferredChatWakeDecline,
+} from "../../durable-chat-wakeup.js";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  agentWakeupRequests,
   chatActions,
   chatConversations,
   chatEndpoints,
@@ -315,5 +319,154 @@ export function createTelegramBoardMessages(
     }
   }
 
-  return { processPendingTelegramBoardMessages };
+  async function resumeDeferredTelegramBoardWake(
+    scope: {
+      companyId: string;
+      agentId: string;
+      issueId: string;
+      requestId: string;
+      recoverySweep?: boolean;
+    },
+    saved: typeof chatActions.$inferSelect,
+  ): Promise<DeferredChatWakeDecline | void> {
+    const [receipt] = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.id, scope.requestId),
+          eq(agentWakeupRequests.companyId, scope.companyId),
+          eq(agentWakeupRequests.agentId, scope.agentId),
+          eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        ),
+      );
+    if (!receipt || receipt.runId) return;
+    const sweep = scope.recoverySweep === true;
+    if (saved.status === "received") {
+      return sweep ? { retry: "source_pending" } : undefined;
+    }
+    if (
+      saved.status !== "processed" ||
+      saved.payload.agentId !== scope.agentId ||
+      saved.payload.issueId !== scope.issueId
+    ) {
+      return sweep ? { settle: "source_missing" } : undefined;
+    }
+    const issueId = String(saved.payload.issueId);
+    const userId = String(saved.payload.userId);
+    const agentId = String(saved.payload.agentId);
+    const commentId = String(saved.payload.commentId);
+
+    const currentEndpoint = await endpointRecord(saved.endpointId);
+    const [publication] = await db
+      .select()
+      .from(chatPublications)
+      .where(
+        and(
+          eq(chatPublications.companyId, saved.companyId),
+          eq(chatPublications.endpointId, saved.endpointId),
+          eq(chatPublications.commentId, commentId),
+        ),
+      )
+      .limit(1);
+    const [conversation] = saved.conversationId
+      ? await db
+          .select(chatConversationColumnsWithoutGuidance)
+          .from(chatConversations)
+          .where(
+            and(
+              eq(chatConversations.companyId, saved.companyId),
+              eq(chatConversations.id, saved.conversationId),
+            ),
+          )
+      : [];
+    const [issue] = await db
+      .select({ id: issues.id, identifier: issues.identifier })
+      .from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, saved.companyId)));
+    if (!currentEndpoint || !publication || !conversation || !issue) {
+      return sweep ? { settle: "source_missing" } : undefined;
+    }
+
+    const durableChatRequest = createDurableChatWakeupRequest({
+      id: saved.id,
+      companyId: saved.companyId,
+      agentId,
+      issueId,
+      commentId,
+      requestedByActorType: "user",
+      requestedByActorId: userId,
+      requestedAt: saved.createdAt,
+      resumeDeferred: true,
+      authorize: async (tx) => {
+        if (
+          !(await authorizeTelegramBoardPublication(
+            tx,
+            currentEndpoint.endpoint,
+            conversation,
+            publication,
+          ))
+        ) {
+          throw forbidden(
+            "The Telegram message author no longer has access to this conversation",
+          );
+        }
+        const [current] = await tx
+          .select()
+          .from(issues)
+          .where(
+            and(
+              eq(issues.id, issueId),
+              eq(issues.companyId, saved.companyId),
+              eq(issues.assigneeAgentId, agentId),
+            ),
+          )
+          .for("update");
+        if (!current) {
+          throw forbidden(
+            "The task is no longer assigned to the Telegram agent",
+          );
+        }
+        await assertSlackBoardWorkAllowed(tx as unknown as Db, current, "Telegram");
+      },
+    });
+
+    try {
+      await options.heartbeat.wakeup(agentId, {
+        source: "automation",
+        triggerDetail: "system",
+        reason: "issue_commented",
+        idempotencyKey: durableChatRequest.idempotencyKey,
+        durableChatRequest,
+        allowRunCoalescing: false,
+        requestedByActorType: "user",
+        requestedByActorId: userId,
+        payload: {
+          issueId,
+          commentId,
+          resumeIntent: true,
+          followUpRequested: true,
+        },
+        contextSnapshot: {
+          issueId,
+          taskId: issueId,
+          taskKey: issue.identifier ?? issueId,
+          wakeCommentId: commentId,
+          source: "issue.comment",
+          resumeIntent: true,
+          followUpRequested: true,
+        },
+      });
+    } catch (error) {
+      if (
+        error instanceof HttpError &&
+        [400, 403, 404, 409].includes(error.status)
+      ) {
+        return sweep ? { settle: "source_unauthorized" } : undefined;
+      }
+      throw error;
+    }
+  }
+
+  return { processPendingTelegramBoardMessages, resumeDeferredTelegramBoardWake };
 }
