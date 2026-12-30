@@ -20,6 +20,8 @@ export type PinnedNavigationItem = {
   label: string;
   to: string;
   icon: ReactNode;
+  end?: boolean;
+  active?: boolean;
   task?: { id: string; identifier: string | null; isUnreadForMe?: boolean };
   quickAction?: PinnedNavigationQuickAction;
 };
@@ -121,7 +123,14 @@ function PinnedItem({
   onEnterEditMode?: () => void;
 }) {
   const rowClassName = "design-sidebar-item design-sidebar-pinned-item";
-  const link = { to: item.to, label: item.label, iconNode: item.icon, className: rowClassName };
+  const link = {
+    to: item.to,
+    label: item.label,
+    iconNode: item.icon,
+    className: rowClassName,
+    end: item.end,
+    active: item.active,
+  };
   const disableDrag = touchMode && !editMode;
   const longPress = useTouchLongPress({
     enabled: Boolean(touchMode && !editMode && onEnterEditMode),
