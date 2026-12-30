@@ -43,7 +43,7 @@ import {
 import { agentRouteRef, agentUrl, cn } from "@/lib/utils";
 import { uiRefresh } from "@/lib/ui-refresh";
 import { AgentAvatar } from "./AgentAvatar";
-import { SidebarShortcutHint, sidebarShortcutLinkProps, useSidebarShortcutNumber, useSidebarShortcutPicked } from "./SidebarNumberShortcuts";
+import { SidebarShortcutHint, sidebarShortcutLinkProps, useSidebarShortcutNumber, useSidebarShortcutPick } from "./SidebarNumberShortcuts";
 import { AgentCharacter } from "./AgentCharacter";
 import { agentChatPinKey } from "./AgentChatPin";
 import { CliptoonAddSilhouette } from "./CliptoonAddSilhouette";
@@ -403,7 +403,8 @@ function SortableAgentGridTile({
   const itemNumber = useSidebarShortcutNumber(item.key);
   // A tile that is animating out no longer holds its number.
   const shortcutNumber = isPresent ? itemNumber : null;
-  const picked = useSidebarShortcutPicked(item.key) && isPresent && !prefersReducedMotion;
+  const pick = useSidebarShortcutPick(item.key);
+  const picked = pick > 0 && isPresent && !prefersReducedMotion;
   const canDrag = canPin && item.isPinned && isPresent && (!touchMode || editMode);
   const [menuOpen, setMenuOpen] = useState(false);
   const longPress = useTouchLongPress({
@@ -529,7 +530,11 @@ function SortableAgentGridTile({
           )}
         >
           <span
-            className={cn("relative inline-flex items-center justify-center", picked && "pinned-agent-picked-hop")}
+            className={cn(
+              "relative inline-flex items-center justify-center",
+              picked && "pinned-agent-picked-hop",
+              picked && pick % 2 === 0 && "pinned-agent-picked-hop-again",
+            )}
             data-working-animated={useLiveWorkingCharacter ? "true" : undefined}
           >
             <span
@@ -577,7 +582,7 @@ function SortableAgentGridTile({
               onMouseDown={(event) => event.stopPropagation()}
               onClick={(event) => event.stopPropagation()}
               className={cn(
-                "absolute right-0.5 top-0.5 flex size-5 items-center justify-center rounded-full bg-sidebar/90 text-muted-foreground transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:opacity-100 data-[state=open]:pointer-events-auto peer-data-[slot=sidebar-shortcut-hint]:opacity-0!",
+                "absolute right-0.5 top-0.5 flex size-5 items-center justify-center rounded-full bg-sidebar/90 text-muted-foreground transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:opacity-100 data-[state=open]:pointer-events-auto peer-data-[slot=sidebar-shortcut-hint]:invisible",
                 touchMode
                   ? editMode
                     ? "opacity-100 pointer-events-auto"

@@ -7,19 +7,21 @@ import { cn } from "@/lib/utils";
 const NO_NUMBERS: ReadonlyMap<string, number> = new Map();
 const NumbersContext = createContext(NO_NUMBERS);
 const HintsVisibleContext = createContext(false);
-const PickedContext = createContext<string | null>(null);
+/** `count` tells two picks of the same item apart. */
+type SidebarPick = { key: string; count: number };
+const PickContext = createContext<SidebarPick | null>(null);
 
 /**
  * Gives the first nine `keys` Cmd+1 … Cmd+9, in order. Holding Cmd re-renders
  * only the hints, not the sidebar around them.
  */
 export function SidebarNumberShortcuts({ keys, children }: { keys: readonly string[]; children: ReactNode }) {
-  const [pickedKey, setPickedKey] = useState<string | null>(null);
+  const [pick, setPick] = useState<SidebarPick | null>(null);
   useEffect(() => {
-    if (pickedKey === null) return;
-    const timer = window.setTimeout(() => setPickedKey(null), motionMilliseconds("--motion-sidebar-agent-picked"));
+    if (pick === null) return;
+    const timer = window.setTimeout(() => setPick(null), motionMilliseconds("--motion-sidebar-agent-picked"));
     return () => window.clearTimeout(timer);
-  }, [pickedKey]);
+  }, [pick]);
   const { available, hintsVisible } = useSidebarNumberShortcuts({
     enabled: keys.length > 0,
     // Click the link itself, so the shortcut can never drift from a real click.
@@ -28,7 +30,8 @@ export function SidebarNumberShortcuts({ keys, children }: { keys: readonly stri
       if (!link) return false;
       if (!repeat) {
         link.click();
-        setPickedKey(keys[index] ?? null);
+        const key = keys[index];
+        if (key !== undefined) setPick((last) => ({ key, count: (last?.count ?? 0) + 1 }));
       }
       return true;
     },
@@ -42,7 +45,7 @@ export function SidebarNumberShortcuts({ keys, children }: { keys: readonly stri
   return (
     <NumbersContext.Provider value={numbers}>
       <HintsVisibleContext.Provider value={hintsVisible}>
-        <PickedContext.Provider value={pickedKey}>{children}</PickedContext.Provider>
+        <PickContext.Provider value={pick}>{children}</PickContext.Provider>
       </HintsVisibleContext.Provider>
     </NumbersContext.Provider>
   );
@@ -53,9 +56,13 @@ export function useSidebarShortcutNumber(key: string): number | null {
   return useContext(NumbersContext).get(key) ?? null;
 }
 
-/** True for a moment after Cmd+number opens this item. */
-export function useSidebarShortcutPicked(key: string): boolean {
-  return useContext(PickedContext) === key;
+/**
+ * Above zero for a moment after Cmd+number opens this item. It changes with
+ * every pick, so a second pick can restart the reaction.
+ */
+export function useSidebarShortcutPick(key: string): number {
+  const pick = useContext(PickContext);
+  return pick?.key === key ? pick.count : 0;
 }
 
 /** Marks the link that Cmd+number clicks. */

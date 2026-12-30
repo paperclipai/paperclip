@@ -1631,6 +1631,8 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
     expect(hint.classList.contains("peer")).toBe(true);
     expect(hint.compareDocumentPosition(menuButton) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(hint.parentElement).toBe(menuButton.parentElement);
+    // Not just see-through: a click on the hint must reach the agent link, and Tab must skip the button.
+    expect(menuButton.classList.contains("peer-data-[slot=sidebar-shortcut-hint]:invisible")).toBe(true);
   });
 
   it("makes the picked agent hop, moves the hop to the next pick, then settles", () => {
@@ -1657,6 +1659,27 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
 
     pressNumber(2);
     expect(pickedAgents()).toEqual(["agent-mayer"]);
+  });
+
+  it("hops again and stays happy for the full time when the same agent is picked twice", () => {
+    mount(["agent-codie", "agent-mayer"]);
+    const pickedMs = motionMilliseconds("--motion-sidebar-agent-picked");
+    const restarted = () => container.querySelector(".pinned-agent-picked-hop")!.classList.contains("pinned-agent-picked-hop-again");
+    pressNumber(2);
+    const first = restarted();
+    wait(pickedMs - 1);
+    // A held key is not a new pick.
+    pressNumber(2, { repeat: true });
+    expect(restarted()).toBe(first);
+    pressNumber(2);
+    // CSS restarts an animation only when its name changes.
+    expect(restarted()).toBe(!first);
+    wait(pickedMs - 1);
+    expect(pickedAgents()).toEqual(["agent-mayer"]);
+    pressNumber(2);
+    expect(restarted()).toBe(first);
+    wait(pickedMs);
+    expect(pickedAgents()).toEqual([]);
   });
 
   it("does not hop for a mouse click", () => {
