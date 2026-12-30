@@ -943,7 +943,18 @@ export function createAdmitWakeBehindIssueExecution(deps: {
     // A resolved card never merges with comments or another card.
     const interactionReceipt = Boolean(input.contextSnapshot.interactionId || input.payload?.interactionId);
     const decision = decideWakeAdmission({
-      allowRunCoalescing: wakeMustNotJoinActiveRun(input.activeExecutionRun.contextSnapshot, input.contextSnapshot, interactionReceipt)
+      allowRunCoalescing: wakeMustNotJoinActiveRun(
+        input.activeExecutionRun.contextSnapshot,
+        input.contextSnapshot,
+        interactionReceipt,
+        {
+          activeRunIssueId:
+            input.activeExecutionRun.nativeIssueId ??
+            input.activeExecutionRun.issueId ??
+            null,
+          wakeIssueId: input.issueId,
+        },
+      )
         ? false : input.allowRunCoalescing,
       sameDurableActor,
       isSameExecutionAgent,

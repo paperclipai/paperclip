@@ -311,6 +311,8 @@ export type WakeAdmissionActiveExecutionRun = {
   id: string;
   agentId: string;
   status: string;
+  issueId?: string | null;
+  nativeIssueId?: string | null;
   contextSnapshot: unknown;
   wakeupRequestId?: string | null;
 };

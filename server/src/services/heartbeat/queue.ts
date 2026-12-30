@@ -6467,6 +6467,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 id: activeExecutionRun.id,
                 agentId: activeExecutionRun.agentId,
                 status: activeExecutionRun.status,
+                issueId: activeExecutionRun.issueId,
+                nativeIssueId: activeExecutionRun.nativeIssueId,
                 contextSnapshot: activeExecutionRun.contextSnapshot,
                 wakeupRequestId: activeExecutionRun.wakeupRequestId,
               },

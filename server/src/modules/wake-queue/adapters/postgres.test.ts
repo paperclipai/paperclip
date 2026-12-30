@@ -2140,6 +2140,47 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
         .toEqual({ taskKey: "issue-1", commentId: "fresh-input", ...history });
     });
 
+    it("refuses to coalesce a wake for another issue into a running run and leaves its contextSnapshot intact", async () => {
+      const companyId = await seedCompany();
+      const agentId = await seedAgent({ companyId });
+      const issueA = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_progress" });
+      const issueB = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_progress" });
+      const originalContext = {
+        issueId: issueA,
+        taskId: issueA,
+        wakeCommentId: "comment-on-issue-a",
+      };
+      const runId = await seedRun({ companyId, agentId, status: "running", contextSnapshot: originalContext });
+      await db.update(heartbeatRuns).set({ issueId: issueA, nativeIssueId: issueA }).where(eq(heartbeatRuns.id, runId));
+
+      const result = await db.transaction(async (tx) =>
+        createWakeAdmissionWriter(tx, companyId).coalesceIntoActiveExecutionRun({
+          companyId,
+          agentId,
+          activeExecutionRunId: runId,
+          activeExecutionRunStatus: "running",
+          mergedContextSnapshot: {
+            ...originalContext,
+            issueId: issueB,
+            taskId: issueB,
+            wakeReason: "issue_assigned",
+            source: "issue.assigned_work_invariant",
+          },
+          source: "assignment",
+          triggerDetail: "system",
+          payload: { issueId: issueB, mutation: "assigned_work_invariant" },
+          requestedByActorType: "system",
+          requestedByActorId: null,
+          idempotencyKey: null,
+        }),
+      );
+
+      expect(result).toBeNull();
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]?.contextSnapshot)
+        .toEqual(originalContext);
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.runId, runId))).toHaveLength(0);
+    });
+
     // Review test (b), the coalesce write: a foreign company affects no row
     // on the active execution run either.
     it("refuses to coalesce into a run for a company that does not own it, and leaves the run and the wake table untouched", async () => {

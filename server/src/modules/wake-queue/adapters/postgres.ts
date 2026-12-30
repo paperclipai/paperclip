@@ -1176,6 +1176,25 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
         eq(heartbeatRuns.agentId, input.agentId),
       )).for("update").limit(1);
       if (!current || current.status !== input.activeExecutionRunStatus || current.wakeupRequestId !== candidate.wakeupRequestId) return null;
+      // A run scoped to one issue must never absorb a wake for a different issue
+      // (for example when a running task checked out a secondary issue and holds
+      // its executionRunId). Overwriting contextSnapshot.issueId corrupts the
+      // live run's continuation source context.
+      const mergedIssueId =
+        readNonEmptyString(input.mergedContextSnapshot.issueId) ??
+        readNonEmptyString(input.mergedContextSnapshot.taskId);
+      if (mergedIssueId) {
+        const currentContext = parseObject(current.contextSnapshot);
+        const currentIssueScopes = [
+          readNonEmptyString(current.nativeIssueId),
+          readNonEmptyString(current.issueId),
+          readNonEmptyString(currentContext.issueId),
+          readNonEmptyString(currentContext.taskId),
+        ].filter((value): value is string => value !== null);
+        if (currentIssueScopes.some((scopeId) => scopeId !== mergedIssueId)) {
+          return null;
+        }
+      }
       const commentIds = queuedCommentIdsFromRunContext(input.mergedContextSnapshot);
       // A reviewed chat run attests one conversation. Never fold a message
       // into a run that already holds another conversation's messages; the

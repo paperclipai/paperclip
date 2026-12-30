@@ -1523,4 +1523,41 @@ describe("admitWakeBehindIssueExecution", () => {
     expect(writer.mergeIntoExistingDeferredWake).not.toHaveBeenCalled();
     expect(writer.insertNewDeferredWake).not.toHaveBeenCalled();
   });
+
+  it("defers instead of coalescing when the active execution run is scoped to a different issue", async () => {
+    const writer = createFakeAdmissionWriter();
+    const reader = createFakeAdmissionReader();
+    const helpers = createFakeAdmissionHelpers();
+    const admit = createAdmitWakeBehindIssueExecution({ reader, writer, helpers });
+
+    const result = await admit(admissionInput({
+      issueId: "issue-b",
+      activeExecutionRun: {
+        id: "run-issue-a",
+        agentId: "wake-agent",
+        status: "running",
+        issueId: "issue-a",
+        contextSnapshot: {
+          issueId: "issue-a",
+          taskId: "issue-a",
+          wakeCommentId: "comment-on-issue-a",
+        },
+      },
+      contextSnapshot: {
+        issueId: "issue-b",
+        taskId: "issue-b",
+        wakeReason: "issue_assigned",
+        source: "issue.assigned_work_invariant",
+      },
+      payload: { issueId: "issue-b", mutation: "assigned_work_invariant" },
+      wakeCommentId: null,
+    }));
+
+    expect(result).toEqual({ kind: "deferred" });
+    expect(writer.coalesceIntoActiveExecutionRun).not.toHaveBeenCalled();
+    expect(writer.insertNewDeferredWake).toHaveBeenCalledTimes(1);
+    expect(writer.insertNewDeferredWake).toHaveBeenCalledWith(expect.objectContaining({
+      payload: expect.objectContaining({ issueId: "issue-b" }),
+    }));
+  });
 });
