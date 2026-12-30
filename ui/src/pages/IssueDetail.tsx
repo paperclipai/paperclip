@@ -3042,6 +3042,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     ownsPage?: boolean;
     onTakePage?: () => void;
     onFocusComposer?: () => void;
+    onRegisterTaskPeek?: (open: ((target: TaskPanelPeekTarget) => void) | null) => void;
   };
   embeddedPanel?: EmbeddedTaskPanelHost;
 }) {
@@ -4126,6 +4127,12 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         }
       : null
   ), [streamlinedTaskDetailEnabled, issue?.id, issue?.identifier, handleOpenTaskInPanel, tasksOpenInSidePanel]);
+  const onRegisterTaskPeek = conversation?.onRegisterTaskPeek;
+  useEffect(() => {
+    if (!onRegisterTaskPeek) return;
+    onRegisterTaskPeek(streamlinedTaskDetailEnabled && issue?.id ? handleOpenTaskInPanel : null);
+    return () => onRegisterTaskPeek(null);
+  }, [onRegisterTaskPeek, streamlinedTaskDetailEnabled, issue?.id, handleOpenTaskInPanel]);
   const handleOpenTextAttachment = useCallback((id: string, title: string) => {
     if (!issue?.id) return;
     if (embeddedPanelRef.current) {

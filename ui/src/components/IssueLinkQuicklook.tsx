@@ -271,10 +271,6 @@ export function IssueQuicklookCard({
 
 export { ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS };
 
-function linksToPartOfTask(to: RouterDom.To) {
-  return typeof to === "string" ? to.includes("#") : Boolean(to.hash);
-}
-
 export const IssueLinkQuicklook = React.forwardRef<
   HTMLAnchorElement,
   React.ComponentProps<typeof RouterDom.Link> & {
@@ -426,7 +422,7 @@ export const IssueLinkQuicklook = React.forwardRef<
     && !peek!.currentTaskRefs.includes(issuePathId)
     && !peek!.currentTaskRefs.includes(peekRef)
     && !(data && peek!.currentTaskRefs.includes(data.id));
-  const autoOpensInSidePanel = peekable && Boolean(peek?.opensOnClick) && !linksToPartOfTask(to) && props.target !== "_blank";
+  const autoOpensInSidePanel = peekable && Boolean(peek?.opensOnClick) && props.target !== "_blank";
   const prefetchHandlers = useIssueNavigationPrefetch(issuePathId, issuePrefetch);
   const link = (
     <RouterDom.Link
@@ -471,7 +467,6 @@ export const IssueLinkQuicklook = React.forwardRef<
         if (
           peekable
           && props.target !== "_blank"
-          && (event.altKey || !linksToPartOfTask(to))
           && takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })
         ) {
           return;

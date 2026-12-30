@@ -19,6 +19,7 @@ async function render(value: TaskPanelPeek | null) {
     <MemoryRouter><QueryClientProvider client={client}><TaskPanelPeekContext.Provider value={value}>
       <IssueLinkQuicklook issuePathId="ACM-2" to="/issues/ACM-2">other</IssueLinkQuicklook>
       <IssueLinkQuicklook issuePathId="ACM-1" to="/issues/ACM-1">current</IssueLinkQuicklook>
+      <IssueLinkQuicklook issuePathId="ACM-1" to="/issues/ACM-1#interaction-1">current-decision</IssueLinkQuicklook>
       <IssueLinkQuicklook issuePathId="ACM-3" to="/issues/ACM-3#interaction-9">decision</IssueLinkQuicklook>
     </TaskPanelPeekContext.Provider></QueryClientProvider></MemoryRouter>,
   ));
@@ -54,11 +55,17 @@ it("leaves a plain click, a modified Alt-click and a link to the task on the pag
   expect(open).not.toHaveBeenCalled();
 });
 
-it("follows a link to one part of a task instead of opening the task in the panel", async () => {
+it("opens fragment links to other tasks in the side panel when opensOnClick is true, while leaving current-task and modified clicks alone", async () => {
   await render({ ...peek, opensOnClick: true });
-  click("decision");
+  expect(click("decision").defaultPrevented).toBe(true);
+  expect(open).toHaveBeenCalledWith({ taskRef: "ACM-3", title: null });
+  open.mockClear();
+
+  expect(click("decision", { metaKey: true }).defaultPrevented).toBe(false);
+  click("current-decision");
   expect(open).not.toHaveBeenCalled();
-  click("other");
+
+  expect(click("other").defaultPrevented).toBe(true);
   expect(open).toHaveBeenCalledExactlyOnceWith({ taskRef: "ACM-2", title: null });
 });
 

@@ -9,6 +9,8 @@ import type {
 } from "@paperclipai/shared";
 import { AlertTriangle, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, ExternalLink, FileText, GitBranch, ImagePlus, KeyRound, Loader2, Lock, MessageSquareQuote, MinusCircle, ShieldAlert, ThumbsUp, TriangleAlert, Wrench, X, XCircle } from "lucide-react";
 import { Link } from "@/lib/router";
+import { useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
+import { parseIssuePathIdFromPath } from "@/lib/issue-reference";
 import { appTabHref } from "@/pages/apps/app-tabs";
 import { formatAssigneeUserLabel } from "../lib/assignees";
 import { describeInteractionAudience, type InteractionAudienceDescription } from "../lib/interaction-audience";
@@ -4021,15 +4023,22 @@ function VerdictConsequenceChip({ verdict }: { verdict: RequestItemVerdictValue 
 }
 
 function ItemVerdictDeepLink({ item, interaction }: { item: RequestItemVerdictsItem; interaction: RequestItemVerdictsInteraction }) {
+  const peek = useTaskPanelPeek();
   const href = itemVerdictHref(item, interaction);
   if (!href) return null;
   const isInternal = !href.startsWith("/api/") && (href.startsWith("/") || href.startsWith("#"));
+  const issuePathId = isInternal ? parseIssuePathIdFromPath(href) : null;
+  const opensInSidePanel = Boolean(issuePathId && peek?.opensOnClick && !peek.currentTaskRefs.includes(issuePathId));
   const className =
     "inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1";
   const label = (
     <>
       Open
-      {isInternal ? <ArrowUpRight className="h-3 w-3" aria-hidden /> : <ExternalLink className="h-3 w-3" aria-hidden />}
+      {isInternal
+        ? opensInSidePanel
+          ? <ChevronRight className="h-3 w-3" aria-hidden />
+          : <ArrowUpRight className="h-3 w-3" aria-hidden />
+        : <ExternalLink className="h-3 w-3" aria-hidden />}
     </>
   );
   if (isInternal) {
