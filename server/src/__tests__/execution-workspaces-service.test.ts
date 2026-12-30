@@ -53,6 +53,7 @@ import {
   stopRuntimeServicesForExecutionWorkspace,
 } from "../services/workspace-runtime.ts";
 import { workspaceGitOperationScheduler } from "../services/workspace-git-operation-scheduler.ts";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -614,6 +615,105 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     }
   });
 
+  it.each(["shared_workspace", "isolated_workspace"] as const)(
+    "avoids terminal Git scans without delivery evidence for a primary %s and revisits new evidence",
+    async (mode) => {
+      const companyId = randomUUID();
+      const projectId = randomUUID();
+      const issueId = randomUUID();
+      const workspaceId = randomUUID();
+      const completedAt = new Date("2020-01-01T00:00:00Z");
+      await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "PAP" });
+      await db.insert(projects).values({ id: projectId, companyId, name: "Primary project", status: "in_progress" });
+      await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Complete", status: "done", completedAt });
+      await db.insert(executionWorkspaces).values({
+        id: workspaceId, companyId, projectId, sourceIssueId: issueId, mode, strategyType: "project_primary",
+        providerType: "local_fs", name: "Primary", status: "active", metadata: { createdByRuntime: false },
+        repoUrl: "https://github.com/paperclipai/paperclip.git", updatedAt: completedAt,
+      });
+      const inspect = vi.fn(async () => ({ git: null, warnings: [], statusInspectionSucceeded: true }));
+      const service = executionWorkspaceService(db, {
+        workspaceReaperCooldownDays: 0, workspaceCompactionDelayMs: 60_000, terminalWorkspaceInspectionBackoffMs: 300_000,
+        now: () => new Date(completedAt.getTime() + 1_000), inspectGitCloseReadiness: inspect,
+      });
+      expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedUndelivered: 1 });
+      expect(inspect).not.toHaveBeenCalled();
+      expect(await service.nextTerminalWorkspaceSweepAt()).toBe(completedAt.getTime() + 60_000);
+      expect(await service.getById(workspaceId)).toMatchObject({ status: "active" });
+
+      if (mode === "shared_workspace") {
+        await db.update(executionWorkspaces).set({ baseRef: "main" }).where(eq(executionWorkspaces.id, workspaceId));
+      } else {
+        await db.insert(issueWorkProducts).values({
+          companyId, issueId, executionWorkspaceId: workspaceId, type: "pull_request", provider: "github",
+          title: "Delivery", url: "https://github.com/paperclipai/paperclip/pull/10623", status: "open",
+        });
+      }
+      service.terminalWorkspaceWorkSettled(new Set([`issue:${issueId}`]));
+      expect(await service.sweepTerminalWorkspaces(50, undefined, { targets: { workspaceIds: [], issueIds: [issueId] } }))
+        .toMatchObject({ archived: 0, skippedUndelivered: 1 });
+      expect(inspect).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("loads the latest 100 PR products per issue in one wave and matches each workspace repository", async () => {
+    const companyId = randomUUID();
+    const projectId = randomUUID();
+    const first = randomUUID();
+    const second = randomUUID();
+    const updatedAt = new Date("2020-01-01T00:00:00Z");
+    const repoUrl = "https://github.com/paperclipai/paperclip";
+    await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "PAP" });
+    await db.insert(projects).values({ id: projectId, companyId, name: "Primary project", status: "in_progress" });
+    await db.insert(issues).values([first, second].map(id => ({
+      id, companyId, projectId, title: "Complete", status: "done", completedAt: updatedAt,
+    })));
+    const primary = {
+      companyId, projectId, mode: "shared_workspace", strategyType: "project_primary", providerType: "local_fs",
+      metadata: { createdByRuntime: false }, updatedAt, repoUrl,
+    };
+    await db.insert(executionWorkspaces).values([
+      { ...primary, name: "Outside limit", sourceIssueId: first },
+      { ...primary, name: "Matching", sourceIssueId: second },
+      { ...primary, name: "Different repository", sourceIssueId: second, repoUrl: "https://github.com/example/other" },
+    ]);
+    const pr = { companyId, type: "pull_request", provider: "github", title: "Delivery", status: "open" };
+    await db.insert(issueWorkProducts).values([
+      { ...pr, issueId: first, url: repoUrl + "/pull/1", updatedAt },
+      { ...pr, issueId: second, metadata: { url: repoUrl + "/pull/2" }, updatedAt },
+      ...Array.from({ length: 100 }, (_, index) => ({
+        ...pr, issueId: first, url: "https://github.com/example/other/pull/" + (index + 1),
+      })),
+    ]);
+
+    const url = externalUrl ?? tempDb!.connectionString;
+    const client = createDb(url);
+    const meter = meterDatabaseStatements(client, url);
+    try {
+      const inspect = vi.fn(async () => ({ git: null, warnings: [], statusInspectionSucceeded: true }));
+      const resolve = vi.fn(async () => ({ state: "open" as const, headRef: null, headSha: null }));
+      const service = executionWorkspaceService(client, {
+        workspaceReaperCooldownDays: 0, workspaceCompactionDelayMs: null,
+        inspectGitCloseReadiness: inspect, resolvePullRequestDetails: resolve,
+      });
+      meter.startLog();
+      const before = meter.read();
+      const result = await service.sweepTerminalWorkspaces(50, undefined, { compact: false });
+      const after = meter.read();
+      const reads = meter.stopLog().filter(entry => entry.sql.includes("issue_work_products"));
+      expect(reads).toHaveLength(1);
+      expect(reads[0]!.rows).toBe(101);
+      expect(after.statements - before.statements).toBe(4);
+      expect(after.waits - before.waits).toBe(2);
+      expect(result).toMatchObject({ checked: 3, archived: 0, skippedUndelivered: 3 });
+      expect(inspect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: "Matching" }));
+      expect(resolve).toHaveBeenCalledExactlyOnceWith(companyId, expect.objectContaining({ number: 2 }));
+    } finally {
+      meter.uninstall();
+      await client.$client.end({ timeout: 1 });
+    }
+  });
+
   it("backs off unchanged terminal candidates while unrelated commits wake the worker", async () => {
     await seedTerminalWorkspace();
     let clock = Date.now();
@@ -819,7 +919,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
 
   describe("delivery reads after a pooled disconnect", () => {
     const issueTreeFields = "id,status,completedAt,cancelledAt,updatedAt";
-    const pullRequestProductFields = "id,url,externalId,title,summary,metadata";
+    const pullRequestProductFields = "companyId,issueId,url,externalId,title,summary,metadata";
 
     function disconnected() {
       return new Error("Failed query", {
@@ -884,6 +984,23 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
         workspaceReaperCooldownDays: 0,
       });
     }
+
+    it("rebuilds the batched pull request read after a pooled disconnect", async () => {
+      const companyId = randomUUID(), projectId = randomUUID(), issueId = randomUUID();
+      const completedAt = new Date("2020-01-01T00:00:00Z");
+      await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "PAP" });
+      await db.insert(projects).values({ id: projectId, companyId, name: "Primary project", status: "in_progress" });
+      await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Complete", status: "done", completedAt });
+      await db.insert(executionWorkspaces).values({
+        companyId, projectId, sourceIssueId: issueId, mode: "shared_workspace", strategyType: "project_primary",
+        providerType: "local_fs", name: "Primary", metadata: { createdByRuntime: false },
+        repoUrl: "https://github.com/paperclipai/paperclip.git", updatedAt: completedAt,
+      });
+      const flaky = flakyDeliveryDb(1);
+      const result = await serviceFor(flaky.db).sweepTerminalWorkspaces(50, undefined, { compact: false });
+      expect(result).toMatchObject({ checked: 1, archived: 0, skippedUndelivered: 1 });
+      expect(flaky.attempts.get(pullRequestProductFields)).toBe(2);
+    });
 
     it("rebuilds the issue tree and pull request reads in close readiness", async () => {
       const seeded = await seedTerminalWorkspace({ mergedPr: true });
