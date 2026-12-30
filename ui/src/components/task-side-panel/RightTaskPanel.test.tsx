@@ -480,7 +480,7 @@ describe("RightTaskPanel", () => {
     expect(container.querySelector('[data-testid="right-task-open-full"]')?.getAttribute("href")).toBe("/issues/PAP-302");
   });
 
-  it("combines the back arrow and parent label into a single button on a one-step trail and splits when drilled deeper", async () => {
+  it("combines the back arrow and parent label into a single button across flat and nested breadcrumbs", async () => {
     const onSelect = vi.fn();
     await renderPanel({ parentCrumb: { label: "Tasks", onSelect } });
     const topbar = () => container.querySelector('[data-testid="right-task-topbar"]')!;
@@ -500,33 +500,64 @@ describe("RightTaskPanel", () => {
 
     await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Artifacts"]')!.click());
     expect(breadcrumb().textContent).toBe("TasksPAP-302Artifacts");
-    expect(back().getAttribute("aria-label")).toBe("Back to PAP-302");
-    expect(trailContainer.querySelectorAll("button")).toHaveLength(3);
+    const twoLevelButtons = [...trailContainer.querySelectorAll<HTMLButtonElement>("button")];
+    expect(twoLevelButtons).toHaveLength(2);
+    expect(twoLevelButtons[0]).toBe(back());
+    expect(twoLevelButtons[0]!.getAttribute("aria-label")).toBe("Back to Tasks");
+    expect(twoLevelButtons[0]!.textContent).toBe("Tasks");
+    expect(twoLevelButtons[0]!.querySelector("svg")).not.toBeNull();
+    expect(twoLevelButtons[1]!.textContent).toBe("PAP-302");
+    expect(twoLevelButtons[1]!.querySelector("svg")).toBeNull();
+    expect(topbar().querySelectorAll('button[aria-label^="Back to"]')).toHaveLength(1);
 
-    await act(async () => back().click());
+    const specBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Open spec")!;
+    await act(async () => specBtn.click());
+    expect(breadcrumb().textContent).toBe("TasksPAP-302ArtifactsArchitecture spec");
+    const threeLevelButtons = [...trailContainer.querySelectorAll<HTMLButtonElement>("button")];
+    expect(threeLevelButtons).toHaveLength(3);
+    expect(threeLevelButtons[0]).toBe(back());
+    expect(threeLevelButtons[0]!.getAttribute("aria-label")).toBe("Back to Tasks");
+    expect(threeLevelButtons[0]!.textContent).toBe("Tasks");
+    expect(threeLevelButtons[0]!.querySelector("svg")).not.toBeNull();
+    expect(threeLevelButtons[1]!.textContent).toBe("PAP-302");
+    expect(threeLevelButtons[2]!.textContent).toBe("Artifacts");
+
+    await act(async () => threeLevelButtons[1]!.click());
     expect(onSelect).not.toHaveBeenCalled();
     expect(trailContainer.querySelectorAll("button")).toHaveLength(1);
     expect(back().getAttribute("aria-label")).toBe("Back to Tasks");
     expect(back().textContent).toBe("Tasks");
+
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Artifacts"]')!.click());
     await act(async () => back().click());
     expect(onSelect).toHaveBeenCalledTimes(1);
   });
 
-  it("combines the back arrow and root task crumb into one button when drilled one level without a parent crumb", async () => {
+  it("combines the back arrow and root task crumb into one button across flat and nested trails without a parent crumb", async () => {
     await renderPanel();
 
-    const planBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Plan")!;
-    await act(async () => planBtn.click());
+    const artifactsBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Artifacts")!;
+    await act(async () => artifactsBtn.click());
 
-    const breadcrumb = container.querySelector('[data-testid="right-task-breadcrumb"]')!;
-    const trailContainer = breadcrumb.parentElement!;
-    const buttons = [...trailContainer.querySelectorAll<HTMLButtonElement>("button")];
-    expect(buttons).toHaveLength(1);
-    expect(buttons[0]!.getAttribute("aria-label")).toBe("Back to PAP-302");
-    expect(buttons[0]!.textContent).toBe("PAP-302");
-    expect(buttons[0]!.querySelector("svg")).not.toBeNull();
+    const breadcrumb = () => container.querySelector('[data-testid="right-task-breadcrumb"]')!;
+    const trailContainer = breadcrumb().parentElement!;
+    const oneLevelButtons = [...trailContainer.querySelectorAll<HTMLButtonElement>("button")];
+    expect(oneLevelButtons).toHaveLength(1);
+    expect(oneLevelButtons[0]!.getAttribute("aria-label")).toBe("Back to PAP-302");
+    expect(oneLevelButtons[0]!.textContent).toBe("PAP-302");
+    expect(oneLevelButtons[0]!.querySelector("svg")).not.toBeNull();
 
-    await act(async () => buttons[0]!.click());
+    const specBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Open spec")!;
+    await act(async () => specBtn.click());
+    const twoLevelButtons = [...trailContainer.querySelectorAll<HTMLButtonElement>("button")];
+    expect(twoLevelButtons).toHaveLength(2);
+    expect(twoLevelButtons[0]!.getAttribute("aria-label")).toBe("Back to PAP-302");
+    expect(twoLevelButtons[0]!.textContent).toBe("PAP-302");
+    expect(twoLevelButtons[0]!.querySelector("svg")).not.toBeNull();
+    expect(twoLevelButtons[1]!.textContent).toBe("Artifacts");
+    expect(twoLevelButtons[1]!.querySelector("svg")).toBeNull();
+
+    await act(async () => twoLevelButtons[0]!.click());
     expect(container.querySelector('[data-testid="right-task-breadcrumb"]')).toBeNull();
   });
 
@@ -570,8 +601,10 @@ describe("RightTaskPanel", () => {
     expect(container.querySelector('[data-testid="right-task-breadcrumb"]')?.textContent).toContain("spec");
 
     // Go back to Plan and trigger a workspace-file open via FileViewerContext
-    const backBtn = container.querySelector<HTMLButtonElement>('[aria-label^="Back to"]')!;
-    await act(async () => backBtn.click());
+    const planCrumb = [...container.querySelectorAll<HTMLButtonElement>('[data-testid="right-task-breadcrumb"] button')].find(
+      (b) => b.textContent === "Plan",
+    )!;
+    await act(async () => planCrumb.click());
     const openFileBtn = [...container.querySelectorAll("button")].find(
       (b) => b.textContent === "Open workspace file from plan",
     )!;
