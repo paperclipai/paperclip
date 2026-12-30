@@ -1,6 +1,8 @@
-import { and, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, eq, gt, is, isNull, sql } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import { createHash } from "node:crypto";
 import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { executeUnsafeSql, getUnsafeSqlClient } from "../prepared-statements.js";
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
 import { canonicalProviderPackJson, type ProviderPackIdentity } from "./remote-provider-pack-verification.js";
 import { assertNativeRunnerCheckpointOwner } from "./native-runner-checkpoint.js";
@@ -201,8 +203,164 @@ export async function recordNativeProviderPackAdmission(db: Db, input: Admission
   }
 }
 
+const FAST_ADMISSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const pendingBackgroundAdmissions = new Map<string, Promise<void>>();
+
+export async function settlePendingNativeProviderPackAdmission(runId: string): Promise<void> {
+  const pending = pendingBackgroundAdmissions.get(runId);
+  if (!pending) return;
+  await pending.catch(() => undefined);
+}
+
+const FAST_RECORD_NATIVE_PROVIDER_PACK_ADMISSION_SQL = `
+  with owner as (
+    select run_id
+    from native_run_finalizations
+    where run_id = $1::uuid
+      and company_id = $2::uuid
+      and issue_id = $3::uuid
+      and lease_owner = $4::text
+      and attempt = $5::integer
+      and controller_generation = $6::integer
+      and controller_boot_id = $7::text
+      and lease_expires_at > clock_timestamp()
+      and phase = 'observed'
+      and result_id is null
+    for update nowait
+  ), locked_run as (
+    select
+      id,
+      runner_profile_json,
+      (jsonb_typeof(runner_profile_json -> 'nativeProviderPackAdmissionState') = 'object'
+        and runner_profile_json #>> '{nativeProviderPackAdmissionState,schema}' = 'paperclip.native-provider-pack-admission-state.v1'
+        and runner_profile_json #>> '{nativeProviderPackAdmissionState,admissionEpoch}' = $9::text
+        and (runner_profile_json #>> '{nativeProviderPackAdmissionState,state}') in ('pending', 'verified', 'unknown')
+      ) as state_valid,
+      coalesce(runner_profile_json #>> '{nativeProviderPackAdmissionState,state}', '') as current_state,
+      (runner_profile_json -> 'nativeProviderPackAdmission' is not null
+        and jsonb_typeof(runner_profile_json -> 'nativeProviderPackAdmission') <> 'null'
+      ) as has_previous,
+      (runner_profile_json -> 'nativeProviderPackAdmissionRecovery' is not null
+        and jsonb_typeof(runner_profile_json -> 'nativeProviderPackAdmissionRecovery') <> 'null'
+      ) as has_recovery
+    from heartbeat_runs
+    where id = $1::uuid
+      and company_id = $2::uuid
+      and agent_id = $8::uuid
+      and native_issue_id = $3::uuid
+      and runtime_mode = 'native'
+      and status = 'running'
+      and exists (select 1 from owner)
+    for update
+  ), decision as (
+    select
+      lr.id,
+      lr.has_recovery,
+      case
+        when not lr.state_valid or lr.current_state = 'unknown' then 'refuse_no_write'
+        when not $10::boolean then 'write_unknown'
+        when not lr.has_previous and lr.current_state = 'pending' then 'write_verified'
+        when not lr.has_previous and lr.current_state = 'verified' then 'write_unknown'
+        else 'fallback'
+      end as action
+    from locked_run lr
+  ), updated_run as (
+    update heartbeat_runs r
+    set
+      runner_profile_json = coalesce(r.runner_profile_json, '{}'::jsonb) || (
+        case
+          when d.action = 'write_verified' and d.has_recovery then $13::jsonb
+          when d.action = 'write_verified' then $14::jsonb
+          when d.has_recovery then $11::jsonb
+          else $12::jsonb
+        end
+      ),
+      updated_at = $15::timestamptz
+    from decision d
+    where r.id = d.id
+      and d.action in ('write_verified', 'write_unknown')
+    returning d.action
+  )
+  select
+    (select count(*)::int from owner) as owner_count,
+    (select count(*)::int from locked_run) as run_count,
+    coalesce((select action from decision limit 1), 'no_row') as action,
+    (select count(*)::int from updated_run) as updated_count`;
+
 async function recordNativeProviderPackAdmissionOnce(db: Db, input: AdmissionInput): Promise<boolean> {
   const receipt = admittedNativeProviderPack(input.session, input.identity);
+  if (
+    !input.waitForClaim &&
+    !is(db, PgTransaction) &&
+    FAST_ADMISSION_UUID_RE.test(input.identity.runId) &&
+    FAST_ADMISSION_UUID_RE.test(input.identity.companyId) &&
+    FAST_ADMISSION_UUID_RE.test(input.identity.issueId) &&
+    FAST_ADMISSION_UUID_RE.test(input.identity.agentId)
+  ) {
+    const unsafeClient = getUnsafeSqlClient(db);
+    if (unsafeClient) {
+      const pendingBase = nativeProviderPackAdmissionPending(input.admissionEpoch);
+      const unknownState = { ...pendingBase, state: "unknown" as const };
+      const verifiedStatePatch = { ...pendingBase, state: "verified" as const };
+      const runFastSql = () => executeUnsafeSql<{
+        owner_count: number;
+        run_count: number;
+        action: string;
+        updated_count: number;
+      }>(unsafeClient, FAST_RECORD_NATIVE_PROVIDER_PACK_ADMISSION_SQL, [
+        input.identity.runId,
+        input.identity.companyId,
+        input.identity.issueId,
+        input.claim.leaseOwner,
+        input.claim.attempt,
+        input.claim.controllerGeneration,
+        input.claim.controllerBootId,
+        input.identity.agentId,
+        input.admissionEpoch,
+        receipt !== null,
+        JSON.stringify({
+          nativeProviderPackAdmissionRecovery: null,
+          nativeProviderPackAdmissionState: unknownState,
+        }),
+        JSON.stringify({
+          nativeProviderPackAdmissionState: unknownState,
+        }),
+        JSON.stringify({
+          ...(receipt ? { nativeProviderPackAdmission: receipt } : {}),
+          nativeProviderPackAdmissionRecovery: null,
+          nativeProviderPackAdmissionState: verifiedStatePatch,
+        }),
+        JSON.stringify({
+          ...(receipt ? { nativeProviderPackAdmission: receipt } : {}),
+          nativeProviderPackAdmissionState: verifiedStatePatch,
+        }),
+        new Date().toISOString(),
+      ]);
+      if (receipt === null) {
+        const prior = pendingBackgroundAdmissions.get(input.identity.runId) ?? Promise.resolve();
+        const task = prior
+          .catch(() => undefined)
+          .then(async () => {
+            await runFastSql();
+          })
+          .finally(() => {
+            if (pendingBackgroundAdmissions.get(input.identity.runId) === task) {
+              pendingBackgroundAdmissions.delete(input.identity.runId);
+            }
+          });
+        pendingBackgroundAdmissions.set(input.identity.runId, task);
+        void task.catch(() => undefined);
+        return false;
+      }
+      const [fast] = await runFastSql();
+      if (fast && fast.action !== "fallback") {
+        if (fast.action === "write_verified") {
+          return fast.updated_count === 1;
+        }
+        return false;
+      }
+    }
+  }
   return db.transaction(async tx => {
     // Bounds every lock wait below, including the run-row lock. A run-event
     // append holds that row FOR UPDATE for milliseconds; NOWAIT there lost the

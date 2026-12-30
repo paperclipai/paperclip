@@ -1,4 +1,4 @@
-import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
+import { liveRunRecoveryCommitNotifications, notifyLiveRunRecovery, publishLiveRunRecoverySettled } from "./live-run-recovery-notifications.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { readNativeEventEvidenceOutcome } from "./native-runtime/evidence-classifier.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -336,6 +336,79 @@ async function appendOrdinaryRunEvents(
     .map(row => ({ row, disposition: "committed" as const, highestContiguousSourceSeq: 0 }));
 }
 
+const RUN_EVENT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const APPEND_RECOVERY_ONLY_ORDINARY_RUN_EVENT_SQL = `
+  with allocated_run_event as (
+    update heartbeat_runs
+    set next_event_seq = next_event_seq + 1,
+        updated_at = $4::timestamptz
+    where id = $1::uuid and company_id = $2::uuid and agent_id = $3::uuid
+    returning company_id, id as run_id, agent_id, next_event_seq - 1 as seq
+  ), inserted as (
+    insert into heartbeat_run_events
+      (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload)
+    select allocated.company_id, allocated.run_id, allocated.agent_id, allocated.seq,
+      $5::text, $6::text, $7::text, $8::text, $9::text, $10::jsonb
+    from allocated_run_event allocated
+    returning *
+  ), notified as (
+    select pg_notify($11::text, payload)
+    from allocated_run_event
+    cross join jsonb_array_elements_text($12::jsonb) as notification(payload)
+  )
+  select inserted.*, (select count(*)::int from notified) as notified_count
+  from inserted`;
+
+async function appendRecoveryOnlyOrdinaryRunEvent(
+  targetDb: Db,
+  input: AppendHeartbeatRunEventInput,
+): Promise<AppendHeartbeatRunEventResult | null> {
+  const unsafeClient = getUnsafeSqlClient(targetDb);
+  if (
+    !unsafeClient ||
+    !RUN_EVENT_UUID_RE.test(input.runId) ||
+    !RUN_EVENT_UUID_RE.test(input.companyId) ||
+    !RUN_EVENT_UUID_RE.test(input.agentId)
+  ) {
+    return null;
+  }
+  input.assertWritable?.();
+  const scope = { companyId: input.companyId, runId: input.runId, agentId: input.agentId };
+  const notifications = JSON.stringify(liveRunRecoveryCommitNotifications(targetDb, scope));
+  try {
+    const inserted = await retryDeadlockVictim(() =>
+      executeUnsafeSql<Record<string, unknown>>(
+        unsafeClient,
+        APPEND_RECOVERY_ONLY_ORDINARY_RUN_EVENT_SQL,
+        [
+          input.runId,
+          input.companyId,
+          input.agentId,
+          new Date().toISOString(),
+          input.eventType,
+          input.stream ?? null,
+          input.level ?? null,
+          input.color ?? null,
+          input.message ?? null,
+          serializeJsonbParam(input.payload),
+          DATABASE_WORK_CHANNEL,
+          notifications,
+        ],
+      ),
+    );
+    if (inserted.length !== 1) throw new Error("heartbeat_run_event_binding_mismatch");
+    input.assertWritable?.();
+    return {
+      row: decodeRunEventRow(inserted[0]!),
+      disposition: "committed",
+      highestContiguousSourceSeq: 0,
+    };
+  } finally {
+    publishLiveRunRecoverySettled(targetDb, scope);
+  }
+}
+
 async function appendRunEvent(
   db: Db,
   input: AppendHeartbeatRunEventInput,
@@ -347,6 +420,20 @@ async function appendRunEvent(
   if (!input.runUpdate && !input.nativeSource && !input.retryExhaustion && !input.assertWritable && !Object.values(wakes).some(Boolean)) {
     const [receipt] = await appendOrdinaryRunEvents(targetDb, [input]);
     return receipt!;
+  }
+  const recoveryOnlyOrdinary =
+    wakes.recovery &&
+    !wakes.reassessment &&
+    !wakes.progress &&
+    !wakes.response &&
+    !wakes.retention &&
+    !input.nativeSource &&
+    !input.runUpdate &&
+    !input.retryExhaustion &&
+    !is(db, PgTransaction);
+  if (recoveryOnlyOrdinary) {
+    const receipt = await appendRecoveryOnlyOrdinaryRunEvent(targetDb, input);
+    if (receipt) return receipt;
   }
   const progressOnly = wakes.progress && !wakes.recovery && !wakes.reassessment && !wakes.response && !wakes.retention;
   if (input.nativeSource && !input.runUpdate && !input.retryExhaustion && (progressOnly || !Object.values(wakes).some(Boolean))

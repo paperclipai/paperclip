@@ -40,6 +40,16 @@ interface NativeQuestionCommandTarget {
 }
 
 const activeTargets = new Map<string, NativeQuestionCommandTarget>();
+const confirmedNoQuestionInteractions = new Set<string>();
+const MAX_CONFIRMED_NO_QUESTION_RUNS = 2_048;
+
+export function noteRunConfirmedNoQuestionInteractions(runId: string): void {
+  if (confirmedNoQuestionInteractions.size >= MAX_CONFIRMED_NO_QUESTION_RUNS && !confirmedNoQuestionInteractions.has(runId)) {
+    const oldest = confirmedNoQuestionInteractions.values().next().value;
+    if (oldest !== undefined) confirmedNoQuestionInteractions.delete(oldest);
+  }
+  confirmedNoQuestionInteractions.add(runId);
+}
 
 interface NativeQuestionIdentity {
   idempotencyKey?: string | null;
@@ -120,6 +130,7 @@ export async function projectNativeRuntimeRequest(input: {
   event: PrpEvent;
 }): Promise<AskUserQuestionsInteraction | null> {
   if (input.event.eventType !== "runtime_request.created") return null;
+  confirmedNoQuestionInteractions.delete(input.binding.runId);
   if (
     input.event.runId !== input.binding.runId
     || input.event.normalizedSessionId !== input.binding.normalizedSessionId
@@ -299,6 +310,23 @@ export async function flushNativeQuestionResponses(
 ): Promise<void> {
   const target = activeTargets.get(runId);
   if (!target) return;
+  if (confirmedNoQuestionInteractions.delete(runId)) {
+    return;
+  }
+  const hasAnswered = await db
+    .select({ id: issueThreadInteractions.id })
+    .from(issueThreadInteractions)
+    .where(
+      and(
+        eq(issueThreadInteractions.companyId, target.binding.companyId),
+        eq(issueThreadInteractions.issueId, target.binding.issueId),
+        eq(issueThreadInteractions.sourceRunId, runId),
+        eq(issueThreadInteractions.kind, "ask_user_questions"),
+        eq(issueThreadInteractions.status, "answered"),
+      ),
+    )
+    .limit(1);
+  if (hasAnswered.length === 0) return;
   const interactions = await issueThreadInteractionService(db).listForIssue(target.binding.issueId);
   for (const interaction of interactions) {
     if (
@@ -386,5 +414,8 @@ export function nativeQuestionCancellationIdentity(
 }
 
 export const nativeQuestionBridgeInternals = {
-  resetForTests: () => activeTargets.clear(),
+  resetForTests: () => {
+    activeTargets.clear();
+    confirmedNoQuestionInteractions.clear();
+  },
 };

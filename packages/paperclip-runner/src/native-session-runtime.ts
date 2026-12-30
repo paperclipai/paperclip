@@ -2706,6 +2706,8 @@ export async function executeNativeSession(
     // usable. Keep its terminal fingerprint so replay cannot execute it twice.
     persistedSession = { ...persistedSession, terminal: null };
   }
+  let warmFirstTurnInputsSettled = false;
+  let prefetchedWarmFirstTurnInputs: Promise<[string | undefined, string | null | undefined]> | null = null;
   if (options.existingSession) {
     if (options.existingSession.attachRun === undefined) {
       await options.onSessionAdmission?.();
@@ -2713,9 +2715,27 @@ export async function executeNativeSession(
     }
     // Start session-admission event persistence synchronously up to its first
     // await (so diagnostic bindings attach immediately), then overlap its async
-    // DB write with warm provider attachment.
+    // DB write and read-only run-binding verification with warm provider attachment.
     const admissionPromise = Promise.resolve().then(() => options.onSessionAdmission?.());
     void admissionPromise.catch(() => undefined);
+    const prefetchedRunAdmission = Promise.resolve().then(() => options.controlPlane.prefetchRunAdmission?.());
+    void prefetchedRunAdmission.catch(() => undefined);
+    if (
+      persistedSession === null &&
+      !options.sessionCompaction &&
+      !options.sessionGoalControl &&
+      !options.resumeSessionGoalHeartbeat &&
+      (options.prepareWakeAttachmentPrompt !== undefined ||
+        options.getFirstTurnQueuedInput !== undefined)
+    ) {
+      prefetchedWarmFirstTurnInputs = Promise.all([
+        Promise.resolve().then(() => options.prepareWakeAttachmentPrompt?.()),
+        Promise.resolve().then(() => options.getFirstTurnQueuedInput?.()),
+      ]).finally(() => {
+        warmFirstTurnInputsSettled = true;
+      });
+      void prefetchedWarmFirstTurnInputs.catch(() => undefined);
+    }
     // Attaching can fail even after the retained session's identity passes the
     // static binding check (for example, when the provider lost multi-run
     // state). Prove the provider attachment before opening durable
@@ -2746,6 +2766,8 @@ export async function executeNativeSession(
       await admissionPromise;
     } catch (error) {
       await admissionPromise.catch(() => undefined);
+      await prefetchedRunAdmission.catch(() => undefined);
+      await prefetchedWarmFirstTurnInputs?.catch(() => undefined);
       // attachRun has no transactional guarantee: a provider may bind the new
       // run before reporting a later failure. Conservatively quarantine the
       // session so neither the old nor partially attached run can reuse it.
@@ -3052,10 +3074,6 @@ export async function executeNativeSession(
   );
   let executionFailure: { error: unknown } | null = null;
   try {
-    // Ownership publication is part of the execution-owned lifetime. If the
-    // callback fails, the finally block below still quarantines and closes the
-    // provider session.
-    await options.onSession?.(session);
     const checkpointTimeoutMs =
       options.checkpointTimeoutMs ?? DEFAULT_NATIVE_CHECKPOINT_TIMEOUT_MS;
     let recordedDispositionRecoveryTurnId: string | null = null;
@@ -3091,6 +3109,37 @@ export async function executeNativeSession(
         externalSignal,
       });
     };
+    let earlyWarmPreTurnSnapshot: PersistedNativeSession | null = null;
+    let earlyWarmPreTurnCheckpoint: Promise<void> | null = null;
+    let earlyWarmCheckpointCoveredFirstTurnInputs = false;
+    if (
+      options.existingSession !== undefined &&
+      persistedSession === null &&
+      governedWait === undefined &&
+      reconciledRecoveryCheckpoint === null
+    ) {
+      earlyWarmPreTurnSnapshot = await session.snapshot();
+      if (
+        !(earlyWarmPreTurnSnapshot.semanticResult && earlyWarmPreTurnSnapshot.terminal) &&
+        (prefetchedWarmFirstTurnInputs === null || warmFirstTurnInputsSettled)
+      ) {
+        earlyWarmCheckpointCoveredFirstTurnInputs = prefetchedWarmFirstTurnInputs !== null && warmFirstTurnInputsSettled;
+        earlyWarmPreTurnCheckpoint = persistCheckpoint(earlyWarmPreTurnSnapshot);
+        void earlyWarmPreTurnCheckpoint.catch(() => undefined);
+      }
+    }
+    // Ownership publication is part of the execution-owned lifetime. If the
+    // callback fails, the finally block below still quarantines and closes the
+    // provider session.
+    try {
+      await options.onSession?.(session);
+    } catch (error) {
+      if (earlyWarmPreTurnCheckpoint) {
+        await earlyWarmPreTurnCheckpoint.catch(() => undefined);
+        earlyWarmPreTurnCheckpoint = null;
+      }
+      throw error;
+    }
     // Cursor reconciliation is provisional until both provider recovery and
     // durable run admission succeed. Persist it only after those boundaries;
     // the execution-owned finally below quarantines the recovered session if
@@ -3110,7 +3159,7 @@ export async function executeNativeSession(
       return snapshot;
     };
     const liveRecovery = recovered && persistedSession ? await session.recoverySnapshot?.(persistedSession) : undefined;
-    const recoveredSnapshot = liveRecovery?.checkpoint ?? await session.snapshot();
+    const recoveredSnapshot = liveRecovery?.checkpoint ?? earlyWarmPreTurnSnapshot ?? await session.snapshot();
     const restartContinuation = (steeredMessages: Array<{ id: string; text: string }>, attachmentPrompt?: string) => ({
       message: { role: "user" as const, text: JSON.stringify({
         schema: "paperclip.native-continuation.v1",
@@ -3568,10 +3617,19 @@ export async function executeNativeSession(
       // abandoned consumer will reject when its stream closes. Without a handler
       // that later rejection becomes process-fatal under Node's strict policy.
       void consuming.catch(() => undefined);
+      let warmInputsCoveredByDeferredCheckpoint = earlyWarmCheckpointCoveredFirstTurnInputs;
       let deferredWarmPreTurnCheckpoint: Promise<void> | null =
         deferLiveWarmPreTurnCheckpoint
-          ? persistCheckpoint(recoveredSnapshot)
-          : null;
+          ? (earlyWarmPreTurnCheckpoint ??
+            (prefetchedWarmFirstTurnInputs === null || warmFirstTurnInputsSettled
+              ? (() => {
+                  warmInputsCoveredByDeferredCheckpoint =
+                    prefetchedWarmFirstTurnInputs !== null && warmFirstTurnInputsSettled;
+                  return persistCheckpoint(recoveredSnapshot);
+                })()
+              : null))
+          : earlyWarmPreTurnCheckpoint;
+      earlyWarmPreTurnCheckpoint = null;
       if (deferredWarmPreTurnCheckpoint) {
         void deferredWarmPreTurnCheckpoint.catch(() => undefined);
       }
@@ -3678,10 +3736,12 @@ export async function executeNativeSession(
             modelEnvelope.workspace.cwd = recoveredSnapshot.workingDirectory;
           }
           if (!dispositionOnlyRecovery || effectFreeInitialAcpxTurn) {
-            const [attachments, queuedInput] = await Promise.all([
-              options.prepareWakeAttachmentPrompt?.(),
-              options.getFirstTurnQueuedInput?.(),
-            ]);
+            const [attachments, queuedInput] = prefetchedWarmFirstTurnInputs
+              ? await prefetchedWarmFirstTurnInputs
+              : await Promise.all([
+                  options.prepareWakeAttachmentPrompt?.(),
+                  options.getFirstTurnQueuedInput?.(),
+                ]);
             const supplemental = [attachments, queuedInput].filter(Boolean).join("\n\n");
             if (supplemental && "task" in modelEnvelope) {
               modelEnvelope.task.prompt = `${modelEnvelope.task.prompt}\n\n${supplemental}`;
@@ -3715,7 +3775,9 @@ export async function executeNativeSession(
               options.getFirstTurnQueuedInput !== undefined)
           ) {
             await settleDeferredWarmCheckpoint();
-            await checkpoint();
+            if (!warmInputsCoveredByDeferredCheckpoint) {
+              await persistCheckpoint(recoveredSnapshot);
+            }
           }
           const startedTaskTurn = await session.startTurn({
             message: { role: "user", text: JSON.stringify(modelEnvelope) },

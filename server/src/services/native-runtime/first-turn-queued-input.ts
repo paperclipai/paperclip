@@ -1,6 +1,8 @@
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, is, isNull, sql } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
+import { executeUnsafeSql, getUnsafeSqlClient } from "../prepared-statements.js";
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
@@ -209,10 +211,90 @@ async function readQueuedMessages(
  * that turn, or null. Called once per turn start, immediately before
  * `turn.start`; repeated calls for the same run return the same messages.
  */
+const FAST_SEAL_EMPTY_FIRST_TURN_QUEUED_INPUT_SQL = `
+  with locked_issue as (
+    select id, conversation_agent_id, execution_run_id
+    from issues
+    where id = $2::uuid and company_id = $1::uuid
+    for update
+  ), locked_run as (
+    select r.id, r.status, r.runtime_mode, r.responsible_user_id, r.context_snapshot
+    from heartbeat_runs r
+    where r.id = $3::uuid and r.company_id = $1::uuid and r.agent_id = $4::uuid
+    for update
+  ), eligible_empty as (
+    select r.id
+    from locked_run r
+    left join locked_issue i on true
+    where r.status = 'running'
+      and r.runtime_mode = 'native'
+      and r.responsible_user_id is not null
+      and (r.context_snapshot -> $5::text) is null
+      and (
+        i.id is null
+        or i.conversation_agent_id is not null
+        or i.execution_run_id is distinct from r.id
+        or (r.context_snapshot ->> 'antigravitySwarmCommentId') is not null
+        or not exists (
+          select 1 from agent_wakeup_requests w
+          where w.company_id = $1::uuid
+            and w.agent_id = $4::uuid
+            and w.status = $6::text
+            and (w.payload ->> 'issueId') = $2::text
+        )
+      )
+  ), updated_run as (
+    update heartbeat_runs r
+    set context_snapshot = coalesce(r.context_snapshot, '{}'::jsonb) || $7::jsonb,
+        updated_at = $8::timestamptz
+    from eligible_empty e
+    where r.id = e.id
+    returning 1
+  )
+  select
+    (select count(*)::int from updated_run) as sealed_empty,
+    (select count(*)::int from locked_run where status != 'running' or runtime_mode != 'native' or responsible_user_id is null) as ineligible_run`;
+
 export async function claimFirstTurnQueuedInput(
   db: Db,
   binding: { companyId: string; runId: string; issueId: string; agentId: string },
 ): Promise<string | null> {
+  if (
+    !is(db, PgTransaction) &&
+    UUID.test(binding.companyId) &&
+    UUID.test(binding.issueId) &&
+    UUID.test(binding.runId) &&
+    UUID.test(binding.agentId)
+  ) {
+    const unsafeClient = getUnsafeSqlClient(db);
+    if (unsafeClient) {
+      const now = new Date();
+      const emptyReceipt: FirstTurnQueuedInputReceipt = {
+        schema: FIRST_TURN_QUEUED_INPUT_SCHEMA,
+        runId: binding.runId,
+        wakeupRequestIds: [],
+        commentIds: [],
+        claimedAt: now.toISOString(),
+      };
+      const [fast] = await executeUnsafeSql<{ sealed_empty: number; ineligible_run: number }>(
+        unsafeClient,
+        FAST_SEAL_EMPTY_FIRST_TURN_QUEUED_INPUT_SQL,
+        [
+          binding.companyId,
+          binding.issueId,
+          binding.runId,
+          binding.agentId,
+          FIRST_TURN_QUEUED_INPUT_KEY,
+          DEFERRED_WAKE_STATUS,
+          JSON.stringify({ [FIRST_TURN_QUEUED_INPUT_KEY]: emptyReceipt }),
+          now.toISOString(),
+        ],
+      );
+      if (fast?.sealed_empty === 1 || fast?.ineligible_run === 1) {
+        return null;
+      }
+    }
+  }
   return db.transaction(async (tx) => {
     // Redact on this transaction's own connection: a second pool connection
     // while the seal holds its locks can wait forever on a one-connection pool.
