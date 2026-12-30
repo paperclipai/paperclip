@@ -18,7 +18,9 @@ export function isCanonicalUuid(value: string): boolean {
   return CANONICAL_UUID_RE.test(value);
 }
 
-const UUID_TEXT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Mirrors Postgres uuid_in: 32 hex digits in any case, an optional hyphen after each group of four
+// (never leading or trailing), optionally wrapped in one pair of braces.
+const UUID_TEXT_RE = /^(?:[0-9a-f]{4}(?:-?[0-9a-f]{4}){7}|\{[0-9a-f]{4}(?:-?[0-9a-f]{4}){7}\})$/i;
 
 /** True when a request-supplied id can be bound to a Postgres uuid parameter without a cast error. */
 export function isUuidText(value: string): boolean {
