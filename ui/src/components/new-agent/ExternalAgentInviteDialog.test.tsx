@@ -20,6 +20,10 @@ const mocks = vi.hoisted(() => ({
   createDotInvite: vi.fn(),
   getDotConnection: vi.fn(),
   pairDot: vi.fn(),
+  resumeMuse: vi.fn(),
+  getMuseConnection: vi.fn(),
+  pairMuse: vi.fn(),
+  verifyMuse: vi.fn(),
 }));
 
 vi.mock("@/context/CompanyContext", () => ({
@@ -43,7 +47,10 @@ vi.mock("@/api/dotInvitations", () => ({
 
 vi.mock("@/api/museInvitations", () => ({
   museInvitationsApi: {
-    resume: vi.fn(),
+    resume: mocks.resumeMuse,
+    connection: mocks.getMuseConnection,
+    pair: mocks.pairMuse,
+    verify: mocks.verifyMuse,
     create: vi.fn(),
   },
 }));
@@ -461,6 +468,60 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(document.body.textContent).not.toContain("Paste the setup prompt");
     expect(document.body.textContent).not.toContain("Muse is connected");
     expect(replace).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["revoked", "revoked", "worker_reported", false, "Verify that the earlier Muse worker stopped"],
+    ["ready", "expired", "operator_attested", true, "check which changes were saved"],
+    ["ready", "active", "cannot_confirm", false, "Verify that the earlier Muse worker stopped"],
+    ["pairing", "pending", "worker_reported", false, "Verify that the earlier Muse worker stopped"],
+    ["connected", "active", "operator_attested", true, "check which changes were saved"],
+  ] as const)("routes a %s Muse invitation with %s credentials and a Stop hold to the existing agent", async (status, credentialState, stop, nativeEffectsUnknown, message) => {
+    const binding = {
+      id: "binding", generation: 1, revision: 2, status, paired: status !== "pairing",
+      credentialState,
+      receiverDetected: status !== "pairing", backgroundReplyVerified: status === "ready" || status === "revoked",
+      stop: { status: stop, nativeEffectsUnknown },
+    };
+    mocks.resumeMuse.mockResolvedValue({ agent: { id: "maia", name: "Maia", status: "idle" }, binding });
+    const connection = { enabled: true, publicOrigin: "https://paperclip.example",
+      canConfigureConnection: true, agentLifecycleState: "ready", agentStatus: "idle", binding };
+    mocks.getMuseConnection.mockResolvedValue(connection);
+    const client = await renderDialog({ experimental: { enableMuse: true }, initialPreset: "muse" });
+    await vi.waitFor(() => expect(document.body.textContent).toContain(message));
+    expect(document.body.textContent).toContain("Reconnecting Maia in Acme won’t clear the earlier Stop");
+    const checks = document.querySelector('[aria-label="Muse connection checks"]')!;
+    if (credentialState === "revoked" || credentialState === "expired") {
+      const reason = credentialState === "revoked" ? "Muse is disconnected." : "This Muse connection expired.";
+      expect(checks.firstElementChild?.textContent).toBe(reason + " These checks show the last recorded setup results.");
+      expect(checks.querySelectorAll("ol li")).toHaveLength(3);
+      expect(checks.textContent).toContain("Background reply verified: complete");
+    } else {
+      expect(checks.textContent).not.toContain("last recorded setup results");
+    }
+    expect(document.querySelector('a[href="/agents/maia/runtime"]')?.textContent).toBe("Review in Runtime settings");
+    expect(document.body.textContent).not.toContain("Muse can receive assignments");
+    expect(document.body.textContent).not.toContain("Reconnect Muse");
+    expect(document.querySelector('button[aria-label="Copy setup prompt"]')).toBeNull();
+    expect(mocks.pairMuse).not.toHaveBeenCalled();
+    expect(mocks.verifyMuse).not.toHaveBeenCalled();
+
+    mocks.getMuseConnection.mockResolvedValue({ ...connection,
+      binding: { ...binding, stop: { status: "none", nativeEffectsUnknown: false } } });
+    await client.invalidateQueries({ queryKey: ["muse-binding", "company-1", "user-1", "maia"] });
+    if (status === "pairing") {
+      await vi.waitFor(() => expect(mocks.pairMuse).toHaveBeenCalledExactlyOnceWith(
+        "company-1", "maia", { replaceBindingId: binding.id, expectedRevision: binding.revision },
+      ));
+    } else if (status === "connected") {
+      await vi.waitFor(() => expect(mocks.verifyMuse).toHaveBeenCalledExactlyOnceWith(
+        "company-1", "maia", { bindingId: binding.id, generation: binding.generation, expectedRevision: binding.revision },
+      ));
+    } else {
+      await vi.waitFor(() => expect(document.body.textContent).toContain(credentialState === "active" ? "Muse is connected" : "Reconnect Muse"));
+      expect(document.body.textContent).not.toContain("last recorded setup results");
+    }
+    client.clear();
   });
 
   it("shows receiver recovery in an otherwise completed Muse invitation", () => {

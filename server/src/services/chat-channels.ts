@@ -55,6 +55,7 @@ import { createGitHubWebhookEvents } from "./chat-channels/github/webhook-events
 import { createSlackTaskStartResolution } from "./chat-channels/slack/task-start-resolution.js";
 import { createSlackBoardMessages } from "./chat-channels/slack/board-messages.js";
 import { createTeamsBoardMessages } from "./chat-channels/microsoft-teams/board-messages.js";
+import { createTelegramBoardMessages } from "./chat-channels/telegram/board-messages.js";
 import { PROVIDER_LABELS, CAPABILITIES } from "./chat-channels/provider-catalog.js";
 import { createMessageResourceAdmission } from "./chat-channels/inbound/resource-admission.js";
 import type { DiscordGatewayOwnership } from "./chat-channels/runtime-types.js";
@@ -93,10 +94,13 @@ import { githubChatReviewService } from "./chat-github-reviews.js";
 import { createGitHubAppSetup } from "./chat-channels/github/app-setup.js";
 import { createSlackTaskAuthorityRegistration } from "./chat-channels/slack/task-authority.js";
 import { createMicrosoftTeamsTaskAuthorityRegistration } from "./chat-channels/microsoft-teams/task-authority.js";
+import { createDiscordTaskAuthorityRegistration } from "./chat-channels/discord/task-authority.js";
 import { createGitHubPublicationPolicy } from "./chat-channels/github/publication-policy.js";
 import { createTelegramAttachmentFailure } from "./chat-channels/telegram/attachment-failure.js";
 import { createSlackCommands } from "./chat-channels/slack/commands.js";
 import { createTelegramCommands, telegramInboundControls, telegramGuidanceResponse, telegramForumControlResponse } from "./chat-channels/telegram/commands.js";
+import { syncTelegramBotAvatar } from "./chat-channels/telegram/profile-avatar.js";
+import { telegramTestMessageService } from "./chat-channels/telegram/test-message.js";
 import { createTeamsFileDelivery } from "./chat-channels/microsoft-teams/file-delivery.js";
 import { createGitHubSetupSecret } from "./chat-channels/github/setup-secret.js";
 import { createSlackInventory } from "./chat-channels/slack/inventory.js";
@@ -1014,7 +1018,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { publicationFiles } = createOutboundAttachments(db, { get storage() { return options.storage; } });
   const { authorizeInboundWakeup, authorizeGitHubTaskRetryBatch, authorizeInboundWorkStart, authorizeFastResponse } = createInboundWakeAuthority(db, { runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization });
   const { ingestAttachments, attachmentOmissionDetail } = createInboundAttachments(db, { authorizeInboundWakeup, lifecycleRuntimeFence, sanitizeFilename, issuesSvc, isExternalActionAuthorizationChange, redactError, resolveCredentials, fetchImpl, get storage() { return options.storage; } });
-  const { stageInboundWakeup, acceptInboundWakeup, settleRejectedInboundWakeups, processInboundWakeup, unregisterDeferredWakeOwner } = createInboundWakeups(db, { authorizeInboundWakeup, authorizeInboundWorkStart, attachmentOmissionDetail, isExternalActionAuthorizationChange, redactError, fetchImpl, get heartbeat() { return options.heartbeat; } });
+  const { stageInboundWakeup, acceptInboundWakeup, settleRejectedInboundWakeups, processInboundWakeup, unregisterDeferredWakeOwner } = createInboundWakeups(db, { authorizeInboundWakeup, authorizeInboundWorkStart, attachmentOmissionDetail, isExternalActionAuthorizationChange, redactError, fetchImpl, get heartbeat() { return options.heartbeat; }, resumeDeferredTelegramBoardWake: (scope, saved) => resumeDeferredTelegramBoardWake(scope, saved) });
   const { settleTelegramAttachmentOnlyFailure } = createTelegramAttachmentFailure(db, {
     attachmentOmissionDetail, runtimeContextForRecord, endpointRecord, stageProviderEffect, scheduleProviderEffect,
   });
@@ -1050,6 +1054,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { resolveSlackTaskStart } = createSlackTaskStartResolution(db, { endpointRecord, withCredentialMutationLease, runtimeFor, runtimeContextForRecord, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, sponsorAllowsGuest, nonDirectDestinationAllowed, finalizeSlackTaskStartFailure, admitConfirmedSlackTaskStart, get deferWebhookProcessing() { return options.deferWebhookProcessing; } });
   const { processPendingSlackBoardMessages } = createSlackBoardMessages(db, { endpointRecord, resolveCredentials, fetchImpl, get heartbeat() { return options.heartbeat; } });
   const { processPendingTeamsBoardMessages } = createTeamsBoardMessages(db, { endpointRecord, fetchImpl, get heartbeat() { return options.heartbeat; } });
+  const { processPendingTelegramBoardMessages, resumeDeferredTelegramBoardWake } = createTelegramBoardMessages(db, { endpointRecord, fetchImpl, get heartbeat() { return options.heartbeat; } });
   const { handleSlackSlashCommand } = createSlackCommands(db, {
     runtime, runtimeFor, handleSdkMessage, stageProviderEffect, scheduleProviderEffect, ensurePrincipal,
     runtimeCallbackEndpoint, getPublicBaseUrl, canonicalProviderResourceId, nonDirectDestinationAllowed,
@@ -3657,6 +3662,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       processPendingGitHubWebhookIngress(limit),
       processPendingProviderEffects(limit), processPendingSlackBoardMessages(limit),
       processPendingTeamsBoardMessages(limit),
+      processPendingTelegramBoardMessages(limit),
       processPendingSlackTaskStarts(limit), processPendingReceiptReactions(limit),
       processPendingSlackSessionStops(limit), slackRegistration.processPendingVerificationMessages(limit),
     ]);
@@ -4010,6 +4016,62 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     endpointRecord, withCredentialMutationLease, configureWithCredentialLease,
     available: () => !shuttingDown,
   }));
+  const sendTelegramTestMessage = telegramTestMessageService(db, {
+    fetchImpl,
+    timeoutMs: PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS,
+    withLock: async (endpointId, fn) => {
+      const record = await endpointRecord(endpointId);
+      if (!record || record.endpoint.provider !== "telegram") {
+        throw notFound("Active Telegram connection not found");
+      }
+      return withCredentialMutationLease(record.endpoint, fn);
+    },
+    runtimeBotToken: async (endpointId) => {
+      const record = await endpointRecord(endpointId);
+      if (!record || record.endpoint.provider !== "telegram") return null;
+      const credentials = await resolveCredentials(record.endpoint);
+      return credentials.botToken || null;
+    },
+  });
+  async function syncTelegramAvatar(endpointId: string, actorUserId?: string) {
+    const initial = await endpointRecord(endpointId);
+    if (!initial || initial.endpoint.provider !== "telegram") {
+      throw notFound("Active Telegram connection not found");
+    }
+    return withCredentialMutationLease(initial.endpoint, async (credentialLease) => {
+      const record = await endpointRecord(endpointId);
+      if (!record || record.endpoint.provider !== "telegram") {
+        throw notFound("Active Telegram connection not found");
+      }
+      const credentials = await resolveCredentials(record.endpoint);
+      if (!credentials.botToken) {
+        throw conflict("Reconnect this Telegram bot before syncing its avatar");
+      }
+      const result = await syncTelegramBotAvatar({
+        db,
+        endpoint: record.endpoint,
+        botToken: credentials.botToken,
+        fetchImpl,
+        timeoutMs: PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS,
+        credentialLease,
+        renderAvatar: options.renderSlackAvatar,
+      });
+      try {
+        await logActivity(db, {
+          companyId: record.endpoint.companyId,
+          actorType: actorUserId ? "user" : "system",
+          actorId: actorUserId ?? "system",
+          action: "chat_telegram.avatar_synced",
+          entityType: "tool_connection",
+          entityId: record.endpoint.connectionId,
+          details: { endpointId, avatarSyncedAt: result.avatarSyncedAt },
+        });
+      } catch {
+        logger.warn({ endpointId }, "Telegram avatar sync activity could not be recorded");
+      }
+      return result;
+    });
+  }
   const { slackRegistration, verifySlackRequestUrl, sendSlackTestMessage } = createSlackSetupServices(db, {
     endpointRecord, ensurePrincipal, withCredentialMutationLease, resolveCredentials,
     resolveCredentialRefs, configureWithCredentialLease, createLinkIntent,
@@ -4117,10 +4179,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { publicationEligibility } = publicationQueue;
   const { unregisterSlackTaskAuthority } = createSlackTaskAuthorityRegistration(db, { authorizeInboundWakeup, resolveCredentials });
   const { unregisterMicrosoftTeamsTaskAuthority } = createMicrosoftTeamsTaskAuthorityRegistration(db, { authorizeInboundWakeup, resolveCredentials });
+  const { unregisterDiscordTaskAuthority } = createDiscordTaskAuthorityRegistration(db, { authorizeInboundWakeup, resolveCredentials });
 
   const { replayPublication, resolvePublication, resolveProviderEffect } = createChatPublicationResolution(db, { endpointRecord, withCredentialMutationLease, teamsTransferProtocol, commitTaskControlCompletion, processPendingPublications, processProviderEffect });
   const { prepareTeamsBoardSend } = createTeamsBoardSendPreparation(db, { endpointRecord, runtimeFor });
-  const { getPublicationBatchStatus, publishComment, publishBoardMessage } = createChatPublicationRequests(db, { endpointRecord, stageTeamsBoardFileIntent, processPendingSlackBoardMessages, processPendingTeamsBoardMessages, processPendingPublications, prepareTeamsBoardSend });
+  const { getPublicationBatchStatus, publishComment, publishBoardMessage } = createChatPublicationRequests(db, { endpointRecord, stageTeamsBoardFileIntent, processPendingSlackBoardMessages, processPendingTeamsBoardMessages, processPendingTelegramBoardMessages, processPendingPublications, prepareTeamsBoardSend });
 return {
     registerInteractionContinuationWork,
     registerGitHubReviewCheckWork: githubReviewCheckService(db, fetchImpl).registerCheckWork,
@@ -4137,6 +4200,8 @@ return {
     authorizeFastResponse,
     slackRegistration,
     sendSlackTestMessage,
+    sendTelegramTestMessage,
+    syncTelegramAvatar,
     saveGitHubSetupProgress,
     githubWizard,
     startGitHubRegistration: githubRegistration.start,
@@ -4199,6 +4264,7 @@ return {
     hasPendingTelegramSubscriptionDiscovery,
     processPendingSlackBoardMessages,
     processPendingTeamsBoardMessages,
+    processPendingTelegramBoardMessages,
     processPendingSlackTaskStarts,
     processPendingVerificationMessages: slackRegistration.processPendingVerificationMessages,
     nextVerificationMessageAt: slackRegistration.nextVerificationMessageAt,
@@ -4232,6 +4298,7 @@ return {
       unregisterFailedRetryAuthority();
       unregisterSlackTaskAuthority();
       unregisterMicrosoftTeamsTaskAuthority();
+      unregisterDiscordTaskAuthority();
       voice.unregisterAgentTools();
       unregisterGitHubCloudIngress();
       unregisterSlackCloudIngress();

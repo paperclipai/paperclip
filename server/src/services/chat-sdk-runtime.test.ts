@@ -18,6 +18,7 @@ const captures = vi.hoisted(() => ({
 }));
 
 vi.mock("@chat-adapter/discord", () => ({
+  DiscordFormatConverter: class {},
   createDiscordAdapter: (config: Record<string, unknown>) => {
     captures.discordConfigs.push(config);
     return {

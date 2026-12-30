@@ -6,7 +6,7 @@ import { museInvitationsApi } from "@/api/museInvitations";
 import { experimentalSettingsQueryOptions, useAccountIdentity } from "@/api/companies-query";
 import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
-import { useMuseConnection, useMuseConnectionState } from "@/hooks/useMuseConnection";
+import { museStopProblem, useMuseConnection, useMuseConnectionState } from "@/hooks/useMuseConnection";
 import { clearMuseInvitationDraft, readMuseInvitationDraft, saveMuseInvitationDraft, type MuseInvitationDraft } from "@/lib/muse-invitation-draft";
 import { accessApi } from "@/api/access";
 import { dotInvitationsApi, type DotInvitation, type DotPairing } from "@/api/dotInvitations";
@@ -217,7 +217,8 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
     // The creation receipt contains no ticket; pairing happens in the mounted connection hook.
   }, gcTime: 0 });
   const b = muse.binding;
-  const canPrepare = !!invitation && !(muse.state.status === "error") && muse.state.data?.enabled && muse.state.data.canConfigureConnection
+  const stopProblem = museStopProblem(b);
+  const canPrepare = !stopProblem && !!invitation && !(muse.state.status === "error") && muse.state.data?.enabled && muse.state.data.canConfigureConnection
     && !!muse.state.data.publicOrigin && (!b || b.status === "pairing");
   useEffect(() => {
     if (canPrepare && muse.state.isFetchedAfterMount && !muse.state.isFetching && !muse.pair.isPending
@@ -227,7 +228,7 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
     }
   }, [canPrepare, muse.state.isFetchedAfterMount, muse.state.isFetching, muse.pair.isPending, muse.pairing, b?.id, b?.revision]);
   useEffect(() => {
-    if (!(muse.state.status === "error") && b?.paired && b.credentialState === "active" && b.receiverDetected && !b.backgroundReplyVerified && !b.challengeExpiresAt
+    if (!stopProblem && !(muse.state.status === "error") && b?.paired && b.credentialState === "active" && b.receiverDetected && !b.backgroundReplyVerified && !b.challengeExpiresAt
       && muse.state.data?.enabled && muse.state.data.canConfigureConnection
       && muse.state.isFetchedAfterMount && !muse.state.isFetching && !muse.verify.isPending && !muse.verify.isError) {
       const identity = `${b.id}:${b.generation}`;
@@ -236,7 +237,7 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
         muse.verify.mutate(b);
       }
     }
-  }, [b, muse.state.data, (muse.state.status === "error"), muse.state.isFetchedAfterMount, muse.state.isFetching, muse.verify.isPending, muse.verify.isError]);
+  }, [b, stopProblem, muse.state.data, (muse.state.status === "error"), muse.state.isFetchedAfterMount, muse.state.isFetching, muse.verify.isPending, muse.verify.isError]);
   const pendingApproval = (muse.state.data?.agentStatus ?? invitation?.agent.status) === "pending_approval";
   const busy = create.isPending || muse.pair.isPending || muse.verify.isPending || (!invitation && (resume.isPending && !identity.failed || !identity.settled && !identity.failed))
     || (!!invitation && muse.state.isPending);
@@ -259,6 +260,6 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
     onClose={() => { if (connection.ready) { clearMuseInvitationDraft(companyId, identity.userId); void cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) }); } onClose(); }}
     onCopied={() => { void muse.state.refetch(); }}
     onRetry={() => { if (identity.failed) { void cache.invalidateQueries({ queryKey: queryKeys.auth.session }); return; } if ((resume.status === "error")) { void resume.refetch(); return; } if (missingPublicOrigin) { void muse.state.refetch(); return; } if (create.error && !invitation) { create.mutate(draft); return; }
-      if ((muse.state.status === "error")) { void muse.state.refetch(); return; } if (b?.paired) muse.verify.mutate(b); else muse.repair(); }}
+      if (stopProblem || muse.state.status === "error") { void muse.state.refetch(); return; } if (b?.paired) muse.verify.mutate(b); else muse.repair(); }}
     onNewPrompt={() => muse.repair()} />;
 }

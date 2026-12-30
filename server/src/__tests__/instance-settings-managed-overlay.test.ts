@@ -150,7 +150,8 @@ describe("instanceSettingsService managed overlay", () => {
         .filter(([key, entry]) =>
           entry.tier === "managed"
           && key !== "enableAgentChat"
-          && key !== "enableStatusCards")
+          && key !== "enableStatusCards"
+          && key !== "enableClassicTaskInterface")
         .map(([key]) => [key, true]));
       const stored = Object.fromEntries(Object.keys(features).map((key) => [key, false]));
       const { db, persistedSets } = stubDb(settingsRow(stored));
@@ -517,5 +518,24 @@ describe("instanceSettingsService managed overlay", () => {
 
     const updated = await svc.updateExperimental({ enableStatusCards: false });
     expect(updated.experimental.enableStatusCards).toBe(false);
+  });
+
+  it("ignores Cloud-managed values for retired enableClassicTaskInterface and accepts legacy patches", async () => {
+    const managedOn = JSON.stringify({
+      v: 1,
+      mode: "cloud",
+      catalogVersion: "2026.1230.0",
+      features: { enableClassicTaskInterface: true },
+      plugins: { autoInstall: [] },
+    });
+    const { db } = stubDb(settingsRow({ enableClassicTaskInterface: true }));
+    const svc = instanceSettingsService(db, { runtimeEnv: managedEnv(managedOn) });
+
+    const experimental = await svc.getExperimental();
+    expect(experimental.enableClassicTaskInterface).toBe(false);
+    expect(experimental.managedKeys?.enableClassicTaskInterface).toBeUndefined();
+
+    const updated = await svc.updateExperimental({ enableClassicTaskInterface: true });
+    expect(updated.experimental.enableClassicTaskInterface).toBe(false);
   });
 });
