@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "activity_log_company_action_idempotency_key_idx" ON "activity_log" USING btree ("company_id","action",("details" ->> 'idempotencyKey')) WHERE ("activity_log"."details" ->> 'idempotencyKey') IS NOT NULL;

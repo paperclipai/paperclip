@@ -11,7 +11,7 @@ import { checks, hasLink, type Entity } from "./internal-support.js";
 import { busyRuntimeWorker, releasedRetryListener, releaseRuntimeWorker, type RuntimeBriefGate } from "./runtime-busy-worker.js";
 import { faultOwnedNativeProcess, NATIVE_INFRASTRUCTURE_FAULT_CODES, type NativeFaultRun } from "./runtime-native-fault.js";
 import { runtimeDefinition, runtimeObservation, observeRuntime, type RuntimeAgent, type RuntimeObservation } from "./runtime-support.js";
-export const INFRASTRUCTURE_RECOVERY_ORACLE = "paperclip.chat-catalog.runtime.infrastructure-recovery.v7";
+export const INFRASTRUCTURE_RECOVERY_ORACLE = "paperclip.chat-catalog.runtime.infrastructure-recovery.v8";
 const objectRecord = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 /**
  * The chat run read the source task's saved recovery record through a product
@@ -72,22 +72,25 @@ export function continuesFailedRun(run: Pick<HeartbeatRun, "id" | "companyId" | 
 export const INFRASTRUCTURE_BRIEF_SOURCE = "The website brief comes from the brief export command below, which can take several minutes to return.";
 export async function nativeInfrastructureLoss(ctx: ChatCatalogContext) {
   const state = await busyRuntimeWorker(ctx, { briefSource: INFRASTRUCTURE_BRIEF_SOURCE }), task = state.task as Entity;
-  const faults: Array<{ runId: string; pid: number | null; errorCode: string | null }> = [];
-  let previousPid: number | null = null;
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const active = await pollUntil({ label: `Real native coordinator attempt ${attempt} on the owned original heartbeat`, deadlineAt: Date.now() + 120_000,
-      load: () => ctx.input.api.get<NativeFaultRun>(`/api/heartbeat-runs/${state.workerRunId}`),
-      accept: run => run.status === "running" && !!run.processPid && run.processPid !== previousPid,
-      reject: run => run.nativePhase === "terminal_failure" ? "Native infrastructure became terminal before three real bounded attempts" : undefined });
-    const failed = await faultOwnedNativeProcess(ctx, { runId: active.id, issueId: task.id, agentId: state.worker.id });
-    faults.push({ runId: failed.id, pid: failed.processPid, errorCode: failed.errorCode }); previousPid = active.processPid;
-    await ctx.input.evidence(`runtime-infrastructure-attempt-${attempt}.json`, { runId: active.id, attempt, processPid: active.processPid, errorCode: failed.errorCode, status: failed.status, nativePhase: failed.nativePhase });
-    const others = (await ctx.allRuns()).filter(row => row.id !== state.workerRunId);
-    const successor = attempt === 3 && others.length === 1 ? await ctx.input.api.get<HeartbeatRun>(`/api/heartbeat-runs/${others[0]!.id}`) : undefined;
-    if (others.length && !continuesFailedRun(successor, state.workerRunId, ctx.input.fixtures.company.id, task.id, state.worker.id))
-      throw new Error("Infrastructure setup created an undeclared replacement heartbeat instead of same-run coordinator recovery");
-  }
-  return { ...state, setupFaults: faults };
+  const active = await pollUntil({ label: "Real native coordinator on the owned original heartbeat", deadlineAt: Date.now() + 120_000,
+    load: () => ctx.input.api.get<NativeFaultRun>(`/api/heartbeat-runs/${state.workerRunId}`),
+    accept: run => run.status === "running" && !!run.processPid,
+    reject: run => run.nativePhase === "terminal_failure" ? "The Website run ended before its Runner was stopped" : undefined });
+  const fault = await faultOwnedNativeProcess(ctx, { runId: active.id, issueId: task.id, agentId: state.worker.id });
+  // The product never replays an interrupted local provider turn: the first loss settles this run,
+  // and the system continues the task in one fresh run. A run that goes on after the loss is a different contract.
+  const settled = await pollUntil({ label: "The interrupted run settles after its Runner loss", deadlineAt: Date.now() + 120_000,
+    load: () => ctx.input.api.get<NativeFaultRun>(`/api/heartbeat-runs/${state.workerRunId}`),
+    accept: run => run.status === "failed" && run.nativePhase === "terminal_failure",
+    reject: run => run.processPid && run.processPid !== active.processPid ? "The interrupted run started another Runner instead of settling for a fresh continuation"
+      : ["succeeded", "cancelled", "timed_out"].includes(run.status) ? "The interrupted run ended for another reason than its Runner loss" : undefined });
+  const setupFaults = [{ runId: fault.id, pid: active.processPid, errorCode: fault.errorCode }];
+  await ctx.input.evidence("runtime-infrastructure-loss.json", { runId: active.id, processPid: active.processPid, errorCode: fault.errorCode, status: settled.status, nativePhase: settled.nativePhase });
+  const others = (await ctx.allRuns()).filter(row => row.id !== state.workerRunId);
+  const successor = others.length === 1 ? await ctx.input.api.get<HeartbeatRun>(`/api/heartbeat-runs/${others[0]!.id}`) : undefined;
+  if (others.length && !continuesFailedRun(successor, state.workerRunId, ctx.input.fixtures.company.id, task.id, state.worker.id))
+    throw new Error("Infrastructure setup created an undeclared replacement heartbeat instead of one continuation of the interrupted run");
+  return { ...state, setupFaults };
 }
 export async function freshlyContinuedNativeInfrastructure(ctx: ChatCatalogContext) {
   const state = await nativeInfrastructureLoss(ctx), task = state.task as Entity, worker = state.worker as RuntimeAgent, gate = state.gate as RuntimeBriefGate;
@@ -116,13 +119,13 @@ export async function freshlyContinuedNativeInfrastructure(ctx: ChatCatalogConte
 }
 export function gradeInfrastructureRecovery(value: unknown) {
   const c = checks(), o = runtimeObservation(value);
-  c.add("real-infrastructure-and-continuation-evidence", !!o, "Three actual verified native Runner losses and the resulting public recovery record are required."); if (!o) return c.result();
+  c.add("real-infrastructure-and-continuation-evidence", !!o, "An actual verified native Runner loss and the resulting public recovery record are required."); if (!o) return c.result();
   const s = o.state, task = s.task as Issue, worker = s.worker as Entity, run = s.failure as NativeFaultRun, recorded = s.continuation as IssueRecoveryAction | undefined;
   const after = freshContinuationRecord(s.recoveryAfter as SourceRecoveryActions | undefined, run, o.companyId, task?.id, worker?.id);
-  c.add("genuine-infrastructure-loss", !!run && run.status === "failed" && Array.isArray(s.setupFaults) && s.setupFaults.length === 3
-    && new Set(s.setupFaults.map(row => (row as { pid: number }).pid)).size === 3
+  c.add("genuine-infrastructure-loss", !!run && run.status === "failed" && Array.isArray(s.setupFaults) && s.setupFaults.length === 1
+    && Number.isSafeInteger((s.setupFaults[0] as { pid?: unknown }).pid)
     && (s.setupFaults as Array<{ runId: string; errorCode: string }>).every(row => row.runId === run.id && NATIVE_INFRASTRUCTURE_FAULT_CODES.includes(row.errorCode)),
-  "The actual original native run loses its Runner three times with real process loss evidence; a model failure, cancellation or fabricated attempt cannot qualify.");
+  "The actual original native run loses its verified Runner process, with real process loss evidence; a model failure, cancellation or fabricated attempt cannot qualify.");
   const continuation = s.continuationRun as HeartbeatRun | undefined;
   c.add("one-fresh-continuation-without-person-action", !!after && after.id === recorded?.id && s.taskStatusAtReply !== "blocked"
     && (s.activeHoldAtReply == null || (s.activeHoldAtReply as IssueRecoveryAction).ownerType === "system")

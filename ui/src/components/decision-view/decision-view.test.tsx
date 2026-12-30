@@ -6,11 +6,13 @@ import type { RequestDecisionViewInteraction } from "@paperclipai/shared";
 import {
   createDecisionViewHost,
   DECISION_VIEW_DRAFT_NOTIFICATION,
+  DECISION_VIEW_KIT_CSS,
   decisionViewCsp,
   decisionViewDocument,
   parseDecisionViewDraft,
 } from "./decision-view-host";
 import { DecisionViewCard } from "./DecisionViewCard";
+import { TaskChatComposerTakeoverActionsContext } from "../task-chat/TaskChatComposerTakeoverContext";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -71,6 +73,114 @@ describe("decision-view-host security & protocol invariants", () => {
     expect(doc).not.toContain("</script><script>alert(1)");
     expect(doc).toContain("\\u003c/script\\u003e");
     expect(doc.indexOf("ui/open-link")).toBeLessThan(doc.indexOf("<p>Agent UI</p>"));
+  });
+
+  it("pre-injects the Paperclip .pv-* CSS micro-kit and live theme tokens before agent HTML", () => {
+    const doc = decisionViewDocument('<div class="pv-root">Clean</div>', {
+      data: {},
+      media: {},
+      readOnly: false,
+      initialDraft: null,
+      resolvedValue: null,
+      theme: "light",
+      displayMode: "inline",
+      styleVariables: {
+        "--color-background-primary": "#ffffff",
+        "--color-text-primary": "#18181b",
+        "--color-success": "#16a34a",
+        "--color-warning": "#cc7a00",
+        "--color-destructive": "#dc2626",
+        "--font-mono": '"Paper Mono", monospace',
+      },
+    });
+
+    expect(doc).toContain("<style>" + DECISION_VIEW_KIT_CSS + "</style>");
+    expect(doc).toContain(".pv-root");
+    expect(doc).toContain(".pv-tabs");
+    expect(doc).toContain(".pv-seg");
+    expect(doc).toContain(".pv-prose");
+    expect(doc).toContain(".pv-slider");
+    expect(doc).toContain(".pv-diff");
+    expect(doc).toContain(".pv-mono");
+    expect(doc).toContain('"--color-success":"#16a34a"');
+    expect(doc).toContain('"theme":"light"');
+    expect(doc).toContain("@media(pointer:coarse)");
+    // Unconditional overflow-x:hidden must not be on html,body so wide legacy tables remain scrollable
+    expect(doc).not.toMatch(/html,body\{[^}]*overflow-x:\s*hidden/);
+    expect(doc.indexOf(".pv-root")).toBeLessThan(doc.indexOf('<div class="pv-root">Clean</div>'));
+  });
+
+  it("disconnects MutationObserver during autoGrowProse so idle views with textareas do not loop", () => {
+    const doc = decisionViewDocument('<div class="pv-root"><textarea class="pv-prose"></textarea></div>', {
+      data: {},
+      media: {},
+      readOnly: false,
+      initialDraft: null,
+      resolvedValue: null,
+      theme: "dark",
+      displayMode: "inline",
+      styleVariables: {},
+    });
+
+    // Extract the bridge script and verify it disconnects + drains MutationObserver around style writes
+    expect(doc).toContain("if(mo)mo.disconnect()");
+    expect(doc).toContain("mo.takeRecords()");
+
+    // Execute the extracted bridge against a mock DOM with a textarea.pv-prose and confirm rAF settles
+    const scriptMatches = [...doc.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    const bridgeCode = scriptMatches[1]?.[1] ?? "";
+    expect(bridgeCode).toContain("autoGrowProse");
+
+    const rafQueue: FrameRequestCallback[] = [];
+    const origRaf = window.requestAnimationFrame;
+    const origMo = window.MutationObserver;
+    let observeCalls = 0;
+    let disconnectCalls = 0;
+    let moCallback: MutationCallback | null = null;
+    class FakeMO {
+      constructor(cb: MutationCallback) {
+        moCallback = cb;
+      }
+      observe() {
+        observeCalls += 1;
+      }
+      disconnect() {
+        disconnectCalls += 1;
+      }
+      takeRecords() {
+        return [];
+      }
+    }
+    const ta = document.createElement("textarea");
+    ta.className = "pv-prose";
+    document.body.appendChild(ta);
+
+    try {
+      window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        rafQueue.push(cb);
+        return rafQueue.length;
+      }) as typeof window.requestAnimationFrame;
+      window.MutationObserver = FakeMO as unknown as typeof MutationObserver;
+
+      const origProp = Object.getOwnPropertyDescriptor(window, "paperclip");
+      const sandboxFn = new Function(bridgeCode.replace('Object.defineProperty(window,"paperclip"', 'Object.defineProperty({},"paperclip"'));
+      sandboxFn();
+      window.dispatchEvent(new Event("DOMContentLoaded"));
+
+      // Run queued animation frame — should disconnect MO, resize textarea once, re-observe, and NOT queue another frame
+      expect(rafQueue.length).toBe(1);
+      const cb = rafQueue.shift()!;
+      cb(16);
+      expect(disconnectCalls).toBe(1);
+      expect(observeCalls).toBe(2);
+      expect(rafQueue.length).toBe(0);
+      expect(moCallback).toBeTypeOf("function");
+      if (origProp) Object.defineProperty(window, "paperclip", origProp);
+    } finally {
+      ta.remove();
+      window.requestAnimationFrame = origRaf;
+      window.MutationObserver = origMo;
+    }
   });
 
   it("completes handshake, forwards valid drafts, and blocks drafts when readOnly", () => {
@@ -310,5 +420,143 @@ describe("DecisionViewCard trusted host commit boundary", () => {
     expect(iframe).toBeTruthy();
     expect(iframe.getAttribute("data-readonly")).toBe("true");
     expect(iframe.getAttribute("sandbox")).toBe("allow-scripts");
+  });
+
+  it("expands to fullscreen dialog preserving draft state and exits cleanly back to inline", async () => {
+    await act(async () => {
+      root.render(
+        <DecisionViewCard
+          interaction={BASE_INTERACTION}
+          onSubmitDecision={() => {}}
+          onCancelDecision={() => {}}
+        />,
+      );
+    });
+
+    const inlineIframe = container.querySelector('iframe[data-testid="decision-view-frame"]') as HTMLIFrameElement;
+    expect(inlineIframe.getAttribute("data-display-mode")).toBe("inline");
+
+    // Emit a draft before expanding
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: inlineIframe.contentWindow,
+          data: {
+            jsonrpc: "2.0",
+            method: DECISION_VIEW_DRAFT_NOTIFICATION,
+            params: { value: { picked: "blog" }, summary: "Picked blog", valid: true },
+          },
+        }),
+      );
+    });
+
+    const expandBtn = container.querySelector('button[data-testid="decision-view-expand"]') as HTMLButtonElement;
+    expect(expandBtn).toBeTruthy();
+    await act(async () => {
+      expandBtn.click();
+    });
+
+    const dialog = document.querySelector('[data-testid="decision-view-fullscreen"]');
+    expect(dialog).toBeTruthy();
+    const fsIframe = dialog?.querySelector('iframe[data-testid="decision-view-frame"]') as HTMLIFrameElement;
+    expect(fsIframe).toBeTruthy();
+    expect(fsIframe.getAttribute("data-display-mode")).toBe("fullscreen");
+    expect(dialog?.querySelector('[data-testid="decision-view-summary"]')?.textContent).toBe("Picked blog");
+
+    const exitBtn = dialog?.querySelector('button[data-testid="decision-view-exit-fullscreen"]') as HTMLButtonElement;
+    await act(async () => {
+      exitBtn.click();
+    });
+
+    expect(document.querySelector('[data-testid="decision-view-fullscreen"]')).toBeNull();
+    expect(container.querySelector('iframe[data-testid="decision-view-frame"]')?.getAttribute("data-display-mode")).toBe("inline");
+  });
+
+  it("flattens nested chrome, portals Expand into takeover controls, and flex-sizes frame in takeover mode", async () => {
+    const controlsSlot = document.createElement("div");
+    controlsSlot.setAttribute("data-testid", "mock-takeover-controls");
+    document.body.appendChild(controlsSlot);
+
+    try {
+      await act(async () => {
+        root.render(
+          <TaskChatComposerTakeoverActionsContext.Provider
+            value={{
+              mobile: false,
+              skipButton: null,
+              dismiss: vi.fn(),
+              headerSlot: null,
+              controlsSlot,
+              setHeaderClaimed: vi.fn(),
+            }}
+          >
+            <DecisionViewCard
+              interaction={BASE_INTERACTION}
+              presentation="takeover"
+              onSubmitDecision={() => {}}
+              onCancelDecision={() => {}}
+            />
+          </TaskChatComposerTakeoverActionsContext.Provider>,
+        );
+      });
+
+      const card = container.querySelector('[data-testid="decision-view-card"]') as HTMLElement;
+      expect(card).toBeTruthy();
+      expect(card.getAttribute("data-presentation")).toBe("takeover");
+      // No duplicate inner title heading or nested bordered card chrome
+      expect(card.querySelector("h3")).toBeNull();
+      expect(card.className).not.toContain("border-border");
+      expect(card.className).toContain("min-h-0");
+
+      // Expand button is portaled into the outer takeover header controls slot
+      const expandBtn = controlsSlot.querySelector('button[data-testid="decision-view-expand"]') as HTMLButtonElement;
+      expect(expandBtn).toBeTruthy();
+      expect(expandBtn.textContent).toContain("Expand");
+
+      // Frame accepts reported heights above 640px so flex container dictates its viewport ceiling
+      const iframe = container.querySelector('iframe[data-testid="decision-view-frame"]') as HTMLIFrameElement;
+      expect(iframe.className).toContain("min-h-0");
+      await act(async () => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: iframe.contentWindow,
+            data: {
+              jsonrpc: "2.0",
+              method: "ui/notifications/size-changed",
+              params: { height: 920 },
+            },
+          }),
+        );
+      });
+      expect(iframe.style.height).toBe("920px");
+
+      // Trusted footer stays shrink-0 pinned at the bottom, and bounds long summary/prompt text
+      const footer = container.querySelector('[data-testid="decision-view-footer"]') as HTMLElement;
+      expect(footer.className).toContain("shrink-0");
+      const summaryContainer = footer.firstElementChild as HTMLElement;
+      expect(summaryContainer.className).toContain("max-h-20");
+      expect(summaryContainer.className).toContain("overflow-y-auto");
+      const promptEl = card.querySelector("p") as HTMLElement;
+      expect(promptEl.className).toContain("max-h-20");
+      expect(promptEl.className).toContain("overflow-y-auto");
+    } finally {
+      controlsSlot.remove();
+    }
+  });
+
+  it("sets data-overflow based on the iframe viewport height instead of a hardcoded 640px ceiling", () => {
+    const doc = decisionViewDocument('<div class="pv-root">Dynamic content</div>', {
+      data: {},
+      media: {},
+      readOnly: false,
+      initialDraft: null,
+      resolvedValue: null,
+      theme: "dark",
+      displayMode: "inline",
+      styleVariables: {},
+    });
+
+    expect(doc).toContain("var vh=window.innerHeight||doc.clientHeight||0;");
+    expect(doc).toContain("var overflows=vh>0?contentH>vh+2:h>640;");
   });
 });

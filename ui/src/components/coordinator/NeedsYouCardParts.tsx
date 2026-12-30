@@ -1,4 +1,4 @@
-import { ArrowUpRight, Check, Hand } from "lucide-react";
+import { ArrowUpRight, Check, Hand, MessageSquare } from "lucide-react";
 import { type Agent, type AttentionItem, type AttentionReceipt, type AttentionSubject } from "@paperclipai/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { deriveInitials } from "@/components/Identity";
@@ -16,7 +16,7 @@ import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { timeAgo } from "@/lib/timeAgo";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
-import { NeedsYouPanel, NeedsYouPanelRow, needsYouCardLabel } from "./NeedsYouCardKit";
+import { NeedsYouAnchor, NeedsYouPanel, NeedsYouPanelRow, needsYouCardLabel } from "./NeedsYouCardKit";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 
 /**
@@ -96,26 +96,47 @@ export function needsYouTaskRef(item: AttentionItem): AttentionSubject | null {
   return item.relatedIssue ?? (item.subject.kind === "issue" ? item.subject : null);
 }
 
+/** The agent of the 1:1 chat a card came from, when it came from one (PAP-15194). */
+function chatOfTask(task: AttentionSubject): { agentId: string; agentName: string | null } | null {
+  const agentId = task.metadata?.conversationAgentId;
+  if (typeof agentId !== "string" || !agentId) return null;
+  const agentName = task.metadata?.conversationAgentName;
+  return { agentId, agentName: typeof agentName === "string" && agentName ? agentName : null };
+}
+
 /**
  * The footer's task link (PAP-775, UI4, UI5): the task's standard status icon,
  * then its ID, then (when there is room) its title. Opens the exact spot in
- * the task (IA5).
+ * the task (IA5). A card from a chat reads "Chat with <agent>" and opens the
+ * chat at the card (PAP-15194).
  */
 export function NeedsYouTaskLink({ task, short = false, insideStrictMask = false, onOpen }: {
   task: AttentionSubject | null;
   short?: boolean;
   /** True when rendered for a strict `ph-mask` card (interaction or decision) so the title stays strictly masked even in unmasked loading/unavailable fallback shells. */
   insideStrictMask?: boolean;
-  onOpen: (href: string) => void;
+  onOpen?: (href: string) => void;
 }) {
   if (!task?.href) return null;
   const href = task.href;
-  return <button type="button" data-attention-task-link title={task.title ?? undefined} onClick={() => onOpen(href)}
+  const chat = chatOfTask(task);
+  if (chat) {
+    const label = chat.agentName ? `Chat with ${chat.agentName}` : "Open chat";
+    return <NeedsYouAnchor href={href} data-attention-task-link data-attention-chat-link={chat.agentId} title={label}
+      onPlainClick={onOpen ? (event) => { event.preventDefault(); onOpen(href); } : undefined}
+      className={cn("flex min-w-0 items-center gap-1.5 text-left text-(length:--text-compact) leading-5 text-muted-foreground hover:text-foreground", short ? "shrink-0" : "max-w-full")}>
+      <MessageSquare className="size-4 shrink-0" aria-hidden="true" />
+      <span className="min-w-0 truncate">{label}</span>
+      <ArrowUpRight className="size-4 shrink-0" aria-hidden="true" />
+    </NeedsYouAnchor>;
+  }
+  return <NeedsYouAnchor href={href} data-attention-task-link title={task.title ?? undefined}
+    onPlainClick={onOpen ? (event) => { event.preventDefault(); onOpen(href); } : undefined}
     className={cn("flex min-w-0 items-center gap-1.5 text-left text-(length:--text-compact) leading-5 text-muted-foreground hover:text-foreground", short ? "shrink-0" : "max-w-full")}>
     {task.status ? <StatusIcon status={task.status} size="sm" /> : null}
     <span className="min-w-0 truncate">{task.identifier ?? "Open task"}{short || !task.title ? null : <> · <span className={insideStrictMask ? ANALYTICS_MASK_CLASS : ANALYTICS_WORK_CONTENT_CLASS}>{task.title}</span></>}</span>
     <ArrowUpRight className="size-4 shrink-0" />
-  </button>;
+  </NeedsYouAnchor>;
 }
 
 /**
@@ -127,7 +148,7 @@ export function NeedsYouReceiptCard({ receipt, userLabelMap, onDismiss, onOpen, 
   receipt: AttentionReceipt;
   userLabelMap?: ReadonlyMap<string, string> | null;
   onDismiss: (receipt: AttentionReceipt) => void;
-  onOpen: (href: string) => void;
+  onOpen?: (href: string) => void;
   dismissing?: boolean;
 }) {
   const actor = userLabelMap?.get(receipt.actorUserId) ?? "Someone";
@@ -151,7 +172,13 @@ export function NeedsYouReceiptCard({ receipt, userLabelMap, onDismiss, onOpen, 
     </NeedsYouPanel>
     <DecisionCardFooter leading={receipt.issue?.href ? <NeedsYouTaskLink task={{ kind: "issue", id: receipt.issue.id, companyId: "", title: receipt.issue.title, identifier: receipt.issue.identifier, status: null, href: receipt.issue.href, metadata: {} }} onOpen={onOpen} /> : null}>
       <Button type="button" variant="ghost" disabled={dismissing} onClick={() => onDismiss(receipt)}>Dismiss</Button>
-      {href ? <Button type="button" variant="outline" onClick={() => onOpen(href)}>View request</Button> : null}
+      {href ? (
+        <Button asChild variant="outline">
+          <NeedsYouAnchor href={href} onPlainClick={onOpen ? (event) => { event.preventDefault(); onOpen(href); } : undefined}>
+            View request
+          </NeedsYouAnchor>
+        </Button>
+      ) : null}
     </DecisionCardFooter>
   </article>;
 }

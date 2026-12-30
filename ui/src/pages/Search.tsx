@@ -1,4 +1,5 @@
 import { uiRefresh } from "@/lib/ui-refresh";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -23,8 +24,8 @@ import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useDialogActions } from "../context/DialogContext";
 import { searchApi } from "../api/search";
 import { describeError } from "../api/errors";
-import { useQueryView } from "../components/QueryView";
-import { agentsApi } from "../api/agents";
+import { isQueryViewSettled, useQueryView } from "../components/QueryView";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { authApi } from "../api/auth";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
@@ -57,7 +58,7 @@ import {
 import type { ReactNode } from "react";
 import type { Agent, IssueLabel, Project } from "@paperclipai/shared";
 
-const SEARCH_DEBOUNCE_MS = 250;
+const SEARCH_DEBOUNCE_MS = 120;
 const SEARCH_STALE_TIME_MS = 60_000;
 const IDENTIFIER_PATTERN = /^[A-Z]+-\d+$/;
 
@@ -145,7 +146,7 @@ function shapeError(error: unknown): { message: string; status?: number } {
 }
 
 export function Search() {
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompanyId, loading: companiesLoading } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { openNewIssue } = useDialogActions();
   const navigate = useNavigate();
@@ -182,11 +183,8 @@ export function Search() {
   }, [selectedCompanyId]);
 
   const { data: agents = [] } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId ?? ""),
     enabled: !!selectedCompanyId,
-    staleTime: SEARCH_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
   });
 
   const { data: projects = [] } = useQuery({
@@ -562,7 +560,8 @@ export function Search() {
   const searchView = useQueryView(searchQuery);
   // Loaded results stay on screen through a failed refetch (`stale`); an
   // outage before the first result shows the search skeleton (`reconnecting`).
-  const isLoading = queryEnabled && (searchView.kind === "loading" || searchView.kind === "reconnecting");
+  const isLoading = queryEnabled && !isQueryViewSettled(searchView.kind);
+  usePageContentReady((Boolean(selectedCompanyId) || !companiesLoading) && !isLoading);
   const hasResults = !!data && totalResults > 0;
   const isEmpty = !!data && !isFetching && totalResults === 0;
   const hasError = queryEnabled && searchView.kind === "error";
@@ -618,6 +617,18 @@ export function Search() {
             onFocus={() => setInputFocused(true)}
             onBlur={() => setInputFocused(false)}
             onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                if (draftQuery !== committedQuery) {
+                  setCommittedQuery(draftQuery);
+                  const nextParams = buildSearchParams(parsedDraftQuery.query, scope, draftFilters, sort);
+                  const nextSerialized = nextParams.toString();
+                  if (nextSerialized !== serializedSearchParams && nextSerialized !== lastWrittenSearchRef.current) {
+                    lastWrittenSearchRef.current = nextSerialized;
+                    setSearchParams(nextParams, { replace: true });
+                  }
+                }
+                return;
+              }
               if (event.key === "Escape") {
                 if (draftQuery.length > 0) {
                   event.preventDefault();

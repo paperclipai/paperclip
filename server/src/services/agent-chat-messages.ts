@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { and, eq, isNull, sql } from "drizzle-orm";
-import { agentApiKeys, agents, companies, companyMemberships, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
+import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { agentApiKeys, agents, chatTaskHandoffs, companies, companyMemberships, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { agentApiKeyScopeSchema, isUuidLike, sendChatMessageSchema, type AgentApiKeyScope } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, tooManyRequests } from "../errors.js";
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -8,7 +8,6 @@ import { authorizationService, canActorReadIssuePrivacy, type AuthorizationActor
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { issueService } from "./issues.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
-import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import { resolveTaskWatchdogMutationScope } from "./task-watchdog-scope.js";
 import { readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import { nativeRunKeyScope } from "./native-runtime/native-skill-test-scope.js";
@@ -110,7 +109,11 @@ export async function sendAgentChatMessage(
       throw forbidden("Restricted task content cannot be sent to a company-visible chat");
     }
     const svc = issueService(tx);
-    let conversation = await svc.getConversation(actor.companyId, actor.agentId, userId);
+    const [sourceLane] = await tx.select({ projectId: issues.conversationProjectId }).from(chatTaskHandoffs)
+      .innerJoin(issues, and(eq(issues.id, chatTaskHandoffs.conversationId), eq(issues.companyId, chatTaskHandoffs.companyId)))
+      .where(and(eq(chatTaskHandoffs.companyId, actor.companyId), eq(chatTaskHandoffs.taskId, source.id),
+        eq(issues.conversationAgentId, actor.agentId), eq(issues.conversationUserId, userId), isNotNull(issues.conversationProjectId)));
+    let conversation = await svc.getConversation(actor.companyId, actor.agentId, userId, sourceLane?.projectId ?? null);
     if (!conversation && !options.receiptOnly) {
       conversation = await svc.create(actor.companyId, {
         title: `Chat with ${context.agent.name}`, generateConversationTitle: true, assigneeAgentId: actor.agentId,
@@ -154,7 +157,9 @@ export async function sendAgentChatMessage(
       eq(issueComments.issueId, conversation.id), eq(issueComments.authorAgentId, actor.agentId), eq(issueComments.clientRequestId, requestId)));
     const [company] = await tx.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, actor.companyId));
     const receipt = (commentId: string, replayed: boolean): ChatMessageReceipt => ({ commentId, conversationId: conversation!.id,
-      chatUrl: `/${company.prefix}/chats/${actor.agentId}`, sourceTaskId: source.id, replayed });
+      chatUrl: conversation!.conversationProjectId
+        ? `/${company.prefix}/projects/${conversation!.conversationProjectId}?chat=${actor.agentId}`
+        : `/${company.prefix}/chats/${actor.agentId}`, sourceTaskId: source.id, replayed });
     if (prior) {
       if (prior.metadata?.chatMessage?.contentHash !== contentHash) {
         if (options.receiptOnly) return null;
@@ -171,10 +176,8 @@ export async function sendAgentChatMessage(
         assigneeLabel: current.agent.name, issueIdentifier: conversation.identifier });
       throw tooManyRequests(denial.error, denial.details);
     }
-    const sourceTrust = await resolveActorSourceTrustForIssue({ db: tx, issue: source,
-      actor: { actorType: "agent", actorId: actor.agentId, agentId: actor.agentId, runId: actor.runId } });
     const comment = await svc.addComment(conversation.id, input.body, { agentId: actor.agentId, runId: actor.runId }, {
-      clientRequestId: requestId, sourceTrust, proactiveChatMessage: { sourceTaskId: source.id, userId },
+      clientRequestId: requestId, proactiveChatMessage: { sourceTaskId: source.id, userId },
       metadata: { version: 1, chatMessage: { sourceTaskId: source.id, sourceTaskIdentifier: source.identifier!, sourceRunId: actor.runId, contentHash },
         sections: [{ rows: [{ type: "issue_link", issueId: source.id, identifier: source.identifier, label: "Source task" }] }] },
     }, tx);

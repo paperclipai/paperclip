@@ -1,8 +1,102 @@
 diff --git a/dist/acp-agent.js b/dist/acp-agent.js
-index 0214a50..a68121d 100644
+index 0214a50..4648e38 100644
 --- a/dist/acp-agent.js
 +++ b/dist/acp-agent.js
-@@ -2490,11 +2490,87 @@ export class ClaudeAcpAgent {
+@@ -125,6 +125,10 @@ function parseAsyncTaskStopRequest(value) {
+  *  ACP request and hiding the client's user-input card (IJAI-1191). */
+ const STEER_PRIORITY_NOW = "now";
+ const STEER_PRIORITY_LATER = "later";
++/** Paperclip patch: opt-in through `_meta.steering.priority`. `next` is how Claude
++ *  Code takes a message typed while it works: the running tool and generation
++ *  finish, and the model reads the message at its next step of the same turn. */
++const STEER_PRIORITY_NEXT = "next";
+ /** Validate raw JSON-RPC params into a {@link SteerRequest}. Kept minimal — the
+  *  content blocks are handed to `promptToClaude`, which tolerates unknown block
+  *  types — but `sessionId` and a non-empty `prompt` array are required. */
+@@ -146,6 +150,10 @@ function parseSteerRequest(params) {
+     if (idleBehavior !== undefined && idleBehavior !== "promptRequired") {
+         throw RequestError.invalidParams(undefined, "unsupported steering idleBehavior");
+     }
++    const steeringPriority = steering && typeof steering === "object" ? steering.priority : undefined;
++    if (steeringPriority !== undefined && steeringPriority !== STEER_PRIORITY_NEXT) {
++        throw RequestError.invalidParams(undefined, "unsupported steering priority");
++    }
+     return {
+         sessionId,
+         prompt: prompt,
+@@ -821,6 +829,9 @@ export class ClaudeAcpAgent {
+                     claudeCode: {
+                         promptQueueing: true,
+                     },
++                    // Paperclip patch: names a wrapper that honors steering priority
++                    // `next`. Without it a steer would abort the running generation.
++                    paperclipClaude: { version: 1, steering: true },
+                 },
+                 promptCapabilities: {
+                     image: true,
+@@ -1252,7 +1263,8 @@ export class ClaudeAcpAgent {
+         // Deliver into the running turn rather than queuing behind it as a fresh
+         // prompt would.
+         userMessage.priority =
+-            (session.pendingUserInputCount ?? 0) > 0 ? STEER_PRIORITY_LATER : STEER_PRIORITY_NOW;
++            params._meta?.steering?.priority === STEER_PRIORITY_NEXT ? STEER_PRIORITY_NEXT
++                : (session.pendingUserInputCount ?? 0) > 0 ? STEER_PRIORITY_LATER : STEER_PRIORITY_NOW;
+         // Mark before the push and in the same synchronous section as the in-flight
+         // check: the interrupt can have the CLI finalizing the aborted cycle by the
+         // time the consumer next runs, and an unmarked result would settle the turn
+@@ -1266,10 +1278,38 @@ export class ClaudeAcpAgent {
+             turnInFlight.deferredSettle = undefined;
+         }
+         session.input.push(userMessage);
++        if (userMessage.priority === STEER_PRIORITY_NEXT)
++            this.paperclipReleaseForegroundTasks(session);
+         const firstText = params.prompt[0]?.type === "text" ? params.prompt[0].text : "";
+         await this.publishGoalFromPrompt(sessionId, firstText, steeredUuid);
+         return { outcome: "injected" };
+     }
++    /**
++     * Paperclip patch: Claude reads a steered message only between tool rounds, so
++     * a long command would hide it until the command ends. While a steer is unread,
++     * move the main thread's foreground commands and subagents to the background,
++     * as Ctrl+B does in Claude Code. The model then reads the message at once, and
++     * the turn stays open until the moved work ends (see turnAwaitingSubagents).
++     */
++    paperclipReleaseForegroundTasks(session) {
++        if (!session.activeTurn?.steeredEchoes?.size)
++            return;
++        for (const [taskId, task] of session.paperclipForegroundTasks ?? []) {
++            if (task.released || !session.paperclipMainToolUses?.has(task.toolUseId))
++                continue;
++            task.released = true;
++            session.query.backgroundTasks(task.toolUseId).then((moved) => {
++                const turn = session.activeTurn;
++                if (!moved || task.isSubagent || !turn || turn.settled || session.paperclipForegroundTasks?.get(taskId) !== task)
++                    return;
++                session.liveBackgroundTasks.set(taskId, { parentToolUseId: task.toolUseId, isSubagent: false, paperclipReleased: true });
++                (turn.spawnedTaskIds ??= new Set()).add(taskId);
++            }).catch((error) => {
++                task.released = false;
++                this.logger.error(`Could not move a running command to the background: ${error}`);
++            });
++        }
++    }
+     async stopAsyncTask(params) {
+         const session = this.sessions[params.sessionId];
+         const asyncTasks = session?.asyncTaskRuntime;
+@@ -1712,6 +1752,12 @@ export class ClaudeAcpAgent {
+                 if (record?.isSubagent && !record.endedPerLevel) {
+                     return true;
+                 }
++                // Paperclip patch: the agent was waiting for this command before a
++                // steer moved it to the background, so the turn still waits for it
++                // unless the agent has already reported its result.
++                if (record?.paperclipReleased && !turn.paperclipReported) {
++                    return true;
++                }
+             }
+             return false;
+         };
+@@ -2490,11 +2536,87 @@ export class ClaudeAcpAgent {
                                  break;
                              }
                              case "hook_started":
@@ -71,7 +165,7 @@ index 0214a50..a68121d 100644
 +                                const progressTask = session.liveBackgroundTasks.get(message.task_id);
 +                                if (progressTask?.isSubagent &&
 +                                    progressTask.parentToolUseId &&
-+                                    (message.summary || message.description)) {
++                                    (message.summary || message.description || message.last_tool_name)) {
 +                                    await sendUpdate({
 +                                        sessionId: message.session_id,
 +                                        update: {
@@ -92,7 +186,7 @@ index 0214a50..a68121d 100644
                                  await asyncTasks.taskProgress({
                                      task_id: message.task_id,
                                      description: message.description,
-@@ -2503,6 +2580,7 @@ export class ClaudeAcpAgent {
+@@ -2503,6 +2625,7 @@ export class ClaudeAcpAgent {
                                      usage: message.usage,
                                  });
                                  break;
@@ -100,7 +194,21 @@ index 0214a50..a68121d 100644
                              case "task_started":
                                  // For subagent tasks `task_id` is the subagent's agent id (the
                                  // SDK keys its task registry by agent id) and `tool_use_id` is
-@@ -2550,6 +2628,7 @@ export class ClaudeAcpAgent {
+@@ -2526,6 +2649,13 @@ export class ClaudeAcpAgent {
+                                     parentToolUseId: message.tool_use_id,
+                                     isSubagent: !!message.subagent_type,
+                                 });
++                                if (message.is_backgrounded === false && message.tool_use_id) {
++                                    (session.paperclipForegroundTasks ??= new Map()).set(message.task_id, {
++                                        toolUseId: message.tool_use_id,
++                                        isSubagent: !!message.subagent_type,
++                                    });
++                                    this.paperclipReleaseForegroundTasks(session);
++                                }
+                                 await subagents.taskStarted({
+                                     taskId: message.task_id,
+                                     toolUseId: message.tool_use_id,
+@@ -2550,6 +2680,7 @@ export class ClaudeAcpAgent {
                              case "task_notification":
                                  // The task settled — no further tool calls can originate
                                  // from it, so its registry entry can be dropped.
@@ -108,15 +216,26 @@ index 0214a50..a68121d 100644
                                  await subagents.finishTask(message.task_id, message.status, sendUpdate, message.tool_use_id);
                                  await asyncTasks.taskNotification({
                                      task_id: message.task_id,
-@@ -2571,6 +2650,7 @@ export class ClaudeAcpAgent {
+@@ -2560,6 +2691,7 @@ export class ClaudeAcpAgent {
+                                 if (message.tool_use_id)
+                                     subagents.discardPending(message.tool_use_id);
+                                 session.liveBackgroundTasks.delete(message.task_id);
++                                session.paperclipForegroundTasks?.delete(message.task_id);
+                                 break;
+                             case "task_updated":
+                                 await asyncTasks.taskUpdated(message.task_id, message.patch);
+@@ -2571,8 +2703,10 @@ export class ClaudeAcpAgent {
                                  if (message.patch.status === "completed" ||
                                      message.patch.status === "failed" ||
                                      message.patch.status === "killed") {
 +                                    await this.paperclipForwardSubagentState(session, message.session_id, message.task_id, undefined, message.patch.status, undefined, sendUpdate);
                                      await subagents.finishTask(message.task_id, message.patch.status, sendUpdate);
                                      session.liveBackgroundTasks.delete(message.task_id);
++                                    session.paperclipForegroundTasks?.delete(message.task_id);
                                  }
-@@ -2794,7 +2874,9 @@ export class ClaudeAcpAgent {
+                                 break;
+                             case "worker_shutting_down":
+@@ -2794,7 +2928,9 @@ export class ClaudeAcpAgent {
                                      session.pendingGoalUpdate = undefined;
                                      const goalCommandFailed = message.is_error ||
                                          message.stop_reason === "refusal" ||
@@ -127,7 +246,7 @@ index 0214a50..a68121d 100644
                                      if (goalCommandFailed) {
                                          await this.publishGoal(params.sessionId, pendingGoalUpdate.previous ?? null);
                                      }
-@@ -2922,9 +3004,19 @@ export class ClaudeAcpAgent {
+@@ -2922,9 +3058,19 @@ export class ClaudeAcpAgent {
                                              amount: message.total_cost_usd,
                                              currency: "USD",
                                          },
@@ -150,7 +269,25 @@ index 0214a50..a68121d 100644
                                      },
                                  });
                              }
-@@ -3081,7 +3173,7 @@ export class ClaudeAcpAgent {
+@@ -2953,6 +3099,17 @@ export class ClaudeAcpAgent {
+                             // failActive a live turn (the held one, or the user's next
+                             // prompt) whose own result recorded a different outcome.
+                             if (isAutonomousResult) {
++                                // Paperclip patch: the SDK sends no idle between cycles while a
++                                // background subagent runs, so a turn steered during that hold
++                                // reaches its follow-up result still in the steer lane.
++                                const steered = session.activeTurn;
++                                if (steered?.spawnedTaskIds?.size &&
++                                    steered.steeredEchoes?.size === 0 &&
++                                    steered.steeredSettle !== undefined) {
++                                    steered.deferredSettle = steered.steeredSettle;
++                                    steered.steeredEchoes = undefined;
++                                    steered.steeredSettle = undefined;
++                                }
+                                 settleDeferredIfDrained();
+                                 // With no turn in flight OR QUEUED (also after the settle
+                                 // above), the stretch holds only autonomous prose — close
+@@ -3081,7 +3238,7 @@ export class ClaudeAcpAgent {
                              }
                              switch (message.subtype) {
                                  case "success": {
@@ -159,7 +296,50 @@ index 0214a50..a68121d 100644
                                          await failActiveWithSessionFailure("auth_required", RequestError.authRequired(), message.result);
                                          break;
                                      }
-@@ -4506,6 +4597,46 @@ export class ClaudeAcpAgent {
+@@ -3327,6 +3484,22 @@ export class ClaudeAcpAgent {
+                         // Done before the `cancelled` guard so a turn enqueued after a cancel
+                         // is still promoted — activateTurn() clears the flag. The turn's own
+                         // echo is then dropped from the feed (the client already shows it).
++                        if (message.type === "assistant" && message.parent_tool_use_id === null && Array.isArray(message.message.content)) {
++                            for (const item of message.message.content) {
++                                if (item.type !== "tool_use")
++                                    continue;
++                                (session.paperclipMainToolUses ??= new Set()).add(item.id);
++                                if (/^mcp__paperclip\w*__paperclip_(finish|block)$/.test(item.name))
++                                    (session.paperclipReportCalls ??= new Set()).add(item.id);
++                            }
++                        }
++                        if (message.type === "user" && Array.isArray(message.message.content)) {
++                            for (const item of message.message.content) {
++                                if (item.type === "tool_result" && session.paperclipReportCalls?.delete(item.tool_use_id) &&
++                                    item.is_error !== true && !/"(accepted|success)\\*"(\s|\\+[nrt])*:(\s|\\+[nrt])*false/.test(JSON.stringify(item.content)) && session.activeTurn)
++                                    session.activeTurn.paperclipReported = true;
++                            }
++                        }
+                         if (message.type === "user" && "uuid" in message && message.uuid) {
+                             if (session.pendingGoalUpdate?.commandUuid === message.uuid) {
+                                 session.pendingGoalUpdate.started = true;
+@@ -3398,7 +3571,9 @@ export class ClaudeAcpAgent {
+                                     // being activated — clearing would forget them and let its
+                                     // result re-emit the answer.
+                                     activateTurn(queued);
++                                    session.paperclipMainToolUses = undefined;
+                                 }
++                                await this.paperclipReportInputRead(params.sessionId, sendUpdate);
+                                 break;
+                             }
+                             if ("isReplay" in message && message.isReplay) {
+@@ -3407,7 +3582,8 @@ export class ClaudeAcpAgent {
+                                 // lane tells "the answer is still ahead" from "the turn is over"
+                                 // (see Turn.steeredEchoes).
+                                 if (isSteering(session.activeTurn)) {
+-                                    session.activeTurn.steeredEchoes.delete(message.uuid);
++                                    if (session.activeTurn.steeredEchoes.delete(message.uuid))
++                                        await this.paperclipReportInputRead(params.sessionId, sendUpdate);
+                                 }
+                                 // Unrelated replay (e.g. the echo of an already-settled turn).
+                                 break;
+@@ -4506,6 +4682,53 @@ export class ClaudeAcpAgent {
       *  `$/cancel_request`, and our local abort race settles even if the client
       *  ignores it. A `cancelled` outcome, request rejection, and local abort all
       *  surface the same "Tool use aborted" the callers already expect. */
@@ -203,10 +383,17 @@ index 0214a50..a68121d 100644
 +            },
 +        });
 +    }
++    /** Paperclip patch: the replayed user message marks when the model reads it. */
++    async paperclipReportInputRead(sessionId, sendUpdate) {
++        await sendUpdate({
++            sessionId,
++            update: { sessionUpdate: "session_info_update", _meta: { claudeCode: { userInputRead: true } } },
++        });
++    }
      async requestPermissionFromClient(params, toolName, signal, parentToolUseId, ownerSessionId = params.sessionId) {
          if (signal.aborted)
              throw new Error("Tool use aborted");
-@@ -5311,14 +5442,24 @@ export class ClaudeAcpAgent {
+@@ -5311,14 +5534,24 @@ export class ClaudeAcpAgent {
              settingSources: ["user", "project", "local"],
              ...(thinking !== undefined && { thinking }),
              ...userProvidedOptions,
@@ -232,7 +419,7 @@ index 0214a50..a68121d 100644
                  ...mcpServers,
                  ...(fileChangeAuditSupport
                      ? { [FILE_CHANGE_AUDIT_SERVER_NAME]: fileChangeAuditSupport.mcpServer }
-@@ -5329,6 +5473,16 @@ export class ClaudeAcpAgent {
+@@ -5329,6 +5562,16 @@ export class ClaudeAcpAgent {
              allowDangerouslySkipPermissions: ALLOW_BYPASS,
              permissionMode: initialPermissionMode,
              canUseTool: this.canUseTool(sessionId),

@@ -19,12 +19,6 @@ test("referenced record tables on record pages scroll full-bleed without page ov
     }),
   );
   const base = `/api/companies/${company.id}`;
-  const experimental = await json(await request.get("/api/instance/settings/experimental"));
-  await page.route("**/api/instance/settings/experimental", (route) =>
-    route.fulfill({
-      json: { ...experimental, enableRecords: true },
-    }),
-  );
   await json(
     await request.post(`${base}/agents`, {
       data: {

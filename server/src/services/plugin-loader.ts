@@ -2470,6 +2470,13 @@ export function pluginLoader(
         // set is exactly the plugin's configured companies — proactive access
         // never reaches an unconfigured company.
         proactiveCompanyScopes: configRows.map((row) => row.companyId),
+        loadStoredConfigs: async () => {
+          const storedRows = await registry.listConfigs(pluginId);
+          return storedRows.map((row) => ({
+            config: (row.configJson ?? {}) as Record<string, unknown>,
+            companyId: row.companyId,
+          }));
+        },
       };
 
       if (prebuiltOnly) {

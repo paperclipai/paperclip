@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CloudAccessGate } from "./components/CloudAccessGate";
 import { queryKeys } from "./lib/queryKeys";
 import appSource from "./App.tsx?raw";
+import appsConnectEntryRouteSource from "./pages/apps/AppsConnectEntryRoute.tsx?raw";
 
 const mockHealthApi = vi.hoisted(() => ({
   get: vi.fn(),
@@ -106,8 +107,15 @@ describe("CloudAccessGate", () => {
     vi.clearAllMocks();
   });
 
-  it("renews a missing Cloud instance session without opening local auth", async () => {
-    mockHealthApi.get.mockResolvedValue({ deploymentMode: "authenticated", cloud: { managed: true, managedBy: "paperclip-cloud", cloudBaseUrl: "https://my-staging.paperclip.app", stackSlug: "team" } });
+  it("renews a missing externally authenticated session without opening local auth", async () => {
+    mockHealthApi.get.mockResolvedValue({
+      deploymentMode: "authenticated",
+      auth: {
+        externalSignInUrl: "https://my-staging.paperclip.app/v1/stacks/team/entry-redirect",
+        externalSignOutUrl: "/cloud/logout",
+        providerLabel: "Paperclip Cloud",
+      },
+    });
     mockAuthApi.getSession.mockResolvedValue(null);
     beginCloudSignInMock.mockReturnValue(true);
     const root = renderGate(container);
@@ -115,6 +123,46 @@ describe("CloudAccessGate", () => {
     expect(beginCloudSignInMock).toHaveBeenCalledWith("https://my-staging.paperclip.app/v1/stacks/team/entry-redirect?returnTo=%2Finstance%2Fsettings%2Fgeneral");
     expect(container.textContent).not.toContain("Navigate:/auth");
     expect(container.textContent).not.toContain("Outlet content");
+    unmountRoot(root);
+  });
+
+  it("preserves deep-linked target path during external auth recovery and unlocks after session restoration", async () => {
+    mockHealthApi.get.mockResolvedValue({
+      status: "ok",
+      deploymentMode: "authenticated",
+      bootstrapStatus: "ready",
+      auth: {
+        externalSignInUrl: "https://cloud.example.test/v1/stacks/test-workspace/entry-redirect",
+        externalSignOutUrl: "/cloud/logout",
+        providerLabel: "Paperclip Cloud",
+      },
+    });
+    mockAuthApi.getSession.mockResolvedValueOnce(null);
+    beginCloudSignInMock.mockReturnValue(true);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = renderGate(container, false, client);
+    await vi.waitFor(() => expect(beginCloudSignInMock).toHaveBeenCalledTimes(1));
+    expect(beginCloudSignInMock).toHaveBeenCalledWith(
+      "https://cloud.example.test/v1/stacks/test-workspace/entry-redirect?returnTo=%2Finstance%2Fsettings%2Fgeneral",
+    );
+    expect(container.querySelector('input[autocomplete="current-password"]')).toBeNull();
+
+    // Once external auth sets the session cookie, returning renders the protected board without another redirect.
+    mockAuthApi.getSession.mockResolvedValue({
+      session: { id: "test-session", userId: "local-board" },
+      user: { id: "local-board", email: "test@example.test", name: "Test user", image: null },
+    });
+    mockAccessApi.getCurrentBoardAccess.mockResolvedValue({
+      user: { id: "local-board", email: "test@example.test", name: "Test user", image: null },
+      userId: "local-board",
+      isInstanceAdmin: false,
+      companyIds: ["company-1"],
+      source: "session",
+      keyId: null,
+    });
+    await client.invalidateQueries({ queryKey: queryKeys.auth.session });
+    await waitForText(container, "Outlet content");
+    expect(beginCloudSignInMock).toHaveBeenCalledTimes(1);
     unmountRoot(root);
   });
 
@@ -129,9 +177,16 @@ describe("CloudAccessGate", () => {
     unmountRoot(root);
   });
 
-  it.each([undefined, { managed: true, managedBy: "paperclip-cloud", cloudBaseUrl: "https://my.paperclip.app", stackSlug: "team" }])(
-    "does not require a session in local trusted mode, including with Cloud metadata %j", async (cloud) => {
-    mockHealthApi.get.mockResolvedValue({ deploymentMode: "local_trusted", cloud });
+  it.each([
+    undefined,
+    {
+      externalSignInUrl: "https://my.paperclip.app/v1/stacks/team/entry-redirect",
+      externalSignOutUrl: "/cloud/logout",
+      providerLabel: "Paperclip Cloud",
+    },
+  ])(
+    "does not require a session in local trusted mode, including with external auth metadata %j", async (auth) => {
+    mockHealthApi.get.mockResolvedValue({ deploymentMode: "local_trusted", auth });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     await client.fetchQuery({
       queryKey: queryKeys.auth.session,
@@ -333,7 +388,9 @@ describe("Apps routes", () => {
     expect(appSource).toContain('<Route path="apps/byo" element={<AppsConnect byoOnly />} />');
     expect(appSource).toContain('path="apps/vercel-connect"');
     expect(appSource).toContain('<AppsConnectEntryRoute credentialSource="vercel_connect" />');
-    expect(appSource).toContain('<AppsConnect credentialSource={credentialSource} />');
+    expect(appsConnectEntryRouteSource).toContain('<AppsConnect credentialSource={credentialSource} />');
+    expect(appSource).not.toContain('import { canEnterAppsConnect }');
+    expect(appSource).not.toContain('import { AgentChats }');
     expect(appSource).toContain('<Route path="apps/connect/:appKey" element={<Navigate to="/apps" replace />} />');
     expect(appSource).toContain('<Route path="apps/connect/:appKey/:stage" element={<Navigate to="/apps" replace />} />');
     expect(appSource).toContain('<Route path="apps/advanced/gateways" element={<GatewaysList />} />');

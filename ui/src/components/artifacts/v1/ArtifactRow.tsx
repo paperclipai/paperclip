@@ -102,7 +102,7 @@ export interface ArtifactRowProps {
  */
 export function ArtifactRow({ subject, to, href, external = false, onClick, expanded, trailing, className, style, now, testId = "artifact-v1-row", smallIcon = false, controlProps }: ArtifactRowProps) {
   const name = displayNameOf(subject);
-  const facts = [subject.sizeLabel, subject.updatedAt ? panelDateLabel(subject.updatedAt, now) : null].filter((fact): fact is string => Boolean(fact));
+  const facts = [subject.stateLabel, subject.sizeLabel, subject.updatedAt ? panelDateLabel(subject.updatedAt, now) : null].filter((fact): fact is string => Boolean(fact));
   const content = (
     <>
       {treatmentOf(subject) === "media" ? <Thumbnail subject={subject} small={smallIcon} /> : <ArtifactRowIcon subject={subject} small={smallIcon} />}

@@ -10,6 +10,7 @@ import {
   captureQuerySessionOwner,
   createAbortError,
   findFreshAliasQueryData,
+  findFreshAliasQueryEntry,
   isQueryOwnerCurrent,
 } from "@/lib/in-flight-query";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "@/lib/issueChatBootstrapCache";
@@ -23,12 +24,22 @@ import { queryKeys } from "@/lib/queryKeys";
 const MAX_OMITTED_RECENT_RUNS = 4;
 
 const inFlightRecentRuns = new WeakMap<QueryClient, Map<string, Promise<RunForIssue[]>>>();
+const inFlightRecentActivity = new WeakMap<QueryClient, Map<string, Promise<ActivityEvent[]>>>();
 
 function getInFlightRecentRunsMap(queryClient: QueryClient) {
   let map = inFlightRecentRuns.get(queryClient);
   if (!map) {
     map = new Map();
     inFlightRecentRuns.set(queryClient, map);
+  }
+  return map;
+}
+
+function getInFlightRecentActivityMap(queryClient: QueryClient) {
+  let map = inFlightRecentActivity.get(queryClient);
+  if (!map) {
+    map = new Map();
+    inFlightRecentActivity.set(queryClient, map);
   }
   return map;
 }
@@ -126,35 +137,64 @@ export function prefetchIssueCommentInputFacts(queryClient: QueryClient, issueRe
 export async function fetchRecentIssueActivity(
   queryClient: QueryClient,
   issueRef: string,
-  options?: { signal?: AbortSignal },
+  options?: { signal?: AbortSignal; extraAliases?: readonly (string | null | undefined)[] },
 ) {
+  const owner = captureQuerySessionOwner(queryClient);
   const key = recentIssueActivityQueryKey(issueRef);
   const state = queryClient.getQueryState<ActivityEvent[]>(key);
   const cached = isRestoredSavedRead(queryClient, key) ? undefined : state?.data;
   if (!cached && !state?.isInvalidated) {
-    const freshAlias = findFreshAliasQueryData<ActivityEvent[]>(
+    const freshAlias = findFreshAliasQueryEntry<ActivityEvent[]>(
       queryClient,
       issueRef,
       recentIssueActivityQueryKey,
       ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
       Date.now(),
+      { extraAliases: options?.extraAliases },
     );
-    if (freshAlias) return freshAlias;
+    if (freshAlias) {
+      const priorDataUpdateCount = state?.dataUpdateCount ?? 0;
+      setTimeout(() => {
+        const current = queryClient.getQueryState<ActivityEvent[]>(key);
+        if (
+          isQueryOwnerCurrent(queryClient, owner) &&
+          current?.status === "success" &&
+          current.fetchStatus === "idle" &&
+          !current.isInvalidated &&
+          current.dataUpdateCount === priorDataUpdateCount + 1
+        ) {
+          queryClient.setQueryData(key, freshAlias.data, { updatedAt: freshAlias.updatedAt });
+        }
+      }, 0);
+      return freshAlias.data;
+    }
   }
   const requestOptions = options?.signal ? { signal: options.signal } : undefined;
-  const recent = cached
-    ? await (requestOptions ? activityApi.recentForIssue(issueRef, requestOptions) : activityApi.recentForIssue(issueRef))
-    : await readFromIssueChatBootstrap(
-        queryClient,
-        recentIssueActivityQueryKey(issueRef),
-        issueRef,
-        (item) => item.recentActivity,
-        (readOptions) =>
-          requestOptions && readOptions
-            ? activityApi.recentForIssue(issueRef, readOptions)
-            : activityApi.recentForIssue(issueRef),
-        requestOptions,
-      );
+  const recent = await fetchWithAliasInFlightDedupe(
+    queryClient,
+    getInFlightRecentActivityMap(queryClient),
+    issueRef,
+    async () =>
+      cached
+        ? await (requestOptions ? activityApi.recentForIssue(issueRef, requestOptions) : activityApi.recentForIssue(issueRef))
+        : await readFromIssueChatBootstrap(
+            queryClient,
+            key,
+            issueRef,
+            (item) => item.recentActivity,
+            (readOptions) =>
+              requestOptions && readOptions
+                ? activityApi.recentForIssue(issueRef, readOptions)
+                : activityApi.recentForIssue(issueRef),
+            requestOptions,
+          ),
+    {
+      signal: options?.signal,
+      extraAliases: options?.extraAliases,
+      skipJoin: Boolean(state?.isInvalidated),
+    },
+  );
+  if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
   const previous = cached ?? [];
   return [...new Map([...previous, ...recent].map((event) => [event.id, event])).values()];
 }

@@ -41,8 +41,8 @@ vi.mock("@/context/BreadcrumbContext", () => ({
   useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => ({ managed: false }),
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => ({ status: "ok" }),
 }));
 
 vi.mock("@/hooks/useHiddenSettings", () => ({
@@ -413,6 +413,42 @@ describe("Costs readiness, period switches, and skipped subscription refresh", (
       await vi.advanceTimersByTimeAsync(25);
     });
     expect(mockSubscriptionsRefresh).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_600);
+      await Promise.resolve();
+    });
+
+    expect(mockSubscriptionsReport).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("does not trigger a duplicate 1500ms subscription report refetch after automatic mount refresh accepts on stale accounts", async () => {
+    vi.useFakeTimers();
+    mockSubscriptionsReport.mockResolvedValue(makeSubscriptionReport(null));
+    mockSubscriptionsRefresh.mockResolvedValue({ status: "accepted" });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <CostsModule.Costs />
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(25);
+    });
+    expect(mockSubscriptionsRefresh).toHaveBeenCalledTimes(1);
+    expect(mockSubscriptionsReport).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1_600);

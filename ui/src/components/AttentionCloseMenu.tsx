@@ -1,7 +1,8 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { AlarmClock, Archive, ArrowRightLeft, Ban, Clock, MoreHorizontal, ExternalLink, RotateCcw, UserRound } from "lucide-react";
+import { AlarmClock, Archive, ArrowRightLeft, Ban, Clock, MoreHorizontal, ExternalLink, RotateCcw } from "lucide-react";
 import type { AttentionItem } from "@paperclipai/shared";
+import type { CompanyUserProfile } from "@/lib/company-members";
 import { Link } from "@/lib/router";
 import {
   attentionCanWithdraw,
@@ -15,6 +16,7 @@ import {
   attentionUserLabel,
   planStaleWithdraw,
 } from "@/lib/attention-close";
+import { Avatar, AvatarFallback, AvatarImage } from "./ui/avatar";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./ui/dialog";
@@ -28,6 +30,7 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
+import { deriveInitials } from "./Identity";
 import { IssueGroupHeader } from "./IssueGroupHeader";
 import { Textarea } from "./ui/textarea";
 
@@ -54,7 +57,8 @@ export interface AttentionCloseMenuProps {
   item: AttentionItem;
   currentUserId: string | null | undefined;
   userLabelMap?: ReadonlyMap<string, string> | null;
-  onWithdraw?: (item: AttentionItem, reason: string) => void;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
+  onWithdraw?: (item: AttentionItem) => void;
   onArchive?: (item: AttentionItem) => void;
   onSnooze?: (item: AttentionItem, until: string) => void;
   onTransfer?: (item: AttentionItem, userId: string) => void;
@@ -79,6 +83,7 @@ export function AttentionCloseMenu({
   item,
   currentUserId,
   userLabelMap,
+  userProfileMap,
   onWithdraw,
   onArchive,
   onSnooze,
@@ -87,7 +92,6 @@ export function AttentionCloseMenu({
   busy = false,
   className,
 }: AttentionCloseMenuProps) {
-  const [withdrawOpen, setWithdrawOpen] = useState(false);
   const [transferTo, setTransferTo] = useState<{ userId: string; label: string } | null>(null);
   const otherUserId = attentionOtherAudienceUserId(item, currentUserId);
   const otherName = otherUserId ? attentionUserLabel(otherUserId, userLabelMap) : null;
@@ -118,6 +122,7 @@ export function AttentionCloseMenu({
             className={className ?? "text-muted-foreground"}
             aria-label="Close…"
             title="Close…"
+            data-attention-close-trigger=""
             data-attention-close-menu
             onClick={(event) => event.stopPropagation()}
           >
@@ -126,9 +131,9 @@ export function AttentionCloseMenu({
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
           {canWithdraw && (
-            <DropdownMenuItem onSelect={() => setWithdrawOpen(true)} data-attention-close-mode="withdraw">
+            <DropdownMenuItem onSelect={() => onWithdraw?.(item)} data-attention-close-mode="withdraw">
               <Ban className="h-4 w-4" />
-              Withdraw request…
+              Withdraw request
             </DropdownMenuItem>
           )}
           {canRestore && (
@@ -156,12 +161,18 @@ export function AttentionCloseMenu({
                 Transfer to…
               </DropdownMenuSubTrigger>
               <DropdownMenuSubContent>
-                {targets.map((target) => (
-                  <DropdownMenuItem key={target.userId} onSelect={() => transfer(target)}>
-                    <UserRound className="h-4 w-4" />
-                    @{target.label}
-                  </DropdownMenuItem>
-                ))}
+                {targets.map((target) => {
+                  const avatarUrl = userProfileMap?.get(target.userId)?.image ?? null;
+                  return (
+                    <DropdownMenuItem key={target.userId} onSelect={() => transfer(target)}>
+                      <Avatar size="xs" aria-hidden="true">
+                        {avatarUrl ? <AvatarImage src={avatarUrl} alt="" /> : null}
+                        <AvatarFallback>{deriveInitials(target.label)}</AvatarFallback>
+                      </Avatar>
+                      @{target.label}
+                    </DropdownMenuItem>
+                  );
+                })}
               </DropdownMenuSubContent>
             </DropdownMenuSub>
           )}
@@ -178,19 +189,6 @@ export function AttentionCloseMenu({
           )}
         </DropdownMenuContent>
       </DropdownMenu>
-
-      {canWithdraw && (
-        <WithdrawRequestDialog
-          open={withdrawOpen}
-          onOpenChange={setWithdrawOpen}
-          title={item.subject.title}
-          otherName={otherName}
-          onConfirm={(reason) => {
-            setWithdrawOpen(false);
-            onWithdraw?.(item, reason);
-          }}
-        />
-      )}
 
       {transferTo && otherName && (
         <Dialog open onOpenChange={(open) => { if (!open) setTransferTo(null); }}>
@@ -217,53 +215,6 @@ export function AttentionCloseMenu({
         </Dialog>
       )}
     </>
-  );
-}
-
-/**
- * Withdraw closes the request for everyone and is never an approval. It cannot
- * be undone, so it always confirms; a card for a different person also says
- * "This is for @x. Withdraw anyway?" (PAP-749 plan §2, special conditions).
- */
-function WithdrawRequestDialog({
-  open,
-  onOpenChange,
-  title,
-  otherName,
-  onConfirm,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  title: string | null;
-  otherName: string | null;
-  onConfirm: (reason: string) => void;
-}) {
-  const [reason, setReason] = useState("");
-  return (
-    <Dialog open={open} onOpenChange={(next) => { if (!next) setReason(""); onOpenChange(next); }}>
-      <DialogContent showCloseButton={false} onClick={(event) => event.stopPropagation()} data-attention-withdraw-dialog>
-        <DialogHeader>
-          <DialogTitle>{otherName ? attentionForOtherText(otherName, "withdraw") : "Withdraw this request?"}</DialogTitle>
-          <DialogDescription>
-            {title ? <><span className="font-medium text-foreground">{title}</span>{" — "}</> : null}
-            This closes the request for everyone and tells the agent it is out of date. It is not an approval. You cannot undo it.
-          </DialogDescription>
-        </DialogHeader>
-        <Textarea
-          value={reason}
-          onChange={(event) => setReason(event.target.value)}
-          placeholder="Why is it out of date? (optional, shown in history and to the agent)"
-          aria-label="Reason for withdrawing"
-          className="min-h-16 text-sm"
-        />
-        <DialogFooter className="sm:justify-between">
-          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
-          <Button type="button" variant="destructive" onClick={() => { onConfirm(reason); setReason(""); }}>
-            Withdraw request
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
   );
 }
 

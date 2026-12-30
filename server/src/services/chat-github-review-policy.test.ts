@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import {
   DEFAULT_GITHUB_REVIEW_CHECK_NAME,
   defaultGitHubReviewPolicy,
@@ -13,6 +14,7 @@ import {
 import {
   githubCompleteCoverageGap,
   githubManualMessagePrompt,
+  githubCommentGuidanceBoundaries,
   githubConfiguredInstructionSources,
   GITHUB_CONFIGURED_SKILL_GUIDANCE,
   githubReviewPrompt,
@@ -367,8 +369,59 @@ describe("GitHub score validation", () => {
 
 
 describe("GitHub task message guidance", () => {
+  it.each([
+    ["user", {}],
+    ["system", {}],
+    ["user", { boundContinuationForRunnerTurn: true }],
+    ["system", { boundContinuationForRunnerTurn: true }],
+  ] as const)("keeps all %s requests in a review that fits the provider (%j)", (authorType, promptOptions) => {
+    const policy = defaultGitHubReviewPolicy();
+    policy.instructions = "Verify every finding against the change. ".repeat(1_050);
+    const requests = Array.from({ length: 32 }, (_, index) => `Please examine review area [area-${index}].`);
+    const messages = requests.map((message, index) => ({
+      id: `request-${index}`,
+      authorType,
+      authorId: authorType === "user" ? "linked-user" : null,
+      body: githubManualMessagePrompt({
+        event: index % 2 ? "mention" : "comment",
+        policy,
+        repository: "fixture/project",
+        thread: "fixture/project#48",
+        sender: { id: "23", login: "reviewer" },
+        message,
+      }),
+    }));
+    const current = messages.at(-1)!;
+    const prompt = renderPaperclipWakePrompt({
+      reason: "issue_commented",
+      externalChatProvider: "github",
+      issue: { id: "review-issue" },
+      commentIds: [current.id],
+      comments: [current],
+      commentGuidanceBoundaries: githubCommentGuidanceBoundaries(messages),
+      executionContinuation: { version: 1, issueId: "review-issue", originCommentIds: [current.id], messages },
+    }, promptOptions);
+    expect(prompt.length).toBeLessThanOrEqual(1_048_576);
+    for (const request of requests) expect(prompt).toContain(request);
+    expect(prompt).toContain(policy.instructions.trim());
+  });
+
   const input = () => ({ event: "mention" as const, policy: defaultGitHubReviewPolicy(), repository: "test/repo",
     thread: "github:test/repo:issue:5", sender: { id: "42", login: "octocat" }, message: "@maya u there?" });
+  it.each(["mention", "comment"] as const)("keeps author-facing %s feedback on GitHub alongside custom guidance", (event) => {
+    const policy = defaultGitHubReviewPolicy();
+    policy.prompts[event] = "Explain the impact of each finding.";
+    const prompt = githubManualMessagePrompt({ ...input(), thread: "github:test/repo:pr:5", event, policy });
+    expect(prompt).toContain(policy.prompts[event]);
+    expect(prompt).toContain("only on the originating pull request");
+    expect(prompt).toContain("Reply in the originating GitHub thread");
+    expect(prompt).toContain("regardless of score");
+  });
+  it("keeps replies to plain issue mentions on the originating GitHub issue", () => {
+    const prompt = githubManualMessagePrompt(input());
+    expect(prompt).toContain("For pull request reviews, publish");
+    expect(prompt).toContain("For conversations on a GitHub issue, post replies and follow-up on the originating issue.");
+  });
   it.each(["automatic", "mention", "comment"] as const)("shows the coverage note limit for %s reviews", (event) => {
     const prompt = event === "automatic"
       ? githubReviewConfigurationPrompt(defaultGitHubReviewPolicy(), 1)
@@ -412,17 +465,17 @@ describe("GitHub task message guidance", () => {
   });
   it.each(["automatic", "mention", "comment"] as const)("explains configured completion and publication safeguards for %s requests", (event) => {
     const policy = defaultGitHubReviewPolicy();
-    policy.instructions = "Keep below-5 reviews in review. Finish a complete published current-head 5/5 review without waiting for CI.";
+    policy.instructions = "Summarize the effect on existing callers.";
     const prompt = event === "automatic"
       ? githubReviewConfigurationPrompt(policy, 1)
       : githubManualMessagePrompt({ ...input(), event, policy });
     expect(prompt).toContain(policy.instructions);
-    expect(prompt).toContain("when the configured rules allow completion at 5/5");
+    expect(prompt).toContain("completes the advisory review regardless of score");
     expect(prompt).toContain("reportedWorkDisposition=done");
     expect(prompt).toContain("complete assessment of the current PR head");
-    expect(prompt).toContain("publication is confirmed");
+    expect(prompt).toContain("Confirmed GitHub publication");
     expect(prompt).toContain("Do not add a CI, merge, or human approval requirement");
-    expect(prompt).toContain("If CI evidence is unavailable, say so");
+    expect(prompt).toContain("If CI evidence is unavailable, report that limit");
     expect(prompt).toContain("incomplete assessment, queued or uncertain publication, or a changed head");
     expect(prompt).toContain("Reuse a confirmed assessment of the same head");
     expect(prompt).toContain("completionClaim.remainingWork");
@@ -444,7 +497,7 @@ describe("GitHub task message guidance", () => {
     expect(prompt).toContain("such as configured below-5 tracking");
     expect(prompt).toContain("not solely because GitHub is the source, the PR remains open, or a saved continuation is available");
     expect(prompt).toContain("set_task_monitor confirms a persisted schedule");
-    expect(prompt).toContain("Reserve human attentionRequests for a concrete dependency");
+    expect(prompt).toContain("Reserve human attentionRequests for a concrete execution dependency");
   });
   it("explains structured review formatting for default and customized bots", () => {
     for (const instructions of ["", "Use our team's review style."]) {

@@ -1,8 +1,9 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { agentHarnessType } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { ExternalAgentInviteDialog } from "@/components/new-agent/ExternalAgentInviteDialog";
+import { HireFromFoundryDialog } from "@/components/foundry/HireFromFoundryDialog";
 import {
   AgentBasicsDialog,
   isCoreProviderAdapter,
@@ -10,8 +11,8 @@ import {
 } from "@/components/new-agent/AgentBasicsDialog";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useAzureFoundryEnabled } from "@/hooks/useAzureFoundryEnabled";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { pendingAgentSetupChoice } from "@/lib/agent-setup-choice";
 import { queryKeys } from "@/lib/queryKeys";
 import { useNavigate, useSearchParams } from "@/lib/router";
@@ -42,8 +43,8 @@ export function NewAgent() {
   const { selectedCompanyId } = useCompany();
   const [params] = useSearchParams();
   const navigate = useNavigate();
-  const cloud = Boolean(useCloudInstance());
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
+  const { enabled: azureFoundryEnabled } = useAzureFoundryEnabled();
 
   useEffect(() => {
     setBreadcrumbs([
@@ -58,6 +59,11 @@ export function NewAgent() {
   const paramAdapterType = params.get("adapterType");
   const paramRunnerProvider = params.get("runnerProvider");
   const paramName = params.get("name") ?? "";
+  const [hireFoundry, setHireFoundry] = useState(
+    () =>
+      paramAdapterType === "azure_foundry" ||
+      paramRunnerProvider === "azure_foundry",
+  );
 
   const existingQuery = useQuery({
     queryKey: queryKeys.agents.detail(targetAgentId ?? "new"),
@@ -95,15 +101,15 @@ export function NewAgent() {
     );
   }
 
-  if (
-    (!cloud || harnessPolicy.isCloudRunnerProviderAllowed("muse")) &&
-    (paramAdapterType === "muse" || paramRunnerProvider === "muse")
-  ) {
+  const externalPreset = paramAdapterType === "claude_duet" || paramRunnerProvider === "claude_duet" ? "claude_duet"
+    : paramAdapterType === "muse" || paramRunnerProvider === "muse" ? "muse" : null;
+  if (externalPreset && harnessPolicy.isCloudRunnerProviderAllowed(externalPreset)) {
     return (
       <ExternalAgentInviteDialog
         companyId={selectedCompanyId}
-        initialPreset="muse"
+        initialPreset={externalPreset}
         initialMuseName={paramName}
+        initialDuetName={paramName}
         onClose={() => navigate("/agents/all")}
         onBack={() => navigate("/agents/all")}
       />
@@ -135,6 +141,18 @@ export function NewAgent() {
           : initialName
             ? "adapter"
             : "name";
+
+  if (hireFoundry && azureFoundryEnabled) {
+    return (
+      <HireFromFoundryDialog
+        open
+        companyId={selectedCompanyId}
+        onClose={() => navigate("/agents/all")}
+        onBack={() => setHireFoundry(false)}
+        onHired={(agent) => navigate(`${agentUrl(agent)}/runtime`, { replace: true })}
+      />
+    );
+  }
 
   return (
     <AgentBasicsDialog

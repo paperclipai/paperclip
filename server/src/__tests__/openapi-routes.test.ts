@@ -14,11 +14,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROUTES_DIR = path.resolve(__dirname, "../routes");
 
 const apiPrefixes: Record<string, string> = {
-  "smoke-lab.ts": "/api",
   "access.ts": "/api",
   "activity.ts": "/api",
   "adapters.ts": "/api",
   "agents.ts": "/api",
+  "agent-access-members.ts": "/api",
   "agent-project-access.ts": "/api",
   "agent-permission-grants.ts": "/api",
   "agent-interaction-permissions.ts": "/api",
@@ -28,6 +28,8 @@ const apiPrefixes: Record<string, string> = {
   "agent-profile-avatar.ts": "/api",
   "announcements.ts": "/api",
   "ai-connections.ts": "/api",
+  "microsoft-foundry.ts": "/api",
+  "foundry-mcp.ts": "/api",
   "decision-models.ts": "/api",
   "agent-observability.ts": "/api",
   "fast-responses.ts": "/api",
@@ -36,15 +38,14 @@ const apiPrefixes: Record<string, string> = {
   "approvals.ts": "/api",
   "assets.ts": "/api",
   "auth.ts": "/api/auth",
-  "board-chat.ts": "/api",
   "browser-use.ts": "/api",
   "mcp-apps.ts": "/api",
   "mcp-skills.ts": "/api",
   "built-in-agents.ts": "/api",
   "chat-channels.ts": "/api",
   "slack-tools.ts": "/api",
+  "microsoft-teams-tools.ts": "/api",
   "email.ts": "/api",
-  "cloud.ts": "/api/cloud",
   "cloud-inference.ts": "/api",
   "onboarding-telemetry.ts": "/api",
   "customer-success.ts": "/api/customer-success/v1",
@@ -59,6 +60,7 @@ const apiPrefixes: Record<string, string> = {
   "costs.ts": "/api",
   "dashboard.ts": "/api",
   "dot-runner.ts": "/api",
+  "claude-duet.ts": "/api",
   "muse.ts": "/api",
   "muse-qualification.ts": "/api",
   "grok-bot.ts": "/api",
@@ -66,6 +68,7 @@ const apiPrefixes: Record<string, string> = {
   "decisions.ts": "/api",
   "decision-training.ts": "/api",
   "environments.ts": "/api",
+  "storage-backends.ts": "/api",
   "execution-workspaces.ts": "/api",
   "task-workspaces.ts": "/api",
   "file-resources.ts": "/api",
@@ -81,6 +84,7 @@ const apiPrefixes: Record<string, string> = {
   "inbox-dismissals.ts": "/api",
   "instance-database-backups.ts": "/api",
   "instance-server-metrics.ts": "/api",
+  "runtime-perf-diagnostics.ts": "/api",
   "instance-settings.ts": "/api",
   "issues.ts": "/api",
   "issue-document-batch.ts": "/api",
@@ -101,14 +105,16 @@ const apiPrefixes: Record<string, string> = {
   "remote-agent-profiles.ts": "/api",
   "routines.ts": "/api",
   "routine-suggestions.ts": "/api",
+  "routine-templates.ts": "/api",
+  "routine-template-offers.ts": "/api",
   "secrets.ts": "/api",
   "sidebar-badges.ts": "/api",
   "sidebar-preferences.ts": "/api",
   "recent-tasks.ts": "/api",
-  "summary-slots.ts": "/api",
-  "status-cards.ts": "/api",
   "records.ts": "/api",
+  "records-export.ts": "/api",
   "records-history.ts": "/api",
+  "records-trust.ts": "/api",
   "coordination.ts": "/api",
   "tailscale-connections.ts": "/api",
   "responsibilities.ts": "/api",
@@ -120,6 +126,7 @@ const apiPrefixes: Record<string, string> = {
   "responsibility-status-reports.ts": "/api",
   "responsibility-metrics.ts": "/api",
   "responsibility-runs.ts": "/api",
+  "teams.ts": "/api",
   "teams-catalog.ts": "/api",
   "tool-access.ts": "/api",
   "voice-sessions.ts": "/api",
@@ -160,10 +167,9 @@ const explicitOpenApiOperationCoverageExclusions = new Set([
   // documented in doc/muse-personal-agent.md and the shared protocol contract.
   // Board connection/qualification management remains in this OpenAPI document.
   ...MUSE_PUBLIC_ROUTES.map(route => `${route.method} ${route.path}`),
-  // Inspection uses its own versioned Cloud-permit/managed-run protocol,
-  // documented in CUSTOMER-SUCCESS-INSPECTION.md and the shared contract.
+  // Inspection uses an operator-trusted `inspection.authority.provide` plugin
+  // protocol, documented in CUSTOMER-SUCCESS-INSPECTION.md and the shared contract.
   // Ordinary board sessions and agent API keys cannot invoke these endpoints.
-  "GET /api/customer-success/v1/run-authority",
   "POST /api/customer-success/v1/read",
   "POST /api/customer-success/v1/read-v2",
   "POST /api/customer-success/v1/read-v3",
@@ -234,7 +240,7 @@ function resolveMountedPath(file: string, prefix: string, routePath: string) {
   if (file === "connection-event-wake.ts") return routePath;
   if (file === "photon-link-previews.ts") return routePath;
   if (file === "workload-identity.ts" && routePath.startsWith("/oidc/")) return routePath;
-  if (file === "agent-setup-progress.ts" && routePath.startsWith("/api/")) return routePath;
+  if ((file === "agent-setup-progress.ts" || file === "foundry-mcp.ts") && routePath.startsWith("/api/")) return routePath;
   if (file === "public-mcp.ts" && (routePath.startsWith("/mcp/oauth/") || routePath.startsWith("/.well-known/"))) return routePath;
   if (
     (file === "chat-channels.ts" || file === "email.ts") &&
@@ -319,7 +325,7 @@ function loadActualRoutes() {
         }
       }
     }
-    const variablePaths = file === "dot-runner.ts" ? ["path", "invitePath"]
+    const variablePaths = file === "dot-runner.ts" || file === "claude-duet.ts" ? ["path", "invitePath"]
       : file === "grok-bot.ts" ? ["path"]
       : file === "muse.ts" ? ["path", "invite"]
       : file === "muse-qualification.ts" ? ["path"] : [];
@@ -468,12 +474,11 @@ describe("openapi routes", () => {
     expect(spec.paths["/api/companies/{companyId}/mcp-skills/{skillId}/approve"].post["x-paperclip-authorization"]).toEqual({ actor: "board" });
   });
 
-  it.each(["summary", "tasks"])("documents the board-only compact attention %s contract", projection => {
+  it.each(["summary", "tasks"])("documents the compact attention %s contract for board and permitted agent reads", projection => {
     const spec = buildOpenApiSpec() as any;
     const operation = spec.paths[`/api/companies/{companyId}/attention/${projection}`].get;
-    expect(operation.security).toEqual([{ BoardSessionAuth: [] }, { BoardApiKeyAuth: [] }]);
-    expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board" });
-    expect(operation.parameters.filter((parameter: { in: string }) => parameter.in === "query")).toEqual([]);
+    expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board_or_agent" });
+    expect(operation.parameters.filter((parameter: { in: string }) => parameter.in === "query").map((parameter: { name: string }) => parameter.name)).toEqual(["userId"]);
     const response = operation.responses["200"].content["application/json"].schema;
     expect(response.properties.totalCount).toMatchObject({ type: "integer", minimum: 0 });
     expect(response.properties.generatedAt).toMatchObject({ format: "date-time" });
@@ -587,14 +592,19 @@ describe("openapi routes", () => {
       "/api/companies/{companyId}/attention/history",
     ]) {
       const operation = spec.paths[path].get;
-      expect(operation.security).toEqual(boardSecurity);
-      expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board" });
+      if (path.endsWith("/history")) {
+        expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board_or_agent" });
+      } else {
+        expect(operation.security).toEqual(boardSecurity);
+        expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board" });
+      }
       const query = Object.fromEntries(operation.parameters
         .filter((parameter: { in: string }) => parameter.in === "query")
         .map((parameter: { name: string; schema: unknown }) => [parameter.name, parameter.schema]));
       expect(query.cursor).toMatchObject({ type: "string", maxLength: 1000 });
       expect(query.limit).toMatchObject({ type: "integer", minimum: 1, maximum: 100 });
       if (path.endsWith("/history")) {
+        expect(query.userId).toMatchObject({ type: "string" });
         expect(query.search).toMatchObject({ maxLength: 200 });
         expect(query.outcome).toMatchObject({ maxLength: 40 });
         expect(query.agentId).toMatchObject({ format: "uuid" });
@@ -642,11 +652,17 @@ describe("openapi routes", () => {
   });
   it("documents only writable agent update fields and lifecycle status requests", () => {
     const document = buildOpenApiSpec() as any;
-    const properties = document.paths["/api/agents/{id}"].patch.requestBody.content["application/json"].schema.properties;
+    const patchOperation = document.paths["/api/agents/{id}"].patch;
+    const properties = patchOperation.requestBody.content["application/json"].schema.properties;
     expect(properties).not.toHaveProperty("spentMonthlyCents");
+    expect(properties).not.toHaveProperty("instructionsBundle");
     expect(properties.status.enum).toEqual(["paused", "idle", "terminated"]);
     expect(properties).toHaveProperty("name");
     expect(properties).toHaveProperty("budgetMonthlyCents");
+    expect(patchOperation.responses["409"]).toBeDefined();
+    const createProperties =
+      document.paths["/api/companies/{companyId}/agents"].post.requestBody.content["application/json"].schema.properties;
+    expect(createProperties).toHaveProperty("instructionsBundle");
   });
 
   it("documents public Dot pairing capabilities while ordinary consent keeps board authentication", () => {
@@ -721,6 +737,28 @@ describe("openapi routes", () => {
     expect(Object.keys(remove.responses)).toEqual(expect.arrayContaining(["200", "400", "401", "403", "404", "409"]));
   });
 
+  it("never requires a request body that has no fields, and keeps bodies with fields required", () => {
+    const { spec } = loadSpecRoutes();
+    const withoutFields: Array<{ operation: string; required: unknown }> = [];
+    for (const [routePath, item] of Object.entries<Record<string, any>>(spec.paths)) {
+      for (const [method, operation] of Object.entries(item)) {
+        const schema = operation?.requestBody?.content?.["application/json"]?.schema;
+        if (schema?.type !== "object" || !schema.properties || Object.keys(schema.properties).length > 0 || schema.additionalProperties) continue;
+        withoutFields.push({ operation: `${method.toUpperCase()} ${routePath}`, required: operation.requestBody.required });
+      }
+    }
+    expect(withoutFields.map(({ operation }) => operation)).toEqual(expect.arrayContaining([
+      "POST /api/issues/{id}/documents/{key}/revisions/{revisionId}/restore",
+      "POST /api/routine-triggers/{id}/rotate-secret",
+    ]));
+    expect(withoutFields.filter(({ required }) => required !== false)).toEqual([]);
+
+    for (const [method, routePath] of [
+      ["patch", "/api/issues/{id}"],
+      ["post", "/api/companies/{companyId}/folders/ensure-my"],
+    ] as const) expect(spec.paths[routePath][method].requestBody.required).toBe(true);
+  });
+
   it("documents masked board-only agent export settings and revision-checked writes", () => {
     const { spec } = loadSpecRoutes();
     const settings = spec.paths["/api/companies/{companyId}/observability"];
@@ -770,7 +808,7 @@ describe("openapi routes", () => {
     for (const operation of [experimental.get, experimental.patch]) {
       expect(operation.description).toContain("[Experimental settings](/<prefix>/company/settings/instance/experimental)");
       expect(operation.description).toContain("Agent credentials cannot read or change these settings");
-      expect(operation.description).toContain("Decisions via enableDecisions");
+      expect(operation.description).toContain("Status Cards via enableStatusCards");
     }
   });
 
@@ -781,24 +819,6 @@ describe("openapi routes", () => {
       expect(operation.description).toContain("controlled by the hosting operator");
       expect(operation.description).not.toContain("/instance/experimental");
     }
-  });
-
-  it("tells agents that archiving keeps a status card and where a person restores it", async () => {
-    const res = await request(createApp()).get("/api/openapi.json");
-    const patch = res.body.paths["/api/status-cards/{id}"].patch;
-    expect(patch.description).toContain("it is not deleted");
-    expect(patch.description).toContain("give them the returned href as a Markdown link");
-    expect(patch.description).toContain("Restoring (archived: false) starts a fresh full summary");
-  });
-
-  it("tells agents that creating or refreshing a status card only queues the summarizer, so they reply now with its link", async () => {
-    const res = await request(createApp()).get("/api/openapi.json");
-    const create = res.body.paths["/api/companies/{companyId}/status-cards"].post;
-    expect(create.description).toContain("The response is returned before any summary exists");
-    expect(create.description).toContain("reply now with the returned href as a Markdown link");
-    const refresh = res.body.paths["/api/status-cards/{id}/refresh"].post;
-    expect(refresh.description).toContain("Queues a refresh; it does not return a new summary");
-    expect(refresh.description).toContain("Do not sleep or poll for it: reply now that the refresh is queued, with the returned card.href");
   });
 
   it("documents exact failed-run selection and durable accepted retry responses", async () => {
@@ -1503,6 +1523,17 @@ describe("openapi routes", () => {
     for (const route of MUSE_PUBLIC_ROUTES) expect(spec.paths[route.path]).toBeUndefined();
   });
 
+  it("documents operator-only Duet setup and the binding required for disconnection", () => {
+    const { spec } = loadSpecRoutes();
+    const invitation = spec.paths["/api/companies/{companyId}/duet-invitations"];
+    const binding = spec.paths["/api/companies/{companyId}/agents/{agentId}/duet-binding"];
+    for (const method of [invitation.get, invitation.post, binding.get, binding.post, binding.delete]) {
+      expect(method["x-paperclip-authorization"]).toEqual({ actor: "board" });
+    }
+    expect(invitation.post.requestBody.content["application/json"].schema.required).toContain("name");
+    expect(binding.delete.requestBody.content["application/json"].schema.required).toContain("bindingId");
+  });
+
   it("documents operator Dot invitations and current pairing and event-test fields", () => {
     const { spec } = loadSpecRoutes();
     const invitations = spec.paths["/api/companies/{companyId}/dot-invitations"];
@@ -1809,13 +1840,74 @@ it("documents explicit owner removals in the timeline response event enum", () =
   ]);
 });
 
-it("documents canonical saved-resource links in catalog team install responses", () => {
+  it("documents canonical saved-resource links in catalog team install responses", () => {
   const operation = buildOpenApiSpec().paths["/api/companies/{companyId}/teams/catalog/{catalogId}/install"].post;
   expect(operation.description).toContain("resourceLinks");
   const schema = operation.responses[201].content["application/json"].schema;
   expect(schema.required).toContain("resourceLinks");
   expect(schema.properties.resourceLinks.items.properties.kind.enum).toEqual(["agent", "project", "routine"]);
   expect(schema.properties.resourceLinks.items.required).toEqual(["kind", "id", "name", "href"]);
+});
+
+it("documents experimental routine templates and offer lifecycle endpoints with board-only human actions", () => {
+  const spec = buildOpenApiSpec() as any;
+  const boardSecurity = [{ BoardSessionAuth: [] }, { BoardApiKeyAuth: [] }];
+
+  const listOp = spec.paths["/api/companies/{companyId}/routine-templates"].get;
+  expect(listOp.description).toContain("enableInstallableRoutines");
+  expect(listOp.parameters.map((p: { name: string }) => p.name)).toEqual(
+    expect.arrayContaining(["companyId", "q", "category", "connection", "role"]),
+  );
+
+  expect(spec.paths["/api/companies/{companyId}/routine-templates/{ref}"].get.description).toContain(
+    "enableInstallableRoutines",
+  );
+  expect(spec.paths["/api/companies/{companyId}/routine-templates/{ref}/install"].post.responses["201"]).toBeDefined();
+  expect(spec.paths["/api/issues/{issueId}/routine-template-offers"].post.responses["201"]).toBeDefined();
+  expect(spec.paths["/api/issues/{issueId}/routine-template-offers"].post.responses["200"]).toBeDefined();
+
+  for (const path of [
+    "/api/issues/{issueId}/routine-template-offers/{interactionId}/accept",
+    "/api/issues/{issueId}/routine-template-offers/{interactionId}/decline",
+    "/api/issues/{issueId}/routine-template-offers/{interactionId}/undo-decline",
+  ]) {
+    const op = spec.paths[path].post;
+    expect(op.security).toEqual(boardSecurity);
+    expect(op["x-paperclip-authorization"]).toEqual({ actor: "board" });
+    expect(op.description).toContain("enableInstallableRoutines");
+  }
+});
+
+it("documents runtimeConfig.aiConnection modes and hiring verification on POST /api/companies/{companyId}/agent-hires", () => {
+  const operation = buildOpenApiSpec().paths["/api/companies/{companyId}/agent-hires"].post;
+  expect(operation.description).toContain("runtimeConfig.aiConnection");
+  expect(operation.description).toContain("shared");
+  expect(operation.description).toContain("responsible_user");
+  expect(operation.description).toContain("router");
+  expect(operation.description).toContain("GET /api/companies/{companyId}/ai-connections");
+  expect(operation.description).toContain("test-environment");
+  expect(operation.description).toContain("lifecycleState");
+  expect(operation.description).toContain("ready");
+
+  const bodySchema = operation.requestBody.content["application/json"].schema;
+  const aiConnectionSchema = bodySchema.properties.runtimeConfig.properties.aiConnection;
+  expect(aiConnectionSchema.description).toContain("shared");
+  expect(aiConnectionSchema.description).toContain("responsible_user");
+  expect(aiConnectionSchema.description).toContain("router");
+
+  const collectModeVariants = (node: any): any[] => {
+    if (!node || typeof node !== "object") return [];
+    if (Array.isArray(node.oneOf)) return node.oneOf.flatMap(collectModeVariants);
+    if (node.properties?.mode?.enum?.length === 1) return [node];
+    return [];
+  };
+  const byMode = new Map(
+    collectModeVariants(aiConnectionSchema).map((variant) => [variant.properties.mode.enum[0], variant]),
+  );
+  expect(byMode.get("shared")?.description).toMatch(/single saved company/i);
+  expect(byMode.get("responsible_user")?.description).toMatch(/personal default/i);
+  expect(byMode.get("router")?.description).toMatch(/pool/i);
+  expect(byMode.get("router")?.description).toMatch(/never.*single saved connection|not.*single saved connection/i);
 });
 
 describe("GET /api/openapi.json deployment-mode authentication", () => {
@@ -1856,4 +1948,27 @@ describe("GET /api/openapi.json deployment-mode authentication", () => {
       .get("/api/openapi.json")
       .expect(200);
   });
+
+  it("documents host-neutral /api/health contract fields in the OpenAPI schema", () => {
+    const doc = buildOpenApiDocument() as {
+      paths: Record<string, { get?: { responses?: Record<string, { content?: { "application/json"?: { schema?: { properties?: Record<string, unknown> } } } }> } }>;
+    };
+    const okProps = doc.paths["/api/health"]?.get?.responses?.["200"]?.content?.["application/json"]?.schema?.properties;
+    expect(okProps).toBeDefined();
+    expect(okProps).toHaveProperty("availableHarnesses");
+    expect(okProps).toHaveProperty("runtimeIdentity");
+    expect(okProps).toHaveProperty("auth");
+    expect(okProps).toHaveProperty("features");
+    expect(okProps).toHaveProperty("connectorPolicy");
+    const unavailableProps =
+      doc.paths["/api/health"]?.get?.responses?.["503"]?.content?.["application/json"]?.schema?.properties;
+    expect(unavailableProps).toHaveProperty("runtimeIdentity");
+  });
+});
+
+it("tells agents to name the webhook key control the routine page shows", () => {
+  // RoutineWebhookDialog.test.tsx proves that the dialog of a saved webhook shows this button.
+  const description = buildOpenApiSpec().paths["/api/routines/{id}/triggers"].post.description as string;
+  expect(description).toContain("then choose Replace key.");
+  expect(description).not.toMatch(/Edit webhook|Generate new key|triggerSetup/);
 });

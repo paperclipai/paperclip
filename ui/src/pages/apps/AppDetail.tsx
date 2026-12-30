@@ -29,6 +29,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useToast } from "@/context/ToastContext";
 import { queryKeys } from "@/lib/queryKeys";
+import { toolApplicationsQuery, toolCatalogQuery } from "@/lib/tools-queries";
 import { retryTransientOnly } from "@/lib/query-client";
 import { consumeSkillSourceReturn } from "@/lib/skill-source-connect-return";
 import { toolsApi } from "@/api/tools";
@@ -190,11 +191,8 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     refetchOnWindowFocus: false,
   });
   const applicationsQuery = useQuery({
-    queryKey: queryKeys.tools.applications(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listApplications(selectedCompanyId!),
+    ...toolApplicationsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId && !!activeTab,
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
   });
   const installsQuery = useQuery({
     queryKey: queryKeys.tools.connectionInstalls(connectionId),
@@ -211,11 +209,8 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     refetchOnWindowFocus: false,
   });
   const catalogQuery = useQuery({
-    queryKey: queryKeys.tools.catalog(connectionId),
-    queryFn: () => toolsApi.listCatalog(connectionId),
+    ...toolCatalogQuery(connectionId),
     enabled: !!connectionId && needsCatalog,
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
   });
   const profilesQuery = useQuery({
     queryKey: queryKeys.tools.connectionProfileConfiguration(selectedCompanyId ?? "__none__", connectionId),

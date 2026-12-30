@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test, { describe } from "node:test";
 import YAML from "yaml";
-import { admitJobName, admitMasterDockerBuild, isAdmittedMasterRun } from "./docker-master-admission.mjs";
+import {
+  admitJobName,
+  admitMasterDockerBuild,
+  defaultMasterMaxInFlight,
+  defaultMasterStaggerSeconds,
+  isAdmittedMasterRun,
+} from "./docker-master-admission.mjs";
 
 const repository = { id: 1170821064, full_name: "paperclipai/paperclip" };
 const workflow = { id: 21, path: ".github/workflows/docker.yml" };
@@ -127,6 +133,37 @@ describe("admitMasterDockerBuild", () => {
     });
     assert.deepEqual(result, { admitted: true, activeCount: 0, elapsedMs: null });
     assert.deepEqual(sleeps, []);
+  });
+
+  test("defaults allow up to 6 concurrent master builds with a 15s burst-coalescing stagger", async () => {
+    assert.equal(defaultMasterMaxInFlight, 6);
+    assert.equal(defaultMasterStaggerSeconds, 15);
+    const activeRuns = Array.from({ length: 5 }, (_, index) => makeRun(100 + index));
+    const jobsByRunId = Object.fromEntries(
+      activeRuns.map((activeRun, index) => [
+        activeRun.id,
+        [makeJob(activeRun, admitJobName, { completed_at: iso(index * 15_000) })],
+      ]),
+    );
+    const f = createFixture({
+      runs: [...activeRuns, makeRun(200)],
+      jobsByRunId,
+    });
+    // Newest of the 5 active builds was admitted at +60s; at +70s (10s elapsed < 15s stagger) we wait 5s, then admit #6.
+    let clock = baseTime + 70_000;
+    const sleeps = [];
+    const result = await admitMasterDockerBuild({
+      runId: 200,
+      api: f.api,
+      now: () => clock,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+      },
+      log: () => {},
+    });
+    assert.deepEqual(sleeps, [5_000]);
+    assert.deepEqual(result, { admitted: true, activeCount: 5, elapsedMs: 15_000 });
   });
 
   test("1 active build < stagger waits until stagger elapses, then admits 2nd build without cancelling 1st", async () => {
@@ -443,6 +480,10 @@ describe("admitMasterDockerBuild", () => {
     assert.equal(admit["runs-on"], "ubuntu-latest");
     assert.equal(admit["timeout-minutes"], 55);
     assert.deepEqual(admit.permissions, { contents: "read", actions: "read" });
+    const admitWaitStep = admit.steps.find((step) => step.name === "Wait for staggered master build slot");
+    assert.ok(admitWaitStep, "admit job must define Wait for staggered master build slot step");
+    assert.equal(admitWaitStep.env.DOCKER_MASTER_MAX_IN_FLIGHT, "${{ vars.DOCKER_MASTER_MAX_IN_FLIGHT || '6' }}");
+    assert.equal(admitWaitStep.env.DOCKER_MASTER_STAGGER_SECONDS, "${{ vars.DOCKER_MASTER_STAGGER_SECONDS || '15' }}");
 
     for (const jobName of ["macos_runner_runtime", "runner_image", "source_verification", "build-and-push"]) {
       const job = workflowYaml.jobs[jobName];

@@ -5,7 +5,7 @@ import { updatePromptInjectionPreventionSchema } from "@paperclipai/shared";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { canManageAiConnections } from "./ai-connections.js";
 import { forbidden } from "../errors.js";
-import { validate } from "../middleware/validate.js";
+import { noFieldsBodySchema, validate } from "../middleware/validate.js";
 import { promptInjectionPreventionService } from "../services/prompt-injection-prevention.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { listOpenRouterModels, warmOpenRouterModelsCache } from "../services/openrouter-models.js";
@@ -46,9 +46,11 @@ export function promptInjectionPreventionRoutes(db: Db) {
     modelsPromise.catch(() => {});
     await connectionPromise;
     const models = await modelsPromise;
-    res.json(models.map(m => ({ ...m, id: m.id.replace(/^openrouter\//, "") })));
+    const payload = models.map(m => ({ ...m, id: m.id.replace(/^openrouter\//, "") }));
+    res.setHeader("Cache-Control", "private, max-age=300");
+    res.json(payload);
   });
-  router.post("/companies/:companyId/prompt-injection-prevention/test", validate(z.object({}).strict()), async (req, res) => {
+  router.post("/companies/:companyId/prompt-injection-prevention/test", validate(noFieldsBodySchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId); assertBoard(req);
     if (!(await canManageAiConnections(db, req, companyId))) throw forbidden();

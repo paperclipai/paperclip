@@ -22,6 +22,10 @@ import { test, expect } from "@playwright/test";
 const COMPANY_NAME = `E2E-Test-${Date.now()}`;
 
 test.describe("Onboarding wizard", () => {
+  test.afterEach(async ({ page }) => {
+    await page.unrouteAll({ behavior: "wait" }).catch(() => {});
+  });
+
   test("create-company path: naming creates the company, and no goal is invented", async ({
     page,
   }) => {
@@ -47,13 +51,6 @@ test.describe("Onboarding wizard", () => {
       }
       await route.continue();
     });
-
-    // New-NUX surfaces are flag-gated default-OFF (PAP-136/137/138): turn the
-    // experimental flag on for this throwaway instance before driving them.
-    const flagRes = await page.request.patch("/api/instance/settings/experimental", {
-      data: { enableConferenceRoomChat: true },
-    });
-    expect(flagRes.ok()).toBe(true);
 
     await page.goto("/onboarding");
 
@@ -218,6 +215,7 @@ test.describe("Onboarding wizard", () => {
       expect(bounds.width).toBeCloseTo(resting[index]!.width, 1);
       expect(bounds.height).toBeCloseTo(resting[index]!.height, 1);
     }
+    await page.unrouteAll({ behavior: "wait" });
   });
 
   test("connect step starts the sign-in when the source is chosen, rather than hiring, when the signal reports no credential", async ({
@@ -225,11 +223,6 @@ test.describe("Onboarding wizard", () => {
   }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
-
-    const flagRes = await page.request.patch("/api/instance/settings/experimental", {
-      data: { enableConferenceRoomChat: true },
-    });
-    expect(flagRes.ok()).toBe(true);
 
     // The login panel's capability gate requires a sandbox environment with a
     // login-capable provider, and this throwaway instance has neither: it
@@ -458,11 +451,14 @@ test.describe("Onboarding wizard", () => {
       await pendingPrompt;
       await route.fulfill({ json: { authorizationUrl: "https://claude.ai/oauth/authorize?late=true", transportAdvisory: null } }).catch(() => {});
     });
-    await source.click();
-    await promptRequest;
-    await back.click();
-    await expect.poll(() => page.evaluate(() => (window as typeof window & { cancelledLoginPrompts: number }).cancelledLoginPrompts)).toBe(1);
-    finishPrompt();
+    try {
+      await source.click();
+      await promptRequest;
+      await back.click();
+      await expect.poll(() => page.evaluate(() => (window as typeof window & { cancelledLoginPrompts: number }).cancelledLoginPrompts)).toBe(1);
+    } finally {
+      finishPrompt();
+    }
     await expect(source).toHaveAttribute("aria-checked", "false");
     await expect.poll(() => cancellations).toBe(2);
     await expect(cardInstruction).toHaveCount(0);

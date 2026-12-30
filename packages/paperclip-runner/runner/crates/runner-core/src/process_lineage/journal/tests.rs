@@ -58,9 +58,14 @@ fn temporary_directory(name: &str) -> PathBuf {
 }
 
 fn write_marker(state_dir: &Path, writer: ProcessIdentity) {
+    write_marker_in_coalition(state_dir, writer, None);
+}
+
+fn write_marker_in_coalition(state_dir: &Path, writer: ProcessIdentity, coalition: Option<u64>) {
     let marker = WriterMarker {
         schema: WRITER_SCHEMA.to_owned(),
         writer,
+        coalition,
     };
     fs::write(
         state_dir
@@ -296,9 +301,19 @@ fn reap_scripted_reads(
     reads: Vec<Option<FixedTable>>,
     settled: fn() -> FixedTable,
 ) -> (ReapReport, bool) {
+    reap_scripted_reads_in_coalitions(name, reads, settled, None, |_| None)
+}
+
+fn reap_scripted_reads_in_coalitions(
+    name: &str,
+    reads: Vec<Option<FixedTable>>,
+    settled: fn() -> FixedTable,
+    writer_coalition: Option<u64>,
+    coalition: fn(&ProcessEntry) -> Option<u64>,
+) -> (ReapReport, bool) {
     let directory = temporary_directory(name);
     let writer = exited_writer();
-    write_marker(&directory, writer);
+    write_marker_in_coalition(&directory, writer, writer_coalition);
     let provider = exited_writer();
     let state = LineageState {
         root: Some((provider.pid, provider.started)),
@@ -320,6 +335,7 @@ fn reap_scripted_reads(
         Duration::from_millis(200),
         || reads.pop_front().unwrap_or_else(|| Some(settled())),
         |_| true,
+        coalition,
     );
     let journal_kept = journal.exists();
     let _ = fs::remove_dir_all(&directory);
@@ -367,6 +383,26 @@ fn reaping_needs_consecutive_clean_reads_before_a_proof() {
     assert_eq!(report.reason, Some("unattributed_orphan"), "{report:?}");
     assert_eq!(report.remaining, vec![TORN_ORPHAN], "{report:?}");
     assert!(journal_kept, "a refused proof keeps the journal");
+}
+
+#[test]
+fn reaping_ignores_an_orphan_that_launchd_started_in_another_coalition() {
+    let orphan = || table(vec![(entry(TORN_ORPHAN, 1, TORN_ORPHAN, 200), TORN_ORPHAN)]);
+    let reap = |name, writer, coalition| {
+        reap_scripted_reads_in_coalitions(name, Vec::new(), orphan, writer, coalition)
+    };
+    let (report, _) = reap("other-coalition", Some(7), |_| Some(8));
+    assert!(report.verified, "{report:?}");
+    assert_eq!(report.signalled, 0, "{report:?}");
+    for (report, journal_kept) in [
+        reap("same-coalition", Some(7), |_| Some(7)),
+        reap("unreadable-coalition", Some(7), |_| None),
+        reap("unrecorded-coalition", None, |_| Some(8)),
+    ] {
+        assert_eq!(report.reason, Some("unattributed_orphan"), "{report:?}");
+        assert_eq!(report.remaining, vec![TORN_ORPHAN], "{report:?}");
+        assert!(journal_kept, "a refused proof keeps the journal");
+    }
 }
 
 #[test]

@@ -13,7 +13,6 @@ import type {
 } from "@paperclipai/adapter-utils";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
-import { NeedsYouPanel } from "@/components/coordinator/NeedsYouCardKit";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { ImageGalleryModal, type GalleryMediaItem } from "@/components/ImageGalleryModal";
 import { IssueGalleryContext } from "@/context/IssueGalleryContext";
@@ -167,7 +166,7 @@ function SelectOption({
       aria-disabled={disabled ? "true" : undefined}
       tabIndex={disabled ? -1 : 0}
       className={cn(
-        "tc-question-option flex w-full cursor-pointer items-start gap-2 rounded-md px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-disabled:cursor-not-allowed aria-disabled:opacity-60",
+        "tc-question-option flex w-full cursor-pointer items-start gap-2 rounded-md px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring aria-disabled:cursor-not-allowed aria-disabled:opacity-60",
         selected
           ? uiStyle("bg-foreground/5", "bg-selected")
           : recommended
@@ -191,21 +190,25 @@ function SelectOption({
     >
       <span
         aria-hidden
-        className={cn(
-          "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center border",
-          multiple ? "rounded-sm" : "rounded-full",
-          selected
-            ? uiStyle("border-primary bg-primary text-primary-foreground", "border-interactive bg-interactive text-background")
-            : uiStyle("border-muted-foreground/50", "border-input"),
-        )}
+        className="flex h-5 shrink-0 items-center"
       >
-        {selected ? (
-          multiple ? (
-            <Check className="h-3 w-3" />
-          ) : (
-            <span className="h-1.5 w-1.5 rounded-full bg-current" />
-          )
-        ) : null}
+        <span
+          className={cn(
+            "flex h-4 w-4 items-center justify-center border",
+            multiple ? "rounded-sm" : "rounded-full",
+            selected
+              ? uiStyle("border-primary bg-primary text-primary-foreground", "border-interactive bg-interactive text-background")
+              : uiStyle("border-muted-foreground/50", "border-input"),
+          )}
+        >
+          {selected ? (
+            multiple ? (
+              <Check className="h-3 w-3" />
+            ) : (
+              <span className="h-1.5 w-1.5 rounded-full bg-current" />
+            )
+          ) : null}
+        </span>
       </span>
       <span className="min-w-0 flex-1">
         <span className="flex flex-wrap items-center gap-1.5 text-sm font-medium leading-5 text-foreground">
@@ -218,7 +221,7 @@ function SelectOption({
             {label}
           </MarkdownBody>
           {recommended ? (
-            <span className="rounded-sm bg-background/70 px-1.5 py-0.5 text-(length:--text-micro) font-medium text-muted-foreground">
+            <span className="rounded-sm bg-background/70 px-1.5 py-0.5 text-(length:--text-micro) leading-4 font-medium text-muted-foreground">
               Recommended
             </span>
           ) : null}
@@ -557,8 +560,8 @@ function QuestionFormForRequest({
     }
     void submit();
   }
-  // A Needs You decision card puts the question in its inset panel under the
-  // card's ask, numbered when there are several (PAP-775).
+  // A Needs You decision card renders the question directly under the card's
+  // ask, numbered when there are several, without a nested inset container.
   const decision = presentation === "decision";
   const body = <>
       {questionSet.description ? (
@@ -643,7 +646,7 @@ function QuestionFormForRequest({
             imageUploadHandler={imageUploadHandler && images.stage}
             imagePreviewHandler={images.preview}
             mentions={mentions}
-            autoFocus={!decision}
+            autoFocus={!decision && Boolean(takeoverActions)}
             onUploadingChange={setInputUploading}
             onSubmit={() => {
               progressOrSubmit();
@@ -777,7 +780,7 @@ function QuestionFormForRequest({
         toggleOption(option.id);
       }}
     >
-      {decision ? <NeedsYouPanel>{body}</NeedsYouPanel> : body}
+      {decision ? <div className="flex min-w-0 flex-col gap-2">{body}</div> : body}
       <div aria-live="assertive">
         {errorMessage ? (
           <div className="mt-2 rounded-sm border border-destructive/60 bg-destructive/10 px-2.5 py-2 text-sm text-destructive">

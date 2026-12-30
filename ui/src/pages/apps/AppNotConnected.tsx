@@ -6,6 +6,7 @@ import { Navigate, useNavigate, useParams } from "@/lib/router";
 import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { queryKeys } from "@/lib/queryKeys";
+import { toolApplicationsQuery, toolConnectionsQuery } from "@/lib/tools-queries";
 import { toolsApi } from "@/api/tools";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -32,13 +33,11 @@ export function AppNotConnected() {
   const activeTab: AppTabKey | null = isAppTabKey(tab) ? tab : null;
 
   const applicationsQuery = useQuery({
-    queryKey: queryKeys.tools.applications(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listApplications(selectedCompanyId!),
+    ...toolApplicationsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId && !!activeTab,
   });
   const connectionsQuery = useQuery({
-    queryKey: queryKeys.tools.connections(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listConnections(selectedCompanyId!),
+    ...toolConnectionsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId && !!activeTab,
   });
   const galleryQuery = useQuery({

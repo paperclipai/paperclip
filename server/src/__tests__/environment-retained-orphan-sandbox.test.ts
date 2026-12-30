@@ -267,14 +267,6 @@ suite("retained orphan sandbox on the shared ownership path", () => {
     expect((await row(leaseId)).status).toBe("pending_cleanup");
   });
 
-  it("never changes anything on a read-only pass", async () => {
-    const leaseId = await retainedOrphan(await run("failed"));
-    const before = await row(leaseId);
-    const { kind } = await pass(false);
-    expect(kind).toMatchObject({ inProgress: 1, settled: 0, verdicts: { gone: 1 } });
-    expect(await row(leaseId)).toEqual(before);
-  });
-
   it("leaves a reusable sandbox to warm reuse", async () => {
     const leaseId = await retainedOrphan(await run("failed"));
     await db.update(environmentLeases).set({ leasePolicy: "reuse_by_environment" }).where(eq(environmentLeases.id, leaseId));

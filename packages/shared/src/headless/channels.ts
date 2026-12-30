@@ -19,6 +19,9 @@ export {
 export const CHANNEL_VISIBILITIES = ["open", "private"] as const;
 export type ChannelVisibility = (typeof CHANNEL_VISIBILITIES)[number];
 
+export const CHANNEL_ACCESS_SUBJECT_TYPES = ["user", "agent", "team"] as const;
+export type ChannelAccessSubjectType = (typeof CHANNEL_ACCESS_SUBJECT_TYPES)[number];
+
 export const CHANNEL_ORDERINGS = ["priority_fifo", "strict_fifo"] as const;
 export type ChannelOrdering = (typeof CHANNEL_ORDERINGS)[number];
 
@@ -63,6 +66,7 @@ export interface ChannelView {
   path: string;
   description: string | null;
   visibility: ChannelVisibility;
+  ownerTeamId?: string | null;
   defaultProjectId: string | null;
   queueConfig: ChannelQueueConfig;
   threadCount: number;
@@ -78,6 +82,7 @@ export const createChannelInputSchema = z
     path: exactChannelPathSchema,
     description: z.string().max(1000).nullable().optional(),
     visibility: z.enum(CHANNEL_VISIBILITIES).optional(),
+    ownerTeamId: z.string().guid().nullable().optional(),
     defaultProjectId: z.string().min(1).nullable().optional(),
     queueConfig: channelQueueConfigSchema.optional(),
   })
@@ -117,6 +122,7 @@ export const updateChannelInputSchema = z
   .object({
     channel: exactChannelPathSchema.optional(),
     description: z.string().max(1000).nullable().optional(),
+    ownerTeamId: z.string().guid().nullable().optional(),
     defaultProjectId: z.string().min(1).nullable().optional(),
     archived: z.boolean().optional(),
     queueConfig: channelQueueConfigSchema.nullable().optional(),
@@ -141,7 +147,7 @@ export const channelMemberInputSchema = z
     channel: exactChannelPathSchema,
     agent: z.string().min(1).optional(),
     userId: z.string().min(1).optional(),
-    subjectType: z.enum(["user", "agent"]).optional(),
+    subjectType: z.enum(CHANNEL_ACCESS_SUBJECT_TYPES).optional(),
     subjectId: z.string().min(1).optional(),
   })
   .strict();
@@ -151,7 +157,7 @@ export type ChannelMemberInput = z.input<typeof channelMemberInputSchema>;
 export interface ChannelMemberView {
   id: string;
   channelId: string;
-  subjectType: "user" | "agent";
+  subjectType: ChannelAccessSubjectType;
   subjectId: string;
   displayName: string | null;
   createdAt: string;

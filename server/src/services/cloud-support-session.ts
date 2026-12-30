@@ -150,7 +150,7 @@ export const SHOWN_RUN_FIELDS: ReadonlySet<string> = new Set([
   "responsibleUserId", "lastRunId", "taskKey", "environment",
   // Where the run belongs in the conversation
   "wakeupRequestId", "wakeCommentId", "wakeCommentIds", "firstTurnCommentIds", "queuedCommentSourceWakeIds", "triggeringChatInputId",
-  "contextCommentId", "contextWakeCommentId", "contextIssueId", "taskRetryRequestId", "retryOfRunId",
+  "contextCommentId", "contextWakeCommentId", "contextIssueId", "taskRetryRequestId", "retryOfRunId", "undoneFrom",
   // Status
   "status", "lastRunStatus", "invocationSource", "errorCode", "livenessState", "startupStage", "startupSessionResumed",
   "continuationAttempt", "scheduledRetryAttempt", "outputSilence",
@@ -158,7 +158,7 @@ export const SHOWN_RUN_FIELDS: ReadonlySet<string> = new Set([
   "createdAt", "updatedAt", "startedAt", "finishedAt", "processStartedAt", "lastUsefulActionAt", "lastOutputAt", "lastEventAt",
   "currentStatusUpdatedAt", "scheduledRetryAt",
   // Size and cost
-  "logBytes", "lastOutputBytes", "lastOutputSeq", "lastOutputStream", "totalInputTokens", "totalOutputTokens",
+  "logBytes", "hasLog", "lastOutputBytes", "lastOutputSeq", "lastOutputStream", "totalInputTokens", "totalOutputTokens",
   "totalCachedInputTokens", "totalCostCents",
 ]);
 

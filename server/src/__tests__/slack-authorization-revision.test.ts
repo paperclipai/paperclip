@@ -400,6 +400,7 @@ describeDatabase("Slack authorization revision", () => {
       configMetadata: t3,
     });
     expect(t3Freshness.reset).toBe(true);
-    expect(t3Freshness.changedCategories).toEqual(["adapterConfig", "runtimeSkills"]);
+    // The assignment digest changes, while the static files stay identical.
+    expect(t3Freshness.changedCategories).toEqual(["adapterConfig"]);
   });
 });

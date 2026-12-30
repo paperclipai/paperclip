@@ -52,7 +52,7 @@ it.each([
   ["slack", "slackbot", "Slackbot", "settings", "VoC Bot Settings"],
   ["github", "github-code-review-bot", "GitHub Code Review Bot", "settings", "Review Bot Settings"],
   ["discord", "discord", "Discord", "access", "VoC Bot Access"],
-  ["microsoft-teams", "microsoft-teams", "Microsoft Teams", "activity", "VoC Bot Activity"],
+  ["microsoft-teams", "microsoft-teams-bot", "Microsoft Teams Bot", "activity", "VoC Bot Activity"],
   ["telegram", "telegram", "Telegram", "conversations", "VoC Bot Conversations"],
   ["agentmail", "agentmail", "AgentMail", "activity", "VoC Bot Activity"],
   ["imessage-photon", "imessage-photon", "iMessage Photon", "activity", "VoC Bot Activity"],

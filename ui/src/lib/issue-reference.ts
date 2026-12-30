@@ -1,4 +1,5 @@
-import { extractCompanyPrefixFromPath } from "./company-routes.js";
+import { extractCompanyPrefixFromPath, isBoardPathWithoutPrefix } from "./company-routes.js";
+
 type MarkdownNode = {
   type: string;
   value?: string;
@@ -9,6 +10,15 @@ type MarkdownNode = {
 const BARE_ISSUE_IDENTIFIER_RE = /^[A-Z][A-Z0-9]*-\d+$/i;
 const ISSUE_SCHEME_RE = /^issue:\/\/:?([^?#\s]+)([?#].*)?$/i;
 const ISSUE_REFERENCE_TOKEN_RE = /issue:\/\/:?[^\s<>()]+|https?:\/\/[^\s<>()]+|\/(?:[^\s<>()/]+\/)*issues\/[A-Z][A-Z0-9]*-\d+(?=$|[\s<>)\],.;!?:])|\b[A-Z][A-Z0-9]*-\d+\b/gi;
+const BARE_BOARD_PATH_RE = /(^|[\s(["'“‘—–,;])(\/([A-Za-z][A-Za-z0-9]*)(\/[a-z][^\s<>()"'“”‘’`|]*))/g;
+
+function safeDecodeURIComponent(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
 
 export function parseIssuePathIdFromPath(pathOrUrl: string | null | undefined): string | null {
   if (!pathOrUrl) return null;
@@ -20,7 +30,7 @@ export function parseIssuePathIdFromPath(pathOrUrl: string | null | undefined): 
   const segments = pathname.split("/").filter(Boolean);
   const issueIndex = segments.findIndex((segment) => segment === "issues");
   if (issueIndex === -1 || issueIndex === segments.length - 1) return null;
-  const issuePathId = decodeURIComponent(segments[issueIndex + 1] ?? "");
+  const issuePathId = safeDecodeURIComponent(segments[issueIndex + 1] ?? "");
   if (!issuePathId || issuePathId.startsWith(":")) return null;
   return BARE_ISSUE_IDENTIFIER_RE.test(issuePathId) ? issuePathId.toUpperCase() : issuePathId;
 }
@@ -33,7 +43,8 @@ export function parseIssueReferenceFromHref(
   const trimmed = href.trim();
   const issueSchemeMatch = trimmed.match(ISSUE_SCHEME_RE);
   if (issueSchemeMatch?.[1]) {
-    const issuePathId = decodeURIComponent(issueSchemeMatch[1]);
+    const issuePathId = safeDecodeURIComponent(issueSchemeMatch[1]);
+    if (!issuePathId) return null;
     return {
       issuePathId,
       href: issueHref(issuePathId, issueSchemeMatch[2] ?? "", null, knownPrefixes),
@@ -151,6 +162,29 @@ function linkifyIssueReferencesInText(value: string, knownPrefixes?: Set<string>
   return nodes;
 }
 
+export function isCompanyBoardPath(href: string | null | undefined, knownPrefixes?: readonly string[]): boolean {
+  const match = href?.match(/^\/([A-Za-z][A-Za-z0-9]*)(\/[^?#]+)/);
+  return !!match && !!knownPrefixes?.includes(match[1]!.toUpperCase()) && isBoardPathWithoutPrefix(match[2]!);
+}
+
+function linkifyBoardPathsInText(value: string, knownPrefixes?: Set<string>): MarkdownNode[] {
+  const nodes: MarkdownNode[] = [];
+  let cursor = 0;
+  if (knownPrefixes) {
+    for (const match of value.matchAll(BARE_BOARD_PATH_RE)) {
+      if (!knownPrefixes.has(match[3]!.toUpperCase())) continue;
+      const { core } = splitTrailingPunctuation(match[2]!);
+      if (/[{}*\\]|\/:/.test(core) || !isBoardPathWithoutPrefix(core.slice(match[3]!.length + 1).split(/[?#]/, 1)[0]!)) continue;
+      const start = match.index + match[1]!.length;
+      if (start > cursor) nodes.push({ type: "text", value: value.slice(cursor, start) });
+      nodes.push(createIssueLinkNode(core, core));
+      cursor = start + core.length;
+    }
+  }
+  if (cursor < value.length) nodes.push({ type: "text", value: value.slice(cursor) });
+  return nodes;
+}
+
 function rewriteMarkdownTree(node: MarkdownNode, knownPrefixes?: Set<string>) {
   if (!Array.isArray(node.children) || node.children.length === 0) return;
   if (node.type === "link" || node.type === "linkReference" || node.type === "code" || node.type === "definition" || node.type === "html") {
@@ -168,11 +202,11 @@ function rewriteMarkdownTree(node: MarkdownNode, knownPrefixes?: Set<string>) {
     }
 
     if (child.type === "text" && typeof child.value === "string") {
-      const linked = linkifyIssueReferencesInText(child.value, knownPrefixes);
-      if (linked) {
-        nextChildren.push(...linked);
-        continue;
+      for (const part of linkifyBoardPathsInText(child.value, knownPrefixes)) {
+        const linked = part.type === "text" ? linkifyIssueReferencesInText(part.value!, knownPrefixes) : null;
+        nextChildren.push(...(linked ?? [part]));
       }
+      continue;
     }
 
     rewriteMarkdownTree(child, knownPrefixes);

@@ -3,6 +3,7 @@ import { and, desc, eq } from "drizzle-orm";
 import { agentConfigRevisions, type Db, type agents, type agentTaskSessions, type heartbeatRuns, type issues, type projects } from "@paperclipai/db";
 import type { AiConnectionBinding, AiRuntimeConnectionBinding } from "@paperclipai/shared";
 import { getServerAdapter } from "../../adapters/index.js";
+import { parseObject } from "../../adapters/utils.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
@@ -19,6 +20,7 @@ import {
 } from "./workspaces.js";
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
+import { taskSessionContainsUndoneTurn } from "../message-undo.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
@@ -68,6 +70,12 @@ export interface HeartbeatSessionPreparationInput {
   };
   environment: Pick<WorkspaceInput["environment"], "environmentResolution" | "selectedEnvironmentId" | "selectedEnvironmentForConfig">;
   getLatestAgentConfigRevision: RunState["getLatestAgentConfigRevision"];
+  preloaded?: {
+    latestAgentConfigRevisionPromise?: Promise<Awaited<ReturnType<RunState["getLatestAgentConfigRevision"]>> | null>;
+    managedInstructionsPromise?: Promise<{ entryFile: string; contentHash: string | null } | null>;
+    runContentDeletedPromise?: Promise<boolean>;
+    sessionContainsUndoneTurnPromise?: Promise<boolean>;
+  };
 }
 
 function readNonEmptyString(value: unknown): string | null {
@@ -94,13 +102,30 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     shouldResetTaskSessionForWake(context);
   const runContentDeletedPromise =
     !earlyResetTaskSession && taskSession?.lastRunId
-      ? runContentDeleted(db, agent.companyId, taskSession.lastRunId)
+      ? (input.preloaded?.runContentDeletedPromise ?? runContentDeleted(db, agent.companyId, taskSession.lastRunId))
       : Promise.resolve(false);
   runContentDeletedPromise.catch(() => {});
+  const sessionContainsUndoneTurnPromise =
+    !earlyResetTaskSession && taskSession && issueRef
+      ? (input.preloaded?.sessionContainsUndoneTurnPromise ?? taskSessionContainsUndoneTurn(db, {
+          companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, session: taskSession,
+        }))
+      : Promise.resolve(false);
+  sessionContainsUndoneTurnPromise.catch(() => {});
 
+  const baseAdapterConfig = parseObject(agent.adapterConfig);
+  const canReusePreloadedManagedInstructions =
+    input.preloaded?.managedInstructionsPromise !== undefined &&
+    runtimeConfig.instructionsBundleMode === baseAdapterConfig.instructionsBundleMode &&
+    runtimeConfig.instructionsRootPath === baseAdapterConfig.instructionsRootPath &&
+    runtimeConfig.instructionsEntryFile === baseAdapterConfig.instructionsEntryFile &&
+    runtimeConfig.instructionsFilePath === baseAdapterConfig.instructionsFilePath &&
+    runtimeConfig.cwd === baseAdapterConfig.cwd;
   const [latestAgentConfigRevision, managedInstructions] = await Promise.all([
-    getLatestAgentConfigRevision(agent.companyId, agent.id),
-    agentInstructionsService(db).getManagedEntryFingerprint({ ...agent, adapterConfig: runtimeConfig }),
+    input.preloaded?.latestAgentConfigRevisionPromise ?? getLatestAgentConfigRevision(agent.companyId, agent.id),
+    canReusePreloadedManagedInstructions
+      ? input.preloaded!.managedInstructionsPromise!
+      : agentInstructionsService(db).getManagedEntryFingerprint({ ...agent, adapterConfig: runtimeConfig }),
   ]);
   const sessionConfigMetadataInput = {
       agentIdentityKeyId: agentIdentity?.keyId,
@@ -220,7 +245,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const resetTaskSession =
     earlyResetTaskSession ||
     sessionConfigFreshness.reset ||
-    (await runContentDeletedPromise);
+    (await runContentDeletedPromise) ||
+    (await sessionContainsUndoneTurnPromise);
   const sessionResetReason =
     sessionConfigFreshness.reasons.join("; ") || null;
   const taskSessionForRun = resetTaskSession ? null : taskSession;

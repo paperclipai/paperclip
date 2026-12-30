@@ -11,8 +11,9 @@ import {
   lateralRedactionColumn,
   lateralSummaryResultColumns,
 } from "./run-list-lateral.js";
-import { deriveTaskKey } from "./run-preparation.js";
-import { sqlPositiveIntLiteral } from "../../database-id-filter.js";
+import { deriveTaskKey, EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON, shouldResetTaskSessionForWake } from "./task-session-reset.js";
+export { EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON, shouldResetTaskSessionForWake };
+import { isCanonicalUuid, sqlPositiveIntLiteral } from "../../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { isConversation } from "../agent-conversations.js";
 import fs from "node:fs/promises";
@@ -92,8 +93,6 @@ function supportsMaterializedDerivedPaging(db: Db): boolean {
   return typeof db.$with === "function" && typeof db.with === "function";
 }
 
-export const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON =
-  "execution_review_participant_recovery";
 
 // Task keys of plugin agent sessions: `plugin:<pluginKey>:session:<uuid>`
 // (see `agentSessions.create` in plugin-host-services.ts).
@@ -1088,27 +1087,6 @@ export function deriveTaskKeyWithHeartbeatFallback(
   return null;
 }
 
-export function shouldResetTaskSessionForWake(
-  contextSnapshot: Record<string, unknown> | null | undefined,
-) {
-  if (contextSnapshot?.forceFreshSession === true) return true;
-
-  const wakeReason = readNonEmptyString(contextSnapshot?.wakeReason);
-  if (
-    wakeReason === "issue_assigned" ||
-    wakeReason === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON ||
-    wakeReason === "execution_approval_requested" ||
-    // PF-4: unscoped timer wakes are exploratory ("any new work?") and should
-    // not accumulate low-value inbox scans. Issue-scoped timer wakes are
-    // continuation work, so reuse their task session to avoid paying the full
-    // session-start and re-orientation cost on every heartbeat.
-    (wakeReason === "heartbeat_timer" && !deriveTaskKey(contextSnapshot, null))
-  ) {
-    return true;
-  }
-  return false;
-}
-
 export function describeSessionResetReason(
   contextSnapshot: Record<string, unknown> | null | undefined,
 ) {
@@ -1838,6 +1816,7 @@ export function createHeartbeatRunState(db: Db) {
   }
 
   async function hasResolvablePriorSessionWorkspaceForWake(input: {
+    reader: Pick<Db, "select">;
     agent: typeof agents.$inferSelect;
     contextSnapshot: Record<string, unknown>;
     taskKey: string | null;
@@ -1860,6 +1839,7 @@ export function createHeartbeatRunState(db: Db) {
       input.agent.id,
       input.agent.adapterType,
       input.taskKey,
+      input.reader,
     );
     const taskSessionParams = normalizeResumeParamsForAdapter(
       input.agent.adapterType,
@@ -1948,7 +1928,9 @@ export function createHeartbeatRunState(db: Db) {
     lastError: string | null;
   }) {
     return db.transaction(async (tx) => {
-      const [issue] = await tx.select().from(issues).where(and(sql`${issues.id}::text = ${input.taskKey}`, eq(issues.companyId, input.companyId))).for("update");
+      const [issue] = isCanonicalUuid(input.taskKey)
+        ? await tx.select().from(issues).where(and(eq(issues.id, input.taskKey), eq(issues.companyId, input.companyId))).for("update")
+        : [];
       if (isConversation(issue)) {
         const [run] = input.lastRunId ? await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.lastRunId)) : [];
         if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
@@ -2035,8 +2017,8 @@ export function createHeartbeatRunState(db: Db) {
     }
 
     return db.transaction(async (tx) => {
-      if (opts?.taskKey && opts.expectedRunId) {
-        const [issue] = await tx.select().from(issues).where(sql`${issues.id}::text = ${opts.taskKey}`).for("update");
+      if (opts?.taskKey && opts.expectedRunId && isCanonicalUuid(opts.taskKey)) {
+        const [issue] = await tx.select().from(issues).where(eq(issues.id, opts.taskKey)).for("update");
         if (isConversation(issue)) {
           const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, opts.expectedRunId));
           if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return 0;

@@ -6,11 +6,10 @@ import type {
   UpdateResponsibility,
 } from "@paperclipai/shared";
 import { describeError } from "@/api/errors";
-import { instanceSettingsApi } from "@/api/instanceSettings";
 import { responsibilitiesApi } from "@/api/responsibilities";
 import { ResponsibilityCoordinationView } from "@/components/coordination/ResponsibilityCoordinationView";
 import { PageSkeleton } from "@/components/PageSkeleton";
-import { QueryView } from "@/components/QueryView";
+import { QueryErrorState, QueryView, isQueryViewSettled, useQueryView } from "@/components/QueryView";
 import { useAgentDirectory } from "@/components/responsibilities/AgentsWorking";
 import { useResponsibilityAreas } from "@/components/responsibilities/AreaDialogs";
 import { ResponsibilityDelegateDialog } from "@/components/responsibilities/ResponsibilityDelegateDialog";
@@ -36,6 +35,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
 import { useCompany } from "@/context/CompanyContext";
 import { Link, useNavigate, useParams } from "@/lib/router";
@@ -245,7 +245,7 @@ function ResponsibilityView({ responsibility, companyId }: { responsibility: Res
   );
 }
 
-function LegacyResponsibilityDetail({
+export function LegacyResponsibilityDetail({
   responsibilityId,
   selectedCompanyId,
 }: {
@@ -253,12 +253,19 @@ function LegacyResponsibilityDetail({
   selectedCompanyId: string;
 }) {
   const { setBreadcrumbs } = useBreadcrumbs();
-  const { userId } = useResolvedViewerId();
+  const viewer = useResolvedViewerId();
+  const { userId } = viewer;
   const detailQuery = useQuery({
     queryKey: [...queryKeys.responsibilities.detail(responsibilityId), selectedCompanyId, userId],
     queryFn: () => responsibilitiesApi.get(responsibilityId),
     enabled: !!responsibilityId && !!selectedCompanyId && !!userId,
   });
+  const detailView = useQueryView(detailQuery);
+  usePageContentReady(
+    Boolean(viewer.error) ||
+      (viewer.loaded && !userId) ||
+      (Boolean(userId) && isQueryViewSettled(detailView.kind)),
+  );
   const title = detailQuery.data?.title;
 
   useEffect(() => {
@@ -267,6 +274,17 @@ function LegacyResponsibilityDetail({
       ...(title ? [{ label: title }] : []),
     ]);
   }, [setBreadcrumbs, title]);
+
+  if (viewer.error) {
+    return (
+      <QueryErrorState
+        size="page"
+        error={viewer.error}
+        action="load this responsibility"
+        onRetry={() => { void viewer.retry(); }}
+      />
+    );
+  }
 
   return (
     <QueryView
@@ -300,31 +318,21 @@ function LegacyResponsibilityDetail({
   );
 }
 
-/** One responsibility: renders the workflow coordination view when experimental Records are enabled, otherwise the classic view. */
+/** One responsibility: renders the workflow coordination view. */
 export function ResponsibilityDetail() {
   const { responsibilityId } = useParams<{ responsibilityId: string }>();
-  const { selectedCompanyId } = useCompany();
-  const experimentalQuery = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
+  const { selectedCompanyId, loading: companiesLoading } = useCompany();
+  const delegatesToChild = Boolean(selectedCompanyId && responsibilityId);
+  usePageContentReady((!selectedCompanyId && !companiesLoading) || !responsibilityId, null, {
+    enabled: !delegatesToChild,
   });
 
   if (!selectedCompanyId || !responsibilityId) return null;
-  if (!experimentalQuery.isFetched) return <PageSkeleton variant="detail" />;
-
-  if (experimentalQuery.data?.enableRecords === true) {
-    return (
-      <ResponsibilityCoordinationView
-        responsibilityId={responsibilityId}
-        companyId={selectedCompanyId}
-      />
-    );
-  }
 
   return (
-    <LegacyResponsibilityDetail
+    <ResponsibilityCoordinationView
       responsibilityId={responsibilityId}
-      selectedCompanyId={selectedCompanyId}
+      companyId={selectedCompanyId}
     />
   );
 }

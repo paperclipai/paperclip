@@ -1,23 +1,15 @@
 import { pullRequestSeedProductCondition } from "./decision-queue-seed-rules.js";
+import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { notifyApprovalQueueWork } from "./approval-work-notifications.js";
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
-  agents,
-  approvals,
-  budgetIncidents,
   decisionQueueItems,
   decisionQueues,
-  decisions,
   decisionTriage,
   decisionTriageEvents,
-  heartbeatRuns,
-  issueApprovals,
-  issueRecoveryActions,
-  issueThreadInteractions,
   issueWorkProducts,
-  issues,
-  joinRequests,
+  teams,
 } from "@paperclipai/db";
 import type {
   AttentionItem,
@@ -28,13 +20,18 @@ import type {
   DecisionTriage,
 } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
-import { notFound, unprocessable } from "../errors.js";
+import { conflict, notFound, unprocessable } from "../errors.js";
 import { logActivitiesBatch, logActivity } from "./activity-log.js";
+import type { AuthorizationActor } from "./authorization.js";
+import { getEffectiveActorTeamIds } from "./authorization-read-scope.js";
+import { currentDecisionQueuesReadTiming } from "./decision-queues-timing.js";
 import {
-  authorizationService,
-  type AuthorizationActor,
-  type AuthorizationResource,
-} from "./authorization.js";
+  canReadDecisionSource,
+  decisionSourceKey,
+  resolveReadableDecisionSourceKeys,
+} from "./decision-source-visibility.js";
+
+export { canReadDecisionSource } from "./decision-source-visibility.js";
 
 export type DecisionMutationActor = {
   actorType: "agent" | "user" | "system";
@@ -142,6 +139,8 @@ function toQueue(row: typeof decisionQueues.$inferSelect, itemCount: number): De
     key: row.key,
     title: row.title,
     description: row.description ?? null,
+    ownerTeamId: row.ownerTeamId ?? null,
+    visibility: (row.visibility as "open" | "private") ?? "open",
     createdByType: row.createdByType as DecisionQueue["createdByType"],
     createdByAgentId: row.createdByAgentId ?? null,
     createdByUserId: row.createdByUserId ?? null,
@@ -188,147 +187,6 @@ function toTriage(row: typeof decisionTriage.$inferSelect): DecisionTriage {
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
-}
-
-async function loadIssueResource(db: Db, companyId: string, issueId: string): Promise<AuthorizationResource | null> {
-  return db
-    .select({
-      issueId: issues.id,
-      companyId: issues.companyId,
-      projectId: issues.projectId,
-      parentIssueId: issues.parentId,
-      assigneeAgentId: issues.assigneeAgentId,
-      assigneeUserId: issues.assigneeUserId,
-      originKind: issues.originKind,
-      originId: issues.originId,
-      status: issues.status,
-    })
-    .from(issues)
-    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId), isNull(issues.hiddenAt)))
-    .then((rows) => rows[0] ? ({ type: "issue", ...rows[0] } as const) : null);
-}
-
-async function sourceIssueId(
-  db: Db,
-  companyId: string,
-  sourceKind: AttentionSourceKind,
-  sourceId: string,
-): Promise<{ exists: boolean; issueId: string | null; ownerAgentId?: string | null; agentId?: string | null }> {
-  switch (sourceKind) {
-    case "approval": {
-      const row = await db.select({ id: approvals.id, issueId: issueApprovals.issueId })
-        .from(approvals)
-        .leftJoin(issueApprovals, and(
-          eq(issueApprovals.companyId, companyId),
-          eq(issueApprovals.approvalId, approvals.id),
-        ))
-        .where(and(eq(approvals.companyId, companyId), eq(approvals.id, sourceId)))
-        .then((rows) => rows[0] ?? null);
-      return { exists: Boolean(row), issueId: row?.issueId ?? null };
-    }
-    case "decision": {
-      const row = await db.select({ issueId: decisions.originIssueId })
-        .from(decisions)
-        .where(and(eq(decisions.companyId, companyId), eq(decisions.id, sourceId)))
-        .then((rows) => rows[0] ?? null);
-      return { exists: Boolean(row), issueId: row?.issueId ?? null };
-    }
-    case "issue_thread_interaction": {
-      const row = await db.select({ issueId: issueThreadInteractions.issueId })
-        .from(issueThreadInteractions)
-        .where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.id, sourceId)))
-        .then((rows) => rows[0] ?? null);
-      return { exists: Boolean(row), issueId: row?.issueId ?? null };
-    }
-    case "recovery_action": {
-      const row = await db.select({ issueId: issueRecoveryActions.sourceIssueId })
-        .from(issueRecoveryActions)
-        .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, sourceId)))
-        .then((rows) => rows[0] ?? null);
-      return { exists: Boolean(row), issueId: row?.issueId ?? null };
-    }
-    // Keep historical decision queue entries accessible after feature retirement.
-    case "productivity_review":
-    case "blocker_attention":
-    case "review": {
-      const row = await db.select({ id: issues.id })
-        .from(issues)
-        .where(and(eq(issues.companyId, companyId), eq(issues.id, sourceId), isNull(issues.hiddenAt)))
-        .then((rows) => rows[0] ?? null);
-      return { exists: Boolean(row), issueId: row?.id ?? null };
-    }
-    case "failed_run": {
-      const row = await db.select({ agentId: heartbeatRuns.agentId, contextSnapshot: heartbeatRuns.contextSnapshot })
-        .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, sourceId)))
-        .then((rows) => rows[0] ?? null);
-      const snapshot = row?.contextSnapshot && typeof row.contextSnapshot === "object"
-        ? row.contextSnapshot as Record<string, unknown>
-        : {};
-      const issueId = typeof snapshot.issueId === "string"
-        ? snapshot.issueId
-        : typeof snapshot.taskId === "string" ? snapshot.taskId : null;
-      return { exists: Boolean(row), issueId, ownerAgentId: row?.agentId ?? null };
-    }
-    case "agent_error_alert": {
-      const row = await db.select({ id: agents.id })
-        .from(agents)
-        .where(and(eq(agents.companyId, companyId), eq(agents.id, sourceId)))
-        .then((rows) => rows[0] ?? null);
-      return { exists: Boolean(row), issueId: null, agentId: row?.id ?? null };
-    }
-    case "join_request": {
-      const row = await db.select({ id: joinRequests.id })
-        .from(joinRequests)
-        .where(and(eq(joinRequests.companyId, companyId), eq(joinRequests.id, sourceId)))
-        .then((rows) => rows[0] ?? null);
-      return { exists: Boolean(row), issueId: null };
-    }
-    case "budget_alert": {
-      const row = await db.select({ id: budgetIncidents.id })
-        .from(budgetIncidents)
-        .where(and(eq(budgetIncidents.companyId, companyId), eq(budgetIncidents.id, sourceId)))
-        .then((rows) => rows[0] ?? null);
-      return { exists: Boolean(row), issueId: null };
-    }
-  }
-}
-
-export async function canReadDecisionSource(
-  db: Db,
-  actor: AuthorizationActor,
-  companyId: string,
-  sourceKind: AttentionSourceKind,
-  sourceId: string,
-) {
-  const source = await sourceIssueId(db, companyId, sourceKind, sourceId);
-  if (!source.exists) return false;
-  const authz = authorizationService(db);
-  if (source.issueId) {
-    const resource = await loadIssueResource(db, companyId, source.issueId);
-    if (!resource) return false;
-    return (await authz.decide({ actor, action: "issue:read", resource })).allowed;
-  }
-
-  if (sourceKind === "agent_error_alert" && source.agentId) {
-    return (await authz.decide({
-      actor,
-      action: "agent:read",
-      resource: { type: "agent", companyId, agentId: source.agentId },
-    })).allowed;
-  }
-  if (sourceKind === "failed_run" && actor.type === "agent") {
-    return source.ownerAgentId === actor.agentId;
-  }
-
-  // Join requests, unlinked approvals, and budget incidents are board-only
-  // governance data. Same-company existence is deliberately not authority.
-  if (actor.type !== "board") return false;
-  return (await authz.decide({
-    actor,
-    action: "company_scope:read",
-    resource: { type: "company", companyId },
-  })).allowed;
 }
 
 async function requireSourceRead(
@@ -378,6 +236,35 @@ export function decisionQueueService(db: Db) {
       .then((rows) => rows[0] ?? null);
   }
 
+  async function assertValidOwnerTeam(companyId: string, ownerTeamId: string | null | undefined) {
+    if (!ownerTeamId) return;
+    const [teamRow] = await db
+      .select({ id: teams.id })
+      .from(teams)
+      .where(and(eq(teams.companyId, companyId), eq(teams.id, ownerTeamId), isNull(teams.archivedAt)))
+      .limit(1);
+    if (!teamRow) throw unprocessable("Owner team not found in company");
+  }
+
+  async function canActorAccessQueue(
+    companyId: string,
+    queue: Pick<typeof decisionQueues.$inferSelect, "visibility" | "ownerTeamId" | "createdByUserId" | "createdByAgentId">,
+    authActor: AuthorizationActor,
+  ): Promise<boolean> {
+    if (queue.visibility !== "private") return true;
+    if (queue.ownerTeamId) {
+      const teamIds = await getEffectiveActorTeamIds(db, companyId, authActor);
+      return teamIds.includes(queue.ownerTeamId);
+    }
+    if (authActor.type === "agent" && authActor.agentId) {
+      return queue.createdByAgentId === authActor.agentId;
+    }
+    if (authActor.type === "board" && authActor.userId) {
+      return queue.createdByUserId === authActor.userId;
+    }
+    return false;
+  }
+
   async function lockQueue(database: Db, companyId: string, id: string) {
     const [queue] = await database.select({ id: decisionQueues.id }).from(decisionQueues)
       .where(and(eq(decisionQueues.companyId, companyId), eq(decisionQueues.id, id))).for("update");
@@ -385,15 +272,35 @@ export function decisionQueueService(db: Db) {
   }
 
   async function visibleItems(companyId: string, queueId: string, authActor: AuthorizationActor) {
-    const rows = await db.select().from(decisionQueueItems)
-      .where(and(eq(decisionQueueItems.companyId, companyId), eq(decisionQueueItems.queueId, queueId)))
-      .orderBy(desc(decisionQueueItems.createdAt), desc(decisionQueueItems.id));
-    const visible: DecisionQueueItem[] = [];
-    for (const row of rows) {
-      if (await canReadDecisionSource(db, authActor, companyId, row.sourceKind as AttentionSourceKind, row.sourceId)) {
-        visible.push(toQueueItem(row));
-      }
-    }
+    const timing = currentDecisionQueuesReadTiming();
+    const timePhase = <T>(phase: "items" | "visibility", read: () => Promise<T>) =>
+      timing ? timing.time(phase, read) : read();
+
+    const rows = await timePhase("items", () =>
+      db.select().from(decisionQueueItems)
+        .where(and(eq(decisionQueueItems.companyId, companyId), eq(decisionQueueItems.queueId, queueId)))
+        .orderBy(desc(decisionQueueItems.createdAt), desc(decisionQueueItems.id)),
+    );
+    if (rows.length === 0) return [];
+
+    const readableKeys = await timePhase("visibility", () =>
+      resolveReadableDecisionSourceKeys(
+        db,
+        authActor,
+        companyId,
+        rows.map((row) => ({
+          sourceKind: row.sourceKind as AttentionSourceKind,
+          sourceId: row.sourceId,
+        })),
+      ),
+    );
+    const visible = rows
+      .filter((row) => readableKeys.has(decisionSourceKey(row.sourceKind as AttentionSourceKind, row.sourceId)))
+      .map(toQueueItem);
+    timing?.setAttributes({
+      "decision_queues.item_count": rows.length,
+      "decision_queues.visible_count": visible.length,
+    });
     return visible;
   }
 
@@ -506,15 +413,20 @@ export function decisionQueueService(db: Db) {
   }
 
   return {
+    getByKey: getQueue,
+
     create: async (input: {
       companyId: string;
       key: string;
       title: string;
       description?: string | null;
+      ownerTeamId?: string | null;
+      visibility?: "open" | "private";
       retentionDays?: number | null;
       authActor: AuthorizationActor;
       actor: DecisionMutationActor;
     }) => {
+      await assertValidOwnerTeam(input.companyId, input.ownerTeamId);
       const result = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
         if (input.key === "prs") await notifyApprovalQueueWork(txDb, input.companyId);
@@ -523,6 +435,8 @@ export function decisionQueueService(db: Db) {
           key: input.key,
           title: input.title,
           description: input.description ?? null,
+          ownerTeamId: input.ownerTeamId ?? null,
+          visibility: input.visibility ?? "open",
           retentionDays: input.retentionDays ?? null,
           ...creatorColumns(input.actor),
         }).onConflictDoNothing({ target: [decisionQueues.companyId, decisionQueues.key] }).returning();
@@ -548,6 +462,12 @@ export function decisionQueueService(db: Db) {
         }
         return { row, created: Boolean(inserted[0]) };
       });
+      if (!result.created) {
+        const accessible = await canActorAccessQueue(input.companyId, result.row, input.authActor);
+        if (!accessible) {
+          throw conflict("A decision queue with this key already exists");
+        }
+      }
       const itemCount = result.created
         ? 0
         : (await visibleItems(input.companyId, result.row.id, input.authActor)).length;
@@ -555,24 +475,118 @@ export function decisionQueueService(db: Db) {
     },
 
     list: async (companyId: string, authActor: AuthorizationActor) => {
-      const rows = await db.select().from(decisionQueues)
-        .where(eq(decisionQueues.companyId, companyId))
-        .orderBy(desc(decisionQueues.updatedAt), desc(decisionQueues.id));
-      const result: DecisionQueue[] = [];
-      for (const row of rows) {
-        const items = await visibleItems(companyId, row.id, authActor);
-        result.push(toQueue(row, items.length));
+      const timing = currentDecisionQueuesReadTiming();
+      const timePhase = <T>(phase: "queues" | "items" | "visibility", read: () => Promise<T>) =>
+        timing ? timing.time(phase, read) : read();
+
+      const rows = await timePhase("queues", () =>
+        db.select().from(decisionQueues)
+          .where(eq(decisionQueues.companyId, companyId))
+          .orderBy(desc(decisionQueues.updatedAt), desc(decisionQueues.id)),
+      );
+      if (rows.length === 0) {
+        timing?.setAttributes({
+          "decision_queues.queue_count": 0,
+          "decision_queues.item_count": 0,
+          "decision_queues.visible_count": 0,
+        });
+        return [];
       }
-      return result;
+
+      let teamIdsPromise: Promise<string[]> | null = null;
+      const accessibleQueues: Array<typeof decisionQueues.$inferSelect> = [];
+      for (const row of rows) {
+        if (row.visibility !== "private") {
+          accessibleQueues.push(row);
+          continue;
+        }
+        if (row.ownerTeamId) {
+          teamIdsPromise ??= getEffectiveActorTeamIds(db, companyId, authActor);
+          const teamIds = await teamIdsPromise;
+          if (teamIds.includes(row.ownerTeamId)) accessibleQueues.push(row);
+          continue;
+        }
+        if (await canActorAccessQueue(companyId, row, authActor)) {
+          accessibleQueues.push(row);
+        }
+      }
+
+      if (accessibleQueues.length === 0) {
+        timing?.setAttributes({
+          "decision_queues.queue_count": 0,
+          "decision_queues.item_count": 0,
+          "decision_queues.visible_count": 0,
+        });
+        return [];
+      }
+
+      const queueIds = accessibleQueues.map((row) => row.id);
+      const itemRows = await timePhase("items", () =>
+        db
+          .select({
+            queueId: decisionQueueItems.queueId,
+            sourceKind: decisionQueueItems.sourceKind,
+            sourceId: decisionQueueItems.sourceId,
+          })
+          .from(decisionQueueItems)
+          .where(
+            and(
+              eq(decisionQueueItems.companyId, companyId),
+              inUuidArray(decisionQueueItems.queueId, queueIds),
+            ),
+          ),
+      );
+
+      const readableKeys = await timePhase("visibility", () =>
+        resolveReadableDecisionSourceKeys(
+          db,
+          authActor,
+          companyId,
+          itemRows.map((item) => ({
+            sourceKind: item.sourceKind as AttentionSourceKind,
+            sourceId: item.sourceId,
+          })),
+        ),
+      );
+
+      const countsByQueueId = new Map<string, number>();
+      let visibleTotal = 0;
+      for (const item of itemRows) {
+        if (readableKeys.has(decisionSourceKey(item.sourceKind as AttentionSourceKind, item.sourceId))) {
+          countsByQueueId.set(item.queueId, (countsByQueueId.get(item.queueId) ?? 0) + 1);
+          visibleTotal += 1;
+        }
+      }
+
+      timing?.setAttributes({
+        "decision_queues.queue_count": accessibleQueues.length,
+        "decision_queues.item_count": itemRows.length,
+        "decision_queues.visible_count": visibleTotal,
+      });
+
+      return accessibleQueues.map((row) => toQueue(row, countsByQueueId.get(row.id) ?? 0));
     },
 
     update: async (input: {
       companyId: string;
       key: string;
-      patch: { title?: string; description?: string | null; retentionDays?: number | null; seedRulesEnabled?: boolean };
+      patch: {
+        title?: string;
+        description?: string | null;
+        ownerTeamId?: string | null;
+        visibility?: "open" | "private";
+        retentionDays?: number | null;
+        seedRulesEnabled?: boolean;
+      };
       authActor: AuthorizationActor;
       actor: DecisionMutationActor;
     }) => {
+      const existing = await getQueue(input.companyId, input.key);
+      if (!existing) throw notFound("Decision queue not found");
+      if (!(await canActorAccessQueue(input.companyId, existing, input.authActor))) {
+        throw notFound("Decision queue not found");
+      }
+      await assertValidOwnerTeam(input.companyId, input.patch.ownerTeamId);
       const row = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
         if (input.key === "prs") await notifyApprovalQueueWork(txDb, input.companyId);
@@ -599,9 +613,16 @@ export function decisionQueueService(db: Db) {
       return toQueue(row, (await visibleItems(input.companyId, row.id, input.authActor)).length);
     },
 
-    listItems: async (companyId: string, key: string, authActor: AuthorizationActor) => {
+    listItems: async (
+      companyId: string,
+      key: string,
+      authActor: AuthorizationActor,
+    ) => {
       const queue = await getQueue(companyId, key);
       if (!queue) throw notFound("Decision queue not found");
+      if (!(await canActorAccessQueue(companyId, queue, authActor))) {
+        throw notFound("Decision queue not found");
+      }
       return visibleItems(companyId, queue.id, authActor);
     },
 
@@ -615,6 +636,9 @@ export function decisionQueueService(db: Db) {
     }) => {
       const queue = await getQueue(input.companyId, input.key);
       if (!queue) throw notFound("Decision queue not found");
+      if (!(await canActorAccessQueue(input.companyId, queue, input.authActor))) {
+        throw notFound("Decision queue not found");
+      }
       await requireSourceRead(db, input.authActor, input.companyId, input.sourceKind, input.sourceId);
       return db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
@@ -669,6 +693,9 @@ export function decisionQueueService(db: Db) {
     }) => {
       const queue = await getQueue(input.companyId, input.key);
       if (!queue) throw notFound("Decision queue not found");
+      if (!(await canActorAccessQueue(input.companyId, queue, input.authActor))) {
+        throw notFound("Decision queue not found");
+      }
       const sourceReadable = await canReadDecisionSource(
         db,
         input.authActor,
@@ -744,7 +771,7 @@ export function decisionQueueService(db: Db) {
       actor: DecisionMutationActor;
     }) => {
       await requireSourceRead(db, input.authActor, input.companyId, input.sourceKind, input.sourceId);
-      return db.transaction(async (tx) => {
+      const triage = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
         const lockKey = `decision-triage:${input.companyId}:${input.sourceKind}:${input.sourceId}`;
         await txDb.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
@@ -810,6 +837,35 @@ export function decisionQueueService(db: Db) {
         });
         return toTriage(row);
       });
+      if (input.actor.actorType === "user" && input.actor.userId) {
+        const isTodayOrPast =
+          input.decideBy === "today" ||
+          (Boolean(input.decideBy && /^\d{4}-\d{2}-\d{2}$/.test(input.decideBy)) &&
+            Date.parse(`${input.decideBy}T23:59:59.999Z`) <=
+              Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate(), 23, 59, 59, 999));
+        if (isTodayOrPast) {
+          void decisionPrioritizationService(db)
+            .recordBehaviorForCard({
+              companyId: input.companyId,
+              userId: input.actor.userId,
+              sourceKind: input.sourceKind,
+              sourceId: input.sourceId,
+              action: "decide_by_today",
+            })
+            .catch(() => {});
+        } else if (input.snoozedUntil) {
+          void decisionPrioritizationService(db)
+            .recordBehaviorForCard({
+              companyId: input.companyId,
+              userId: input.actor.userId,
+              sourceKind: input.sourceKind,
+              sourceId: input.sourceId,
+              action: "snoozed",
+            })
+            .catch(() => {});
+        }
+      }
+      return triage;
     },
 
     materializeSeedSources,

@@ -31,6 +31,7 @@ export type AttentionReadPhase =
   | "enrichment"
   | "blocked_work_counts"
   | "presentation"
+  | "prioritization"
   | "receipts";
 
 export type AttentionHistoryPhase =
@@ -240,6 +241,7 @@ export type AttentionReadTiming = AttentionTiming<AttentionReadPhase, AttentionR
    * without adding sub-phase entries to the `Server-Timing` HTTP header.
    */
   traceReviewLiveness: AttentionReviewLivenessTracer;
+  noteCleared(causes: readonly string[]): void;
 };
 export type AttentionHistoryTiming = AttentionTiming<AttentionHistoryPhase, AttentionHistorySpanAttributes>;
 
@@ -307,8 +309,17 @@ export function createAttentionReadTiming(): AttentionReadTiming {
     rootMetricName: "paperclip_attention",
     phaseMetricPrefix: "attention",
   });
+  let clearedCauses: readonly string[] = [];
   return {
     ...base,
+    noteCleared(causes) {
+      clearedCauses = causes;
+    },
+    header() {
+      return clearedCauses.length === 0
+        ? base.header()
+        : `${base.header()}, attention_cleared;desc="${clearedCauses.join(" ")}"`;
+    },
     traceReviewLiveness(subPhase, work, attributes) {
       return runTracedSpan(
         "paperclip.attention-read",

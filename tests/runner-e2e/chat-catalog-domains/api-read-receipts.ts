@@ -25,6 +25,7 @@ export interface ApiRead {
   paged?: boolean;
   /** Other accepted queries, e.g. a project filter. */
   queries?: ReadonlyArray<Record<string, unknown>>;
+  queryRequired?: boolean;
 }
 
 /** Digests of every accepted call_api input for these reads. */
@@ -33,7 +34,7 @@ export function apiReadDigests(reads: readonly ApiRead[]): ReadonlySet<string> {
   const cached = cache.get(key); if (cached) return cached;
   const digests = new Set<string>();
   for (const read of reads) {
-    const queries: Array<Record<string, unknown> | undefined> = [undefined, {}, ...(read.paged ? PAGE_LIMITS : []), ...(read.queries ?? [])];
+    const queries: Array<Record<string, unknown> | undefined> = [...(read.queryRequired ? [] : [undefined, {}]), ...(read.paged ? PAGE_LIMITS : []), ...(read.queries ?? [])];
     for (const pathParams of read.pathParams) for (const query of queries) {
       digests.add(callApiInputDigest({ operationId: read.operationId, ...(pathParams ? { pathParams } : {}), ...(query ? { query } : {}) }));
       if (!pathParams) digests.add(callApiInputDigest({ operationId: read.operationId, pathParams: {}, ...(query ? { query } : {}) }));

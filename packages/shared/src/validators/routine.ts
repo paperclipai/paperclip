@@ -12,6 +12,7 @@ import {
 } from "../constants.js";
 import {
   ISSUE_EXECUTION_WORKSPACE_PREFERENCES,
+  issueAssigneeAdapterOverridesSchema,
   issueExecutionWorkspaceSettingsSchema,
 } from "./issue.js";
 import { envConfigSchema } from "./secret.js";
@@ -64,12 +65,15 @@ export const routineVariableSchema = z.object({
 
 export const createRoutineSchema = z.object({
   projectId: z.string().guid().optional().nullable(),
+  ownerTeamId: z.string().guid().optional().nullable(),
+  visibility: z.enum(["open", "private"]).optional(),
   folderId: z.string().guid().optional().nullable(),
   goalId: z.string().guid().optional().nullable(),
   parentIssueId: z.string().guid().optional().nullable(),
   title: z.string().trim().min(1).max(200),
   description: z.string().optional().nullable(),
   assigneeAgentId: z.string().guid().optional().nullable(),
+  assigneeAdapterOverrides: issueAssigneeAdapterOverridesSchema.optional().nullable(),
   priority: z.enum(ISSUE_PRIORITIES).optional().default("medium"),
   status: z.enum(ROUTINE_STATUSES).optional().default("active"),
   concurrencyPolicy: z.enum(ROUTINE_CONCURRENCY_POLICIES).optional().default("coalesce_if_active"),
@@ -109,6 +113,7 @@ export const routineRevisionSnapshotRoutineV1Schema = z.object({
   title: z.string().trim().min(1).max(200),
   description: z.string().nullable(),
   assigneeAgentId: z.string().guid().nullable(),
+  assigneeAdapterOverrides: issueAssigneeAdapterOverridesSchema.nullable().optional().default(null),
   priority: z.enum(ISSUE_PRIORITIES),
   status: z.enum(ROUTINE_STATUSES),
   concurrencyPolicy: z.enum(ROUTINE_CONCURRENCY_POLICIES),
@@ -192,6 +197,7 @@ export const runRoutineSchema = z.object({
   projectId: z.string().guid().optional().nullable(),
   projectWorkspaceId: z.string().guid().optional().nullable(),
   assigneeAgentId: z.string().guid().optional().nullable(),
+  assigneeAdapterOverrides: issueAssigneeAdapterOverridesSchema.optional().nullable(),
   idempotencyKey: z.string().trim().max(255).optional().nullable(),
   source: z.enum(["manual", "api"]).optional().default("manual"),
   executionWorkspaceId: z.string().guid().optional().nullable(),
@@ -201,5 +207,11 @@ export const runRoutineSchema = z.object({
 
 export type RunRoutine = z.infer<typeof runRoutineSchema>;
 
-export const rotateRoutineTriggerSecretSchema = z.object({});
+export const rotateRoutineTriggerSecretSchema = z.object({}).default({});
 export type RotateRoutineTriggerSecret = z.infer<typeof rotateRoutineTriggerSecretSchema>;
+
+export const addRoutineAccessMemberSchema = z.object({
+  subjectType: z.enum(["user", "agent", "team"]),
+  subjectId: z.string().trim().min(1),
+});
+export type AddRoutineAccessMember = z.infer<typeof addRoutineAccessMemberSchema>;

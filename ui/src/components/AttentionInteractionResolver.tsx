@@ -2,6 +2,7 @@ import { useEffect, useMemo, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
+import type { CompanyUserProfile } from "@/lib/company-members";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
 import { invalidateInteractionRecordViews } from "../lib/attention-record-views";
@@ -30,6 +31,7 @@ interface AttentionInteractionResolverProps {
   agentMap?: Map<string, Agent>;
   currentUserId?: string | null;
   userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   footerSlot?: ReactNode;
   /** A ready-made panel row for the decision's artifact, first in the compact
    * card's context panel (PAP-775). */
@@ -40,6 +42,10 @@ interface AttentionInteractionResolverProps {
   presentation?: "default" | "coordinator-decision";
   /** The card's audience line already names who may answer (PAP-767). */
   audienceStated?: boolean;
+  /** Called synchronously when a terminal resolution mutation starts, for optimistic UI. */
+  onResolving?: (optimistic?: { label?: string; outcome?: string }) => void;
+  /** Called if an optimistic resolution mutation fails so the card can roll back. */
+  onResolveFailed?: (error?: unknown) => void;
   /** Successful updates include partial item reviews; inspect status before settling the whole card. */
   onResolved?: (interaction?: IssueThreadInteraction) => void;
   /** Optional hydrated interaction already loaded by a batched endpoint (e.g. pending-questions). */
@@ -141,11 +147,14 @@ export function AttentionInteractionResolver({
   agentMap,
   currentUserId,
   userLabelMap,
+  userProfileMap,
   presentation,
   audienceStated,
   footerSlot,
   artifactRow,
   shareReviseDraft,
+  onResolving,
+  onResolveFailed,
   onResolved,
   initialInteraction,
 }: AttentionInteractionResolverProps) {
@@ -228,18 +237,24 @@ export function AttentionInteractionResolver({
         selectedOptionIds: input.selectedOptionIds,
         rememberAction: input.rememberAction,
       }),
+    onMutate: () => onResolving?.({ label: "Approved", outcome: "accepted" }),
+    onError: (err) => onResolveFailed?.(err),
     onSuccess: invalidate,
   });
 
   const rejectMutation = useMutation({
     mutationFn: (input: { interactionId: string; reason?: string }) =>
       issuesApi.rejectInteraction(issueId, input.interactionId, input.reason),
+    onMutate: () => onResolving?.({ label: "Rejected", outcome: "rejected" }),
+    onError: (err) => onResolveFailed?.(err),
     onSuccess: invalidate,
   });
 
   const respondMutation = useMutation({
     mutationFn: (input: { interactionId: string; answers: AskUserQuestionsAnswer[] }) =>
       issuesApi.respondToInteraction(issueId, input.interactionId, { answers: input.answers }),
+    onMutate: () => onResolving?.({ label: "Answered", outcome: "answered" }),
+    onError: (err) => onResolveFailed?.(err),
     onSuccess: invalidate,
   });
 
@@ -256,12 +271,16 @@ export function AttentionInteractionResolver({
       interactionId: string;
       decision: { value: unknown; summary: string };
     }) => issuesApi.submitInteractionDecision(issueId, input.interactionId, input.decision),
+    onMutate: () => onResolving?.({ label: "Submitted", outcome: "answered" }),
+    onError: (err) => onResolveFailed?.(err),
     onSuccess: invalidate,
   });
 
   const cancelMutation = useMutation({
     mutationFn: (input: { interactionId: string }) =>
       issuesApi.cancelInteraction(issueId, input.interactionId),
+    onMutate: () => onResolving?.({ label: "Cancelled", outcome: "cancelled" }),
+    onError: (err) => onResolveFailed?.(err),
     onSuccess: invalidate,
   });
 
@@ -300,6 +319,7 @@ export function AttentionInteractionResolver({
       agentMap={agentMap}
       currentUserId={currentUserId}
       userLabelMap={userLabelMap}
+      userProfileMap={userProfileMap}
       onAcceptInteraction={async (target, selectedClientKeys, selectedOptionIds, rememberAction) => {
         await confirmAction();
         await acceptMutation.mutateAsync({ interaction: target, selectedClientKeys, selectedOptionIds, rememberAction });

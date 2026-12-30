@@ -3,6 +3,7 @@ import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
+import { RETAINED_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../retained-workspace-environment-reason.js";
 import { SSH_WORKSPACE_PATH_NEXT_ACTION, SSH_WORKSPACE_PATH_UNAVAILABLE } from "../ssh-workspace-path-reason.js";
 import {
   workspaceProviderFailureMessage,
@@ -57,6 +58,7 @@ const STRANDED_RECOVERY_NOTICE_TITLES_BY_CAUSE: Record<string, string> = {
   workspace_validation_failed: "Workspace validation failed",
   configuration_incomplete: "Configuration incomplete",
   execution_review_participant_recovery: "Review recovery stalled",
+  context_window_exhausted: "Context window full — session reset",
 };
 
 // Titles keyed by the source run's classified error code. The raw failure text
@@ -68,6 +70,8 @@ const STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE: Record<string, string> 
   provider_quota: "Error: usage limit reached",
   claude_auth_required: "Error: not logged in to Claude",
   acpx_auth_required: "Error: agent login required",
+  context_window_exhausted: "Context window full — session reset",
+  project_access_denied: "Project access required",
 };
 
 const TEMPORARY_SETUP_NEXT_ACTION = "Setting up the workspace took too long, so no agent work started. "
@@ -77,6 +81,7 @@ const AUTOMATIC_RETRY_SENTENCE = "Paperclip tries again automatically.";
 const MANUAL_RETRY_SENTENCE = "Press Retry to start it again.";
 
 const TEMPORARY_SETUP_CODES = new Set(["remote_workspace_prepare_timeout", "reusable_sandbox_resume_failed",
+  "plugin_runner_task_cleanup_pending",
   "managed_project_auth_check_unavailable", "workspace_repository_busy", "workspace_repository_not_writable"]);
 
 const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string }> = {
@@ -90,6 +95,7 @@ const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string
     + "to check its project authentication settings, so no agent work started. Paperclip tries again automatically." },
   remote_workspace_restore_failed: { title: "Saved workspace could not be restored", nextAction: REMOTE_WORKSPACE_RESTORE_NEXT_ACTION },
   plugin_worker_unavailable: { title: "Environment plugin was not running", nextAction: "The plugin that starts this agent's sandbox was not running, so no agent work started. Press Retry once it is running again." },
+  plugin_runner_task_cleanup_pending: { title: "Previous sandbox cleanup was still finishing", nextAction: "The previous sandbox for this task was still finishing cleanup, so no agent work started. Paperclip tries again automatically." },
   workspace_storage_pending: { title: "Project storage was still being prepared", nextAction: "The project's workspace storage was not ready yet, so no agent work started. Press Retry once the project's storage is ready." },
   workspace_storage_incomplete: { title: "Workspace storage operation did not finish", nextAction: "Preparing the task's workspace storage did not finish, so no agent work started. Press Retry to try the same workspace again." },
   workspace_runtime_updating: { title: "Agent computer was still updating", nextAction: "The agent computer was applying an update and did not accept new work, so no agent work started. Paperclip waited up to an hour for the update. Press Retry once the computer has finished updating." },
@@ -118,6 +124,12 @@ const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
     nextAction: "Remove that secret from the settings, allow it in the low-trust boundary, or change the trust preset, then retry the task.",
     tone: "danger",
   },
+  project_access_denied: {
+    title: "Project access required",
+    body: "This agent does not have access to this project, so the agent did not start. Running it again without granting access will fail the same way.",
+    nextAction: "Grant this agent access to the project, then press Retry.",
+    tone: "danger",
+  },
 };
 
 export const NO_RUNNING_EXECUTION_NOTICE_TITLE = "Task could not continue";
@@ -135,7 +147,8 @@ export function buildNoRunningExecutionNoticeSeed(input: {
 }): StrandedRecoveryNoticeSeed {
   const tries = input.attempts && input.attempts > 1 ? ` after ${input.attempts} tries` : "";
   const resolvedReason = workspaceProviderFailureMessage(input.workspaceProviderFailure);
-  const detail = resolvedReason ? ` ${resolvedReason.replace(/[.!?]+$/, "")}.` : "";
+  const formattedReason = resolvedReason ? `${resolvedReason.replace(/[.!?]+$/, "")}.` : null;
+  const detail = formattedReason ? ` ${formattedReason}` : "";
   return {
     body: input.status === "todo"
       ? `Paperclip tried to start this task again, but it still could not start${tries}.${detail} Press Retry to start it again.`
@@ -143,6 +156,7 @@ export function buildNoRunningExecutionNoticeSeed(input: {
         + "Press Retry to start it again from the saved work.",
     title: NO_RUNNING_EXECUTION_NOTICE_TITLE,
     tone: "danger",
+    ...(formattedReason ? { nextAction: formattedReason } : {}),
   };
 }
 
@@ -151,6 +165,28 @@ export function buildImmediateExecutionPathRecoveryNoticeSeed(input: {
   workspaceProviderFailure?: StrandedWorkspaceProviderFailureInput;
 }): StrandedRecoveryNoticeSeed {
   return buildNoRunningExecutionNoticeSeed(input);
+}
+
+export function buildNonRetryableContinuationNoticeSeed(
+  workspaceProviderFailure?: StrandedWorkspaceProviderFailureInput,
+): StrandedRecoveryNoticeSeed {
+  const resolvedReason = workspaceProviderFailureMessage(workspaceProviderFailure);
+  if (resolvedReason) {
+    const formattedReason = `${resolvedReason.replace(/[.!?]+$/, "")}.`;
+    return {
+      body: `The workspace could not be prepared, so Paperclip did not retry it. ${formattedReason}`,
+      nextAction: formattedReason,
+      title: "Workspace preparation failed",
+      tone: "danger",
+    };
+  }
+  return {
+    body:
+      "The agent's run stopped for a reason that retrying alone would not fix, so Paperclip did not retry it. " +
+      "Fix the reason shown in the details, then press Retry.",
+    title: "Continuation failed",
+    tone: "danger",
+  };
 }
 
 export function buildWorkspaceValidationRecoveryNoticeSeed(): StrandedRecoveryNoticeSeed {
@@ -165,6 +201,11 @@ export function buildWorkspaceValidationRecoveryNoticeSeed(): StrandedRecoveryNo
 
 export const SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON = "sandbox_provider_plugin_not_ready";
 export const REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION = "Assign the task to an agent whose environment can use this saved workspace, or change this agent's environment, then press Retry.";
+// Only the owning agent continues a plugin workspace; another agent in that
+// environment detaches it and starts in a new workspace.
+export const RETAINED_WORKSPACE_OWNER_AGENT_NEXT_ACTION = "To continue the saved work, assign the task back to the agent that keeps its saved workspace, then press Retry. "
+  + "Another agent in that environment starts in a new workspace.";
+export const RETAINED_WORKSPACE_ENVIRONMENT_NEXT_ACTION = "To continue the saved work, change this agent's environment back to the one that keeps its saved workspace, then press Retry.";
 export const PROJECT_STORAGE_ENVIRONMENT_NEXT_ACTION = "Assign the task to an agent whose environment can use this project's workspace storage, or choose a workspace from a project for this agent's environment, then press Retry.";
 
 function readNonEmptyStringField(payload: Record<string, unknown> | null | undefined, key: string): string | null {
@@ -390,6 +431,17 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
       tone: "danger",
     };
   }
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === RETAINED_WORKSPACE_ENVIRONMENT_INCOMPATIBLE) {
+    return {
+      title: "Saved workspace is in another environment",
+      body: "The agent did not start because this task's saved workspace is kept in another environment, "
+        + "and the agent's environment cannot use it. The saved workspace was not changed.",
+      nextAction: configurationIncomplete?.retainedByAnotherAgent === false
+        ? RETAINED_WORKSPACE_ENVIRONMENT_NEXT_ACTION
+        : RETAINED_WORKSPACE_OWNER_AGENT_NEXT_ACTION,
+      tone: "danger",
+    };
+  }
   if (readNonEmptyStringField(configurationIncomplete, "reason") === SSH_WORKSPACE_PATH_UNAVAILABLE) {
     return {
       title: "SSH workspace folder unavailable",
@@ -553,7 +605,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     metadata: {
       version: 1,
       recoveryResponsibility: input.recoveryCause === "configuration_incomplete" ||
-        ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed"].includes(input.sourceRun?.errorCode ?? "")
+        ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed", "project_access_denied", "workspace_provider_failed"].includes(input.sourceRun?.errorCode ?? "")
         ? "user" : "system",
       sourceRunId: input.sourceRun?.id ?? null,
       sections,

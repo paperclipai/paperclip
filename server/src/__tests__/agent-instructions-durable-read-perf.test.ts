@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { and, eq } from "drizzle-orm";
 import {
   activityLog,
+  agentFileRoots,
   agents,
   authUsers,
   closeFileStorageDb,
@@ -18,12 +19,14 @@ import {
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentFileStore, fileHash } from "../services/agent-file-store.js";
-import { readDurableAgentFileBytes } from "../services/agent-file-durability.js";
+import { getSnapshotDurableGeneration, readDurableAgentFileBytes } from "../services/agent-file-durability.js";
+import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 
 const objects = vi.hoisted(() => ({
   bytes: new Map<string, Buffer>(),
   downloads: [] as string[],
+  failGetObject: false,
 }));
 
 vi.mock("../storage/index.js", () => ({
@@ -37,6 +40,7 @@ vi.mock("../storage/index.js", () => ({
       return { objectKey };
     },
     async getObject(_companyId: string, objectKey: string) {
+      if (objects.failGetObject) throw new Error("s3 unavailable");
       const body = objects.bytes.get(objectKey);
       if (!body) throw new Error("fixture object missing");
       objects.downloads.push(objectKey);
@@ -100,6 +104,7 @@ describe("agent instructions durable read performance caches and coalescing", ()
     vi.stubEnv("PAPERCLIP_DURABLE_AGENT_FILES", "true");
     objects.bytes.clear();
     objects.downloads.length = 0;
+    objects.failGetObject = false;
 
     companyId = randomUUID();
     agentId = randomUUID();
@@ -242,7 +247,7 @@ describe("agent instructions durable read performance caches and coalescing", ()
     expect(revertedQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
   });
 
-  it("skips byte caching for files larger than 512 KiB and isolates cached buffers from caller mutation", async () => {
+  it("caches files up to 1 MiB, skips byte caching above 1 MiB, and isolates cached buffers from caller mutation", async () => {
     const smallBytes = Buffer.from("immutable durable bytes");
     const smallKey = `${companyId}/agent-files/${agentId}/small-${randomUUID()}`;
     const smallSha = createHash("sha256").update(smallBytes).digest("hex");
@@ -264,7 +269,26 @@ describe("agent instructions durable read performance caches and coalescing", ()
     expect(secondSmall.toString("utf8")).toBe("immutable durable bytes");
     expect(objects.downloads).toHaveLength(1);
 
-    const largeBytes = Buffer.alloc(520 * 1024, "a");
+    const mediumBytes = Buffer.alloc(600 * 1024, "m");
+    const mediumKey = `${companyId}/agent-files/${agentId}/medium-${randomUUID()}`;
+    const mediumSha = createHash("sha256").update(mediumBytes).digest("hex");
+    objects.bytes.set(mediumKey, mediumBytes);
+
+    const mediumEntry = {
+      path: "medium.md",
+      kind: "file" as const,
+      mode: 0o644,
+      size: mediumBytes.length,
+      sha256: mediumSha,
+      objectKey: mediumKey,
+    };
+
+    objects.downloads.length = 0;
+    await readDurableAgentFileBytes({ companyId }, mediumEntry);
+    await readDurableAgentFileBytes({ companyId }, mediumEntry);
+    expect(objects.downloads).toHaveLength(1);
+
+    const largeBytes = Buffer.alloc(1024 * 1024 + 8 * 1024, "a");
     const largeKey = `${companyId}/agent-files/${agentId}/large-${randomUUID()}`;
     const largeSha = createHash("sha256").update(largeBytes).digest("hex");
     objects.bytes.set(largeKey, largeBytes);
@@ -282,5 +306,188 @@ describe("agent instructions durable read performance caches and coalescing", ()
     await readDurableAgentFileBytes({ companyId }, largeEntry);
     await readDurableAgentFileBytes({ companyId }, largeEntry);
     expect(objects.downloads).toHaveLength(2);
+  });
+
+  it("serves warm and cold managed getBundle from durable head with exact persisted binary flags and zero disk reads", async () => {
+    const store = agentFileStore(db);
+    await store.write({ companyId, agentId, path: "notes.bin", bytes: Buffer.from("plain utf8 text\n"), baseHash: null }, board());
+    await store.write({ companyId, agentId, path: "corrupt.md", bytes: Buffer.from([0x23, 0x00, 0x62, 0x69, 0x6e]), baseHash: null }, board());
+
+    const instructions = agentInstructionsService(db);
+    const [agentRow] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    expect(agentRow).toBeDefined();
+
+    const readdirSpy = vi.spyOn(fs, "readdir");
+    const openSpy = vi.spyOn(fs, "open");
+    try {
+      const { result: warmBundle, queries: warmQueries } = await captureQueries(() => instructions.getBundle(agentRow!));
+      expect(warmBundle.files.map((f) => f.path)).toEqual([entryFile, "corrupt.md", "docs/TOOLS.md", "notes.bin"]);
+      expect(warmBundle.files.find((f) => f.path === "notes.bin")).toMatchObject({ binary: false, editable: true });
+      expect(warmBundle.files.find((f) => f.path === "corrupt.md")).toMatchObject({ binary: true, editable: false });
+      expect(warmQueries.filter((q) => /agent_file_roots/i.test(q))).toHaveLength(1);
+      expect(readdirSpy).not.toHaveBeenCalled();
+      expect(openSpy).not.toHaveBeenCalled();
+
+      await loseLocalProjection();
+      objects.downloads.length = 0;
+      const { result: coldBundle } = await captureQueries(() => instructions.getBundle(agentRow!));
+      expect(coldBundle).toEqual(warmBundle);
+      expect(objects.downloads).toEqual([]);
+      expect(readdirSpy).not.toHaveBeenCalled();
+      expect(openSpy).not.toHaveBeenCalled();
+
+      const textBinDetail = await instructions.readFile(agentRow!, "notes.bin");
+      const corruptMdDetail = await instructions.readFile(agentRow!, "corrupt.md");
+      expect(textBinDetail).toMatchObject({ binary: false, editable: true, content: "plain utf8 text\n" });
+      expect(corruptMdDetail).toMatchObject({ binary: true, editable: false, content: "" });
+
+      const [beforeLegacy] = await db.select().from(agentFileRoots)
+        .where(and(eq(agentFileRoots.companyId, companyId), eq(agentFileRoots.agentId, agentId)));
+      const strippedEntries = beforeLegacy!.entries.map((entry) => {
+        if (entry.kind !== "file") return entry;
+        const { binary: _binary, ...legacy } = entry;
+        return legacy;
+      });
+      await db.update(agentFileRoots)
+        .set({ entries: strippedEntries })
+        .where(and(eq(agentFileRoots.companyId, companyId), eq(agentFileRoots.agentId, agentId)));
+
+      const { result: healedBundle, queries: healQueries } = await captureQueries(() => instructions.getBundle(agentRow!));
+      expect(healedBundle).toEqual(warmBundle);
+      expect(healQueries.some((q) => /update\s+"agent_file_roots"/i.test(q))).toBe(true);
+      const [afterHeal] = await db.select().from(agentFileRoots)
+        .where(and(eq(agentFileRoots.companyId, companyId), eq(agentFileRoots.agentId, agentId)));
+      expect(afterHeal!.generation).toBe(beforeLegacy!.generation);
+      expect(afterHeal!.entries.every((e) => e.kind !== "file" || typeof e.binary === "boolean")).toBe(true);
+
+      objects.downloads.length = 0;
+      const { result: repeatHealedBundle, queries: repeatHealQueries } = await captureQueries(() => instructions.getBundle(agentRow!));
+      expect(repeatHealedBundle).toEqual(warmBundle);
+      expect(objects.downloads).toEqual([]);
+      expect(repeatHealQueries.some((q) => /update\s+"agent_file_roots"/i.test(q))).toBe(false);
+
+      await store.write({ companyId, agentId, path: "outage-text.bin", bytes: Buffer.from("outage safe text\n"), baseHash: null }, board());
+      await store.write({ companyId, agentId, path: "outage-bin.md", bytes: Buffer.from([0x21, 0x00, 0x78]), baseHash: null }, board());
+      const [outageHead] = await db.select().from(agentFileRoots)
+        .where(and(eq(agentFileRoots.companyId, companyId), eq(agentFileRoots.agentId, agentId)));
+      const outageStripped = outageHead!.entries.map((entry) => {
+        if (entry.kind !== "file") return entry;
+        const { binary: _binary, ...legacy } = entry;
+        return legacy;
+      });
+      await db.update(agentFileRoots)
+        .set({ entries: outageStripped })
+        .where(and(eq(agentFileRoots.companyId, companyId), eq(agentFileRoots.agentId, agentId)));
+
+      objects.failGetObject = true;
+      try {
+        const warmDuringOutage = await instructions.getBundle(agentRow!);
+        expect(warmDuringOutage.files.find((f) => f.path === "outage-text.bin")).toMatchObject({ binary: false, editable: true });
+        expect(warmDuringOutage.files.find((f) => f.path === "outage-bin.md")).toMatchObject({ binary: true, editable: false });
+        const [healedFromLocal] = await db.select().from(agentFileRoots)
+          .where(and(eq(agentFileRoots.companyId, companyId), eq(agentFileRoots.agentId, agentId)));
+        expect(healedFromLocal!.generation).toBe(outageHead!.generation);
+        expect(healedFromLocal!.entries.every((e) => e.kind !== "file" || typeof e.binary === "boolean")).toBe(true);
+
+        await db.update(agentFileRoots)
+          .set({ entries: outageStripped })
+          .where(and(eq(agentFileRoots.companyId, companyId), eq(agentFileRoots.agentId, agentId)));
+        await loseLocalProjection();
+        const coldDuringOutage = await instructions.getBundle(agentRow!);
+        expect(coldDuringOutage.files.map((f) => f.path)).toEqual(warmDuringOutage.files.map((f) => f.path));
+        const [unhealedAfterColdOutage] = await db.select().from(agentFileRoots)
+          .where(and(eq(agentFileRoots.companyId, companyId), eq(agentFileRoots.agentId, agentId)));
+        expect(unhealedAfterColdOutage!.entries.find((e) => e.kind === "file" && e.path === "outage-text.bin")).not.toHaveProperty("binary");
+      } finally {
+        objects.failGetObject = false;
+      }
+    } finally {
+      readdirSpy.mockRestore();
+      openSpy.mockRestore();
+    }
+  });
+
+  it("caches findSaveRecord and getFileDates per snapshot generation and prevents overlapping G1/G3 date poisoning", async () => {
+    const revisions = agentInstructionRevisionService(db);
+    const instructions = agentInstructionsService(db);
+    const [agentRow] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    expect(agentRow).toBeDefined();
+    const target = { companyId, agentId };
+
+    const initial = await revisions.readCurrentAuthorized(target, board());
+    expect(initial).not.toBeNull();
+
+    const committedV1 = await revisions.commit(
+      { ...target, entryFile, content: "# Identity v1\n", baseRevisionId: initial!.revision.id, source: "board" },
+      board(),
+    );
+    expect(committedV1.changed).toBe(true);
+
+    const { result: g1Snapshot, queries: firstReadQueries } = await captureQueries(() =>
+      revisions.readCurrentAuthorized(target, board()),
+    );
+    expect(g1Snapshot?.content).toBe("# Identity v1\n");
+    expect(g1Snapshot?.revision.actorUserId).toBe(userId);
+    const g1Generation = getSnapshotDurableGeneration(g1Snapshot!);
+    expect(g1Generation).toBeTruthy();
+    expect(firstReadQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
+
+    const { result: warmRepeat, queries: warmRepeatQueries } = await captureQueries(() =>
+      revisions.readCurrentAuthorized(target, board()),
+    );
+    expect(warmRepeat).toEqual(g1Snapshot);
+    expect(warmRepeatQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(0);
+
+    const { result: g1Dates, queries: firstDatesQueries } = await captureQueries(() =>
+      instructions.getFileDates(agentRow!, entryFile, g1Snapshot!.revision.contentHash, g1Generation),
+    );
+    expect(g1Dates.updatedAt ?? g1Dates.createdAt).toBeTruthy();
+    expect(firstDatesQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
+
+    const { result: cachedDates, queries: cachedDatesQueries } = await captureQueries(() =>
+      instructions.getFileDates(agentRow!, entryFile, g1Snapshot!.revision.contentHash, g1Generation),
+    );
+    expect(cachedDates).toEqual(g1Dates);
+    expect(cachedDatesQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(0);
+
+    await loseLocalProjection();
+    const { result: coldRepeat, queries: coldRepeatQueries } = await captureQueries(() =>
+      revisions.readCurrentAuthorized(target, board()),
+    );
+    expect(coldRepeat).toEqual(g1Snapshot);
+    expect(getSnapshotDurableGeneration(coldRepeat!)).toBe(g1Generation);
+    expect(coldRepeatQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(0);
+
+    const committedV2 = await revisions.commit(
+      { ...target, entryFile, content: "# Identity v2\n", baseRevisionId: committedV1.revision.id, source: "board" },
+      board(),
+    );
+    const revertedToV1 = await revisions.commit(
+      { ...target, entryFile, content: "# Identity v1\n", baseRevisionId: committedV2.revision.id, source: "board" },
+      board(),
+    );
+    expect(revertedToV1.changed).toBe(true);
+
+    const { result: g3Snapshot, queries: afterRevertQueries } = await captureQueries(() =>
+      revisions.readCurrentAuthorized(target, board()),
+    );
+    const g3Generation = getSnapshotDurableGeneration(g3Snapshot!);
+    expect(g3Generation).toBeTruthy();
+    expect(g3Generation).not.toBe(g1Generation);
+    expect(g3Snapshot?.content).toBe("# Identity v1\n");
+    expect(g3Snapshot?.revision.createdAt).toBe(revertedToV1.revision.createdAt);
+    expect(afterRevertQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
+
+    const { result: delayedG1Dates, queries: delayedG1Queries } = await captureQueries(() =>
+      instructions.getFileDates(agentRow!, entryFile, g1Snapshot!.revision.contentHash, g1Generation),
+    );
+    expect(delayedG1Dates).toEqual(g1Dates);
+    expect(delayedG1Queries.filter((q) => /activity_log/i.test(q))).toHaveLength(0);
+
+    const { result: g3Dates, queries: revertedDatesQueries } = await captureQueries(() =>
+      instructions.getFileDates(agentRow!, entryFile, g3Snapshot!.revision.contentHash, g3Generation),
+    );
+    expect(g3Dates.updatedAt).toBe(revertedToV1.revision.createdAt);
+    expect(revertedDatesQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
   });
 });

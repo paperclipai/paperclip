@@ -919,4 +919,43 @@ describe("agent avatar multi-size downscale, dedup, and sleep-safe pool lifecycl
     expect(r2.length).toBeGreaterThan(0);
     expect(r3.length).toBeGreaterThan(0);
   }, 20_000);
+
+  it("prewarms default portrait sizes alongside front sizes and serves portrait requests without cold renders", async () => {
+    const pngByPx = new Map<number, Buffer>();
+    const render = vi.fn(async (req: AgentAvatarRequest) => {
+      const px = req.size * req.scale;
+      let buf = pngByPx.get(px);
+      if (!buf) {
+        buf = await makeSyntheticPng(px);
+        pngByPx.set(px, buf);
+      }
+      return buf;
+    });
+    const service = createAgentAvatarService(null, render);
+    cleanups.push(() => service.close());
+
+    const warmed = await service.prewarmCommonRest();
+    const expectedCount = (AGENT_PALETTE_IDS.length + 1) * (5 + 2);
+    expect(warmed).toBe(expectedCount);
+    expect(render).toHaveBeenCalledTimes(expectedCount);
+    expect(render).toHaveBeenCalledWith(expect.objectContaining({ view: "portrait", size: 128, scale: 2, pose: "rest" }));
+    expect(render).toHaveBeenCalledWith(expect.objectContaining({ view: "portrait", size: 48, scale: 2, pose: "rest" }));
+
+    for (const [size, scale, expectedPx] of [
+      [128, 2, 256],
+      [128, 1, 128],
+      [96, 2, 192],
+      [64, 1, 64],
+      [48, 2, 96],
+      [48, 1, 48],
+      [40, 2, 80],
+    ] as const) {
+      const res = await service.get(
+        makeRequest({ appearance: appearanceForPalette("coral-current"), size, scale, pose: "rest", view: "portrait" }),
+        "org-chart",
+      );
+      expect(await sharp(res.bytes).metadata()).toMatchObject({ width: expectedPx, height: expectedPx, format: "png" });
+    }
+    expect(render).toHaveBeenCalledTimes(expectedCount);
+  });
 });

@@ -15,6 +15,8 @@ import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { EmptyState } from "@/components/EmptyState";
 import { PageSkeleton } from "@/components/PageSkeleton";
+import { isQueryViewSettled, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -331,15 +333,7 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
   const timelineRequestKey = `${selectedCompanyId ?? ""}\0${dateRange.fromDate}\0${dateRange.toDate}\0${scopedProjectId ?? ""}`;
   const getRequestSignal = useScopedRequestSignal(timelineRequestKey);
 
-  const {
-    data: timelinePages,
-    isLoading,
-    error,
-    hasNextPage,
-    isFetchingNextPage,
-    isFetchNextPageError,
-    fetchNextPage,
-  } = useInfiniteQuery({
+  const timelineQuery = useInfiniteQuery({
     queryKey: [
       ...queryKeys.workTimeline(selectedCompanyId ?? ""),
       dateRange.fromDate,
@@ -371,8 +365,25 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
       };
     },
     enabled: !!selectedCompanyId && !!params && (!rawProjectId || streamlinedUiLoaded !== false),
-    staleTime: 30_000,
+    staleTime: 60_000,
     refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+  const {
+    data: timelinePages,
+    isLoading,
+    error,
+    hasNextPage,
+    isFetchingNextPage,
+    isFetchNextPageError,
+    fetchNextPage,
+  } = timelineQuery;
+  const timelineView = useQueryView(timelineQuery);
+  const timelineReady = Boolean(dateRangeError) || (
+    (!rawProjectId || streamlinedUiLoaded !== false) && isQueryViewSettled(timelineView.kind)
+  );
+  usePageContentReady(timelineReady, null, {
+    enabled: Boolean(selectedCompanyId),
   });
 
   const data = useMemo(

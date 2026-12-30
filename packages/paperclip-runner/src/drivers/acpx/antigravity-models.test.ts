@@ -170,11 +170,11 @@ describe("Antigravity qualified release boundaries", () => {
     expect(() => assertAcpxProfileReleased("antigravity")).not.toThrow();
   });
 
-  it("advertises qualified runtime capabilities while keeping recovery and usage unverified", () => {
+  it("advertises qualified runtime capabilities including session resume and tool refresh while keeping usage unverified", () => {
     expect(acpxDriverDescriptor("antigravity")).toMatchObject({ displayName: "Google Antigravity via ACPX",
       runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } });
     expect(acpxCapabilities("antigravity")).toMatchObject({
-      resume: false, toolRefreshOnResume: false, typedEvents: true, interruption: true,
+      resume: true, toolRefreshOnResume: true, typedEvents: true, interruption: true,
       structuredResult: true, read: true, reconciliation: true, usage: false,
       dynamicTools: true, runtimeRequestResolution: true, runtimeRequestHandoff: true,
     });

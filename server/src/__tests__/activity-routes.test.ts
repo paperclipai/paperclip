@@ -473,6 +473,26 @@ describe("activity routes", () => {
     expect(mockActivityService.create).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { action: "plugin.enabled", entityType: "plugin" },
+    { action: "plugin.disabled", entityType: "plugin" },
+    { action: "PLUGIN.ENABLED", entityType: "issue" },
+    { action: "custom.event", entityType: "PLUGIN" },
+  ])("rejects direct board submission of reserved plugin activity ($action / $entityType)", async ({ action, entityType }) => {
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .post("/api/companies/company-1/activity")
+      .send({
+        actorId: "user-1",
+        action,
+        entityType,
+        entityId: "plugin-1",
+      }));
+
+    expect(res.status).toBe(403);
+    expect(mockActivityService.create).not.toHaveBeenCalled();
+  });
+
   it.each([null, { id: "issue-uuid-1", companyId: "company-2" }])(
     "does not start run reads or retries for a missing or cross-company task", async (issue) => {
       mockIssueService.getByIdentifier.mockResolvedValue(issue);

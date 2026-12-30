@@ -82,6 +82,7 @@ import { issues } from "./issues.js";
 import { plugins } from "./plugins.js";
 import { projects } from "./projects.js";
 import { projectWorkspaces } from "./project_workspaces.js";
+import { teams } from "./teams.js";
 
 export const toolApplications = pgTable(
   "tool_applications",
@@ -189,11 +190,14 @@ export const connectionGrants = pgTable(
     kind: text("kind").$type<ConnectionGrantKind>().notNull(),
     subjectUserId: text("subject_user_id"),
     subjectAgentId: uuid("subject_agent_id").references(() => agents.id, { onDelete: "cascade" }),
+    subjectTeamId: uuid("subject_team_id").references(() => teams.id, { onDelete: "cascade" }),
     providerTenant: jsonb("provider_tenant").$type<{
       name?: string;
       externalId?: string;
       oauth?: {
         strategy?: string;
+        /** Pinned OAuth broker identifier (`"legacy"` or `"plugin:<pluginKey>"`) that minted this grant. */
+        brokerId?: string;
         accessTokenExpiresAt?: string | null;
         scopes?: string[];
         /**
@@ -259,10 +263,10 @@ export const connectionGrants = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    check("connection_grants_kind_check", sql`${table.kind} in ('organization', 'user', 'agent')`),
+    check("connection_grants_kind_check", sql`${table.kind} in ('organization', 'user', 'agent', 'team')`),
     check("connection_grants_status_check", sql`${table.status} in ('active', 'revoked', 'expired', 'needs_reauthorization')`),
     check("connection_grants_credential_source_one_of_check", sql`${table.externalCredential} is null or jsonb_array_length(${table.credentialSecretRefs}) = 0`),
-    check("connection_grants_subject_check", sql`(${table.kind} = 'user' and ${table.subjectUserId} is not null and ${table.subjectAgentId} is null) or (${table.kind} = 'agent' and ${table.subjectAgentId} is not null and ${table.subjectUserId} is null) or (${table.kind} = 'organization' and ${table.subjectUserId} is null and ${table.subjectAgentId} is null)`),
+    check("connection_grants_subject_check", sql`(${table.kind} = 'user' and ${table.subjectUserId} is not null and ${table.subjectAgentId} is null and ${table.subjectTeamId} is null) or (${table.kind} = 'agent' and ${table.subjectAgentId} is not null and ${table.subjectUserId} is null and ${table.subjectTeamId} is null) or (${table.kind} = 'team' and ${table.subjectTeamId} is not null and ${table.subjectUserId} is null and ${table.subjectAgentId} is null) or (${table.kind} = 'organization' and ${table.subjectUserId} is null and ${table.subjectAgentId} is null and ${table.subjectTeamId} is null)`),
     check("connection_grants_default_check", sql`${table.isDefault} = false or ${table.kind} = 'organization'`),
     foreignKey({
       columns: [table.companyId, table.connectionId],
@@ -272,6 +276,7 @@ export const connectionGrants = pgTable(
     index("connection_grants_company_connection_idx").on(table.companyId, table.connectionId),
     index("connection_grants_subject_user_idx").on(table.companyId, table.subjectUserId),
     index("connection_grants_subject_agent_idx").on(table.companyId, table.subjectAgentId),
+    index("connection_grants_subject_team_idx").on(table.companyId, table.subjectTeamId).concurrently(),
     unique("connection_grants_company_id_uq").on(table.companyId, table.id),
     uniqueIndex("connection_grants_user_uq").on(table.connectionId, table.subjectUserId),
     uniqueIndex("connection_grants_agent_uq").on(table.connectionId, table.subjectAgentId),
@@ -290,7 +295,7 @@ export const connectionGrantMembers = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    check("connection_grant_members_subject_type_check", sql`${table.subjectType} in ('user')`),
+    check("connection_grant_members_subject_type_check", sql`${table.subjectType} in ('user', 'agent', 'team')`),
     foreignKey({
       columns: [table.companyId, table.grantId],
       foreignColumns: [connectionGrants.companyId, connectionGrants.id],
@@ -335,7 +340,7 @@ export const toolConnectionInstalls = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    check("tool_connection_installs_target_type_check", sql`${table.targetType} in ('company', 'agent')`),
+    check("tool_connection_installs_target_type_check", sql`${table.targetType} in ('company', 'agent', 'team')`),
     index("tool_connection_installs_company_target_idx").on(table.companyId, table.targetType, table.targetId),
     index("tool_connection_installs_connection_idx").on(table.companyId, table.connectionId),
     uniqueIndex("tool_connection_installs_target_uq").on(

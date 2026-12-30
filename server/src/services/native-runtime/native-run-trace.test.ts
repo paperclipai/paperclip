@@ -277,7 +277,7 @@ describe("native runner performance trace", () => {
         durationMs: 50,
         startOffsetMs: attemptStartedAtMs - 900,
       });
-      expect(recordedSpans[0]?.attributes["paperclip.task.run.wall_ms"]).toBe(
+      expect(recordedSpans.find(span => span.name === "Session history start")?.attributes["paperclip.task.run.wall_ms"]).toBe(
         attemptStartedAtMs + 100 - 900,
       );
     },
@@ -466,11 +466,11 @@ describe("native runner performance trace", () => {
 
     const parentOf = (name: string) =>
       spans.find((span) => span.name === name)?.parentName;
-    expect(parentOf("task.provider_session")).toBeNull();
-    expect(parentOf("task.prepare")).toBe("task.provider_session");
+    expect(parentOf("Session history start")).toBeNull();
+    expect(parentOf("task.prepare")).toBeNull();
     expect(parentOf("environment.startup")).toBe("task.prepare");
     expect(parentOf("environment.acquire")).toBe("environment.startup");
-    expect(parentOf("native.session.execute")).toBe("task.provider_session");
+    expect(parentOf("native.session.execute")).toBeNull();
     expect(parentOf("runner.session.startup")).toBe("native.session.execute");
     expect(parentOf("runner.artifact.prepare")).toBe("runner.session.startup");
     expect(parentOf("runner.artifact.discover")).toBe(
@@ -486,7 +486,7 @@ describe("native runner performance trace", () => {
     expect(parentOf("provider.dynamic")).toBe("agent.turn");
     expect(parentOf("runner.turn.submitted_to_started")).toBe("agent.turn");
 
-    expect(spans.filter((span) => span.name === "task.provider_session")).toHaveLength(1);
+    expect(spans.filter((span) => span.name === "Session history start")).toHaveLength(1);
     expect(spans.some((span) => span.name === "task.provider_session.measured")).toBe(false);
     expect(
       events.some((event) => event.payload?.span === "task.provider_session.measured"),

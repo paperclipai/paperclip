@@ -5,7 +5,6 @@ import { api, detachInflightGet } from "@/api/client";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { resolveCanonicalIssueId } from "@/lib/issue-chat-bootstrap";
 import { Button } from "@/components/ui/button";
-import { CoordinatorCreatedTaskLink, CoordinatorTaskMotion } from "./CoordinatorTaskCommitment";
 
 export const COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS = 30_000;
 const inflightViewerByPath = new Map<string, { userId: string; count: number }>();
@@ -42,9 +41,10 @@ export function useCoordinatorChatTaskHandoffs(issueId: string | null, conversat
   const queryClient = useQueryClient();
   const canonicalIssueId = resolveCanonicalIssueId(queryClient, issueId);
   const { enabled, userId } = useCoordinatorWorkspaceEnabled();
+  const active = enabled && !!canonicalIssueId && !!userId && conversationMode;
   const query = useInfiniteQuery({
     queryKey: ["issues", "chat-handoffs", canonicalIssueId, userId],
-    enabled: enabled && !!canonicalIssueId && !!userId && conversationMode,
+    enabled: active,
     staleTime: COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS,
     refetchOnWindowFocus: false,
     initialPageParam: null as string | null,
@@ -61,12 +61,12 @@ export function useCoordinatorChatTaskHandoffs(issueId: string | null, conversat
     if (!enabled || !conversationMode || accessUnavailable) return [];
     return [...new Map((query.data?.pages ?? []).flatMap(page => page.items).map(item => [item.id, item])).values()];
   }, [enabled, conversationMode, query.data, accessUnavailable]);
-  return { ...query, handoffs, enabled: enabled && conversationMode };
+  return { ...query, handoffs, enabled: active };
 }
 
 export function standaloneChatHandoffs(handoffs: ConversationTaskHandoff[], interactions: IssueThreadInteraction[]) {
   const renderedSuggestions = new Set(interactions.filter(item => item.kind === "suggest_tasks" && item.status === "accepted").map(item => item.id));
-  return handoffs.filter(item => !item.suggestionInteractionId || !renderedSuggestions.has(item.suggestionInteractionId));
+  return handoffs.filter(item => item.origin !== "followed").filter(item => !item.suggestionInteractionId || !renderedSuggestions.has(item.suggestionInteractionId));
 }
 
 /** First load and loading older pages are historical, not new task events. */
@@ -84,12 +84,6 @@ export function useLiveChatHandoffIds(scope: string, handoffs: ConversationTaskH
     state.initialized = true;
     return new Set(state.live);
   }, [scope, handoffs, fetched]);
-}
-
-export function CoordinatorChatTaskHandoff({ handoff, animateEntry = false }: { handoff: ConversationTaskHandoff; animateEntry?: boolean }) {
-  return <CoordinatorTaskMotion eventId={handoff.id} phase="created" createdAt={handoff.createdAt} animateCreatedEntry={animateEntry}>
-    <CoordinatorCreatedTaskLink task={handoff} createdAt={handoff.createdAt} />
-  </CoordinatorTaskMotion>;
 }
 
 export function CoordinatorChatHandoffStatus({ query, scroll = false }: { scroll?: boolean; query: ReturnType<typeof useCoordinatorChatTaskHandoffs> }) {

@@ -76,7 +76,13 @@ type MessageLifecycleOptions = {
   lockCurrentPrincipalAuthorization: (tx: DbOrTransaction, endpoint: EndpointRow, principalId: string) => Promise<{ allowed: boolean; linkedDenied: boolean; userId?: string | null }>;
   nonDirectDestinationAllowed: (endpoint: EndpointRow, resource: typeof chatEndpointResources.$inferSelect | null | undefined) => boolean;
   redactError: (error: unknown) => string;
-  runtimeCallbackEndpoint: (tx: DbTransaction, endpointId: string, context: LifecycleRuntimeFence, statuses: EndpointRow["status"][]) => Promise<EndpointRow | null>;
+  runtimeCallbackEndpoint: (
+    tx: DbTransaction,
+    endpointId: string,
+    context: LifecycleRuntimeFence,
+    statuses: EndpointRow["status"][],
+    lockOptions?: { lockMode?: "share" | "no key update"; lockedEndpoint?: EndpointRow },
+  ) => Promise<EndpointRow | null>;
   sameTeamsThreadIdentity: (left: string, right: string) => boolean;
   durableExternalThreadIdentity: (threadId: string) => string;
   recordCurrentMicrosoftTeamsRoute: (endpoint: EndpointRow, context: InboundRuntimeContext | undefined, threadId: string, raw: unknown, recordAcceptedActivity?: boolean) => Promise<void>;
@@ -180,10 +186,13 @@ export function createChatMessageLifecycle(db: Db, options: MessageLifecycleOpti
       if (!endpoint) throw notFound("Chat endpoint not found");
       if (
         runtimeContext &&
-        !(await runtimeCallbackEndpoint(tx, endpoint.id, runtimeContext, [
-          "verifying",
-          "active",
-        ]))
+        !(await runtimeCallbackEndpoint(
+          tx,
+          endpoint.id,
+          runtimeContext,
+          ["verifying", "active"],
+          { lockedEndpoint: endpoint },
+        ))
       )
         return null;
       // A provider has already authenticated this callback. During setup the
@@ -405,6 +414,7 @@ export function createChatMessageLifecycle(db: Db, options: MessageLifecycleOpti
               endpoint.id,
               admittedRuntimeContext,
               ["verifying", "active"],
+              { lockMode: "share" },
             )
           : null;
         if (!admittedRuntimeContext || !currentEndpoint) {

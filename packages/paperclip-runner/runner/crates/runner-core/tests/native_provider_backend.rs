@@ -275,6 +275,7 @@ fn candidate_cannot_change_provider_kind_or_adopt_prior_activation() {
         "opencode",
         "openai_dot",
         "grok_bot",
+        "claude_duet",
         "muse",
         "claude_managed",
         "aws_agentcore",
@@ -591,7 +592,7 @@ fn pending_acpx_runtime_request(
         provider["agentServerPackage"] = json!("@agentclientprotocol/claude-agent-acp");
         provider["agentServerVersion"] = json!("0.73.0");
         provider["agentRuntimePackage"] = json!("@anthropic-ai/claude-agent-sdk");
-        provider["agentRuntimeVersion"] = json!("0.3.328");
+        provider["agentRuntimeVersion"] = json!("0.3.354");
         provider["commandDigest"] = json!(digest);
         provider["sidecarArgs"][3] = json!(digest);
     } else {

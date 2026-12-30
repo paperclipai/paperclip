@@ -42,8 +42,8 @@ vi.mock("@/context/BreadcrumbContext", () => ({
   useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => ({ managed: false }),
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => ({ status: "ok" }),
 }));
 
 vi.mock("@/hooks/useHiddenSettings", () => ({
@@ -770,7 +770,7 @@ describe("Costs, AuditHub, and AgentBudgetsPanel network efficiency", () => {
     await act(async () => {
       await queryClient.invalidateQueries({
         queryKey: ["costs", "company-1"],
-        predicate: (query) => query.queryKey.includes("overview"),
+        predicate: (query) => query.queryKey.includes("overview") || query.queryKey.includes("by-agent"),
       });
     });
     await vi.waitFor(() => {

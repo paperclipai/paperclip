@@ -4,7 +4,8 @@ import { DECISION_MODELS, type DecisionConnectionChoice, type DecisionModelSetti
 import { Link } from "@/lib/router";
 import { decisionModelsApi } from "@/api/decision-models";
 import { describeError } from "@/api/errors";
-import { QueryErrorState, QueryPlaceholder, useQueryView } from "@/components/QueryView";
+import { QueryErrorState, QueryPlaceholder, isQueryViewSettled, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { ToggleField } from "@/components/agent-config-primitives";
@@ -98,6 +99,7 @@ export function DecisionModelSettingsSection({ companyId }: { companyId: string 
     refetchOnWindowFocus: false,
   });
   const view = useQueryView(query);
+  usePageContentReady(isQueryViewSettled(view.kind), null, { enabled: Boolean(companyId) });
   const [adding, setAdding] = useState(false);
   const [provider, setProvider] = useState<DecisionProvider | null>(null);
   const [newlyConnectedId, setNewlyConnectedId] = useState<string | null>(null);

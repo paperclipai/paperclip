@@ -211,7 +211,7 @@ describe("Grok subagent lineage", () => {
       },
     });
 
-    map({
+    const waitStart = map({
       type: "tool_call",
       tag: "tool_call",
       toolCallId: "call-wait",
@@ -220,6 +220,7 @@ describe("Grok subagent lineage", () => {
       rawInput: { task_ids: ["sub-alpha", "sub-beta"], timeout_ms: 120000 },
       _meta: { "x.ai/tool": { name: "get_command_or_subagent_output" } },
     });
+    expect(waitStart).toEqual([]);
 
     const settled = map({
       type: "tool_call",
@@ -248,9 +249,8 @@ describe("Grok subagent lineage", () => {
       },
     });
 
-    expect(settled).toHaveLength(3);
-    expect(settled[0]).toMatchObject({ eventType: "tool.execution.completed", itemId: "call-wait" });
-    expect(settled[1]).toMatchObject({
+    expect(settled).toHaveLength(2);
+    expect(settled[0]).toMatchObject({
       eventType: "delegation.completed",
       itemId: "call-bg-1",
       payload: {
@@ -260,7 +260,7 @@ describe("Grok subagent lineage", () => {
         children: [{ childId: "call-bg-1", status: "completed", result: "ALPHA_SECRET_42" }],
       },
     });
-    expect(settled[2]).toMatchObject({
+    expect(settled[1]).toMatchObject({
       eventType: "delegation.completed",
       itemId: "call-bg-2",
       payload: {
@@ -272,7 +272,7 @@ describe("Grok subagent lineage", () => {
     });
     for (const event of settled) expect(valid(event).ok).toBe(true);
 
-    // Waiting a second time on already-settled subagents does not duplicate delegation.completed.
+    // Waiting a second time on already-settled subagents suppresses both duplicate delegation.completed and redundant tool row.
     const duplicate = map({
       type: "tool_call",
       tag: "tool_call_update",
@@ -286,8 +286,7 @@ describe("Grok subagent lineage", () => {
         },
       },
     });
-    expect(duplicate).toHaveLength(1);
-    expect(duplicate[0]).toMatchObject({ eventType: "tool.execution.completed" });
+    expect(duplicate).toEqual([]);
   });
 
   it("truncates oversized subagent results at the schema bound", () => {
@@ -416,10 +415,9 @@ describe("Grok subagent lineage", () => {
         Result: { task_id: "sub-slow", status: "running", output: "still reading files..." },
       },
     });
-    expect(partial).toHaveLength(1);
-    expect(partial[0]).toMatchObject({ eventType: "tool.execution.completed", itemId: "call-wait-timeout" });
+    expect(partial).toEqual([]);
 
-    // Subsequent wait returns the terminal result and settles the delegation.
+    // Subsequent wait returns the terminal result and settles the delegation without leaking a top-level wait row.
     map({
       type: "tool_call",
       tag: "tool_call",
@@ -439,8 +437,8 @@ describe("Grok subagent lineage", () => {
         Result: { task_id: "sub-slow", status: "completed", output: "Final answer." },
       },
     });
-    expect(final).toHaveLength(2);
-    expect(final[1]).toMatchObject({
+    expect(final).toHaveLength(1);
+    expect(final[0]).toMatchObject({
       eventType: "delegation.completed",
       itemId: "call-bg-partial",
       payload: {
@@ -448,7 +446,7 @@ describe("Grok subagent lineage", () => {
         children: [{ childId: "call-bg-partial", status: "completed", result: "Final answer." }],
       },
     });
-    expect(valid(final[1]!).ok).toBe(true);
+    expect(valid(final[0]!).ok).toBe(true);
   });
 
   it("settles a background subagent across separate turns when the tracker is session-scoped", () => {
@@ -503,8 +501,8 @@ describe("Grok subagent lineage", () => {
         Result: { task_id: "sub-cross-turn", status: "completed", output: "Done on turn 2." },
       },
     });
-    expect(settled).toHaveLength(2);
-    expect(settled[1]).toMatchObject({
+    expect(settled).toHaveLength(1);
+    expect(settled[0]).toMatchObject({
       eventType: "delegation.completed",
       itemId: "call-bg-cross-turn",
       payload: {
@@ -512,7 +510,7 @@ describe("Grok subagent lineage", () => {
         children: [{ childId: "call-bg-cross-turn", status: "completed", result: "Done on turn 2." }],
       },
     });
-    expect(valid(settled[1]!).ok).toBe(true);
+    expect(valid(settled[0]!).ok).toBe(true);
   });
 
   it("strips trailers linearly without backtracking on huge whitespace or unclosed tags", () => {
@@ -541,8 +539,9 @@ describe("Grok subagent lineage", () => {
     expect(valid(done[0]!).ok).toBe(true);
   });
 
-  it("leaves top-level non-subagent tools unchanged", () => {
-    const events = pipeline()({
+  it("leaves top-level non-subagent tools and shell get_command_or_subagent_output waits unchanged", () => {
+    const map = pipeline();
+    const events = map({
       type: "tool_call",
       tag: "tool_call",
       toolCallId: "call-read",
@@ -554,5 +553,306 @@ describe("Grok subagent lineage", () => {
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ eventType: "tool.execution.started" });
     expect(events[0]!.payload).not.toHaveProperty("parentItemId");
+
+    // Waiting on a background shell command (not a tracked subagent) keeps its tool.execution rows.
+    const cmdWaitStart = map({
+      type: "tool_call",
+      tag: "tool_call",
+      toolCallId: "call-cmd-wait",
+      title: "get_command_or_subagent_output",
+      status: "pending",
+      rawInput: { task_id: "cmd-shell-1", timeout_ms: 5000 },
+      _meta: { "x.ai/tool": { name: "get_command_or_subagent_output" } },
+    });
+    expect(cmdWaitStart).toHaveLength(1);
+    expect(cmdWaitStart[0]).toMatchObject({ eventType: "tool.execution.started", itemId: "call-cmd-wait" });
+
+    const cmdWaitDone = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-cmd-wait",
+      status: "completed",
+      rawOutput: {
+        type: "TaskOutput",
+        Result: { task_id: "cmd-shell-1", status: "completed", output: "server ready" },
+      },
+    });
+    expect(cmdWaitDone).toHaveLength(1);
+    expect(cmdWaitDone[0]).toMatchObject({ eventType: "tool.execution.completed", itemId: "call-cmd-wait" });
+  });
+
+  it("populates model from subagent_spawned, live activitySummary from subagent_progress, settles on subagent_finished, and deduplicates identical updates", () => {
+    const map = pipeline();
+
+    const started = map({
+      type: "tool_call",
+      tag: "tool_call",
+      toolCallId: "call-live-1",
+      title: "spawn_subagent",
+      status: "pending",
+      rawInput: {
+        subagent_type: "explore",
+        description: "Count source files",
+        prompt: "Count files in src/.",
+        background: true,
+      },
+      _meta: { "x.ai/tool": { name: "spawn_subagent" }, subagentBackground: true },
+    });
+    expect(started).toHaveLength(1);
+    expect(started[0]).toMatchObject({
+      eventType: "delegation.started",
+      payload: { children: [{ model: null, activitySummary: null, status: "running" }] },
+    });
+
+    // Rewritten _x.ai/session_notification subagent_spawned populates model.
+    const spawned = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-live-1",
+      _meta: {
+        paperclipGrokSubagent: {
+          parentToolCallId: "call-live-1",
+          childSessionId: "child-live-1",
+          event: "spawned",
+          model: "grok-4.7",
+          subagentType: "explore",
+          description: "Count source files",
+        },
+      },
+    });
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]).toMatchObject({
+      eventType: "delegation.updated",
+      itemId: "call-live-1",
+      payload: {
+        status: "running",
+        children: [{ childId: "call-live-1", model: "grok-4.7", status: "running" }],
+      },
+    });
+    expect(valid(spawned[0]!).ok).toBe(true);
+
+    // Identical no-op launch update is deduplicated.
+    const dupLaunch = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-live-1",
+      status: "completed",
+      rawOutput: {
+        type: "Text",
+        text: "Subagent started in background.\nsubagent_id: child-live-1\ntype: explore",
+      },
+    });
+    expect(dupLaunch).toEqual([]);
+
+    // subagent_progress populates concise activitySummary.
+    const progress1 = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-live-1",
+      _meta: {
+        paperclipGrokSubagent: {
+          parentToolCallId: "call-live-1",
+          childSessionId: "child-live-1",
+          event: "progress",
+          progress: {
+            durationMs: 4200,
+            turnCount: 2,
+            toolCallCount: 3,
+            tokensUsed: 1850,
+            contextUsagePct: 12.5,
+            toolsUsed: ["list_dir", "read_file", "grep_search"],
+          },
+        },
+      },
+    });
+    expect(progress1).toHaveLength(1);
+    expect(progress1[0]).toMatchObject({
+      eventType: "delegation.updated",
+      itemId: "call-live-1",
+      payload: {
+        status: "running",
+        children: [
+          {
+            childId: "call-live-1",
+            model: "grok-4.7",
+            status: "running",
+            activitySummary: "3 tool calls (grep_search) · 4s · 1.9k tokens",
+          },
+        ],
+      },
+    });
+    expect(valid(progress1[0]!).ok).toBe(true);
+
+    // Identical progress snapshot is deduplicated.
+    const progressDup = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-live-1",
+      _meta: {
+        paperclipGrokSubagent: {
+          parentToolCallId: "call-live-1",
+          childSessionId: "child-live-1",
+          event: "progress",
+          progress: {
+            durationMs: 4300,
+            turnCount: 2,
+            toolCallCount: 3,
+            tokensUsed: 1850,
+            contextUsagePct: 12.5,
+            toolsUsed: ["list_dir", "read_file", "grep_search"],
+          },
+        },
+      },
+    });
+    expect(progressDup).toEqual([]);
+
+    // subagent_finished settles immediately with stripped result.
+    const finished = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-live-1",
+      rawOutput: {
+        type: "SubagentFinished",
+        output: "42 files in src/\n\n<subagent_meta>id=child-live-1</subagent_meta>",
+      },
+      _meta: {
+        paperclipGrokSubagent: {
+          parentToolCallId: "call-live-1",
+          childSessionId: "child-live-1",
+          event: "finished",
+          status: "completed",
+        },
+      },
+    });
+    expect(finished).toHaveLength(1);
+    expect(finished[0]).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "call-live-1",
+      payload: {
+        status: "completed",
+        children: [
+          {
+            childId: "call-live-1",
+            model: "grok-4.7",
+            status: "completed",
+            activitySummary: null,
+            result: "42 files in src/",
+          },
+        ],
+      },
+    });
+    expect(valid(finished[0]!).ok).toBe(true);
+
+    // Later get_command_or_subagent_output for the already-settled subagent emits nothing.
+    const lateWait = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-late-wait",
+      status: "completed",
+      rawOutput: {
+        type: "TaskOutput",
+        Result: { task_id: "child-live-1", status: "completed", output: "42 files in src/" },
+      },
+    });
+    expect(lateWait).toEqual([]);
+  });
+
+  it("keeps failed or cancelled subagent wait calls visible, ignores late progress after foreground completion, and decodes Grok Bash byte-array output", () => {
+    const map = pipeline();
+
+    // Foreground spawn completes, then a late synthetic progress arrives -> ignored, card stays completed.
+    map({
+      type: "tool_call",
+      tag: "tool_call",
+      toolCallId: "call-fg-done",
+      title: "spawn_subagent",
+      status: "pending",
+      rawInput: { subagent_type: "explore", description: "Check file", background: false },
+      _meta: { "x.ai/tool": { name: "spawn_subagent" } },
+    });
+    const fgDone = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-fg-done",
+      status: "completed",
+      rawOutput: { type: "SubagentCompleted", output: "FG_ANSWER", subagent_id: "sub-fg-done" },
+    });
+    expect(fgDone[0]).toMatchObject({
+      eventType: "delegation.completed",
+      payload: { status: "completed", children: [{ status: "completed", result: "FG_ANSWER" }] },
+    });
+    const lateFgProgress = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-fg-done",
+      _meta: {
+        paperclipGrokSubagent: {
+          parentToolCallId: "call-fg-done",
+          childSessionId: "sub-fg-done",
+          event: "progress",
+          progress: { toolCallCount: 2, toolsUsed: ["read_file"] },
+        },
+      },
+    });
+    expect(lateFgProgress).toEqual([]);
+
+    // Background spawn + wait that fails -> failed wait row stays visible instead of vanishing.
+    map({
+      type: "tool_call",
+      tag: "tool_call",
+      toolCallId: "call-bg-wait-fail",
+      title: "spawn_subagent",
+      status: "pending",
+      rawInput: { subagent_type: "explore", description: "Bg task", background: true },
+      _meta: { "x.ai/tool": { name: "spawn_subagent" }, subagentBackground: true },
+    });
+    map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-bg-wait-fail",
+      status: "completed",
+      rawOutput: { type: "Text", text: "Subagent started in background.\nsubagent_id: sub-wait-fail" },
+    });
+    expect(
+      map({
+        type: "tool_call",
+        tag: "tool_call",
+        toolCallId: "call-wait-err",
+        title: "get_command_or_subagent_output",
+        status: "pending",
+        rawInput: { task_ids: ["sub-wait-fail"] },
+        _meta: { "x.ai/tool": { name: "get_command_or_subagent_output" } },
+      }),
+    ).toEqual([]);
+    const failedWait = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-wait-err",
+      status: "failed",
+      rawOutput: { type: "Text", text: "wait timed out with error" },
+    });
+    expect(failedWait).toHaveLength(1);
+    expect(failedWait[0]).toMatchObject({
+      eventType: "tool.execution.completed",
+      itemId: "call-wait-err",
+      payload: { status: "failed" },
+    });
+
+    // Child Bash tool call decodes Grok UTF-8 byte array output in lineage tracker too.
+    const childBash = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-child-bash",
+      title: "run_terminal_command",
+      kind: "execute",
+      status: "completed",
+      rawOutput: { type: "Bash", output: Array.from(Buffer.from("   5 files\n", "utf8")) },
+      _meta: { paperclipGrokSubagent: { parentToolCallId: "call-bg-wait-fail", childSessionId: "sub-wait-fail" } },
+    });
+    expect(childBash).toHaveLength(1);
+    expect(childBash[0]).toMatchObject({
+      eventType: "tool.execution.completed",
+      payload: { parentItemId: "call-bg-wait-fail", output: "   5 files\n" },
+    });
   });
 });

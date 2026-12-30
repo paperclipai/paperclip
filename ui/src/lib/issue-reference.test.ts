@@ -63,6 +63,25 @@ describe("issue-reference", () => {
     expect(parseIssueReferenceFromHref("/issues/:id")).toBeNull();
   });
 
+  it("treats malformed percent-encoding in issue paths as a non-reference instead of throwing", () => {
+    expect(parseIssuePathIdFromPath("/issues/%E0%A4%A")).toBeNull();
+    expect(parseIssuePathIdFromPath("${PAPERCLIP_API_URL%/}/api/issues/${ISSUE_ID%/}")).toBeNull();
+    expect(parseIssueReferenceFromHref("/PAP/issues/100%")).toBeNull();
+    expect(parseIssueReferenceFromHref("issue://PAP-1%")).toBeNull();
+  });
+
+  it("leaves inline code with a malformed issue path untouched while linking the rest", () => {
+    const malformed = { type: "inlineCode", value: "$API/issues/${ISSUE_ID%/}/comments" };
+    const tree: TreeNode = {
+      type: "root",
+      children: [{ type: "paragraph", children: [malformed, { type: "text", value: " see PAP-1 and issue://PAP-2%" }] }],
+    };
+    expect(() => remarkLinkIssueReferences()(tree)).not.toThrow();
+    const children = paragraphChildren(tree);
+    expect(children[0]).toEqual(malformed);
+    expect(children.filter((node) => node.type === "link").map((node) => node.url)).toEqual(["/issues/PAP-1"]);
+  });
+
   it("normalizes bare identifiers, relative issue paths, and issue scheme links into internal links", () => {
     expect(parseIssueReferenceFromHref("pap-1271")).toEqual({
       issuePathId: "PAP-1271",
@@ -170,6 +189,57 @@ describe("issue-reference", () => {
 
       const links = paragraphChildren(tree).filter((node) => node.type === "link");
       expect(links.map((node) => node.url)).toEqual(["/issues/PAP-1", "/issues/JIRA-2"]);
+    });
+
+    it("links a bare path to a board page of a known company", () => {
+      const tree = paragraph("Company secrets page: /COM/company/settings/secrets (My secrets), or /COM/agents/new.");
+      remarkLinkIssueReferences({ knownPrefixes: ["COM"] })(tree);
+
+      expect(paragraphChildren(tree)).toEqual([
+        { type: "text", value: "Company secrets page: " },
+        { type: "link", url: "/COM/company/settings/secrets", children: [{ type: "text", value: "/COM/company/settings/secrets" }] },
+        { type: "text", value: " (My secrets), or " },
+        { type: "link", url: "/COM/agents/new", children: [{ type: "text", value: "/COM/agents/new" }] },
+        { type: "text", value: "." },
+      ]);
+    });
+
+    it.each(["/com/agents/new", "/Com/agents/new"])("links %s, whose company prefix is not in capitals", (path) => {
+      const tree = paragraph(`Open ${path} now`);
+      remarkLinkIssueReferences({ knownPrefixes: ["COM"] })(tree);
+
+      expect(paragraphChildren(tree).filter((node) => node.type === "link").map((node) => node.url)).toEqual([path]);
+    });
+
+    it("keeps linking task identifiers beside a board path", () => {
+      const tree = paragraph("Open /COM/agents/new for COM-1");
+      remarkLinkIssueReferences({ knownPrefixes: ["COM"] })(tree);
+
+      expect(paragraphChildren(tree).filter((node) => node.type === "link").map((node) => node.url))
+        .toEqual(["/COM/agents/new", "/COM/issues/COM-1"]);
+    });
+
+    it.each([
+      ["another company's prefix", "/ZZZ/agents/new"],
+      ["a segment that is not a board page", "/COM/etc/hosts"],
+      ["an API route", "/api/agents/new"],
+      ["a route template", "/COM/agents/{agentId}/api-keys"],
+      ["a route parameter", "/COM/agents/:id"],
+      ["part of a longer file path", "src/COM/agents/new"],
+      ["part of a URL", "https://example.com/COM/agents/new"],
+      ["a URL's query", "https://example.com/?next=/COM/agents/new"],
+    ])("leaves %s as text", (_label, text) => {
+      const tree = paragraph(text);
+      remarkLinkIssueReferences({ knownPrefixes: ["COM"] })(tree);
+
+      expect(paragraphChildren(tree)).toEqual([{ type: "text", value: text }]);
+    });
+
+    it("does not guess board paths while the company prefixes are unknown", () => {
+      const tree = paragraph("Open /COM/agents/new");
+      remarkLinkIssueReferences()(tree);
+
+      expect(paragraphChildren(tree)).toEqual([{ type: "text", value: "Open /COM/agents/new" }]);
     });
   });
 });

@@ -5,6 +5,7 @@ import { createCloudHarnessPolicy } from "@/lib/cloud-harness-policy";
 import { useMemo } from "react";
 import { MuseRunnerConnection } from "../../components/MuseRunnerConnection";
 import { GrokBotConnection } from "../../components/GrokBotConnection";
+import { DuetRunnerConnection } from "../../components/DuetConnectionPanel";
 import { DotRunnerConnection } from "../../components/DotRunnerConnection";
 import { configFieldsForSection } from "../config-sections";
 import type { AdapterConfigFieldsProps } from "../types";
@@ -89,6 +90,7 @@ export function CodexLocalConfigFields({
   availableHarnesses,
   perTurnOnly = false,
   hideRunnerHarness,
+  dotWorkspaceAccessUnsupported,
 }: AdapterConfigFieldsProps) {
   const harnessPolicy = useMemo(() => createCloudHarnessPolicy(availableHarnesses), [availableHarnesses]);
   const allowedAcpxProfiles = PAPERCLIP_RUNNER_ACPX_PROFILES.filter(profile => profile.qualified && harnessPolicy.isCloudRunnerProviderAllowed("acpx", profile.value));
@@ -111,7 +113,8 @@ export function CodexLocalConfigFields({
       : { configurable: false, defaultMode: "provider-managed", options: [], description: "Unknown provider configuration is preserved." };
   const isMuse = runnerProvider === "muse";
   const isCursorCloud = runnerProvider === "cursor_cloud";
-  const isExternal = isMuse || runnerProvider === "openai_dot" || runnerProvider === "grok_bot";
+  const isExternal = isMuse || runnerProvider === "openai_dot" || runnerProvider === "grok_bot" || runnerProvider === "claude_duet";
+  const dotWorkspaceAccessUnavailable = dotWorkspaceAccessUnsupported ?? (managedSandboxOnly === true);
   const configuredRunnerPermissionMode =
     runnerManaged && runnerPermissionCapability.configurable
       ? isCreate
@@ -314,6 +317,11 @@ export function CodexLocalConfigFields({
         </Field>
       )}
       {runnerManaged && runnerProvider === "grok_bot" && <GrokBotConnection companyId={companyId} agentId={agentId} />}
+      {runnerManaged && runnerProvider === "claude_duet" && (
+        <Field configSection="adapter" label="Claude Duet connection" hint="Manage this agent’s access to Paperclip across your Claude account.">
+          <DuetRunnerConnection companyId={companyId} agentId={agentId} />
+        </Field>
+      )}
       {runnerManaged && isCursorCloud && <>
         <p className="text-sm text-muted-foreground">Experimental. Cursor hosts this agent’s execution environment. A Paperclip computer is not required. Cursor manages command permissions; effective model identity is unavailable. Agent environment settings support only CURSOR_API_KEY. Configure hosted secrets in your Cursor Cloud environment.</p>
         {[
@@ -341,8 +349,17 @@ export function CodexLocalConfigFields({
         </Field>
         <ToggleField label="Read task attachments" hint="Let Dot read files attached to its current assigned task. File contents are sent to OpenAI. Does not require workspace command access; off by default."
           checked={runnerSchemaValue("dotAttachmentAccess", false) === true} onChange={value => updateRunnerSchemaValue("dotAttachmentAccess", value)} />
-        <ToggleField label="Workspace files and commands" hint="Let Dot read and write its assigned workspace and publish files. Requires a local Runner. Commands are available only on Linux with bubblewrap; they cannot read your home directory or use injected credentials."
-          checked={runnerSchemaValue("dotWorkspaceAccess", false) === true} onChange={value => updateRunnerSchemaValue("dotWorkspaceAccess", value)} />
+        {(!dotWorkspaceAccessUnavailable || runnerSchemaValue("dotWorkspaceAccess", false) === true || config.dotWorkspaceAccess === true) && (
+          <>
+            <ToggleField label="Workspace files and commands" hint="Let Dot read and write its assigned workspace and publish files. Requires a local Runner. Commands are available only on Linux with bubblewrap; they cannot read your home directory or use injected credentials."
+              checked={runnerSchemaValue("dotWorkspaceAccess", false) === true} onChange={value => updateRunnerSchemaValue("dotWorkspaceAccess", value)} />
+            {dotWorkspaceAccessUnavailable && runnerSchemaValue("dotWorkspaceAccess", false) === true && (
+              <p className="text-xs text-destructive" role="alert">
+                Managed Dot runners do not expose workspace access. Turn off workspace access before assigning work.
+              </p>
+            )}
+          </>
+        )}
         <ToggleField label="Allow externally billed provider" hint="Dot does not report token usage or cost. Paperclip cannot enforce a provider spend ceiling; known company and agent budget limits still apply."
           checked={runnerSchemaValue("allowUnmeteredProvider", false) === true} onChange={value => updateRunnerSchemaValue("allowUnmeteredProvider", value)} />
       </>}

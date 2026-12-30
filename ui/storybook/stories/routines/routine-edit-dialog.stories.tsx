@@ -3,7 +3,7 @@ import { EMPTY_ROUTINE_FORM_DRAFT, RoutineEditDialog } from "@/components/routin
 import { storybookAgents, storybookProjects, storybookSecrets } from "../../fixtures/paperclipData";
 import { expect, userEvent, within } from "storybook/test";
 import { routineToDraft } from "@/components/routine-page/routine-form";
-import { RoutineEditDialogPreview, RoutineProposalFixtures } from "../../support/routines/RoutinePagePreview";
+import { RoutineEditDialogPreview, RoutineProposalFixtures, STORYBOOK_ROUTINE_MODELS } from "../../support/routines/RoutinePagePreview";
 import { routinePeople, routineResponsibilities, routineScenarios } from "../../support/routines/routine-page-data";
 
 const scheduled = routineToDraft(routineScenarios.scheduled.routine);
@@ -17,7 +17,9 @@ const meta = {
     open: true,
     onOpenChange: () => {},
     initial: scheduled,
+    companyId: "company-storybook",
     agents: storybookAgents,
+    modelOptionsOverride: STORYBOOK_ROUTINE_MODELS,
     projects: storybookProjects,
     people: routinePeople,
     secrets: storybookSecrets,
@@ -43,6 +45,19 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const Editing: Story = {};
+export const ModelAndEffortConfigured: Story = {
+  args: {
+    initial: {
+      ...scheduled,
+      assigneeAdapterOverrides: {
+        adapterConfig: {
+          model: "gpt-5.4",
+          modelReasoningEffort: "high",
+        },
+      },
+    },
+  },
+};
 export const VariablesDetected: Story = { args: { initial: withVariables } };
 export const EveryVariableType: Story = {
   args: {

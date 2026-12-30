@@ -152,7 +152,13 @@ describe("wakeup requests deferred recovery query plans", () => {
       strandedNodes.some((n) => n.relation === "issues" && (n.index === "issues_company_id_uq" || n.index === "issues_pkey")),
     ).toBe(true);
 
-    const pauseLiftedQ = resumeQueries.find((q) => q.query.includes("pause_lifted") && q.query.includes("issues"));
+    // Scoped call for a wake without executionWait skips the pause_lifted query.
+    expect(resumeQueries.find((q) => q.query.includes("pause_lifted") && q.query.includes("issues"))).toBeUndefined();
+
+    const { queries: companyResumeQueries } = await captureClientQueries(db, async () => {
+      await queue.resumeDeferredExecutionReceipts({ companyId });
+    });
+    const pauseLiftedQ = companyResumeQueries.find((q) => q.query.includes("pause_lifted") && q.query.includes("issues"));
     expect(pauseLiftedQ).toBeDefined();
     const pauseLiftedNodes = await explainGenericPlan(planDb, pauseLiftedQ!);
     expect(pauseLiftedNodes.some((n) => n.type === "Seq Scan" && n.relation === "issues")).toBe(false);

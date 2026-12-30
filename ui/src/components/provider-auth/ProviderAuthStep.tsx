@@ -653,7 +653,7 @@ export function ProviderAuthStep({
       if (!setAsDefaultOnCreate || !grantId) return;
       await aiConnectionsApi.setDefault(companyId, grantId);
       if (run === epoch.current) {
-        void queryClient.invalidateQueries({ queryKey: ["ai-connections", companyId] });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
       }
     },
     [companyId, queryClient, setAsDefaultOnCreate],

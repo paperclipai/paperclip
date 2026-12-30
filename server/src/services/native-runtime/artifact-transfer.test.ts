@@ -125,6 +125,48 @@ describe.skipIf(process.platform !== "linux")("artifact filesystem installation"
   });
 });
 
+describe("artifact installer host commands", () => {
+  const bytes = Buffer.from("Synthetic cases\n");
+  const identity = { byteSize: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+  // Records each host command and authority check in order; the host always succeeds.
+  const harness = () => {
+    const steps: string[] = [];
+    const runner = { execute: vi.fn<Runner["execute"]>(async input => {
+      steps.push(JSON.parse(input.args!.at(-1)!).phase);
+      return { exitCode: 0, signal: null, stdout: "ok", stderr: "", timedOut: false, pid: null, startedAt: null };
+    }) };
+    return { steps, install: createArtifactInstaller("/remote/workspace", runner) };
+  };
+
+  it("runs no cleanup command after a committed install and ends with an authority check", async () => {
+    const { steps, install } = harness();
+    await install({ bytes, ...identity, destination: "cases.json", authorize: async () => { steps.push("authorize"); } });
+    expect(steps).toEqual(["authorize", "prepare", "authorize", "commit", "authorize"]);
+  });
+
+  it("runs only the verify command for a recovery check", async () => {
+    const { steps, install } = harness();
+    await install({ bytes, ...identity, destination: "cases.json", verifyOnly: true, authorize: async () => { steps.push("authorize"); } });
+    expect(steps).toEqual(["authorize", "verify", "authorize"]);
+  });
+
+  it("cleans up staged content when authority is revoked before commit", async () => {
+    const { steps, install } = harness();
+    let checks = 0;
+    await expect(install({ bytes, ...identity, destination: "cases.json", authorize: async () => {
+      steps.push("authorize"); if (++checks === 2) throw new Error("revoked");
+    } })).rejects.toThrow("revoked");
+    expect(steps).toEqual(["authorize", "prepare", "authorize", "cleanup"]);
+  });
+
+  it("runs no host command when authority is revoked before staging", async () => {
+    const { steps, install } = harness();
+    await expect(install({ bytes, ...identity, destination: "cases.json", authorize: async () => { throw new Error("revoked"); } }))
+      .rejects.toThrow("revoked");
+    expect(steps).toEqual([]);
+  });
+});
+
 describe("plugin workspace artifact installation", () => {
   const bytes = Buffer.from("Synthetic cases\n");
   const identity = { byteSize: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
@@ -151,8 +193,11 @@ describe("plugin workspace artifact installation", () => {
     expect(write).not.toHaveBeenCalled();
   });
 
-  it("reports conflicts as definite and other failures as unconfirmed", async () => {
+  it("reports conflicts and missing destinations as definite and other failures as unconfirmed", async () => {
     await expect(createPluginArtifactInstaller(async () => "conflict")(request())).rejects.toThrow("artifact_install_conflict");
+    const missing = await createPluginArtifactInstaller(async () => "missing")(request()).catch(error => error);
+    expect(missing).not.toBeInstanceOf(SemanticToolOutcomeUnknownError);
+    expect((missing as Error).message).toBe("artifact_install_missing");
     await expect(createPluginArtifactInstaller(async () => { throw new Error("plugin detail"); })(request()))
       .rejects.toBeInstanceOf(SemanticToolOutcomeUnknownError);
     const lateDenial = request();

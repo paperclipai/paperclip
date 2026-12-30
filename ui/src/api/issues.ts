@@ -1,3 +1,4 @@
+import type { ChatSettings, CommentReaction, UpdateChatSettings } from "@paperclipai/shared";
 import type { IssueInboxArchiveFilter, SetIssueTitle } from "@paperclipai/shared";
 import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS, type IssueChatBootstrap } from "@paperclipai/shared";
 import type { RunForIssue } from "./activity";
@@ -6,12 +7,18 @@ import type { IssueSummary } from "@paperclipai/shared";
 import type { ExecutionReconciliation } from "@paperclipai/shared";
 import type { IssueContextUsage } from "@paperclipai/shared";
 import type {
+  AcceptRoutineTemplateOfferInput,
   AcceptedPlanDecompositionSummary,
   AskUserQuestionsAnswer,
   Approval,
   CompactIssue,
+  DeclineRoutineTemplateOfferInput,
   InboxMineSnapshot,
+  InstallRoutineTemplateResult,
+  CreateIssueTimerInput,
   CreateIssueTreeHold,
+  IssueTimer,
+  UpdateIssueTimerInput,
   DocumentRevision,
   ExactDocumentRevision,
   FeedbackTargetType,
@@ -26,6 +33,7 @@ import type {
   IssueAttachment,
   IssueCostSummary,
   IssueComment,
+  UndoIssueMessageResult,
   IssueRecentComments,
   IssueQueuedCommentQueue,
   IssueDocument,
@@ -40,6 +48,7 @@ import type {
   IssueTreeHold,
   IssueWatchdog,
   IssueWorkProduct,
+  RecommendRoutineTemplateInteraction,
   RunnerGoalActionAccepted,
   RunnerGoalActionRequest,
   RunnerGoalProjection,
@@ -227,6 +236,7 @@ export type IssueListFilters = {
   includeParticipatedTasks?: boolean;
   includeRoutineExecutions?: boolean;
   includeBlockedBy?: boolean;
+  includeTaskGroup?: boolean;
   includeBlockedInboxAttention?: boolean;
   includeLiveDescendantSummary?: boolean;
   hasPlanDocument?: boolean;
@@ -242,6 +252,7 @@ export type IssueListFilters = {
 
 function issueListSearchParams(filters?: IssueListFilters) {
   const params = new URLSearchParams();
+  if (filters?.projection) params.set("view", filters.projection);
   if (filters?.attention) params.set("attention", filters.attention);
   if (filters?.status) params.set("status", filters.status);
   if (filters?.displayStatus) params.set("displayStatus", filters.displayStatus);
@@ -279,6 +290,7 @@ function issueListSearchParams(filters?: IssueListFilters) {
   if (filters?.includeRoutineExecutions)
     params.set("includeRoutineExecutions", "true");
   if (filters?.includeBlockedBy) params.set("includeBlockedBy", "true");
+  if (filters?.includeTaskGroup) params.set("includeTaskGroup", "true");
   if (filters?.includeBlockedInboxAttention)
     params.set("includeBlockedInboxAttention", "true");
   if (filters?.includeLiveDescendantSummary)
@@ -329,16 +341,23 @@ export const issuesApi = {
     return api.get<IssueChatBootstrap<RunForIssue, LiveRunForIssue, ActiveRunForIssue>>(path, { ...options, cache: "no-store" });
   },
   /** Fetch every page for bounded task-detail relations, not just the default first page. */
-  listAll: async (companyId: string, filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention">, options?: RequestOptions): Promise<Issue[]> => {
+  listAll: (async (
+    companyId: string,
+    filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention">,
+    options?: RequestOptions,
+  ): Promise<Issue[] | CompactIssue[]> => {
     const pageSize = 500;
-    const tasks = new Map<string, Issue>();
+    const tasks = new Map<string, Issue | CompactIssue>();
     let afterId: string | undefined;
     for (;;) {
       const page = await issuesApi.list(companyId, { ...filters, limit: pageSize, sortField: "id", sortDir: "asc", afterId }, options);
       for (const task of page) tasks.set(task.id, task);
-      if (page.length < pageSize) return [...tasks.values()];
+      if (page.length < pageSize) return [...tasks.values()] as Issue[] | CompactIssue[];
       afterId = page[page.length - 1]!.id;
     }
+  }) as {
+    (companyId: string, filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention"> & { projection: "index" | "rows" }, options?: RequestOptions): Promise<CompactIssue[]>;
+    (companyId: string, filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention"> & { projection?: undefined }, options?: RequestOptions): Promise<Issue[]>;
   },
   list: (
     companyId: string,
@@ -427,6 +446,18 @@ export const issuesApi = {
     api.put<IssueWatchdog>(`/issues/${id}/watchdog`, data),
   deleteWatchdog: (id: string) =>
     api.delete<{ ok: true }>(`/issues/${id}/watchdog`),
+  listTimers: (id: string, opts?: { includeCompleted?: boolean }) =>
+    api.get<IssueTimer[]>(
+      `/issues/${id}/timers${opts?.includeCompleted === false ? "?includeCompleted=false" : ""}`,
+    ),
+  createTimer: (id: string, data: CreateIssueTimerInput) =>
+    api.post<IssueTimer>(`/issues/${id}/timers`, data),
+  updateTimer: (id: string, timerId: string, data: UpdateIssueTimerInput) =>
+    api.patch<IssueTimer>(`/issues/${id}/timers/${timerId}`, data),
+  cancelTimer: (id: string, timerId: string) =>
+    api.post<IssueTimer>(`/issues/${id}/timers/${timerId}/cancel`, {}),
+  runTimerNow: (id: string, timerId: string) =>
+    api.post<IssueTimer>(`/issues/${id}/timers/${timerId}/run-now`, {}),
   markRead: (id: string, throughCommentId?: string) =>
     api.post<{ id: string; lastReadAt: Date }>(`/issues/${id}/read`, throughCommentId ? { throughCommentId } : {}),
   markUnread: (id: string) =>
@@ -720,6 +751,39 @@ export const issuesApi = {
       `/issues/${id}/interactions/${interactionId}/decision`,
       decision,
     ),
+  acceptRoutineTemplateOffer: (
+    issueId: string,
+    interactionId: string,
+    body: AcceptRoutineTemplateOfferInput,
+  ) =>
+    api.post<
+      {
+        interaction: RecommendRoutineTemplateInteraction;
+        installed?: InstallRoutineTemplateResult;
+        routine?: InstallRoutineTemplateResult["routine"];
+        triggerId?: string | null;
+        cadenceLabel?: string;
+        timezone?: string;
+        startPaused?: boolean;
+      }
+    >(
+      `/issues/${issueId}/routine-template-offers/${interactionId}/accept`,
+      body,
+    ),
+  declineRoutineTemplateOffer: (
+    issueId: string,
+    interactionId: string,
+    body?: DeclineRoutineTemplateOfferInput,
+  ) =>
+    api.post<RecommendRoutineTemplateInteraction>(
+      `/issues/${issueId}/routine-template-offers/${interactionId}/decline`,
+      body ?? {},
+    ),
+  undoDeclineRoutineTemplateOffer: (issueId: string, interactionId: string) =>
+    api.post<RecommendRoutineTemplateInteraction>(
+      `/issues/${issueId}/routine-template-offers/${interactionId}/undo-decline`,
+      {},
+    ),
   getComment: (id: string, commentId: string, options?: RequestOptions) =>
     api.get<IssueComment>(`/issues/${id}/comments/${encodeURIComponent(commentId)}`, options),
   listFeedbackVotes: (id: string) =>
@@ -760,15 +824,19 @@ export const issuesApi = {
     attachmentIds?: string[],
     clientRequestId?: string,
     nativeCommand?: "swarm",
+    pageContext?: import("@paperclipai/shared").MinichatPageContextPayload | null,
+    replyToCommentId?: string,
   ) =>
     confirmedCommentResponse(
       api.post<IssueComment>(`/issues/${id}/comments`, {
         body,
+        ...(replyToCommentId ? { replyToCommentId } : {}),
         ...(nativeCommand ? { nativeCommand } : {}),
         ...(clientRequestId ? { clientRequestId } : {}),
         ...(reopen === undefined ? {} : { reopen }),
         ...(interrupt === undefined ? {} : { interrupt }),
         ...(attachmentIds?.length ? { attachmentIds } : {}),
+        ...(pageContext ? { pageContext } : {}),
       }),
       hasCommentReceipt,
     ),
@@ -776,6 +844,12 @@ export const issuesApi = {
     api.delete<IssueComment>(`/issues/${id}/comments/${commentId}?mode=cancel`),
   deleteComment: (id: string, commentId: string) =>
     api.delete<IssueComment>(`/issues/${id}/comments/${commentId}`),
+  changeReaction: (id: string, data: { commentId: string; emoji: string; remove?: boolean }) =>
+    api.post<{ commentId: string; reactions: CommentReaction[] }>(`/issues/${id}/comment-reactions`, data),
+  chatSettings: (id: string) => api.get<ChatSettings>(`/issues/${id}/chat-settings`),
+  updateChatSettings: (id: string, data: UpdateChatSettings) => api.put<ChatSettings>(`/issues/${id}/chat-settings`, data),
+  undoMessage: (id: string, commentId: string) =>
+    api.post<UndoIssueMessageResult>(`/issues/${id}/comments/${commentId}/undo`, {}),
   listDocuments: (id: string, options?: { includeSystem?: boolean }) =>
     api.get<IssueDocument[]>(
       `/issues/${id}/documents${options?.includeSystem ? "?includeSystem=true" : ""}`,
@@ -848,12 +922,25 @@ export const issuesApi = {
       : api.get<IssueAccessGrant[]>(`/issues/${id}/access-grants`),
   createAccessGrant: (
     id: string,
-    data: { subjectType: IssueAccessGrantSubjectType; subjectId: string },
+    data: {
+      subjectType: IssueAccessGrantSubjectType;
+      subjectId: string;
+      includeReferencedIssueIds?: string[];
+    },
   ) => api.post<IssueAccessGrant>(`/issues/${id}/access-grants`, data),
   revokeAccessGrant: (id: string, grantId: string) =>
     api.post<IssueAccessGrant>(`/issues/${id}/access-grants/${grantId}/revoke`, {}),
-  setVisibility: (id: string, visibility: IssueVisibility) =>
-    api.patch<IssueUpdateResponse>(`/issues/${id}`, { visibility }),
+  setVisibility: (
+    id: string,
+    visibility: IssueVisibility,
+    options?: { cascadePrivateSubtasks?: boolean },
+  ) =>
+    api.patch<IssueUpdateResponse>(`/issues/${id}`, {
+      visibility,
+      ...(options?.cascadePrivateSubtasks !== undefined
+        ? { cascadePrivateSubtasks: options.cascadePrivateSubtasks }
+        : {}),
+    }),
   updateKvLabels: (
     id: string,
     payload: {

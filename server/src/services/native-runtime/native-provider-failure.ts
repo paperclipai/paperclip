@@ -1,5 +1,6 @@
 import type { PrpEvent, PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { antigravityModelRefusalMessage, readProviderFailure, type AntigravityAuthRoute, type ProviderFailure } from "@paperclipai/shared";
+import { isProviderInputLimitError, PROVIDER_INPUT_LIMIT_ERROR_CODE } from "../provider-input-limit.js";
 
 /** The runner driver's provider code for a model Google refused for the connection. */
 const ANTIGRAVITY_MODEL_UNAVAILABLE_CODE = "antigravity_model_unavailable";
@@ -131,7 +132,8 @@ export interface NativeCodexTurnFailureDiagnostic {
  */
 const OPENCODE_TURN_FAILURE_RUNNER_CODES: ReadonlySet<string> = new Set([
   "opencode_server_exited", "opencode_event_stream_lost", "provider_terminal_error_missing",
-  "opencode_empty_response", "opencode_output_limit_reached",
+  "opencode_empty_response", "opencode_output_limit_reached", "opencode_steered_message_unread",
+  "opencode_turn_stalled", "opencode_retry_stalled",
 ]);
 const PROVIDER_FAILURE_CATEGORIES: ReadonlySet<string> = new Set<ProviderFailure["category"]>([
   "rate_limit", "quota_exhausted", "authentication", "permission", "model_unavailable", "invalid_request",
@@ -336,17 +338,172 @@ export function readNativeTurnFailureDiagnostic(value: unknown): NativeTurnFailu
   } catch { return null; }
 }
 
+export const ACPX_STALLED_TOOL_ERROR_CODE = "acpx_stalled_tool";
+export const ACPX_STALLED_TOOL_FALLBACK_MESSAGE =
+  "A pending tool call had no update and Paperclip ended the hung turn.";
+const ACPX_STALLED_TOOL_MESSAGE_PATTERN =
+  /^A pending tool call \(kind (read|edit|delete|move|search|execute|think|fetch|switch_mode|other|unknown)\) had no update and the turn remained silent for (\d{1,7})s; Paperclip ended the hung turn\.$/;
+const ACPX_STALLED_TOOL_KINDS = new Set([
+  "read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other", "unknown",
+]);
+const CLOSED_ACPX_AGENT = /^[a-z0-9_-]{1,32}$/;
+
+export interface AcpxStalledToolDiagnostic {
+  provider: "acpx";
+  category: "stalled_tool";
+  agent?: string;
+  toolKind?: string;
+  silentSeconds?: number;
+}
+
+/** Reconstruct only the closed ACPX stalled-tool diagnostic vocabulary. */
+export function readNativeAcpxStalledToolDiagnostic(value: unknown): AcpxStalledToolDiagnostic | null {
+  try {
+    const entry = record(value);
+    if (entry.provider !== "acpx" || entry.category !== "stalled_tool") return null;
+    const safeAgent =
+      typeof entry.agent === "string" && CLOSED_ACPX_AGENT.test(entry.agent) ? entry.agent : undefined;
+    const safeToolKind =
+      typeof entry.toolKind === "string" && ACPX_STALLED_TOOL_KINDS.has(entry.toolKind) ? entry.toolKind : undefined;
+    const safeSilentSeconds =
+      typeof entry.silentSeconds === "number" &&
+      Number.isSafeInteger(entry.silentSeconds) &&
+      entry.silentSeconds >= 0 &&
+      entry.silentSeconds <= 9_999_999
+        ? entry.silentSeconds
+        : undefined;
+    return {
+      provider: "acpx",
+      category: "stalled_tool",
+      ...(safeAgent ? { agent: safeAgent } : {}),
+      ...(safeToolKind ? { toolKind: safeToolKind } : {}),
+      ...(safeSilentSeconds !== undefined ? { silentSeconds: safeSilentSeconds } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function buildAcpxStalledToolClassification(
+  message: unknown,
+  agent: string | undefined,
+): {
+  errorCode: typeof ACPX_STALLED_TOOL_ERROR_CODE;
+  errorMessage: string;
+  diagnostic: AcpxStalledToolDiagnostic;
+} {
+  const safeAgent = typeof agent === "string" && CLOSED_ACPX_AGENT.test(agent) ? agent : undefined;
+  const matched = typeof message === "string" ? ACPX_STALLED_TOOL_MESSAGE_PATTERN.exec(message) : null;
+  if (!matched) {
+    return {
+      errorCode: ACPX_STALLED_TOOL_ERROR_CODE,
+      errorMessage: ACPX_STALLED_TOOL_FALLBACK_MESSAGE,
+      diagnostic: {
+        provider: "acpx",
+        category: "stalled_tool",
+        ...(safeAgent ? { agent: safeAgent } : {}),
+      },
+    };
+  }
+  const silentSeconds = Number(matched[2]);
+  return {
+    errorCode: ACPX_STALLED_TOOL_ERROR_CODE,
+    errorMessage: matched[0],
+    diagnostic: {
+      provider: "acpx",
+      category: "stalled_tool",
+      ...(safeAgent ? { agent: safeAgent } : {}),
+      toolKind: matched[1],
+      ...(Number.isSafeInteger(silentSeconds) ? { silentSeconds } : {}),
+    },
+  };
+}
+
+export const ACPX_TOOL_CALL_RETIRED_ERROR_CODE = "provider_tool_call_retired";
+export const ACPX_TOOL_CALL_RETIRED_FALLBACK_MESSAGE =
+  "A pending tool call was retired after turn completion.";
+const ACPX_TOOL_CALL_RETIRED_MESSAGE_PATTERN =
+  /(?:^|:\s*)(ACPX sidecar command ([a-z0-9_.-]{1,64}) was rejected \(retryable=(?:true|false), classification=provider_tool_call_retired\))/;
+
+export interface AcpxToolCallRetiredDiagnostic {
+  provider: "acpx";
+  category: "provider_tool_call_retired";
+  agent?: string;
+  command?: string;
+}
+
+/** Reconstruct only the closed ACPX retired-tool-call diagnostic vocabulary. */
+export function readNativeAcpxToolCallRetiredDiagnostic(value: unknown): AcpxToolCallRetiredDiagnostic | null {
+  try {
+    const entry = record(value);
+    if (entry.provider !== "acpx" || entry.category !== "provider_tool_call_retired") return null;
+    const safeAgent =
+      typeof entry.agent === "string" && CLOSED_ACPX_AGENT.test(entry.agent) ? entry.agent : undefined;
+    const safeCommand =
+      typeof entry.command === "string" && /^[a-z0-9_.-]{1,64}$/.test(entry.command) ? entry.command : undefined;
+    return {
+      provider: "acpx",
+      category: "provider_tool_call_retired",
+      ...(safeAgent ? { agent: safeAgent } : {}),
+      ...(safeCommand ? { command: safeCommand } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function buildAcpxToolCallRetiredClassification(
+  message: unknown,
+  agent: string | undefined,
+): {
+  errorCode: typeof ACPX_TOOL_CALL_RETIRED_ERROR_CODE;
+  errorMessage: string;
+  diagnostic: AcpxToolCallRetiredDiagnostic;
+} {
+  const safeAgent = typeof agent === "string" && CLOSED_ACPX_AGENT.test(agent) ? agent : undefined;
+  const matched = typeof message === "string" ? ACPX_TOOL_CALL_RETIRED_MESSAGE_PATTERN.exec(message) : null;
+  if (!matched) {
+    return {
+      errorCode: ACPX_TOOL_CALL_RETIRED_ERROR_CODE,
+      errorMessage: ACPX_TOOL_CALL_RETIRED_FALLBACK_MESSAGE,
+      diagnostic: {
+        provider: "acpx",
+        category: "provider_tool_call_retired",
+        ...(safeAgent ? { agent: safeAgent } : {}),
+      },
+    };
+  }
+  return {
+    errorCode: ACPX_TOOL_CALL_RETIRED_ERROR_CODE,
+    errorMessage: matched[1],
+    diagnostic: {
+      provider: "acpx",
+      category: "provider_tool_call_retired",
+      ...(safeAgent ? { agent: safeAgent } : {}),
+      command: matched[2],
+    },
+  };
+}
+
 const TRANSIENT_PROVIDER_REFUSALS: ReadonlySet<string> = new Set<ProviderFailure["category"]>(["overloaded", "rate_limit"]);
 
-/** An accepted done report outlives a later transient provider refusal in the same turn. */
+/** An accepted done report outlives a later transient provider refusal or trailing tool retirement in the same turn. */
 export function nativeAcceptedResultOutlivesProviderFailure(input: {
   terminal: Pick<PrpTerminalState, "turnTerminalState" | "runTerminalState" | "reportedWorkDisposition">;
-  providerFailure: { errorCode: string } | null;
+  providerFailure: { errorCode: string; diagnostic?: unknown } | null;
   providerExplanation: ProviderFailure | null;
 }): boolean {
   if (input.terminal.runTerminalState !== "failed" || input.terminal.turnTerminalState !== "failed" ||
       input.terminal.reportedWorkDisposition !== "done") return false;
-  if (input.providerFailure) return input.providerFailure.errorCode === NATIVE_PROVIDER_OVERLOADED_CODE;
+  if (input.providerFailure) {
+    if (input.providerFailure.errorCode === NATIVE_PROVIDER_OVERLOADED_CODE) return true;
+    if (input.providerFailure.errorCode === ACPX_TOOL_CALL_RETIRED_ERROR_CODE) return true;
+    const diagnostic = record(input.providerFailure.diagnostic);
+    if (diagnostic.category === ACPX_TOOL_CALL_RETIRED_ERROR_CODE && diagnostic.provider === "acpx") {
+      return true;
+    }
+    return false;
+  }
   const failure = input.providerExplanation;
   return failure !== null && failure.retryability === "transient" && TRANSIENT_PROVIDER_REFUSALS.has(failure.category);
 }
@@ -364,6 +521,9 @@ export function createNativeProviderFailureObservation(
   /** A Codex API-key turn whose configured model the Responses API does not serve (404). */
   let missingModelTurnId: string | null = null;
   let overloadedTurnId: string | null = null;
+  const stalledToolTurns = new Map<string, ReturnType<typeof buildAcpxStalledToolClassification>>();
+  const toolCallRetiredTurns = new Map<string, ReturnType<typeof buildAcpxToolCallRetiredClassification>>();
+  const inputLimitTurns = new Set<string>();
   const failedTurns = new Map<string, NativeTurnFailureDiagnostic>();
   const providerFailures = new Map<string, ProviderFailure>();
   /** The first typed usage limit a failed turn reported in this attempt. */
@@ -377,7 +537,14 @@ export function createNativeProviderFailureObservation(
     observe(event: PrpEvent) {
       if (event.sourceKind === "runner" && event.eventType === "turn.failed" && event.turnId
         && event.payload.status === "failed") {
-        const failure = readProviderFailure(record(event.payload.error).providerFailure);
+        const error = record(event.payload.error);
+        const failure = readProviderFailure(error.providerFailure);
+        const errorCode = typeof error.code === "string" ? error.code : null;
+        const errorMessage = typeof error.message === "string" ? error.message : null;
+        if (event.payload.recoverable !== true && error.recoverable !== true &&
+            (errorCode === "input_too_large" || isProviderInputLimitError(errorCode, errorMessage))) {
+          inputLimitTurns.add(event.turnId);
+        }
         if (failure && !providerFailures.has(event.turnId)) providerFailures.set(event.turnId, failure);
         if (failure && !usageLimitFailure && (failure.category === "quota_exhausted" || failure.category === "rate_limit")) {
           usageLimitFailure = failure;
@@ -386,6 +553,45 @@ export function createNativeProviderFailureObservation(
         // it takes the same bounded capacity retry as Codex's serverOverloaded.
         if (antigravity && failure?.category === "overloaded" && failure.retryability === "transient") {
           overloadedTurnId = event.turnId;
+        }
+        const errorRecord = record(event.payload.error);
+        if (provider.kind === "acpx" && errorRecord.code === ACPX_STALLED_TOOL_ERROR_CODE) {
+          stalledToolTurns.set(event.turnId, buildAcpxStalledToolClassification(errorRecord.message, provider.agent));
+        }
+        if (provider.kind === "acpx") {
+          const payload = record(event.payload);
+          // A retired tool call failure is only valid when runner synthesized the failure event
+          // (providerTerminalObserved === false). An error object from a provider-observed terminal
+          // cannot authenticate command rejection or retired tool classification.
+          const isRunnerSynthesized = payload.providerTerminalObserved === false;
+          if (isRunnerSynthesized) {
+            const sidecarRejection = record(errorRecord.sidecarRejection ?? payload.sidecarRejection);
+            const commandRejection = record(errorRecord.commandRejection ?? payload.commandRejection);
+            const command =
+              typeof commandRejection.command === "string"
+                ? commandRejection.command
+                : typeof sidecarRejection.command === "string"
+                  ? sidecarRejection.command
+                  : null;
+            const message =
+              typeof errorRecord.message === "string"
+                ? errorRecord.message
+                : typeof payload.message === "string"
+                  ? payload.message
+                  : null;
+            const matched = typeof message === "string" ? ACPX_TOOL_CALL_RETIRED_MESSAGE_PATTERN.exec(message) : null;
+            const isToolResolve = command === "tool.resolve" || matched?.[2] === "tool.resolve";
+            const isToolCallRetired =
+              isToolResolve &&
+              (commandRejection.classification === ACPX_TOOL_CALL_RETIRED_ERROR_CODE ||
+                sidecarRejection.classification === ACPX_TOOL_CALL_RETIRED_ERROR_CODE ||
+                sidecarRejection.code === "ACPX_TOOL_CALL_STALE" ||
+                matched !== null);
+
+            if (isToolCallRetired) {
+              toolCallRetiredTurns.set(event.turnId, buildAcpxToolCallRetiredClassification(message, provider.agent));
+            }
+          }
         }
       }
       if ((provider.kind !== "codex" && provider.kind !== "opencode") ||
@@ -441,11 +647,20 @@ export function createNativeProviderFailureObservation(
     },
     forTerminal(turnId: string | null | undefined, terminal: PrpTerminalState) {
       if (!turnId || terminal.turnTerminalState !== "failed" || terminal.runTerminalState !== "failed") return null;
+      if (inputLimitTurns.has(turnId)) return {
+        errorCode: PROVIDER_INPUT_LIMIT_ERROR_CODE,
+        errorMessage: "The provider rejected this input because it was too large.",
+        diagnostic: { category: PROVIDER_INPUT_LIMIT_ERROR_CODE },
+      };
       if (turnId === overloadedTurnId) return {
         errorCode: NATIVE_PROVIDER_OVERLOADED_CODE,
         errorMessage: NATIVE_PROVIDER_OVERLOADED_MESSAGE,
         diagnostic: antigravity ? { provider: "antigravity", category: "server_overloaded" } : { ...NATIVE_PROVIDER_OVERLOADED_DIAGNOSTIC },
       };
+      const stalledTool = stalledToolTurns.get(turnId);
+      if (stalledTool) return stalledTool;
+      const toolCallRetired = toolCallRetiredTurns.get(turnId);
+      if (toolCallRetired) return toolCallRetired;
       // Every model rejection shares one result; only its closed diagnostic differs.
       const modelRejection = <T>(diagnostic: T, errorMessage: string = NATIVE_MODEL_REJECTION_MESSAGE) => ({
         errorCode: "native_provider_model_rejected" as const, errorMessage, diagnostic,
@@ -466,8 +681,9 @@ export function createNativeProviderFailureObservation(
     /** Diagnostics only: the failed turn that `forTerminal` did not classify. */
     unclassifiedTurnFailure(turnId: string | null | undefined, terminal: PrpTerminalState) {
       if (!turnId || terminal.turnTerminalState !== "failed" || terminal.runTerminalState !== "failed" ||
-          turnId === overloadedTurnId || turnId === rejectedTurnId || turnId === missingModelTurnId ||
-          modelUnavailableTurn(turnId)) return null;
+          turnId === overloadedTurnId || stalledToolTurns.has(turnId) || toolCallRetiredTurns.has(turnId) ||
+          turnId === rejectedTurnId ||
+          turnId === missingModelTurnId || inputLimitTurns.has(turnId) || modelUnavailableTurn(turnId)) return null;
       const diagnostic = failedTurns.get(turnId);
       return diagnostic ? { ...diagnostic } : null;
     },

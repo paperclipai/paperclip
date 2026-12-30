@@ -1,6 +1,7 @@
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { PERSONAL_ARCHIVE_QUERY_KEY } from "@/lib/inboxArchiveCache";
 import { QueryErrorState } from "./QueryView";
+import { ToolbarSearch } from "./ToolbarSearch";
 import { ISSUE_SORT_FIELDS, sortIssues, type IssueSort, type IssueSortField } from "../lib/issue-sort";
 import { useIssueRowDetails } from "../hooks/useIssueRowDetails";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
@@ -14,6 +15,7 @@ import { startTransition, useDeferredValue, useEffect, useMemo, useState, useCal
 import type { ReactNode } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVisibilityRefetchInterval } from "@/lib/polling";
+import { companyLabelsQuery } from "../lib/company-labels-query";
 import { companyUserDirectoryQueryOptions } from "../lib/companyUserDirectoryQuery";
 import { describeError } from "../api/errors";
 import { useDialogActions } from "../context/DialogContext";
@@ -83,8 +85,6 @@ import { IssueGroupHeader } from "./IssueGroupHeader";
 import { IssueFiltersPopover } from "./IssueFiltersPopover";
 import { IssueRow, type IssueRowPresentation, type IssueRowArchiveAction } from "./IssueRow";
 import { CollectionToolbar, type CollectionToolbarProps } from "./CollectionToolbar";
-import { IssuesList as LegacyIssuesList } from "./LegacyIssuesList";
-import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { PageSkeleton } from "./PageSkeleton";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -116,7 +116,7 @@ import { taskDateGroup, taskDateGroupSeparator, type TaskDateGroup } from "../li
 import { deriveOriginatingActor, ISSUE_STATUSES, ISSUE_DISPLAY_STATUSES, type Issue, type IssueDisplayStatus, type IssueStatus, type Project } from "@paperclipai/shared";
 import { Badge } from "@/components/ui/badge";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
-const ISSUE_SEARCH_DEBOUNCE_MS = 250;
+const ISSUE_SEARCH_DEBOUNCE_MS = 120;
 const ISSUE_SEARCH_RESULT_LIMIT = 200;
 const ISSUE_BOARD_COLUMN_RESULT_LIMIT = 200;
 type IssuesListNavEntry =
@@ -475,6 +475,9 @@ interface IssuesListProps {
    * Used by the Tasks view presets (PAP-670).
    */
   initialStatuses?: string[];
+  participantAgentId?: string | null;
+  onParticipantAgentIdChange?: (agentId: string | null) => void;
+  onAssigneesChange?: (assignees: string[]) => void;
   routineTasksOnly?: boolean;
   onRoutineTasksOnlyChange?: (checked: boolean) => void;
   /** URL sorting overrides the saved collection preference when supplied. */
@@ -563,37 +566,24 @@ function IssueSearchInput({
     return () => window.clearTimeout(timeoutId);
   }, [draftValue, onDebouncedChange]);
 
-  return (
-    <div className="relative w-full sm:w-64 md:w-80">
-      <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-      <Input
-        value={draftValue}
-        onChange={(e) => {
-          setDraftValue(e.target.value);
-        }}
-        onKeyDown={(e) => {
-          if (shouldBlurPageSearchOnEnter({
-            key: e.key,
-            isComposing: e.nativeEvent.isComposing,
-          })) {
-            e.currentTarget.blur();
-            return;
-          }
+  const flushSearch = useCallback(() => {
+    if (!onDebouncedChange || draftValue === lastCommittedValueRef.current) return;
+    lastCommittedValueRef.current = draftValue;
+    startTransition(() => {
+      onDebouncedChange(draftValue);
+    });
+  }, [draftValue, onDebouncedChange]);
 
-          if (shouldBlurPageSearchOnEscape({
-            key: e.key,
-            isComposing: e.nativeEvent.isComposing,
-            currentValue: e.currentTarget.value,
-          })) {
-            e.currentTarget.blur();
-          }
-        }}
-        placeholder="Search tasks..."
-        className="pl-7 text-xs sm:text-sm"
-        aria-label="Search tasks"
-        data-page-search-target="true"
-      />
-    </div>
+  return (
+    <ToolbarSearch
+      expandable
+      query={draftValue}
+      onQueryChange={setDraftValue}
+      onSubmit={flushSearch}
+      label="Search tasks"
+      placeholder="Search tasks…"
+      pageSearchTarget
+    />
   );
 }
 
@@ -717,8 +707,7 @@ function SubIssueProgressSummaryStrip({
 const MOBILE_TREE_INDENT = ["", "pl-4 sm:pl-0", "pl-8 sm:pl-0", "pl-12 sm:pl-0", "pl-16 sm:pl-0"];
 
 export function IssuesList(props: IssuesListProps) {
-  const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
-  return streamlinedUiEnabled ? <StreamlinedIssuesList {...props} /> : <LegacyIssuesList {...props} />;
+  return <StreamlinedIssuesList {...props} />;
 }
 
 function StreamlinedIssuesList({
@@ -738,6 +727,9 @@ function StreamlinedIssuesList({
   initialAssignees,
   initialWorkspaces,
   initialStatuses,
+  participantAgentId,
+  onParticipantAgentIdChange,
+  onAssigneesChange,
   routineTasksOnly,
   onRoutineTasksOnlyChange,
   sort,
@@ -809,9 +801,7 @@ function StreamlinedIssuesList({
     queryFn: () => instanceSettingsApi.getExperimental(),
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
-  const experimentalSettingsLoaded = experimentalSettings !== undefined;
   const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
-  const externalObjectsEnabled = experimentalSettings?.enableExternalObjects === true;
 
   // Scope the storage key per company so folding/view state is independent across companies.
   const scopedKey = selectedCompanyId ? `${viewStateKey}:${selectedCompanyId}` : viewStateKey;
@@ -843,9 +833,13 @@ function StreamlinedIssuesList({
   const viewState = useMemo(() => ({
     ...savedViewState,
     ...sort,
+    ...(participantAgentId === undefined ? {} : { participantAgentId }),
     ...(routineTasksOnly === undefined ? {} : { routineTasksOnly }),
     ...updatedFilter,
-  }), [savedViewState, sort, routineTasksOnly, updatedFilter]);
+  }), [savedViewState, sort, participantAgentId, routineTasksOnly, updatedFilter]);
+  useEffect(() => {
+    onAssigneesChange?.(viewState.assignees);
+  }, [onAssigneesChange, viewState.assignees]);
   const updatedBefore = issueUpdatedServerBefore(viewState);
   useEffect(() => {
     onUpdatedBeforeChange?.(updatedBefore);
@@ -905,6 +899,7 @@ function StreamlinedIssuesList({
   ]);
 
   const updateView = useCallback((patch: Partial<IssueViewState>) => {
+    if (patch.participantAgentId !== undefined) onParticipantAgentIdChange?.(patch.participantAgentId);
     if (patch.routineTasksOnly !== undefined) onRoutineTasksOnlyChange?.(patch.routineTasksOnly);
     if (patch.updatedWithin !== undefined || patch.updatedFrom !== undefined || patch.updatedTo !== undefined) {
       onUpdatedFilterChange?.({
@@ -933,6 +928,7 @@ function StreamlinedIssuesList({
     preferenceLocation.legacyColumnsStorageKey,
     preferenceLocation.legacyViewStorageKey,
     visibleIssueColumns,
+    onParticipantAgentIdChange,
     onRoutineTasksOnlyChange,
     onSortChange,
     onUpdatedFilterChange,
@@ -943,11 +939,6 @@ function StreamlinedIssuesList({
     viewState.updatedFrom,
     viewState.updatedTo,
   ]);
-
-  useEffect(() => {
-    if (!experimentalSettingsLoaded || externalObjectsEnabled || viewState.externalObjectStatuses.length === 0) return;
-    updateView({ externalObjectStatuses: [] });
-  }, [experimentalSettingsLoaded, externalObjectsEnabled, updateView, viewState.externalObjectStatuses.length]);
 
   // Prune stale IDs from collapsedParents whenever the issue list changes.
   // Deleted or reassigned issues leave orphan IDs in localStorage; this keeps
@@ -1280,8 +1271,7 @@ function StreamlinedIssuesList({
     issueIdsForExternalObjectSummaries,
   );
   const { data: labels } = useQuery({
-    queryKey: queryKeys.issues.labels(selectedCompanyId!),
-    queryFn: () => issuesApi.listLabels(selectedCompanyId!),
+    ...companyLabelsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
   const labelCatalogById = useMemo(
@@ -1941,24 +1931,32 @@ function StreamlinedIssuesList({
         controls={(
           <>
           {/* View mode toggle */}
-          <div className="flex items-center border border-border rounded-md overflow-hidden mr-1" role="group" aria-label="View mode">
+          <div
+            className="issues-view-mode-toggle mr-1"
+            role="group"
+            aria-label="View mode"
+            data-view-mode={viewState.viewMode}
+          >
+            <span className="issues-view-mode-toggle-indicator" aria-hidden="true" />
             <button
-              className={`flex h-8 w-8 items-center justify-center transition-colors ${viewState.viewMode === "list" ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+              type="button"
+              className="issues-view-mode-toggle-button"
               onClick={() => updateView({ viewMode: "list" })}
               title="List view"
               aria-label="List view"
               aria-pressed={viewState.viewMode === "list"}
             >
-              <List className="h-3.5 w-3.5" />
+              <List className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
             <button
-              className={`flex h-8 w-8 items-center justify-center transition-colors ${viewState.viewMode === "board" ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+              type="button"
+              className="issues-view-mode-toggle-button"
               onClick={() => updateView({ viewMode: "board" })}
               title="Board view"
               aria-label="Board view"
               aria-pressed={viewState.viewMode === "board"}
             >
-              <SquareKanban className="h-3.5 w-3.5" />
+              <SquareKanban className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           </div>
 
@@ -1967,6 +1965,7 @@ function StreamlinedIssuesList({
               type="button"
               variant="outline"
               size="icon"
+              data-active={viewState.nestingEnabled || undefined}
               className={cn("hidden h-8 w-8 shrink-0 sm:inline-flex", viewState.nestingEnabled && "bg-accent")}
               onClick={() => updateView({ nestingEnabled: !viewState.nestingEnabled })}
               title={viewState.nestingEnabled ? "Disable parent-child nesting" : "Enable parent-child nesting"}
@@ -1981,6 +1980,7 @@ function StreamlinedIssuesList({
                 type="button"
                 variant="outline"
                 size="icon"
+                data-active={boardCompactCards || undefined}
                 className={cn("h-8 w-8 shrink-0", boardCompactCards && "bg-accent")}
                 onClick={() => updateView({ boardCardDensity: boardCompactCards ? "comfortable" : "compact" })}
                 title={boardCompactCards ? "Use comfortable cards" : "Use compact cards"}
@@ -1991,6 +1991,7 @@ function StreamlinedIssuesList({
                 type="button"
                 variant="outline"
                 size="icon"
+                data-active={boardCollapsedStatuses.length > 0 || undefined}
                 className={cn("h-8 w-8 shrink-0", boardCollapsedStatuses.length > 0 && "bg-accent")}
                 onClick={() => updateView({ boardColdLaneMode: boardCollapsedStatuses.length > 0 ? "expanded" : "collapsed" })}
                 title={boardCollapsedStatuses.length > 0 ? "Expand cold lanes" : "Collapse cold lanes"}
@@ -2075,7 +2076,7 @@ function StreamlinedIssuesList({
             projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
             labels={labels}
             currentUserId={currentUserId}
-            enableExternalObjectFilters={externalObjectsEnabled}
+            enableExternalObjectFilters={true}
             enableAgentCreatedVisibilityFilter={enableAgentCreatedVisibilityFilter}
             iconOnly
             presentation={rowPresentation === "task" ? "streamlined" : "legacy"}

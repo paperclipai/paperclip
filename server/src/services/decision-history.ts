@@ -1,8 +1,9 @@
 import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { activityLog, agents, approvals, budgetIncidents, companies, decisions, decisionTargetIssues, issues, issueThreadInteractions, projects, type Db } from "@paperclipai/db";
+import { activityLog, agents, approvals, budgetIncidents, companies, decisions, decisionTargetIssues, issueApprovals, issues, issueThreadInteractions, projects, type Db } from "@paperclipai/db";
 import { ATTENTION_RECEIPT_OUTCOME_TEXT, type DecisionHistoryAction, type DecisionHistoryItem, type DecisionHistoryPage, type DecisionHistoryQuery, type DecisionHistoryResultOutcome } from "@paperclipai/shared";
 import { approvalReadSqlCondition, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
+import { filterReadableAgentIdsForAttention } from "./attention-agent-budget-lanes.js";
 import { badRequest } from "../errors.js";
 import { approvalTitle, MAX_INSTIGATOR_CHAIN_DEPTH } from "./attention.js";
 import { readAttentionHandledDetails } from "./attention-receipts.js";
@@ -19,6 +20,11 @@ type HistoryOptions = DecisionHistoryQuery & {
   userId: string;
   issueIds?: string[];
   issueScopes?: HistoryIssueScope[];
+  includeSourceKinds?: {
+    interactions?: boolean;
+    decisions?: boolean;
+    approvals?: boolean;
+  };
   precomputedReadCondition?: SQL<boolean>;
   timing?: AttentionHistoryTiming;
 };
@@ -466,9 +472,11 @@ export function decisionHistoryService(db: Db) {
           ? options.outcome === "withdrawn_by_user" ? "withdrawn" : options.outcome
           : null;
         const withdrawnFilter = options.outcome === "withdrawn" || options.outcome === "withdrawn_by_user";
-        const decisionImpossible = !withdrawnFilter && Boolean(resultOutcomeFilter);
-        const approvalImpossible = !withdrawnFilter
-          && (Boolean(resultOutcomeFilter) || options.outcome === "answered" || options.outcome === "decided" || options.outcome === "expired");
+        const decisionImpossible = options.includeSourceKinds?.decisions === false
+          || (!withdrawnFilter && Boolean(resultOutcomeFilter));
+        const approvalImpossible = options.includeSourceKinds?.approvals === false
+          || (!withdrawnFilter
+            && (Boolean(resultOutcomeFilter) || options.outcome === "answered" || options.outcome === "decided" || options.outcome === "expired"));
 
         const userId = options.userId;
         const needsReceipts = handledForMe || mine;
@@ -487,7 +495,9 @@ export function decisionHistoryService(db: Db) {
                 prefix: companies.issuePrefix,
                 budgetOwnerUserId: companies.budgetOwnerUserId,
               }).from(companies).where(eq(companies.id, companyId)),
-              approvalImpossible ? Promise.resolve(null) : approvalReadSqlCondition(db, options.actor),
+              approvalImpossible
+                ? Promise.resolve(null)
+                : approvalReadSqlCondition(db, options.actor, options.precomputedReadCondition),
             ]);
             return { readable: loadedReadable, company: companyRows[0] ?? null, approvalReadable: loadedApprovalReadable };
           });
@@ -655,9 +665,15 @@ export function decisionHistoryService(db: Db) {
           batchCursor ? sql`(${truncatedTime}, ${key}) ${sql.raw(sort === "oldest" ? ">" : "<")} (${batchCursor.at}::timestamptz, ${batchCursor.id})` : undefined,
         ];
         const order = sort === "oldest" ? asc : desc;
-        const skipInteractions = handledForMe && !receipts.overflowed && receipts.interactionIds.length === 0;
+        const skipInteractions = options.includeSourceKinds?.interactions === false
+          || (handledForMe && !receipts.overflowed && receipts.interactionIds.length === 0);
         const skipDecisions = decisionImpossible || (handledForMe && !receipts.overflowed && receipts.decisionIds.length === 0);
         const skipApprovals = approvalImpossible || (handledForMe && !receipts.overflowed && receipts.approvalIds.length === 0);
+        const allScopedIssueIds = activeScopes
+          ? [...new Set(activeScopes.flatMap((scope) => scope.issueIds))]
+          : options.issueIds
+            ? [...new Set(options.issueIds)]
+            : null;
 
         const firstApprovalLink = db
           .select({ issueId: sql<string>`first_link.issue_id`.as("issue_id") })
@@ -682,6 +698,7 @@ export function decisionHistoryService(db: Db) {
                 issueTitle: issues.title,
                 agentId: agents.id,
                 agentName: agents.name,
+                agentVisibility: agents.visibility,
                 projectId: projects.id,
                 projectName: projects.name,
                 title: issueThreadInteractions.title,
@@ -690,8 +707,17 @@ export function decisionHistoryService(db: Db) {
                 resolvedByUserId: issueThreadInteractions.resolvedByUserId,
                 resolvedByAgentId: issueThreadInteractions.resolvedByAgentId,
                 kind: issueThreadInteractions.kind,
-                payload: issueThreadInteractions.payload,
-                result: issueThreadInteractions.result,
+                payloadTarget: sql<unknown>`${issueThreadInteractions.payload} -> 'target'`,
+                result: sql<unknown>`case
+                  when ${issueThreadInteractions.result} is null then null
+                  when ${issueThreadInteractions.kind} = 'request_item_verdicts' then ${issueThreadInteractions.result}
+                  else jsonb_build_object(
+                    'outcome', ${issueThreadInteractions.result} -> 'outcome',
+                    'summary', ${issueThreadInteractions.result} -> 'summary',
+                    'reason', ${issueThreadInteractions.result} -> 'reason',
+                    'cancellationReason', ${issueThreadInteractions.result} -> 'cancellationReason'
+                  )
+                end`,
               })
                 .from(issueThreadInteractions)
                 .innerJoin(issues, and(eq(issues.id, issueThreadInteractions.issueId), eq(issues.companyId, companyId)))
@@ -721,6 +747,7 @@ export function decisionHistoryService(db: Db) {
                 issueTitle: issues.title,
                 agentId: agents.id,
                 agentName: agents.name,
+                agentVisibility: agents.visibility,
                 projectId: projects.id,
                 projectName: projects.name,
                 title: decisions.title,
@@ -729,7 +756,7 @@ export function decisionHistoryService(db: Db) {
                 resolvedByUserId: decisions.decidedByUserId,
                 chosenOptionId: decisions.chosenOptionId,
                 options: decisions.options,
-                metadata: decisions.metadata,
+                cancelReason: sql<string | null>`${decisions.metadata} ->> 'cancelReason'`,
               })
                 .from(decisions)
                 .innerJoin(issues, and(eq(issues.id, decisions.originIssueId), eq(issues.companyId, companyId)))
@@ -794,10 +821,11 @@ export function decisionHistoryService(db: Db) {
                   issueTitle: issues.title,
                   agentId: agents.id,
                   agentName: agents.name,
+                  agentVisibility: agents.visibility,
                   projectId: projects.id,
                   projectName: projects.name,
                   type: approvals.type,
-                  payload: approvals.payload,
+                  payload: sql<Record<string, unknown>>`jsonb_build_object('title', ${approvals.payload} -> 'title', 'summary', ${approvals.payload} -> 'summary')`,
                   outcome: approvals.status,
                   resolvedAt: approvalTime,
                   resolvedByUserId: approvals.decidedByUserId,
@@ -811,6 +839,14 @@ export function decisionHistoryService(db: Db) {
                 .where(and(
                   eq(approvals.companyId, companyId),
                   sql`${approvals.status} <> 'pending'`,
+                  allScopedIssueIds && allScopedIssueIds.length > 0
+                    ? sql`exists (
+                        select 1 from ${issueApprovals} scoped_ia
+                        where scoped_ia.company_id = ${companyId}
+                          and scoped_ia.approval_id = ${approvals.id}
+                          and scoped_ia.issue_id = any(${sql.param(allScopedIssueIds)}::uuid[])
+                      )`
+                    : undefined,
                   or(isNull(firstApprovalLink.issueId), and(isNotNull(issues.id), readable)),
                   approvalOutcome,
                   approvalScope,
@@ -824,8 +860,10 @@ export function decisionHistoryService(db: Db) {
                 .limit(limit + 1),
             );
 
-        const interactionItems: DecisionHistoryItem[] = interactionRows.map(({ kind, payload, result, ...row }) => {
-          const target = decisionHistoryTarget(payload);
+        const privateAgentIds = new Set<string>();
+        const interactionItems: DecisionHistoryItem[] = interactionRows.map(({ kind, payloadTarget, result, agentVisibility, ...row }) => {
+          if (row.agentId && agentVisibility === "private") privateAgentIds.add(row.agentId);
+          const target = decisionHistoryTarget({ target: payloadTarget });
           return { ...row, title: row.title ?? row.issueTitle, resolvedAt: new Date(row.resolvedAt!).toISOString(),
             id: `issue_thread_interaction:${row.sourceId}`, sourceKind: "issue_thread_interaction",
             label: interactionHistoryLabel({ kind, status: row.outcome, result, resolvedByUserId: row.resolvedByUserId }),
@@ -834,7 +872,8 @@ export function decisionHistoryService(db: Db) {
             reason: interactionHistoryReason(result), target,
             href: decisionHistoryHref(resolvedCompany.prefix, row.issueIdentifier ?? row.issueId, "issue_thread_interaction", row.sourceId, target) };
         });
-        const decisionItems: DecisionHistoryItem[] = decisionRows.map(({ chosenOptionId, options: choices, metadata, ...row }) => {
+        const decisionItems: DecisionHistoryItem[] = decisionRows.map(({ chosenOptionId, options: choices, cancelReason, agentVisibility, ...row }) => {
+          if (row.agentId && agentVisibility === "private") privateAgentIds.add(row.agentId);
           const chosenLabel = choices.find((choice) => choice.id === chosenOptionId)?.label ?? null;
           return {
             ...row, id: `decision:${row.sourceId}`, sourceKind: "decision", resolvedByAgentId: null,
@@ -843,11 +882,12 @@ export function decisionHistoryService(db: Db) {
               : row.outcome === "cancelled" ? HISTORY_OUTCOME_LABELS[row.resolvedByUserId ? "withdrawn_by_user" : "cancelled"] : "Decision recorded"),
             action: decisionHistoryAction({ status: row.outcome, resolvedByUserId: row.resolvedByUserId, chosenLabel }),
             resultOutcome: row.outcome === "cancelled" && row.resolvedByUserId ? "withdrawn" : null,
-            reason: interactionHistoryReason({ reason: metadata.cancelReason }),
+            reason: interactionHistoryReason({ reason: cancelReason }),
             href: decisionHistoryHref(resolvedCompany.prefix, row.issueIdentifier ?? row.issueId, "decision", row.sourceId, null),
           };
         });
-        const approvalItems: DecisionHistoryItem[] = approvalRows.map(({ type, payload, decisionNote, ...row }) => {
+        const approvalItems: DecisionHistoryItem[] = approvalRows.map(({ type, payload, decisionNote, agentVisibility, ...row }) => {
+          if (row.agentId && agentVisibility === "private") privateAgentIds.add(row.agentId);
           const withdrawn = row.outcome === "cancelled" && row.resolvedByUserId != null;
           return {
             ...row, id: `approval:${row.sourceId}`, sourceKind: "approval", resolvedByAgentId: null,
@@ -862,6 +902,33 @@ export function decisionHistoryService(db: Db) {
           };
         });
         const page = pageDecisionHistory([...interactionItems, ...decisionItems, ...approvalItems], limit, sort);
+        if (options.actor && page.items.length > 0) {
+          const candidateAgentIds = [
+            ...new Set(
+              page.items.flatMap((item) => [
+                ...(item.agentId && privateAgentIds.has(item.agentId) ? [item.agentId] : []),
+                ...(item.resolvedByAgentId ? [item.resolvedByAgentId] : []),
+              ]),
+            ),
+          ];
+          if (candidateAgentIds.length > 0) {
+            const readableAgentIds = await filterReadableAgentIdsForAttention(
+              db,
+              companyId,
+              options.actor,
+              candidateAgentIds,
+            );
+            for (const item of page.items) {
+              if (item.agentId && privateAgentIds.has(item.agentId) && !readableAgentIds.has(item.agentId)) {
+                item.agentId = null;
+                item.agentName = null;
+              }
+              if (item.resolvedByAgentId && !readableAgentIds.has(item.resolvedByAgentId)) {
+                item.resolvedByAgentId = null;
+              }
+            }
+          }
+        }
         const handledFor = await timing.time("handled_for", () => handledForBySource(db, companyId, page.items));
         for (const item of page.items) item.handledForUserId = handledFor.get(item.id) ?? null;
         setRootAttrs({ "attention.history.item_count": page.items.length });

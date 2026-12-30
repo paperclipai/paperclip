@@ -267,6 +267,32 @@ first failure. A longer provider cooldown takes precedence. Restarts, phase
 changes and rescans do not replenish the budget. Existing stricter execution
 retry limits remain separate.
 
+### Limit for work without a person
+
+Each recovery path has its own cap. Some of these caps start again after a
+succeeded run or when another path takes over. One more limit covers the whole
+task, whatever started its runs. It is checked each time a queued run is
+claimed (`server/src/services/recovery/unattended-work-limit.ts`). It counts
+the runs that reached a provider since a person last acted on the task:
+
+| Counted | Last 6 hours | Last 24 hours |
+| --- | --- | --- |
+| Restarts that Paperclip made (retry, continuation, repair) | 12 | 24 |
+| All runs, including monitors, other agents and child tasks | 40 | 100 |
+| Tokens of at least 4 restarts, with cached input at one tenth | 10 million | - |
+
+At a limit, the queued run is cancelled before it starts. The task becomes
+`blocked`, or keeps its review status. It gets one notice and an
+`unattended_work_limit_reached` recovery action. The activity log records
+`issue.unattended_work_limit_reached`, and the server log has a warning with
+the event `unattended_work_limit.reached`.
+
+Only a person starts the count again, with a message, **Retry** or another
+change to the task. Time alone does not. A Retry that Paperclip makes in a
+person's name, after a restart or a provider limit reset, does not count as a
+person. Automatic GitHub review requests count as chat messages, so they do
+start the count again.
+
 The maintenance sweep classifies at most 50 historical records per tick.
 Indexed source queries and durable policy markers prevent repeat adoption.
 It includes retained leases, legacy runs without native descriptors, exhausted

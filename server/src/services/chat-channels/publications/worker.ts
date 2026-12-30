@@ -31,6 +31,7 @@ import {
 import { chatCredentialMutationLease, CREDENTIAL_MUTATION_LEASE_TTL_MS, type CredentialMutationLeaseGuard } from "../../chat-credential-mutation-lease.js";
 
 import { slackExplicitPublicationDuplicate } from "../../connectors/slack-publication.js";
+import { microsoftTeamsExplicitPublicationDuplicate } from "../../connectors/microsoft-teams-publication.js";
 
 import { PhotonError } from "../../photon/cloud.js";
 
@@ -41,8 +42,6 @@ import {
   and,
   eq,
   inArray,
-  lt,
-  or,
   sql,
 } from "drizzle-orm";
 
@@ -89,8 +88,9 @@ import {
   shouldStreamSafePublicationText,
 } from "../../chat-publication-stream.js";
 
-import { publicationTransportOrderKey } from "./order.js";
+import { earlierPublicationBlocksRow } from "./order.js";
 import { isExplicitOperatorPublication } from "./policy.js";
+import { chatConversationColumnsWithoutGuidance } from "../conversation-columns.js";
 import type { EndpointRecord } from "../runtime-types.js";
 import type { createChatPublicationAuthorization } from "./authorization.js";
 import type { createChatPublicationTaskControl } from "./task-control.js";
@@ -137,7 +137,13 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
     },
   ): Promise<string[]> {
     if (
-      !["discord", "slack", "telegram", "github"].includes(input.endpoint.provider)
+      ![
+        "discord",
+        "slack",
+        "telegram",
+        "github",
+        "microsoft-teams",
+      ].includes(input.endpoint.provider)
     ) return [];
     const runId = input.closedProgressRunId ??
       (await receiptReactionCompletionRunId(tx, input.publication, input.payload));
@@ -398,28 +404,25 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
       });
       return;
     }
+    const explicitTeamsDelivery = await microsoftTeamsExplicitPublicationDuplicate(db, publication);
+    if (explicitTeamsDelivery === "unresolved") {
+      return;
+    }
+    if (explicitTeamsDelivery === "delivered") {
+      await db.transaction(async (tx) => {
+        await notifyChatPublicationWork(tx, publication);
+        return tx.update(chatPublications).set({ state: "cancelled", redactedError: "Identical response already delivered by Microsoft Teams tool", updatedAt: new Date() }).where(and(eq(chatPublications.id, publication.id), inArray(chatPublications.state, ["pending", "retry"])));
+      });
+      return;
+    }
     const earlierOpenPublication = await db
       .select({ id: chatPublications.id })
       .from(chatPublications)
       .where(
         and(
+          eq(chatPublications.companyId, publication.companyId),
           eq(chatPublications.conversationId, publication.conversationId),
-          or(
-            lt(chatPublications.createdAt, publication.createdAt),
-            and(
-              eq(chatPublications.createdAt, publication.createdAt),
-              lt(
-                publicationTransportOrderKey(chatPublications),
-                publication.payload.transportPart?.orderKey ?? publication.id,
-              ),
-            ),
-          ),
-          inArray(chatPublications.state, [
-            "pending",
-            "retry",
-            "streaming",
-            "delivery_unknown",
-          ]),
+          earlierPublicationBlocksRow(chatPublications, publication),
         ),
       )
       .limit(1)
@@ -476,7 +479,7 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
             .where(eq(chatEndpoints.id, publication.endpointId))
             .then((result) => result[0] ?? null),
           db
-            .select()
+            .select(chatConversationColumnsWithoutGuidance)
             .from(chatConversations)
             .where(eq(chatConversations.id, publication.conversationId))
             .then((result) => result[0] ?? null),
@@ -777,9 +780,11 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
               // identity until conditional settlement.
               if (authorizationClaim.preparedText !== null)
                 payload = { ...payload, text: authorizationClaim.preparedText };
-              const telegramDraft =
+              let telegramDraft: Awaited<ReturnType<typeof reserveTelegramPublicationDraft>> | null = null;
+              if (
                 authorizationClaim.endpoint.provider === "telegram" &&
                 authorizationClaim.conversation.isDirectMessage &&
+                !publication.idempotencyKey.startsWith("control:") &&
                 !replaceProviderMessageId &&
                 !payload.transportPart &&
                 !payload.card &&
@@ -791,15 +796,21 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                   authorizationClaim.endpoint,
                   currentPublicationRuntimeContext,
                 ))
-                  ? await reserveTelegramPublicationDraft({
-                      endpoint: authorizationClaim.endpoint,
-                      conversation: authorizationClaim.conversation,
-                      publication,
-                      text: renderPublicationTransportText(payload),
-                      credentialLease,
-                      runtimeContext: currentPublicationRuntimeContext,
-                    })
-                  : null;
+              ) {
+                try {
+                  telegramDraft = await reserveTelegramPublicationDraft({
+                    endpoint: authorizationClaim.endpoint,
+                    conversation: authorizationClaim.conversation,
+                    publication,
+                    text: renderPublicationTransportText(payload),
+                    credentialLease,
+                    runtimeContext: currentPublicationRuntimeContext,
+                  });
+                } catch (error) {
+                  await settlePublicationFailure(error, credentialLease, "not_started");
+                  return;
+                }
+              }
               let stageSlackForm: Exclude<Awaited<ReturnType<NonNullable<PublicationWorkerOptions["prepareSlackFormPublication"]>>>, ChatPublicationPreparationWait> | undefined;
               try {
                 const preparation = await options.prepareSlackFormPublication?.(authorizationClaim.endpoint, publication);

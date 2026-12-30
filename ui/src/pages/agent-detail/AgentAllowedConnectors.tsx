@@ -6,6 +6,7 @@ import { AgentPanel } from "@/components/agent-detail/AgentPanels";
 import { Button } from "@/components/ui/button";
 import { Link } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
+import { toolApplicationsQuery } from "@/lib/tools-queries";
 import { AppLogo } from "../apps/AppLogo";
 
 const SHOWN_LOGOS = 3;
@@ -23,12 +24,7 @@ export function AgentAllowedConnectors({ agentId, companyId }: { agentId: string
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
-  const applications = useQuery({
-    queryKey: queryKeys.tools.applications(companyId),
-    queryFn: ({ signal }) => toolsApi.listApplications(companyId, { signal }),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
+  const applications = useQuery(toolApplicationsQuery(companyId));
 
   const apps = useMemo(() => {
     const connectionApp = new Map((connections.data?.connections ?? []).map((connection) => [connection.id, connection.applicationId]));

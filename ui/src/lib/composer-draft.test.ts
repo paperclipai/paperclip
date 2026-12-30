@@ -96,9 +96,9 @@ describe("task draft upload receipts", () => {
     expect(loaded?.request?.body === body).toBe(true);
   });
 
-  it("keeps chat drafts and pending submission fences within the current tab", () => {
+  it.each(["agent-chat-draft:company:user:agent", "project-chat-draft:company:user:project:people"])("keeps %s and its pending submission fence within the current tab", (key) => {
     sessionStorage.clear();
-    const chatKey = "paperclip:agent-chat-draft:company:user:agent";
+    const chatKey = `paperclip:${key}`;
     saveDraft(chatKey, "My chat draft");
     saveDraftSubmission(chatKey, { attemptId: id, reviewed: false });
     expect(loadDraft(chatKey)).toBe("My chat draft");

@@ -5,7 +5,13 @@ import { createOAuthClientProtocol, storedOAuthTokenEndpointAuthMethod } from ".
 import { deleteGoogleContentWhenAccessEnds } from "../connections/google-content-retention.js";
 import { connectionHasOAuthCredential } from "../connections/first-sign-in.js";
 import { oauthConfig, normalizeOauthScopes } from "./metadata.js";
-import { emitConnectionUpdated } from "../../connector-telemetry.js";
+import {
+  classifyServerConnectionError,
+  connectorKeyForConnection,
+  emitConnectionError,
+  emitConnectionUpdated,
+  serverDomainForConnection,
+} from "../../connector-telemetry.js";
 import { and, eq, sql } from "drizzle-orm";
 import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../../assigned-mcp-invalidation-guard.js";
 import type { Db } from "@paperclipai/db";
@@ -105,6 +111,17 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
     if (updated) {
       await syncCredentialBindings(updated);
       emitConnectionUpdated(updated, connection, "credential_refresh");
+      const connectorKey = connectorKeyForConnection(updated);
+      emitConnectionError({
+        companyId: updated.companyId,
+        connectorKind: "tool",
+        connectorKey,
+        authMethod: updated.authKind === "oauth" ? "oauth" : "unknown",
+        stage: "refresh",
+        flow: "credential_refresh",
+        errorCode: guard.accessEndedAtProvider ? "provider_access_ended" : "refresh_failed",
+        serverDomain: serverDomainForConnection(updated, connectorKey),
+      });
     }
     return updated ?? null;
   }
@@ -263,6 +280,17 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
           reconnectUrl: connectionReconnectUrl(connection),
         });
       }
+      const connectorKey = connectorKeyForConnection(connection);
+      emitConnectionError({
+        companyId: connection.companyId,
+        connectorKind: "tool",
+        connectorKey,
+        authMethod: machineSignIn ? "client_credentials" : connection.authKind === "oauth" ? "oauth" : "unknown",
+        stage: "refresh",
+        flow: "credential_refresh",
+        ...classifyServerConnectionError(error, "oauth_refresh_failed"),
+        serverDomain: serverDomainForConnection(connection, connectorKey),
+      });
       throw error;
     }
     // Rotating providers invalidate the submitted refresh token immediately.

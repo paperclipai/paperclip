@@ -24,8 +24,7 @@ import { AGENT_ADAPTER_TYPES } from "@paperclipai/shared";
 import { teamCatalogApi } from "../api/teamCatalog";
 import { agentsApi } from "../api/agents";
 import { getAdapterLabel } from "../adapters/adapter-display-registry";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { unrestrictedCloudHarnessPolicy, type CloudHarnessPolicy } from "@/lib/cloud-harness-policy";
 import {
   useAdapterRegistryLoaded,
@@ -130,12 +129,11 @@ const TEAM_INSTALL_FORBIDDEN_ADAPTER_TYPES = new Set(["process", "http"]);
 export function listTeamInstallAdapterTypes(
   disabledTypes: Set<string>,
   adapterRegistryLoaded: boolean,
-  cloud = false,
   harnessPolicy: CloudHarnessPolicy = unrestrictedCloudHarnessPolicy,
 ) {
   return AGENT_ADAPTER_TYPES.filter(
     (type) =>
-      (!cloud || harnessPolicy.isCloudHarnessAllowed(type)) &&
+      harnessPolicy.isCloudHarnessAllowed(type) &&
       !TEAM_INSTALL_FORBIDDEN_ADAPTER_TYPES.has(type) &&
       !disabledTypes.has(type) &&
       (type !== "paperclip_runner" || adapterRegistryLoaded),
@@ -145,11 +143,11 @@ export function listTeamInstallAdapterTypes(
 export function resolveTeamInstallAdapterType(
   requestedType: string,
   selectableAdapterTypes: readonly string[],
-  { cloud = false, adapterConfig = {}, harnessPolicy = unrestrictedCloudHarnessPolicy, nativeRunnerAvailable = selectableAdapterTypes.includes("paperclip_runner") }: {
-    cloud?: boolean; adapterConfig?: Record<string, unknown>; harnessPolicy?: CloudHarnessPolicy; nativeRunnerAvailable?: boolean;
+  { adapterConfig = {}, harnessPolicy = unrestrictedCloudHarnessPolicy, nativeRunnerAvailable = selectableAdapterTypes.includes("paperclip_runner") }: {
+    adapterConfig?: Record<string, unknown>; harnessPolicy?: CloudHarnessPolicy; nativeRunnerAvailable?: boolean;
   } = {},
 ) {
-  const profileAllowed = !cloud || harnessPolicy.isCloudHarnessAllowed(requestedType, adapterConfig);
+  const profileAllowed = harnessPolicy.isCloudHarnessAllowed(requestedType, adapterConfig);
   // A saved native profile can be allowed even when the default Codex profile
   // is excluded. Keep that profile without adding an invalid generic fallback.
   if (profileAllowed && (selectableAdapterTypes.includes(requestedType) || (requestedType === "paperclip_runner" && nativeRunnerAvailable))) return requestedType;
@@ -162,11 +160,10 @@ export function resolveTeamInstallAdapterType(
 function teamInstallSelectionConfig(
   source: { adapterType: string; adapterConfig: Record<string, unknown> },
   overrideType: string | undefined,
-  cloud: boolean,
   harnessPolicy: CloudHarnessPolicy,
 ) {
   const preserveSource = !overrideType || (overrideType === source.adapterType
-    && (!cloud || harnessPolicy.isCloudHarnessAllowed(source.adapterType, source.adapterConfig)));
+    && harnessPolicy.isCloudHarnessAllowed(source.adapterType, source.adapterConfig));
   return preserveSource ? source.adapterConfig : {};
 }
 
@@ -1115,11 +1112,10 @@ export function TeamInstallerDialog({
   const disabledAdapterTypes = useDisabledAdaptersSync({ enabled: open });
   const adapterRegistryLoaded = useAdapterRegistryLoaded({ enabled: open });
   const nativeRunnerAvailable = adapterRegistryLoaded && !disabledAdapterTypes.has("paperclip_runner");
-  const cloud = Boolean(useCloudInstance());
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
   const selectableAdapterTypes = useMemo(
-    () => listTeamInstallAdapterTypes(disabledAdapterTypes, adapterRegistryLoaded, cloud, harnessPolicy),
-    [adapterRegistryLoaded, disabledAdapterTypes, cloud, harnessPolicy],
+    () => listTeamInstallAdapterTypes(disabledAdapterTypes, adapterRegistryLoaded, harnessPolicy),
+    [adapterRegistryLoaded, disabledAdapterTypes, harnessPolicy],
   );
 
   // Step 1 — target manager
@@ -1189,20 +1185,20 @@ export function TeamInstallerDialog({
     for (const [slug, adapterType] of Object.entries(adapterOverrides)) {
       if (adapterType) {
         const source = previewResult?.portabilityPreview.manifest.agents.find(agent => agent.slug === slug);
-        const adapterConfig = source ? teamInstallSelectionConfig(source, adapterType, cloud, harnessPolicy) : {};
+        const adapterConfig = source ? teamInstallSelectionConfig(source, adapterType, harnessPolicy) : {};
         const resolvedAdapterType = resolveTeamInstallAdapterType(
           adapterType,
           selectableAdapterTypes,
-          { cloud, adapterConfig, harnessPolicy, nativeRunnerAvailable },
+          { adapterConfig, harnessPolicy, nativeRunnerAvailable },
         );
         if (!resolvedAdapterType) {
           throw new Error("Enable a legacy adapter before installing this team.");
         }
-        if (cloud && source?.adapterType === "paperclip_runner" && resolvedAdapterType === source.adapterType
+        if (harnessPolicy.restricted && source?.adapterType === "paperclip_runner" && resolvedAdapterType === source.adapterType
           && harnessPolicy.isCloudHarnessAllowed(source.adapterType, source.adapterConfig)) continue;
         overrides[slug] = {
           adapterType: resolvedAdapterType,
-          ...(cloud ? { adapterConfig: resolvedAdapterType === "paperclip_runner" ? { provider: "codex" } : {} } : {}),
+          ...(harnessPolicy.restricted ? { adapterConfig: resolvedAdapterType === "paperclip_runner" ? { provider: "codex" } : {} } : {}),
         };
       }
     }
@@ -1211,14 +1207,14 @@ export function TeamInstallerDialog({
       const adapterType = resolveTeamInstallAdapterType(
         agent.adapterType,
         selectableAdapterTypes,
-        { cloud, adapterConfig: agent.adapterConfig, harnessPolicy, nativeRunnerAvailable },
+        { adapterConfig: agent.adapterConfig, harnessPolicy, nativeRunnerAvailable },
       );
       if (!adapterType) {
         throw new Error("Enable a legacy adapter before installing this team.");
       }
-      if (adapterType !== agent.adapterType || (cloud && !harnessPolicy.isCloudHarnessAllowed(agent.adapterType, agent.adapterConfig))) {
+      if (adapterType !== agent.adapterType || !harnessPolicy.isCloudHarnessAllowed(agent.adapterType, agent.adapterConfig)) {
         overrides[agent.slug] = { adapterType,
-          ...(cloud ? { adapterConfig: adapterType === "paperclip_runner" ? { provider: "codex" } : {} } : {}),
+          ...(harnessPolicy.restricted ? { adapterConfig: adapterType === "paperclip_runner" ? { provider: "codex" } : {} } : {}),
         };
       }
     }
@@ -1295,7 +1291,7 @@ export function TeamInstallerDialog({
         !resolveTeamInstallAdapterType(
           adapterOverrides[agent.slug] ?? agent.adapterType,
           selectableAdapterTypes,
-          { cloud, adapterConfig: teamInstallSelectionConfig(agent, adapterOverrides[agent.slug], cloud, harnessPolicy), harnessPolicy, nativeRunnerAvailable },
+          { adapterConfig: teamInstallSelectionConfig(agent, adapterOverrides[agent.slug], harnessPolicy), harnessPolicy, nativeRunnerAvailable },
         ),
     ),
   );
@@ -1392,7 +1388,6 @@ export function TeamInstallerDialog({
                 onRename={(slug, name) => setNameOverrides((cur) => ({ ...cur, [slug]: name }))}
                 adapterOverrides={adapterOverrides}
                 selectableAdapterTypes={selectableAdapterTypes}
-                cloud={cloud}
                 harnessPolicy={harnessPolicy}
                 nativeRunnerAvailable={nativeRunnerAvailable}
                 onAdapterChange={(slug, adapterType) => setAdapterOverrides((cur) => ({ ...cur, [slug]: adapterType }))}
@@ -1819,7 +1814,6 @@ export function StepPreview({
   onRename,
   adapterOverrides,
   selectableAdapterTypes,
-  cloud = false,
   harnessPolicy = unrestrictedCloudHarnessPolicy,
   nativeRunnerAvailable = selectableAdapterTypes.includes("paperclip_runner"),
   onAdapterChange,
@@ -1839,7 +1833,6 @@ export function StepPreview({
   onRename: (slug: string, name: string) => void;
   adapterOverrides: Record<string, string>;
   selectableAdapterTypes: readonly string[];
-  cloud?: boolean;
   harnessPolicy?: CloudHarnessPolicy;
   nativeRunnerAvailable?: boolean;
   onAdapterChange: (slug: string, adapterType: string) => void;
@@ -1970,11 +1963,11 @@ export function StepPreview({
         <PreviewSection title={`Adapter selection · ${manifestAgents.length}`}>
           {manifestAgents.map((agent) => {
             const savedRunnerSelectable = agent.adapterType === "paperclip_runner" && nativeRunnerAvailable
-              && (!cloud || harnessPolicy.isCloudHarnessAllowed(agent.adapterType, agent.adapterConfig));
+              && harnessPolicy.isCloudHarnessAllowed(agent.adapterType, agent.adapterConfig);
             const selected = resolveTeamInstallAdapterType(
               adapterOverrides[agent.slug] ?? agent.adapterType,
               selectableAdapterTypes,
-              { cloud, adapterConfig: teamInstallSelectionConfig(agent, adapterOverrides[agent.slug], cloud, harnessPolicy), harnessPolicy, nativeRunnerAvailable },
+              { adapterConfig: teamInstallSelectionConfig(agent, adapterOverrides[agent.slug], harnessPolicy), harnessPolicy, nativeRunnerAvailable },
             );
             return (
               <li key={agent.slug} className="flex items-center gap-2 px-3 py-2 text-sm">

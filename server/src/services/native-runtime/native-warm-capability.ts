@@ -26,15 +26,19 @@ export function supportsNativeWarmFiles(profile: WarmProviderSelection): boolean
 const PER_TURN_ONLY_BACKENDS: ReadonlySet<PaperclipRunnerProviderProfile["backend"]> = new Set([
   "openai_dot_mcp",
   "grok_bot_mcp",
+  "claude_duet_mcp",
   "muse_external",
   "cursor_cloud_api",
+  "azure_foundry_agent_api",
 ]);
 
 const DECLARED_PROVIDER_BACKENDS: ReadonlyMap<string, PaperclipRunnerProviderProfile["backend"]> = new Map([
   ["openai_dot", "openai_dot_mcp"],
   ["grok_bot", "grok_bot_mcp"],
+  ["claude_duet", "claude_duet_mcp"],
   ["muse", "muse_external"],
   ["cursor_cloud", "cursor_cloud_api"],
+  ["azure_foundry", "azure_foundry_agent_api"],
 ]);
 
 function resolveDeclaredWarmProviderSelection(adapterConfig: unknown): WarmProviderSelection | null {
@@ -51,7 +55,7 @@ function resolveDeclaredWarmProviderSelection(adapterConfig: unknown): WarmProvi
  * Harnesses whose native sessions must always run per-turn (never warm), shared
  * by both the heartbeat native session policy and the run-scoped environment
  * lifecycle view (plugin task and sandbox lease retention):
- * - `openai_dot_mcp`, `grok_bot_mcp`, `muse_external`, and `cursor_cloud_api`:
+ * - `openai_dot_mcp`, `grok_bot_mcp`, `claude_duet_mcp`, `muse_external`, and `cursor_cloud_api`:
  *   external/cloud-hosted backends whose configuration validators accept only a
  *   per-turn lifecycle.
  */
@@ -88,8 +92,9 @@ export function requiresPerTurnOutsideTaskHostForConfig(adapterConfig: unknown):
 /**
  * Harnesses whose warm session is proven with a managed AI account outside a
  * plugin task host. Add one only with successful warm follow-up runs.
- * Copilot carries a token in its fenced session environment, not a temporary
- * auth file; a credential generation change retires the exact warm owner.
+ * Copilot and Claude API-key accounts carry a token in their fenced session
+ * environment, not a temporary auth file; a credential generation change
+ * retires the exact warm owner.
  */
 export function supportsManagedNativeWarmSession(
   profile: WarmProviderSelection,
@@ -97,20 +102,20 @@ export function supportsManagedNativeWarmSession(
 ): boolean {
   return profile.backend === "codex_app_server" ||
     (profile.backend === "acpx_runtime" && profile.acpxAgent === "copilot" &&
-      attribution?.provider === "github" && attribution.method === "api_key");
+      attribution?.provider === "github" && attribution.method === "api_key") ||
+    (profile.backend === "acpx_runtime" && profile.acpxAgent === "claude" &&
+      attribution?.provider === "anthropic" && attribution.method === "api_key");
 }
 
 /**
  * Harnesses measured to start a follow-up turn faster on a live runner
  * (doc/plans/2026-11-07-warm-follow-up-ttft.md, doc/plans/2026-11-08-large-workspace-speed.md).
- * Locally, ACPX harnesses (Claude) relaunch their provider process on every
- * follow-up turn, so warm does not shorten their follow-up. On a remote sandbox
- * the dominant cost is a new sandbox and a full workspace upload, so Claude
- * gains from warm there too.
+ * An idle warm Claude runner replaces its provider process before the next
+ * message arrives, so the follow-up adopts a ready process.
  */
-export function defaultsToWarmFollowUp(profile: WarmProviderSelection, target: "local" | "remote_sandbox"): boolean {
+export function defaultsToWarmFollowUp(profile: WarmProviderSelection, _target: "local" | "remote_sandbox"): boolean {
   if (profile.backend === "codex_app_server" || profile.backend === "opencode_server") return true;
-  return target === "remote_sandbox" && profile.backend === "acpx_runtime" && profile.acpxAgent === "claude";
+  return profile.backend === "acpx_runtime" && profile.acpxAgent === "claude";
 }
 
 /**

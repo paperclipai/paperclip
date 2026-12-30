@@ -13,6 +13,10 @@ export type {
   IssueThreadInteractionBase,
   IssueThreadInteractionContinuationPolicy,
   IssueThreadInteractionStatus,
+  RecommendRoutineTemplateDecision,
+  RecommendRoutineTemplateInteraction,
+  RecommendRoutineTemplatePayload,
+  RecommendRoutineTemplateResult,
   RequestCheckboxConfirmationInteraction,
   RequestCheckboxConfirmationOption,
   RequestCheckboxConfirmationPayload,
@@ -119,6 +123,8 @@ export function isIssueThreadInteraction(
       || candidate.kind === "request_item_verdicts"
       || candidate.kind === "request_decision_view"
       || candidate.kind === "connection_intent"
+      || candidate.kind === "suggest_routine"
+      || candidate.kind === "recommend_routine_template"
     );
 }
 
@@ -324,6 +330,14 @@ export function buildIssueThreadInteractionSummary(
     if (interaction.status === "rejected") return "Routine offer declined";
     if (interaction.status !== "pending") return "Routine offer closed";
     return `Repeat ${interaction.payload.title}?`;
+  }
+
+  if (interaction.kind === "recommend_routine_template") {
+    const title = interaction.result?.routineTitle ?? interaction.payload.recommendedTitle;
+    if (interaction.status === "accepted") return `Routine installed: ${title}`;
+    if (interaction.status === "rejected") return "Skipped routine recommendation";
+    if (interaction.status !== "pending") return "Routine recommendation closed";
+    return `Recommended routine: ${title}`;
   }
 
   if (interaction.kind === "propose_responsibility_bar") {

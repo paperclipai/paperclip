@@ -12,6 +12,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { CHAT_CONTROL_RECOVERY_ADMISSION_KEY } from "../chat-control-recovery-stop.js";
 import { buildNativeRuntimeContext, materializeSelectedSkills, rehydratePinnedSkillAssets } from "../native-runtime/runtime-context.js";
+import { subscribeCompanyLiveEvents } from "../live-events.js";
 import { applyConnectorSkills } from "../connector-runtime.js";
 import * as storageModule from "../../storage/index.js";
 import { createStorageService } from "../../storage/service.js";
@@ -32,11 +33,15 @@ import { nativeControllerMigrationDescriptor } from "../native-runtime/native-se
 import { prepareAndSelectHeartbeatRuntime, selectHeartbeatRuntime, type HeartbeatRuntimeSelectionInput } from "./runtime-selection.js";
 import { ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { resolveRunnerEnvironmentForRun, resolveWarmRunnerIdleTimeoutMsForRun } from "../runner-environment-lifecycle.js";
+import { ensureNativeCompletionContract } from "../native-runtime/completion-contracts.js";
 import { reserveRunBudget } from "../budget-reservations.js";
 import { legacyControllerClaim } from "../legacy-controller-lease.js";
 import { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { createHeartbeatInstructionWorkingCopy } from "./instruction-working-copy.js";
 import { environmentService } from "../environments.js";
+import * as dotRunnerBrokerModule from "../dot-runner-broker.js";
+import * as museRunnerBrokerModule from "../muse-runner-broker.js";
+import { resetTables } from "../../__tests__/helpers/reset-tables.js";
 
 // Keep the real contract, session, and runtime-selection transactions. Replace only
 // filesystem materialization and sandbox synchronization at their external boundaries.
@@ -64,10 +69,14 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     db = createDb(database.connectionString);
     await db.execute(sql`set client_min_messages = warning`);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); if (instructionRoot) await rm(instructionRoot, { recursive: true, force: true }); });
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
+    await database?.cleanup();
+    if (instructionRoot) await rm(instructionRoot, { recursive: true, force: true });
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterEach(() => vi.unstubAllEnvs());
   beforeEach(async () => {
-    await db.execute(sql`truncate table companies restart identity cascade`);
+    await resetTables(db, "companies");
     vi.clearAllMocks();
     vi.mocked(prepareNativeWorkspaceSync).mockResolvedValue(null);
     vi.mocked(buildNativeRuntimeContext).mockImplementation(async () => {
@@ -101,6 +110,55 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
   const read = (id: string) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)).then(rows => rows[0]!);
   const coordinators = (id: string) => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, id));
   const sandbox = { kind: "remote" as const, transport: "sandbox" as const, remoteCwd: "/workspace", reusableLeaseConfigured: false };
+
+  it.each(["grok_bot", "claude_duet", "muse"] as const)("keeps a managed %s task bound to its controller sandbox without workspace transfer", async (provider) => {
+    const { input, issue, run, agent } = await fixture();
+    const externalBindingId = randomUUID();
+    agent.adapterConfig = provider === "muse"
+      ? { provider: "muse", museBindingId: externalBindingId, allowUnmeteredProvider: true }
+      : { provider, externalBindingId, allowUnmeteredProvider: true };
+    await db.update(agents).set({ adapterConfig: agent.adapterConfig }).where(eq(agents.id, agent.id));
+    const lease = input.workspace.activeEnvironmentLease!.lease;
+    lease.providerLeaseId = `${provider}-managed-sandbox`;
+    const execute = vi.fn();
+    input.workspace.isDotRun = true;
+    input.workspace.executionTarget = { ...sandbox, leaseId: lease.id, runner: { execute } } as typeof input.workspace.executionTarget;
+    input.nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
+      persisted: run, enabled: true, grokEnabled: true, duetEnabled: true, museEnabled: true, runtimeConfig: {}, adapterConfig: agent.adapterConfig,
+      agent, issue, target: input.workspace.executionTarget, workspaceId: null,
+    });
+    const snapshot = vi.fn(async () => ({
+      bindingId: externalBindingId, bindingGeneration: 1, companyId: agent.companyId, agentId: agent.id,
+      acceptByUnixMs: Date.now() + 60_000, expiresAtUnixMs: Date.now() + 120_000,
+    }));
+    const originalMuseRunnerBroker = museRunnerBrokerModule.museRunnerBroker;
+    const originalDotRunnerBroker = dotRunnerBrokerModule.dotRunnerBroker;
+    const broker = provider === "muse"
+      ? vi.spyOn(museRunnerBrokerModule, "museRunnerBroker").mockImplementation((db) => ({ ...originalMuseRunnerBroker(db), snapshot }))
+      : vi.spyOn(dotRunnerBrokerModule, "dotRunnerBroker").mockImplementation((db) => ({ ...originalDotRunnerBroker(db), snapshot }));
+    const tempHome = await mkdtemp(join(tmpdir(), `paperclip-selection-${provider}-`));
+    vi.stubEnv("PAPERCLIP_HOME", tempHome);
+    const realWorkspaceSync = await vi.importActual<typeof import("../native-runtime/native-workspace-sync.js")>(
+      "../native-runtime/native-workspace-sync.js",
+    );
+    vi.mocked(prepareNativeWorkspaceSync).mockImplementationOnce(realWorkspaceSync.prepareNativeWorkspaceSync);
+    try {
+      expect(await selectHeartbeatRuntime(db, input)).toMatchObject({
+        selected: true, nativeWorkspaceSync: null, nativeExecution: {
+          provider: { kind: provider }, workspace: { access: "none", cwd: null },
+        },
+      });
+      expect(snapshot).toHaveBeenCalledWith(agent.companyId, agent.id, externalBindingId, ...(provider === "muse" ? [] : [provider]));
+      expect((await read(run.id)).runnerProfileJson?.nativeWorkspaceSync).toMatchObject({
+        controllerOnly: true, workspaceId: run.id, leaseId: lease.id,
+        providerLeaseId: lease.providerLeaseId, remoteCwd: sandbox.remoteCwd,
+      });
+      expect(execute).not.toHaveBeenCalled();
+    } finally {
+      broker.mockRestore();
+      await rm(tempHome, { recursive: true, force: true });
+    }
+  });
 
   it.each(["uninspected", "confirmed", "replaced"])("selects an independent native session after %s disk-only recovery", async placement => {
     const { input, run, issue } = await fixture();
@@ -370,12 +428,17 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
   it("keeps volume-backed local connector admission independent of object storage", async () => {
     const { input, run, storage, cleanup } = await connectorFixture(false);
     const put = vi.spyOn(storage, "putFile").mockRejectedValue(new Error("Local mode must not upload"));
+    const statuses: Array<Record<string, unknown>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(run.companyId, event => {
+      if (event.type === "heartbeat.run.status") statuses.push(event.payload);
+    });
     try {
       expect((await selectHeartbeatRuntime(db, input)).selected).toBe(true);
+      expect(statuses).toEqual([expect.objectContaining({ runId: run.id, status: "running", runtimeMode: "native" })]);
       expect((await read(run.id)).runnerProfileJson).not.toHaveProperty("nativeRuntimeSkillPreservation");
       expect(put).not.toHaveBeenCalled();
       expect(await hasLocalRuntimeSkillObligations(db)).toBe(true);
-    } finally { put.mockRestore(); await cleanup(); }
+    } finally { unsubscribe(); put.mockRestore(); await cleanup(); }
   });
 
   it("preserves preparation failure and skips runtime selection", async () => {
@@ -502,7 +565,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     const priorProfile = (await read(run.id)).runnerProfileJson;
     const processStartedAt = new Date(Date.now() - 60_000);
     await db.update(heartbeatRuns).set({ status: "succeeded", nativeSessionId: sessionId,
-      ...(priorIdentity ? { processPid: 11_356, processGroupId: 11_356, processStartedAt } : {}),
+      ...(priorIdentity ? { processPid: 11_356, processGroupId: 11_356, processStartedAt, processHostHash: "prior-process-space" } : {}),
       runnerProfileJson: { ...priorProfile, nativeExecutionInput: priorInput, sessionCheckpoint: {
         backendKind: "runner", driverKind: "codex_app_server", sessionId: "retained-provider-thread",
         providerSessionId: "retained-provider-thread", identity: { ...priorInput.binding, sessionId },
@@ -517,7 +580,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     if (!selected.selected) throw new Error("Expected follow-up native selection");
     const saved = await read(nextRun!.id);
     if (priorIdentity) {
-      expect(saved).toMatchObject({ processPid: 11_356, processGroupId: 11_356 });
+      expect(saved).toMatchObject({ processPid: 11_356, processGroupId: 11_356, processStartedAt, processHostHash: "prior-process-space" });
       expect(saved.runnerProfileJson?.inheritedProcessIdentityRunId).toBe(run.id);
       // Settled-process cleanup clears the predecessor before the follow-up's
       // accounting runs; the follow-up was refused before it launched.
@@ -536,6 +599,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
       expect(await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, nextRun!.id))).toEqual([]);
     } else {
       expect(saved.processPid).toBeNull();
+      expect(saved.processHostHash).toBeNull();
       expect(saved.runnerProfileJson?.inheritedProcessIdentityRunId).toBeUndefined();
     }
   });
@@ -1479,6 +1543,130 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     });
     expect(followUp.checkpoint).toBeNull();
     expect(followUp.normalizedSessionId).not.toBe(savedSessionId);
+  });
+
+  it("does not deadlock with an issue-then-run writer during native runtime selection", async () => {
+    const f = await fixture();
+    await claimPreparation(f);
+    let writerBlockedSelection = false;
+    let selectionEntered = false;
+    let selectionTxCalls = 0;
+    const origTx = db.transaction.bind(db);
+    const txSpy = vi.spyOn(db, "transaction").mockImplementation(((...args: Parameters<typeof db.transaction>) => {
+      if (selectionEntered) selectionTxCalls += 1;
+      return origTx(...args);
+    }) as typeof db.transaction);
+    let writer: Promise<void> | undefined;
+    f.input.beforeNativeRuntimeSelection = async () => {
+      let releaseWriter!: () => void;
+      const writerHoldsIssue = new Promise<void>((resolve) => {
+        releaseWriter = resolve;
+      });
+      writer = db.transaction(async (tx) => {
+        await tx.execute(sql`set local deadlock_timeout = '10s'`);
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issue.id)).for("update");
+        const [{ pid: writerPid }] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        releaseWriter();
+        for (let poll = 0; poll < 1_000 && !writerBlockedSelection; poll++) {
+          const rows = await db.execute(
+            sql`select 1 from pg_stat_activity where ${writerPid} = any(pg_blocking_pids(pid))`,
+          ) as unknown as Array<unknown>;
+          if (rows[0]) writerBlockedSelection = true;
+          else await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id)).for("update");
+      });
+      void writer.catch(() => {});
+      await writerHoldsIssue;
+      selectionEntered = true;
+    };
+
+    try {
+      const selected = await selectHeartbeatRuntime(db, f.input);
+      await writer;
+      expect(writerBlockedSelection).toBe(true);
+      expect(selected.selected).toBe(true);
+      expect(selectionTxCalls).toBe(1);
+      expect(await read(f.run.id)).toMatchObject({ runtimeMode: "native", nativeIssueId: f.issue.id });
+      expect(await coordinators(f.run.id)).toHaveLength(1);
+    } finally {
+      txSpy.mockRestore();
+      await Promise.allSettled(writer ? [writer] : []);
+    }
+  });
+
+  it("retries native runtime selection once on transient 40P01 without leaking rolled-back state", async () => {
+    const f = await fixture();
+    await claimPreparation(f);
+    let selectionTxCalls = 0;
+    const origTx = db.transaction.bind(db);
+    const txSpy = vi.spyOn(db, "transaction").mockImplementation(((...args: Parameters<typeof db.transaction>) => {
+      selectionTxCalls += 1;
+      return origTx(...args);
+    }) as typeof db.transaction);
+
+    await db.execute(sql`CREATE SEQUENCE test_runtime_selection_deadlock_seq`);
+    await db.execute(sql`
+      CREATE FUNCTION test_runtime_selection_deadlock_once() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF nextval('test_runtime_selection_deadlock_seq') = 1 THEN
+          RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01';
+        END IF;
+        RETURN NEW;
+      END
+      $$
+    `);
+    await db.execute(sql`
+      CREATE TRIGGER test_runtime_selection_deadlock_once
+      BEFORE INSERT ON native_run_finalizations
+      FOR EACH ROW EXECUTE FUNCTION test_runtime_selection_deadlock_once()
+    `);
+
+    try {
+      const selected = await selectHeartbeatRuntime(db, f.input);
+      expect(selected.selected).toBe(true);
+      expect(selectionTxCalls).toBe(2);
+      expect(f.input.stopControllerLease).toHaveBeenCalledOnce();
+      expect(await read(f.run.id)).toMatchObject({
+        runtimeMode: "native",
+        controllerBootId: null,
+        controllerLeaseExpiresAt: null,
+        executionStage: null,
+        nativeIssueId: f.issue.id,
+      });
+      expect(await coordinators(f.run.id)).toHaveLength(1);
+    } finally {
+      txSpy.mockRestore();
+      await db.execute(sql`DROP TRIGGER IF EXISTS test_runtime_selection_deadlock_once ON native_run_finalizations`);
+      await db.execute(sql`DROP FUNCTION IF EXISTS test_runtime_selection_deadlock_once()`);
+      await db.execute(sql`DROP SEQUENCE IF EXISTS test_runtime_selection_deadlock_seq`);
+    }
+  });
+
+  it("serializes concurrent ensureNativeCompletionContract writes cleanly via pipelined advisory lock and reuses unchanged revisions", async () => {
+    const f = await fixture();
+    const issue = { id: f.issue.id, title: f.issue.title, description: f.issue.description, reviewPolicy: null };
+
+    const [first, second, third] = await Promise.all([
+      ensureNativeCompletionContract({ db, companyId: f.agent.companyId, issue, actorId: f.agent.id, immediateRequest: "Request A" }),
+      ensureNativeCompletionContract({ db, companyId: f.agent.companyId, issue, actorId: f.agent.id, immediateRequest: "Request B" }),
+      ensureNativeCompletionContract({ db, companyId: f.agent.companyId, issue, actorId: f.agent.id, immediateRequest: "Request C" }),
+    ]);
+    const revisions = [first.row.revision, second.row.revision, third.row.revision].sort((a, b) => a - b);
+    expect(revisions).toEqual([1, 2, 3]);
+
+    // Repeating the latest request reuses revision 3 without inserting a new row.
+    const latest = [first, second, third].find((entry) => entry.row.revision === 3)!;
+    const latestRequest = latest.contract.criteria[0]!.requirement;
+    const reused = await ensureNativeCompletionContract({
+      db,
+      companyId: f.agent.companyId,
+      issue,
+      actorId: f.agent.id,
+      immediateRequest: latestRequest,
+    });
+    expect(reused.row.id).toBe(latest.row.id);
+    expect(reused.row.revision).toBe(3);
   });
 
 });
