@@ -485,4 +485,66 @@ describe("AWS Bedrock & AgentCore routes, experimental gates, ProviderApiPlaceme
       .send({});
     expect(afterRevoke.status).toBe(401);
   });
+
+  it("rejects starting an invocations runtime with enablePaperclipMcp=true when no public https:// callback URL is configured", async () => {
+    const prevPublic = process.env.PAPERCLIP_PUBLIC_URL;
+    const prevMcpBase = process.env.PAPERCLIP_FOUNDRY_MCP_PUBLIC_BASE_URL;
+    const prevAllow = process.env.PAPERCLIP_ALLOW_LOOPBACK_AGENTCORE_ENDPOINT;
+    try {
+      delete process.env.PAPERCLIP_PUBLIC_URL;
+      delete process.env.PAPERCLIP_FOUNDRY_MCP_PUBLIC_BASE_URL;
+      delete process.env.PAPERCLIP_ALLOW_LOOPBACK_AGENTCORE_ENDPOINT;
+
+      resolveConnectionMock.mockResolvedValue({
+        connectionId: CONN_ID,
+        grantId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        companyId: COMPANY_A,
+        name: "Company AWS",
+        ownership: "shared",
+        config: {
+          region: "us-east-1",
+          authMode: "iam_access_key",
+          accessKeyId: "AKIAEXAMPLE123456789",
+        },
+        getAwsCredentials: vi.fn(async () => ({
+          accessKeyId: "AKIAEXAMPLE123456789",
+          secretAccessKey: "secret",
+          sessionToken: null,
+          expiresAtMs: null,
+        })),
+      });
+
+      const { db } = buildApp(adminActor, { enableAwsAgentcore: true });
+      await expect(
+        prepareAwsAgentCoreRuntime({
+          db,
+          environment: {},
+          runnerPublicUrl: "http://127.0.0.1:3100",
+          execution: {
+            binding: {
+              companyId: COMPANY_A,
+              agentId: AGENT_ID,
+              runId: "11111111-1111-4111-8111-111111111111",
+              issueId: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+            },
+            provider: {
+              kind: "aws_agentcore",
+              awsAgentCoreRuntimeProfile: {
+                connectionId: CONN_ID,
+                runtimeArn: RUNTIME_ARN,
+                agentCoreAgentName: "strands_agent",
+                protocol: "invocations",
+                enablePaperclipMcp: true,
+                maxEstimatedSessionCostUsd: 5,
+              },
+            },
+          } as any,
+        }),
+      ).rejects.toThrow(/publicly reachable https:\/\/ PAPERCLIP_PUBLIC_URL/);
+    } finally {
+      if (prevPublic !== undefined) process.env.PAPERCLIP_PUBLIC_URL = prevPublic;
+      if (prevMcpBase !== undefined) process.env.PAPERCLIP_FOUNDRY_MCP_PUBLIC_BASE_URL = prevMcpBase;
+      if (prevAllow !== undefined) process.env.PAPERCLIP_ALLOW_LOOPBACK_AGENTCORE_ENDPOINT = prevAllow;
+    }
+  });
 });

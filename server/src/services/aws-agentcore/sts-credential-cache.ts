@@ -1187,6 +1187,160 @@ function extractTextFromContentField(content: unknown): string {
   return parts.join("\n");
 }
 
+type BedrockConverseContentBlock =
+  | { text: string }
+  | {
+      toolUse: {
+        toolUseId: string;
+        name: string;
+        input: Record<string, unknown>;
+      };
+    }
+  | {
+      toolResult: {
+        toolUseId: string;
+        content: Array<{ text: string }>;
+      };
+    };
+
+function parseToolArgumentsObject(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+      return { value: parsed };
+    } catch {
+      return { raw };
+    }
+  }
+  return {};
+}
+
+function stringifyToolResultOutput(output: unknown): string {
+  if (typeof output === "string") return output;
+  const extracted = extractTextFromContentField(output);
+  if (extracted) return extracted;
+  if (output === undefined || output === null) return "";
+  try {
+    return JSON.stringify(output);
+  } catch {
+    return String(output);
+  }
+}
+
+function translateOpenAiToolConfigToBedrock(
+  rawTools: unknown,
+  rawToolChoice: unknown,
+  hasHistoricalToolBlocks: boolean,
+):
+  | { ok: true; toolConfig?: Record<string, unknown> }
+  | { ok: false; error: string } {
+  if (!Array.isArray(rawTools) || rawTools.length === 0) {
+    return { ok: true };
+  }
+  const bedrockTools: Array<Record<string, unknown>> = [];
+  for (const rawTool of rawTools) {
+    if (!rawTool || typeof rawTool !== "object") continue;
+    const rec = rawTool as Record<string, unknown>;
+    const toolType = typeof rec.type === "string" ? rec.type : "function";
+    if (toolType !== "function") {
+      return {
+        ok: false,
+        error: `Tool type "${toolType}" is not supported by Amazon Bedrock Converse proxy.`,
+      };
+    }
+    const fnObj =
+      rec.function && typeof rec.function === "object"
+        ? (rec.function as Record<string, unknown>)
+        : rec;
+    const name = typeof fnObj.name === "string" ? fnObj.name.trim() : "";
+    if (!name) {
+      return {
+        ok: false,
+        error: "Function tool definition is missing a valid name.",
+      };
+    }
+    const description =
+      typeof fnObj.description === "string" && fnObj.description.trim()
+        ? fnObj.description.trim()
+        : undefined;
+    const paramsSchema =
+      fnObj.parameters &&
+      typeof fnObj.parameters === "object" &&
+      !Array.isArray(fnObj.parameters)
+        ? (fnObj.parameters as Record<string, unknown>)
+        : { type: "object", properties: {} };
+    bedrockTools.push({
+      toolSpec: {
+        name,
+        ...(description ? { description } : {}),
+        inputSchema: { json: paramsSchema },
+      },
+    });
+  }
+
+  if (bedrockTools.length === 0) {
+    return { ok: true };
+  }
+  if (rawToolChoice === "none" && !hasHistoricalToolBlocks) {
+    return { ok: true };
+  }
+
+  let toolChoice: Record<string, unknown> | undefined;
+  if (rawToolChoice === "required") {
+    toolChoice = { any: {} };
+  } else if (rawToolChoice === "auto") {
+    toolChoice = { auto: {} };
+  } else if (rawToolChoice && typeof rawToolChoice === "object") {
+    const choiceRec = rawToolChoice as Record<string, unknown>;
+    if (choiceRec.type === "none" && !hasHistoricalToolBlocks) {
+      return { ok: true };
+    }
+    if (choiceRec.type === "required" || choiceRec.type === "any") {
+      toolChoice = { any: {} };
+    } else if (choiceRec.type === "auto") {
+      toolChoice = { auto: {} };
+    } else if (choiceRec.type === "function") {
+      const fnName =
+        typeof choiceRec.name === "string"
+          ? choiceRec.name.trim()
+          : choiceRec.function &&
+              typeof choiceRec.function === "object" &&
+              typeof (choiceRec.function as Record<string, unknown>).name ===
+                "string"
+            ? (
+                (choiceRec.function as Record<string, unknown>).name as string
+              ).trim()
+            : "";
+      if (fnName) {
+        toolChoice = { tool: { name: fnName } };
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    toolConfig: {
+      tools: bedrockTools,
+      ...(toolChoice ? { toolChoice } : {}),
+    },
+  };
+}
+
+function mapBedrockStopReasonToChatFinishReason(
+  stopReason: string | undefined,
+  hasToolCalls: boolean,
+): "tool_calls" | "length" | "stop" {
+  if (stopReason === "tool_use" || hasToolCalls) return "tool_calls";
+  if (stopReason === "max_tokens") return "length";
+  return "stop";
+}
+
 async function forwardOpenAiToBedrockConverse(input: {
   awsCreds: AwsSigV4Credentials;
   region: string;
@@ -1208,8 +1362,22 @@ async function forwardOpenAiToBedrockConverse(input: {
   const systemBlocks: Array<{ text: string }> = [];
   const messages: Array<{
     role: "user" | "assistant";
-    content: Array<{ text: string }>;
+    content: BedrockConverseContentBlock[];
   }> = [];
+  let hasHistoricalToolBlocks = false;
+
+  const pushBlocks = (
+    role: "user" | "assistant",
+    blocks: BedrockConverseContentBlock[],
+  ) => {
+    if (blocks.length === 0) return;
+    const prev = messages[messages.length - 1];
+    if (prev && prev.role === role) {
+      prev.content.push(...blocks);
+    } else {
+      messages.push({ role, content: [...blocks] });
+    }
+  };
 
   if (typeof reqJson.instructions === "string" && reqJson.instructions.trim()) {
     systemBlocks.push({ text: reqJson.instructions.trim() });
@@ -1226,24 +1394,117 @@ async function forwardOpenAiToBedrockConverse(input: {
   for (const rawMsg of rawMessages) {
     if (!rawMsg || typeof rawMsg !== "object") continue;
     const rec = rawMsg as Record<string, unknown>;
+    const itemType = typeof rec.type === "string" ? rec.type : "";
+
+    if (itemType === "function_call") {
+      const callId =
+        (typeof rec.call_id === "string" && rec.call_id.trim()) ||
+        (typeof rec.id === "string" && rec.id.trim()) ||
+        `call_${randomUUID().slice(0, 12)}`;
+      const name = typeof rec.name === "string" ? rec.name.trim() : "";
+      if (!name) continue;
+      hasHistoricalToolBlocks = true;
+      pushBlocks("assistant", [
+        {
+          toolUse: {
+            toolUseId: callId,
+            name,
+            input: parseToolArgumentsObject(rec.arguments),
+          },
+        },
+      ]);
+      continue;
+    }
+
+    if (itemType === "function_call_output") {
+      const callId =
+        (typeof rec.call_id === "string" && rec.call_id.trim()) || "";
+      if (!callId) continue;
+      hasHistoricalToolBlocks = true;
+      pushBlocks("user", [
+        {
+          toolResult: {
+            toolUseId: callId,
+            content: [{ text: stringifyToolResultOutput(rec.output) }],
+          },
+        },
+      ]);
+      continue;
+    }
+
     const role = typeof rec.role === "string" ? rec.role : "user";
-    const text = extractTextFromContentField(rec.content);
-    if (!text) continue;
     if (role === "system" || role === "developer") {
-      systemBlocks.push({ text });
-    } else {
-      const mappedRole: "user" | "assistant" =
-        role === "assistant" ? "assistant" : "user";
-      const prev = messages[messages.length - 1];
-      if (prev && prev.role === mappedRole) {
-        prev.content.push({ text });
-      } else {
-        messages.push({ role: mappedRole, content: [{ text }] });
+      const text = extractTextFromContentField(rec.content);
+      if (text) systemBlocks.push({ text });
+      continue;
+    }
+
+    if (role === "tool") {
+      const toolCallId =
+        typeof rec.tool_call_id === "string" ? rec.tool_call_id.trim() : "";
+      if (!toolCallId) continue;
+      hasHistoricalToolBlocks = true;
+      pushBlocks("user", [
+        {
+          toolResult: {
+            toolUseId: toolCallId,
+            content: [{ text: stringifyToolResultOutput(rec.content) }],
+          },
+        },
+      ]);
+      continue;
+    }
+
+    if (role === "assistant") {
+      const blocks: BedrockConverseContentBlock[] = [];
+      const text = extractTextFromContentField(rec.content);
+      if (text) blocks.push({ text });
+      if (Array.isArray(rec.tool_calls)) {
+        for (const rawTc of rec.tool_calls) {
+          if (!rawTc || typeof rawTc !== "object") continue;
+          const tc = rawTc as Record<string, unknown>;
+          const fn =
+            tc.function && typeof tc.function === "object"
+              ? (tc.function as Record<string, unknown>)
+              : null;
+          const name = fn && typeof fn.name === "string" ? fn.name.trim() : "";
+          if (!name) continue;
+          const callId =
+            typeof tc.id === "string" && tc.id.trim()
+              ? tc.id.trim()
+              : `call_${randomUUID().slice(0, 12)}`;
+          hasHistoricalToolBlocks = true;
+          blocks.push({
+            toolUse: {
+              toolUseId: callId,
+              name,
+              input: parseToolArgumentsObject(fn?.arguments),
+            },
+          });
+        }
       }
+      pushBlocks("assistant", blocks);
+      continue;
+    }
+
+    const text = extractTextFromContentField(rec.content);
+    if (text) {
+      pushBlocks("user", [{ text }]);
     }
   }
+
   if (messages.length === 0) {
     messages.push({ role: "user", content: [{ text: "Hello" }] });
+  }
+
+  const translatedTools = translateOpenAiToolConfigToBedrock(
+    reqJson.tools,
+    reqJson.tool_choice,
+    hasHistoricalToolBlocks,
+  );
+  if (!translatedTools.ok) {
+    writeJsonProxyError(input.res, 400, translatedTools.error);
+    return;
   }
 
   const maxTokens =
@@ -1257,6 +1518,9 @@ async function forwardOpenAiToBedrockConverse(input: {
   const converseBodyObj: Record<string, unknown> = {
     messages,
     ...(systemBlocks.length > 0 ? { system: systemBlocks } : {}),
+    ...(translatedTools.toolConfig
+      ? { toolConfig: translatedTools.toolConfig }
+      : {}),
     inferenceConfig: {
       maxTokens,
       ...(typeof reqJson.temperature === "number"
@@ -1264,9 +1528,12 @@ async function forwardOpenAiToBedrockConverse(input: {
         : {}),
     },
   };
+
+  const stream = reqJson.stream === true;
+  const operationPath = stream ? "converse-stream" : "converse";
   const bodyBuf = Buffer.from(JSON.stringify(converseBodyObj), "utf8");
   const targetUrl = new URL(
-    `${input.bedrockRuntimeOrigin.replace(/\/+$/, "")}/model/${encodeURIComponent(input.modelId)}/converse`,
+    `${input.bedrockRuntimeOrigin.replace(/\/+$/, "")}/model/${encodeURIComponent(input.modelId)}/${operationPath}`,
   );
   const signedHeaders = signAwsSigV4Request({
     method: "POST",
@@ -1276,10 +1543,16 @@ async function forwardOpenAiToBedrockConverse(input: {
     credentials: input.awsCreds,
     headers: {
       "Content-Type": "application/json",
-      Accept: "application/json",
+      Accept: stream
+        ? "application/vnd.amazon.eventstream"
+        : "application/json",
     },
     body: bodyBuf,
   });
+
+  const abortController = new AbortController();
+  const onClose = () => abortController.abort();
+  input.res.on("close", onClose);
 
   let upstreamRes: Response;
   try {
@@ -1288,14 +1561,23 @@ async function forwardOpenAiToBedrockConverse(input: {
       headers: signedHeaders,
       body: new Uint8Array(bodyBuf),
       redirect: "error",
+      signal: abortController.signal,
     });
   } catch {
-    writeJsonProxyError(input.res, 502, "Failed reaching Amazon Bedrock Converse endpoint.");
+    input.res.off("close", onClose);
+    if (!abortController.signal.aborted) {
+      writeJsonProxyError(
+        input.res,
+        502,
+        "Failed reaching Amazon Bedrock Converse endpoint.",
+      );
+    }
     return;
   }
 
   if (!upstreamRes.ok) {
     const errText = await upstreamRes.text().catch(() => "");
+    input.res.off("close", onClose);
     writeJsonProxyError(
       input.res,
       upstreamRes.status,
@@ -1304,58 +1586,448 @@ async function forwardOpenAiToBedrockConverse(input: {
     return;
   }
 
+  const responseId = `resp_${randomUUID().replace(/-/g, "")}`;
+  const createdUnix = Math.floor(Date.now() / 1000);
+
+  if (stream) {
+    input.res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    const reader = upstreamRes.body?.getReader();
+    if (!reader) {
+      input.res.off("close", onClose);
+      input.res.end();
+      return;
+    }
+
+    const decoder = new AwsEventStreamDecoder();
+    const messageItemId = `msg_${randomUUID().replace(/-/g, "")}`;
+    let replyText = "";
+    let stopReason: string | undefined;
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let totalTokens = 0;
+    let sentRoleChunk = false;
+    const streamedToolCalls = new Map<
+      number,
+      { toolCallIndex: number; id: string; name: string; argumentsText: string; outputIndex: number }
+    >();
+    let nextToolCallIndex = 0;
+
+    if (input.endpointKind === "responses") {
+      input.res.write(
+        `event: response.created\ndata: ${JSON.stringify({
+          type: "response.created",
+          response: {
+            id: responseId,
+            object: "response",
+            created_at: createdUnix,
+            status: "in_progress",
+            model: input.modelId,
+            output: [],
+          },
+        })}\n\n`,
+      );
+    }
+
+    const ensureChatRoleSent = () => {
+      if (sentRoleChunk || input.endpointKind !== "chat") return;
+      sentRoleChunk = true;
+      input.res.write(
+        `data: ${JSON.stringify({
+          id: responseId,
+          object: "chat.completion.chunk",
+          created: createdUnix,
+          model: input.modelId,
+          choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }],
+        })}\n\n`,
+      );
+    };
+
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done || input.res.destroyed) break;
+        if (!value || value.byteLength === 0) continue;
+        for (const frame of decoder.push(value)) {
+          if (frame.headers[":message-type"] === "exception") {
+            const errPayload = frame.payload.toString("utf8");
+            input.res.write(
+              `event: error\ndata: ${JSON.stringify({
+                type: "error",
+                error: {
+                  type: frame.headers[":exception-type"] ?? "api_error",
+                  message: errPayload,
+                },
+              })}\n\n`,
+            );
+            continue;
+          }
+          const eventType = frame.headers[":event-type"];
+          if (!eventType || frame.payload.byteLength === 0) continue;
+          const payload = JSON.parse(frame.payload.toString("utf8")) as Record<
+            string,
+            unknown
+          >;
+
+          if (eventType === "messageStart") {
+            ensureChatRoleSent();
+            continue;
+          }
+
+          if (eventType === "contentBlockStart") {
+            const blockIdx =
+              typeof payload.contentBlockIndex === "number"
+                ? payload.contentBlockIndex
+                : 0;
+            const startObj =
+              payload.start && typeof payload.start === "object"
+                ? (payload.start as Record<string, unknown>)
+                : null;
+            const toolUseStart =
+              startObj?.toolUse && typeof startObj.toolUse === "object"
+                ? (startObj.toolUse as Record<string, unknown>)
+                : null;
+            if (toolUseStart) {
+              const id =
+                typeof toolUseStart.toolUseId === "string"
+                  ? toolUseStart.toolUseId
+                  : `call_${randomUUID().slice(0, 12)}`;
+              const name =
+                typeof toolUseStart.name === "string" ? toolUseStart.name : "";
+              const toolCallIndex = nextToolCallIndex++;
+              const outputIndex = (replyText ? 1 : 0) + toolCallIndex;
+              streamedToolCalls.set(blockIdx, {
+                toolCallIndex,
+                id,
+                name,
+                argumentsText: "",
+                outputIndex,
+              });
+              if (input.endpointKind === "chat") {
+                ensureChatRoleSent();
+                input.res.write(
+                  `data: ${JSON.stringify({
+                    id: responseId,
+                    object: "chat.completion.chunk",
+                    created: createdUnix,
+                    model: input.modelId,
+                    choices: [
+                      {
+                        index: 0,
+                        delta: {
+                          tool_calls: [
+                            {
+                              index: toolCallIndex,
+                              id,
+                              type: "function",
+                              function: { name, arguments: "" },
+                            },
+                          ],
+                        },
+                        finish_reason: null,
+                      },
+                    ],
+                  })}\n\n`,
+                );
+              } else {
+                input.res.write(
+                  `event: response.output_item.added\ndata: ${JSON.stringify({
+                    type: "response.output_item.added",
+                    output_index: outputIndex,
+                    item: {
+                      type: "function_call",
+                      id: `fc_${id}`,
+                      call_id: id,
+                      name,
+                      arguments: "",
+                      status: "in_progress",
+                    },
+                  })}\n\n`,
+                );
+              }
+            }
+            continue;
+          }
+
+          if (eventType === "contentBlockDelta") {
+            const blockIdx =
+              typeof payload.contentBlockIndex === "number"
+                ? payload.contentBlockIndex
+                : 0;
+            const deltaObj =
+              payload.delta && typeof payload.delta === "object"
+                ? (payload.delta as Record<string, unknown>)
+                : null;
+            if (deltaObj && typeof deltaObj.text === "string" && deltaObj.text) {
+              replyText += deltaObj.text;
+              if (input.endpointKind === "chat") {
+                ensureChatRoleSent();
+                input.res.write(
+                  `data: ${JSON.stringify({
+                    id: responseId,
+                    object: "chat.completion.chunk",
+                    created: createdUnix,
+                    model: input.modelId,
+                    choices: [
+                      {
+                        index: 0,
+                        delta: { content: deltaObj.text },
+                        finish_reason: null,
+                      },
+                    ],
+                  })}\n\n`,
+                );
+              } else {
+                input.res.write(
+                  `event: response.output_text.delta\ndata: ${JSON.stringify({
+                    type: "response.output_text.delta",
+                    delta: deltaObj.text,
+                    item_id: messageItemId,
+                    output_index: 0,
+                    content_index: 0,
+                  })}\n\n`,
+                );
+              }
+            }
+            const toolDelta =
+              deltaObj?.toolUse && typeof deltaObj.toolUse === "object"
+                ? (deltaObj.toolUse as Record<string, unknown>)
+                : null;
+            if (toolDelta && typeof toolDelta.input === "string") {
+              const entry = streamedToolCalls.get(blockIdx);
+              if (entry) {
+                entry.argumentsText += toolDelta.input;
+                if (input.endpointKind === "chat") {
+                  input.res.write(
+                    `data: ${JSON.stringify({
+                      id: responseId,
+                      object: "chat.completion.chunk",
+                      created: createdUnix,
+                      model: input.modelId,
+                      choices: [
+                        {
+                          index: 0,
+                          delta: {
+                            tool_calls: [
+                              {
+                                index: entry.toolCallIndex,
+                                function: { arguments: toolDelta.input },
+                              },
+                            ],
+                          },
+                          finish_reason: null,
+                        },
+                      ],
+                    })}\n\n`,
+                  );
+                } else {
+                  input.res.write(
+                    `event: response.function_call_arguments.delta\ndata: ${JSON.stringify({
+                      type: "response.function_call_arguments.delta",
+                      item_id: `fc_${entry.id}`,
+                      output_index: entry.outputIndex,
+                      delta: toolDelta.input,
+                    })}\n\n`,
+                  );
+                }
+              }
+            }
+            continue;
+          }
+
+          if (eventType === "messageStop") {
+            if (typeof payload.stopReason === "string") {
+              stopReason = payload.stopReason;
+            }
+            continue;
+          }
+
+          if (eventType === "metadata") {
+            const usageObj =
+              payload.usage && typeof payload.usage === "object"
+                ? (payload.usage as Record<string, unknown>)
+                : null;
+            if (usageObj) {
+              inputTokens =
+                typeof usageObj.inputTokens === "number"
+                  ? usageObj.inputTokens
+                  : inputTokens;
+              outputTokens =
+                typeof usageObj.outputTokens === "number"
+                  ? usageObj.outputTokens
+                  : outputTokens;
+              totalTokens =
+                typeof usageObj.totalTokens === "number"
+                  ? usageObj.totalTokens
+                  : inputTokens + outputTokens;
+            }
+          }
+        }
+      }
+
+      if (!input.res.destroyed) {
+        const orderedTools = [...streamedToolCalls.values()].sort(
+          (a, b) => a.toolCallIndex - b.toolCallIndex,
+        );
+        if (input.endpointKind === "chat") {
+          ensureChatRoleSent();
+          const finishReason = mapBedrockStopReasonToChatFinishReason(
+            stopReason,
+            orderedTools.length > 0,
+          );
+          input.res.write(
+            `data: ${JSON.stringify({
+              id: responseId,
+              object: "chat.completion.chunk",
+              created: createdUnix,
+              model: input.modelId,
+              choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
+              usage: {
+                prompt_tokens: inputTokens,
+                completion_tokens: outputTokens,
+                total_tokens: totalTokens || inputTokens + outputTokens,
+              },
+            })}\n\ndata: [DONE]\n\n`,
+          );
+        } else {
+          const outputItems: Array<Record<string, unknown>> = [];
+          if (replyText || orderedTools.length === 0) {
+            outputItems.push({
+              type: "message",
+              id: messageItemId,
+              status: "completed",
+              role: "assistant",
+              content: [{ type: "output_text", text: replyText, annotations: [] }],
+            });
+          }
+          for (const tc of orderedTools) {
+            const finalArgs = tc.argumentsText.trim() || "{}";
+            input.res.write(
+              `event: response.output_item.done\ndata: ${JSON.stringify({
+                type: "response.output_item.done",
+                output_index: outputItems.length,
+                item: {
+                  type: "function_call",
+                  id: `fc_${tc.id}`,
+                  call_id: tc.id,
+                  name: tc.name,
+                  arguments: finalArgs,
+                  status: "completed",
+                },
+              })}\n\n`,
+            );
+            outputItems.push({
+              type: "function_call",
+              id: `fc_${tc.id}`,
+              call_id: tc.id,
+              name: tc.name,
+              arguments: finalArgs,
+              status: "completed",
+            });
+          }
+          input.res.write(
+            `event: response.completed\ndata: ${JSON.stringify({
+              type: "response.completed",
+              response: {
+                id: responseId,
+                object: "response",
+                created_at: createdUnix,
+                status: stopReason === "max_tokens" ? "incomplete" : "completed",
+                model: input.modelId,
+                output: outputItems,
+                usage: {
+                  input_tokens: inputTokens,
+                  output_tokens: outputTokens,
+                  total_tokens: totalTokens || inputTokens + outputTokens,
+                },
+              },
+            })}\n\n`,
+          );
+        }
+      }
+    } catch {
+      // Stream terminated early or malformed eventstream frame.
+    } finally {
+      input.res.off("close", onClose);
+      await reader.cancel().catch(() => {});
+      if (!input.res.writableEnded) input.res.end();
+    }
+    return;
+  }
+
+  input.res.off("close", onClose);
   const converseOut = (await upstreamRes.json()) as {
-    output?: { message?: { content?: Array<{ text?: string }> } };
+    output?: {
+      message?: {
+        content?: Array<{
+          text?: string;
+          toolUse?: {
+            toolUseId?: string;
+            name?: string;
+            input?: Record<string, unknown>;
+          };
+        }>;
+      };
+    };
+    stopReason?: string;
     usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
   };
-  const replyText = (converseOut.output?.message?.content ?? [])
+
+  const contentBlocks = converseOut.output?.message?.content ?? [];
+  const replyText = contentBlocks
     .map((c) => (typeof c.text === "string" ? c.text : ""))
     .join("");
+  const toolUses = contentBlocks
+    .filter((c) => c.toolUse && typeof c.toolUse.name === "string")
+    .map((c) => ({
+      id:
+        typeof c.toolUse!.toolUseId === "string" && c.toolUse!.toolUseId
+          ? c.toolUse!.toolUseId
+          : `call_${randomUUID().slice(0, 12)}`,
+      name: c.toolUse!.name!,
+      argumentsJson: JSON.stringify(c.toolUse!.input ?? {}),
+    }));
+
   const inputTokens = converseOut.usage?.inputTokens ?? 0;
   const outputTokens = converseOut.usage?.outputTokens ?? 0;
   const totalTokens = converseOut.usage?.totalTokens ?? inputTokens + outputTokens;
-  const stream = reqJson.stream === true;
-  const responseId = `resp_${randomUUID().replace(/-/g, "")}`;
 
   if (input.endpointKind === "responses") {
+    const outputItems: Array<Record<string, unknown>> = [];
+    if (replyText || toolUses.length === 0) {
+      outputItems.push({
+        type: "message",
+        id: `msg_${randomUUID().replace(/-/g, "")}`,
+        status: "completed",
+        role: "assistant",
+        content: [{ type: "output_text", text: replyText, annotations: [] }],
+      });
+    }
+    for (const tu of toolUses) {
+      outputItems.push({
+        type: "function_call",
+        id: `fc_${tu.id}`,
+        call_id: tu.id,
+        name: tu.name,
+        arguments: tu.argumentsJson,
+        status: "completed",
+      });
+    }
     const responseObj = {
       id: responseId,
       object: "response",
-      created_at: Math.floor(Date.now() / 1000),
-      status: "completed",
+      created_at: createdUnix,
+      status: converseOut.stopReason === "max_tokens" ? "incomplete" : "completed",
       model: input.modelId,
-      output: [
-        {
-          type: "message",
-          id: `msg_${randomUUID().replace(/-/g, "")}`,
-          status: "completed",
-          role: "assistant",
-          content: [{ type: "output_text", text: replyText, annotations: [] }],
-        },
-      ],
+      output: outputItems,
       usage: {
         input_tokens: inputTokens,
         output_tokens: outputTokens,
         total_tokens: totalTokens,
       },
     };
-    if (stream) {
-      input.res.writeHead(200, {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-store",
-      });
-      input.res.write(
-        `event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { ...responseObj, status: "in_progress", output: [] } })}\n\n`,
-      );
-      input.res.write(
-        `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: replyText, output_index: 0, content_index: 0 })}\n\n`,
-      );
-      input.res.write(
-        `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: responseObj })}\n\n`,
-      );
-      input.res.end();
-      return;
-    }
     const payload = JSON.stringify(responseObj);
     input.res.writeHead(200, {
       "Content-Type": "application/json",
@@ -1366,44 +2038,36 @@ async function forwardOpenAiToBedrockConverse(input: {
     return;
   }
 
-  if (stream) {
-    input.res.writeHead(200, {
-      "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-store",
-    });
-    const chunk = {
-      id: responseId,
-      object: "chat.completion.chunk",
-      created: Math.floor(Date.now() / 1000),
-      model: input.modelId,
-      choices: [
-        {
-          index: 0,
-          delta: { role: "assistant", content: replyText },
-          finish_reason: "stop",
-        },
-      ],
-      usage: {
-        prompt_tokens: inputTokens,
-        completion_tokens: outputTokens,
-        total_tokens: totalTokens,
-      },
-    };
-    input.res.write(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
-    input.res.end();
-    return;
-  }
-
+  const finishReason = mapBedrockStopReasonToChatFinishReason(
+    converseOut.stopReason,
+    toolUses.length > 0,
+  );
+  const assistantMessage: Record<string, unknown> = {
+    role: "assistant",
+    content: toolUses.length > 0 && !replyText ? null : replyText,
+    ...(toolUses.length > 0
+      ? {
+          tool_calls: toolUses.map((tu) => ({
+            id: tu.id,
+            type: "function",
+            function: {
+              name: tu.name,
+              arguments: tu.argumentsJson,
+            },
+          })),
+        }
+      : {}),
+  };
   const chatPayload = JSON.stringify({
     id: responseId,
     object: "chat.completion",
-    created: Math.floor(Date.now() / 1000),
+    created: createdUnix,
     model: input.modelId,
     choices: [
       {
         index: 0,
-        message: { role: "assistant", content: replyText },
-        finish_reason: "stop",
+        message: assistantMessage,
+        finish_reason: finishReason,
       },
     ],
     usage: {

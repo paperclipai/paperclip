@@ -489,4 +489,270 @@ describe("AWS Bedrock & AgentCore core services — SigV4, EventStream, STS cach
       ]),
     );
   });
+
+  it("applies AWS_*_ENDPOINT_OVERRIDE environment variables to AwsAgentCoreClient endpoints when loopback test mode is active", () => {
+    const prevAllow = process.env.PAPERCLIP_ALLOW_LOOPBACK_AGENTCORE_ENDPOINT;
+    const prevSts = process.env.AWS_STS_ENDPOINT_OVERRIDE;
+    const prevBedrock = process.env.AWS_BEDROCK_ENDPOINT_OVERRIDE;
+    const prevBedrockRt = process.env.AWS_BEDROCK_RUNTIME_ENDPOINT_OVERRIDE;
+    const prevAcCtrl = process.env.AWS_AGENTCORE_CONTROL_ENDPOINT_OVERRIDE;
+    const prevAcRt = process.env.AWS_AGENTCORE_ENDPOINT_OVERRIDE;
+    try {
+      process.env.PAPERCLIP_ALLOW_LOOPBACK_AGENTCORE_ENDPOINT = "1";
+      process.env.AWS_STS_ENDPOINT_OVERRIDE = "http://127.0.0.1:4101/";
+      process.env.AWS_BEDROCK_ENDPOINT_OVERRIDE = "http://127.0.0.1:4102/";
+      process.env.AWS_BEDROCK_RUNTIME_ENDPOINT_OVERRIDE = "http://127.0.0.1:4103/";
+      process.env.AWS_AGENTCORE_CONTROL_ENDPOINT_OVERRIDE = "http://127.0.0.1:4104/";
+      process.env.AWS_AGENTCORE_ENDPOINT_OVERRIDE = "http://127.0.0.1:4105/";
+
+      const client = new AwsAgentCoreClient(
+        {
+          region: "us-east-1",
+          authMode: "iam_access_key",
+          accessKeyId: "AKIAEXAMPLE123456789",
+        },
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+      );
+      expect(client.endpoints).toMatchObject({
+        stsOrigin: "http://127.0.0.1:4101",
+        bedrockControlOrigin: "http://127.0.0.1:4102",
+        bedrockRuntimeOrigin: "http://127.0.0.1:4103",
+        agentCoreControlOrigin: "http://127.0.0.1:4104",
+        agentCoreRuntimeOrigin: "http://127.0.0.1:4105",
+      });
+    } finally {
+      if (prevAllow === undefined) delete process.env.PAPERCLIP_ALLOW_LOOPBACK_AGENTCORE_ENDPOINT;
+      else process.env.PAPERCLIP_ALLOW_LOOPBACK_AGENTCORE_ENDPOINT = prevAllow;
+      if (prevSts === undefined) delete process.env.AWS_STS_ENDPOINT_OVERRIDE;
+      else process.env.AWS_STS_ENDPOINT_OVERRIDE = prevSts;
+      if (prevBedrock === undefined) delete process.env.AWS_BEDROCK_ENDPOINT_OVERRIDE;
+      else process.env.AWS_BEDROCK_ENDPOINT_OVERRIDE = prevBedrock;
+      if (prevBedrockRt === undefined) delete process.env.AWS_BEDROCK_RUNTIME_ENDPOINT_OVERRIDE;
+      else process.env.AWS_BEDROCK_RUNTIME_ENDPOINT_OVERRIDE = prevBedrockRt;
+      if (prevAcCtrl === undefined) delete process.env.AWS_AGENTCORE_CONTROL_ENDPOINT_OVERRIDE;
+      else process.env.AWS_AGENTCORE_CONTROL_ENDPOINT_OVERRIDE = prevAcCtrl;
+      if (prevAcRt === undefined) delete process.env.AWS_AGENTCORE_ENDPOINT_OVERRIDE;
+      else process.env.AWS_AGENTCORE_ENDPOINT_OVERRIDE = prevAcRt;
+    }
+  });
+
+  it("translates OpenAI tools, prior tool calls/results, and streams ConverseStream eventstream chunks incrementally", async () => {
+    const capturedBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+
+    const cache = new AwsStsCredentialCache({
+      now: () => 1_700_000_000_000,
+    });
+    const proxy = await startAwsBedrockInferenceProxy({
+      credentialCache: cache,
+      credentialRequest: {
+        companyId: "11111111-1111-4111-8111-111111111111",
+        connectionId: "22222222-2222-4222-8222-222222222222",
+        connectionName: "Test AWS",
+        secretRevisionOrHash: "rev-1",
+        region: "us-east-1",
+        authMode: "iam_access_key",
+        accessKeyId: "AKIAEXAMPLE123456789",
+        secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+      },
+      region: "us-east-1",
+      bedrockRuntimeOrigin: "https://bedrock-runtime.us-east-1.amazonaws.com",
+      pathPrefix: "/openai/v1",
+      upstreamFetch: (async (url: string | URL | Request, init?: RequestInit) => {
+        const urlStr = String(url);
+        const bodyBytes = init?.body as Uint8Array;
+        const parsed = JSON.parse(Buffer.from(bodyBytes).toString("utf8")) as Record<
+          string,
+          unknown
+        >;
+        capturedBodies.push({ url: urlStr, body: parsed });
+
+        if (urlStr.endsWith("/converse")) {
+          return new Response(
+            JSON.stringify({
+              output: {
+                message: {
+                  role: "assistant",
+                  content: [
+                    {
+                      toolUse: {
+                        toolUseId: "call_bed_2",
+                        name: "read_status",
+                        input: { service: "api" },
+                      },
+                    },
+                  ],
+                },
+              },
+              stopReason: "tool_use",
+              usage: { inputTokens: 25, outputTokens: 12, totalTokens: 37 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        if (urlStr.endsWith("/converse-stream")) {
+          const frames = Buffer.concat([
+            encodeAwsEventStreamFrame(
+              { ":message-type": "event", ":event-type": "messageStart" },
+              Buffer.from(JSON.stringify({ role: "assistant" })),
+            ),
+            encodeAwsEventStreamFrame(
+              { ":message-type": "event", ":event-type": "contentBlockDelta" },
+              Buffer.from(
+                JSON.stringify({
+                  contentBlockIndex: 0,
+                  delta: { text: "Live " },
+                }),
+              ),
+            ),
+            encodeAwsEventStreamFrame(
+              { ":message-type": "event", ":event-type": "contentBlockDelta" },
+              Buffer.from(
+                JSON.stringify({
+                  contentBlockIndex: 0,
+                  delta: { text: "Nova stream" },
+                }),
+              ),
+            ),
+            encodeAwsEventStreamFrame(
+              { ":message-type": "event", ":event-type": "messageStop" },
+              Buffer.from(JSON.stringify({ stopReason: "end_turn" })),
+            ),
+            encodeAwsEventStreamFrame(
+              { ":message-type": "event", ":event-type": "metadata" },
+              Buffer.from(
+                JSON.stringify({
+                  usage: { inputTokens: 10, outputTokens: 4, totalTokens: 14 },
+                }),
+              ),
+            ),
+          ]);
+          return new Response(frames, {
+            status: 200,
+            headers: { "content-type": "application/vnd.amazon.eventstream" },
+          });
+        }
+
+        return new Response("Not Found", { status: 404 });
+      }) as typeof fetch,
+    });
+
+    try {
+      // 1. Non-streaming tool round-trip on Nova Converse
+      const nonStreamRes = await fetch(`${proxy.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${proxy.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "us.amazon.nova-2-lite-v1:0",
+          tools: [
+            {
+              type: "function",
+              function: {
+                name: "read_status",
+                description: "Read service status",
+                parameters: {
+                  type: "object",
+                  properties: { service: { type: "string" } },
+                },
+              },
+            },
+          ],
+          tool_choice: "required",
+          messages: [
+            { role: "user", content: "Check workers and api" },
+            {
+              role: "assistant",
+              content: null,
+              tool_calls: [
+                {
+                  id: "call_bed_1",
+                  type: "function",
+                  function: {
+                    name: "read_status",
+                    arguments: '{"service":"workers"}',
+                  },
+                },
+              ],
+            },
+            {
+              role: "tool",
+              tool_call_id: "call_bed_1",
+              content: "workers=healthy",
+            },
+          ],
+        }),
+      });
+      expect(nonStreamRes.status).toBe(200);
+      const nonStreamJson = (await nonStreamRes.json()) as any;
+      expect(nonStreamJson.choices[0].finish_reason).toBe("tool_calls");
+      expect(nonStreamJson.choices[0].message.tool_calls).toEqual([
+        {
+          id: "call_bed_2",
+          type: "function",
+          function: { name: "read_status", arguments: '{"service":"api"}' },
+        },
+      ]);
+      expect(capturedBodies[0]!.body.toolConfig).toMatchObject({
+        toolChoice: { any: {} },
+        tools: [
+          {
+            toolSpec: {
+              name: "read_status",
+              description: "Read service status",
+            },
+          },
+        ],
+      });
+      const sentMsgs = capturedBodies[0]!.body.messages as any[];
+      expect(sentMsgs[1].content[0].toolUse).toEqual({
+        toolUseId: "call_bed_1",
+        name: "read_status",
+        input: { service: "workers" },
+      });
+      expect(sentMsgs[2].content[0].toolResult).toEqual({
+        toolUseId: "call_bed_1",
+        content: [{ text: "workers=healthy" }],
+      });
+
+      // 2. Unsupported non-function tool type fails closed with HTTP 400
+      const unsupportedToolRes = await fetch(`${proxy.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${proxy.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "us.amazon.nova-2-lite-v1:0",
+          tools: [{ type: "computer_use_preview" }],
+          messages: [{ role: "user", content: "Hi" }],
+        }),
+      });
+      expect(unsupportedToolRes.status).toBe(400);
+
+      // 3. Streaming request calls /converse-stream and emits live SSE chunks
+      const streamRes = await fetch(`${proxy.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${proxy.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "us.amazon.nova-2-lite-v1:0",
+          stream: true,
+          messages: [{ role: "user", content: "Stream please" }],
+        }),
+      });
+      expect(streamRes.status).toBe(200);
+      const sseText = await streamRes.text();
+      expect(capturedBodies[1]!.url).toContain("/converse-stream");
+      expect(sseText).toContain('"content":"Live "');
+      expect(sseText).toContain('"content":"Nova stream"');
+      expect(sseText).toContain("data: [DONE]");
+    } finally {
+      await proxy.release();
+    }
+  });
 });

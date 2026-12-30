@@ -16,20 +16,15 @@ import type {
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { parseObject } from "../adapters/utils.js";
-import {
-  FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY,
-  hydrateAzureFoundryEnvironmentConfigForPersistence,
-  hydrateAzureFoundryLinkedConnectionConfig,
-  stampPersistedFoundryBindingAuthority,
-  withPersistedFoundryConnectionValidationHint,
-} from "./microsoft-foundry/environment-hydration.js";
+import { FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY } from "./microsoft-foundry/environment-hydration.js";
 import {
   AWS_CONNECTION_BOUND_BY_USER_ID_KEY,
-  hydrateAwsAgentCoreEnvironmentConfigForPersistence,
-  hydrateAwsAgentCoreLinkedConnectionConfig,
-  stampPersistedAwsBindingAuthority,
-  withPersistedAwsConnectionValidationHint,
+  hydrateCloudSandboxEnvironmentConfigForPersistence,
+  hydrateCloudSandboxLinkedConnectionConfig,
+  stampPersistedCloudSandboxBindingAuthority,
+  withPersistedCloudSandboxConnectionValidationHint,
 } from "./aws-agentcore/environment-hydration.js";
+import { collectPluginDriverSecretRefs } from "./plugin-secrets-handler.js";
 import { secretService } from "./secrets.js";
 import {
   resolvePluginSandboxProviderConfigSchema,
@@ -430,50 +425,6 @@ async function resolveConfigSecretRefsForProbe(input: {
   return nextConfig;
 }
 
-const PLUGIN_SECRET_URI_RE =
-  /^secret:\/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\?version=(\d+|latest))?$/i;
-
-function collectPluginDriverSecretRefs(
-  driverConfig: Record<string, unknown>,
-): Array<{ secretId: string; configPath: string; versionSelector?: SecretVersionSelector }> {
-  const refs: Array<{ secretId: string; configPath: string; versionSelector?: SecretVersionSelector }> = [];
-  function walk(value: unknown, path: string): void {
-    const binding = parseSecretRefBindingObject(value);
-    if (binding) {
-      refs.push({
-        secretId: binding.secretId,
-        configPath: path || "$",
-        versionSelector: binding.version ?? "latest",
-      });
-      return;
-    }
-    if (typeof value === "string") {
-      const uriMatch = PLUGIN_SECRET_URI_RE.exec(value.trim());
-      if (uriMatch) {
-        const rawVer = uriMatch[2];
-        const versionSelector: SecretVersionSelector =
-          rawVer && rawVer !== "latest" ? Number(rawVer) : "latest";
-        refs.push({
-          secretId: uriMatch[1]!,
-          configPath: path || "$",
-          versionSelector,
-        });
-      }
-      return;
-    }
-    if (Array.isArray(value)) {
-      value.forEach((item, index) => walk(item, path ? `${path}.${index}` : String(index)));
-      return;
-    }
-    if (!value || typeof value !== "object") return;
-    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-      walk(child, path ? `${path}.${key}` : key);
-    }
-  }
-  walk(driverConfig, "");
-  return refs;
-}
-
 export async function collectEnvironmentSecretRefs(input: {
   db: Db;
   environment: Pick<Environment, "id" | "driver" | "config">;
@@ -629,15 +580,10 @@ export function normalizeEnvironmentConfigForProbe(input: {
     if (!input.pluginWorkerManager) {
       throw unprocessable("Sandbox provider config validation requires a running plugin worker manager.");
     }
-    return hydrateAzureFoundryLinkedConnectionConfig({
+    return hydrateCloudSandboxLinkedConnectionConfig({
       db: input.db, companyId: input.companyId, provider: parsed.data.provider,
       config: stripSandboxProviderEnvelope(parsed.data), mode: "probe", accessContext: input.accessContext,
-    }).then((foundryPreHydrated) =>
-      hydrateAwsAgentCoreLinkedConnectionConfig({
-        db: input.db, companyId: input.companyId, provider: parsed.data.provider,
-        config: foundryPreHydrated, mode: "probe", accessContext: input.accessContext,
-      }),
-    ).then((preHydrated) =>
+    }).then((preHydrated) =>
       validatePluginSandboxProviderConfig({
         db: input.db, workerManager: input.pluginWorkerManager!, provider: parsed.data.provider, config: preHydrated,
       }),
@@ -649,13 +595,9 @@ export function normalizeEnvironmentConfigForProbe(input: {
         schema: validated.driver.configSchema && typeof validated.driver.configSchema === "object" && !Array.isArray(validated.driver.configSchema)
           ? validated.driver.configSchema as Record<string, unknown> : null,
       });
-      const foundryHydrated = await hydrateAzureFoundryLinkedConnectionConfig({
+      const hydrated = await hydrateCloudSandboxLinkedConnectionConfig({
         db: input.db, companyId: input.companyId, provider: parsed.data.provider,
         config: withSecrets, mode: "probe", accessContext: input.accessContext,
-      });
-      const hydrated = await hydrateAwsAgentCoreLinkedConnectionConfig({
-        db: input.db, companyId: input.companyId, provider: parsed.data.provider,
-        config: foundryHydrated, mode: "probe", accessContext: input.accessContext,
       });
       return { provider: parsed.data.provider, ...hydrated };
     });
@@ -741,22 +683,15 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
     if (!input.pluginWorkerManager) {
       throw unprocessable("Sandbox provider config validation requires a running plugin worker manager.");
     }
-    const foundryHydratedForPersistence = await hydrateAzureFoundryEnvironmentConfigForPersistence({
+    const hydratedForPersistence = await hydrateCloudSandboxEnvironmentConfigForPersistence({
       db: input.db, companyId: input.companyId, provider: parsed.data.provider,
       config: stripSandboxProviderEnvelope(parsed.data), actor: input.actor,
-    });
-    const hydratedForPersistence = await hydrateAwsAgentCoreEnvironmentConfigForPersistence({
-      db: input.db, companyId: input.companyId, provider: parsed.data.provider,
-      config: foundryHydratedForPersistence, actor: input.actor,
     });
     const validated = await validatePluginSandboxProviderConfig({
       db: input.db,
       workerManager: input.pluginWorkerManager,
       provider: parsed.data.provider,
-      config: withPersistedAwsConnectionValidationHint(
-        parsed.data.provider,
-        withPersistedFoundryConnectionValidationHint(parsed.data.provider, hydratedForPersistence),
-      ),
+      config: withPersistedCloudSandboxConnectionValidationHint(parsed.data.provider, hydratedForPersistence),
     });
     const persisted = await persistConfigSecretRefs({
       db: input.db,
@@ -774,18 +709,11 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
           : null,
       actor: input.actor,
     });
-    return stampPersistedAwsBindingAuthority(
-      stampPersistedFoundryBindingAuthority(persisted, {
-        provider: parsed.data.provider,
-        actorUserId: input.actor?.userId ?? null,
-        previousPersistedConfig: input.previousPersistedConfig,
-      }),
-      {
-        provider: parsed.data.provider,
-        actorUserId: input.actor?.userId ?? null,
-        previousPersistedConfig: input.previousPersistedConfig,
-      },
-    );
+    return stampPersistedCloudSandboxBindingAuthority(persisted, {
+      provider: parsed.data.provider,
+      actorUserId: input.actor?.userId ?? null,
+      previousPersistedConfig: input.previousPersistedConfig,
+    });
   }
 
   if (input.driver === "plugin") {
@@ -890,25 +818,11 @@ export async function resolveEnvironmentDriverConfigForRuntime(
           heartbeatRunId: context?.heartbeatRunId ?? null,
         },
       });
-      const foundryRuntimeConfig = await hydrateAzureFoundryLinkedConnectionConfig({
+      runtimeConfig = (await hydrateCloudSandboxLinkedConnectionConfig({
         db,
         companyId,
         provider: parsed.config.provider,
         config: resolvedSecrets,
-        mode: "runtime",
-        runtimeContext: {
-          consumerId: environmentId!,
-          issueId: context?.issueId ?? null,
-          heartbeatRunId: context?.heartbeatRunId ?? null,
-          leaseId: context?.leaseId ?? null,
-          readOnlyInspection: context?.readOnlyInspection,
-        },
-      });
-      runtimeConfig = (await hydrateAwsAgentCoreLinkedConnectionConfig({
-        db,
-        companyId,
-        provider: parsed.config.provider,
-        config: foundryRuntimeConfig,
         mode: "runtime",
         runtimeContext: {
           consumerId: environmentId!,
@@ -990,21 +904,7 @@ export async function resolveSandboxCleanupConfigSecrets(
       }),
     );
   }
-  nextConfig = await hydrateAzureFoundryLinkedConnectionConfig({
-    db,
-    companyId,
-    provider: config.provider,
-    config: nextConfig,
-    mode: "cleanup",
-    runtimeContext: {
-      consumerId: "sandbox-cleanup",
-      issueId: context?.issueId ?? null,
-      heartbeatRunId: context?.heartbeatRunId ?? null,
-      leaseId: context?.leaseId ?? null,
-      creationOperationId: context?.creationOperationId ?? null,
-    },
-  });
-  nextConfig = await hydrateAwsAgentCoreLinkedConnectionConfig({
+  nextConfig = await hydrateCloudSandboxLinkedConnectionConfig({
     db,
     companyId,
     provider: config.provider,

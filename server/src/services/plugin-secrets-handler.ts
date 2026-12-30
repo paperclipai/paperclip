@@ -124,6 +124,51 @@ export function extractSecretRefBindingsFromConfig(
   return [...refsByPath.values()];
 }
 
+const PLUGIN_SECRET_URI_RE =
+  /^secret:\/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\?version=(\d+|latest))?$/i;
+
+/** Collect both object-shaped `secret_ref` bindings and `secret://<uuid>` URIs from a `driver: "plugin"` environment `driverConfig`. */
+export function collectPluginDriverSecretRefs(
+  driverConfig: Record<string, unknown>,
+): Array<{ secretId: string; configPath: string; versionSelector?: SecretVersionSelector }> {
+  const refs: Array<{ secretId: string; configPath: string; versionSelector?: SecretVersionSelector }> = [];
+  function walkDriver(value: unknown, path: string): void {
+    const binding = parseSecretRefBinding(value);
+    if (binding) {
+      refs.push({
+        secretId: binding.secretId,
+        configPath: path || "$",
+        versionSelector: binding.version ?? "latest",
+      });
+      return;
+    }
+    if (typeof value === "string") {
+      const uriMatch = PLUGIN_SECRET_URI_RE.exec(value.trim());
+      if (uriMatch) {
+        const rawVer = uriMatch[2];
+        const versionSelector: SecretVersionSelector =
+          rawVer && rawVer !== "latest" ? Number(rawVer) : "latest";
+        refs.push({
+          secretId: uriMatch[1]!,
+          configPath: path || "$",
+          versionSelector,
+        });
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => walkDriver(item, path ? `${path}.${index}` : String(index)));
+      return;
+    }
+    if (!isPlainRecord(value)) return;
+    for (const [key, child] of Object.entries(value)) {
+      walkDriver(child, path ? `${path}.${key}` : key);
+    }
+  }
+  walkDriver(driverConfig, "");
+  return refs;
+}
+
 // ---------------------------------------------------------------------------
 // Handler factory
 // ---------------------------------------------------------------------------

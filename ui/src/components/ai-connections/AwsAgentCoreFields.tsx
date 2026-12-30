@@ -22,6 +22,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import { createUuid } from "@/lib/uuid";
 
@@ -164,11 +165,11 @@ export function AwsAgentCoreFields({
 
   async function copyAgentPrompt(promptText: string) {
     try {
-      await navigator.clipboard?.writeText(promptText);
+      await copyTextToClipboard(promptText);
       setCopiedPrompt(true);
       window.setTimeout(() => setCopiedPrompt(false), 2000);
     } catch {
-      // Ignore clipboard failures in headless/non-secure contexts.
+      setCopiedPrompt(false);
     }
   }
 

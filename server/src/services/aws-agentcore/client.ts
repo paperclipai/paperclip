@@ -132,16 +132,16 @@ function resolveAwsOriginsForTestFromEnv(
       ? { stsOrigin: env.AWS_STS_ENDPOINT_OVERRIDE.trim().replace(/\/+$/, "") }
       : {}),
     ...(env.AWS_BEDROCK_ENDPOINT_OVERRIDE?.trim()
-      ? { bedrockOrigin: env.AWS_BEDROCK_ENDPOINT_OVERRIDE.trim().replace(/\/+$/, "") }
+      ? { bedrockControlOrigin: env.AWS_BEDROCK_ENDPOINT_OVERRIDE.trim().replace(/\/+$/, "") }
       : {}),
     ...(env.AWS_BEDROCK_RUNTIME_ENDPOINT_OVERRIDE?.trim()
       ? { bedrockRuntimeOrigin: env.AWS_BEDROCK_RUNTIME_ENDPOINT_OVERRIDE.trim().replace(/\/+$/, "") }
       : {}),
     ...(env.AWS_AGENTCORE_CONTROL_ENDPOINT_OVERRIDE?.trim()
-      ? { agentcoreControlOrigin: env.AWS_AGENTCORE_CONTROL_ENDPOINT_OVERRIDE.trim().replace(/\/+$/, "") }
+      ? { agentCoreControlOrigin: env.AWS_AGENTCORE_CONTROL_ENDPOINT_OVERRIDE.trim().replace(/\/+$/, "") }
       : {}),
     ...(env.AWS_AGENTCORE_ENDPOINT_OVERRIDE?.trim()
-      ? { agentcoreRuntimeOrigin: env.AWS_AGENTCORE_ENDPOINT_OVERRIDE.trim().replace(/\/+$/, "") }
+      ? { agentCoreRuntimeOrigin: env.AWS_AGENTCORE_ENDPOINT_OVERRIDE.trim().replace(/\/+$/, "") }
       : {}),
   };
 }

@@ -84,8 +84,7 @@ import {
   hashAwsCredentialForCache,
   startAwsBedrockInferenceProxy,
   type AwsStsCredentialCache,
-} from "./aws-agentcore/index.js";
-import { workloadIdentityService } from "./workload-identity.js";
+} from "./aws-agentcore/sts-credential-cache.js";
 
 export function isAiConnectionBusy(error: unknown): error is HttpError {
   return error instanceof HttpError && error.status === 422 &&
@@ -1205,7 +1204,10 @@ export async function prepareManagedAiRuntime(
         input.executionTarget.leaseId.trim().length > 0
           ? input.executionTarget.leaseId.trim()
           : null;
-      const identitySvc = workloadIdentityService(db);
+      const identitySvc =
+        awsCfg.authMode === "iam_role_oidc"
+          ? (await import("./workload-identity.js")).workloadIdentityService(db)
+          : null;
       try {
         const awsProxy = await startAwsBedrockInferenceProxy({
           credentialCache:
@@ -1223,8 +1225,12 @@ export async function prepareManagedAiRuntime(
             accessKeyId: awsCfg.accessKeyId,
             secretAccessKey: value,
             expectedIssuer: awsCfg.workloadIdentityIssuer ?? null,
-            signConnectionToken: (signInput) =>
-              identitySvc.signConnectionToken(signInput),
+            ...(identitySvc
+              ? {
+                  signConnectionToken: (signInput) =>
+                    identitySvc.signConnectionToken(signInput),
+                }
+              : {}),
           },
           region: awsCfg.region,
           bedrockRuntimeOrigin: awsEndpoints.bedrockRuntimeOrigin,

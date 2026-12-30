@@ -9,9 +9,13 @@ import {
 import type { AwsAgentCoreConnectionConfig } from "@paperclipai/shared";
 import { unprocessable } from "../../errors.js";
 import { isUuidSecretRef } from "../json-schema-secret-refs.js";
-import type {
-  FoundryEnvironmentProbeAccessContext,
-  FoundryEnvironmentRuntimeContext,
+import {
+  hydrateAzureFoundryEnvironmentConfigForPersistence,
+  hydrateAzureFoundryLinkedConnectionConfig,
+  stampPersistedFoundryBindingAuthority,
+  withPersistedFoundryConnectionValidationHint,
+  type FoundryEnvironmentProbeAccessContext,
+  type FoundryEnvironmentRuntimeContext,
 } from "../microsoft-foundry/environment-hydration.js";
 import {
   authorizeCompanyAwsAgentCoreConnection,
@@ -493,4 +497,59 @@ export async function hydrateAwsAgentCoreLinkedConnectionConfig(input: {
     delete next.sessionToken;
   }
   return next;
+}
+
+export async function hydrateCloudSandboxLinkedConnectionConfig(input: {
+  db: Db;
+  companyId: string;
+  provider: string;
+  config: Record<string, unknown>;
+  mode: "probe" | "runtime" | "cleanup";
+  accessContext?: FoundryEnvironmentProbeAccessContext;
+  runtimeContext?: FoundryEnvironmentRuntimeContext;
+}): Promise<Record<string, unknown>> {
+  const foundryHydrated = await hydrateAzureFoundryLinkedConnectionConfig(input);
+  return hydrateAwsAgentCoreLinkedConnectionConfig({
+    ...input,
+    config: foundryHydrated,
+  });
+}
+
+export async function hydrateCloudSandboxEnvironmentConfigForPersistence(input: {
+  db: Db;
+  companyId: string;
+  provider: string;
+  config: Record<string, unknown>;
+  actor?: { userId?: string | null; agentId?: string | null };
+}): Promise<Record<string, unknown>> {
+  const foundryHydrated =
+    await hydrateAzureFoundryEnvironmentConfigForPersistence(input);
+  return hydrateAwsAgentCoreEnvironmentConfigForPersistence({
+    ...input,
+    config: foundryHydrated,
+  });
+}
+
+export function withPersistedCloudSandboxConnectionValidationHint(
+  provider: string,
+  config: Record<string, unknown>,
+): Record<string, unknown> {
+  return withPersistedAwsConnectionValidationHint(
+    provider,
+    withPersistedFoundryConnectionValidationHint(provider, config),
+  );
+}
+
+export function stampPersistedCloudSandboxBindingAuthority(
+  persisted: Record<string, unknown>,
+  options: {
+    provider: string;
+    actorUserId?: string | null;
+    previousPersistedConfig?: Record<string, unknown> | null;
+  },
+): Record<string, unknown> {
+  return stampPersistedAwsBindingAuthority(
+    stampPersistedFoundryBindingAuthority(persisted, options),
+    options,
+  );
 }

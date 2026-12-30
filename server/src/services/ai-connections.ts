@@ -952,7 +952,10 @@ export function aiConnectionService(db: Db) {
         );
       }
     }
-    if (!reconnect && routing?.kind === "aws-agentcore") {
+    if (
+      routing?.kind === "aws-agentcore" ||
+      existingRouting?.kind === "aws-agentcore"
+    ) {
       const experimental = await instanceSettingsService(db).getExperimental();
       if (experimental.enableAwsAgentcore !== true) {
         throw unprocessable(

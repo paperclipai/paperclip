@@ -1338,10 +1338,9 @@ fn build_a2a_request_body(
     };
     let mut msg = json!({
         "messageId": format!("msg-{turn_id}"),
-        "role": "user",
+        "role": "ROLE_USER",
         "parts": [
             {
-                "kind": "text",
                 "text": text,
             }
         ],
@@ -1354,9 +1353,12 @@ fn build_a2a_request_body(
     json!({
         "jsonrpc": "2.0",
         "id": turn_id,
-        "method": "message/send",
+        "method": "SendMessage",
         "params": {
             "message": msg,
+            "configuration": {
+                "returnImmediately": false,
+            },
         },
     })
 }
@@ -1917,6 +1919,7 @@ async fn stream_sse_response(
 ) {
     let mut line_buf: Vec<u8> = Vec::new();
     let mut data_lines: Vec<String> = Vec::new();
+    let mut data_event_bytes: usize = 0;
     let mut accumulated = String::new();
     let mut fallback_final: Option<String> = None;
     let mut observed_usage: Option<(u64, u64, u64)> = None;
@@ -2040,6 +2043,7 @@ async fn stream_sse_response(
                         let line = String::from_utf8_lossy(&line_buf).into_owned();
                         line_buf.clear();
                         if line.is_empty() {
+                            data_event_bytes = 0;
                             match process_event(&mut data_lines) {
                                 Ok(true) => {
                                     saw_done = true;
@@ -2058,6 +2062,21 @@ async fn stream_sse_response(
                             }
                         } else if let Some(rest) = line.strip_prefix("data:") {
                             let content = rest.strip_prefix(' ').unwrap_or(rest);
+                            let added = content
+                                .len()
+                                .saturating_add(usize::from(!data_lines.is_empty()));
+                            if data_event_bytes.saturating_add(added) > MAX_RESPONSE_BODY_BYTES {
+                                let _ = tx.send(WorkerEvent::Failed {
+                                    turn_id: turn_id.to_owned(),
+                                    code: "aws_agentcore_response_too_large".to_owned(),
+                                    message:
+                                        "AWS AgentCore Runtime SSE event exceeded maximum size limit"
+                                            .to_owned(),
+                                    retryable: false,
+                                });
+                                return;
+                            }
+                            data_event_bytes = data_event_bytes.saturating_add(added);
                             data_lines.push(content.to_owned());
                         }
                     } else {
@@ -2086,6 +2105,19 @@ async fn stream_sse_response(
             let line = String::from_utf8_lossy(&line_buf).into_owned();
             if let Some(rest) = line.strip_prefix("data:") {
                 let content = rest.strip_prefix(' ').unwrap_or(rest);
+                let added = content
+                    .len()
+                    .saturating_add(usize::from(!data_lines.is_empty()));
+                if data_event_bytes.saturating_add(added) > MAX_RESPONSE_BODY_BYTES {
+                    let _ = tx.send(WorkerEvent::Failed {
+                        turn_id: turn_id.to_owned(),
+                        code: "aws_agentcore_response_too_large".to_owned(),
+                        message: "AWS AgentCore Runtime SSE event exceeded maximum size limit"
+                            .to_owned(),
+                        retryable: false,
+                    });
+                    return;
+                }
                 data_lines.push(content.to_owned());
             }
         }
@@ -2628,5 +2660,104 @@ mod tests {
         assert_eq!(usage["inputTokens"], 120);
         assert_eq!(usage["outputTokens"], 45);
         assert_eq!(usage["requestCount"], 1);
+    }
+
+    #[test]
+    fn build_a2a_request_body_uses_a2a_v1_contract() {
+        let cfg = sample_config("a2a");
+        let body = build_a2a_request_body(
+            &cfg,
+            Some("a2a:ctx-session-123"),
+            false,
+            "Run deployment check",
+            "turn-a2a-1",
+        );
+        assert_eq!(body["jsonrpc"], "2.0");
+        assert_eq!(body["id"], "turn-a2a-1");
+        assert_eq!(body["method"], "SendMessage");
+        assert_eq!(
+            body["params"]["configuration"]["returnImmediately"],
+            Value::Bool(false)
+        );
+        assert_eq!(body["params"]["message"]["role"], "ROLE_USER");
+        assert_eq!(body["params"]["message"]["contextId"], "ctx-session-123");
+        assert!(body["params"]["message"]["parts"][0].get("kind").is_none());
+        assert!(body["params"]["message"]["parts"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Run deployment check"));
+    }
+
+    #[test]
+    fn sse_stream_rejects_unbounded_unfinished_event_without_blank_separator() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let agentcore_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let agentcore_addr = agentcore_listener.local_addr().unwrap();
+        let server_thread = thread::spawn(move || {
+            let (mut stream, _) = agentcore_listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            let headers =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            if stream.write_all(headers.as_bytes()).is_err() {
+                return;
+            }
+            let chunk_line = format!("data: {}\n", "x".repeat(65_536));
+            // Stream >8 MiB of `data:` lines with NO blank separator (`\n\n`).
+            for _ in 0..140 {
+                if stream.write_all(chunk_line.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut cfg = sample_config("invocations");
+        cfg.enable_paperclip_mcp = false;
+        let mut provider = AwsAgentCoreRuntimeProvider::start_with_options(
+            &cfg,
+            AwsAgentCoreRuntimeStartOptions {
+                credentials: AwsSigV4Credentials {
+                    access_key_id: "AKIAEXAMPLE123456789".to_owned(),
+                    secret_access_key: "secret-example".to_owned(),
+                    session_token: None,
+                },
+                expires_at_unix: None,
+                refresh: None,
+                mcp: None,
+                endpoint_override: Some(format!("http://{agentcore_addr}")),
+                resume_session_id: None,
+                resume_event_cursor: None,
+                resume_usage: None,
+                allow_loopback: true,
+                read_idle_timeout: Duration::from_secs(10),
+            },
+        )
+        .unwrap();
+
+        provider
+            .start_turn("Trigger oversized unfinished SSE event", "/", "turn-oom-1")
+            .unwrap();
+
+        let mut failed_code = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Some(ev) = provider.poll().unwrap() {
+                if let ProviderEvent::Notification { method, params } = ev {
+                    if method == "turn/completed" && params["turn"]["status"] == "failed" {
+                        failed_code = params["error"]["code"].as_str().map(str::to_owned);
+                        break;
+                    }
+                }
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        server_thread.join().unwrap();
+        assert_eq!(
+            failed_code.as_deref(),
+            Some("aws_agentcore_response_too_large")
+        );
     }
 }

@@ -1,5 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { unprocessable } from "../../errors.js";
 import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import {
   DEFAULT_AWS_STS_LAUNCH_MIN_REMAINING_MS,
@@ -23,6 +24,32 @@ export type AwsAgentCoreRuntimeExecutionInput = NativeExecutionInput & {
     { kind: "aws_agentcore"; awsAgentCoreRuntimeProfile: unknown }
   >;
 };
+
+function isReachableAgentCoreMcpBaseUrl(
+  baseUrl: string | null,
+  allowLoopback: boolean,
+): baseUrl is string {
+  if (!baseUrl) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback =
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host === "[::1]";
+  if (isLoopback) {
+    return (
+      allowLoopback &&
+      (parsed.protocol === "http:" || parsed.protocol === "https:")
+    );
+  }
+  return parsed.protocol === "https:";
+}
 
 /**
  * Prepares transient AWS STS credentials and run-scoped Paperclip MCP callback
@@ -96,12 +123,15 @@ export async function prepareAwsAgentCoreRuntime(input: {
   }
 
   let mintedForRun = false;
+  const allowLoopback = isLoopbackAwsAgentCoreEndpointAllowedForTest();
   const baseUrl = resolvePublicPaperclipBaseUrl(input.runnerPublicUrl);
-  if (
-    baseUrl &&
-    profile.enablePaperclipMcp &&
-    profile.protocol === "invocations"
-  ) {
+  if (profile.enablePaperclipMcp && profile.protocol === "invocations") {
+    if (!isReachableAgentCoreMcpBaseUrl(baseUrl, allowLoopback)) {
+      throw unprocessable(
+        "AWS Bedrock AgentCore Runtime agents require a publicly reachable https:// PAPERCLIP_PUBLIC_URL so the remote runtime can access scoped Paperclip MCP tools.",
+        { code: "aws_agentcore_mcp_callback_url_required" },
+      );
+    }
     const mcpMinted = mintFoundryRunMcpToken({
       runId: execution.binding.runId,
       companyId: execution.binding.companyId,
