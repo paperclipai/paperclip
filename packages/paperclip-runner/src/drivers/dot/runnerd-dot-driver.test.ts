@@ -10,7 +10,6 @@ import { describeRunnerdNativeSessionBackend } from "../../backends/codex-native
 import { createNativeSessionBackend } from "../../backends/native-backend-factory.js";
 import * as controlPlane from "../../control-plane/durable-prp-control-plane.js";
 import { externalOperationDigest, type ExternalProviderOperation } from "../../contracts/external-provider.js";
-import type { PrpEvent } from "../../protocol/replay-contract.js";
 import { buildNativeModelEnvelope, parseNativeExecutionInput, type NativeExecutionInputV6 } from "../../contracts/native-execution.js";
 import { NATIVE_RUNTIME_ASSET_SCHEMA, PAPERCLIP_EXECUTION_PROMPT, PAPERCLIP_EXECUTION_PROMPT_REVISION,
   nativeRuntimePromptDigest, canonicalNativeRuntimeContextDigest } from "../../contracts/runtime-context.js";
@@ -155,7 +154,7 @@ it.each([
   let spawned: { pid: number; processGroupId: number | null; startedAt: string } | undefined;
   let calls = 0;
   const settlements = new Map<string, unknown>();
-  const dispatches: PrpEvent[] = [];
+  const dispatches: Array<Parameters<RunnerdDotDriverOptions["port"]["dispatch"]>[0]> = [];
   let controllerPort = 0;
   const emptyController = launch.endsWith("empty controller");
   const legacy = launch.includes("legacy");
