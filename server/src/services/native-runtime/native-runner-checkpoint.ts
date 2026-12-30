@@ -892,7 +892,12 @@ export function nativeRunnerUpgradeHeaderSql(read: Pick<NativeRunnerUpgradeHeade
     join: sql`left join jsonb_each_text(${read.known}::jsonb) as known_header(binding, revision)
       on known_header.binding = ${row.companyId}::text || '/' || ${row.issueId}::text || '/' || ${row.runId}::text`,
     revision: sql`case when ${row.material} is not null then ${row.revision} end`,
-    material: sql`case when ${row.revision} is distinct from known_header.revision then ${row.material} end`,
+    material: sql`case when ${row.revision} is distinct from known_header.revision
+      and sum(case when ${row.revision} is distinct from known_header.revision
+        then coalesce(pg_column_size(${row.material}), 0) else 0 end) over (
+          order by coalesce(pg_column_size(${row.material}), 0), ${row.runId}
+          rows between unbounded preceding and current row
+        ) <= ${NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES} then ${row.material} end`,
   };
 }
 

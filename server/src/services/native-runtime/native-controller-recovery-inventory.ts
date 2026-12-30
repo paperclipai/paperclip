@@ -1,7 +1,7 @@
 import type { Db } from "@paperclipai/db";
 import { sql } from "drizzle-orm";
 import { nativeRunnerCheckpointRevisionSql, nativeRunnerUpgradeHeaderSql, directNativeRunnerUpgradeHeaderRead, NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES,
-  NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES, type NativeRunnerUpgradeHeaderRead } from "./native-runner-checkpoint.js";
+  type NativeRunnerUpgradeHeaderRead } from "./native-runner-checkpoint.js";
 
 const RECOVERY_METADATA_SCHEMA = "paperclip.native-controller-recovery.v1";
 
@@ -39,7 +39,6 @@ export async function readNativeControllerRecoveryInventory(db: Db, input: {
       case when pg_column_size(r.runner_profile_json->'nativeControllerRecovery') <= 4096
         then r.runner_profile_json->'nativeControllerRecovery' else null end as metadata,
       case when pg_column_size(c.material) <= ${NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES}
-        and sum(pg_column_size(c.material)) over () <= ${NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES}
         then c.material else null end as material,
       ${nativeRunnerCheckpointRevisionSql(sql`c`)} as "headerRevision",
       (r.finished_at is null or r.status not in ('succeeded', 'failed', 'cancelled', 'interrupted', 'timed_out')

@@ -10,7 +10,7 @@ import { agents, agentTaskSessions, companies, createDb, EMBEDDED_POSTGRES_TEST_
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
-import { createNativeRunnerUpgradeHeaderMemo, directNativeRunnerUpgradeHeaderRead } from "../native-runtime/native-runner-checkpoint.js";
+import { createNativeRunnerUpgradeHeaderMemo, directNativeRunnerUpgradeHeaderRead, NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES } from "../native-runtime/native-runner-checkpoint.js";
 import { readNativeControllerRecoveryInventory } from "../native-runtime/native-controller-recovery-inventory.js";
 import { currentNativeControllerIdentity } from "../native-runtime/native-restart-recovery.js";
 import { readUpgradeReadiness } from "./upgrade-readiness.js";
@@ -140,6 +140,24 @@ describe("upgrade readiness header memo", () => {
       expect({ materials: again.materials, decryptions: again.decryptions }).toEqual({ materials: 0, decryptions: 0 });
     }
     expect(await reference(runs)).toEqual(first.report);
+  });
+
+  it("converges when the unknown headers exceed the per-read budget", async () => {
+    const paddingBytes = 600 * 1024;
+    const runs = await seed(Math.ceil(NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES / paddingBytes) + 2);
+    const retained = await seed(runs.length, false);
+    for (const run of [...runs, ...retained]) {
+      await setHeader(run, material(run, headerContents(run, header => ({ ...header, padding: "x".repeat(paddingBytes) }))));
+    }
+    const first = await probe(runs);
+    expect(first.report.recoverableRuns).toBeGreaterThan(0);
+    const retainedReport = first.report.nativeControllerRecovery.retained;
+    expect("selectedRetainedEvidence" in retainedReport ? retainedReport.selectedRetainedEvidence : 0).toBeGreaterThan(0);
+    expect(first.report.ready).toBe(false);
+    const second = await probe(runs);
+    expect(second.report).toMatchObject({ ready: true, recoverableRuns: runs.length, blockingRuns: 0,
+      nativeControllerRecovery: { retained: { selectedRetainedEvidence: retained.length } } });
+    expect(await probe(runs)).toMatchObject({ materials: 0, decryptions: 0 });
   });
 
   it("re-inspects a checkpoint that changes between two probes", async () => {
