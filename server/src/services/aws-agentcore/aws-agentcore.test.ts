@@ -914,8 +914,171 @@ describe("AWS Bedrock & AgentCore core services — SigV4, EventStream, STS cach
       expect(sseText).toContain('"content":"Live "');
       expect(sseText).toContain('"content":"Nova stream"');
       expect(sseText).toContain("data: [DONE]");
+
+      // 4. Inline base64 data:image/png URLs translate to Bedrock Converse ImageBlocks, while unsupported remote image URLs return HTTP 400
+      const pngBase64 = Buffer.from("fake-png-bytes").toString("base64");
+      const imageOkRes = await fetch(`${proxy.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${proxy.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "us.amazon.nova-2-lite-v1:0",
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "Describe this image" },
+                {
+                  type: "image_url",
+                  image_url: { url: `data:image/png;base64,${pngBase64}` },
+                },
+              ],
+            },
+          ],
+        }),
+      });
+      expect(imageOkRes.status).toBe(200);
+      const imageSentMsgs = capturedBodies[2]!.body.messages as any[];
+      expect(imageSentMsgs[0].content).toEqual([
+        { text: "Describe this image" },
+        { image: { format: "png", source: { bytes: pngBase64 } } },
+      ]);
+
+      const remoteImageRes = await fetch(`${proxy.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${proxy.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "us.amazon.nova-2-lite-v1:0",
+          messages: [
+            {
+              role: "user",
+              content: [
+                {
+                  type: "image_url",
+                  image_url: { url: "https://example.com/diagram.png" },
+                },
+              ],
+            },
+          ],
+        }),
+      });
+      expect(remoteImageRes.status).toBe(400);
     } finally {
       await proxy.release();
     }
+  });
+
+  it("paginates ListInferenceProfiles and ListAgentRuntimes across nextToken pages", async () => {
+    const paginatedAws = http.createServer((req, res) => {
+      const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (parsedUrl.pathname === "/inference-profiles") {
+        const token = parsedUrl.searchParams.get("nextToken");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (!token) {
+          res.end(
+            JSON.stringify({
+              inferenceProfileSummaries: [
+                {
+                  inferenceProfileId: "us.openai.gpt-6-luna",
+                  inferenceProfileName: "GPT-6 Luna",
+                  status: "ACTIVE",
+                },
+              ],
+              nextToken: "prof-page-2",
+            }),
+          );
+        } else {
+          res.end(
+            JSON.stringify({
+              inferenceProfileSummaries: [
+                {
+                  inferenceProfileId: "us.amazon.nova-2-lite-v1:0",
+                  inferenceProfileName: "Nova 2 Lite",
+                  status: "ACTIVE",
+                },
+              ],
+            }),
+          );
+        }
+        return;
+      }
+      if (req.method === "POST" && parsedUrl.pathname === "/runtimes/") {
+        const token = parsedUrl.searchParams.get("nextToken");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (!token) {
+          res.end(
+            JSON.stringify({
+              agentRuntimes: [
+                {
+                  agentRuntimeArn:
+                    "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/page1_rt-abc",
+                  agentRuntimeId: "page1_rt-abc",
+                  agentRuntimeName: "page1_rt",
+                  status: "READY",
+                  protocolConfiguration: { serverProtocol: "HTTP" },
+                },
+              ],
+              nextToken: "rt-page-2",
+            }),
+          );
+        } else {
+          res.end(
+            JSON.stringify({
+              agentRuntimes: [
+                {
+                  agentRuntimeArn:
+                    "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/page2_rt-def",
+                  agentRuntimeId: "page2_rt-def",
+                  agentRuntimeName: "page2_rt",
+                  status: "READY",
+                  protocolConfiguration: { serverProtocol: "A2A" },
+                },
+              ],
+            }),
+          );
+        }
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) =>
+      paginatedAws.listen(0, "127.0.0.1", () => resolve()),
+    );
+    servers.push(paginatedAws);
+    const origin = `http://127.0.0.1:${(paginatedAws.address() as { port: number }).port}`;
+
+    const client = new AwsAgentCoreClient(
+      {
+        region: "us-east-1",
+        authMode: "iam_access_key",
+        accessKeyId: "AKIAEXAMPLE123456789",
+      },
+      "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+      { companyId: "11111111-1111-4111-8111-111111111111" },
+      {
+        awsOriginsForTest: {
+          bedrockControlOrigin: origin,
+          agentCoreControlOrigin: origin,
+        },
+      },
+    );
+
+    const models = await client.listModels();
+    expect(models.map((m) => m.id)).toEqual([
+      "us.openai.gpt-6-luna",
+      "us.amazon.nova-2-lite-v1:0",
+    ]);
+
+    const runtimes = await client.listRuntimes();
+    expect(runtimes.map((r) => ({ name: r.name, protocols: r.protocols }))).toEqual([
+      { name: "page1_rt", protocols: ["invocations"] },
+      { name: "page2_rt", protocols: ["a2a"] },
+    ]);
   });
 });

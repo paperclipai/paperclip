@@ -1193,23 +1193,18 @@ async function forwardAnthropicMessagesToBedrock(input: {
   }
 }
 
-function extractTextFromContentField(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  const parts: string[] = [];
-  for (const item of content) {
-    if (typeof item === "string") {
-      parts.push(item);
-    } else if (item && typeof item === "object") {
-      const rec = item as Record<string, unknown>;
-      if (typeof rec.text === "string") parts.push(rec.text);
-    }
-  }
-  return parts.join("\n");
-}
+type BedrockImageFormat = "png" | "jpeg" | "gif" | "webp";
+
+type BedrockConverseImageBlock = {
+  image: {
+    format: BedrockImageFormat;
+    source: { bytes: string };
+  };
+};
 
 type BedrockConverseContentBlock =
   | { text: string }
+  | BedrockConverseImageBlock
   | {
       toolUse: {
         toolUseId: string;
@@ -1220,9 +1215,130 @@ type BedrockConverseContentBlock =
   | {
       toolResult: {
         toolUseId: string;
-        content: Array<{ text: string }>;
+        content: Array<{ text: string } | BedrockConverseImageBlock>;
       };
     };
+
+const DATA_IMAGE_URL_RE =
+  /^data:image\/(png|jpe?g|gif|webp);base64,([A-Za-z0-9+/=\s]+)$/i;
+
+function parseDataUrlImageBlock(
+  rawUrl: unknown,
+):
+  | { ok: true; block: BedrockConverseImageBlock }
+  | { ok: false; error: string } {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    return {
+      ok: false,
+      error: "Image content block is missing a valid image URL.",
+    };
+  }
+  const match = DATA_IMAGE_URL_RE.exec(rawUrl.trim());
+  if (!match) {
+    return {
+      ok: false,
+      error:
+        "Amazon Bedrock Converse requires inline base64 data:image/(png|jpeg|gif|webp) URLs for image attachments.",
+    };
+  }
+  const rawFmt = match[1]!.toLowerCase();
+  const format: BedrockImageFormat =
+    rawFmt === "jpg" ? "jpeg" : (rawFmt as BedrockImageFormat);
+  const cleanBytes = match[2]!.replace(/\s+/g, "");
+  if (!cleanBytes) {
+    return {
+      ok: false,
+      error: "Image data URL contains empty base64 bytes.",
+    };
+  }
+  return {
+    ok: true,
+    block: {
+      image: {
+        format,
+        source: { bytes: cleanBytes },
+      },
+    },
+  };
+}
+
+function translateContentFieldToBedrockBlocks(
+  content: unknown,
+  options: { allowImages: boolean },
+):
+  | { ok: true; blocks: Array<{ text: string } | BedrockConverseImageBlock> }
+  | { ok: false; error: string } {
+  if (content === undefined || content === null) {
+    return { ok: true, blocks: [] };
+  }
+  if (typeof content === "string") {
+    return { ok: true, blocks: content ? [{ text: content }] : [] };
+  }
+  if (!Array.isArray(content)) {
+    return {
+      ok: false,
+      error: "Message content must be a string or an array of content blocks.",
+    };
+  }
+  const blocks: Array<{ text: string } | BedrockConverseImageBlock> = [];
+  for (const item of content) {
+    if (typeof item === "string") {
+      if (item) blocks.push({ text: item });
+      continue;
+    }
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return {
+        ok: false,
+        error: "Invalid message content block.",
+      };
+    }
+    const rec = item as Record<string, unknown>;
+    const itemType = typeof rec.type === "string" ? rec.type.trim() : "";
+    if (
+      itemType === "text" ||
+      itemType === "input_text" ||
+      itemType === "output_text" ||
+      (!itemType && typeof rec.text === "string")
+    ) {
+      if (typeof rec.text === "string" && rec.text.length > 0) {
+        blocks.push({ text: rec.text });
+      }
+      continue;
+    }
+    if (itemType === "refusal" && typeof rec.refusal === "string") {
+      if (rec.refusal.length > 0) {
+        blocks.push({ text: rec.refusal });
+      }
+      continue;
+    }
+    if (itemType === "image_url" || itemType === "input_image") {
+      if (!options.allowImages) {
+        return {
+          ok: false,
+          error:
+            "System or developer instructions cannot contain image blocks on Amazon Bedrock Converse.",
+        };
+      }
+      const rawUrl =
+        typeof rec.image_url === "string"
+          ? rec.image_url
+          : rec.image_url &&
+              typeof rec.image_url === "object" &&
+              !Array.isArray(rec.image_url)
+            ? (rec.image_url as Record<string, unknown>).url
+            : rec.url;
+      const parsedImg = parseDataUrlImageBlock(rawUrl);
+      if (!parsedImg.ok) return parsedImg;
+      blocks.push(parsedImg.block);
+      continue;
+    }
+    return {
+      ok: false,
+      error: `Content block type "${itemType || "unknown"}" is not supported by Amazon Bedrock Converse proxy.`,
+    };
+  }
+  return { ok: true, blocks };
+}
 
 function parseToolArgumentsObject(raw: unknown): Record<string, unknown> {
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
@@ -1242,15 +1358,31 @@ function parseToolArgumentsObject(raw: unknown): Record<string, unknown> {
   return {};
 }
 
-function stringifyToolResultOutput(output: unknown): string {
-  if (typeof output === "string") return output;
-  const extracted = extractTextFromContentField(output);
-  if (extracted) return extracted;
-  if (output === undefined || output === null) return "";
+function translateToolResultOutputBlocks(
+  output: unknown,
+):
+  | { ok: true; content: Array<{ text: string } | BedrockConverseImageBlock> }
+  | { ok: false; error: string } {
+  if (typeof output === "string") {
+    return { ok: true, content: [{ text: output }] };
+  }
+  if (Array.isArray(output)) {
+    const translated = translateContentFieldToBedrockBlocks(output, {
+      allowImages: true,
+    });
+    if (!translated.ok) return translated;
+    return {
+      ok: true,
+      content: translated.blocks.length > 0 ? translated.blocks : [{ text: "" }],
+    };
+  }
+  if (output === undefined || output === null) {
+    return { ok: true, content: [{ text: "" }] };
+  }
   try {
-    return JSON.stringify(output);
+    return { ok: true, content: [{ text: JSON.stringify(output) }] };
   } catch {
-    return String(output);
+    return { ok: true, content: [{ text: String(output) }] };
   }
 }
 
@@ -1450,12 +1582,17 @@ async function forwardOpenAiToBedrockConverse(input: {
       const callId =
         (typeof rec.call_id === "string" && rec.call_id.trim()) || "";
       if (!callId) continue;
+      const toolOut = translateToolResultOutputBlocks(rec.output);
+      if (!toolOut.ok) {
+        writeJsonProxyError(input.res, 400, toolOut.error);
+        return;
+      }
       hasHistoricalToolBlocks = true;
       pushBlocks("user", [
         {
           toolResult: {
             toolUseId: callId,
-            content: [{ text: stringifyToolResultOutput(rec.output) }],
+            content: toolOut.content,
           },
         },
       ]);
@@ -1464,8 +1601,18 @@ async function forwardOpenAiToBedrockConverse(input: {
 
     const role = typeof rec.role === "string" ? rec.role : "user";
     if (role === "system" || role === "developer") {
-      const text = extractTextFromContentField(rec.content);
-      if (text) systemBlocks.push({ text });
+      const sysTranslated = translateContentFieldToBedrockBlocks(rec.content, {
+        allowImages: false,
+      });
+      if (!sysTranslated.ok) {
+        writeJsonProxyError(input.res, 400, sysTranslated.error);
+        return;
+      }
+      for (const b of sysTranslated.blocks) {
+        if ("text" in b && b.text) {
+          systemBlocks.push({ text: b.text });
+        }
+      }
       continue;
     }
 
@@ -1473,12 +1620,17 @@ async function forwardOpenAiToBedrockConverse(input: {
       const toolCallId =
         typeof rec.tool_call_id === "string" ? rec.tool_call_id.trim() : "";
       if (!toolCallId) continue;
+      const toolOut = translateToolResultOutputBlocks(rec.content);
+      if (!toolOut.ok) {
+        writeJsonProxyError(input.res, 400, toolOut.error);
+        return;
+      }
       hasHistoricalToolBlocks = true;
       pushBlocks("user", [
         {
           toolResult: {
             toolUseId: toolCallId,
-            content: [{ text: stringifyToolResultOutput(rec.content) }],
+            content: toolOut.content,
           },
         },
       ]);
@@ -1486,9 +1638,14 @@ async function forwardOpenAiToBedrockConverse(input: {
     }
 
     if (role === "assistant") {
-      const blocks: BedrockConverseContentBlock[] = [];
-      const text = extractTextFromContentField(rec.content);
-      if (text) blocks.push({ text });
+      const asstTranslated = translateContentFieldToBedrockBlocks(rec.content, {
+        allowImages: true,
+      });
+      if (!asstTranslated.ok) {
+        writeJsonProxyError(input.res, 400, asstTranslated.error);
+        return;
+      }
+      const blocks: BedrockConverseContentBlock[] = [...asstTranslated.blocks];
       if (Array.isArray(rec.tool_calls)) {
         for (const rawTc of rec.tool_calls) {
           if (!rawTc || typeof rawTc !== "object") continue;
@@ -1517,9 +1674,15 @@ async function forwardOpenAiToBedrockConverse(input: {
       continue;
     }
 
-    const text = extractTextFromContentField(rec.content);
-    if (text) {
-      pushBlocks("user", [{ text }]);
+    const userTranslated = translateContentFieldToBedrockBlocks(rec.content, {
+      allowImages: true,
+    });
+    if (!userTranslated.ok) {
+      writeJsonProxyError(input.res, 400, userTranslated.error);
+      return;
+    }
+    if (userTranslated.blocks.length > 0) {
+      pushBlocks("user", userTranslated.blocks);
     }
   }
 

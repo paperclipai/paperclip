@@ -29,6 +29,7 @@ const MAX_DISCOVERY_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 4 * 1024;
 const MAX_MODELS = 200;
 const MAX_RUNTIMES = 200;
+const MAX_DISCOVERY_PAGES = 10;
 
 export class AwsAgentCoreClientError extends Error {
   readonly status?: number;
@@ -425,13 +426,17 @@ export class AwsAgentCoreClient {
   }
 
   async listModels(): Promise<AwsAgentCoreDiscoveredModel[]> {
-    const profilesUrl = `${this.endpoints.bedrockControlOrigin.replace(/\/+$/, "")}/inference-profiles?maxResults=100`;
-    const foundationUrl = `${this.endpoints.bedrockControlOrigin.replace(/\/+$/, "")}/foundation-models?byInferenceType=ON_DEMAND`;
+    const baseControlOrigin = this.endpoints.bedrockControlOrigin.replace(
+      /\/+$/,
+      "",
+    );
+    const profilesFirstUrl = `${baseControlOrigin}/inference-profiles?maxResults=100`;
+    const foundationUrl = `${baseControlOrigin}/foundation-models?byInferenceType=ON_DEMAND`;
 
-    const [profilesRes, foundationRes] = await Promise.all([
+    const [profilesFirstRes, foundationRes] = await Promise.all([
       this.signedFetch({
         method: "GET",
-        url: profilesUrl,
+        url: profilesFirstUrl,
         service: "bedrock",
         headers: { Accept: "application/json" },
       }),
@@ -443,12 +448,18 @@ export class AwsAgentCoreClient {
       }).catch(() => ({ ok: false as const, status: 404, message: "" })),
     ]);
 
-    if (!profilesRes.ok && (profilesRes.status === 401 || profilesRes.status === 403)) {
+    if (
+      !profilesFirstRes.ok &&
+      (profilesFirstRes.status === 401 || profilesFirstRes.status === 403)
+    ) {
       // If inference-profiles is denied by a narrow policy, still check foundation-models;
       // if both return 401/403, surface auth rejection unless defaultModel is configured.
-      if (!foundationRes.ok && (foundationRes.status === 401 || foundationRes.status === 403)) {
-        throw new AwsAgentCoreClientError(profilesRes.message, {
-          status: profilesRes.status,
+      if (
+        !foundationRes.ok &&
+        (foundationRes.status === 401 || foundationRes.status === 403)
+      ) {
+        throw new AwsAgentCoreClientError(profilesFirstRes.message, {
+          status: profilesFirstRes.status,
           code: "aws_bedrock_auth_rejected",
         });
       }
@@ -456,38 +467,68 @@ export class AwsAgentCoreClient {
 
     const models = new Map<string, AwsAgentCoreDiscoveredModel>();
 
-    if (profilesRes.ok) {
-      let body: unknown;
-      try {
-        body = JSON.parse(profilesRes.text);
-      } catch {
-        throw new AwsAgentCoreClientError(
-          "Amazon Bedrock returned invalid JSON for inference profiles.",
-          { status: 502, code: "aws_bedrock_invalid_json" },
-        );
-      }
-      const summaries = Array.isArray(asRecord(body)?.inferenceProfileSummaries)
-        ? (asRecord(body)!.inferenceProfileSummaries as unknown[])
-        : [];
-      for (const raw of summaries) {
-        const rec = asRecord(raw);
-        if (!rec) continue;
-        const status = nonEmptyString(rec.status, 32)?.toUpperCase();
-        if (status && status !== "ACTIVE") continue;
-        const id = nonEmptyString(rec.inferenceProfileId, 256);
-        if (!id) continue;
-        const name = nonEmptyString(rec.inferenceProfileName, 256);
-        const label = name && name !== id ? `${name} (${id})` : id;
-        const parsed = awsAgentCoreDiscoveredModelSchema.safeParse({
-          id,
-          label,
-          ...(name ? { modelName: name } : {}),
-          inferenceTypes: ["INFERENCE_PROFILE"],
-        });
-        if (parsed.success) {
-          models.set(id, parsed.data);
+    if (profilesFirstRes.ok) {
+      let currentProfilesRes:
+        | { ok: true; status: number; text: string }
+        | { ok: false; status: number; message: string }
+        | null = profilesFirstRes;
+      const seenProfileTokens = new Set<string>();
+      for (
+        let page = 0;
+        page < MAX_DISCOVERY_PAGES &&
+        currentProfilesRes &&
+        currentProfilesRes.ok &&
+        models.size < MAX_MODELS;
+        page += 1
+      ) {
+        let body: unknown;
+        try {
+          body = JSON.parse(currentProfilesRes.text);
+        } catch {
+          throw new AwsAgentCoreClientError(
+            "Amazon Bedrock returned invalid JSON for inference profiles.",
+            { status: 502, code: "aws_bedrock_invalid_json" },
+          );
         }
-        if (models.size >= MAX_MODELS) break;
+        const bodyRec = asRecord(body);
+        const summaries = Array.isArray(bodyRec?.inferenceProfileSummaries)
+          ? (bodyRec!.inferenceProfileSummaries as unknown[])
+          : [];
+        for (const raw of summaries) {
+          const rec = asRecord(raw);
+          if (!rec) continue;
+          const status = nonEmptyString(rec.status, 32)?.toUpperCase();
+          if (status && status !== "ACTIVE") continue;
+          const id = nonEmptyString(rec.inferenceProfileId, 256);
+          if (!id) continue;
+          const name = nonEmptyString(rec.inferenceProfileName, 256);
+          const label = name && name !== id ? `${name} (${id})` : id;
+          const parsed = awsAgentCoreDiscoveredModelSchema.safeParse({
+            id,
+            label,
+            ...(name ? { modelName: name } : {}),
+            inferenceTypes: ["INFERENCE_PROFILE"],
+          });
+          if (parsed.success) {
+            models.set(id, parsed.data);
+          }
+          if (models.size >= MAX_MODELS) break;
+        }
+        const nextToken = nonEmptyString(bodyRec?.nextToken, 2048);
+        if (
+          !nextToken ||
+          seenProfileTokens.has(nextToken) ||
+          models.size >= MAX_MODELS
+        ) {
+          break;
+        }
+        seenProfileTokens.add(nextToken);
+        currentProfilesRes = await this.signedFetch({
+          method: "GET",
+          url: `${baseControlOrigin}/inference-profiles?maxResults=100&nextToken=${encodeURIComponent(nextToken)}`,
+          service: "bedrock",
+          headers: { Accept: "application/json" },
+        }).catch(() => null);
       }
     }
 
@@ -541,12 +582,12 @@ export class AwsAgentCoreClient {
       }
     }
 
-    if (!profilesRes.ok && !foundationRes.ok && models.size === 0) {
+    if (!profilesFirstRes.ok && !foundationRes.ok && models.size === 0) {
       if (this.config.defaultModel) {
         return [{ id: this.config.defaultModel, label: this.config.defaultModel }];
       }
-      throw new AwsAgentCoreClientError(profilesRes.message, {
-        status: profilesRes.status,
+      throw new AwsAgentCoreClientError(profilesFirstRes.message, {
+        status: profilesFirstRes.status,
         code: "aws_bedrock_models_failed",
       });
     }
@@ -562,47 +603,85 @@ export class AwsAgentCoreClient {
   }
 
   async listRuntimes(): Promise<AwsAgentCoreDiscoveredRuntime[]> {
-    const url = `${this.endpoints.agentCoreControlOrigin.replace(/\/+$/, "")}/runtimes/?maxResults=100`;
-    const result = await this.signedFetch({
-      method: "POST",
-      url,
-      service: "bedrock-agentcore",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: "{}",
-    });
+    const baseAgentCoreOrigin = this.endpoints.agentCoreControlOrigin.replace(
+      /\/+$/,
+      "",
+    );
+    const collectedRawItems: unknown[] = [];
+    const seenRuntimeTokens = new Set<string>();
+    let nextToken: string | undefined;
 
-    if (!result.ok) {
-      if (result.status === 401 || result.status === 403) {
+    for (
+      let page = 0;
+      page < MAX_DISCOVERY_PAGES && collectedRawItems.length < MAX_RUNTIMES;
+      page += 1
+    ) {
+      const url = nextToken
+        ? `${baseAgentCoreOrigin}/runtimes/?maxResults=100&nextToken=${encodeURIComponent(nextToken)}`
+        : `${baseAgentCoreOrigin}/runtimes/?maxResults=100`;
+      const result = await this.signedFetch({
+        method: "POST",
+        url,
+        service: "bedrock-agentcore",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: "{}",
+      });
+
+      if (!result.ok) {
+        if (page > 0 && collectedRawItems.length > 0) {
+          break;
+        }
+        if (result.status === 401 || result.status === 403) {
+          throw new AwsAgentCoreClientError(result.message, {
+            status: result.status,
+            code: "aws_agentcore_auth_rejected",
+          });
+        }
+        if (result.status === 404) return [];
         throw new AwsAgentCoreClientError(result.message, {
           status: result.status,
-          code: "aws_agentcore_auth_rejected",
+          code: "aws_agentcore_runtimes_failed",
         });
       }
-      if (result.status === 404) return [];
-      throw new AwsAgentCoreClientError(result.message, {
-        status: result.status,
-        code: "aws_agentcore_runtimes_failed",
-      });
+
+      let body: unknown;
+      try {
+        body = JSON.parse(result.text);
+      } catch {
+        if (page > 0 && collectedRawItems.length > 0) {
+          break;
+        }
+        throw new AwsAgentCoreClientError(
+          "AWS Bedrock AgentCore returned invalid JSON.",
+          { status: 502, code: "aws_agentcore_invalid_json" },
+        );
+      }
+
+      const bodyRec = asRecord(body);
+      const pageItems = Array.isArray(bodyRec?.agentRuntimes)
+        ? (bodyRec!.agentRuntimes as unknown[])
+        : [];
+      for (const item of pageItems) {
+        collectedRawItems.push(item);
+        if (collectedRawItems.length >= MAX_RUNTIMES) break;
+      }
+
+      const candidateToken = nonEmptyString(bodyRec?.nextToken, 2048);
+      if (
+        !candidateToken ||
+        seenRuntimeTokens.has(candidateToken) ||
+        collectedRawItems.length >= MAX_RUNTIMES
+      ) {
+        break;
+      }
+      seenRuntimeTokens.add(candidateToken);
+      nextToken = candidateToken;
     }
 
-    let body: unknown;
-    try {
-      body = JSON.parse(result.text);
-    } catch {
-      throw new AwsAgentCoreClientError(
-        "AWS Bedrock AgentCore returned invalid JSON.",
-        { status: 502, code: "aws_agentcore_invalid_json" },
-      );
-    }
-
-    const rawItems = (
-      Array.isArray(asRecord(body)?.agentRuntimes)
-        ? (asRecord(body)!.agentRuntimes as unknown[])
-        : []
-    ).slice(0, MAX_RUNTIMES);
+    const rawItems = collectedRawItems.slice(0, MAX_RUNTIMES);
     const runtimes = new Map<string, AwsAgentCoreDiscoveredRuntime>();
 
     // Enrich returned runtimes that omit inline protocol metadata via bounded-concurrency
