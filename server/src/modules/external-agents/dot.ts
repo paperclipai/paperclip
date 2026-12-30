@@ -64,7 +64,7 @@ import { HttpError } from "../../errors.js";
 import type { PublicMcpToolExtension } from "../../services/public-mcp/dot-runner.js";
 import { timeGrokPhase, withAgentMcpSpan } from "../../services/public-mcp/agent-mcp-timing.js";
 import { boardAuthService } from "../../services/board-auth.js";
-import { logActivity } from "../../services/activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
 import { authorizationService } from "../../services/authorization.js";
 import { canConfigureAgentConnection, requestAgentLifecycleRecheckInTransaction } from "../agent-lifecycle/index.js";
 import { issueService } from "../../services/issues.js";
@@ -1505,6 +1505,7 @@ function createBroker(db: Db) {
     async confirmChallenge(principal: McpPrincipal, nonce: string) {
       const b = await principalBinding(principal, false);
       if (b.providerKind !== "openai_dot") throw fail("This provider uses routine wake verification, not MCP Events.");
+      const publications: ActivityPublication[] = [];
       const firstConfirmation = await db.transaction(tx => withExternalAdmissionGuard(tx, b.companyId, b.agentId, async () => {
         const query = tx as unknown as Db;
         const current = await principalBinding(principal, false, false, query);
@@ -1522,14 +1523,14 @@ function createBroker(db: Db) {
         )).returning({ id: bindings.id });
         if (!updated) throw fail("Event test expired or does not match.");
         if (!current.readyAt) {
-          // Follow the pairing and revoke order: admission, binding, then agent.
           await requestAgentLifecycleRecheckInTransaction(tx, { companyId: b.companyId, agentId: b.agentId },
             () => notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle));
         }
         await logActivity(query, { companyId: b.companyId, actorType: "agent", actorId: b.agentId,
-          action: "dot.event_test_completed", entityType: "agent", entityId: b.agentId, details: { bindingId: b.id } });
+          action: "dot.event_test_completed", entityType: "agent", entityId: b.agentId, details: { bindingId: b.id } }, publications);
         return !current.readyAt;
       }));
+      publications.forEach(publishActivity);
       if (!firstConfirmation) return { status: "ready" };
 
       return {
