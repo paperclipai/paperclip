@@ -513,6 +513,8 @@ import {
   type ReviewedChatBindingDenialReason,
 } from "./reviewed-chat-binding-diagnostics.js";
 import { deferResumedRunForReviewedChatBinding } from "./heartbeat/reviewed-chat-binding-wait.js";
+import { deferResumedRunForPluginTaskCleanup } from "./heartbeat/plugin-task-cleanup-wait.js";
+import { NATIVE_PLUGIN_TASK_CLEANUP_WAIT } from "./native-runtime/native-controller-recovery.js";
 
 import { collectRunFailureSecretValues, type RunFailureReportOptions } from "./run-failure-diagnostics.js";
 import { companySkillService } from "./company-skills.js";
@@ -5112,6 +5114,20 @@ export function heartbeatService(
           return "refused" as const;
         }) === "deferred") {
         // The same run re-proves its chat binding on the next claim; no provider work started.
+        nativeSessionResumeScheduled = true;
+      } else if (!preparationHandedOff() && !legacyAdapterEntered && !nativeDispatchStarted
+        && await deferResumedRunForPluginTaskCleanup(db, {
+          run, error: outerErr, leaseOwner: runOptions.nativeLeaseOwner, restartRecovery: runOptions.nativeRestartRecovery,
+          schedule: (runId, retryAt, mode) => scheduleNativeSessionResumeDispatch(runId, retryAt, mode),
+          record: retryAt => appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
+            message: "Previous sandbox cleanup is still finishing; this run checks again shortly",
+            payload: { retryReasonCode: NATIVE_PLUGIN_TASK_CLEANUP_WAIT, nextAttemptAt: retryAt.toISOString() } }),
+        }).catch(error => {
+          logger.warn({ err: error, runId: run.id }, "plugin task cleanup resume wait could not be scheduled; failing the run");
+          return "refused" as const;
+        }) === "deferred") {
+        // The prior plugin task lease has no confirmed stop yet; keep the same run
+        // on its bounded retry schedule so cleanup can settle without starting a second task.
         nativeSessionResumeScheduled = true;
       } else if (!(await leaveToNextController(outerErr))) {
         const cancelledBeforeDispatch =
