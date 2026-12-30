@@ -6652,6 +6652,64 @@ describe("cold process admission budget", () => {
     expect(coldAdmissionTimeoutMs("codex", undefined, true)).toBe(60_000);
     expect(coldAdmissionTimeoutMs("codex", undefined, false)).toBe(60_000);
   });
+  it("applies the 60s Codex admission budget when createCapabilityRunnerdCodexTransport omits provider", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "runnerd-default-codex-budget-"));
+    let core!: DurablePrpControlPlane;
+    let resolveStop!: () => void;
+    const stopPromise = new Promise<void>((resolveDone) => { resolveStop = resolveDone; });
+    const completion = stopPromise.then(() => ({ exitCode: 0, signal: null, stderr: "", stdout: "" }));
+    const { transport } = createCapabilityRunnerdCodexTransport({
+      runnerBinary: resolve(import.meta.dirname, "../../package.json"),
+      codexCommand: resolve(import.meta.dirname, "../../package.json"),
+      sourceCodexHome: "",
+      environment: { PATH: "", OPENAI_API_KEY: "inert-test-key" },
+      stateDirectory: directory,
+      controlPlaneRegistration: async (authority) => {
+        core = authority;
+        await authority.start();
+        return { release: () => undefined };
+      },
+      runnerProcessLauncher: () => ({
+        child: { pid: 99999, exitCode: null, signalCode: null, kill: () => true } as unknown as ReturnType<typeof spawn>,
+        processGroupId: null,
+        completion,
+        stop: async () => { resolveStop(); await completion; },
+      }),
+    });
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-30T00:00:00.000Z"));
+    let settled = false;
+    let failure: unknown;
+    const started = transport.request("thread/start", { cwd: directory }).then(
+      () => { settled = true; },
+      (error: unknown) => { settled = true; failure = error; },
+    );
+    try {
+      for (let i = 0; i < 50 && !settled && !core?.store.state.commands.some((c) => c.type === "run.prepare"); i += 1) {
+        await vi.advanceTimersByTimeAsync(10);
+      }
+      expect(failure).toBeUndefined();
+      const prepare = core.store.state.commands.find((c) => c.type === "run.prepare");
+      expect(prepare).toBeDefined();
+      prepare!.status = "completed";
+      for (let sec = 0; sec < 35; sec += 1) {
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      expect(settled).toBe(false);
+      for (let sec = 0; sec < 26; sec += 1) {
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      await started;
+      expect(settled).toBe(true);
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).message).toContain("session.open timed out");
+    } finally {
+      vi.useRealTimers();
+      resolveStop();
+      await transport.close().catch(() => undefined);
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
   it("preserves every other provider at 30 seconds", () => {
     expect(coldAdmissionTimeoutMs("acpx", "pi", false)).toBe(60_000);
     expect(coldAdmissionTimeoutMs("opencode", undefined, false)).toBe(60_000);
