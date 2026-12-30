@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  stripTeamsTitleMentions,
   teamsInboundControls,
   teamsMessageIsSlashCommand,
   teamsMessageMeetsMentionRequirement,
@@ -232,5 +233,62 @@ describe("Microsoft Teams inbound controls and mention rules", () => {
         },
       }),
     ).toBe(false);
+  });
+
+  it("strips multi-word bot mentions when deriving issue titles without stripping ordinary prose", () => {
+    const multiWordEndpoint = {
+      botExternalId: "a42feaba-9895-4e69-b528-c9208456e193",
+      botDisplayName: "Paperclip Staging QA",
+      botUsername: "Paperclip Staging QA",
+    };
+
+    expect(
+      stripTeamsTitleMentions(multiWordEndpoint, {
+        text: "@Paperclip Staging QA Hello from channel!",
+        isMention: true,
+        raw: {
+          text: "<at>Paperclip Staging QA</at> Hello from channel!",
+          entities: [
+            {
+              type: "mention",
+              text: "<at>Paperclip Staging QA</at>",
+              mentioned: {
+                id: `28:${multiWordEndpoint.botExternalId}`,
+                name: "Paperclip Staging QA",
+              },
+            },
+          ],
+        },
+      }),
+    ).toBe("Hello from channel!");
+
+    expect(
+      stripTeamsTitleMentions(multiWordEndpoint, {
+        text: "@Paperclip Staging QA: investigate latency spike",
+        isMention: true,
+      }),
+    ).toBe("investigate latency spike");
+
+    expect(
+      stripTeamsTitleMentions(multiWordEndpoint, {
+        text: "<at>Paperclip Staging QA</at> Ship the release",
+        isMention: true,
+      }),
+    ).toBe("Ship the release");
+
+    expect(
+      stripTeamsTitleMentions(multiWordEndpoint, {
+        text: "@Paperclip Staging QA",
+        isMention: true,
+      }),
+    ).toBe("");
+
+    // Ordinary prose containing the bot's display name without @ or <at> must stay intact
+    expect(
+      stripTeamsTitleMentions(multiWordEndpoint, {
+        text: "Update Paperclip Staging QA docs",
+        isMention: false,
+      }),
+    ).toBe("Update Paperclip Staging QA docs");
   });
 });

@@ -310,6 +310,75 @@ function stripLeadingTeamsBotMentions(
   return working;
 }
 
+export function stripTeamsTitleMentions(
+  endpoint: Partial<
+    Pick<EndpointRow, "botExternalId" | "botDisplayName" | "botUsername">
+  >,
+  message: Pick<Message, "text" | "isMention"> & { raw?: unknown },
+): string {
+  const names = new Set<string>();
+  const raw =
+    message.raw && typeof message.raw === "object" && !Array.isArray(message.raw)
+      ? (message.raw as Record<string, unknown>)
+      : null;
+  const entities = Array.isArray(raw?.entities) ? raw.entities : [];
+  const mentionEntities = entities.filter(
+    (item): item is Record<string, unknown> =>
+      Boolean(item) &&
+      typeof item === "object" &&
+      !Array.isArray(item) &&
+      String((item as { type?: unknown }).type ?? "").toLowerCase() ===
+        "mention",
+  );
+  for (const entity of mentionEntities) {
+    if (
+      !teamsEntityMentionsBot(endpoint, entity) &&
+      !(message.isMention === true && mentionEntities.length === 1)
+    ) {
+      continue;
+    }
+    const mentioned =
+      entity.mentioned &&
+      typeof entity.mentioned === "object" &&
+      !Array.isArray(entity.mentioned)
+        ? (entity.mentioned as { name?: unknown })
+        : null;
+    if (typeof mentioned?.name === "string" && mentioned.name.trim()) {
+      names.add(mentioned.name.trim());
+    }
+    if (typeof entity.text === "string") {
+      const stripped = entity.text
+        .replace(/^<at\b[^>]*>/i, "")
+        .replace(/<\/at>$/i, "")
+        .trim();
+      if (stripped) names.add(stripped);
+    }
+  }
+  for (const candidate of [endpoint.botDisplayName, endpoint.botUsername]) {
+    const cleaned = candidate?.replace(/^@/, "").trim();
+    if (cleaned) names.add(cleaned);
+  }
+
+  let working = message.text.trim();
+  const sortedNames = [...names].sort(
+    (left, right) => right.length - left.length,
+  );
+  for (const name of sortedNames) {
+    const escaped = escapeRegExp(name);
+    const next = working.replace(
+      new RegExp(
+        `(?:<at\\b[^>]*>${escaped}<\\/at>|(?<!\\w)@${escaped}(?![\\w-]))`,
+        "gi",
+      ),
+      "",
+    );
+    if (next !== working) {
+      working = next.replace(/^[\s,:-]+/, "").trim();
+    }
+  }
+  return working;
+}
+
 export function teamsMessageIsSlashCommand(
   endpoint: Partial<Pick<EndpointRow, "botExternalId" | "botUsername">>,
   message: Pick<Message, "text" | "isMention"> & { raw?: unknown },
