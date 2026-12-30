@@ -1,18 +1,21 @@
 import { randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   assets,
   authUsers,
+  builtInManagedResources,
   companies,
   companyMemberships,
   companySecrets,
+  connectionGrants,
   createDb,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  environmentAccessMembers,
   environmentLeases,
   environments,
   executionWorkspaces,
@@ -22,13 +25,19 @@ import {
   issues,
   projects,
   projectWorkspaces,
+  teamMembers,
+  teams,
+  toolConnectionInstalls,
   type Db,
 } from "@paperclipai/db";
 import type { AiConnectionBinding } from "@paperclipai/shared";
+import { resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import { retiredReusableLeasePredecessors } from "../services/environment-lease-handoff.js";
+import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
 import { environmentService } from "../services/environments.js";
+import { readImplicitManagedRootSnapshotKey } from "../services/native-runtime/runtime-instruction-cache.js";
 import { preEncryptOutputSecretRedactionsForContext } from "../services/heartbeat/runtime-execution.js";
 import { prepareHeartbeatTaskContext } from "../services/heartbeat/task-context.js";
 import { loadWarmAttemptWave1Sidecar } from "../services/heartbeat/warm-attempt-sidecar.js";
@@ -802,5 +811,186 @@ describePg("Round-2 warm prepare + environment + controller fastpaths (embedded 
       /\bfrom\s+"issue_attachments"/i.test(entry.sql),
     );
     expect(attachmentQueries).toHaveLength(1);
+  });
+
+  it("enforces environment_access_members and built-in company binding on preloadedEnvironment acquireForRun", async () => {
+    const [companyA, companyB, allowedAgentId, excludedAgentId, restrictedEnvId, foreignManagedEnvId] =
+      Array.from({ length: 6 }, () => randomUUID());
+    const [runDeniedId, runForeignId, runAllowedId] = Array.from({ length: 3 }, () => randomUUID());
+    const userId = `user-env-${randomUUID().slice(0, 8)}`;
+
+    await db.insert(companies).values([
+      { id: companyA, name: "Env Guard Co A", issuePrefix: `EA${companyA.slice(0, 4).toUpperCase()}` },
+      { id: companyB, name: "Env Guard Co B", issuePrefix: `EB${companyB.slice(0, 4).toUpperCase()}` },
+    ]);
+    await db.insert(agents).values([
+      { id: allowedAgentId, companyId: companyA, name: "Allowed Agent", adapterType: "process" },
+      { id: excludedAgentId, companyId: companyA, name: "Excluded Agent", adapterType: "process" },
+    ]);
+    await db.insert(companyMemberships).values({
+      companyId: companyA, principalId: userId, principalType: "user", status: "active", membershipRole: "owner",
+    });
+    await db.insert(heartbeatRuns).values([
+      { id: runDeniedId, companyId: companyA, agentId: excludedAgentId, status: "running" },
+      { id: runForeignId, companyId: companyA, agentId: allowedAgentId, status: "running" },
+      { id: runAllowedId, companyId: companyA, agentId: allowedAgentId, status: "running" },
+    ]);
+
+    const envSvc = environmentService(db);
+    const localEnv = await envSvc.ensureLocalEnvironment(companyA);
+    await db.insert(environments).values([
+      {
+        id: restrictedEnvId,
+        name: "Restricted Environment",
+        driver: "plugin",
+        status: "active",
+        config: { pluginKey: "test.plugin", driverKey: "tasks" },
+      },
+      {
+        id: foreignManagedEnvId,
+        name: "Foreign Built-In Environment",
+        driver: "plugin",
+        status: "active",
+        config: { pluginKey: "test.plugin", driverKey: "tasks" },
+      },
+    ]);
+    await db.insert(environmentAccessMembers).values([
+      { companyId: companyA, environmentId: restrictedEnvId, subjectType: "agent", subjectId: allowedAgentId },
+      { companyId: companyA, environmentId: restrictedEnvId, subjectType: "user", subjectId: userId },
+    ]);
+    await db.insert(builtInManagedResources).values({
+      companyId: companyB,
+      bundleKey: "test-bundle",
+      resourceKind: "environment",
+      resourceKey: `env-${foreignManagedEnvId.slice(0, 8)}`,
+      resourceId: foreignManagedEnvId,
+      stockVersion: "1",
+      stockHash: "h".repeat(64),
+    });
+
+    const orchestrator = environmentRunOrchestrator(db, {} as never);
+    const restrictedPreloaded = (await envSvc.getById(restrictedEnvId))!;
+    const foreignPreloaded = (await envSvc.getById(foreignManagedEnvId))!;
+
+    await expect(
+      orchestrator.acquireForRun({
+        companyId: companyA, selectedEnvironmentId: restrictedEnvId, localEnvironmentId: localEnv!.id,
+        preloadedEnvironment: restrictedPreloaded, adapterType: "process", adapterConfig: {},
+        issueId: null, heartbeatRunId: runDeniedId, agentId: excludedAgentId, actingUserId: userId,
+        persistedExecutionWorkspace: null, executionWorkspaceSettings: null,
+      }),
+    ).rejects.toMatchObject({ status: 403, details: { code: "environment_access_denied" } });
+
+    await expect(
+      orchestrator.acquireForRun({
+        companyId: companyA, selectedEnvironmentId: foreignManagedEnvId, localEnvironmentId: localEnv!.id,
+        preloadedEnvironment: foreignPreloaded, adapterType: "process", adapterConfig: {},
+        issueId: null, heartbeatRunId: runForeignId, agentId: allowedAgentId, actingUserId: userId,
+        persistedExecutionWorkspace: null, executionWorkspaceSettings: null,
+      }),
+    ).rejects.toMatchObject({ status: 403, details: { code: "environment_company_mismatch" } });
+
+    const proof = await orchestrator.preverifyEnvironmentAccess({
+      companyId: companyA, environmentId: restrictedEnvId, agentId: allowedAgentId, actingUserId: userId,
+    });
+    await expect(
+      orchestrator.acquireForRun({
+        companyId: companyA, selectedEnvironmentId: restrictedEnvId, localEnvironmentId: localEnv!.id,
+        preloadedEnvironment: restrictedPreloaded, verifiedAccessProof: proof, adapterType: "process",
+        adapterConfig: {}, issueId: null, heartbeatRunId: runAllowedId, agentId: allowedAgentId,
+        actingUserId: userId, persistedExecutionWorkspace: null, executionWorkspaceSettings: null,
+      }),
+    ).rejects.toMatchObject({
+      name: "EnvironmentRunError",
+      code: "lease_acquire_failed",
+    });
+  });
+
+  it("revokes cached team AI credential access immediately when another replica removes team membership", async () => {
+    const [companyId, agentId, teamId] = [randomUUID(), randomUUID(), randomUUID()];
+    const userId = `user-team-ai-${randomUUID().slice(0, 8)}`;
+    const cwd = path.join(tempHome, `team-ai-${companyId.slice(0, 8)}`);
+    await mkdir(cwd, { recursive: true });
+    extraDirs.push(cwd);
+
+    await db.insert(companies).values({
+      id: companyId, name: "Team AI Revoke Co", issuePrefix: `TR${companyId.slice(0, 4).toUpperCase()}`,
+    });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Team AI Worker", adapterType: "paperclip_runner",
+    });
+    await db.insert(companyMemberships).values({
+      companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member",
+    });
+    await db.insert(teams).values({
+      id: teamId, companyId, name: "Platform Team", slug: `platform-${teamId.slice(0, 8)}`,
+    });
+    await db.insert(teamMembers).values([
+      { companyId, teamId, subjectType: "user", subjectId: userId, role: "member" },
+      { companyId, teamId, subjectType: "agent", subjectId: agentId, role: "member" },
+    ]);
+
+    const saved = await aiConnectionService(db).save(
+      companyId, userId,
+      { provider: "google", method: "api_key", ownership: "shared", name: "Team Shared Key",
+        apiKey: "team-gemini-key-v1", agentIds: [], allAgents: false },
+      "team-gemini-key-v1",
+    );
+    await db.update(connectionGrants).set({ kind: "team", isDefault: false, subjectUserId: null, subjectTeamId: teamId })
+      .where(and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.id, saved.grantId)));
+    await db.insert(toolConnectionInstalls).values({
+      companyId, connectionId: saved.connectionId, targetType: "team", targetId: teamId,
+    });
+
+    const binding: AiConnectionBinding = {
+      provider: "google", method: "api_key", mode: "shared", connectionId: saved.connectionId, grantId: saved.grantId,
+    };
+    const runConfig = { cwd, provider: "acpx", acpxAgent: "antigravity", model: "gemini-2.5-pro" };
+    const warm1 = await prepareManagedAiRuntime(db, {
+      companyId, agentId, responsibleUserId: userId, adapterType: "paperclip_runner",
+      binding, runId: randomUUID(), isRemoteTarget: true, config: runConfig,
+    });
+    await warm1.cleanup();
+    expect(warm1.config.env.GEMINI_API_KEY).toBe("team-gemini-key-v1");
+
+    const replicaDb = createDb(database!.connectionString);
+    try {
+      await replicaDb.delete(teamMembers).where(and(
+        eq(teamMembers.companyId, companyId), eq(teamMembers.teamId, teamId),
+        eq(teamMembers.subjectType, "user"), eq(teamMembers.subjectId, userId),
+      ));
+    } finally {
+      await replicaDb.$client.end({ timeout: 5 });
+    }
+
+    await expect(
+      prepareManagedAiRuntime(db, {
+        companyId, agentId, responsibleUserId: userId, adapterType: "paperclip_runner",
+        binding, runId: randomUUID(), isRemoteTarget: true, config: runConfig,
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("ignores excluded directories (.git, node_modules, .venv) when computing implicit managed root snapshot keys", async () => {
+    const agent = { id: randomUUID(), companyId: randomUUID(), name: "Implicit Root Agent", adapterConfig: {} };
+    const root = resolveManagedInstructionsRoot(agent);
+    await mkdir(root, { recursive: true });
+    extraDirs.push(root);
+    await writeFile(path.join(root, "AGENTS.md"), "# Agent Instructions\n");
+
+    const keyBeforeIgnored = await readImplicitManagedRootSnapshotKey(agent);
+    await mkdir(path.join(root, "node_modules", "pkg"), { recursive: true });
+    await writeFile(path.join(root, "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
+    await mkdir(path.join(root, ".git", "objects"), { recursive: true });
+    await writeFile(path.join(root, ".git", "HEAD"), "ref: refs/heads/master\n");
+    await writeFile(path.join(root, ".DS_Store"), "ignored");
+
+    const keyWithIgnored = await readImplicitManagedRootSnapshotKey(agent);
+    await writeFile(path.join(root, "node_modules", "pkg", "index.js"), "module.exports = 2;\n");
+    await writeFile(path.join(root, ".git", "HEAD"), "ref: refs/heads/feature\n");
+    const keyAfterMutatingIgnored = await readImplicitManagedRootSnapshotKey(agent);
+
+    expect(keyBeforeIgnored).toMatch(/^dir:/);
+    expect(keyAfterMutatingIgnored).toBe(keyWithIgnored);
   });
 });

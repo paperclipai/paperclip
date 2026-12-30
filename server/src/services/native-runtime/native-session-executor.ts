@@ -1936,7 +1936,14 @@ function attachInMemoryCheckpointTap(
   binding: { companyId: string; issueId: string },
   authority: DurablePrpControlPlane,
 ) {
-  if (tappedCheckpointAuthorities.has(authority)) return;
+  if (
+    !authority ||
+    typeof authority !== "object" ||
+    typeof authority.setCheckpointPersistence !== "function" ||
+    tappedCheckpointAuthorities.has(authority)
+  ) {
+    return;
+  }
   tappedCheckpointAuthorities.add(authority);
   const orig = authority.setCheckpointPersistence.bind(authority);
   authority.setCheckpointPersistence = (persist) =>
@@ -16006,14 +16013,19 @@ async function executePaperclipNativeSessionAttempt(
         // everything. Without it the run failed before its first turn and the
         // task needed reconciliation.
         retryTransientLockContention(async () => {
+          const retainedForFastClaim = warmNativeSessions.get(
+            nativeSessionScopeKey(input.execution),
+          );
           const canTryFastFreshClaim =
             !input.restartRecovery &&
             !cleanupOnly &&
+            Boolean(retainedForFastClaim && !retainedForFastClaim.released) &&
+            "session" in (input.db as object) &&
             typeof (input.db as { execute?: unknown }).execute === "function" &&
             typeof (input.db as { transaction?: unknown }).transaction === "function";
           if (canTryFastFreshClaim) {
             const target = input.runnerExecutionTarget;
-            const retained = warmNativeSessions.get(nativeSessionScopeKey(input.execution));
+            const retained = retainedForFastClaim;
             const hasRetainedIdleOwner = Boolean(
               retained?.pluginTaskId &&
                 idleWarmNativeSessionOwnerRunId({
@@ -16050,38 +16062,39 @@ async function executePaperclipNativeSessionAttempt(
                 ),
               );
             }
-            const leaseNow = new Date();
-            const leaseNowIso = leaseNow.toISOString();
-            const fastDeadline = performance.now() + executionLeaseTtlMs;
-            currentControllerProcessStamp();
-            const defaultProviderPackAdmission = prepareNativeProviderPackAdmission(
-              input.execution.binding.runId,
-              {},
-              providerPackAdmissionEpoch,
-            );
-            const profilePatchJson = JSON.stringify({
-              ...defaultProviderPackAdmission.patch,
-              ...(fastStartupContext
-                ? {
-                    nativeStartupContext: {
-                      schema: "paperclip.native-startup-context.v1",
-                      companyId: input.execution.binding.companyId,
-                      agentId: input.execution.binding.agentId,
-                      runId: input.execution.binding.runId,
-                      contextId: fastStartupContext.id,
-                      deadlineAtMs: fastStartupContext.deadlineAtMs,
-                      leaseId: target?.kind === "remote" ? target.leaseId : null,
-                      leaseOwner,
-                      controllerGeneration: 1,
-                      attempt: 1,
-                    },
-                  }
-                : {}),
-            });
-            const fastRows = await input.db.execute<{
-              claimed: boolean;
-              prebound_usage: boolean;
-            }>(sql`
+            let transferredStartupContext = false;
+            try {
+              const leaseNow = new Date();
+              const leaseNowIso = leaseNow.toISOString();
+              currentControllerProcessStamp();
+              const defaultProviderPackAdmission = prepareNativeProviderPackAdmission(
+                input.execution.binding.runId,
+                {},
+                providerPackAdmissionEpoch,
+              );
+              const profilePatchJson = JSON.stringify({
+                ...defaultProviderPackAdmission.patch,
+                ...(fastStartupContext
+                  ? {
+                      nativeStartupContext: {
+                        schema: "paperclip.native-startup-context.v1",
+                        companyId: input.execution.binding.companyId,
+                        agentId: input.execution.binding.agentId,
+                        runId: input.execution.binding.runId,
+                        contextId: fastStartupContext.id,
+                        deadlineAtMs: fastStartupContext.deadlineAtMs,
+                        leaseId: target?.kind === "remote" ? target.leaseId : null,
+                        leaseOwner,
+                        controllerGeneration: 1,
+                        attempt: 1,
+                      },
+                    }
+                  : {}),
+              });
+              const fastRows = await input.db.execute<{
+                claimed: boolean;
+                prebound_usage: boolean;
+              }>(sql`
               WITH coord_lock AS (
                 SELECT
                   nrf.run_id,
@@ -16195,27 +16208,32 @@ async function executePaperclipNativeSessionAttempt(
                 EXISTS (SELECT 1 FROM updated_run) AS claimed,
                 coalesce((SELECT can_prebind_usage FROM updated_run LIMIT 1), false) AS prebound_usage
             `);
-            const fastRow = Array.isArray(fastRows)
-              ? fastRows[0]
-              : ((fastRows as { rows?: Array<{ claimed: boolean; prebound_usage: boolean }> }).rows?.[0]);
-            if (fastRow?.claimed) {
-              if (fastStartupContext) {
-                claimedStartupContext = fastStartupContext;
-                nativeSessionStartups.get(input.execution.binding.runId)!.executionContext = claimedStartupContext;
+              const fastRow = Array.isArray(fastRows)
+                ? fastRows[0]
+                : ((fastRows as { rows?: Array<{ claimed: boolean; prebound_usage: boolean }> }).rows?.[0]);
+              if (fastRow?.claimed) {
+                if (fastStartupContext) {
+                  claimedStartupContext = fastStartupContext;
+                  nativeSessionStartups.get(input.execution.binding.runId)!.executionContext = claimedStartupContext;
+                  transferredStartupContext = true;
+                }
+                confirmedLeaseDeadline = performance.now() + executionLeaseTtlMs;
+                scheduledResumeContinuation = false;
+                preboundProducerUsageRunnerInstanceId =
+                  producerOwnsUsageForClaim && fastRow.prebound_usage
+                    ? effectiveRunnerInstanceId
+                    : undefined;
+                toolCatalogMode = "initial";
+                providerPackAdmissionSource = defaultProviderPackAdmission.source;
+                controllerGeneration = 1;
+                claimedStopCleanup = false;
+                return 1;
               }
-              confirmedLeaseDeadline = fastDeadline;
-              scheduledResumeContinuation = false;
-              preboundProducerUsageRunnerInstanceId =
-                producerOwnsUsageForClaim && fastRow.prebound_usage
-                  ? effectiveRunnerInstanceId
-                  : undefined;
-              toolCatalogMode = "initial";
-              providerPackAdmissionSource = defaultProviderPackAdmission.source;
-              controllerGeneration = 1;
-              claimedStopCleanup = false;
-              return 1;
+            } finally {
+              if (!transferredStartupContext) {
+                fastStartupContext?.finish();
+              }
             }
-            fastStartupContext?.finish();
           }
 
           return input.db.transaction(async (tx) => {

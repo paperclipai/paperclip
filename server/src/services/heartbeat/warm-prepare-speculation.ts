@@ -14,6 +14,7 @@ import {
   type ResolvedAgentObservability,
 } from "../agent-observability.js";
 import { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
+import { buildExecutionWorkspaceAdapterConfig } from "../execution-workspace-policy.js";
 import { supportsPaperclipRunnerPreconfiguredHome } from "../native-runtime/provider-profile.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import type { selectHeartbeatEnvironment } from "./environment-selection.js";
@@ -468,4 +469,176 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
     requirePeekHit: true,
     earlyFingerprintPrefetch: input.earlyFingerprintPrefetch,
   });
+}
+
+const ROUTER_OVERRIDDEN_ADAPTER_KEYS = new Set([
+  "provider",
+  "acpxAgent",
+  "model",
+  "modelReasoningEffort",
+  "reasoningEffort",
+  "effort",
+  "variant",
+]);
+
+export interface HeartbeatWarmSpeculationCoordinator<TSelection extends WarmPrepareEnvironment & {
+  sourceWorkspaceConfig: Record<string, unknown>;
+  detachedCrossStorageReview?: boolean;
+  useIsolatedTaskDirectory: boolean;
+  explicitTaskDirectory: boolean;
+}> {
+  readonly readCurrent: () => WarmPrepareSpeculation | null;
+  readonly selectWorkspaceWithWarmPrefetch: (
+    selectWorkspace: () => Promise<TSelection>,
+  ) => Promise<TSelection>;
+}
+
+export function createHeartbeatWarmSpeculationCoordinator<
+  TSelection extends WarmPrepareEnvironment & {
+    sourceWorkspaceConfig: Record<string, unknown>;
+    detachedCrossStorageReview?: boolean;
+    useIsolatedTaskDirectory: boolean;
+    explicitTaskDirectory: boolean;
+  },
+>(
+  db: Db,
+  input: {
+    run: typeof heartbeatRuns.$inferSelect;
+    agent: typeof agents.$inferSelect;
+    issueId: string | null;
+    workMode: string | null | undefined;
+    context: Record<string, unknown>;
+    responsibleUserId: string | null;
+    acceptedPlanContinuationWake: boolean;
+    taskProjectContext: Pick<typeof projects.$inferSelect, "id" | "env"> | null;
+    routineEnvContext: { routineId: string | null; env: unknown };
+    adoptingLiveRunner: boolean;
+    routerHasPersistedInput: boolean;
+    requestedAiBinding: { mode?: string } | null | undefined;
+    aiBinding: AiConnectionBinding | undefined;
+    agentConfig: Record<string, unknown>;
+    projectExecutionWorkspacePolicy: Parameters<typeof buildExecutionWorkspaceAdapterConfig>[0]["projectPolicy"];
+    issueExecutionWorkspaceSettings: Parameters<typeof buildExecutionWorkspaceAdapterConfig>[0]["issueSettings"];
+    issueAssigneeOverrides: {
+      useProjectWorkspace?: boolean | null;
+      adapterConfig?: Record<string, unknown> | null;
+    } | null;
+    requestedExecutionWorkspaceMode: HeartbeatWorkspacePreparationInput["policy"]["requestedExecutionWorkspaceMode"];
+    trustPreset: HeartbeatWorkspacePreparationInput["policy"]["trustPreset"];
+    taskEnvironmentId: string | null;
+    candidateEnvironment: EnvironmentSelection["selectedEnvironmentForConfig"];
+    pluginWorkerManager?: PluginWorkerManager;
+    earlyFingerprintPrefetch?: WarmTurnEarlyFingerprintPrefetch | null;
+    bindHomeMode: (config: Record<string, unknown>, persistedExecution: unknown) => Record<string, unknown>;
+  },
+): HeartbeatWarmSpeculationCoordinator<TSelection> {
+  let prefetchedWarm: WarmPrepareSpeculation | null = null;
+  let speculatedEnvironmentId: string | null | undefined;
+
+  if (
+    input.issueId &&
+    input.workMode !== "skill_test" &&
+    !input.adoptingLiveRunner &&
+    !input.routerHasPersistedInput &&
+    input.earlyFingerprintPrefetch
+  ) {
+    const earlySelectedEnvId = input.taskEnvironmentId ?? input.agent.defaultEnvironmentId ?? null;
+    const earlyCandidateEnv =
+      input.candidateEnvironment && input.candidateEnvironment.id === earlySelectedEnvId
+        ? input.candidateEnvironment
+        : null;
+    const earlySourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
+      agentConfig: input.agentConfig,
+      projectPolicy: input.projectExecutionWorkspacePolicy,
+      issueSettings: input.issueExecutionWorkspaceSettings,
+      mode: input.requestedExecutionWorkspaceMode,
+      legacyUseProjectWorkspace: input.issueAssigneeOverrides?.useProjectWorkspace ?? null,
+      adapterConfigOverrides: {
+        ...Object.fromEntries(
+          Object.entries(input.issueAssigneeOverrides?.adapterConfig ?? {}).filter(
+            ([key]) =>
+              input.requestedAiBinding?.mode !== "router" ||
+              !ROUTER_OVERRIDDEN_ADAPTER_KEYS.has(key),
+          ),
+        ),
+        ...(input.requestedAiBinding?.mode === "router"
+          ? parseObject(parseObject(input.context.aiRouterSelection).runtimeConfig)
+          : {}),
+      },
+    });
+    speculatedEnvironmentId = earlySelectedEnvId;
+    prefetchedWarm = prefetchHeartbeatWarmExecutionConfiguration(db, {
+      run: input.run,
+      agent: input.agent,
+      issueId: input.issueId,
+      context: input.context,
+      responsibleUserId: input.responsibleUserId,
+      acceptedPlanContinuationWake: input.acceptedPlanContinuationWake,
+      taskProjectContext: input.taskProjectContext,
+      routineEnvContext: input.routineEnvContext,
+      adoptingLiveRunner: input.adoptingLiveRunner,
+      sourceWorkspaceConfig: earlySourceWorkspaceConfig,
+      aiBinding: input.aiBinding,
+      policy: {
+        trustPreset: input.trustPreset,
+        useIsolatedTaskDirectory: false,
+        explicitTaskDirectory: false,
+        requestedExecutionWorkspaceMode: input.requestedExecutionWorkspaceMode,
+      },
+      environment: {
+        persistedNativeExecutionInput: null,
+        selectedEnvironmentId: earlySelectedEnvId,
+        selectedEnvironmentForConfig: earlyCandidateEnv,
+      },
+      pluginWorkerManager: input.pluginWorkerManager,
+      earlyFingerprintPrefetch: input.earlyFingerprintPrefetch,
+      bindHomeMode: input.bindHomeMode,
+    });
+  }
+
+  return {
+    readCurrent: () => prefetchedWarm,
+    selectWorkspaceWithWarmPrefetch: async (selectWorkspace) => {
+      const selection = await selectWorkspace();
+      if (
+        prefetchedWarm &&
+        (selection.selectedEnvironmentId !== speculatedEnvironmentId ||
+          selection.detachedCrossStorageReview ||
+          selection.useIsolatedTaskDirectory ||
+          selection.explicitTaskDirectory)
+      ) {
+        await prefetchedWarm.dispose().catch(() => {});
+        prefetchedWarm = null;
+      }
+      if (!prefetchedWarm && input.workMode !== "skill_test") {
+        const effectiveRequestedMode = selection.detachedCrossStorageReview
+          ? "isolated_workspace"
+          : input.requestedExecutionWorkspaceMode;
+        prefetchedWarm = prefetchHeartbeatWarmExecutionConfiguration(db, {
+          run: input.run,
+          agent: input.agent,
+          issueId: input.issueId,
+          context: input.context,
+          responsibleUserId: input.responsibleUserId,
+          acceptedPlanContinuationWake: input.acceptedPlanContinuationWake,
+          taskProjectContext: input.taskProjectContext,
+          routineEnvContext: input.routineEnvContext,
+          adoptingLiveRunner: input.adoptingLiveRunner,
+          sourceWorkspaceConfig: selection.sourceWorkspaceConfig,
+          aiBinding: input.aiBinding,
+          policy: {
+            trustPreset: input.trustPreset,
+            useIsolatedTaskDirectory: selection.useIsolatedTaskDirectory,
+            explicitTaskDirectory: selection.explicitTaskDirectory,
+            requestedExecutionWorkspaceMode: effectiveRequestedMode,
+          },
+          environment: selection,
+          pluginWorkerManager: input.pluginWorkerManager,
+          earlyFingerprintPrefetch: input.earlyFingerprintPrefetch,
+          bindHomeMode: input.bindHomeMode,
+        });
+      }
+      return selection;
+    },
+  };
 }

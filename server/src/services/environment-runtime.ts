@@ -4217,6 +4217,55 @@ async function settlePendingCleanupLease(input: {
   }
 }
 
+type CachedPluginDriverRecord = NonNullable<
+  Awaited<ReturnType<ReturnType<typeof pluginRegistryService>["getByKey"]>>
+>;
+
+interface DbPluginDriverCacheState {
+  generation: number;
+  entries: Map<string, { plugin: CachedPluginDriverRecord; cachedAtMs: number }>;
+}
+
+const cachedPluginsByDb = new WeakMap<object, DbPluginDriverCacheState>();
+const pluginDriverCacheHookedDbs = new WeakSet<object>();
+let pluginDriverCacheGeneration = 0;
+
+cacheInvalidationBus.subscribe("plugins", () => {
+  pluginDriverCacheGeneration += 1;
+});
+
+function getDbPluginDriverCache(
+  db: Db,
+): Map<string, { plugin: CachedPluginDriverRecord; cachedAtMs: number }> | null {
+  if (
+    !db ||
+    typeof db !== "object" ||
+    typeof (db as { select?: unknown }).select !== "function" ||
+    typeof (db as { transaction?: unknown }).transaction !== "function"
+  ) {
+    return null;
+  }
+  let state = cachedPluginsByDb.get(db);
+  if (!state) {
+    state = {
+      generation: pluginDriverCacheGeneration,
+      entries: new Map(),
+    };
+    cachedPluginsByDb.set(db, state);
+    installDrizzleTableSettlementHooks(db, {
+      hookedDbs: pluginDriverCacheHookedDbs,
+      watchedTables: new Set([plugins]),
+      onSettled: () => {
+        pluginDriverCacheGeneration += 1;
+      },
+    });
+  } else if (state.generation !== pluginDriverCacheGeneration) {
+    state.entries.clear();
+    state.generation = pluginDriverCacheGeneration;
+  }
+  return state.entries;
+}
+
 function createPluginEnvironmentDriver(
   db: Db,
   workerManager: PluginWorkerManager,
@@ -4224,41 +4273,19 @@ function createPluginEnvironmentDriver(
   const environmentsSvc = environmentService(db);
   const pluginRegistry = pluginRegistryService(db);
 
-  const cachedPluginsByKey = new Map<
-    string,
-    { plugin: NonNullable<Awaited<ReturnType<typeof pluginRegistry.getByKey>>>; cachedAtMs: number }
-  >();
-  let pluginCacheUnsubscribed = false;
-  if (
-    db &&
-    typeof db === "object" &&
-    typeof (db as { select?: unknown }).select === "function" &&
-    typeof (db as { transaction?: unknown }).transaction === "function"
-  ) {
-    installDrizzleTableSettlementHooks(db, {
-      hookedDbs: new WeakSet<object>(),
-      watchedTables: new Set([plugins]),
-      onSettled: () => {
-        cachedPluginsByKey.clear();
-      },
-    });
-    const unsubscribe = cacheInvalidationBus.subscribe("plugins", () => {
-      if (!pluginCacheUnsubscribed) cachedPluginsByKey.clear();
-    });
-    void unsubscribe;
-  }
-
   async function resolvePluginDriver(config: PluginEnvironmentConfig) {
-    const canCachePlugin =
+    const cachedPluginsByKey =
       !(
         "mock" in (pluginRegistry.getByKey as unknown as Record<string, unknown>)
-      );
-    const cached = canCachePlugin ? cachedPluginsByKey.get(config.pluginKey) : undefined;
+      )
+        ? getDbPluginDriverCache(db)
+        : null;
+    const cached = cachedPluginsByKey?.get(config.pluginKey);
     let plugin =
       cached && Date.now() - cached.cachedAtMs <= 60_000 ? cached.plugin : undefined;
     if (!plugin) {
       const loaded = await pluginRegistry.getByKey(config.pluginKey);
-      if (loaded && loaded.status === "ready" && canCachePlugin) {
+      if (loaded && loaded.status === "ready" && cachedPluginsByKey) {
         cachedPluginsByKey.set(config.pluginKey, {
           plugin: loaded,
           cachedAtMs: Date.now(),
@@ -4267,7 +4294,7 @@ function createPluginEnvironmentDriver(
       plugin = loaded ?? undefined;
     }
     if (!plugin || plugin.status !== "ready") {
-      cachedPluginsByKey.delete(config.pluginKey);
+      cachedPluginsByKey?.delete(config.pluginKey);
       throw new Error(`Plugin environment driver "${pluginDriverProviderKey(config)}" is not ready.`);
     }
     const driver = plugin.manifestJson.environmentDrivers?.find(

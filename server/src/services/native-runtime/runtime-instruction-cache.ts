@@ -4,6 +4,7 @@ import path from "node:path";
 import { activityLog, agentFileRoots, agentInstructionHeads, agentInstructionRevisions, agents, fileStorageDb, type Db } from "@paperclipai/db";
 import type { NativeRuntimeAssetReference } from "../../vendor/paperclip-runner/index.js";
 import { onManagedAgentInstructionsChanged } from "../agent-file-durability.js";
+import { MAX_INSTRUCTION_BYTES } from "../agent-instruction-files.js";
 import { resolveManagedInstructionsRoot } from "../agent-instructions.js";
 import {
   cacheInvalidationBus,
@@ -13,6 +14,25 @@ import {
 import { dirStatSignature, fileStatSignature } from "./skill-asset-cache.js";
 
 export type InstructionAssetFile = { path: string; content: Buffer; mode: number };
+
+const IGNORED_IMPLICIT_INSTRUCTION_FILE_NAMES = new Set([
+  ".DS_Store",
+  "Thumbs.db",
+  "Desktop.ini",
+]);
+const IGNORED_IMPLICIT_INSTRUCTION_DIRECTORY_NAMES = new Set([
+  ".git",
+  ".nox",
+  ".pytest_cache",
+  ".ruff_cache",
+  ".tox",
+  ".venv",
+  "__pycache__",
+  "node_modules",
+  "venv",
+]);
+const MAX_IMPLICIT_SNAPSHOT_TOTAL_READ_BYTES = 8 * 1024 * 1024;
+const MAX_IMPLICIT_SNAPSHOT_ENTRIES = 512;
 
 export async function readImplicitManagedRootSnapshotKey(agent: {
   id: string;
@@ -26,19 +46,51 @@ export async function readImplicitManagedRootSnapshotKey(agent: {
     if (!stat.isDirectory()) return `non_dir:${fileStatSignature(stat)}`;
     const hash = createHash("sha256");
     hash.update(`root:${dirStatSignature(stat)}\n`);
+    let totalBytesRead = 0;
+    let totalEntriesSeen = 0;
     const walk = async (dir: string, prefix: string): Promise<void> => {
       const entries = (await fs.readdir(dir, { withFileTypes: true })).sort((a, b) =>
         a.name.localeCompare(b.name),
       );
       for (const entry of entries) {
+        if (entry.isDirectory()) {
+          if (IGNORED_IMPLICIT_INSTRUCTION_DIRECTORY_NAMES.has(entry.name)) continue;
+        } else if (IGNORED_IMPLICIT_INSTRUCTION_FILE_NAMES.has(entry.name)) {
+          continue;
+        }
+        totalEntriesSeen += 1;
+        if (totalEntriesSeen > MAX_IMPLICIT_SNAPSHOT_ENTRIES) {
+          throw Object.assign(new Error("implicit_snapshot_entry_limit"), {
+            code: "SNAPSHOT_BOUND_EXCEEDED",
+          });
+        }
         const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
         const full = path.join(dir, entry.name);
         const entryStat = await fs.lstat(full, { bigint: true });
         if (entryStat.isDirectory()) {
+          if (IGNORED_IMPLICIT_INSTRUCTION_DIRECTORY_NAMES.has(entry.name)) continue;
           hash.update(`dir:${rel}:${dirStatSignature(entryStat)}\n`);
           await walk(full, rel);
         } else if (entryStat.isFile()) {
-          const content = await fs.readFile(full);
+          const byteSize = Number(entryStat.size);
+          if (
+            !Number.isFinite(byteSize) ||
+            byteSize > MAX_INSTRUCTION_BYTES ||
+            totalBytesRead + byteSize > MAX_IMPLICIT_SNAPSHOT_TOTAL_READ_BYTES
+          ) {
+            hash.update(`oversize:${rel}:${fileStatSignature(entryStat)}\n`);
+            continue;
+          }
+          const handle = await fs.open(full, "r");
+          let content: Buffer;
+          try {
+            const buf = Buffer.allocUnsafe(byteSize);
+            const { bytesRead } = await handle.read(buf, 0, byteSize, 0);
+            content = bytesRead === byteSize ? buf : buf.subarray(0, bytesRead);
+          } finally {
+            await handle.close();
+          }
+          totalBytesRead += content.byteLength;
           const contentDigest = createHash("sha256").update(content).digest("hex");
           hash.update(`file:${rel}:${content.byteLength}:${contentDigest}\n`);
         } else {
@@ -50,6 +102,9 @@ export async function readImplicitManagedRootSnapshotKey(agent: {
     return `dir:${hash.digest("hex")}`;
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return "absent";
+    if ((error as NodeJS.ErrnoException)?.code === "SNAPSHOT_BOUND_EXCEEDED") {
+      return `unbounded:${Date.now()}:${Math.random()}`;
+    }
     return "unreadable";
   }
 }

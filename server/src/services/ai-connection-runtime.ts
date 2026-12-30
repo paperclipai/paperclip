@@ -63,6 +63,10 @@ import {
   installDrizzleTableSettlementHooks,
 } from "./cache-invalidation-bus.js";
 import {
+  actorHasTeamMembershipSql,
+  safeTeamUuidSql,
+} from "./authorization-read-scope.js";
+import {
   defaultEntraTokenCache,
   EntraTokenError,
   isLoopbackFoundryEndpointAllowedForTest,
@@ -422,6 +426,7 @@ async function verifyCachedManagedAiCredentialEntry(
   db: Db,
   input: {
     companyId: string;
+    agentId: string;
     responsibleUserId: string | null;
     binding: AiConnectionBinding;
   },
@@ -448,6 +453,7 @@ async function verifyCachedManagedAiCredentialEntry(
       : null;
 
   if (cached.credentialRef) {
+    const responsibleUserIdForSql = input.responsibleUserId ?? "";
     const rows = await db.execute<{
       grant_updated_at: Date | string;
       conn_updated_at: Date | string;
@@ -457,6 +463,9 @@ async function verifyCachedManagedAiCredentialEntry(
       user_member_ok: boolean;
       owner_member_ok: boolean;
       default_ok: boolean;
+      user_audience_ok: boolean;
+      agent_audience_ok: boolean;
+      install_ok: boolean;
     }>(sql`
       SELECT
         cg.updated_at AS grant_updated_at,
@@ -473,7 +482,7 @@ async function verifyCachedManagedAiCredentialEntry(
                   AND cm.principal_id = ${input.responsibleUserId}
                   AND cm.status = 'active'
               )`
-            : sql`true`
+            : sql`false`
         } AS user_member_ok,
         ${
           ownerUserId && ownerUserId !== input.responsibleUserId
@@ -497,7 +506,94 @@ async function verifyCachedManagedAiCredentialEntry(
                 LIMIT 1
               ), false)`
             : sql`true`
-        } AS default_ok
+        } AS default_ok,
+        ${
+          input.responsibleUserId
+            ? sql`CASE
+                WHEN cg.kind = 'user' THEN cg.subject_user_id = ${responsibleUserIdForSql}
+                WHEN cg.kind = 'team' THEN cg.subject_team_id IS NOT NULL AND ${actorHasTeamMembershipSql({
+                  companyIdColumn: sql`cg.company_id`,
+                  teamIdColumn: sql`cg.subject_team_id`,
+                  subjectType: "user",
+                  subjectId: responsibleUserIdForSql,
+                })}
+                WHEN cg.kind = 'organization' THEN (
+                  NOT EXISTS (
+                    SELECT 1 FROM ${connectionGrantMembers} cgm
+                    WHERE cgm.company_id = cg.company_id
+                      AND cgm.grant_id = cg.id
+                  )
+                  OR EXISTS (
+                    SELECT 1 FROM ${connectionGrantMembers} cgm
+                    WHERE cgm.company_id = cg.company_id
+                      AND cgm.grant_id = cg.id
+                      AND (
+                        (cgm.subject_type = 'user' AND cgm.subject_id = ${responsibleUserIdForSql})
+                        OR (
+                          cgm.subject_type = 'team'
+                          AND ${actorHasTeamMembershipSql({
+                            companyIdColumn: sql`cg.company_id`,
+                            teamIdColumn: safeTeamUuidSql(sql`cgm.subject_id`),
+                            subjectType: "user",
+                            subjectId: responsibleUserIdForSql,
+                          })}
+                        )
+                      )
+                  )
+                )
+                ELSE false
+              END`
+            : sql`false`
+        } AS user_audience_ok,
+        CASE
+          WHEN cg.kind = 'team' THEN cg.subject_team_id IS NOT NULL AND ${actorHasTeamMembershipSql({
+            companyIdColumn: sql`cg.company_id`,
+            teamIdColumn: sql`cg.subject_team_id`,
+            subjectType: "agent",
+            subjectId: input.agentId,
+          })}
+          WHEN NOT EXISTS (
+            SELECT 1 FROM ${connectionGrantMembers} cgm
+            WHERE cgm.company_id = cg.company_id
+              AND cgm.grant_id = cg.id
+              AND cgm.subject_type IN ('agent', 'team')
+          ) THEN true
+          ELSE EXISTS (
+            SELECT 1 FROM ${connectionGrantMembers} cgm
+            WHERE cgm.company_id = cg.company_id
+              AND cgm.grant_id = cg.id
+              AND (
+                (cgm.subject_type = 'agent' AND cgm.subject_id = ${input.agentId})
+                OR (
+                  cgm.subject_type = 'team'
+                  AND ${actorHasTeamMembershipSql({
+                    companyIdColumn: sql`cg.company_id`,
+                    teamIdColumn: safeTeamUuidSql(sql`cgm.subject_id`),
+                    subjectType: "agent",
+                    subjectId: input.agentId,
+                  })}
+                )
+              )
+          )
+        END AS agent_audience_ok,
+        EXISTS (
+          SELECT 1 FROM ${toolConnectionInstalls} tci
+          WHERE tci.company_id = cg.company_id
+            AND tci.connection_id = tc.id
+            AND (
+              (tci.target_type = 'company' AND tci.target_id = ${input.companyId})
+              OR (tci.target_type = 'agent' AND tci.target_id = ${input.agentId})
+              OR (
+                tci.target_type = 'team'
+                AND ${actorHasTeamMembershipSql({
+                  companyIdColumn: sql`cg.company_id`,
+                  teamIdColumn: safeTeamUuidSql(sql`tci.target_id`),
+                  subjectType: "agent",
+                  subjectId: input.agentId,
+                })}
+              )
+            )
+        ) AS install_ok
       FROM ${connectionGrants} cg
       INNER JOIN ${toolConnections} tc
         ON tc.company_id = cg.company_id
@@ -528,6 +624,9 @@ async function verifyCachedManagedAiCredentialEntry(
       row.user_member_ok === true &&
       row.owner_member_ok === true &&
       row.default_ok === true &&
+      row.user_audience_ok === true &&
+      row.agent_audience_ok === true &&
+      row.install_ok === true &&
       (row.billing_policy === "subscription_only" ? "subscription_only" : "allow_paid") ===
         cached.aiBillingPolicy &&
       grantIso === cached.grantUpdatedAtIso &&
