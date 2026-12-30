@@ -38,6 +38,7 @@ export function useTouchLongPress({
   const timerRef = useRef<number | null>(null);
   const suppressClearTimerRef = useRef<number | null>(null);
   const startPointRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
+  const triggeredPointerIdRef = useRef<number | null>(null);
   const triggeredRef = useRef(false);
 
   const cancelTimer = useCallback(() => {
@@ -54,6 +55,15 @@ export function useTouchLongPress({
       suppressClearTimerRef.current = null;
     }
   }, []);
+
+  const scheduleSuppressClear = useCallback(() => {
+    clearSuppressTimer();
+    suppressClearTimerRef.current = window.setTimeout(() => {
+      triggeredRef.current = false;
+      triggeredPointerIdRef.current = null;
+      suppressClearTimerRef.current = null;
+    }, LONG_PRESS_CLICK_SUPPRESS_MS);
+  }, [clearSuppressTimer]);
 
   useEffect(() => {
     if (!enabled) {
@@ -73,22 +83,20 @@ export function useTouchLongPress({
       if (!enabled || event.pointerType !== "touch" || event.isPrimary === false) return;
       cancelTimer();
       triggeredRef.current = false;
+      triggeredPointerIdRef.current = null;
       clearSuppressTimer();
+      const pointerId = event.pointerId;
       startPointRef.current = {
         x: event.clientX,
         y: event.clientY,
-        pointerId: event.pointerId,
+        pointerId,
       };
       timerRef.current = window.setTimeout(() => {
         timerRef.current = null;
         startPointRef.current = null;
         triggeredRef.current = true;
+        triggeredPointerIdRef.current = pointerId;
         onLongPressRef.current();
-        clearSuppressTimer();
-        suppressClearTimerRef.current = window.setTimeout(() => {
-          triggeredRef.current = false;
-          suppressClearTimerRef.current = null;
-        }, LONG_PRESS_CLICK_SUPPRESS_MS);
       }, delayMs);
     },
     [enabled, delayMs, cancelTimer, clearSuppressTimer],
@@ -110,15 +118,24 @@ export function useTouchLongPress({
   const onPointerUp = useCallback(
     (event: PointerEvent<HTMLElement>) => {
       const start = startPointRef.current;
-      if (start && event.pointerId !== start.pointerId) return;
-      cancelTimer();
+      if (start && event.pointerId === start.pointerId) {
+        cancelTimer();
+      }
+      if (triggeredRef.current && triggeredPointerIdRef.current === event.pointerId) {
+        triggeredPointerIdRef.current = null;
+        scheduleSuppressClear();
+      }
     },
-    [cancelTimer],
+    [cancelTimer, scheduleSuppressClear],
   );
 
   const onPointerCancel = useCallback(() => {
     cancelTimer();
-  }, [cancelTimer]);
+    if (triggeredRef.current) {
+      triggeredPointerIdRef.current = null;
+      scheduleSuppressClear();
+    }
+  }, [cancelTimer, scheduleSuppressClear]);
 
   const onContextMenu = useCallback(
     (event: MouseEvent<HTMLElement>) => {
@@ -132,6 +149,7 @@ export function useTouchLongPress({
   const consumeLongPressClick = useCallback(() => {
     if (!triggeredRef.current) return false;
     triggeredRef.current = false;
+    triggeredPointerIdRef.current = null;
     clearSuppressTimer();
     return true;
   }, [clearSuppressTimer]);

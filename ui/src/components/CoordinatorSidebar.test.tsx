@@ -903,7 +903,15 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       expect(editToggle.textContent).toBe("Edit");
       expect(container.querySelector('[data-sortable-handle-id="/projects"]')).toBeNull();
 
-      // Long-pressing a pinned nav row enters Edit mode.
+      // Normal tap navigates and closes the mobile drawer (also proves mockSetSidebarOpen is wired).
+      const projectsLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects"]')!;
+      mockSetSidebarOpen.mockClear();
+      act(() => {
+        projectsLink.click();
+      });
+      expect(mockSetSidebarOpen).toHaveBeenCalledWith(false);
+
+      // Long-pressing a pinned nav row past 850ms enters Edit mode and suppresses release click navigation/drawer close.
       const createTouchPointerEvent = (type: string, pointerId: number, clientX: number, clientY: number) => {
         const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY });
         Object.defineProperties(event, {
@@ -913,14 +921,19 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
         });
         return event;
       };
-      const routinesRow = container.querySelector<HTMLAnchorElement>('a[href="/PAP/routines"]')!.closest(".design-sidebar-pinned-row")!;
+      mockSetSidebarOpen.mockClear();
+      const routinesLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/routines"]')!;
+      const routinesRow = routinesLink.closest(".design-sidebar-pinned-row")!;
       act(() => {
         routinesRow.dispatchEvent(createTouchPointerEvent("pointerdown", 1, 16, 16));
-        vi.advanceTimersByTime(460);
+        vi.advanceTimersByTime(1000);
         routinesRow.dispatchEvent(createTouchPointerEvent("pointerup", 1, 16, 16));
+        routinesLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
       });
       expect(aside.getAttribute("data-sidebar-edit")).toBe("true");
       expect(editToggle.textContent).toBe("Done");
+      expect(mockSetSidebarOpen).not.toHaveBeenCalled();
+      expect(routinesLink.getAttribute("aria-current")).toBeNull();
 
       // Closing the mobile drawer resets Edit mode cleanly.
       mockSidebarOpen = false;

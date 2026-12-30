@@ -1370,7 +1370,6 @@ describe("SidebarPinnedAgentGrid", () => {
   it("hides permanent kebab and pin overlays on touch/mobile, supports long-press action menu without navigating, and reveals controls in edit mode", () => {
     vi.useFakeTimers();
     try {
-      const onNavigateSpy = vi.fn();
       const onUnpin = vi.fn();
       const pins = [agentChatPinKey(COMPANY_ID, "agent-codie")];
       const unreadChats = [
@@ -1436,10 +1435,10 @@ describe("SidebarPinnedAgentGrid", () => {
       });
       expect(findMenuItemByText("Agent settings")).toBeNull();
 
-      // Long-pressing without moving opens the tile action menu and suppresses click navigation.
+      // Long-pressing past 850ms (holding after menu opens) still suppresses release click navigation.
       act(() => {
         codieTile.dispatchEvent(createTouchPointerEvent("pointerdown", 2, 20, 20));
-        vi.advanceTimersByTime(460);
+        vi.advanceTimersByTime(1000);
         codieTile.dispatchEvent(createTouchPointerEvent("pointerup", 2, 20, 20));
         codieTile.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
       });
@@ -1465,7 +1464,6 @@ describe("SidebarPinnedAgentGrid", () => {
       const editPinNova = container.querySelector<HTMLButtonElement>('button[aria-label="Pin Nova"]');
       expect(editPinNova).not.toBeNull();
       expect(editPinNova?.className).toContain("opacity-100");
-      expect(onNavigateSpy).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
