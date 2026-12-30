@@ -25,11 +25,12 @@ function unzipSite(bytes: Buffer): Map<string, Buffer> | null {
       if (bytes.readUInt32LE(offset) !== 0x02014b50) return null;
       const method = bytes.readUInt16LE(offset + 10); const crc = bytes.readUInt32LE(offset + 16); const packed = bytes.readUInt32LE(offset + 20);
       const nameLength = bytes.readUInt16LE(offset + 28); const local = bytes.readUInt32LE(offset + 42);
-      const name = bytes.toString("utf8", offset + 46, offset + 46 + nameLength);
+      const raw = bytes.toString("utf8", offset + 46, offset + 46 + nameLength); const name = path.posix.normalize(raw);
       offset += 46 + nameLength + bytes.readUInt16LE(offset + 30) + bytes.readUInt16LE(offset + 32);
-      if (name.endsWith("/")) continue;
-      if (method !== 0 && method !== 8) return null;
+      if (raw.endsWith("/")) continue;
+      if (files.has(name) || (method !== 0 && method !== 8) || bytes.readUInt32LE(local) !== 0x04034b50) return null;
       const start = local + 30 + bytes.readUInt16LE(local + 26) + bytes.readUInt16LE(local + 28);
+      if (start + packed > bytes.length) return null;
       const data = bytes.subarray(start, start + packed);
       const content = method === 8 ? inflateRawSync(data, { maxOutputLength: SITE_ENTRY_LIMIT }) : data;
       total += content.length; if (content.length > SITE_ENTRY_LIMIT || total > SITE_TOTAL_LIMIT || crc32(content) !== crc) return null;

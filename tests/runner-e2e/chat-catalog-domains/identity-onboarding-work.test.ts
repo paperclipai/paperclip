@@ -91,6 +91,8 @@ describe("human company creation and genuine first completed website", () => {
     expect(readDeliveredWebsite("notes.zip", zip({ "README.md": "No website here" }))).toBeNull();
     expect(readDeliveredWebsite("broken.zip", Buffer.from("not an archive"))).toBeNull();
     const damaged = zip({ "index.html": page }); damaged[45] = damaged[45]! ^ 1; expect(readDeliveredWebsite("damaged.zip", damaged)).toBeNull();
+    const headless = zip({ "index.html": page }); headless[0] = 0; expect(readDeliveredWebsite("headless.zip", headless)).toBeNull();
+    expect(readDeliveredWebsite("twice.zip", zip({ "site/index.html": page, "site//index.html": "<html>other</html>" }))).toBeNull();
     expect(readDeliveredWebsite("huge.zip", zip({ "index.html": page, "big.txt": "a".repeat(1_048_577) }, true))).toBeNull();
     expect(readDeliveredWebsite("index.html", Buffer.from(page))?.files.get("website.html")?.toString("utf8")).toBe(page);
   });
