@@ -15,6 +15,7 @@ import {
   decisions,
   heartbeatRuns,
   inboxDismissals,
+  issueComments,
   issueThreadInteractions,
   issues,
 } from "@paperclipai/db";
@@ -395,6 +396,36 @@ describeEmbeddedPostgres("attention close, transfer and approval cancel (PAP-749
     expect(sources.every((row) => row.status === "pending")).toBe(true);
     const closed = await activity(companyId, "attention.closed");
     expect(closed.map((entry) => (entry.details as Record<string, unknown>).mode).sort()).toEqual(["archive", "snooze"]);
+  });
+
+  it("archives a mention card for the mentioned recipient only", async () => {
+    const { companyId, workerId } = await seedCompany("MEN");
+    const issueId = await insertIssue(companyId);
+    const [comment] = await db.insert(issueComments).values({
+      companyId, issueId, authorAgentId: workerId,
+      body: "ping [@scott](user://scott) and [@dotta](user://dotta)",
+    }).returning({ id: issueComments.id });
+    const scottSourceId = `${comment!.id}:${SCOTT}`;
+    const dottaSourceId = `${comment!.id}:${DOTTA}`;
+    const visible = async (userId: string, sourceId: string) =>
+      (await attentionService(db).list(companyId, { userId, actor: board(companyId, userId) as never }))
+        .items.some((item) => item.sourceKind === "mention" && item.subject.id === sourceId);
+
+    expect(await visible(SCOTT, scottSourceId)).toBe(true);
+    expect(await visible(DOTTA, dottaSourceId)).toBe(true);
+
+    const scott = app(board(companyId, SCOTT));
+    const closed = await request(scott)
+      .post(closeUrl(companyId, "mention", encodeURIComponent(scottSourceId)))
+      .send({ mode: "archive" })
+      .expect(200);
+    expect(closed.body).toMatchObject({ sourceKind: "mention", sourceId: scottSourceId, mode: "archive", closedByUserId: SCOTT, issueId, until: null });
+    expect(await visible(SCOTT, scottSourceId)).toBe(false);
+    expect(await visible(DOTTA, dottaSourceId)).toBe(true);
+
+    // A malformed or foreign mention id still fails closed.
+    await request(scott).post(closeUrl(companyId, "mention", "not-a-uuid:scott")).send({ mode: "archive" }).expect(400);
+    await request(scott).post(closeUrl(companyId, "mention", `${comment!.id}:${RILEY}`)).send({ mode: "archive" }).expect(404);
   });
 
   it("does not let a company writer take another person's addressed request and approve it", async () => {

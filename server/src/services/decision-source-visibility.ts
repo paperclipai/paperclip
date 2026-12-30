@@ -7,18 +7,20 @@ import {
   decisions,
   heartbeatRuns,
   issueApprovals,
+  issueComments,
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
   joinRequests,
 } from "@paperclipai/db";
-import { isUuidLike, type AttentionSourceKind } from "@paperclipai/shared";
+import { extractUserMentionIds, isUuidLike, type AttentionSourceKind } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
 import {
   authorizationService,
   type AuthorizationActor,
   type AuthorizationResource,
 } from "./authorization.js";
+import { attentionIssueCondition } from "./issue-visibility.js";
 
 export type DecisionSourceRef = {
   sourceKind: AttentionSourceKind;
@@ -40,6 +42,12 @@ export function decisionSourceKey(sourceKind: AttentionSourceKind, sourceId: str
 
 function canonicalSourceKey(sourceKind: AttentionSourceKind, lowerId: string): string {
   return `${sourceKind}:${lowerId}`;
+}
+
+export function parseMentionSourceId(sourceId: string): { commentId: string; userId: string } | null {
+  const separator = sourceId.lastIndexOf(":");
+  if (separator <= 0 || separator === sourceId.length - 1) return null;
+  return { commentId: sourceId.slice(0, separator), userId: sourceId.slice(separator + 1) };
 }
 
 /**
@@ -67,10 +75,23 @@ export async function resolveReadableDecisionSourceKeys(
     bucket.add(source.sourceId.toLowerCase());
   }
 
-  if (idsByKind.size === 0) return new Set();
+  // Mention sources carry a composite `commentId:userId` id, not a UUID. Only the
+  // mentioned board user may read one, and only when the comment belongs to a
+  // visible issue and still mentions that recipient.
+  const mentionSources: Array<{ commentId: string; userId: string }> = [];
+  for (const source of sources) {
+    if (source.sourceKind !== "mention") continue;
+    const parsed = parseMentionSourceId(source.sourceId);
+    if (!parsed || actor.type !== "board" || actor.userId !== parsed.userId) continue;
+    if (!isUuidLike(parsed.commentId)) continue;
+    mentionSources.push({ commentId: parsed.commentId.toLowerCase(), userId: parsed.userId });
+  }
+
+  if (idsByKind.size === 0 && mentionSources.length === 0) return new Set();
 
   const resolvedByCanonicalKey = new Map<string, ResolvedDecisionSource>();
   const referencedIssueIds = new Set<string>();
+  const mentionRowsByCommentId = new Map<string, { issueId: string; body: string }>();
 
   const issueDirectKinds: readonly AttentionSourceKind[] = [
     "productivity_review",
@@ -258,6 +279,36 @@ export async function resolveReadableDecisionSourceKeys(
     );
   }
 
+  const mentionCommentIds = [...new Set(mentionSources.map((mention) => mention.commentId))];
+  if (mentionCommentIds.length > 0) {
+    tasks.push(
+      (async () => {
+        const rows = await db
+          .select({ id: issueComments.id, issueId: issueComments.issueId, body: issueComments.body })
+          .from(issueComments)
+          .innerJoin(
+            issues,
+            and(
+              eq(issues.id, issueComments.issueId),
+              eq(issues.companyId, companyId),
+              attentionIssueCondition(),
+            ),
+          )
+          .where(
+            and(
+              eq(issueComments.companyId, companyId),
+              inUuidArray(issueComments.id, mentionCommentIds),
+              isNull(issueComments.deletedAt),
+            ),
+          );
+        for (const row of rows) {
+          mentionRowsByCommentId.set(row.id.toLowerCase(), { issueId: row.issueId, body: row.body });
+          if (isUuidLike(row.issueId)) referencedIssueIds.add(row.issueId.toLowerCase());
+        }
+      })(),
+    );
+  }
+
   await Promise.all(tasks);
 
   const issueResourcesByLowerId = new Map<string, IssueResourceRow>();
@@ -303,7 +354,7 @@ export async function resolveReadableDecisionSourceKeys(
     }
   }
 
-  if (resolvedByCanonicalKey.size === 0) return new Set();
+  if (resolvedByCanonicalKey.size === 0 && mentionRowsByCommentId.size === 0) return new Set();
 
   const authz = authorizationService(db);
   const uniqueIssueEntries = [...issueResourcesByLowerId.entries()];
@@ -360,6 +411,17 @@ export async function resolveReadableDecisionSourceKeys(
 
   const readableKeys = new Set<string>();
   for (const input of sources) {
+    if (input.sourceKind === "mention") {
+      const parsed = parseMentionSourceId(input.sourceId);
+      if (!parsed || actor.type !== "board" || actor.userId !== parsed.userId) continue;
+      const row = mentionRowsByCommentId.get(parsed.commentId.toLowerCase());
+      if (!row || !extractUserMentionIds(row.body).includes(parsed.userId)) continue;
+      const issueAllowed = isUuidLike(row.issueId)
+        ? (issueAllowedByLowerId.get(row.issueId.toLowerCase()) ?? false)
+        : false;
+      if (issueAllowed) readableKeys.add(decisionSourceKey(input.sourceKind, input.sourceId));
+      continue;
+    }
     if (!isUuidLike(input.sourceId)) continue;
     const lowerId = input.sourceId.toLowerCase();
     const source = resolvedByCanonicalKey.get(canonicalSourceKey(input.sourceKind, lowerId));

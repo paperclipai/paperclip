@@ -32,6 +32,7 @@ function makeSummary(totalCount: number, nextSnoozeAt: string | null = null): At
       failed_run: 0,
       budget_alert: 0,
       agent_error_alert: 0,
+      mention: 0,
     },
     viewCounts: {
       mine: totalCount,

@@ -19,6 +19,7 @@ import type {
   DecisionQueueSeedRule,
   DecisionTriage,
 } from "@paperclipai/shared";
+import { extractUserMentionIds } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { logActivitiesBatch, logActivity } from "./activity-log.js";
@@ -31,7 +32,7 @@ import {
   resolveReadableDecisionSourceKeys,
 } from "./decision-source-visibility.js";
 
-export { canReadDecisionSource } from "./decision-source-visibility.js";
+export { canReadDecisionSource, parseMentionSourceId } from "./decision-source-visibility.js";
 
 export type DecisionMutationActor = {
   actorType: "agent" | "user" | "system";
