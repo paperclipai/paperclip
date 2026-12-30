@@ -29,6 +29,8 @@ type ExplainPlanNode = {
   "Node Type"?: string;
   "Relation Name"?: string;
   "Index Name"?: string;
+  "Actual Rows"?: number;
+  "Actual Loops"?: number;
   "Shared Hit Blocks"?: number;
   "Shared Read Blocks"?: number;
   "Temp Read Blocks"?: number;
@@ -987,5 +989,287 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
     const tiedNamed = await actSvc.listWithActorNames({ companyId, limit: 10, dashboardUserId: userId });
     expect(tiedList.slice(0, 4).map((row) => row.id)).toEqual([tieHigh, tieMid, tieLow, subMsAfter]);
     expect(tiedNamed.slice(0, 4).map((row) => row.id)).toEqual([tieHigh, tieMid, tieLow, subMsAfter]);
+  }, 60_000);
+
+  it("bounds activity_log and heartbeat_runs reads in cb_runs when native runs have issue_id = null and >100 activity rows", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const userId = "perf-native-null-issue-user";
+    await db.insert(companies).values({ id: companyId, name: "NativePerfCo", issuePrefix: "NPF" });
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Native Perf User",
+      email: "native-perf@example.com",
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "NativeRunnerAgent",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const [nativeTask, noisySingleRunBurstTask, noiseTask] = await db.insert(issues).values([
+      {
+        companyId,
+        title: "Native task with company-scoped runs",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+        conversationAgentId: agentId,
+        conversationUserId: userId,
+        conversationState: "active",
+      },
+      {
+        companyId,
+        title: "Native task where newest run logged >100 activity rows",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+      },
+      {
+        companyId,
+        title: "Noise task",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+      },
+    ]).returning();
+
+    const ctxBlob = makeIncompressibleBlob(20);
+    const resBlob = makeIncompressibleBlob(12);
+
+    await db.execute(sql`
+      insert into heartbeat_runs (company_id, agent_id, scope_kind, issue_id, native_issue_id, runtime_mode, status, created_at)
+      select ${companyId}::uuid, ${agentId}::uuid, 'company', null, ${noiseTask!.id}::uuid, 'native', 'succeeded',
+        '2026-01-01T00:00:00Z'::timestamptz + n * interval '1 second'
+      from generate_series(1, 2000) n
+    `);
+
+    for (const target of [nativeTask!]) {
+      await db.execute(sql`
+        insert into heartbeat_runs (
+          company_id, agent_id, scope_kind, issue_id, native_issue_id, runtime_mode, status,
+          created_at, started_at, finished_at, context_snapshot, result_json, usage_json
+        )
+        select
+          ${companyId}::uuid,
+          ${agentId}::uuid,
+          'company',
+          null,
+          ${target.id}::uuid,
+          'native',
+          'succeeded',
+          '2026-02-01T00:00:00Z'::timestamptz + n * interval '1 minute',
+          '2026-02-01T00:00:00Z'::timestamptz + n * interval '1 minute',
+          '2026-02-01T00:00:30Z'::timestamptz + n * interval '1 minute',
+          jsonb_build_object('issueId', ${target.id}::text, 'wakeReason', 'issue_commented', 'wakeCommentId', 'cmt-' || n::text, 'prompt', ${ctxBlob} || n::text),
+          jsonb_build_object('stopReason', 'completed', 'costUsd', 0.05, 'transcript', ${resBlob} || n::text),
+          jsonb_build_object('inputTokens', 5000, 'outputTokens', 1200)
+        from generate_series(1, 200) n
+      `);
+    }
+
+    // Truly company-scoped runs (e.g. scheduled patrol / routine runs with issue_id = null,
+    // native_issue_id = null, and no context_snapshot.issueId so direct_runs returns 0 rows)
+    // that mutated noisySingleRunBurstTask via activity_log.
+    await db.execute(sql`
+      insert into heartbeat_runs (
+        company_id, agent_id, scope_kind, issue_id, native_issue_id, runtime_mode, status,
+        created_at, started_at, finished_at, context_snapshot, result_json, usage_json
+      )
+      select
+        ${companyId}::uuid,
+        ${agentId}::uuid,
+        'company',
+        null,
+        null,
+        'native',
+        'succeeded',
+        '2026-02-02T00:00:00Z'::timestamptz + n * interval '1 minute',
+        '2026-02-02T00:00:00Z'::timestamptz + n * interval '1 minute',
+        '2026-02-02T00:00:30Z'::timestamptz + n * interval '1 minute',
+        jsonb_build_object('wakeReason', 'routine_scheduled', 'routineSlot', n, 'prompt', ${ctxBlob} || n::text),
+        jsonb_build_object('stopReason', 'completed', 'costUsd', 0.05, 'transcript', ${resBlob} || n::text),
+        jsonb_build_object('inputTokens', 5000, 'outputTokens', 1200)
+      from generate_series(1, 200) n
+    `);
+
+    // Seed 12 activity rows per historical run on nativeTask (2,400 run-linked activity rows),
+    // interleaved with noiseTask activity rows across heap pages as in multi-agent production traffic.
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id, details, created_at)
+      select
+        ${companyId}::uuid,
+        'agent',
+        ${agentId}::text,
+        'issue.updated',
+        'issue',
+        case when m = 0 then ${nativeTask!.id}::text else ${noiseTask!.id}::text end,
+        case when m = 0 then hr.id else null end,
+        jsonb_build_object('ok', true, 'pad', repeat('x', 320)),
+        hr.created_at + k * interval '2 seconds' + m * interval '100 milliseconds'
+      from heartbeat_runs hr
+      cross join generate_series(1, 12) k
+      cross join generate_series(0, 4) m
+      where hr.company_id = ${companyId}::uuid
+        and hr.native_issue_id = ${nativeTask!.id}::uuid
+    `);
+
+    // On noisySingleRunBurstTask, seed 10 rows per older run plus 140 rows on the newest run
+    // AND 110 late activity rows on an old run (after the 2nd newest run's activity) so we test both
+    // single-run >100-row bursts and out-of-order late run activity without missing the true 2nd newest run.
+    const burstLatestThree = await db.execute<{ id: string; created_at: string }>(sql`
+      select id, created_at
+      from heartbeat_runs
+      where company_id = ${companyId}::uuid
+        and scope_kind = 'company'
+        and issue_id is null
+        and native_issue_id is null
+      order by created_at desc, id desc
+      limit 3
+    `);
+    const oldestBurstRun = await db.execute<{ id: string }>(sql`
+      select id
+      from heartbeat_runs
+      where company_id = ${companyId}::uuid
+        and scope_kind = 'company'
+        and issue_id is null
+        and native_issue_id is null
+      order by created_at asc, id asc
+      limit 1
+    `);
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id, details, created_at)
+      select
+        ${companyId}::uuid,
+        'agent',
+        ${agentId}::text,
+        'issue.updated',
+        'issue',
+        case when m = 0 then ${noisySingleRunBurstTask!.id}::text else ${noiseTask!.id}::text end,
+        case when m = 0 then hr.id else null end,
+        jsonb_build_object('ok', true, 'pad', repeat('y', 320)),
+        hr.created_at + k * interval '1 second' + m * interval '100 milliseconds'
+      from heartbeat_runs hr
+      cross join generate_series(1, 10) k
+      cross join generate_series(0, 3) m
+      where hr.company_id = ${companyId}::uuid
+        and hr.scope_kind = 'company'
+        and hr.issue_id is null
+        and hr.native_issue_id is null
+        and hr.id <> ${burstLatestThree[0]!.id}::uuid
+    `);
+    // Oldest run logs 95 late activity rows AFTER 2nd-newest run, then newest run logs 20 rows,
+    // so top-100 activity rows only contain [newest, oldest] while 2nd-newest run's activity sits below row 100!
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id, details, created_at)
+      select
+        ${companyId}::uuid,
+        'agent',
+        ${agentId}::text,
+        'issue.updated',
+        'issue',
+        ${noisySingleRunBurstTask!.id}::text,
+        ${oldestBurstRun[0]!.id}::uuid,
+        '{"lateSettlement":true}'::jsonb,
+        ${new Date(burstLatestThree[1]!.created_at).toISOString()}::timestamptz + interval '20 seconds' + k * interval '100 milliseconds'
+      from generate_series(1, 95) k
+    `);
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id, details, created_at)
+      select
+        ${companyId}::uuid,
+        'agent',
+        ${agentId}::text,
+        'issue.updated',
+        'issue',
+        ${noisySingleRunBurstTask!.id}::text,
+        ${burstLatestThree[0]!.id}::uuid,
+        '{"ok":true}'::jsonb,
+        ${new Date(burstLatestThree[0]!.created_at).toISOString()}::timestamptz + k * interval '200 milliseconds'
+      from generate_series(1, 20) k
+    `);
+
+    await db.execute(sql`analyze`);
+
+    const svc = activityService(db);
+    const fullOracleTask1 = (await svc.runsForIssue(companyId, nativeTask!.id, userId, undefined, undefined, {
+      skipLivenessBackfill: true,
+      conversationIssueIds: new Set([nativeTask!.id]),
+    })).slice(0, 2);
+    const fullOracleTask2 = (await svc.runsForIssue(companyId, noisySingleRunBurstTask!.id, userId, undefined, undefined, {
+      skipLivenessBackfill: true,
+      conversationIssueIds: new Set(),
+    })).slice(0, 2);
+    expect(fullOracleTask1).toHaveLength(2);
+    expect(fullOracleTask2.map((r) => r.runId)).toEqual(burstLatestThree.slice(0, 2).map((r) => r.id));
+
+    queries.length = 0;
+    capture = true;
+    const boundedTask1 = await svc.runsForIssue(companyId, nativeTask!.id, userId, 2, undefined, {
+      skipLivenessBackfill: true,
+      conversationIssueIds: new Set([nativeTask!.id]),
+    });
+    const singleRunQuery = queries.find(({ query }) => /from "heartbeat_runs"/i.test(query))!;
+    queries.length = 0;
+    const boundedTask2 = await svc.runsForIssue(companyId, noisySingleRunBurstTask!.id, userId, 2, undefined, {
+      skipLivenessBackfill: true,
+      conversationIssueIds: new Set(),
+    });
+    const burstRunQuery = queries.find(({ query }) => /from "heartbeat_runs"/i.test(query))!;
+    queries.length = 0;
+    const batchedMap = await svc.runsForIssues(
+      companyId,
+      [nativeTask!.id, noisySingleRunBurstTask!.id],
+      userId,
+      2,
+      {
+        skipLivenessBackfill: true,
+        conversationIssueIds: new Set([nativeTask!.id]),
+      },
+    );
+    const batchedRunQuery = queries.find(({ query }) => /from "heartbeat_runs"/i.test(query))!;
+    capture = false;
+
+    expect(boundedTask1).toEqual(fullOracleTask1);
+    expect(boundedTask2).toEqual(fullOracleTask2);
+    expect(batchedMap.get(nativeTask!.id)).toEqual(fullOracleTask1);
+    expect(batchedMap.get(noisySingleRunBurstTask!.id)).toEqual(fullOracleTask2);
+
+    for (const [label, captured, maxBuffers] of [
+      ["single nativeTask", singleRunQuery, 140],
+      ["single noisyBurstTask", burstRunQuery, 200],
+      ["batched runsForIssues", batchedRunQuery, 300],
+    ] as const) {
+      for (const mode of ["auto", "force_generic_plan"] as const) {
+        const plan = await explainJson(captured.query, captured.parameters, mode);
+        const nodes = collectPlanNodes(plan);
+        const totalBuffers = (plan["Shared Hit Blocks"] ?? 0) + (plan["Shared Read Blocks"] ?? 0);
+        const nodeSummary = nodes
+          .map(
+            (n) =>
+              `${n["Node Type"]}${n["Relation Name"] ? `(${n["Relation Name"]})` : ""}${n["Index Name"] ? `[${n["Index Name"]}]` : ""}:rows=${n["Actual Rows"]}x${n["Actual Loops"]},hit=${n["Shared Hit Blocks"] ?? 0}+read=${n["Shared Read Blocks"] ?? 0}`,
+          )
+          .join(" | ");
+        expect(
+          nodes.some((node) => node["Index Name"] === "activity_log_run_id_idx"),
+          `${label} (${mode}) unexpectedly scanned activity_log_run_id_idx :: ${nodeSummary}`,
+        ).toBe(false);
+        expect(
+          nodes.some(
+            (node) =>
+              node["Node Type"] === "Seq Scan"
+              && node["Relation Name"] === "heartbeat_runs"
+              && (node["Actual Loops"] ?? 0) > 0,
+          ),
+          `${label} (${mode}) unexpectedly Seq Scanned heartbeat_runs :: ${nodeSummary}`,
+        ).toBe(false);
+        expect(totalBuffers, `${label} (${mode}) buffers=${totalBuffers} :: ${nodeSummary}`).toBeLessThan(maxBuffers);
+      }
+    }
   }, 60_000);
 });

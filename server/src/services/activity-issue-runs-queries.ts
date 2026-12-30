@@ -1,0 +1,400 @@
+import { sql, type SQL } from "drizzle-orm";
+import { activityLog, agents, heartbeatRuns, issues } from "@paperclipai/db";
+import { sqlPositiveIntLiteral } from "../database-id-filter.js";
+
+function directIssueConversationPredicateSql(isConversationExpr: SQL, issueIdTextExpr: SQL) {
+  return sql`(
+    not (${isConversationExpr})
+    or coalesce(hr2.native_issue_id::text, hr2.issue_id::text) = ${issueIdTextExpr}
+  )`;
+}
+
+function activityIssueConversationPredicateSql(isConversationExpr: SQL, issueIdTextExpr: SQL) {
+  return sql`(
+    not (${isConversationExpr})
+    or coalesce(
+      hr2.native_issue_id::text,
+      hr2.issue_id::text,
+      hr2.context_snapshot ->> 'issueId',
+      hr2.context_snapshot ->> 'taskId'
+    ) = ${issueIdTextExpr}
+  )`;
+}
+
+// Guard against Postgres building an instance-wide BitmapAnd over activity_log_run_id_idx
+// when filtering an issue's activity stream in reverse chronological order.
+const nonNullActivityRunIdFilterSql = sql`coalesce(al.run_id::text, '') <> ''`;
+
+function buildMatchedRunsUnionSql(input: {
+  companyId: string;
+  issueIdUuidExpr: SQL;
+  issueIdTextExpr: SQL;
+  isConversationExpr: SQL;
+  limitPerIssue?: number;
+  limitClause: SQL;
+  selectedFilter: SQL;
+  hasSelectedRunIds: boolean;
+}) {
+  const {
+    companyId,
+    issueIdUuidExpr,
+    issueIdTextExpr,
+    isConversationExpr,
+    limitPerIssue,
+    limitClause,
+    selectedFilter,
+    hasSelectedRunIds,
+  } = input;
+  const directConversationPredicate = directIssueConversationPredicateSql(isConversationExpr, issueIdTextExpr);
+  const activityConversationPredicate = activityIssueConversationPredicateSql(isConversationExpr, issueIdTextExpr);
+  if (hasSelectedRunIds) {
+    return sql`
+      select hr2.id as run_id
+      from ${heartbeatRuns} hr2
+      inner join ${agents} ag2
+        on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
+      where hr2.company_id = ${companyId}::uuid${selectedFilter}
+        and (
+          (
+            hr2.issue_id = ${issueIdUuidExpr}
+            and ${directConversationPredicate}
+          )
+          or (
+            hr2.issue_id is distinct from ${issueIdUuidExpr}
+            and ${activityConversationPredicate}
+            and exists (
+              select 1
+              from ${activityLog} al
+              where al.company_id = ${companyId}::uuid
+                and al.run_id = hr2.id
+                and al.entity_type = 'issue'
+                and al.entity_id = ${issueIdTextExpr}
+            )
+          )
+        )
+      order by hr2.created_at desc, hr2.id desc${limitClause}
+    `;
+  }
+  if (limitPerIssue !== undefined) {
+    const limitLiteral = sqlPositiveIntLiteral(limitPerIssue);
+    const activityScanLimitLiteral = sqlPositiveIntLiteral(Math.max(limitPerIssue * 32, 100));
+    const maxWalkStepsLiteral = sqlPositiveIntLiteral(Math.min(Math.max(limitPerIssue * 4 + 4, 12), 24));
+    return sql`
+      with company_agents as (
+        select coalesce(array_agg(ag2.id), array[]::uuid[]) as agent_ids
+        from ${agents} ag2
+        where ag2.company_id = ${companyId}::uuid
+      ),
+      direct_runs as (
+        select hr2.id as run_id, hr2.created_at
+        from ${heartbeatRuns} hr2
+        where hr2.company_id = ${companyId}::uuid
+          and hr2.issue_id = ${issueIdUuidExpr}
+          and hr2.agent_id = any((select agent_ids from company_agents)::uuid[])
+          and ${directConversationPredicate}
+        order by hr2.created_at desc, hr2.id desc
+        limit ${limitLiteral}
+      ),
+      direct_bounds as (
+        select
+          count(*)::int as direct_count,
+          coalesce(
+            case when count(*) >= ${limitLiteral} then min(created_at) end,
+            '-infinity'::timestamptz
+          ) as min_created_at
+        from direct_runs
+      ),
+      recent_activity_rows as (
+        select al.run_id, al.created_at
+        from ${activityLog} al
+        where al.company_id = ${companyId}::uuid
+          and al.entity_type = 'issue'
+          and al.entity_id = ${issueIdTextExpr}
+          and ${nonNullActivityRunIdFilterSql}
+          and al.created_at >= (select min_created_at from direct_bounds)
+        order by al.created_at desc
+        limit ${activityScanLimitLiteral}
+      ),
+      early_activity_runs as (
+        select hr2.id as run_id, hr2.created_at
+        from ${heartbeatRuns} hr2
+        where hr2.company_id = ${companyId}::uuid
+          and hr2.id = any(
+            coalesce(
+              (select array_agg(distinct rar.run_id) from recent_activity_rows rar),
+              array[]::uuid[]
+            )
+          )
+          and hr2.agent_id = any((select agent_ids from company_agents)::uuid[])
+          and hr2.issue_id is distinct from ${issueIdUuidExpr}
+          and ${activityConversationPredicate}
+      ),
+      early_top_runs as (
+        select combined_early.run_id, combined_early.created_at
+        from (
+          select dr.run_id, dr.created_at from direct_runs dr
+          union
+          select ear.run_id, ear.created_at from early_activity_runs ear
+        ) combined_early
+        order by combined_early.created_at desc, combined_early.run_id desc
+        limit ${limitLiteral}
+      ),
+      walk_final as (
+        with recursive _activity_run_walk as (
+          select
+            0::int as step,
+            coalesce((select array_agg(distinct rar.run_id) from recent_activity_rows rar), array[]::uuid[]) as seen_run_ids,
+            coalesce((select array_agg(etr.run_id order by etr.created_at desc, etr.run_id desc) from early_top_runs etr), array[]::uuid[]) as top_run_ids,
+            coalesce((select array_agg(etr.created_at order by etr.created_at desc, etr.run_id desc) from early_top_runs etr), array[]::timestamptz[]) as top_run_dates,
+            case
+              when (select count(*) from early_top_runs) >= ${limitLiteral}
+                then (select min(etr.created_at) from early_top_runs etr)
+              else null::timestamptz
+            end as top_cutoff_at,
+            (select min(rar.created_at) from recent_activity_rows rar) as cursor_at,
+            (
+              (select count(*) from recent_activity_rows) < ${activityScanLimitLiteral}
+              or (
+                (select count(*) from early_top_runs) >= ${limitLiteral}
+                and (select min(etr.created_at) from early_top_runs etr) > (select min(rar.created_at) from recent_activity_rows rar)
+              )
+            ) as exhausted
+          union all
+          select
+            w.step + 1,
+            case
+              when nxt.run_id is not null then array_append(w.seen_run_ids, nxt.run_id)
+              else w.seen_run_ids
+            end,
+            updated_top.top_run_ids,
+            updated_top.top_run_dates,
+            updated_top.top_cutoff_at,
+            coalesce(nxt.created_at, w.cursor_at),
+            (
+              nxt.run_id is null
+              or (
+                updated_top.top_cutoff_at is not null
+                and updated_top.top_cutoff_at > nxt.created_at
+              )
+            )
+          from _activity_run_walk w
+          left join lateral (
+            select al.run_id, al.created_at
+            from ${activityLog} al
+            where al.company_id = ${companyId}::uuid
+              and al.entity_type = 'issue'
+              and al.entity_id = ${issueIdTextExpr}
+              and ${nonNullActivityRunIdFilterSql}
+              and al.created_at <= w.cursor_at
+              and al.created_at >= coalesce(w.top_cutoff_at, '-infinity'::timestamptz)
+              and not (al.run_id = any(w.seen_run_ids))
+            order by al.created_at desc
+            limit 1
+          ) nxt on true
+          left join lateral (
+            select hr2.id as run_id, hr2.created_at
+            from ${heartbeatRuns} hr2
+            inner join ${agents} ag2
+              on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
+            where hr2.id = nxt.run_id
+              and hr2.company_id = ${companyId}::uuid
+              and hr2.issue_id is distinct from ${issueIdUuidExpr}
+              and ${activityConversationPredicate}
+          ) qual_run on nxt.run_id is not null
+          cross join lateral (
+            select
+              coalesce(array_agg(q.rid order by q.dt desc, q.rid desc), array[]::uuid[]) as top_run_ids,
+              coalesce(array_agg(q.dt order by q.dt desc, q.rid desc), array[]::timestamptz[]) as top_run_dates,
+              case when count(*) >= ${limitLiteral} then min(q.dt) else null::timestamptz end as top_cutoff_at
+            from (
+              select cand.rid, cand.dt
+              from (
+                select u.rid, u.dt
+                from unnest(w.top_run_ids, w.top_run_dates) as u(rid, dt)
+                union all
+                select qual_run.run_id as rid, qual_run.created_at as dt
+                where qual_run.run_id is not null
+              ) cand
+              order by cand.dt desc, cand.rid desc
+              limit ${limitLiteral}
+            ) q
+          ) updated_top
+          where not w.exhausted and w.step < ${maxWalkStepsLiteral}
+        )
+        select top_run_ids, exhausted
+        from _activity_run_walk
+        order by step desc
+        limit 1
+      )
+      select matched.run_id
+      from (
+        select unnest(wf.top_run_ids) as run_id
+        from walk_final wf
+        where wf.exhausted
+        union all
+        select fallback_runs.run_id
+        from (
+          select combined_fallback.run_id, combined_fallback.created_at
+          from (
+            (
+              select dr.run_id, dr.created_at
+              from direct_runs dr
+            )
+            union
+            (
+              select hr2.id as run_id, hr2.created_at
+              from ${heartbeatRuns} hr2
+              where exists (select 1 from walk_final wf where not wf.exhausted)
+                and hr2.company_id = ${companyId}::uuid
+                and hr2.id = any(
+                  coalesce(
+                    (
+                      select array_agg(distinct al.run_id)
+                      from ${activityLog} al
+                      where exists (select 1 from walk_final wf where not wf.exhausted)
+                        and al.company_id = ${companyId}::uuid
+                        and al.entity_type = 'issue'
+                        and al.entity_id = ${issueIdTextExpr}
+                        and ${nonNullActivityRunIdFilterSql}
+                        and al.created_at >= (select min_created_at from direct_bounds)
+                    ),
+                    array[]::uuid[]
+                  )
+                )
+                and hr2.agent_id = any((select agent_ids from company_agents)::uuid[])
+                and hr2.issue_id is distinct from ${issueIdUuidExpr}
+                and ${activityConversationPredicate}
+              order by hr2.created_at desc, hr2.id desc
+              limit ${limitLiteral}
+            )
+          ) combined_fallback
+          where exists (select 1 from walk_final wf where not wf.exhausted)
+          order by combined_fallback.created_at desc, combined_fallback.run_id desc
+          limit ${limitLiteral}
+        ) fallback_runs
+      ) matched
+      limit ${limitLiteral}
+    `;
+  }
+  return sql`
+    select combined_runs.run_id
+    from (
+      (
+        select hr2.id as run_id, hr2.created_at
+        from ${heartbeatRuns} hr2
+        where hr2.company_id = ${companyId}::uuid
+          and hr2.issue_id = ${issueIdUuidExpr}
+          and hr2.agent_id in (
+            select ag2.id
+            from ${agents} ag2
+            where ag2.company_id = ${companyId}::uuid
+          )
+          and ${directConversationPredicate}
+        order by hr2.created_at desc, hr2.id desc${limitClause}
+      )
+      union
+      (
+        select hr2.id as run_id, hr2.created_at
+        from (
+          select distinct al.run_id
+          from ${activityLog} al
+          where al.company_id = ${companyId}::uuid
+            and al.entity_type = 'issue'
+            and al.entity_id = ${issueIdTextExpr}
+            and ${nonNullActivityRunIdFilterSql}
+        ) al_runs
+        inner join ${heartbeatRuns} hr2
+          on hr2.id = al_runs.run_id and hr2.company_id = ${companyId}::uuid
+        inner join ${agents} ag2
+          on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
+        where hr2.issue_id is distinct from ${issueIdUuidExpr}
+          and ${activityConversationPredicate}
+        order by hr2.created_at desc, hr2.id desc${limitClause}
+      )
+    ) combined_runs
+    order by combined_runs.created_at desc, combined_runs.run_id desc${limitClause}
+  `;
+}
+
+export function buildMatchedRunsForIssuesSubquery(input: {
+  companyId: string;
+  validIssueIds: readonly string[];
+  limitPerIssue?: number;
+  conversationIssueIds?: ReadonlySet<string>;
+  selectedRunIds?: readonly string[];
+}) {
+  const { companyId, validIssueIds, conversationIssueIds } = input;
+  const uniqueSelectedRunIds = input.selectedRunIds ? [...new Set(input.selectedRunIds)] : undefined;
+  const hasSelectedRunIds = Boolean(uniqueSelectedRunIds && uniqueSelectedRunIds.length > 0);
+  const limitClause =
+    input.limitPerIssue !== undefined
+      ? sql` limit ${sqlPositiveIntLiteral(input.limitPerIssue)}`
+      : sql``;
+  const selectedFilter =
+    hasSelectedRunIds
+      ? sql` and hr2.id = any(${sql.param(uniqueSelectedRunIds!)}::uuid[])`
+      : sql``;
+
+  if (validIssueIds.length === 1) {
+    const singleIssueId = validIssueIds[0]!;
+    const isConversationExpr = conversationIssueIds
+      ? conversationIssueIds.has(singleIssueId)
+        ? sql`true`
+        : sql`false`
+      : sql`exists (
+          select 1
+          from ${issues} iss
+          where iss.id = ${singleIssueId}::uuid
+            and iss.company_id = ${companyId}::uuid
+            and iss.conversation_agent_id is not null
+        )`;
+    return sql`(
+      select ${singleIssueId}::text as target_issue_id, single_runs.run_id
+      from (${buildMatchedRunsUnionSql({
+        companyId,
+        issueIdUuidExpr: sql`${singleIssueId}::uuid`,
+        issueIdTextExpr: sql`${singleIssueId}::text`,
+        isConversationExpr,
+        limitPerIssue: input.limitPerIssue,
+        limitClause,
+        selectedFilter,
+        hasSelectedRunIds,
+      })}) single_runs
+    ) as matched_runs`;
+  }
+
+  const preknownConvIds = conversationIssueIds
+    ? validIssueIds.filter((id) => conversationIssueIds.has(id))
+    : null;
+  const targetIssuesSource =
+    preknownConvIds !== null
+      ? sql`(
+          select
+            raw_ti.issue_id,
+            ${preknownConvIds.length > 0
+              ? sql`raw_ti.issue_id = any(${sql.param(preknownConvIds)}::uuid[])`
+              : sql`false`} as is_conversation
+          from unnest(${sql.param([...validIssueIds])}::uuid[]) as raw_ti(issue_id)
+        ) as ti`
+      : sql`(
+          select raw_ti.issue_id, coalesce(iss.conversation_agent_id is not null, false) as is_conversation
+          from unnest(${sql.param([...validIssueIds])}::uuid[]) as raw_ti(issue_id)
+          left join ${issues} iss
+            on iss.company_id = ${companyId}::uuid and iss.id = raw_ti.issue_id
+        ) as ti`;
+
+  return sql`(
+    select ti.issue_id::text as target_issue_id, top_runs.run_id
+    from ${targetIssuesSource}
+    cross join lateral (${buildMatchedRunsUnionSql({
+      companyId,
+      issueIdUuidExpr: sql`ti.issue_id`,
+      issueIdTextExpr: sql`ti.issue_id::text`,
+      isConversationExpr: sql`ti.is_conversation`,
+      limitPerIssue: input.limitPerIssue,
+      limitClause,
+      selectedFilter,
+      hasSelectedRunIds,
+    })}) top_runs
+  ) as matched_runs`;
+}
