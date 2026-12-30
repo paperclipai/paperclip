@@ -1,6 +1,6 @@
 --- a/build/src/channel-credentials.js
 +++ b/build/src/channel-credentials.js
-@@ -166,7 +166,8 @@
+@@ -167,7 +167,8 @@
      return connectionOptions;
  }
  class SecureConnectorImpl {
@@ -10,7 +10,7 @@
          this.connectionOptions = connectionOptions;
          this.callCredentials = callCredentials;
      }
-@@ -187,6 +188,10 @@
+@@ -188,6 +189,10 @@
              tlsSocket.on('error', (error) => {
                  reject(error);
              });
@@ -21,7 +21,7 @@
          });
      }
      waitForReady() {
-@@ -221,7 +226,7 @@
+@@ -222,7 +227,7 @@
      }
      _createSecureConnector(channelTarget, options, callCredentials) {
          const connectionOptions = getConnectionOptions(this.secureContext, this.verifyOptions, channelTarget, options);
@@ -183,7 +183,7 @@
              }
 --- a/src/channel-credentials.ts
 +++ b/src/channel-credentials.ts
-@@ -1,523 +1,527 @@
+@@ -1,524 +1,528 @@
 -/*
 - * Copyright 2019 gRPC authors.
 - *
@@ -370,6 +370,7 @@
 -    return other instanceof InsecureChannelCredentialsImpl;
 -  }
 -  _createSecureConnector(channelTarget: GrpcUri, options: ChannelOptions, callCredentials?: CallCredentials): SecureConnector {
+-    const credentials = callCredentials ?? CallCredentials.createEmpty();
 -    return {
 -      connect(socket) {
 -        return Promise.resolve({
@@ -381,7 +382,7 @@
 -        return Promise.resolve();
 -      },
 -      getCallCredentials: () => {
--        return callCredentials ?? CallCredentials.createEmpty();
+-        return credentials;
 -      },
 -      destroy() {}
 -    }
@@ -893,6 +894,7 @@
 +    return other instanceof InsecureChannelCredentialsImpl;
 +  }
 +  _createSecureConnector(channelTarget: GrpcUri, options: ChannelOptions, callCredentials?: CallCredentials): SecureConnector {
++    const credentials = callCredentials ?? CallCredentials.createEmpty();
 +    return {
 +      connect(socket) {
 +        return Promise.resolve({
@@ -904,7 +906,7 @@
 +        return Promise.resolve();
 +      },
 +      getCallCredentials: () => {
-+        return callCredentials ?? CallCredentials.createEmpty();
++        return credentials;
 +      },
 +      destroy() {}
 +    }
@@ -2296,8 +2298,8 @@
 -  private keepalivesSent = 0;
 -  private messagesSent = 0;
 -  private messagesReceived = 0;
--  private lastMessageSentTimestamp: Date | null = null;
--  private lastMessageReceivedTimestamp: Date | null = null;
+-  private lastMessageSentTimestamp: number | null = null;
+-  private lastMessageReceivedTimestamp: number | null = null;
 -
 -  constructor(
 -    private session: http2.ClientHttp2Session,
@@ -2771,12 +2773,12 @@
 -      eventTracker = {
 -        addMessageSent: () => {
 -          this.messagesSent += 1;
--          this.lastMessageSentTimestamp = new Date();
+-          this.lastMessageSentTimestamp = Date.now();
 -          subchannelCallStatsTracker.addMessageSent?.();
 -        },
 -        addMessageReceived: () => {
 -          this.messagesReceived += 1;
--          this.lastMessageReceivedTimestamp = new Date();
+-          this.lastMessageReceivedTimestamp = Date.now();
 -          subchannelCallStatsTracker.addMessageReceived?.();
 -        },
 -        onCallEnd: status => {
@@ -3179,8 +3181,8 @@
 +  private keepalivesSent = 0;
 +  private messagesSent = 0;
 +  private messagesReceived = 0;
-+  private lastMessageSentTimestamp: Date | null = null;
-+  private lastMessageReceivedTimestamp: Date | null = null;
++  private lastMessageSentTimestamp: number | null = null;
++  private lastMessageReceivedTimestamp: number | null = null;
 +
 +  constructor(
 +    private session: http2.ClientHttp2Session,
@@ -3654,12 +3656,12 @@
 +      eventTracker = {
 +        addMessageSent: () => {
 +          this.messagesSent += 1;
-+          this.lastMessageSentTimestamp = new Date();
++          this.lastMessageSentTimestamp = Date.now();
 +          subchannelCallStatsTracker.addMessageSent?.();
 +        },
 +        addMessageReceived: () => {
 +          this.messagesReceived += 1;
-+          this.lastMessageReceivedTimestamp = new Date();
++          this.lastMessageReceivedTimestamp = Date.now();
 +          subchannelCallStatsTracker.addMessageReceived?.();
 +        },
 +        onCallEnd: status => {
