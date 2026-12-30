@@ -22,6 +22,7 @@ import {
   chatControlRecoveryAdmission,
 } from "../services/chat-control-recovery-stop.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { parseEnvironmentDriverConfig } from "../services/environment-config.js";
 import {
   environmentService,
   isFastRotatedControllerFencedLease,
@@ -29,6 +30,7 @@ import {
 import { tryFastClearChatControlRecoveryDispatchGate } from "../services/heartbeat/chat-control-dispatch-fast-gate.js";
 import { tryFastCommitWarmNativeRuntimeSelection } from "../services/heartbeat/runtime-selection-fast-commit.js";
 import { legacyControllerBootId } from "../services/legacy-controller-lease.js";
+import { registerAttachedTaskRunnerProbe } from "../services/native-runtime/attached-task-runners.js";
 import {
   buildNativeExecutionInput,
   buildNativeRuntimeContext,
@@ -97,11 +99,10 @@ describePg("Round-3 warm environment + runtime_selection single-statement fastpa
     const pluginKey = `paperclip-cloud.r3-${pluginId.slice(0, 8)}`;
     const provider = `plugin:${pluginKey}:tasks`;
     const taskId = `task-r3-${randomUUID().slice(0, 8)}`;
-    const parsedConfig = {
-      pluginKey,
-      driverKey: "tasks",
-      runnerLifecycleMode: "warm",
-    };
+    const parsedConfig = parseEnvironmentDriverConfig({
+      driver: "plugin",
+      config: { pluginKey, driverKey: "tasks", runnerLifecycleMode: "warm" },
+    }).config;
     const purpose = "run";
     const loginCommandKey = undefined;
     // Exact fingerprint formula including purpose + loginCommandKey
@@ -155,7 +156,7 @@ describePg("Round-3 warm environment + runtime_selection single-statement fastpa
       name: "Coordinator Plugin Env",
       driver: "plugin",
       status: "active",
-      config: { pluginKey, driverKey: "tasks" },
+      config: { pluginKey, driverKey: "tasks", runnerLifecycleMode: "warm" },
     });
     await db.insert(issues).values({
       id: issueId,
@@ -298,9 +299,15 @@ describePg("Round-3 warm environment + runtime_selection single-statement fastpa
     expect(stoppedAttempt).toBeNull();
 
     const [envRow] = await db.select().from(environments).where(eq(environments.id, environmentId));
-    const workerCallSpy = vi.fn();
+    const workerCallSpy = vi.fn(async (_id: string, method: string) => {
+      if (method === "environmentResumeLease") {
+        return { providerLeaseId: taskId, metadata: { claimantRunId: run3Id } };
+      }
+      throw new Error(`unexpected worker method: ${method}`);
+    });
     const runtimeSvc = environmentRuntimeService(db, {
       pluginWorkerManager: {
+        isRunning: () => true,
         getWorker: () => ({ supportedMethods: ["environmentResumeLease"], processToken: "tok" }),
         call: workerCallSpy,
       } as never,
@@ -326,6 +333,45 @@ describePg("Round-3 warm environment + runtime_selection single-statement fastpa
       .from(environmentLeases)
       .where(eq(environmentLeases.heartbeatRunId, runStoppedId));
     expect(stoppedLeases).toHaveLength(0);
+
+    // With Wave-2 preloadedPluginLeaseRows + warm cached plugin driver + attached task runner,
+    // acquireRunLease skips environment.acquire.config DB reads and onBeforeSlowAcquire completely
+    // (1 environmentResumeLease RPC + 1 atomic CTE DB statement/wait).
+    const preloadedRows = await db
+      .select()
+      .from(environmentLeases)
+      .where(eq(environmentLeases.environmentId, environmentId));
+    const slowHookSpy = vi.fn(async () => {});
+    const unregisterAttached = registerAttachedTaskRunnerProbe((id) => id === taskId);
+    try {
+      const preloadedBefore = meter.read();
+      const fastRuntimeAcquired = await runtimeSvc.acquireRunLease({
+        purpose: "run",
+        companyId,
+        environment: envRow as never,
+        issueId,
+        agentId,
+        heartbeatRunId: run3Id,
+        persistedExecutionWorkspace: null,
+        adapterType: "paperclip_runner",
+        onBeforeSlowAcquire: slowHookSpy,
+        preloadedPluginLeaseRows: {
+          environmentId,
+          executionWorkspaceId: null,
+          rows: preloadedRows,
+        },
+      });
+      const preloadedAfter = meter.read();
+      expect(slowHookSpy).not.toHaveBeenCalled();
+      expect(workerCallSpy).toHaveBeenCalledTimes(1);
+      expect(preloadedAfter.statements - preloadedBefore.statements).toBe(1);
+      expect(preloadedAfter.waits - preloadedBefore.waits).toBe(1);
+      expect(isFastRotatedControllerFencedLease(fastRuntimeAcquired.lease)).toBe(true);
+      expect(fastRuntimeAcquired.lease.metadata?.providerMetadata).toEqual({ claimantRunId: run3Id });
+      await envSvc.releaseLease(fastRuntimeAcquired.lease.id, "retained");
+    } finally {
+      unregisterAttached();
+    }
 
     // Fails closed when plugins.updated_at advances by >= 1ms on another replica.
     await db.execute(sql`

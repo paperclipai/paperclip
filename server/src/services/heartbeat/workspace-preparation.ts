@@ -180,6 +180,12 @@ export interface HeartbeatWorkspacePreparationInput {
     preverifiedAccessPromise?: Promise<
       import("../environment-run-orchestrator.js").VerifiedEnvironmentAccessProof | null
     > | null;
+    /** Optional Wave-2 preloaded plugin lease rows for zero-DB pre-resume routing. */
+    preloadedPluginLeaseRows?: {
+      environmentId: string;
+      executionWorkspaceId: string | null;
+      rows: ReadonlyArray<typeof import("@paperclipai/db").environmentLeases.$inferSelect>;
+    } | null;
   };
   config: {
     mergedConfig: Record<string, unknown>;
@@ -1055,6 +1061,9 @@ async function prepareHeartbeatWorkspaceLocked(
         ? selectedEnvironmentForConfig
         : null,
     ...(verifiedAccessProof ? { verifiedAccessProof } : {}),
+    ...(input.environment.preloadedPluginLeaseRows
+      ? { preloadedPluginLeaseRows: input.environment.preloadedPluginLeaseRows }
+      : {}),
     censorUsernameInLogs: resolvedInstanceSettings.general.censorUsernameInLogs,
     ...(input.deferEnvironmentActivityLogToRunSettlement ? { deferActivityLog: true } : {}),
     ...(priorVerificationLease && persistedExecutionWorkspace && persistedExecutionWorkspace.id !== refusedWorkspaceId

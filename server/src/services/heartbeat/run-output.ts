@@ -173,40 +173,82 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       });
     await progressWrite;
   };
+  let preparedHandleForRun: RunLogHandle | null = null;
+  async function prepareLogHandle(currentRun: Run): Promise<{
+    logStore: RunLogHandle["store"];
+    logRef: string;
+    logBytes?: null;
+    logSha256?: null;
+  }> {
+    if (currentRun.logStore != null && !isRunLogStoreType(currentRun.logStore)) {
+      throw new Error("Run log backend is not supported");
+    }
+    const previousStore = currentRun.logStore ?? undefined;
+    const startedHandle = await storageOutageWaitFor("starting the run log", () =>
+      retryThroughStorageOutage(
+        () =>
+          runLogStore.begin({
+            companyId: currentRun.companyId,
+            agentId: currentRun.agentId,
+            runId,
+            newRun: isNewRunLog(currentRun),
+            assertWriterAuthority: input.assertWriterAuthority,
+            previousStore,
+            signal: input.signal,
+          }),
+        input.signal,
+      ),
+    );
+    handle = startedHandle;
+    preparedHandleForRun = startedHandle;
+    outputSeq = startedHandle.initialSequence ?? outputSeq;
+    persistedLogBytes = startedHandle.initialBytes ?? persistedLogBytes;
+    return {
+      logStore: startedHandle.store,
+      logRef: startedHandle.logRef,
+      ...(startedHandle.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
+    };
+  }
   // Bind handlers to the run row persisted at execution start. Progress writes
   // above use only the immutable run ID from the initial row.
-  async function begin(currentRun: Run) {
+  async function begin(currentRun: Run, beginOptions?: { handlePersistedOnRun?: boolean }) {
     const run = currentRun;
     if (run.logStore != null && !isRunLogStoreType(run.logStore))
       throw new Error("Run log backend is not supported");
     const previousStore = run.logStore ?? undefined;
+    const preinitialized = preparedHandleForRun;
+    preparedHandleForRun = null;
     // Overlap current-user redaction lookup with log-store begin and run-row persistence,
     // settling both before propagating any error so cleanup never races an in-flight write.
     const [logInitResult, redactionResult] = await Promise.allSettled([
       (async () => {
-        const startedHandle = await storageOutageWaitFor("starting the run log", () => retryThroughStorageOutage(() => runLogStore.begin({
-          companyId: run.companyId,
-          agentId: run.agentId,
-          runId,
-          newRun: isNewRunLog(run),
-          assertWriterAuthority: input.assertWriterAuthority,
-          previousStore,
-          signal: input.signal,
-        }), input.signal));
+        const startedHandle =
+          preinitialized ??
+          (await storageOutageWaitFor("starting the run log", () => retryThroughStorageOutage(() => runLogStore.begin({
+            companyId: run.companyId,
+            agentId: run.agentId,
+            runId,
+            newRun: isNewRunLog(run),
+            assertWriterAuthority: input.assertWriterAuthority,
+            previousStore,
+            signal: input.signal,
+          }), input.signal)));
         // Record handle immediately so failRun() can finalize/close the writer even if
         // the subsequent heartbeat_runs update fails.
         handle = startedHandle;
         outputSeq = startedHandle.initialSequence ?? outputSeq;
         persistedLogBytes = startedHandle.initialBytes ?? persistedLogBytes;
-        await db
-          .update(heartbeatRuns)
-          .set({
-            logStore: startedHandle.store,
-            logRef: startedHandle.logRef,
-            ...(startedHandle.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
-            updatedAt: new Date(),
-          })
-          .where(eq(heartbeatRuns.id, runId));
+        if (!beginOptions?.handlePersistedOnRun || !preinitialized) {
+          await db
+            .update(heartbeatRuns)
+            .set({
+              logStore: startedHandle.store,
+              logRef: startedHandle.logRef,
+              ...(startedHandle.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
+              updatedAt: new Date(),
+            })
+            .where(eq(heartbeatRuns.id, runId));
+        }
         return startedHandle;
       })(),
       getCurrentUserRedactionOptions(),
@@ -437,6 +479,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
   }
 
   return {
+    prepareLogHandle,
     begin,
     get handle() {
       return handle;
