@@ -502,6 +502,18 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="AWS Bedrock & AgentCore"
+          description="Connect AWS accounts via Workload Identity OIDC or IAM credentials for Amazon Bedrock inference, hire deployed Bedrock AgentCore Runtimes into your org chart, and run agents on AgentCore microVMs or BYO EKS + EFS."
+          footnote="Off by default. Turning this off hides AWS Bedrock & AgentCore from Onboarding, New Agent setup, Connectors, and Environments."
+          checked={experimentalQuery.data?.enableAwsAgentcore === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableAwsAgentcore: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableAwsAgentcore"
+          managed={managedKeys.enableAwsAgentcore}
+          ariaLabel="Toggle AWS Bedrock & AgentCore experimental setting"
+        />
+
+        <ExperimentalToggleCard
           title="Company BYO Object Storage"
           description="Route company attachments, artifacts, skill packages, runner checkpoints, workspace snapshots, and run logs to a company-configured AWS S3 / S3-compatible bucket or Azure Blob container."
           footnote="Off by default. Turning this off returns object reads and writes to the instance's default storage backend."
