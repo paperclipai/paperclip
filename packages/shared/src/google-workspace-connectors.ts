@@ -170,6 +170,15 @@ export type GoogleWorkspaceService = keyof typeof GOOGLE_WORKSPACE_SERVICES;
 
 export type GoogleWorkspaceToolTransport = "google_mcp" | "paperclip_rest";
 
+/**
+ * Every service runs on Google's MCP servers. `paperclip_rest` remains in the
+ * type only for an internal build that enables it at build time (remediation
+ * G-3, PAP-59): the server's REST transport policy
+ * (`google-workspace-rest-transport-policy.ts`) fails closed, so this constant
+ * alone can never select the REST fallback at runtime — mutating or removing
+ * an entry still routes to Google's MCP. Flipping the policy is a reviewed
+ * code change, not an environment variable, instance setting or database row.
+ */
 export const GOOGLE_WORKSPACE_TOOL_TRANSPORT: Record<GoogleWorkspaceService, GoogleWorkspaceToolTransport> = {
   gmail: "google_mcp", drive: "google_mcp", docs: "google_mcp", sheets: "google_mcp",
   slides: "google_mcp", calendar: "google_mcp", chat: "google_mcp",

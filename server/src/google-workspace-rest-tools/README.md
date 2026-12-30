@@ -31,6 +31,11 @@ by, an AI agent must use a Google MCP, not the REST APIs. The owner decided the
 same day to switch all six services back to Google's MCP servers. This folder
 and the switch stay in the code as the fallback; do not delete them.
 
+Remediation G-3 (PAP-59, December 2026) then hard-blocked the fallback at
+build time: the Addendum applies to the Paperclip server's own third-party and
+hosted builds too, so the server must not select `paperclip_rest` there. The
+block is a build-time policy, not a runtime switch — see "The switch" below.
+
 `argument-guards.ts` is the one part of this folder that also runs on the
 `google_mcp` path (see "Argument checks on Google's MCP path").
 
@@ -174,6 +179,34 @@ One setting per service, `GOOGLE_WORKSPACE_TOOL_TRANSPORT` in
 `googleWorkspaceToolTarget(name)` returns the setting as `transport`. It is a
 plain constant: no environment variable, instance setting or database row.
 
+**The constant is not the block.** Remediation G-3 (PAP-59) hard-blocks the
+fallback at build time: a plain constant can be mutated, a future code path
+can still select it, and the Addendum makes a direct REST path from the server
+noncompliant. The decision lives in the build-time policy
+`server/src/services/google-workspace-rest-transport-policy.ts`:
+
+```ts
+export const GOOGLE_WORKSPACE_REST_TRANSPORT_BUILD_ENABLED: boolean = false;
+```
+
+- It fails closed: only a literal `true` enables the fallback.
+- It is a source constant: flipping it is a reviewed code change. No
+  environment variable, instance setting, database row, API or request can
+  enable it.
+- Every runtime path that can select `paperclip_rest` — catalog discovery,
+  gateway dispatch, the advertised tool definitions and the adapter's
+  `callGoogleWorkspaceRest` — checks `googleWorkspaceRestTransportEnabled()`
+  first. `google-workspace-rest-transport-policy.test.ts` fails if a server
+  file that names the transport does not consult the policy in the same file.
+
+On a blocked build a REST-routed call returns an explicit blocked error
+(`google_rest_transport_blocked`) that is recorded and audited like any other
+Paperclip refusal, with no network call. Catalog discovery lists Google's MCP
+tools even when the constant says `paperclip_rest`, and no REST definitions
+are advertised. An internal build that needs the fallback flips the constant
+in source; that is the only switch. Re-enabling requires a written legal
+exception and a new review.
+
 ### Where the gateway branches
 
 - **Adapter.** `server/src/services/google-workspace-rest-dispatch.ts` is the
@@ -185,9 +218,13 @@ plain constant: no environment variable, instance setting or database row.
 - **Calls.** `executeRemoteHttpTool()` in `server/src/services/tool-gateway.ts`.
   The REST branch runs after everything the MCP path runs first: the
   experimental-feature gate, per-caller grant selection, the allowlist and
-  grant scope check. It then rechecks the current grant, calls the adapter with
-  the call's deadline (and the run's stop signal when there is one), and
-  returns through the same result handling as an MCP result. Approval, audit,
+  grant scope check. It first checks the build-time transport policy
+  (`googleWorkspaceRestTransportEnabled`): on a blocked build the call is
+  refused there with `google_rest_transport_blocked`, recorded and audited
+  like any other Paperclip refusal, before any network call. Otherwise it
+  rechecks the current grant, calls the adapter with the call's deadline (and
+  the run's stop signal when there is one), and returns through the same
+  result handling as an MCP result. Approval, audit,
   invocation records and prompt-injection screening run in the callers of
   `executeRemoteHttpTool`, so they apply unchanged. Token problems map to the
   MCP path's outcomes: `insufficient_scope` to `oauth_insufficient_scope`;
@@ -198,8 +235,9 @@ plain constant: no environment variable, instance setting or database row.
   `tool_timeout`, as on the MCP path. The audit record names the protocol
   `Google Workspace REST`.
 - **Discovery and health.** The Google branch of `remoteTools()` in
-  `server/src/services/tool-access/catalog/discovery.ts`. For a
-  `paperclip_rest` service it runs this folder's probe
+  `server/src/services/tool-access/catalog/discovery.ts`. For a service on
+  `paperclip_rest` in a build whose transport policy enables the fallback, it
+  runs this folder's probe
   (`probeGoogleWorkspaceRestService`) with the caller's token and granted
   scopes, then lists this folder's tools under the same `service__tool` names,
   filtered by the granted scopes. The probe replaces Google's `tools/list` as
@@ -377,6 +415,11 @@ them) is removed by that refresh.
    shared file) in this folder, plus its probe reads and their scopes in `probe.ts` and the service's
    API host in `google-http.ts`.
 2. Set the service to `paperclip_rest` in `GOOGLE_WORKSPACE_TOOL_TRANSPORT`.
+3. Enable the build-time policy: set
+   `GOOGLE_WORKSPACE_REST_TRANSPORT_BUILD_ENABLED` to `true` in
+   `server/src/services/google-workspace-rest-transport-policy.ts`. That is an
+   internal-build decision made in source — a reviewed code change, never an
+   environment variable, instance setting or database row.
 
 `googleWorkspaceRestTransportGaps()` in the adapter, run by
 `google-workspace-rest-dispatch.test.ts`, fails while any service set to
@@ -1291,8 +1334,9 @@ says `false`.
 
 ## Removal procedure
 
-The owner decided on 2026-11-24 to keep this folder as the fallback. Remove it
-only on a new decision.
+Remediation G-3 (PAP-59) hard-blocks the transport at build time (see "The
+switch"), so no build can select it at runtime. Removal remains the option
+when the fallback is never needed again. Remove it only on a new decision.
 
 1. Check that every service in `GOOGLE_WORKSPACE_TOOL_TRANSPORT` is
    `google_mcp`. Move `argument-guards.ts` and the request-kind lists it uses

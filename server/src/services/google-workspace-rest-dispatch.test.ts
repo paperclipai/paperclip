@@ -14,6 +14,17 @@ import {
   listGoogleWorkspaceRest,
   probeGoogleWorkspaceRest,
 } from "./google-workspace-rest-dispatch.js";
+import {
+  GOOGLE_WORKSPACE_REST_TRANSPORT_BLOCKED_MESSAGE, GoogleWorkspaceRestTransportBlockedError,
+} from "./google-workspace-rest-transport-policy.js";
+
+// The G-3 build policy is off in every shipped build; the tests above exercise
+// the REST paths as an internal build with the policy enabled does.
+const restTransportPolicy = vi.hoisted(() => ({ enabled: true }));
+vi.mock("./google-workspace-rest-transport-policy.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./google-workspace-rest-transport-policy.js")>();
+  return { ...actual, googleWorkspaceRestTransportEnabled: () => restTransportPolicy.enabled };
+});
 
 describe("Google Workspace REST transport eligibility", () => {
   it("switches no service to paperclip_rest unless the REST tools cover its whole allowlist", () => {
@@ -238,5 +249,33 @@ describe("googleWorkspaceMcpPreflightRefusal", () => {
     await expect(googleWorkspaceMcpPreflightRefusal({ toolName: "chat__list_messages", arguments: { anything: 1 }, inputSchema: { type: "object", properties: {} }, callTool }))
       .resolves.toBeNull();
     expect(callTool).not.toHaveBeenCalled();
+  });
+});
+
+describe("the G-3 build-time block of the REST transport", () => {
+  it("serves no REST tool definition when the build policy is off, even with the constant mutated", () => {
+    const saved = GOOGLE_WORKSPACE_TOOL_TRANSPORT.docs;
+    GOOGLE_WORKSPACE_TOOL_TRANSPORT.docs = "paperclip_rest";
+    onTestFinished(() => { GOOGLE_WORKSPACE_TOOL_TRANSPORT.docs = saved; });
+    expect(googleWorkspaceRestToolDefinition("docs__update_doc")).not.toBeNull();
+    restTransportPolicy.enabled = false;
+    onTestFinished(() => { restTransportPolicy.enabled = true; });
+    expect(googleWorkspaceRestToolDefinition("docs__update_doc")).toBeNull();
+  });
+
+  it("refuses a REST call before any network call when the build policy is off", async () => {
+    const saved = GOOGLE_WORKSPACE_TOOL_TRANSPORT.gmail;
+    GOOGLE_WORKSPACE_TOOL_TRANSPORT.gmail = "paperclip_rest";
+    onTestFinished(() => { GOOGLE_WORKSPACE_TOOL_TRANSPORT.gmail = saved; });
+    restTransportPolicy.enabled = false;
+    onTestFinished(() => { restTransportPolicy.enabled = true; });
+    const fetch = vi.fn(async () => Response.json({ id: "m1" }));
+    const failure = await callGoogleWorkspaceRest({
+      service: "gmail", toolName: "get_message", arguments: { messageId: "m1" }, maxResultBytes: 1_000_000,
+      credentialHeaders: { Authorization: "Bearer t" }, fetch,
+    }).then(() => null, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(GoogleWorkspaceRestTransportBlockedError);
+    expect((failure as Error).message).toBe(GOOGLE_WORKSPACE_REST_TRANSPORT_BLOCKED_MESSAGE);
+    expect(fetch).not.toHaveBeenCalled();
   });
 });

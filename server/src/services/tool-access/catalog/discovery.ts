@@ -12,6 +12,7 @@ import { projectedConnectionHeaders } from "../connection-methods.js";
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
 import { googleWorkspaceCatalogToolTitle, listGoogleWorkspaceRest, probeGoogleWorkspaceRest } from "../../google-workspace-rest-dispatch.js";
+import { googleWorkspaceRestTransportEnabled } from "../../google-workspace-rest-transport-policy.js";
 import { GOOGLE_WORKSPACE_SERVICES, GOOGLE_WORKSPACE_TOOL_TRANSPORT, googleWorkspaceServiceGranted, googleWorkspaceToolName, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, isGoogleWorkspaceUnifiedSlug, type GoogleWorkspaceService } from "@paperclipai/shared";
 import { isInsufficientConnectionScope, INSUFFICIENT_CONNECTION_SCOPE_MESSAGE } from "../../connection-permission-errors.js";
 import { mcpDiscoveryHttpFailure, withMcpConnectionFailure } from "../../mcp-connection-failure.js";
@@ -171,7 +172,10 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       // One credential authority, no child connections or implied service grants.
       const catalogs = await Promise.allSettled(services.map(async (service) => {
         const profile = GOOGLE_WORKSPACE_CONNECTOR_PROFILES[GOOGLE_WORKSPACE_SERVICES[service]];
-        const tools = GOOGLE_WORKSPACE_TOOL_TRANSPORT[service] === "paperclip_rest"
+        // G-3: the shared transport constant is not the block. The build-time
+        // policy decides whether `paperclip_rest` can select this folder at
+        // all, so a mutated or removed constant still lists Google's MCP tools.
+        const tools = GOOGLE_WORKSPACE_TOOL_TRANSPORT[service] === "paperclip_rest" && googleWorkspaceRestTransportEnabled()
           ? await googleWorkspaceRestTools(connection, service, headers, scopes, actor)
           : await remoteTools(connection, headers, actor, profile.serverUrl, [], listOptions);
         return tools.map((tool) => {

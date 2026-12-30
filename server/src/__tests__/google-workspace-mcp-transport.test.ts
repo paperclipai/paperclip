@@ -35,6 +35,15 @@ vi.mock("../services/google-workspace-rest-dispatch.js", async (importOriginal) 
   };
 });
 
+// The G-3 build-time transport policy: off by default, exactly as it ships.
+// Only the "saved on REST" migration scenarios below enable it, the way an
+// internal build with a reviewed code change would.
+const restTransportPolicy = vi.hoisted(() => ({ enabled: false }));
+vi.mock("../services/google-workspace-rest-transport-policy.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/google-workspace-rest-transport-policy.js")>();
+  return { ...actual, googleWorkspaceRestTransportEnabled: () => restTransportPolicy.enabled };
+});
+
 const scope = (value: string) => `https://www.googleapis.com/auth/${value}`;
 const LAUNCH_SERVICES = ["gmail", "drive", "docs", "sheets", "slides", "calendar"] as const;
 const HOSTS: Record<(typeof LAUNCH_SERVICES)[number], string> = {
@@ -194,13 +203,20 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   afterEach(() => {
     vi.unstubAllEnvs();
+    for (const service of Object.keys(GOOGLE_WORKSPACE_TOOL_TRANSPORT) as GoogleWorkspaceService[]) {
+      delete (GOOGLE_WORKSPACE_TOOL_TRANSPORT as Partial<Record<GoogleWorkspaceService, GoogleWorkspaceToolTransport>>)[service];
+    }
     Object.assign(GOOGLE_WORKSPACE_TOOL_TRANSPORT, savedTransport);
+    restTransportPolicy.enabled = false;
     vi.mocked(restDispatch.callGoogleWorkspaceRest).mockClear();
     vi.mocked(restDispatch.probeGoogleWorkspaceRest).mockClear();
   });
 
   function useTransport(transport: GoogleWorkspaceToolTransport) {
     for (const service of LAUNCH_SERVICES) GOOGLE_WORKSPACE_TOOL_TRANSPORT[service as GoogleWorkspaceService] = transport;
+    // The migration scenarios run as an internal build that enables the
+    // fallback; a shipped build's policy stays off either way.
+    restTransportPolicy.enabled = transport === "paperclip_rest";
   }
 
   async function connectWorkspace(options: { permissions?: string[]; askFirst?: string[]; off?: string[]; confirm?: Confirmation; toolOverrides?: Record<string, FakeToolOverride> } = {}) {
@@ -294,6 +310,45 @@ const support = await getEmbeddedPostgresTestSupport();
   it("ships Gmail, Drive, Docs, Sheets, Slides and Calendar on Google's MCP servers", () => {
     expect(Object.fromEntries(LAUNCH_SERVICES.map((service) => [service, GOOGLE_WORKSPACE_TOOL_TRANSPORT[service]])))
       .toEqual(Object.fromEntries(LAUNCH_SERVICES.map((service) => [service, "google_mcp"])));
+  });
+
+  it("blocks the REST transport even when the constant says paperclip_rest: the catalog stays on Google's MCP, and a REST-routed call is refused before any network call", async () => {
+    const f = await connectWorkspace({ permissions: ["gmail.readonly", "gmail.compose"] });
+    // The constant says paperclip_rest, but the build-time policy stays off —
+    // exactly as it ships. (useTransport flips both; this test must flip only
+    // the constant, which is what makes the policy the block.)
+    for (const service of LAUNCH_SERVICES) GOOGLE_WORKSPACE_TOOL_TRANSPORT[service as GoogleWorkspaceService] = "paperclip_rest";
+    forgetMcpHttpSessions(f.connectionId);
+
+    const refreshed = await f.service.refreshCatalog(f.connectionId, f.actor);
+    expect(names(refreshed.catalog.filter((entry) => entry.status === "active"))).toEqual(allowlisted((name) => name.startsWith("gmail__")));
+    const saved = await db.select().from(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, f.connectionId));
+    expect(saved.find((entry) => entry.toolName === "gmail__get_message")?.inputSchema).toEqual(SCHEMAS.get_message);
+
+    await expect(f.runnerCall("gmail__get_message", { messageId: "msg1" })).rejects.toMatchObject({
+      status: 422, reasonCode: "tool_error",
+      message: expect.stringContaining("google_rest_transport_blocked"),
+    });
+    expect(f.google.calls()).toEqual([]);
+    expect(f.google.restHosts).toEqual([]);
+    expect(restDispatch.probeGoogleWorkspaceRest).not.toHaveBeenCalled();
+    expect(restDispatch.callGoogleWorkspaceRest).not.toHaveBeenCalled();
+    const [event] = await f.failedEvents();
+    expect(event).toMatchObject({ errorCode: "google_rest_transport_blocked",
+      errorMessage: expect.stringContaining("Nothing was sent to Google") });
+    expect(JSON.stringify(event!.metadata)).toContain("\"dispatched\":false");
+  });
+
+  it("cannot reach a REST route when a service's transport entry is removed", async () => {
+    const f = await connectWorkspace({ permissions: ["gmail.readonly", "gmail.compose"] });
+    delete (GOOGLE_WORKSPACE_TOOL_TRANSPORT as Partial<Record<GoogleWorkspaceService, GoogleWorkspaceToolTransport>>).gmail;
+    forgetMcpHttpSessions(f.connectionId);
+
+    const refreshed = await f.service.refreshCatalog(f.connectionId, f.actor);
+    expect(names(refreshed.catalog.filter((entry) => entry.status === "active"))).toEqual(allowlisted((name) => name.startsWith("gmail__")));
+    await expect(f.call("gmail__get_message", { messageId: "msg1" })).resolves.toMatchObject({ status: "completed" });
+    expect(f.google.calls()).toEqual(["gmailmcp.googleapis.com get_message"]);
+    expect(f.google.restHosts).toEqual([]);
   });
 
   it("offers agents only the allowlisted actions, whatever Google's servers list", async () => {

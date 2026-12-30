@@ -74,7 +74,18 @@ own tools over Google's REST APIs, in the server process
 (`server/src/google-workspace-rest-tools/`), with the same tool names, inputs
 and results. Every service runs on `google_mcp` (since 2026-11-24; Gmail,
 Drive, Docs, Sheets, Slides and Calendar ran on `paperclip_rest` from
-2026-11-23 to 2026-11-24). `paperclip_rest` stays as the fallback. The
+2026-11-23 to 2026-11-24). `paperclip_rest` stays as the fallback, but
+remediation G-3 (PAP-59) hard-blocks it at build time: the server's
+build-time transport policy
+(`server/src/services/google-workspace-rest-transport-policy.ts`) fails
+closed, so the constant alone can never select the REST fallback at runtime —
+a mutated or removed entry, or a future code path, still routes to Google's
+MCP. A REST-routed call on a blocked build returns an explicit blocked error
+(`google_rest_transport_blocked`), recorded and audited like any other
+Paperclip refusal, with no network call. Re-enabling is a reviewed code
+change to the policy constant — never an environment variable, instance
+setting or database row — and requires a written legal exception and a new
+review. The
 combined connection lists the allowlisted actions that Google's servers list
 and the grant covers, at most 36 for a full read and write grant. Before a call
 goes to Google's MCP server, the gateway applies the REST tools' argument checks
@@ -86,7 +97,8 @@ connection saved on `paperclip_rest` is refreshed on `google_mcp`, Google's
 definitions replace Paperclip's without holding any action for review, and Off
 and Ask first stay. A service can move to
 `paperclip_rest` only when Paperclip implements every tool on its allowlist; a
-test enforces that. Actions of a service on `paperclip_rest` are Paperclip's
+test enforces that, and only in a build whose transport policy enables the
+fallback. Actions of a service on `paperclip_rest` are Paperclip's
 own definitions. Agents receive them at once, also for a connection saved
 before the switch, and the next catalog refresh saves them without holding
 any for review. That refresh also clears the review hold of held actions,
@@ -101,8 +113,8 @@ checks prove the token with one cheap REST read per service that the granted
 scopes allow (for example, Gmail reads the account profile) instead of Google's
 `tools/list`. A grant that allows no such read is listed without one, and a
 failed check makes only that service unavailable. See the
-folder's `README.md` for how to switch a service and how to remove the REST
-tools.
+folder's `README.md` for the build-time policy, how an internal build switches
+a service and how to remove the REST tools.
 
 Google results are untrusted content. The prompt-injection guard checks them
 before an agent receives them; see

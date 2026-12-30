@@ -25,6 +25,7 @@ import {
   type GoogleWorkspaceRefusal,
   type GoogleWorkspaceRestService,
 } from "../google-workspace-rest-tools/index.js";
+import { GoogleWorkspaceRestTransportBlockedError, googleWorkspaceRestTransportEnabled } from "./google-workspace-rest-transport-policy.js";
 
 export type GoogleWorkspaceRestAuthFailure = GoogleAuthFailure;
 export type { GoogleWorkspaceRefusal };
@@ -62,7 +63,10 @@ export interface GoogleWorkspaceRestToolDefinition {
 }
 
 export function googleWorkspaceRestToolDefinition(toolName: string): GoogleWorkspaceRestToolDefinition | null {
-  return googleWorkspaceTransport(toolName) === "paperclip_rest" ? googleWorkspaceRestFallbackDefinition(toolName) : null;
+  // G-3: a blocked build advertises no REST definitions, so agents see Google's
+  // saved MCP definitions even if the transport constant says otherwise.
+  return googleWorkspaceTransport(toolName) === "paperclip_rest" && googleWorkspaceRestTransportEnabled()
+    ? googleWorkspaceRestFallbackDefinition(toolName) : null;
 }
 
 export function googleWorkspaceRestFallbackDefinition(toolName: string): GoogleWorkspaceRestToolDefinition | null {
@@ -185,6 +189,10 @@ export function googleWorkspaceMcpErrorDetails(result: unknown, options: { readO
 export async function callGoogleWorkspaceRest(
   input: GoogleWorkspaceRestContext & { toolName: string; arguments: unknown; maxResultBytes: number },
 ): Promise<GoogleWorkspaceRestCallOutcome> {
+  // G-3 backstop: the gateway blocks before it ever calls in, but a call that
+  // reaches the adapter on a blocked build is refused here, before any
+  // network call.
+  if (!googleWorkspaceRestTransportEnabled()) throw new GoogleWorkspaceRestTransportBlockedError(input.service);
   try {
     const result = await callGoogleWorkspaceRestTool({
       service: restService(input.service),

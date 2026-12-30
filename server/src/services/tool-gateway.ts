@@ -52,6 +52,9 @@ import { nativeProviderCatalogFor } from "./native-provider-catalogs.js";
 import {
   callGoogleWorkspaceRest, googleWorkspaceCatalogToolTitle, googleWorkspaceMcpErrorDetails, googleWorkspaceMcpPreflightRefusal, googleWorkspaceRestAuditEndpoint,
 } from "./google-workspace-rest-dispatch.js";
+import {
+  GOOGLE_WORKSPACE_REST_TRANSPORT_BLOCKED_CODE, GOOGLE_WORKSPACE_REST_TRANSPORT_BLOCKED_MESSAGE, googleWorkspaceRestTransportEnabled,
+} from "./google-workspace-rest-transport-policy.js";
 import { createConnectionToolDefinitionResolver } from "./connectors/paperclip-defined-tools.js";
 import { composeConnectionInstructions, connectionInstructionBlock, deliveredConnectionInstructions } from "./connection-instructions.js";
 import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
@@ -10394,6 +10397,18 @@ export function createToolGatewayService(
         execution.request.protocol = "Google Workspace REST";
         delete execution.request.mcpMethod;
         execution.request.endpoint = googleWorkspaceRestAuditEndpoint(workspaceTarget.service);
+        // G-3 hard block: the build-time policy, not the transport constant,
+        // decides whether this folder can run at all. A blocked attempt is
+        // refused and audited like any other Paperclip refusal, before any
+        // network call.
+        if (!googleWorkspaceRestTransportEnabled()) {
+          execution.request.dispatched = false;
+          return {
+            result: normalizeMcpToolResult({ isError: true, content: [{ type: "text", text: GOOGLE_WORKSPACE_REST_TRANSPORT_BLOCKED_MESSAGE }] }, "mcp_http", false, sourceTemplateKey),
+            errorDetails: { toolCode: GOOGLE_WORKSPACE_REST_TRANSPORT_BLOCKED_CODE, paperclipRefusal: GOOGLE_WORKSPACE_REST_TRANSPORT_BLOCKED_MESSAGE },
+            headerSummary, execution,
+          };
+        }
         await assertWorkspaceGrantCurrent();
         const signal = taskSignals.run ? AbortSignal.any([controller.signal, taskSignals.run]) : controller.signal;
         const outcome = await callGoogleWorkspaceRest({
