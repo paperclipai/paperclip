@@ -624,6 +624,9 @@ export function createPluginRunnerTaskOwner(input: {
         try {
           await readStatus();
         } catch (statusError) {
+          if (readPluginTaskError(statusError)?.cause === "resource_not_found") {
+            throw submitError;
+          }
           if (statusError instanceof Error && statusError.cause === undefined) {
             throw new Error(statusError.message, { cause: submitError });
           }
