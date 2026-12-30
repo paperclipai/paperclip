@@ -2045,6 +2045,10 @@ export function ConfigurationTab({
         projectCandidates={(boundaryProjects ?? []).map((project) => ({
           id: project.id,
           label: project.name,
+          description: project.description,
+          icon: project.icon,
+          color: project.color,
+          visibility: project.visibility,
         }))}
         issueCandidates={(boundaryIssues ?? []).map((issue) => ({
           id: issue.id,

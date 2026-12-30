@@ -474,6 +474,10 @@ function EmailEndpointSetupForm({ companyId }: { companyId: string }) {
             projectCandidates={(projects.data ?? []).map((p) => ({
               id: p.id,
               label: p.name,
+              description: p.description,
+              icon: p.icon,
+              color: p.color,
+              visibility: p.visibility,
             }))}
             issueCandidates={(boundaryIssues.data ?? []).map((issue) => ({
               id: issue.id,
