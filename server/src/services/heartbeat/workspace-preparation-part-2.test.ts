@@ -1689,28 +1689,56 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
   // The heartbeat turns workspace selection off for every external provider,
   // so the instance isolated-workspace setting can never satisfy this run.
   // The refusal must name the real conflict instead of that setting.
+  const lowTrustReview = (input: Awaited<ReturnType<typeof fixture>>["input"]) => ({
+    kind: "low_trust_review" as const, preset: "low_trust_review" as const, sourcePresets: {},
+    boundary: { mode: "low_trust_review" as const, companyId: input.agent.companyId, rootIssueId: input.task.issueId! },
+  });
+  function externalProviderRun(input: Awaited<ReturnType<typeof fixture>>["input"], provider: string) {
+    input.agent.adapterType = "paperclip_runner";
+    input.config.mergedConfig = { provider };
+    input.reuse.isDotRun = true;
+    return join(resolvePaperclipInstanceRoot(), "runtime", "paperclip-runner",
+      provider === "muse" ? "muse-controllers" : "dot-controllers", input.agent.companyId, input.run.id);
+  }
+
   it.each([
     ["grok_bot", false], ["grok_bot", true], ["openai_dot", false], ["claude_duet", false], ["muse", false],
   ] as const)("refuses low-trust %s runs as an external-provider conflict (isolated workspaces: %s)", async (provider, isolated) => {
     const { input } = await fixture(true);
-    input.agent.adapterType = "paperclip_runner";
-    input.config.mergedConfig = { provider };
-    input.reuse.isDotRun = true;
+    const controllerDir = externalProviderRun(input, provider);
     input.policy.isolatedWorkspacesEnabled = isolated;
-    input.policy.trustPreset = {
-      kind: "low_trust_review", preset: "low_trust_review", sourcePresets: {},
-      boundary: { mode: "low_trust_review", companyId: input.agent.companyId, rootIssueId: input.task.issueId! },
-    };
-    const resolve = vi.spyOn(input.services, "resolveWorkspaceForRun");
+    input.policy.trustPreset = lowTrustReview(input);
+    // Without a cached environment, driver selection would call resolveEnvironment.
+    input.environment.selectedEnvironmentForConfig = null;
     const resolveEnvironment = vi.spyOn(input.services.envOrchestrator, "resolveEnvironment");
     await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({
       status: 422,
       message: expect.stringContaining("external provider"),
       details: { code: "low_trust_external_provider_unsupported" },
     });
-    expect(resolve).not.toHaveBeenCalled();
     expect(resolveEnvironment).not.toHaveBeenCalled();
+    await expect(access(controllerDir)).rejects.toThrow();
     expect(await leases(input.run.id)).toHaveLength(0);
+  });
+
+  // Controls for the absence checks above: each watched step runs when the
+  // external-provider refusal does not apply.
+  it("creates the controller directory for the same provider run under standard trust", async () => {
+    const { input } = await fixture(true);
+    const controllerDir = externalProviderRun(input, "grok_bot");
+    await expect(access(controllerDir)).rejects.toThrow();
+    const result = await prepareHeartbeatWorkspace(db, input);
+    expect(result.executionWorkspace.cwd).toBe(controllerDir);
+    await expect(access(controllerDir)).resolves.toBeUndefined();
+  });
+
+  it("resolves the environment for a low-trust local run without a cached environment", async () => {
+    const { input } = await fixture(true);
+    input.policy.trustPreset = lowTrustReview(input);
+    input.environment.selectedEnvironmentForConfig = null;
+    const resolveEnvironment = vi.spyOn(input.services.envOrchestrator, "resolveEnvironment");
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toThrow("requires a sandbox environment");
+    expect(resolveEnvironment).toHaveBeenCalledOnce();
   });
 
   it("rejects remote recovery without its retained sync binding before acquiring a lease", async () => {
