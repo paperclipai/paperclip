@@ -241,6 +241,14 @@ describe("AWS Bedrock & AgentCore UI — Hire flow, Step 1 cleanliness, roster p
       }),
     );
     expect(onHired).toHaveBeenCalledTimes(1);
+
+    // Invalidating queryKeys.aiConnections.all(COMPANY_ID) refreshes the nested AWS AgentCore connections cache
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.aiConnections.all(COMPANY_ID),
+      });
+    });
+    expect(awsAgentCoreApi.listConnections).toHaveBeenCalledTimes(2);
   });
 
   it("keeps Step 1 of AgentBasicsDialog free of vendor links and displays AWS AgentCore in roster Environment", async () => {

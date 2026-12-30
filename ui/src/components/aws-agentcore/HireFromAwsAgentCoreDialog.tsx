@@ -20,7 +20,10 @@ import { Link } from "@/lib/router";
 import { agentsApi } from "@/api/agents";
 import { awsAgentCoreApi } from "@/api/aws-agentcore";
 import { describeError } from "@/api/errors";
-import { awsAgentCoreConnectionsQuery } from "@/lib/aws-agentcore-query";
+import {
+  awsAgentCoreConnectionsQuery,
+  awsAgentCoreRuntimesQueryKey,
+} from "@/lib/aws-agentcore-query";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
@@ -122,12 +125,7 @@ export function HireFromAwsAgentCoreDialog({
   );
 
   const runtimesDiscoveryQuery = useQuery({
-    queryKey: [
-      "aws-agentcore",
-      "runtimes",
-      companyId,
-      selectedConnectionId,
-    ],
+    queryKey: awsAgentCoreRuntimesQueryKey(companyId, selectedConnectionId),
     queryFn: ({ signal }) =>
       awsAgentCoreApi.listRuntimes(companyId, selectedConnectionId, {
         signal,
@@ -296,12 +294,29 @@ export function HireFromAwsAgentCoreDialog({
                   Connect your AWS account via Workload Identity OIDC or IAM credentials in Apps &amp; Connections first, then return here to hire any deployed AgentCore Runtime.
                 </p>
               </div>
-              <Button asChild size="sm" variant="outline" onClick={onClose}>
-                <Link to="/apps" className="no-underline">
-                  Connect AWS Bedrock &amp; AgentCore
-                  <ExternalLink className="size-3.5" />
-                </Link>
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button asChild size="sm" variant="outline" onClick={onClose}>
+                  <Link to="/apps" className="no-underline">
+                    Connect AWS Bedrock &amp; AgentCore
+                    <ExternalLink className="size-3.5" />
+                  </Link>
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={connectionsQuery.isFetching}
+                  onClick={() => void connectionsQuery.refetch()}
+                >
+                  <RefreshCw
+                    className={cn(
+                      "size-3.5",
+                      connectionsQuery.isFetching && "animate-spin",
+                    )}
+                  />
+                  Refresh
+                </Button>
+              </div>
             </div>
           ) : (
             <>
@@ -317,13 +332,23 @@ export function HireFromAwsAgentCoreDialog({
                     type="button"
                     size="xs"
                     variant="ghost"
-                    disabled={runtimesDiscoveryQuery.isFetching}
-                    onClick={() => void runtimesDiscoveryQuery.refetch()}
+                    disabled={
+                      connectionsQuery.isFetching ||
+                      runtimesDiscoveryQuery.isFetching
+                    }
+                    onClick={() =>
+                      void Promise.all([
+                        connectionsQuery.refetch(),
+                        runtimesDiscoveryQuery.refetch(),
+                      ])
+                    }
                   >
                     <RefreshCw
                       className={cn(
                         "size-3",
-                        runtimesDiscoveryQuery.isFetching && "animate-spin",
+                        (connectionsQuery.isFetching ||
+                          runtimesDiscoveryQuery.isFetching) &&
+                          "animate-spin",
                       )}
                     />
                     Refresh
