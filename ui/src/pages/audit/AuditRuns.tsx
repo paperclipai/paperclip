@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { HeartbeatRun, RoutineRunSummary } from "@paperclipai/shared";
+import { isUuidLike, type HeartbeatRun, type RoutineRunSummary } from "@paperclipai/shared";
 import { Activity, CircleDotDashed } from "lucide-react";
+import { agentsApi } from "@/api/agents";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { routinesApi } from "@/api/routines";
 import { EmptyState } from "@/components/EmptyState";
@@ -236,6 +237,26 @@ export function AuditRuns({
     () => loadedRuns.filter((run) => status === ALL || run.status === status),
     [loadedRuns, status],
   );
+  const matchesSelectedAgent = (run: HeartbeatRun) =>
+    !run.redacted && run.companyId === companyId && run.agentId === agentId;
+  const resolveRetiredAgent = !routineId && !lockedAgentId && isUuidLike(agentId)
+    && agents.isSuccess && !agentById.has(agentId) && runs.isSuccess && visibleRuns.some(matchesSelectedAgent);
+  const retiredAgent = useQuery({
+    queryKey: [...queryKeys.agents.detail(agentId), companyId, "audit-name"],
+    enabled: resolveRetiredAgent,
+    queryFn: async ({ signal }) => {
+      const agent = await agentsApi.get(agentId, companyId, { signal });
+      return agent.companyId === companyId && agent.id === agentId && agent.status === "terminated" && agent.visibility === "open"
+        ? agent.name.trim() || null
+        : null;
+    },
+    retry: false,
+    gcTime: 0,
+    staleTime: 0,
+  });
+  const retiredName = resolveRetiredAgent && retiredAgent.isSuccess && retiredAgent.fetchStatus === "idle"
+    ? retiredAgent.data
+    : null;
 
   const updateFilter = (key: "agentId" | "runStatus", value: string) => {
     setSearchParams(
@@ -301,7 +322,9 @@ export function AuditRuns({
           <span>Agent</span>
           <Select value={agentId} onValueChange={(value) => updateFilter("agentId", value)}>
             <SelectTrigger className="w-48">
-              <SelectValue placeholder="All agents" />
+              <SelectValue>
+                {agentId === ALL ? "All agents" : agentById.get(agentId)?.name ?? retiredName ?? "Unknown agent"}
+              </SelectValue>
             </SelectTrigger>
             <SelectContent>
               <SelectItem value={ALL}>All agents</SelectItem>
@@ -370,7 +393,7 @@ export function AuditRuns({
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-medium text-foreground">
-                        {agent?.name ?? "Unknown agent"}
+                        {agent?.name ?? (matchesSelectedAgent(run) ? retiredName : null) ?? "Unknown agent"}
                       </span>
                       <span className="font-mono text-(length:--text-micro) text-muted-foreground">
                         {run.id.slice(0, 8)}
