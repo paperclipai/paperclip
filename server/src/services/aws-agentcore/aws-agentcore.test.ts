@@ -508,6 +508,69 @@ describe("AWS Bedrock & AgentCore core services — SigV4, EventStream, STS cach
     expect(preflight.runtimes[0]!.protocols).toEqual(["invocations"]);
   });
 
+  it("hydrates GetAgentRuntime protocol details beyond index 25 with bounded concurrency and keeps unknown protocols selectable", async () => {
+    const fakeControl = http.createServer((req, res) => {
+      if (req.method === "POST" && req.url?.startsWith("/runtimes/")) {
+        const items = Array.from({ length: 30 }, (_, i) => ({
+          agentRuntimeArn: `arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/rt_${i}-abc`,
+          agentRuntimeId: `rt_${i}-abc`,
+          agentRuntimeName: `rt_${i}`,
+          agentRuntimeVersion: "1",
+          status: "READY",
+        }));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ agentRuntimes: items }));
+        return;
+      }
+      if (req.method === "GET" && req.url?.startsWith("/runtimes/rt_29-abc/")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            protocolConfiguration: { serverProtocol: "A2A" },
+          }),
+        );
+        return;
+      }
+      if (req.method === "GET" && req.url?.startsWith("/runtimes/rt_0-abc/")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            protocolConfiguration: { serverProtocol: "HTTP" },
+          }),
+        );
+        return;
+      }
+      res.writeHead(500);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) =>
+      fakeControl.listen(0, "127.0.0.1", () => resolve()),
+    );
+    servers.push(fakeControl);
+    const origin = `http://127.0.0.1:${(fakeControl.address() as { port: number }).port}`;
+
+    const client = new AwsAgentCoreClient(
+      {
+        region: "us-east-1",
+        authMode: "iam_access_key",
+        accessKeyId: "AKIAEXAMPLE123456789",
+      },
+      "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+      { companyId: "11111111-1111-4111-8111-111111111111" },
+      { awsOriginsForTest: { agentCoreControlOrigin: origin } },
+    );
+
+    const runtimes = await client.listRuntimes();
+    expect(runtimes).toHaveLength(30);
+    const rt0 = runtimes.find((r) => r.name === "rt_0")!;
+    const rt1 = runtimes.find((r) => r.name === "rt_1")!;
+    const rt29 = runtimes.find((r) => r.name === "rt_29")!;
+    expect(rt0.protocols).toEqual(["invocations"]);
+    expect(rt1.protocols).toEqual(["invocations", "a2a"]);
+    expect(rt29.protocols).toEqual(["a2a"]);
+  });
+
   it("includes Bedrock Responses API project/* resources and GetInvoke/DeleteInvoke permissions in generated CloudFormation role setup", () => {
     const setup = buildAwsAgentCoreRoleSetup({
       issuer: "https://paperclip.example.com/oidc/companies/11111111-1111-4111-8111-111111111111",

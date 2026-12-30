@@ -101,7 +101,13 @@ function detectRuntimeProtocols(rec: Record<string, unknown>): AwsAgentCoreProto
   const protoCfg = asRecord(rec.protocolConfiguration);
   const serverProto = nonEmptyString(protoCfg?.serverProtocol, 64)?.toUpperCase();
   if (serverProto === "A2A") return ["a2a"];
-  if (serverProto === "MCP") return ["invocations"];
+  if (
+    serverProto === "HTTP" ||
+    serverProto === "INVOCATIONS" ||
+    serverProto === "MCP"
+  ) {
+    return ["invocations"];
+  }
   const rawProtocols = rec.protocols;
   if (Array.isArray(rawProtocols)) {
     const found = new Set<AwsAgentCoreProtocol>();
@@ -112,7 +118,28 @@ function detectRuntimeProtocols(rec: Record<string, unknown>): AwsAgentCoreProto
     }
     if (found.size > 0) return [...found];
   }
-  return ["invocations"];
+  // Keep both protocols selectable whenever AWS omits or fails to return protocol metadata.
+  return ["invocations", "a2a"];
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const laneCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: laneCount }, async () => {
+      for (;;) {
+        const idx = cursor++;
+        if (idx >= items.length) return;
+        results[idx] = await worker(items[idx]!, idx);
+      }
+    }),
+  );
+  return results;
 }
 
 export function isLoopbackAwsAgentCoreEndpointAllowedForTest(
@@ -566,14 +593,19 @@ export class AwsAgentCoreClient {
       );
     }
 
-    const rawItems = Array.isArray(asRecord(body)?.agentRuntimes)
-      ? (asRecord(body)!.agentRuntimes as unknown[])
-      : [];
+    const rawItems = (
+      Array.isArray(asRecord(body)?.agentRuntimes)
+        ? (asRecord(body)!.agentRuntimes as unknown[])
+        : []
+    ).slice(0, MAX_RUNTIMES);
     const runtimes = new Map<string, AwsAgentCoreDiscoveredRuntime>();
 
-    // Enrich up to 25 runtimes with GetAgentRuntime to inspect `protocolConfiguration` (HTTP vs A2A).
-    const enrichedDetails = await Promise.all(
-      rawItems.slice(0, 25).map(async (raw) => {
+    // Enrich all returned runtimes with bounded concurrency via GetAgentRuntime so
+    // runtimes past index 25 accurately reflect `protocolConfiguration` (HTTP vs A2A).
+    const enrichedDetails = await mapWithConcurrency(
+      rawItems,
+      8,
+      async (raw) => {
         const rec = asRecord(raw);
         const runtimeId = nonEmptyString(rec?.agentRuntimeId, 256);
         if (!runtimeId) return null;
@@ -586,11 +618,11 @@ export class AwsAgentCoreClient {
         }).catch(() => null);
         if (!detailRes || !detailRes.ok) return null;
         try {
-          return JSON.parse(detailRes.text) as Record<string, unknown>;
+          return asRecord(JSON.parse(detailRes.text));
         } catch {
           return null;
         }
-      }),
+      },
     );
 
     for (let i = 0; i < rawItems.length; i += 1) {
