@@ -102,7 +102,15 @@ test("changing the agent keeps one feed in place, and a reply picks the agent it
     await sendTo(page, "Cliptoon");
     await main.getByRole("button", { name: "Answer question: Which colour should it be?" }).click();
     await expect(recipient(page)).toContainText("To Mayer");
-    await expect(main.getByRole("radio", { name: "Blue" })).toBeVisible();
+    await main.getByRole("radio", { name: "Blue" }).click();
+    await main.getByRole("button", { name: "Submit answers" }).click();
+    await expect(main.getByText("Mayer got the answer")).toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(main.getByText("Mayer got the answer")).toBeVisible({ timeout: 30_000 });
+    const shown = await main.locator("[data-testid='project-chat-rows'] > *").allInnerTexts();
+    const position = (text: string) => shown.findIndex((row) => row.includes(text));
+    expect(position("To Mayer\n\nask me about the banner")).toBeLessThan(position("Blue"));
+    expect(position("Blue")).toBeLessThan(position("Mayer got the answer"));
   } finally {
     await fixture.restore();
   }

@@ -26,6 +26,7 @@ const allLanes = (lanes: ProjectChatFeedLanes) => lanes;
 
 function rowSpacing(row: ProjectChatFeedRow, previous: ProjectChatFeedRow | undefined) {
   if (!previous) return undefined;
+  if (previous.item?.kind === "message") return "mt-1";
   if (!row.item || !previous.item || row.lane !== previous.lane) return "mt-6";
   return taskChatItemSpacingClass(spacingKind(row.item), previous.item);
 }

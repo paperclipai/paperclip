@@ -1,5 +1,6 @@
 import { UndoMessageProvider } from "@/components/task-chat/UndoMessage";
 import { MessageThreadProvider, useMessageThreadControl } from "@/components/task-chat/MessageThreadControls";
+import { questionAnswerRunIds, runInputCommentIds } from "@/lib/run-input-comments";
 import { isRunUndone, undoableMessageId } from "@/lib/undo-message";
 import { bindTaskViewport } from "@/hooks/task-viewport";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
@@ -2116,32 +2117,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       }
     >();
 
+    const answerRunIds = questionAnswerRunIds(resolvedActivity);
     for (const run of resolvedLinkedRuns) {
       agentIdByRunId.set(run.runId, run.agentId);
       if (run.status === "queued" || !run.startedAt) continue;
-      const batchedIds = Array.isArray(run.wakeCommentIds)
-        ? run.wakeCommentIds.filter(
-            (value): value is string =>
-              typeof value === "string" && value.length > 0,
-          )
-        : [];
-      const fallbackId =
-        typeof run.wakeCommentId === "string" && run.wakeCommentId.length > 0
-          ? run.wakeCommentId
-          : typeof run.contextCommentId === "string" &&
-              run.contextCommentId.length > 0
-            ? run.contextCommentId
-            : null;
-      // Messages posted while the run was starting, which its first turn took.
-      const firstTurnIds = Array.isArray(run.firstTurnCommentIds)
-        ? run.firstTurnCommentIds.filter(
-            (value): value is string => typeof value === "string" && value.length > 0,
-          )
-        : [];
-      const inputIds = [...new Set([
-        ...(batchedIds.length > 0 ? batchedIds : fallbackId ? [fallbackId] : []),
-        ...firstTurnIds,
-      ])];
+      const inputIds = runInputCommentIds(run, answerRunIds);
       const anchorAt = run.startedAt ?? run.createdAt;
       const anchorMs = new Date(anchorAt).getTime();
       inputIds.forEach((commentId, sequence) => {
@@ -2163,7 +2143,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       });
     }
     for (const run of startedRuns) {
-      if (!run.startedAt) continue;
+      if (!run.startedAt || answerRunIds.has(run.id)) continue;
       const anchorAt = new Date(run.startedAt).toISOString();
       for (const commentId of [run.contextCommentId, run.contextWakeCommentId]) {
         if (!commentId) continue;

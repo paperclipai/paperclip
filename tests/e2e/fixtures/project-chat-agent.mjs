@@ -27,3 +27,6 @@ if (waiting.length) {
     body: waiting.map((comment) => `${me.name} answers ${comment.body} [${comment.id}]`).join("\n\n"),
   });
 }
+if (run.contextSnapshot.interactionKind === "ask_user_questions") {
+  await api(`/issues/${task.id}/comments`, "POST", { body: `${me.name} got the answer` });
+}
