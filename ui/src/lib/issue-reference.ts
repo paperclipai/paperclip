@@ -1,4 +1,5 @@
-import { extractCompanyPrefixFromPath } from "./company-routes.js";
+import { extractCompanyPrefixFromPath, isBoardPathWithoutPrefix } from "./company-routes.js";
+
 type MarkdownNode = {
   type: string;
   value?: string;
@@ -9,6 +10,8 @@ type MarkdownNode = {
 const BARE_ISSUE_IDENTIFIER_RE = /^[A-Z][A-Z0-9]*-\d+$/i;
 const ISSUE_SCHEME_RE = /^issue:\/\/:?([^?#\s]+)([?#].*)?$/i;
 const ISSUE_REFERENCE_TOKEN_RE = /issue:\/\/:?[^\s<>()]+|https?:\/\/[^\s<>()]+|\/(?:[^\s<>()/]+\/)*issues\/[A-Z][A-Z0-9]*-\d+(?=$|[\s<>)\],.;!?:])|\b[A-Z][A-Z0-9]*-\d+\b/gi;
+// Case-sensitive, and only at the start of a word, so a path inside a URL or a longer file path never matches.
+const BARE_BOARD_PATH_RE = /(^|[\s(["'“‘—–,;])(\/([A-Z][A-Z0-9]*)(\/[a-z][^\s<>()"'“”‘’`|]*))/g;
 
 function safeDecodeURIComponent(value: string): string | null {
   try {
@@ -160,6 +163,31 @@ function linkifyIssueReferencesInText(value: string, knownPrefixes?: Set<string>
   return nodes;
 }
 
+/**
+ * Links a bare path to a board page of a company the reader belongs to, such as
+ * /ACME/agents/new. Agents write these in question cards and replies, and plain
+ * text leaves the reader no way to open the page. The prefix must be a known
+ * company and the next segment a real board root, so file paths and API routes
+ * stay text. Route templates (/ACME/agents/{id}, /ACME/agents/:id) open nothing.
+ */
+function linkifyBoardPathsInText(value: string, knownPrefixes?: Set<string>): MarkdownNode[] {
+  const nodes: MarkdownNode[] = [];
+  let cursor = 0;
+  if (knownPrefixes) {
+    for (const match of value.matchAll(BARE_BOARD_PATH_RE)) {
+      if (!knownPrefixes.has(match[3]!)) continue;
+      const { core } = splitTrailingPunctuation(match[2]!);
+      if (/[{}*\\]|\/:/.test(core) || !isBoardPathWithoutPrefix(core.slice(match[3]!.length + 1).split(/[?#]/, 1)[0]!)) continue;
+      const start = match.index + match[1]!.length;
+      if (start > cursor) nodes.push({ type: "text", value: value.slice(cursor, start) });
+      nodes.push(createIssueLinkNode(core, core));
+      cursor = start + core.length;
+    }
+  }
+  if (cursor < value.length) nodes.push({ type: "text", value: value.slice(cursor) });
+  return nodes;
+}
+
 function rewriteMarkdownTree(node: MarkdownNode, knownPrefixes?: Set<string>) {
   if (!Array.isArray(node.children) || node.children.length === 0) return;
   if (node.type === "link" || node.type === "linkReference" || node.type === "code" || node.type === "definition" || node.type === "html") {
@@ -177,11 +205,11 @@ function rewriteMarkdownTree(node: MarkdownNode, knownPrefixes?: Set<string>) {
     }
 
     if (child.type === "text" && typeof child.value === "string") {
-      const linked = linkifyIssueReferencesInText(child.value, knownPrefixes);
-      if (linked) {
-        nextChildren.push(...linked);
-        continue;
+      for (const part of linkifyBoardPathsInText(child.value, knownPrefixes)) {
+        const linked = part.type === "text" ? linkifyIssueReferencesInText(part.value!, knownPrefixes) : null;
+        nextChildren.push(...(linked ?? [part]));
       }
+      continue;
     }
 
     rewriteMarkdownTree(child, knownPrefixes);

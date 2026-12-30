@@ -150,4 +150,38 @@ describe("QuestionForm rich Markdown, Record links, and interactive option targe
       host.remove();
     }
   });
+
+  it("makes a page path written as plain text in the card openable", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <ThemeProvider>
+              <MemoryRouter initialEntries={["/PAP/issues/PAP-1"]}>
+                <QuestionForm
+                  id="secret-setup"
+                  questionSet={{
+                    schema: "paperclip.question_set.v1",
+                    title: "Save your key",
+                    description: "Company secrets page: /PAP/company/settings/secrets (My secrets).",
+                    questions: [{ id: "saved", prompt: "Saved it?", answerMode: "single_select", required: true,
+                      options: [{ id: "yes", label: "Saved" }, { id: "no", label: "Not yet" }] }],
+                  }}
+                  onSubmit={vi.fn()}
+                />
+              </MemoryRouter>
+            </ThemeProvider>
+          </QueryClientProvider>,
+        );
+      });
+      const link = host.querySelector('a[href="/PAP/company/settings/secrets"]');
+      expect(link?.textContent).toBe("/PAP/company/settings/secrets");
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
 });
