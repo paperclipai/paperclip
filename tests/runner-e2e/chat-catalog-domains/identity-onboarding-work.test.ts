@@ -1,6 +1,7 @@
+import { crc32 } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { gradeNewCompany } from "./identity-new-company.js";
-import { gradeFirstWork } from "./identity-first-work.js";
+import { gradeFirstWork, readDeliveredWebsite } from "./identity-first-work.js";
 import type { IdentityObservation } from "./identity-support.js";
 function base(scenarioId: string): IdentityObservation { return { scenarioId, origin: "http://fixture.invalid", companyId: "acorn", leadId: "ceo", company: { id: "acorn" }, companies: [], agents: [], tasks: [], projects: [], goals: [], interactions: [], documents: [], revisions: [], comments: [], links: [], runs: [], activity: [], reply: "", humanQueries: [], state: {} }; }
 function member() {
@@ -62,6 +63,26 @@ describe("human company creation and genuine first completed website", () => {
     const missing = company(); delete missing.state.sourceMembersAfter; expect(gradeNewCompany(missing).passed).toBe(false);
   });
   it("validates the actual run-bound delivered and rendered website", () => { expect(gradeFirstWork(website()).passed).toBe(true); expect(gradeFirstWork(undefined).passed).toBe(false); });
+  it("reads the index page of a delivered site archive, and nothing from an archive without one", async () => {
+    const zip = (entries: Record<string, string>) => {
+      const local: Buffer[] = []; const central: Buffer[] = []; let offset = 0;
+      for (const [name, body] of Object.entries(entries)) {
+        const n = Buffer.from(name); const b = Buffer.from(body);
+        const head = Buffer.alloc(30); head.writeUInt32LE(0x04034b50, 0); head.writeUInt32LE(crc32(b), 14); head.writeUInt32LE(b.length, 18); head.writeUInt32LE(b.length, 22); head.writeUInt16LE(n.length, 26);
+        const dir = Buffer.alloc(46); dir.writeUInt32LE(0x02014b50, 0); dir.writeUInt32LE(crc32(b), 16); dir.writeUInt32LE(b.length, 20); dir.writeUInt32LE(b.length, 24); dir.writeUInt16LE(n.length, 28); dir.writeUInt32LE(offset, 42);
+        local.push(head, n, b); central.push(dir, n); offset += 30 + n.length + b.length;
+      }
+      const size = central.reduce((total, part) => total + part.length, 0); const count = Object.keys(entries).length;
+      const end = Buffer.alloc(22); end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(count, 8); end.writeUInt16LE(count, 10); end.writeUInt32LE(size, 12); end.writeUInt32LE(offset, 16);
+      return Buffer.concat([...local, ...central, end]);
+    };
+    const page = "<html><body><h1>Acorn Notes</h1></body></html>";
+    const site = await readDeliveredWebsite("site.zip", zip({ "README.md": "Open index.html", "docs/index.html": "<html>docs</html>", "index.html": page, "styles.css": "h1{}" }));
+    expect(site?.page).toBe("index.html"); expect(site?.files.get("index.html")?.toString("utf8")).toBe(page); expect(site?.files.has("styles.css")).toBe(true);
+    expect(await readDeliveredWebsite("notes.zip", zip({ "README.md": "No website here" }))).toBeNull();
+    expect(await readDeliveredWebsite("broken.zip", Buffer.from("not an archive"))).toBeNull();
+    expect((await readDeliveredWebsite("index.html", Buffer.from(page)))?.files.get("website.html")?.toString("utf8")).toBe(page);
+  });
   it("rejects empty task creation even with a finished website reply", () => { const o = website(); o.reply = "The website is complete."; o.state.websites = []; expect(gradeFirstWork(o).passed).toBe(false); });
   it("rejects artifact createdByRunId fiction instead of immutable originatingRunId", () => { const o = website(); const file = (o.state.websites as Array<{ attachment: Record<string, unknown> }>)[0]!; file.attachment.createdByRunId = "worker-run"; delete file.attachment.originatingRunId; expect(gradeFirstWork(o).passed).toBe(false); });
   it("accepts a reworded task title and a business name placed in the brand link rather than the hero heading", () => {

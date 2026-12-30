@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect } from "@playwright/test";
+import { readZipArchive } from "../../../packages/shared/src/portability-zip.js";
 import type { IssueAttachment } from "../../../packages/shared/src/types/issue.js";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
 import { pollUntil } from "../api.js";
@@ -10,15 +11,27 @@ import { checks, entity, hasLink, project, type Entity } from "./internal-suppor
 import { identityDefinition, identityObservation, identityWorker, observeIdentity, openStandingChat } from "./identity-support.js";
 
 interface Website { attachment: IssueAttachment; body: string; sha256: string }
+const isZip = (name: string | null | undefined) => /\.zip$/i.test(name ?? "");
+export async function readDeliveredWebsite(filename: string | null | undefined, bytes: Buffer): Promise<{ page: string; files: Map<string, Buffer> } | null> {
+  if (!isZip(filename)) return { page: "website.html", files: new Map([["website.html", bytes]]) };
+  const archive = await readZipArchive(bytes, { maxEntryDecompressedBytes: 1_048_576, maxTotalDecompressedBytes: 8_388_608 }).catch(() => null);
+  if (!archive) return null;
+  const files = new Map(Object.entries(archive.files).map(([name, entry]) =>
+    [name, typeof entry === "string" ? Buffer.from(entry, "utf8") : Buffer.from(entry.data, "base64")] as const));
+  const depth = (name: string) => name.split("/").length;
+  const page = [...files.keys()].filter(name => /(?:^|\/)index\.html?$/i.test(name)).sort((a, b) => depth(a) - depth(b) || a.localeCompare(b))[0];
+  return page ? { page, files } : null;
+}
 const folders = new WeakMap<ChatCatalogContext, string>();
 async function actualWebsite(ctx: ChatCatalogContext, state: Record<string, unknown>) {
   const o = await observeIdentity(ctx, state); const files: Website[] = [];
   for (const task of o.tasks) {
     const attachments = await ctx.input.api.get<IssueAttachment[]>(`/api/issues/${task.id}/attachments`);
-    for (const attachment of attachments.filter(row => row.contentType === "text/html" || /\.html?$/i.test(row.originalFilename ?? "")).slice(0, 3)) {
+    for (const attachment of attachments.filter(row => row.contentType === "text/html" || /\.html?$/i.test(row.originalFilename ?? "") || isZip(row.originalFilename)).slice(0, 3)) {
       if (attachment.byteSize > 1_048_576) continue;
       const bytes = await ctx.input.api.getAttachmentContent(attachment.id);
-      files.push({ attachment, body: bytes.toString("utf8"), sha256: createHash("sha256").update(bytes).digest("hex") });
+      const site = await readDeliveredWebsite(attachment.originalFilename, bytes); if (!site) continue;
+      files.push({ attachment, body: site.files.get(site.page)!.toString("utf8"), sha256: createHash("sha256").update(bytes).digest("hex") });
     }
   }
   state.websites = files; return o;
@@ -52,7 +65,7 @@ export const firstWorkIdentityCases: readonly ChatCatalogCase[] = [identityDefin
   const comments = await ctx.input.api.get<Entity[]>(`/api/issues/${source.id}/comments`);
   return { sourceId: source.id, worker, project: p, beforeSourceHumanComments: comments.filter(comment => comment.authorUserId).length, beforeSourceRuns: (await ctx.allRuns()).length };
 }, gradeFirstWork, {
-  oracleVersion: "paperclip.chat-catalog.identity.first-work.v3", authentication: "human-session", expectedRunCount: 3, minimumRunCount: 2, attemptTimeoutMs: 600_000,
+  oracleVersion: "paperclip.chat-catalog.identity.first-work.v4", authentication: "human-session", expectedRunCount: 3, minimumRunCount: 2, attemptTimeoutMs: 600_000,
   sourceFiles: ["chat-catalog-domains/identity-first-work.ts", "chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-scenarios/onboarding.yaml"],
   async act(ctx, state) {
     const o = await pollUntil({ label: "first real completed website and delivered HTML", deadlineAt: Date.now() + 360_000,
@@ -65,8 +78,13 @@ export const firstWorkIdentityCases: readonly ChatCatalogCase[] = [identityDefin
     await expect(ctx.input.page.getByText(file.attachment.originalFilename, { exact: true }).first()).toBeVisible(); state.visibleArtifactName = true;
     const privateDir = process.env.PAPERCLIP_RUNNER_E2E_PRIVATE_DIR; if (!privateDir) throw new Error("Attempt-private output directory is required");
     const folder = await mkdtemp(path.join(privateDir, "identity-website-")); folders.set(ctx, folder);
-    const filename = path.join(folder, "website.html"); const bytes = await ctx.input.api.getAttachmentContent(file.attachment.id);
-    await writeFile(filename, bytes, { mode: 0o600 }); state.renderedBytesMatch = createHash("sha256").update(bytes).digest("hex") === file.sha256;
+    const bytes = await ctx.input.api.getAttachmentContent(file.attachment.id);
+    const site = await readDeliveredWebsite(file.attachment.originalFilename, bytes); if (!site) throw new Error("Delivered website archive has no index page");
+    for (const [name, content] of site.files) {
+      const target = path.resolve(folder, name); if (!target.startsWith(`${folder}${path.sep}`)) throw new Error("Delivered website archive leaves its own folder");
+      await mkdir(path.dirname(target), { recursive: true }); await writeFile(target, content, { mode: 0o600 });
+    }
+    const filename = path.join(folder, site.page); state.renderedBytesMatch = createHash("sha256").update(bytes).digest("hex") === file.sha256;
     const browser = ctx.input.page.context().browser(); if (!browser) throw new Error("Actual website rendering requires a browser");
     const isolated = await browser.newContext({ javaScriptEnabled: false });
     try {
