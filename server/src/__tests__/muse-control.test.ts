@@ -3638,6 +3638,133 @@ describe("personal Muse control plane",()=>{
       await f.broker.act(f.subject,{version:1,command:"accept",assignmentId:f.assignment.id,requestId:randomUUID()});expect((await museReceiver(db).signal(f.binding.id)).signal).toBeNull();
     }finally{await f.detach();}
   });
+
+  function offerControls(f: Awaited<ReturnType<typeof active>>) {
+    const envelope = { version: 1, assignmentId: f.assignment.id } as const;
+    return {
+      identify: (clientVersion: "10" | "11" = "11") => f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion }),
+      pickup: () => f.broker.inspect(f.subject, { version: 1, query: "mailbox", after: 0, includeOffer: true }),
+      read: () => f.broker.inspect(f.subject, { ...envelope, query: "assignment.read" }),
+      accept: (requestId = randomUUID()) => f.broker.act(f.subject, { ...envelope, command: "accept", requestId }),
+      hold: (requestId = randomUUID()) => f.broker.act(f.subject, { ...envelope, command: "offer.hold", requestId }),
+      signal: (client = db) => museReceiver(client).signal(f.binding.id),
+      rewindSignal: () => db.update(mailbox).set({ signalNotifiedAt: new Date(Date.now() - 31_000) })
+        .where(eq(mailbox.assignmentId, f.assignment.id)),
+      followUp: async () => (await db.insert(mailbox).values({ companyId: f.company.id, bindingId: f.binding.id,
+        bindingGeneration: f.binding.generation, assignmentId: f.assignment.id, kind: "follow_up",
+        sourceEventId: randomUUID(), references: { assignmentId: f.assignment.id, commentId: randomUUID() } }).returning())[0],
+      expectedSignal: (sourceEventId: string) => ({ version: 1, signal: { reference: "sha256:" + createHash("sha256")
+        .update(`${f.binding.id}:${f.binding.generation}:${sourceEventId}:1`).digest("hex") } }),
+    };
+  }
+
+  it("rearms a lost v11 wake until inline presentation and resumes feedback wakes after acceptance", async () => {
+    const f = await active();
+    const offer = offerControls(f);
+    const replica = createDb(externalDatabaseUrl ?? temporary!.connectionString);
+    try {
+      await offer.identify();
+      const first = await offer.signal();
+      expect(first.signal).not.toBeNull();
+      expect(await offer.signal()).toEqual(first);
+      await offer.rewindSignal();
+      const retry = await offer.signal();
+      expect(retry.signal).not.toBeNull();
+      expect(retry).not.toEqual(first);
+      expect(await offer.pickup()).toMatchObject({ offer: { status: "offered", binding: { runId: f.runId } } });
+      expect(await offer.pickup()).not.toHaveProperty("offer");
+      const pending = await offer.followUp();
+      await offer.rewindSignal();
+      expect((await offer.signal(replica)).signal).toBeNull();
+      for (let count = 0; count < 2; count++) expect(await offer.read()).toMatchObject({ status: "already_presented" });
+      expect((await db.select().from(bindings).where(eq(bindings.id, f.binding.id)))[0].workerCursor).toBe(0);
+      expect((await db.select().from(assignments).where(eq(assignments.id, f.assignment.id)))[0])
+        .toMatchObject({ status: "offered", claimedAt: null });
+      const requestId = randomUUID();
+      const accepted = await offer.accept(requestId);
+      expect(accepted).toMatchObject({ status: "accepted" });
+      expect(await offer.accept(requestId)).toEqual(accepted);
+      await expect(offer.accept()).rejects.toThrow();
+      await expect(offer.hold(requestId)).rejects.toThrow();
+      expect(f.sent.map(op => op.requestId)).toEqual([requestId]);
+      expect(await offer.signal(replica)).toEqual(offer.expectedSignal(pending.sourceEventId));
+      expect(await offer.signal(replica)).toEqual(offer.expectedSignal((await offer.followUp()).sourceEventId));
+    } finally {
+      await f.detach();
+      await museReceiver(replica).stop();
+      await replica.$client.end({ timeout: 2 });
+    }
+  });
+
+  it("rearms a reference-only v11 batch until an explicit read and still signals Stop", async () => {
+    const f = await active();
+    const offer = offerControls(f);
+    try {
+      await offer.identify();
+      await offer.followUp();
+      const first = await offer.signal();
+      expect(first.signal).not.toBeNull();
+      const page = await offer.pickup();
+      expect(page).toMatchObject({ items: [{ kind: "assignment" }, { kind: "follow_up" }] });
+      expect(page).not.toHaveProperty("offer");
+      await offer.rewindSignal();
+      const retry = await offer.signal();
+      expect(retry.signal).not.toBeNull();
+      expect(retry).not.toEqual(first);
+      expect(await offer.read()).toMatchObject({ status: "offered" });
+      expect(await offer.read()).toMatchObject({ status: "already_presented" });
+      expect((await offer.signal()).signal).toBeNull();
+      const stopEventId = randomUUID();
+      await f.port.dispatch({ sourceEventId: stopEventId, payload: { kind: "authority_revoked", binding: f.ref } });
+      expect(await offer.signal()).toEqual(offer.expectedSignal(stopEventId));
+    } finally { await f.detach(); }
+  });
+
+  it("requires a presented v11 offer before recording a durable hold", async () => {
+    const f = await active();
+    const offer = offerControls(f);
+    let detach = f.detach;
+    try {
+      await offer.identify("10");
+      expect(await offer.read()).toMatchObject({ status: "offered" });
+      await expect(offer.hold()).rejects.toThrow();
+      await offer.identify();
+      await expect(offer.hold()).rejects.toThrow();
+      expect(await offer.read()).toMatchObject({ status: "offered" });
+      const requestId = randomUUID();
+      const held = { status: "held", requestId, assignmentId: f.assignment.id };
+      expect(await offer.hold(requestId)).toEqual(held);
+      expect(await offer.hold(requestId)).toEqual(held);
+      await expect(offer.accept(requestId)).rejects.toThrow();
+      await expect(offer.accept()).rejects.toThrow();
+      await detach();
+      const send = vi.fn();
+      detach = await f.port.attach(send, undefined, true);
+      await expect(offer.accept()).rejects.toThrow();
+      expect(f.sent).toHaveLength(0);
+      expect(send).not.toHaveBeenCalled();
+    } finally { await detach(); }
+  });
+
+  it.each([false, true])("serializes v11 acceptance against a hold (same request key: %s)", async sameKey => {
+    const f = await active();
+    const offer = offerControls(f);
+    try {
+      await offer.identify();
+      expect(await offer.read()).toMatchObject({ status: "offered" });
+      const acceptId = randomUUID(), holdId = sameKey ? acceptId : randomUUID();
+      const [accepted, held] = await Promise.allSettled([offer.accept(acceptId), offer.hold(holdId)]);
+      if (accepted.status === "fulfilled") {
+        expect(accepted.value).toMatchObject({ status: "accepted" });
+        expect(held.status).toBe("rejected");
+        expect(f.sent.map(op => op.requestId)).toEqual([acceptId]);
+      } else {
+        expect(held).toEqual({ status: "fulfilled", value: { status: "held", requestId: holdId, assignmentId: f.assignment.id } });
+        expect(f.sent).toHaveLength(0);
+      }
+    } finally { await f.detach(); }
+  });
+
   it("rearms an unread offer but stops waking once the worker acknowledges the batch", async () => {
     const f = await active();
     try {

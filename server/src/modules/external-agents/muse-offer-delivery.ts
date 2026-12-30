@@ -1,0 +1,54 @@
+import { and, eq, sql } from "drizzle-orm";
+import { museMailboxItems as mailbox, museRunnerOperations as operations } from "@paperclipai/db";
+import { conflict } from "../../errors.js";
+import { externalOperationDigest } from "../../vendor/paperclip-runner/index.js";
+import type { ExternalAdmissionTransaction } from "./admission.js";
+
+type Offer = {
+  companyId: string;
+  id: string;
+  runId: string;
+  bindingId: string;
+  bindingGeneration: number;
+  revision: number;
+};
+
+export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, offer: Offer, holdRequestId?: string) {
+  const [item] = await tx.select({ id: mailbox.id, references: mailbox.references }).from(mailbox)
+    .where(and(eq(mailbox.companyId, offer.companyId), eq(mailbox.bindingId, offer.bindingId),
+      eq(mailbox.bindingGeneration, offer.bindingGeneration), eq(mailbox.assignmentId, offer.id),
+      eq(mailbox.kind, "assignment"))).orderBy(mailbox.id).limit(1).for("update");
+  if (!item || item.references.assignmentId !== offer.id || item.references.revision !== offer.revision ||
+      item.references.runId !== offer.runId) throw conflict("Muse offer delivery changed.");
+
+  if (!holdRequestId) {
+    if (item.references.offerPresented === true) return "already_presented" as const;
+    await tx.update(mailbox).set({ references: { ...item.references, offerPresented: true } })
+      .where(and(eq(mailbox.companyId, offer.companyId), eq(mailbox.id, item.id)));
+    return "presented" as const;
+  }
+  if (item.references.offerPresented !== true) throw conflict("Read the Muse offer before placing it on hold.");
+  const input = { command: "offer.hold", assignmentId: offer.id };
+  const digest = externalOperationDigest("tool", input);
+  const scope = and(eq(operations.companyId, offer.companyId), eq(operations.assignmentId, offer.id));
+  const [prior] = await tx.select({ digest: operations.digest, outcome: operations.outcome }).from(operations)
+    .where(and(scope, eq(operations.requestId, holdRequestId)));
+  if (prior) {
+    if (prior.digest !== digest || !prior.outcome) throw conflict("requestId was reused with different arguments.");
+    return prior.outcome;
+  }
+  if (item.references.offerHeld === true) throw conflict("This Muse offer is already on hold.");
+  const outcome = { status: "held", requestId: holdRequestId, assignmentId: offer.id };
+  await tx.insert(operations).values({
+    companyId: offer.companyId, assignmentId: offer.id, requestId: holdRequestId, status: "settled",
+    digest, command: { action: input.command, input }, outcome,
+  });
+  await tx.update(mailbox).set({ references: { ...item.references, offerHeld: true } })
+    .where(and(eq(mailbox.companyId, offer.companyId), eq(mailbox.id, item.id)));
+  return outcome;
+}
+
+export const previousMuseOffer = {
+  status: "already_presented",
+  instructions: "This offer was already presented. Do not treat another wake as permission to accept. Check the original continuation and any review notice. If uncertain, leave the offer unclaimed and ask the operator to use Stop in Paperclip.",
+} as const;

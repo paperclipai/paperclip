@@ -144,6 +144,7 @@ export const museCommandSchema = z.discriminatedUnion("command", [
     .refine(c => [c.title, c.description, c.priority, c.status, c.assigneeAgentId, c.assigneeUserId].some(v => v !== undefined), "Specify a task change."),
   z.object({ ...envelope, command: z.literal("task.comment"), requestId: id, issueId: id, body: z.string().trim().min(1).max(16000) }).strict(),
   z.object({ ...operation, command: z.literal("accept") }).strict(),
+  z.object({ ...operation, command: z.literal("offer.hold") }).strict(),
   z.object({ ...operation, command: z.literal("tool"), name: boundedId, arguments: z.record(z.string(), z.unknown()) }).strict(),
   z.object({ ...operation, command: z.literal("feedback.consume"), historyRequestId: id,
     continuationPersisted: z.literal(true), comments: z.array(feedbackReference).min(1).max(50),

@@ -5,6 +5,14 @@ import { paperclipQuestionSetPayloadSchema } from "./validators/issue.js";
 const assignmentId = "00000000-0000-4000-8000-000000000001";
 const requestId = "00000000-0000-4000-8000-000000000002";
 const operation = { version: 1, assignmentId, requestId };
+it("accepts a scoped Muse offer hold without private review contents or overrides", () => {
+  const command = { ...operation, command: "offer.hold" };
+  expect(museCommandSchema.parse(command)).toEqual(command);
+  for (const change of [{ reason: "private" }, { approved: true }, { requestId: undefined }, { assignmentId: "other" }]) {
+    expect(museCommandSchema.safeParse({ ...command, ...change }).success).toBe(false);
+  }
+});
+
 it("requires a persisted continuation and one exact revision per correction acknowledgement", () => {
   const comment = { commentId: assignmentId, commentUpdatedAt: "2026-12-24T10:00:00.123Z" };
   const command = { ...operation, command: "feedback.consume", historyRequestId: assignmentId,
