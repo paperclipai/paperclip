@@ -500,7 +500,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       ? null
       : await agentApiKeyAuthenticationStatement(db)
           .execute({ keyHash: hashToken(token) })
-          .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > Date.now()) ?? null); if (key) recordVerifiedHttpCaller(req, { type: "agent", agentId: key.agentId, companyId: key.companyId, userId: key.responsibleUserId ?? undefined, source: "agent_key", keyId: key.id });
+          .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > Date.now()) ?? null); if (key) recordVerifiedHttpCaller(req, { type: "agent", agentId: key.agentId, companyId: key.companyId, userId: key.responsibleUserId ?? undefined, source: "agent_key", keyId: key.id }); if (key) recordVerifiedHttpCaller(req, { type: "agent", agentId: key.agentId, companyId: key.companyId, userId: key.responsibleUserId ?? undefined, source: "agent_key", keyId: key.id });
 
     if (!key) {
       const claims = verifiedClaims;
@@ -573,7 +573,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           recordHttpRefusal(req, { status: 403, code: "agent_run_superseded", message: "A newer run continues this task. End the turn." }); _res.status(403).json({ error: "A newer run continues this task. End the turn.", code: "agent_run_superseded" });
           return;
         }
-        _res.status(403).json({ error: conversation ? "This conversation turn was cancelled" : "This run was cancelled",
+        recordHttpRefusal(req, { status: 403, code: conversation ? "conversation_turn_cancelled" : "agent_run_cancelled", message: conversation ? "This conversation turn was cancelled. End the turn." : "This run was cancelled. End the turn." }); _res.status(403).json({ error: conversation ? "This conversation turn was cancelled" : "This run was cancelled",
           code: conversation ? "conversation_turn_cancelled" : "agent_run_cancelled" });
         return;
       }
@@ -602,7 +602,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           }
           await museRunnerBroker(db).assertRunAuthority(execution);
         } catch {
-          _res.status(403).json({ error: "Muse native tool authority is unavailable" });
+          recordHttpRefusal(req, { status: 403, message: "Muse native tool authority is unavailable" }); _res.status(403).json({ error: "Muse native tool authority is unavailable" });
           return;
         }
       }
