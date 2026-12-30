@@ -39,6 +39,7 @@ import {
   type AiConnectionBinding,
 } from "@paperclipai/shared";
 import { managedProviderRouting } from "./ai-provider-routing.js";
+import { isPaidAiBillingMethod } from "./ai-billing-policy.js";
 import { resolveOpenCodeModelLimits } from "./opencode-model-limits.js";
 import { resolveOpenRouterModelLimits } from "./openrouter-models.js";
 import { aiConnectionService } from "./ai-connections.js";
@@ -422,6 +423,21 @@ function rememberManagedAiCredentialCacheEntry(
   map.set(key, entry);
 }
 
+function isSelectionAllowedByAiBillingPolicy(
+  selection: ManagedAiSelection,
+  policy: string | null | undefined,
+): boolean {
+  if (policy !== "subscription_only") return true;
+  const parsed = aiConnectionMetadataSchema.safeParse(selection.connection.config.ai);
+  if (!parsed.success) return false;
+  return !isPaidAiBillingMethod({
+    method: parsed.data.method,
+    provider: parsed.data.provider,
+    routing: parsed.data.routing,
+    usePaidCredits: parsed.data.usePaidCredits,
+  });
+}
+
 async function verifyCachedManagedAiCredentialEntry(
   db: Db,
   input: {
@@ -627,6 +643,7 @@ async function verifyCachedManagedAiCredentialEntry(
       row.user_audience_ok === true &&
       row.agent_audience_ok === true &&
       row.install_ok === true &&
+      isSelectionAllowedByAiBillingPolicy(cached.selection, row.billing_policy) &&
       (row.billing_policy === "subscription_only" ? "subscription_only" : "allow_paid") ===
         cached.aiBillingPolicy &&
       grantIso === cached.grantUpdatedAtIso &&
@@ -705,6 +722,7 @@ export async function prepareManagedAiRuntime(
   const cachedEntry = canUseCredentialCache
     ? managedAiCredentialCacheMap(db).get(credentialCacheKey)
     : undefined;
+  let cacheGenerationBeforeRead = canUseCredentialCache ? managedAiCredentialCacheGeneration : 0;
   let verifiedCachedEntry: CachedManagedAiCredentialEntry | undefined;
   let selection: ManagedAiSelection;
   if (cachedEntry) {
@@ -718,6 +736,7 @@ export async function prepareManagedAiRuntime(
       selection = cachedEntry.selection;
     } else {
       managedAiCredentialCacheMap(db).delete(credentialCacheKey);
+      cacheGenerationBeforeRead = canUseCredentialCache ? managedAiCredentialCacheGeneration : 0;
       selection = await service.select({
         ...input,
         userId: input.responsibleUserId,
@@ -743,7 +762,6 @@ export async function prepareManagedAiRuntime(
     if (selectionResult.status === "rejected") throw selectionResult.reason;
     selection = selectionResult.value;
   }
-  const cacheGenerationBeforeRead = canUseCredentialCache ? managedAiCredentialCacheGeneration : 0;
   const retainedCleanupScope = { companyId: input.companyId, accountKey: selection.grant.id };
   void reconcileRetainedAiCleanup(retainedCleanupScope).catch(() => undefined);
   const subscriptionFile =
@@ -1193,37 +1211,40 @@ export async function prepareManagedAiRuntime(
         .from(companies)
         .where(eq(companies.id, input.companyId))
         .limit(1);
-      rememberManagedAiCredentialCacheEntry(
-        db,
-        credentialCacheKey,
-        {
-          selection,
-          credentialRef: {
-            secretId: credentialRef.secretId,
-            ...(credentialRef.versionSelector !== undefined
-              ? { versionSelector: credentialRef.versionSelector }
-              : {}),
+      const effectiveBillingPolicy =
+        policyRow?.aiBillingPolicy === "subscription_only"
+          ? "subscription_only"
+          : "allow_paid";
+      if (isSelectionAllowedByAiBillingPolicy(selection, effectiveBillingPolicy)) {
+        rememberManagedAiCredentialCacheEntry(
+          db,
+          credentialCacheKey,
+          {
+            selection,
+            credentialRef: {
+              secretId: credentialRef.secretId,
+              ...(credentialRef.versionSelector !== undefined
+                ? { versionSelector: credentialRef.versionSelector }
+                : {}),
+            },
+            noAuth,
+            value,
+            freshness,
+            aiBillingPolicy: effectiveBillingPolicy,
+            connectionUpdatedAtIso:
+              selection.connection.updatedAt instanceof Date
+                ? selection.connection.updatedAt.toISOString()
+                : new Date(String(selection.connection.updatedAt)).toISOString(),
+            grantUpdatedAtIso:
+              selection.grant.updatedAt instanceof Date
+                ? selection.grant.updatedAt.toISOString()
+                : new Date(String(selection.grant.updatedAt)).toISOString(),
+            subscriptionId: attribution.subscriptionId,
+            cachedAtMs: Date.now(),
           },
-          noAuth,
-          value,
-          freshness,
-          aiBillingPolicy:
-            policyRow?.aiBillingPolicy === "subscription_only"
-              ? "subscription_only"
-              : "allow_paid",
-          connectionUpdatedAtIso:
-            selection.connection.updatedAt instanceof Date
-              ? selection.connection.updatedAt.toISOString()
-              : new Date(String(selection.connection.updatedAt)).toISOString(),
-          grantUpdatedAtIso:
-            selection.grant.updatedAt instanceof Date
-              ? selection.grant.updatedAt.toISOString()
-              : new Date(String(selection.grant.updatedAt)).toISOString(),
-          subscriptionId: attribution.subscriptionId,
-          cachedAtMs: Date.now(),
-        },
-        cacheGenerationBeforeRead,
-      );
+          cacheGenerationBeforeRead,
+        );
+      }
     }
     const generation = createHash("sha256")
       .update(originalCredential)
