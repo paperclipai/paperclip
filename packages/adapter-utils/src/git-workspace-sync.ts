@@ -26,6 +26,35 @@ export interface GitWorkspaceSnapshot {
 
 export const PROJECT_REPOSITORIES_DIR = ".paperclip-repositories";
 export const PROJECT_REPOSITORY_STAGING_PATTERN = /^[a-zA-Z0-9_-]+\.clone-[a-zA-Z0-9_-]+$/;
+export const PROJECT_REPOSITORY_NAME_PATTERN = /^[a-zA-Z0-9_-]+$/;
+
+export function warnSkippedNonCheckoutProjectRepository(relativePath: string): void {
+  console.warn(`[paperclip] Skipping project repository folder that is not a Git checkout: ${relativePath}`);
+}
+
+export async function isProjectRepositoryCheckout(localDir: string): Promise<boolean> {
+  let insideWorkTree: GitCommandResult;
+  try {
+    insideWorkTree = await runLocalGit(localDir, ["-c", "safe.bareRepository=explicit", "rev-parse", "--is-inside-work-tree"], {
+      timeout: 10_000,
+      maxBuffer: 16 * 1024,
+    });
+  } catch (error) {
+    throwIfRepositoryUnavailable(error);
+    if (isNotAGitRepositoryError(error)) return false;
+    throw error;
+  }
+  if (insideWorkTree.stdout.trim() !== "true") return false;
+  const toplevelResult = await runLocalGit(localDir, ["rev-parse", "--show-toplevel"], {
+    timeout: 10_000,
+    maxBuffer: 16 * 1024,
+  });
+  const [directoryPath, repositoryPath] = await Promise.all([
+    fs.realpath(localDir),
+    fs.realpath(toplevelResult.stdout.trim()),
+  ]);
+  return directoryPath === repositoryPath;
+}
 
 export interface ExpensiveWorkspaceGitInput {
   localDir: string;
@@ -188,8 +217,32 @@ export async function listProjectRepositoryStagingPaths(localDir: string): Promi
     .map((entry) => `${PROJECT_REPOSITORIES_DIR}/${entry.name}`).sort();
 }
 
-export async function readManagedWorkspaceRepositories(localDir: string, options: { signal?: AbortSignal } = {}): Promise<NonNullable<GitWorkspaceSnapshot["repositories"]>> {
+export async function listNonCheckoutProjectRepositoryPaths(localDir: string): Promise<string[]> {
+  const root = path.join(localDir, PROJECT_REPOSITORIES_DIR);
+  const rootStat = await fs.lstat(root).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!rootStat) return [];
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error("Invalid project repositories directory");
+  const skippedPaths: string[] = [];
+  for (const entry of await fs.readdir(root, { withFileTypes: true })) {
+    if (entry.isDirectory() && PROJECT_REPOSITORY_STAGING_PATTERN.test(entry.name)) continue;
+    if (!entry.isDirectory() || !PROJECT_REPOSITORY_NAME_PATTERN.test(entry.name)) {
+      throw new Error("Invalid project repository directory");
+    }
+    const relative = `${PROJECT_REPOSITORIES_DIR}/${entry.name}`;
+    if (!(await isProjectRepositoryCheckout(path.join(localDir, relative)))) skippedPaths.push(relative);
+  }
+  return skippedPaths.sort();
+}
+
+async function readManagedWorkspaceRepositoriesWithSkippedPaths(localDir: string, options: { signal?: AbortSignal } = {}): Promise<{
+  repositories: NonNullable<GitWorkspaceSnapshot["repositories"]>;
+  skippedPaths: string[];
+}> {
   const repositories: NonNullable<GitWorkspaceSnapshot["repositories"]> = [];
+  const skippedPaths: string[] = [];
   try {
 
       const root = path.join(localDir, PROJECT_REPOSITORIES_DIR);
@@ -201,19 +254,27 @@ export async function readManagedWorkspaceRepositories(localDir: string, options
         if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error("Invalid project repositories directory");
         for await (const entry of await fs.opendir(root)) {
           if (entry.isDirectory() && PROJECT_REPOSITORY_STAGING_PATTERN.test(entry.name)) continue;
-          if (!entry.isDirectory() || !/^[a-zA-Z0-9_-]+$/.test(entry.name)) throw new Error("Invalid project repository directory");
+          if (!entry.isDirectory() || !PROJECT_REPOSITORY_NAME_PATTERN.test(entry.name)) throw new Error("Invalid project repository directory");
           const relative = `${PROJECT_REPOSITORIES_DIR}/${entry.name}`;
           const snapshot = await readGitWorkspaceSnapshot(path.join(localDir, relative), false, options);
-          if (!snapshot) throw new Error(`Project repository is not a Git checkout: ${relative}`);
+          if (!snapshot) {
+            warnSkippedNonCheckoutProjectRepository(relative);
+            skippedPaths.push(relative);
+            continue;
+          }
           repositories.push({ path: relative, snapshot });
         }
       }
 
-    return repositories;
+    return { repositories, skippedPaths };
   } catch (error) {
     for (const repo of repositories) await disposeGitWorkspaceSnapshot(repo.snapshot);
     throw error;
   }
+}
+
+export async function readManagedWorkspaceRepositories(localDir: string, options: { signal?: AbortSignal } = {}): Promise<NonNullable<GitWorkspaceSnapshot["repositories"]>> {
+  return (await readManagedWorkspaceRepositoriesWithSkippedPaths(localDir, options)).repositories;
 }
 
 export async function readGitWorkspaceSnapshot(localDir: string, includeRepositories = true, options: { signal?: AbortSignal } = {}): Promise<GitWorkspaceSnapshot | null> {
@@ -247,18 +308,24 @@ export async function readGitWorkspaceSnapshot(localDir: string, includeReposito
   ]);
   if (workspacePath !== repositoryPath) return null;
 
+  let skippedRepositoryPaths: string[] = [];
   const writer = await createWorkspaceManifest();
   const controller = new AbortController();
   const abort = () => controller.abort();
   options.signal?.addEventListener("abort", abort, { once: true });
   if (options.signal?.aborted) abort();
   try {
-    if (includeRepositories) repositories.push(...await readManagedWorkspaceRepositories(localDir, options));
+    if (includeRepositories) {
+      const managed = await readManagedWorkspaceRepositoriesWithSkippedPaths(localDir, options);
+      repositories.push(...managed.repositories);
+      skippedRepositoryPaths = managed.skippedPaths;
+    }
 
     const scan = async (args: string[], operation: string, category: string) => {
       const parser = new WorkspaceNulParser((record) => {
         const relative = category === "ignored" ? record.replace(/\/+$/, "") : record;
-        if (category === "ignored" && repositories.length && relative === PROJECT_REPOSITORIES_DIR) return;
+        if (category === "ignored" && (repositories.length || skippedRepositoryPaths.length) && relative === PROJECT_REPOSITORIES_DIR) return;
+        if (skippedRepositoryPaths.some((skipped) => relative === skipped || relative.startsWith(`${skipped}/`))) return;
         // Managed children have their own exact file selections. Never stage a
         // parent Git directory record that could admit files created later.
         if (repositories.some((repo) => relative === repo.path || relative.startsWith(`${repo.path}/`))) return;

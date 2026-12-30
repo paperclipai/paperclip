@@ -3,9 +3,10 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   disposeGitWorkspaceSnapshot,
+  listNonCheckoutProjectRepositoryPaths,
   listProjectRepositoryStagingPaths,
   readGitWorkspaceSnapshot,
   type GitWorkspaceSnapshot,
@@ -190,6 +191,130 @@ describe("interrupted managed clone staging", () => {
       expect(await readFile(path.join(local, "README.md"), "utf8")).toBe("updated frontend");
       expect(await readFile(path.join(local, STAGING_PATH, "partial.txt"), "utf8")).toBe("interrupted clone");
       expect(await readFile(path.join(local, STAGING_PATH, ".git", "HEAD"), "utf8")).toBe("ref: refs/heads/main\n");
+    } finally {
+      await stopSshEnvLabFixture(fixture);
+    }
+  }, 60_000);
+
+  it("skips a plain folder when reading nested repositories and warns", async () => {
+    const local = await createWorkspace("paperclip-plain-folder-snapshot-");
+    await mkdir(path.join(local, ".paperclip-repositories/notes"), { recursive: true });
+    await writeFile(path.join(local, ".paperclip-repositories/notes/todo.txt"), "notes");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const snapshot = await readGitWorkspaceSnapshot(local);
+      if (snapshot) snapshots.push(snapshot);
+      expect(snapshot?.repositories?.map((entry) => entry.path)).toEqual([".paperclip-repositories/backend"]);
+      const paths = [
+        ...workspacePaths(snapshot!.overlayPaths),
+        ...workspacePaths(snapshot!.deletedPaths),
+        ...workspacePaths(snapshot!.ignoredPaths),
+      ];
+      expect(paths.some((entry) => entry.includes("notes"))).toBe(false);
+      expect(await listNonCheckoutProjectRepositoryPaths(local)).toEqual([".paperclip-repositories/notes"]);
+      expect(await listLocalProjectRepositories(local)).toEqual([".paperclip-repositories/backend"]);
+      expect(warn.mock.calls.flat().join("\n")).toContain(".paperclip-repositories/notes");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("still throws for a real checkout whose Git state cannot be read", async () => {
+    const local = await createWorkspace("paperclip-plain-folder-empty-repo-");
+    await mkdir(path.join(local, ".paperclip-repositories/empty"), { recursive: true });
+    await git(path.join(local, ".paperclip-repositories/empty"), ["init", "-b", "main"]);
+    expect(await listNonCheckoutProjectRepositoryPaths(local)).toEqual([]);
+    expect(await listLocalProjectRepositories(local)).toEqual([
+      ".paperclip-repositories/backend",
+      ".paperclip-repositories/empty",
+    ]);
+    await expect(readGitWorkspaceSnapshot(local)).rejects.toThrow();
+  });
+
+  it("neither ships nor deletes a plain folder during a sandbox round trip", async () => {
+    const local = await createWorkspace("paperclip-plain-folder-sandbox-");
+    const remote = path.join(path.dirname(local), "remote");
+    const backend = ".paperclip-repositories/backend";
+    const notes = ".paperclip-repositories/notes";
+    await mkdir(path.join(local, notes), { recursive: true });
+    await writeFile(path.join(local, notes, "todo.txt"), "host notes");
+    const progress: string[] = [];
+
+    const prepared = await prepareSandboxManagedRuntime({
+      spec: { transport: "sandbox", provider: "test", sandboxId: "plain-folder", remoteCwd: remote, timeoutMs: 30_000, apiKey: null },
+      client: makeFilesystemClient(),
+      adapterKey: "test",
+      workspaceLocalDir: local,
+      onProgress: (line) => { progress.push(line); },
+    });
+
+    expect(await readFile(path.join(remote, backend, "README.md"), "utf8")).toBe("backend");
+    await expect(stat(path.join(remote, notes))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(progress.join("")).toContain(notes);
+    await writeFile(path.join(remote, backend, "README.md"), "updated backend");
+    await mkdir(path.join(remote, notes), { recursive: true });
+    await writeFile(path.join(remote, notes, "todo.txt"), "remote notes");
+    await prepared.restoreWorkspace();
+    expect(await readFile(path.join(local, backend, "README.md"), "utf8")).toBe("updated backend");
+    expect(await readFile(path.join(local, notes, "todo.txt"), "utf8")).toBe("host notes");
+  }, 30_000);
+
+  it("still copies a plain folder in a directory sync of a non-Git workspace", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-plain-folder-directory-"));
+    cleanupDirs.push(root);
+    const local = path.join(root, "local");
+    const remote = path.join(root, "remote");
+    await mkdir(path.join(local, ".paperclip-repositories/notes"), { recursive: true });
+    await writeFile(path.join(local, "README.md"), "plain workspace");
+    await writeFile(path.join(local, ".paperclip-repositories/notes/todo.txt"), "notes");
+
+    const prepared = await prepareSandboxManagedRuntime({
+      spec: { transport: "sandbox", provider: "test", sandboxId: "plain-folder-directory", remoteCwd: remote, timeoutMs: 30_000, apiKey: null },
+      client: makeFilesystemClient(),
+      adapterKey: "test",
+      workspaceLocalDir: local,
+    });
+
+    expect(await readFile(path.join(remote, ".paperclip-repositories/notes/todo.txt"), "utf8")).toBe("notes");
+    await prepared.restoreWorkspace();
+    expect(await readFile(path.join(local, ".paperclip-repositories/notes/todo.txt"), "utf8")).toBe("notes");
+  }, 30_000);
+
+  it("neither ships nor deletes a plain folder during an SSH round trip without completed repositories", async () => {
+    const support = await getSshEnvLabSupport();
+    if (!support.supported) return;
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-plain-folder-ssh-"));
+    cleanupDirs.push(root);
+    const local = path.join(root, "local");
+    await createRepo(local, "frontend");
+    await writeFile(path.join(local, ".git/info/exclude"), ".paperclip-repositories/\n");
+    const notes = ".paperclip-repositories/notes";
+    await mkdir(path.join(local, notes), { recursive: true });
+    await writeFile(path.join(local, notes, "todo.txt"), "host notes");
+    const progress: string[] = [];
+
+    const fixtureRoot = path.join(root, "fixture");
+    await mkdir(fixtureRoot, { recursive: true });
+    const fixture = await startSshEnvLabFixture({ statePath: path.join(fixtureRoot, "state.json") });
+    try {
+      const config = await buildSshEnvLabFixtureConfig(fixture);
+      const prepared = await prepareRemoteManagedRuntime({
+        spec: { ...config, remoteCwd: fixture.workspaceDir },
+        runId: "plain-folder",
+        adapterKey: "test",
+        workspaceLocalDir: local,
+        onProgress: (line) => { progress.push(line); },
+      });
+      const remoteNotes = path.posix.join(prepared.workspaceRemoteDir, notes);
+      const listing = await runSshCommand(config, `if [ -e ${JSON.stringify(remoteNotes)} ]; then echo present; else echo absent; fi`);
+      expect(listing.stdout.trim()).toBe("absent");
+      expect(progress.join("")).toContain(notes);
+      await runSshCommand(config, `printf "updated frontend" > ${JSON.stringify(path.posix.join(prepared.workspaceRemoteDir, "README.md"))}`);
+
+      await prepared.restoreWorkspace();
+
+      expect(await readFile(path.join(local, "README.md"), "utf8")).toBe("updated frontend");
+      expect(await readFile(path.join(local, notes, "todo.txt"), "utf8")).toBe("host notes");
     } finally {
       await stopSshEnvLabFixture(fixture);
     }
