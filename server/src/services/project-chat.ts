@@ -3,6 +3,8 @@ import {
   agents,
   assets,
   authUsers,
+  chatTaskFollows,
+  chatTaskHandoffs,
   heartbeatRuns,
   issueAttachments,
   issueComments,
@@ -97,6 +99,16 @@ async function loadLanes(db: Db, input: {
   const visibleIds = new Set(visibleAgents.map((agent) => agent.id));
   return rows.filter((row) => visibleIds.has(row.agentId) || (!input.readerAgentId && row.userId === userId))
     .map(({ agentPrivacy: _agentPrivacy, ...lane }) => lane);
+}
+
+/** Tasks that the visible chats of this project started, reopened or sent work to, whichever project they are in. */
+export async function listProjectChatLinkedTaskIds(db: Db, input: { companyId: string; projectId: string; actor: AuthorizationActor }) {
+  const laneIds = (await loadLanes(db, input)).map((lane) => lane.issueId);
+  if (!laneIds.length) return [];
+  const [created, followed] = await Promise.all([chatTaskHandoffs, chatTaskFollows].map((links) =>
+    db.select({ taskId: links.taskId }).from(links)
+      .where(and(eq(links.companyId, input.companyId), inUuidArray(links.conversationId, laneIds)))));
+  return [...new Set([...created!, ...followed!].map((link) => link.taskId))];
 }
 
 async function loadRawEntries(db: Db, input: {

@@ -3,7 +3,6 @@ import { expect, type APIRequestContext, type Page } from "@playwright/test";
 import type { ProjectChatTimelineEntry, ProjectChatTimelinePage } from "@paperclipai/shared";
 import { json } from "./agent-chat.shared";
 
-export const PROJECT_CHATS_STORAGE_KEY = "paperclip.experimental-project-based-chats";
 export const PEOPLE_ONLY = "Only people";
 
 export async function createProjectChat(request: APIRequestContext, companyId: string, names: string[]) {
@@ -18,12 +17,11 @@ export async function createProjectChat(request: APIRequestContext, companyId: s
   return json(await request.post(`/api/companies/${companyId}/projects`, { data: { name: "Website relaunch" } }));
 }
 
-export const recipient = (page: Page) => page.getByTestId("project-chat-recipient").first();
+export const recipient = (page: Page) => page.getByTestId("project-chat-recipient").filter({ visible: true }).first();
 export const composerInput = (page: Page) =>
-  page.locator('[data-testid="task-chat-composer-stack"] [contenteditable="true"]').first();
+  page.locator('[data-testid="task-chat-composer-stack"] [contenteditable="true"]').filter({ visible: true }).first();
 
 export async function openProjectChat(page: Page, url: string) {
-  await page.addInitScript((key) => localStorage.setItem(key, "true"), PROJECT_CHATS_STORAGE_KEY);
   await page.goto(url);
   await expect(recipient(page)).toBeVisible({ timeout: 30_000 });
 }
@@ -38,7 +36,7 @@ export async function sendTo(page: Page, name: string) {
 export async function say(page: Page, text: string) {
   await composerInput(page).click();
   await page.keyboard.type(text);
-  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await page.getByRole("button", { name: "Send", exact: true }).filter({ visible: true }).click();
   await expect(composerInput(page)).not.toContainText(text);
 }
 

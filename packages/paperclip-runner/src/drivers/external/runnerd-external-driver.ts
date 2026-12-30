@@ -52,7 +52,7 @@ export interface ExternalProviderCodec {
 export const DOT_EXTERNAL_CODEC: ExternalProviderCodec = {
   provider: "openai_dot", driverKind: "openai_dot_mcp", displayName: "OpenAI Dot", revision: "dot-mcp-v1",
   checkpointFile: "dot-provider-state.json", checkpointSchema: "paperclip.runner.dot-provider-state.v1", commandPrefix: "dot",
-  completionGuidance: "paperclip_dot_finish", runtimeRequestResolution: false,
+  completionGuidance: "paperclip_dot_finish", runtimeRequestResolution: false, combinedStartup: true,
 };
 export const GROK_EXTERNAL_CODEC: ExternalProviderCodec = {
   provider: "grok_bot", driverKind: "grok_bot_mcp", displayName: "Grok Bot", revision: "grok-bot-mcp-v1",
@@ -63,7 +63,7 @@ export const GROK_EXTERNAL_CODEC: ExternalProviderCodec = {
 export const DUET_EXTERNAL_CODEC: ExternalProviderCodec = {
   provider: "claude_duet", driverKind: "claude_duet_mcp", displayName: "Claude Duet", revision: DUET_BRIDGE_REVISION,
   checkpointFile: "dot-provider-state.json", checkpointSchema: "paperclip.runner.dot-provider-state.v1", commandPrefix: "dot",
-  completionGuidance: "paperclip_duet_finish", runtimeRequestResolution: false,
+  completionGuidance: "paperclip_duet_finish", runtimeRequestResolution: false, combinedStartup: true,
 };
 export const MUSE_EXTERNAL_CODEC: ExternalProviderCodec = {
   provider: "muse", driverKind: "muse_external", displayName: "Muse", revision: "muse-v1",

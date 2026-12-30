@@ -1,5 +1,9 @@
-export const DUET_URL = "https://claude.ai/duet";
+export const DUET_ADDRESS = "claude.ai/duet";
+export const DUET_URL = `https://${DUET_ADDRESS}`;
 export const CLAUDE_CONNECTORS_URL = "https://claude.ai/customize/connectors";
+export const DUET_PROMPT_AGENT = { name: "Claude Duet", src: "/brands/claude-color.svg" };
+export const DUET_PICKUP_DESCRIPTION =
+  `Paste and send in Duet, then return here for updates. If the tab is blocked, open ${DUET_ADDRESS}. If the offer changes or expires, refresh Paperclip. Copy again only if the same turn is waiting.`;
 
 // User-entered labels and pairing codes stay out of these instructions.
 export function duetVerificationPrompt(companyId: string, agentId: string) {
@@ -12,11 +16,13 @@ For future questions, use the direct Paperclip read tools and include a task lin
 export function duetPickupPrompt(agentId: string, runId?: string) {
   // An offer can already exist while the inbox points to a different queued run.
   const target = runId
-    ? `Only work on run ${runId}. Check paperclip_duet_inbox for updates to this run. If assignment.runId matches ${runId}, use that assignment. If another assignment is active, stop and tell me. Otherwise call paperclip_duet_pick_up with runId ${runId} even if the inbox shows a different run or no queued work.`
+    ? `Only work on run ${runId}. Check paperclip_duet_inbox for updates to this run. If assignment.runId matches ${runId} in the capabilities response, use that assignment. If another assignment is active, stop and tell me to check this run in Paperclip. Otherwise call paperclip_duet_pick_up with runId ${runId} even if the inbox shows a different run or no queued work.`
     : "Use the current assignment if present. Otherwise call paperclip_duet_inbox. If there is no pendingPickup, stop. Call paperclip_duet_pick_up with pendingPickup.runId.";
-  return `Call paperclip_duet_capabilities. Stop and tell me unless agentId is ${agentId} and ready is true. ${target}
+  return `Call paperclip_duet_capabilities. Unless agentId is ${agentId} and ready is true, stop and ask me to check the Claude Duet connection in Paperclip. ${target}
 
-If the receipt is queued or running without an assignment, retry paperclip_duet_pick_up with the same runId. Stop on a terminal result or denial. Read the assignment with paperclip_duet_read. Accept it with paperclip_duet_accept only if still offered. If already accepted, report its status without duplicating work.
+If the receipt is queued or running without an assignment, retry paperclip_duet_pick_up with the same runId for a short time. If still pending, stop and report that. If the run ended, access was denied or the offer expired or changed, stop and report the status. In these cases ask me to refresh Paperclip and check this run. Never switch to another run.
+
+Read the assignment with paperclip_duet_read. Accept it with paperclip_duet_accept only if still offered. If already accepted, stop and report its status without duplicating work.
 
 Use your own relevant tools with existing permissions. Check for corrections before finishing. Respect approvals and Stop. Follow the assignment’s completion instructions to return the result to the original Paperclip chat or task, then confirm what was saved. Reuse request IDs on retries and check unknown results before continuing. Do not start another turn, create another task or schedule a routine.`;
 }

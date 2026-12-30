@@ -7,6 +7,7 @@ import {
   desc,
   eq,
   gt,
+  sql,
 } from "drizzle-orm";
 
 import {
@@ -63,6 +64,11 @@ import type {
 } from "chat";
 
 import type { EndpointRecord } from "../runtime-types.js";
+import { handleDiscordConnectCommand } from "./identity-links.js";
+import {
+  stopActiveConversationWork,
+  type StopActiveConversationWorkHeartbeat,
+} from "../inbound/stop.js";
 
 type DiscordCommandsOptions = {
   endpointRecord: (endpointId: string) => Promise<EndpointRecord | null>;
@@ -82,10 +88,12 @@ type DiscordCommandsOptions = {
   stageAuthorizedTaskControlPublication: (tx: DbOrTransaction, input: { companyId: string; conversationId: string; endpointId: string; idempotencyKey: string; issueId: string; payload: SafeChatPublicationPayload; principalId: string }) => Promise<{ id: string }>;
   scheduleMessageProcessing: (task: () => Promise<void>) => void;
   processPendingPublications: () => Promise<unknown>;
+  readonly heartbeat?: StopActiveConversationWorkHeartbeat;
+  getPublicBaseUrl: () => string | null;
 };
 
 export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
-  const { endpointRecord, runtimeContextForRecord, runtimeGeneration, credentialFingerprint, resolveCredentialRefs, fetchImpl, withCredentialMutationLease, runtimeCallbackRecord, ensurePrincipal, runtimeCallbackEndpoint, nonDirectDestinationAllowed, lockCurrentPrincipalAuthorization, getDiscordGatewayOwnership, discordGatewayRuntimeIsCurrent, stageAuthorizedTaskControlPublication, scheduleMessageProcessing, processPendingPublications } = options;
+  const { endpointRecord, runtimeContextForRecord, runtimeGeneration, credentialFingerprint, resolveCredentialRefs, fetchImpl, withCredentialMutationLease, runtimeCallbackRecord, ensurePrincipal, runtimeCallbackEndpoint, nonDirectDestinationAllowed, lockCurrentPrincipalAuthorization, getDiscordGatewayOwnership, discordGatewayRuntimeIsCurrent, stageAuthorizedTaskControlPublication, scheduleMessageProcessing, processPendingPublications, getPublicBaseUrl } = options;
 
 
   async function reconcileDiscordCommands(
@@ -251,11 +259,12 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
     event: ChatSdkCallbackEvent<SlashCommandEvent>,
     runtimeContext: RuntimeContext,
   ): Promise<DiscordNativeCommandResponse> {
+    const commandReceivedAt = new Date();
     const denied: DiscordNativeCommandResponse = { kind: "denied" };
     const record = await runtimeCallbackRecord(
       event.endpointId,
       runtimeContext,
-      ["active"],
+      ["verifying", "active"],
     );
     if (
       !record ||
@@ -273,6 +282,8 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
     };
     const invocation = parseDiscordNativeCommand(event, scope);
     if (!invocation) return denied;
+    if (invocation.command !== "connect" && record.endpoint.status !== "active")
+      return denied;
     const initialRegistration = await readRegisteredDiscordCommandRegistration(
       db,
       scope,
@@ -286,11 +297,37 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
       event.event.user,
       event.event.raw,
     );
+    if (invocation.command === "connect") {
+      return handleDiscordConnectCommand(db, {
+        scope,
+        invocation,
+        principalId: principal.principal.id,
+        runtimeContext,
+        denied,
+        credentialFingerprint,
+        runtimeCallbackEndpoint,
+        getDiscordGatewayOwnership,
+        discordGatewayRuntimeIsCurrent,
+        getPublicBaseUrl,
+      });
+    }
     const authorityChanged = new Error("Discord command authority changed");
     let publish = false;
+    type CommandTxOutcome =
+      | DiscordNativeCommandResponse
+      | {
+          kind: "stop_pending";
+          endpoint: EndpointRow;
+          conversationId: string;
+          issueId: string;
+          issueIdentifier: string | null;
+          target: DiscordNativeCommandTarget;
+          actorUserId: string | null;
+          providerActionId: string;
+        };
     try {
-      const response = await db.transaction(
-        async (tx): Promise<DiscordNativeCommandResponse> => {
+      const outcome = await db.transaction(
+        async (tx): Promise<CommandTxOutcome> => {
           const endpoint = await runtimeCallbackEndpoint(
             tx,
             scope.endpointId,
@@ -522,6 +559,24 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
           ) {
             content =
               "Open a new Discord thread by mentioning this agent in a new channel message. This thread stays bound to its current Paperclip task.";
+          } else if (invocation.command === "stop") {
+            if (!active || !conversation || !issue) {
+              content =
+                invocation.sourceKind === "direct_message"
+                  ? "No task is active in this conversation."
+                  : "No active task is bound here. Open its Discord thread to manage it.";
+            } else {
+              return {
+                kind: "stop_pending",
+                endpoint,
+                conversationId: conversation.id,
+                issueId: issue.id,
+                issueIdentifier: issue.identifier,
+                target: target!,
+                actorUserId: authorization.userId,
+                providerActionId,
+              };
+            }
           } else if (!active || !conversation || !issue) {
             content =
               invocation.sourceKind === "direct_message"
@@ -625,11 +680,198 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
           return { kind: "accepted", content };
         },
       );
+      if (outcome.kind === "stop_pending") {
+        const stopOutcome = await stopActiveConversationWork(db, {
+          endpoint: outcome.endpoint,
+          conversationId: outcome.conversationId,
+          issueId: outcome.issueId,
+          principalId: principal.principal.id,
+          beforeTimestamp: commandReceivedAt,
+          reason: "Stopped from chat",
+          lockCurrentPrincipalAuthorization,
+          authorizeRuntime: async (tx) => {
+            const currentEndpoint = await runtimeCallbackEndpoint(
+              tx,
+              scope.endpointId,
+              runtimeContext,
+              ["active"],
+            );
+            if (
+              !currentEndpoint ||
+              currentEndpoint.companyId !== scope.companyId ||
+              currentEndpoint.provider !== "discord" ||
+              currentEndpoint.botExternalId !== scope.applicationId ||
+              currentEndpoint.providerAccountId !== scope.guildId ||
+              currentEndpoint.capabilities.slashCommands !== true
+            ) {
+              return false;
+            }
+            const ownership = getDiscordGatewayOwnership(scope.endpointId);
+            if (
+              !ownership ||
+              !discordGatewayRuntimeIsCurrent(scope.endpointId, runtimeContext)
+            ) {
+              return false;
+            }
+            const lease = await tx
+              .select()
+              .from(chatEndpointLeases)
+              .where(
+                and(
+                  eq(chatEndpointLeases.companyId, scope.companyId),
+                  eq(chatEndpointLeases.endpointId, scope.endpointId),
+                  eq(chatEndpointLeases.leaseKey, ownership.leaseKey),
+                  eq(chatEndpointLeases.token, ownership.token),
+                  gt(chatEndpointLeases.expiresAt, new Date()),
+                ),
+              )
+              .for("update")
+              .then((rows) => rows[0] ?? null);
+            return Boolean(
+              lease &&
+                discordGatewayRuntimeIsCurrent(scope.endpointId, runtimeContext) &&
+                lease.expiresAt.getTime() > Date.now(),
+            );
+          },
+          isRuntimeCurrent: () =>
+            discordGatewayRuntimeIsCurrent(scope.endpointId, runtimeContext),
+          heartbeat: options.heartbeat,
+        });
+        if (!stopOutcome.authorized) return denied;
+        const label = outcome.issueIdentifier ?? outcome.issueId;
+        const stopContent =
+          stopOutcome.stoppedRuns > 0 ||
+          stopOutcome.cancelledWakeups > 0 ||
+          stopOutcome.cancelledInboundActions > 0
+            ? `Stopped active work on ${label}.`
+            : `No active run to stop on ${label}.`;
+        return await db.transaction(
+          async (tx): Promise<DiscordNativeCommandResponse> => {
+            const endpoint = await runtimeCallbackEndpoint(
+              tx,
+              scope.endpointId,
+              runtimeContext,
+              ["active"],
+            );
+            if (
+              !endpoint ||
+              endpoint.companyId !== scope.companyId ||
+              endpoint.provider !== "discord" ||
+              endpoint.botExternalId !== scope.applicationId ||
+              endpoint.providerAccountId !== scope.guildId ||
+              endpoint.capabilities.slashCommands !== true
+            )
+              return denied;
+            const ownership = getDiscordGatewayOwnership(scope.endpointId);
+            if (
+              !ownership ||
+              !discordGatewayRuntimeIsCurrent(scope.endpointId, runtimeContext)
+            )
+              return denied;
+            const lease = await tx
+              .select()
+              .from(chatEndpointLeases)
+              .where(
+                and(
+                  eq(chatEndpointLeases.companyId, scope.companyId),
+                  eq(chatEndpointLeases.endpointId, scope.endpointId),
+                  eq(chatEndpointLeases.leaseKey, ownership.leaseKey),
+                  eq(chatEndpointLeases.token, ownership.token),
+                  gt(chatEndpointLeases.expiresAt, new Date()),
+                ),
+              )
+              .for("update")
+              .then((rows) => rows[0] ?? null);
+            if (
+              !lease ||
+              !discordGatewayRuntimeIsCurrent(scope.endpointId, runtimeContext)
+            )
+              return denied;
+            const prior = await tx
+              .select()
+              .from(chatActions)
+              .where(
+                and(
+                  eq(chatActions.companyId, scope.companyId),
+                  eq(chatActions.endpointId, scope.endpointId),
+                  eq(chatActions.providerActionId, outcome.providerActionId),
+                ),
+              )
+              .for("update")
+              .then((rows) => rows[0] ?? null);
+            if (prior) {
+              const receipt = parseDiscordNativeCommandReceipt(
+                prior,
+                invocation,
+                scope,
+              );
+              if (
+                !receipt ||
+                receipt.principalId !== principal.principal.id ||
+                receipt.runtimeFence.generation !== runtimeContext.generation ||
+                receipt.runtimeFence.credentialFingerprint !==
+                  runtimeContext.credentialFingerprint
+              )
+                return denied;
+              return { kind: "accepted", content: receipt.result.content };
+            }
+            const inserted = await tx
+              .insert(chatActions)
+              .values({
+                companyId: scope.companyId,
+                endpointId: scope.endpointId,
+                conversationId: outcome.target.conversationId,
+                principalId: principal.principal.id,
+                kind: "discord_native_command",
+                providerActionId: outcome.providerActionId,
+                payload: {
+                  version: 1,
+                  invocation,
+                  runtimeFence: {
+                    generation: runtimeContext.generation,
+                    credentialFingerprint: runtimeContext.credentialFingerprint,
+                  },
+                  target: outcome.target,
+                },
+                status: "processed",
+                result: {
+                  kind: "discord_native_command_recorded",
+                  content: stopContent,
+                  publicationId: null,
+                },
+              })
+              .onConflictDoNothing()
+              .returning({ id: chatActions.id });
+            if (!inserted.length) throw authorityChanged;
+            await logActivity(tx as unknown as Db, {
+              companyId: scope.companyId,
+              actorType: outcome.actorUserId ? "user" : "system",
+              actorId: outcome.actorUserId ?? `chat:${principal.principal.id}`,
+              action: "chat.discord_command_recorded",
+              entityType: "chat_endpoint",
+              entityId: scope.endpointId,
+              details: {
+                command: invocation.command,
+                interactionId: invocation.interactionId,
+                conversationId: outcome.target.conversationId,
+                sessionGeneration: outcome.target.sessionGeneration,
+                publicationId: null,
+              },
+            });
+            if (
+              !discordGatewayRuntimeIsCurrent(scope.endpointId, runtimeContext) ||
+              lease.expiresAt.getTime() <= Date.now()
+            )
+              throw authorityChanged;
+            return { kind: "accepted", content: stopContent };
+          },
+        );
+      }
       if (publish)
         scheduleMessageProcessing(async () => {
           await processPendingPublications();
         });
-      return response;
+      return outcome;
     } catch (error) {
       if (error === authorityChanged) return denied;
       throw error;

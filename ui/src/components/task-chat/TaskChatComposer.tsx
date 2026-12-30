@@ -19,12 +19,14 @@ import {
 import { useVisibleWelcomeEntry } from "@/lib/onboarding-chat";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { ProjectChatRecipientPicker } from "@/components/project-chat/ProjectChatRecipientPicker";
+import { useProjectChatLaneSlot } from "@/components/project-chat/project-chat-feed";
 import { projectChatQuote, useProjectChatRecipient, type ProjectChatComposerHandle } from "@/components/project-chat/project-chat-room";
 import { cn } from "@/lib/utils";
 import { taskChatComposerSurfaceClasses } from "./composer-surface";
 import { useComposerStop } from "@/hooks/useComposerStop";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
 import { useAgentPrewarm, useMentionedSkillKeys } from "@/hooks/useAgentPrewarm";
+import { composerSubmitKeyLabel } from "@/lib/composer-submit";
 import { isSelectionInsideList } from "@/lib/list-selection";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import {
@@ -818,6 +820,7 @@ export function TaskChatComposer({
         return "Remove the attached files before you change who the message goes to.";
       return null;
     },
+    acceptsText: () => !queuedEdit && !uncertainSubmission && !awaitingConfirmation,
     sending: () => submittingRef.current || heldMessagesRef.current.length > 0 || awaitingConfirmation,
     announceWait() {
       if (awaitingConfirmation) setActionError(RECIPIENT_WAITS_FOR_CONFIRMATION);
@@ -1181,8 +1184,9 @@ export function TaskChatComposer({
   const reducedMotion = usePrefersReducedMotion();
   const takeoverHeaderRef = useRef<HTMLDivElement | null>(null);
   const takeoverBodyRef = useRef<HTMLDivElement | null>(null);
+  const docked = useProjectChatLaneSlot()?.docked ?? true;
   const { scrubbedCompact, expandFromScrub } = useTakeoverScrollScrub({
-    active: takeoverVisible,
+    active: takeoverVisible && docked,
     mobile,
     reducedMotion,
     manualCollapsed: takeoverCollapsed,
@@ -1816,14 +1820,14 @@ export function TaskChatComposer({
 
   return (
     <div className={cn("flex min-w-0 flex-col", creation?.contextBar ? "gap-0" : "gap-2")}>
-      <ComposerFileDropTarget
+      {docked ? <ComposerFileDropTarget
         enabled={canAcceptFiles && !disabled && !submitting && !creation?.readOnly}
         newTask={Boolean(creation)}
         onFiles={(files) => {
           if (creation) creation.onSelectFiles(files);
           else for (const file of files) void attachPickedFile(file);
         }}
-      />
+      /> : null}
       {takeoverVisible && takeover ? (
         <section
           id={takeover.anchoredInteractionId ? `interaction-${takeover.anchoredInteractionId}` : undefined}
@@ -2489,7 +2493,7 @@ export function TaskChatComposer({
                       ? "Waiting for upload to finish"
                       : uploadFailed
                         ? "Remove the failed attachment to send"
-                        : `${creation?.submitLabel ?? "Send"} (${submitKey === "mod-enter" ? "⌘/Ctrl+Enter" : "Enter"})`
+                        : `${creation?.submitLabel ?? "Send"} (${composerSubmitKeyLabel(submitKey)})`
               }
               aria-label={
                 showStop

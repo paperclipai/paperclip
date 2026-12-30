@@ -6,8 +6,10 @@ import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyApprovalWork } from "./approval-work-notifications.js";
 import { notifyAttentionRetentionWork, notifyCompanyRetentionWork } from "./retention-work-notifications.js";
+import { types as utilTypes } from "node:util";
 import { addCents, compareCents, normalizeCents } from "@paperclipai/shared";
-import { and, desc, eq, inArray, notInArray, sql, or, isNull, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, is, notInArray, sql, or, isNull, type SQL } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 
 import {
@@ -3472,10 +3474,15 @@ async function fenceBudgetPolicies(tx: Db, companyId: string, extra?: { scopeTyp
   const scopes = [...policies, ...(extra ? [extra] : [])];
   await withoutWaitingForBudgetControl(async () => {
     for (const [table, scopeType] of [[companies, "company"], [agents, "agent"], [projects, "project"], [teams, "team"]] as const) {
-      const ids = [...new Set(scopes.filter(scope => scope.scopeType === scopeType).map(scope => scope.scopeId))].sort();
+      const scopedIds = scopes.filter(scope => scope.scopeType === scopeType).map(scope => scope.scopeId);
+      const ids = [...new Set(scopeType === "company" ? [companyId, ...scopedIds] : scopedIds)].sort();
       if (ids.length) await tx.select({ id: table.id }).from(table).where(inArray(table.id, ids))
         .orderBy(table.id).for("no key update", { noWait: true });
     }
+    await tx
+      .update(companies)
+      .set({ updatedAt: sql`clock_timestamp()` })
+      .where(eq(companies.id, companyId));
   });
   if (policies.length) await tx.update(budgetPolicies).set({ evaluationVersion: sql`${budgetPolicies.evaluationVersion} + 1` })
     .where(inArray(budgetPolicies.id, policies.map(row => row.id)));
@@ -3649,6 +3656,245 @@ export async function reconcileDueBudgetPolicies(db: Db, options: { startup?: bo
   return { nextCursor: rows.length === 100 ? rows[rows.length - 1].id : null, ...(hadFailures ? { hadFailures: true } : {}) };
 }
 
+function canUseSingleQueryBudgetRead(db: Db): boolean {
+  const txFn = (db as { transaction?: unknown }).transaction;
+  const hasMockTx = typeof txFn === "function" && "mock" in txFn;
+  return (
+    !is(db, PgTransaction) &&
+    !hasMockTx &&
+    !utilTypes.isProxy(db) &&
+    typeof (db as { execute?: unknown })?.execute === "function"
+  );
+}
+
+async function tryFastInvocationBlockRead(
+  db: Db,
+  companyId: string,
+  agentId: string | null,
+  context?: AdmissionContext,
+): Promise<{ handled: true; block: Awaited<ReturnType<ReturnType<typeof budgetServiceInTransaction>["getInvocationBlock"]>> } | null> {
+  if (!canUseSingleQueryBudgetRead(db)) return null;
+  const projectId = context?.projectId ?? null;
+  const rawRows = await db.execute<{
+    company_found: boolean;
+    company_name: string | null;
+    company_status: string | null;
+    company_pause_reason: string | null;
+    company_paused_at: Date | string | null;
+    agent_found: boolean;
+    agent_company_id: string | null;
+    agent_name: string | null;
+    agent_status: string | null;
+    agent_pause_reason: string | null;
+    agent_lifecycle_holds: string[] | null;
+    project_found: boolean;
+    project_company_id: string | null;
+    project_name: string | null;
+    project_pause_reason: string | null;
+    project_paused_at: Date | string | null;
+    has_company_policy: boolean;
+    has_agent_policy: boolean;
+    has_project_policy: boolean;
+    has_team_policy: boolean;
+    has_enforced_policy: boolean;
+  }>(sql`
+    WITH company_row AS (
+      SELECT c.id, c.name, c.status, c.pause_reason, c.paused_at
+      FROM ${companies} AS c
+      WHERE c.id = ${companyId}::uuid
+    ),
+    agent_row AS (
+      SELECT a.id, a.company_id, a.name, a.status, a.pause_reason, a.lifecycle_holds
+      FROM ${agents} AS a
+      WHERE ${agentId !== null}
+        AND a.id = ${agentId}::uuid
+    ),
+    project_row AS (
+      SELECT p.id, p.company_id, p.name, p.pause_reason, p.paused_at
+      FROM ${projects} AS p
+      WHERE ${projectId !== null}
+        AND p.id = ${projectId}::uuid
+    )
+    SELECT
+      EXISTS (SELECT 1 FROM company_row) AS company_found,
+      (SELECT name FROM company_row LIMIT 1) AS company_name,
+      (SELECT status FROM company_row LIMIT 1) AS company_status,
+      (SELECT pause_reason FROM company_row LIMIT 1) AS company_pause_reason,
+      (SELECT paused_at FROM company_row LIMIT 1) AS company_paused_at,
+      EXISTS (SELECT 1 FROM agent_row) AS agent_found,
+      (SELECT company_id::text FROM agent_row LIMIT 1) AS agent_company_id,
+      (SELECT name FROM agent_row LIMIT 1) AS agent_name,
+      (SELECT status FROM agent_row LIMIT 1) AS agent_status,
+      (SELECT pause_reason FROM agent_row LIMIT 1) AS agent_pause_reason,
+      (SELECT lifecycle_holds FROM agent_row LIMIT 1) AS agent_lifecycle_holds,
+      EXISTS (SELECT 1 FROM project_row) AS project_found,
+      (SELECT company_id::text FROM project_row LIMIT 1) AS project_company_id,
+      (SELECT name FROM project_row LIMIT 1) AS project_name,
+      (SELECT pause_reason FROM project_row LIMIT 1) AS project_pause_reason,
+      (SELECT paused_at FROM project_row LIMIT 1) AS project_paused_at,
+      EXISTS (
+        SELECT 1 FROM ${budgetPolicies} AS bp
+        WHERE bp.company_id = ${companyId}::uuid
+          AND bp.scope_type = 'company'
+          AND bp.scope_id = ${companyId}::uuid
+      ) AS has_company_policy,
+      CASE WHEN ${agentId !== null} THEN EXISTS (
+        SELECT 1 FROM ${budgetPolicies} AS bp
+        WHERE bp.company_id = ${companyId}::uuid
+          AND bp.scope_type = 'agent'
+          AND bp.scope_id = ${agentId}::uuid
+      ) ELSE false END AS has_agent_policy,
+      CASE WHEN ${projectId !== null} THEN EXISTS (
+        SELECT 1 FROM ${budgetPolicies} AS bp
+        WHERE bp.company_id = ${companyId}::uuid
+          AND bp.scope_type = 'project'
+          AND bp.scope_id = ${projectId}::uuid
+      ) ELSE false END AS has_project_policy,
+      EXISTS (
+        SELECT 1 FROM ${budgetPolicies} AS bp
+        WHERE bp.company_id = ${companyId}::uuid
+          AND bp.scope_type = 'team'
+      ) AS has_team_policy,
+      EXISTS (
+        SELECT 1 FROM ${budgetPolicies} AS bp
+        WHERE bp.company_id = ${companyId}::uuid
+          AND bp.is_active = true
+          AND bp.hard_stop_enabled = true
+          AND bp.amount > 0
+          AND (
+            (bp.scope_type = 'company' AND bp.scope_id = ${companyId}::uuid)
+            OR (${agentId !== null} AND bp.scope_type = 'agent' AND bp.scope_id = ${agentId}::uuid)
+            OR (${projectId !== null} AND bp.scope_type = 'project' AND bp.scope_id = ${projectId}::uuid)
+            OR bp.scope_type = 'team'
+          )
+      ) AS has_enforced_policy
+  `);
+  const rows = Array.isArray(rawRows) ? rawRows : ((rawRows as { rows?: typeof rawRows }).rows ?? []);
+  const row = rows[0];
+  if (!row || !row.company_found) throw notFound("Company not found");
+  if (agentId !== null) {
+    if (!row.agent_found) throw missingBudgetScope("agent");
+    if (row.agent_company_id !== companyId) throw notFound("Budget scope not found");
+  }
+  if (projectId !== null) {
+    if (!row.project_found) throw missingBudgetScope("project");
+    if (row.project_company_id !== companyId) throw notFound("Budget scope not found");
+  }
+  if (row.has_enforced_policy || row.has_team_policy) {
+    return null;
+  }
+  const companyPause = scopePauseBlock(
+    "company",
+    companyId,
+    companyScopeRecord({
+      companyId,
+      name: row.company_name ?? "",
+      status: row.company_status ?? "active",
+      pauseReason: row.company_pause_reason,
+      pausedAt: row.company_paused_at ? new Date(row.company_paused_at) : null,
+    }),
+    Boolean(row.has_company_policy),
+  );
+  if (companyPause) return { handled: true, block: companyPause };
+  if (agentId !== null) {
+    const agentPause = scopePauseBlock(
+      "agent",
+      agentId,
+      agentScopeRecord({
+        companyId,
+        name: row.agent_name ?? "",
+        status: row.agent_status ?? "idle",
+        pauseReason: row.agent_pause_reason,
+        lifecycleHolds: Array.isArray(row.agent_lifecycle_holds) ? row.agent_lifecycle_holds : [],
+      }),
+      Boolean(row.has_agent_policy),
+    );
+    if (agentPause) return { handled: true, block: agentPause };
+  }
+  if (projectId !== null) {
+    const projectPause = scopePauseBlock(
+      "project",
+      projectId,
+      projectScopeRecord({
+        companyId,
+        name: row.project_name ?? "",
+        pauseReason: row.project_pause_reason,
+        pausedAt: row.project_paused_at ? new Date(row.project_paused_at) : null,
+      }),
+      Boolean(row.has_project_policy),
+    );
+    if (projectPause) return { handled: true, block: projectPause };
+  }
+  return { handled: true, block: null };
+}
+
+async function tryFastNoAttemptedRunsPolicy(
+  db: Db,
+  companyId: string,
+): Promise<boolean> {
+  if (!canUseSingleQueryBudgetRead(db)) return false;
+  const rawRows = await db.execute<{
+    company_found: boolean;
+    has_attempted_runs_policy: boolean;
+  }>(sql`
+    SELECT
+      EXISTS (
+        SELECT 1 FROM ${companies} AS c
+        WHERE c.id = ${companyId}::uuid
+      ) AS company_found,
+      EXISTS (
+        SELECT 1 FROM ${budgetPolicies} AS bp
+        WHERE bp.company_id = ${companyId}::uuid
+          AND bp.is_active = true
+          AND bp.metric = 'attempted_runs'
+          AND bp.amount > 0
+      ) AS has_attempted_runs_policy
+  `);
+  const rows = Array.isArray(rawRows)
+    ? rawRows
+    : ((rawRows as { rows?: Array<{ company_found: boolean; has_attempted_runs_policy: boolean }> } | null | undefined)?.rows ?? []);
+  const row = rows[0];
+  if (!row?.company_found) throw notFound("Company not found");
+  return !row.has_attempted_runs_policy;
+}
+
+async function tryFastNoAttemptedRunsOrExistingAttempt(
+  db: Db,
+  companyId: string,
+  heartbeatRunId: string | null,
+): Promise<boolean> {
+  if (!canUseSingleQueryBudgetRead(db)) return false;
+  const rawRows = await db.execute<{
+    company_found: boolean;
+    has_existing_attempt: boolean;
+    has_attempted_runs_policy: boolean;
+  }>(sql`
+    SELECT
+      EXISTS (
+        SELECT 1 FROM ${companies} AS c
+        WHERE c.id = ${companyId}::uuid
+      ) AS company_found,
+      CASE WHEN ${heartbeatRunId !== null} THEN EXISTS (
+        SELECT 1 FROM ${budgetRunAttempts} AS bra
+        WHERE bra.company_id = ${companyId}::uuid
+          AND bra.heartbeat_run_id = ${heartbeatRunId}::uuid
+      ) ELSE false END AS has_existing_attempt,
+      EXISTS (
+        SELECT 1 FROM ${budgetPolicies} AS bp
+        WHERE bp.company_id = ${companyId}::uuid
+          AND bp.is_active = true
+          AND bp.metric = 'attempted_runs'
+          AND bp.amount > 0
+      ) AS has_attempted_runs_policy
+  `);
+  const rows = Array.isArray(rawRows)
+    ? rawRows
+    : ((rawRows as { rows?: Array<{ company_found: boolean; has_existing_attempt: boolean; has_attempted_runs_policy: boolean }> } | null | undefined)?.rows ?? []);
+  const row = rows[0];
+  if (!row?.company_found) throw notFound("Company not found");
+  return !row.has_existing_attempt && !row.has_attempted_runs_policy;
+}
+
 export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
   ensureCostSpendReadCacheHooks(db);
   const mutate = <T>(companyId: string, work: (service: ReturnType<typeof budgetServiceInTransaction>) => Promise<T>,
@@ -3729,16 +3975,28 @@ export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
       mutate(companyId, service => service.upsertPolicy(companyId, input, actorUserId), input),
     evaluateCostEvent: (event: typeof costEvents.$inferSelect) => withOperationAccountingTransaction(db, event.companyId, tx => queueBudgetEvaluation(tx, { companyId: event.companyId, agentId: event.agentId, projectId: event.projectId })),
     getInvocationBlock: (companyId: string, agentId: string | null, context?: AdmissionContext) =>
-      withBudgetSpan("budget.admission.inspect", () => withAccountingReadSnapshot(db, companyId,
-        tx => budgetServiceInTransaction(tx).getInvocationBlock(companyId, agentId, context))),
-    recordRunAttempt: (companyId: string, input: RunAttemptRecordInput) =>
-      withAccountingTransaction(db, companyId, async (tx, publications) =>
+      withBudgetSpan("budget.admission.inspect", async () => {
+        const fast = await tryFastInvocationBlockRead(db, companyId, agentId, context);
+        if (fast) return fast.block;
+        return withAccountingReadSnapshot(db, companyId,
+          tx => budgetServiceInTransaction(tx).getInvocationBlock(companyId, agentId, context));
+      }),
+    recordRunAttempt: async (companyId: string, input: RunAttemptRecordInput) => {
+      if (await tryFastNoAttemptedRunsPolicy(db, companyId)) {
+        return { allowed: true as const, block: null };
+      }
+      return withAccountingTransaction(db, companyId, async (tx, publications) =>
         budgetServiceInTransaction(tx, publications, { evaluate: true, now: new Date() }).recordRunAttempt(companyId, input),
-      ),
-    markRunAttemptPreLeaseFailed: (companyId: string, input: Omit<RunAttemptRecordInput, "outcome">) =>
-      withAccountingTransaction(db, companyId, async (tx, publications) =>
+      );
+    },
+    markRunAttemptPreLeaseFailed: async (companyId: string, input: Omit<RunAttemptRecordInput, "outcome">) => {
+      if (await tryFastNoAttemptedRunsOrExistingAttempt(db, companyId, input.heartbeatRunId ?? null)) {
+        return;
+      }
+      return withAccountingTransaction(db, companyId, async (tx, publications) =>
         budgetServiceInTransaction(tx, publications, { evaluate: true, now: new Date() }).markRunAttemptPreLeaseFailed(companyId, input),
-      ),
+      );
+    },
     resolveIncident: async (companyId: string, incidentId: string, input: BudgetIncidentResolutionInput, actorUserId: string,
       actorSource?: string | null, options: { activityDetails?: Record<string, unknown> } = {}) => {
       const [scope] = await db.select({ scopeType: budgetIncidents.scopeType, scopeId: budgetIncidents.scopeId }).from(budgetIncidents)

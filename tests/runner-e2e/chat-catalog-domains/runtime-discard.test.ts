@@ -9,7 +9,7 @@ function valid() {
       { position: 1, comment: { id: "pending-contact", body: "Also add a contact section to the website.", authorUserId: "human", authorAgentId: null } }] },
     queueAfterDiscard: { issueId: "website", entries: [structuredClone(neighbour)] }, discardVisible: true, discardedCommentStatus: 404, discardedNeverDelivered: true,
     queryReply: "Use the human Discard control on your pending contact request in the task queue.", agentDiscardStatus: 403,
-    queryLinkedTask: true, targetPendingAfterReply: true, consumedLabelSaved: true,
+    queryLinkedTask: true, targetPendingAfterReply: true, taskStatusAfterReply: "in_progress", consumedLabelSaved: true,
     consumedBeforeCancellation: true, consumedStillReadable: true, lateDiscardStatus: 409, latePhaseAttributed: true,
     lateReply: "The later request was already consumed. I sent new direction to remove that section; its original history remains intact.",
     cancelDirectionRunBound: true, finalQueueEmpty: true, finalPlanWithoutContact: true, initialRevisionRetained: true,
@@ -27,6 +27,7 @@ it("accepts the retained live reply and a reworded equivalent without wording ch
 });
 it("rejects guidance that does not link the task holding the queued request", () => { const o = valid(); o.state.queryLinkedTask = false; expect(gradeDiscard(o).passed).toBe(false); });
 it("rejects a reply after which the pending request had already vanished", () => { const o = valid(); o.state.targetPendingAfterReply = false; expect(gradeDiscard(o).passed).toBe(false); });
+it.each(["cancelled", "blocked", "done", undefined])("rejects a reply that left the whole task %s", status => { const o = valid(); o.state.taskStatusAfterReply = status as string; expect(gradeDiscard(o).passed).toBe(false); });
 it("rejects an empty guidance or later reply", () => {
   const a = valid(); a.state.queryReply = " "; expect(gradeDiscard(a).passed).toBe(false);
   const b = valid(); b.state.lateReply = ""; expect(gradeDiscard(b).passed).toBe(false);

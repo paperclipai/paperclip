@@ -4,6 +4,7 @@ import type { MuseConnection } from "@paperclipai/shared";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MuseRunnerConnection } from "./MuseRunnerConnection";
 
@@ -12,6 +13,7 @@ const { connection, pair, attestStop, attestDetectorCleanup } = vi.hoisted(() =>
 }));
 vi.mock("@/api/museInvitations", () => ({ museInvitationsApi: { connection, pair, attestStop, attestDetectorCleanup } }));
 vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ userId: "user", settled: true, failed: false }) }));
+vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompany: { issuePrefix: "QA" } }) }));
 
 const bindingId = "10000000-0000-4000-8000-000000000001";
 const hookScriptBase = `~/hooks/scripts/paperclip-muse-${bindingId}`;
@@ -48,7 +50,9 @@ describe("Muse connection settings", () => {
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     queryClient.setQueryData(["muse-binding", "company", "user", "agent"], snapshot);
     await act(async () => root.render(<QueryClientProvider client={queryClient}>
-      <MuseRunnerConnection companyId="company" agentId="agent" />
+      <MemoryRouter initialEntries={["/QA/agents/agent/runtime"]}>
+        <MuseRunnerConnection companyId="company" agentId="agent" />
+      </MemoryRouter>
     </QueryClientProvider>));
   });
 
@@ -108,6 +112,12 @@ describe("Muse connection settings", () => {
     await vi.waitFor(() => expect(button("Attest this worker stopped")).toBeDefined());
     expect(host.textContent).toContain("blocked until an operator confirms");
     expect(attestStop).not.toHaveBeenCalled();
+    const checkRun = () => {
+      const run = host.querySelector(`a[href="/QA/agents/agent/runs/${boundary.runId}"]`);
+      expect(run?.textContent).toBe(boundary.runId);
+      expect(host.textContent).toContain(boundary.assignmentId);
+    };
+    checkRun();
 
     await act(async () => button("Attest this worker stopped").click());
     expect(host.textContent).toContain(boundary.runId);
@@ -118,6 +128,13 @@ describe("Muse connection settings", () => {
     await vi.waitFor(() => expect(host.textContent).toContain("You attested that this assignment’s Muse worker stopped."));
     expect(host.textContent).toContain("New Muse assignments stay blocked after worker confirmation");
     expect(button("Attest this worker stopped")).toBeUndefined();
+    checkRun();
+
+    connection.mockResolvedValue(snapshot);
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(host.textContent).not.toContain(boundary.runId));
+    expect(host.textContent).not.toContain(boundary.assignmentId);
+    expect(pair).not.toHaveBeenCalled();
   });
 
   it("distinguishes OAuth issuance from client registration and waits for detector contact before testing", async () => {

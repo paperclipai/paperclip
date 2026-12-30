@@ -615,10 +615,9 @@ interface IssueChatThreadProps {
   linkedRuns?: IssueChatLinkedRun[];
   timelineEvents?: IssueTimelineEvent[];
   /**
-   * Work-mode switch history from the activity feed. Only the chat-style
-   * TaskChatThread consumes this to tag each agent reply with the mode its
-   * request ran under; this thread — the classic task view behind
-   * enableClassicTaskInterface — ignores it.
+   * Work-mode switch history from the activity feed. Only TaskChatThread
+   * consumes this to tag each agent reply with the mode its request ran under;
+   * IssueChatThread ignores it.
    */
   workModeChanges?: IssueWorkModeChange[];
   liveRuns?: LiveRunForIssue[];
@@ -971,6 +970,7 @@ function IssueChatFallbackThread({
                     lines.map((line, index) => (
                       <MarkdownBody
                         key={`${message.id}:fallback:${index}`}
+                        inlineImageLayout="thread"
                         externalReferences={externalReferences}
                       >
                         {line}
@@ -1123,6 +1123,7 @@ const IssueChatTextPart = memo(function IssueChatTextPart({
       )}
       style={recessed ? { opacity: 0.55 } : undefined}
       softBreaks
+      inlineImageLayout="thread"
       onImageClick={onImageClick}
       externalReferences={externalReferences}
     >
@@ -1163,6 +1164,7 @@ export function SuccessfulRunHandoffCommentCallout({
         <MarkdownBody
           className="min-w-0 text-sm leading-6"
           softBreaks
+          inlineImageLayout="thread"
           onImageClick={onImageClick}
         >
           {text}
@@ -3598,6 +3600,7 @@ function SystemNoticeCommentContent({
       <MarkdownBody
         className="text-sm leading-6"
         softBreaks
+        inlineImageLayout="thread"
         onImageClick={onImageClick}
       >
         {bodyText}

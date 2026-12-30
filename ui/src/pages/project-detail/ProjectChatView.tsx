@@ -1,16 +1,18 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject, type SyntheticEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CircleCheck, MoreVertical, Settings, Settings2 } from "lucide-react";
-import type { Agent, Issue, MinichatPageContextPayload, Project, ProjectChatLane } from "@paperclipai/shared";
+import type { Agent, MinichatPageContextPayload, Project, ProjectChatLane } from "@paperclipai/shared";
 import { accountSessionQueryOptions, useAccountIdentity } from "@/api/companies-query";
 import { projectsApi } from "@/api/projects";
 import { CoordinatorProjectTasksPanel } from "@/components/coordinator/CoordinatorProjectTasksPanel";
 import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
-import { ProjectChatPeopleRoom } from "@/components/project-chat/ProjectChatPeopleRoom";
+import { createProjectChatFeed, useProjectChatFeedValue, type ProjectChatFeedLanes } from "@/components/project-chat/project-chat-feed";
+import { ProjectChatActivity } from "@/components/project-chat/ProjectChatEntry";
+import { ProjectChatFeed } from "@/components/project-chat/ProjectChatFeed";
+import { ProjectChatLaneSurface } from "@/components/project-chat/ProjectChatLaneSurface";
+import { ProjectChatPeopleComposer } from "@/components/project-chat/ProjectChatPeopleComposer";
 import {
   PROJECT_CHAT_PEOPLE,
   ProjectChatIdentityContext,
-  ProjectChatLaneAgentContext,
   ProjectChatRecipientContext,
   ProjectChatTimelineContext,
   projectChatDraftKey,
@@ -20,26 +22,18 @@ import {
   type ProjectChatRecipientValue,
   type ProjectChatTimeline,
 } from "@/components/project-chat/project-chat-room";
-import { ProjectTile } from "@/components/ProjectTile";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { TaskChatComposerDock } from "@/components/task-chat/TaskChatComposerDock";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { usePanel } from "@/context/PanelContext";
 import { useSidebar } from "@/context/SidebarContext";
-import { useAgentPrewarm } from "@/hooks/useAgentPrewarm";
+import { TaskPanelPeekContext, type TaskPanelPeek, type TaskPanelPeekTarget } from "@/context/TaskPanelPeekContext";
+import { bindTaskViewport } from "@/hooks/task-viewport";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { resourceMembershipState, useResourceMemberships } from "@/hooks/useResourceMemberships";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { loadDraft, saveDraft } from "@/lib/composer-draft";
-import { startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
-import { isColdIssueChat } from "@/lib/issueDetailCache";
-import { setActiveProjectChatLane, setVisibleProjectChatLanes } from "@/lib/project-chat-active-lane";
+import { setVisibleProjectChatLanes } from "@/lib/project-chat-active-lane";
 import {
   isSelectableChatAgent,
   readProjectChatPreference,
@@ -48,14 +42,15 @@ import {
   saveProjectChatPreference,
 } from "@/lib/project-chat-preferences";
 import { queryKeys } from "@/lib/queryKeys";
-import { Link, useSearchParams } from "@/lib/router";
-import { agentRouteRef } from "@/lib/utils";
-import { agentDetailHref } from "@/pages/agent-detail-navigation";
-import { TaskDetailSurface } from "@/pages/IssueDetail";
+import { Link, useLocation, useSearchParams } from "@/lib/router";
 import { projectDetailHref } from "./project-settings-navigation";
+import { useProjectPageHeader } from "./ProjectPageHeader";
 
 const EMPTY_AGENTS: Agent[] = [];
 const EMPTY_LANES: ProjectChatLane[] = [];
+const OPEN_LANES = 6;
+const NEXT_LANE_DELAY_MS = 1_500;
+const FOCUS_ATTEMPTS = 180;
 const PROJECT_CHAT_STALE_TIME_MS = 30_000;
 const AGENT_NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" });
 
@@ -87,67 +82,7 @@ export interface ProjectChatViewProps {
   canonicalProjectRef: string;
 }
 
-function ProjectChatActionsMenu({
-  canonicalProjectRef,
-  projectName,
-  activeAgent,
-}: {
-  canonicalProjectRef: string;
-  projectName: string;
-  activeAgent?: Agent;
-}) {
-  const [open, setOpen] = useState(false);
-  const settingsHref = projectDetailHref(canonicalProjectRef, "general");
-  const agentRoute = activeAgent
-    ? encodeURIComponent(activeAgent.status === "terminated" ? activeAgent.id : agentRouteRef(activeAgent))
-    : null;
-  const configureHref = agentRoute ? agentDetailHref(agentRoute, "runtime") : null;
-  const tasksHref = activeAgent
-    ? `/issues?participantAgentId=${encodeURIComponent(activeAgent.id)}&view=all`
-    : null;
-
-  return (
-    <DropdownMenu open={open} onOpenChange={setOpen}>
-      <DropdownMenuTrigger asChild>
-        <button
-          type="button"
-          data-testid="project-chat-actions-menu"
-          aria-label={`More actions for ${projectName}`}
-          title={`More actions for ${projectName}`}
-          className="flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:text-foreground"
-        >
-          <MoreVertical aria-hidden="true" className="size-4" />
-        </button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="max-w-72">
-        <DropdownMenuItem asChild>
-          <Link to={settingsHref} data-testid="project-settings-link">
-            <Settings aria-hidden="true" className="size-4" />
-            <span className="truncate">Project settings</span>
-          </Link>
-        </DropdownMenuItem>
-        {activeAgent && configureHref ? (
-          <DropdownMenuItem asChild>
-            <Link to={configureHref}>
-              <Settings2 aria-hidden="true" className="size-4" />
-              <span className="truncate">Configure {activeAgent.name}</span>
-            </Link>
-          </DropdownMenuItem>
-        ) : null}
-        {activeAgent && tasksHref ? (
-          <DropdownMenuItem asChild>
-            <Link to={tasksHref}>
-              <CircleCheck aria-hidden="true" className="size-4" />
-              <span className="truncate">View {activeAgent.name}&apos;s Tasks</span>
-            </Link>
-          </DropdownMenuItem>
-        ) : null}
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
-}
-
-function useProjectChatRoomTimeline(companyId: string, projectId: string, laneId: string | null, enabled: boolean) {
+function useProjectChatRoomTimeline(companyId: string, projectId: string, enabled: boolean) {
   const query = useInfiniteQuery({
     queryKey: queryKeys.projectChat.timeline(companyId, projectId),
     queryFn: ({ pageParam, signal }) => projectsApi.listChatTimeline(projectId, pageParam, { signal }),
@@ -163,15 +98,13 @@ function useProjectChatRoomTimeline(companyId: string, projectId: string, laneId
     const all = [...(data?.pages ?? [])].reverse().flatMap((page) => page.entries)
       .filter((entry) => !seen.has(entry.id) && seen.add(entry.id));
     return {
-      entries: all.filter((entry) => entry.laneId === null || entry.laneId !== laneId),
+      entries: all,
       oldest: all.length > 0 ? Date.parse(all[0]!.createdAt) : null,
     };
-  }, [data?.pages, laneId]);
-  const otherLanes = useMemo(() => lanes.filter((lane) => lane.issueId !== laneId), [lanes, laneId]);
+  }, [data?.pages]);
   const windowStart = hasNextPage && content.oldest !== null ? content.oldest : -Infinity;
-  const timeline = useMemo<ProjectChatTimeline>(() => ({
+  const timeline = useMemo<Omit<ProjectChatTimeline, "otherLanes" | "shownLanes">>(() => ({
     entries: content.entries,
-    otherLanes,
     windowStart,
     hasOlder: hasNextPage,
     loadingOlder: isFetchingNextPage,
@@ -179,7 +112,7 @@ function useProjectChatRoomTimeline(companyId: string, projectId: string, laneId
     loadOlder: fetchNextPage,
     failed: !data && error !== null,
     retry: refetch,
-  }), [content.entries, otherLanes, windowStart, hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage, data, error, refetch]);
+  }), [content.entries, windowStart, hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage, data, error, refetch]);
   return { timeline, lanes, pending: query.isPending && query.fetchStatus !== "paused" };
 }
 
@@ -198,10 +131,6 @@ export function ProjectChatView({
     openPanel,
     closePanel,
   } = usePanel();
-  const {
-    setBreadcrumbs,
-    setBreadcrumbToolbarAction,
-  } = useBreadcrumbs();
   const { enabled: coordinatorWorkspaceEnabled } = useCoordinatorWorkspaceEnabled();
   const primary = usePrimaryAgentPresentation(companyId);
 
@@ -295,24 +224,22 @@ export function ProjectChatView({
     [activeRoster, resolvedAgentId],
   );
 
-  const laneKey = queryKeys.projectChat.lane(companyId, project.id, userId, activeAgent?.id);
-  const chat = useQuery({
-    queryKey: laneKey,
-    staleTime: PROJECT_CHAT_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-    queryFn: ({ signal }) => projectsApi.getChat(project.id, activeAgent!.id, { signal }),
-    enabled: Boolean(activeAgent && session.isFetched && sessionCurrent),
-  });
-  const effectiveChat = chat.data ?? null;
-  const laneId = effectiveChat?.id ?? null;
-  useLayoutEffect(() => laneId ? setActiveProjectChatLane(laneId) : undefined, [laneId]);
-  const { timeline, lanes, pending: timelinePending } = useProjectChatRoomTimeline(
-    companyId, project.id, laneId, session.isFetched && sessionCurrent,
-  );
+  const sessionReady = session.isFetched && sessionCurrent;
+  const { timeline: roomTimeline, lanes, pending: timelinePending } = useProjectChatRoomTimeline(companyId, project.id, sessionReady);
+  const [feed] = useState(createProjectChatFeed);
+  const [shell, setShell] = useState<HTMLElement | null>(null);
+  const [laneIssueIds, setLaneIssueIds] = useState<Readonly<Record<string, string>>>({});
+  const handleLaneIssue = useCallback((agentId: string, issueId: string | null) => {
+    setLaneIssueIds((current) => {
+      if ((current[agentId] ?? null) === issueId) return current;
+      const { [agentId]: _previous, ...rest } = current;
+      return issueId ? { ...rest, [agentId]: issueId } : rest;
+    });
+  }, []);
 
   useLayoutEffect(
-    () => setVisibleProjectChatLanes([...lanes.map((lane) => lane.issueId), ...(laneId ? [laneId] : [])]),
-    [lanes, laneId],
+    () => setVisibleProjectChatLanes([...lanes.map((lane) => lane.issueId), ...Object.values(laneIssueIds)]),
+    [lanes, laneIssueIds],
   );
   const myLaneAgentIds = useMemo(
     () => lanes.flatMap((lane) => (lane.mine ? [lane.agentId] : [])).join("\0"),
@@ -331,7 +258,9 @@ export function ProjectChatView({
   const recipientValue: ProjectChatRecipientValue = peopleOnly || !activeAgent
     ? PROJECT_CHAT_PEOPLE
     : `agent:${activeAgent.id}`;
-  const composerRef = useRef<RefObject<ProjectChatComposerHandle> | null>(null);
+  const recipientValueRef = useRef(recipientValue);
+  recipientValueRef.current = recipientValue;
+  const composers = useRef(new Map<ProjectChatRecipientValue, RefObject<ProjectChatComposerHandle>>());
   const waitingChoice = useRef<{ value: ProjectChatRecipientValue; quote: string } | null>(null);
   const focusNextComposer = useRef(false);
   const draftKeyFor = useCallback(
@@ -344,24 +273,25 @@ export function ProjectChatView({
 
   const selectRecipient = useCallback((wanted: ProjectChatRecipientValue, quote = "") => {
     const value = activeRoster.some((agent) => `agent:${agent.id}` === wanted) ? wanted : PROJECT_CHAT_PEOPLE;
-    const composer = composerRef.current?.current;
+    const composer = composers.current.get(recipientValue)?.current;
     if (value === recipientValue) {
       waitingChoice.current = null;
       if (quote) composer?.addText(quote);
       else composer?.focus();
-      return;
+      return true;
     }
     const refusal = composer?.blockedReason();
     if (refusal) {
       composer?.refuse(refusal);
-      return;
+      return false;
     }
     if (composer?.sending()) {
       waitingChoice.current = { value, quote };
       composer.announceWait();
-      return;
+      return true;
     }
     waitingChoice.current = null;
+    const next = composers.current.get(value)?.current;
     const text = composer?.takeText() ?? "";
     saveDraft(draftKeyFor(recipientValue), "");
     const nextKey = draftKeyFor(value);
@@ -369,12 +299,13 @@ export function ProjectChatView({
     if (moved.trim()) {
       const waiting = loadDraft(nextKey);
       const merged = waiting.trim() ? `${waiting.trimEnd()}\n\n${moved}` : moved;
-      saveDraft(nextKey, merged);
-      if (loadDraft(nextKey) !== merged) {
+      if (!next) saveDraft(nextKey, merged);
+      if (next ? !next.acceptsText() : loadDraft(nextKey) !== merged) {
         composer?.addText(text);
         composer?.refuse("An earlier message there isn't confirmed yet. Clear this text, then switch to check it.");
-        return;
+        return false;
       }
+      next?.addText(moved);
     }
     focusNextComposer.current = true;
     const agentId = value === PROJECT_CHAT_PEOPLE ? resolvedAgentId : value.slice("agent:".length);
@@ -382,45 +313,63 @@ export function ProjectChatView({
     saveProjectChatPreference(companyId, userId, project.id, { agentId, peopleOnly: value === PROJECT_CHAT_PEOPLE });
     if (linkedAgentId && agentId && linkedAgentId !== agentId) {
       setSearchParams((current) => {
-        const next = new URLSearchParams(current);
-        next.set("chat", agentId);
-        return next;
+        const params = new URLSearchParams(current);
+        params.set("chat", agentId);
+        return params;
       }, { replace: true });
     }
     void client.invalidateQueries({ queryKey: queryKeys.projectChat.timeline(companyId, project.id) }, { cancelRefetch: false });
+    return true;
   }, [activeRoster, recipientValue, draftKeyFor, resolvedAgentId, prefScopeKey, companyId, userId, project.id, linkedAgentId, setSearchParams, client]);
+  const selectRecipientRef = useRef(selectRecipient);
+  selectRecipientRef.current = selectRecipient;
+  const select = useCallback<ProjectChatRecipient["select"]>((value, quote) => selectRecipientRef.current(value, quote), []);
 
-  const registerComposer = useCallback((handle: RefObject<ProjectChatComposerHandle>) => {
-    composerRef.current = handle;
-    let frame: number | null = null;
-    let attempts = focusNextComposer.current ? 60 : 0;
-    const focus = () => {
-      attempts -= 1;
-      frame = !handle.current.focus() && attempts > 0 ? requestAnimationFrame(focus) : null;
-    };
-    if (attempts > 0) {
-      focusNextComposer.current = false;
-      frame = requestAnimationFrame(focus);
-    }
+  const registerComposer = useCallback((value: ProjectChatRecipientValue, handle: RefObject<ProjectChatComposerHandle>) => {
+    composers.current.set(value, handle);
     return () => {
-      if (frame !== null) cancelAnimationFrame(frame);
-      if (composerRef.current === handle) composerRef.current = null;
+      if (composers.current.get(value) === handle) composers.current.delete(value);
     };
   }, []);
-  const flushRecipient = useCallback((sent: boolean) => {
+  const focusComposer = useCallback(() => {
+    let attempts = FOCUS_ATTEMPTS;
+    let frame = 0;
+    const focus = () => {
+      attempts -= 1;
+      if (!composers.current.get(recipientValueRef.current)?.current.focus() && attempts > 0) frame = requestAnimationFrame(focus);
+    };
+    frame = requestAnimationFrame(focus);
+    return () => cancelAnimationFrame(frame);
+  }, []);
+  useEffect(() => {
+    if (!focusNextComposer.current) return;
+    focusNextComposer.current = false;
+    return focusComposer();
+  }, [recipientValue, focusComposer]);
+  const flushRecipient = useCallback((value: ProjectChatRecipientValue, sent: boolean) => {
+    if (value !== recipientValueRef.current) return;
     const waiting = waitingChoice.current;
     if (!sent) waitingChoice.current = null;
-    else if (waiting) selectRecipient(waiting.value, waiting.quote);
-  }, [selectRecipient]);
+    else if (waiting) selectRecipientRef.current(waiting.value, waiting.quote);
+  }, []);
   const recipient = useMemo<ProjectChatRecipient>(() => ({
     value: recipientValue,
     label: recipientValue === PROJECT_CHAT_PEOPLE ? "only people" : activeAgent?.name ?? "",
     agents: orderedAgents,
     draftKey: draftKeyFor(recipientValue),
-    select: selectRecipient,
-    registerComposer,
-    flush: flushRecipient,
-  }), [recipientValue, activeAgent?.name, orderedAgents, draftKeyFor, selectRecipient, registerComposer, flushRecipient]);
+    select,
+    registerComposer: (handle) => registerComposer(recipientValue, handle),
+    flush: (sent) => flushRecipient(recipientValue, sent),
+  }), [recipientValue, activeAgent?.name, orderedAgents, draftKeyFor, select, registerComposer, flushRecipient]);
+  const peopleRecipient = useMemo<ProjectChatRecipient>(() => ({
+    value: PROJECT_CHAT_PEOPLE,
+    label: "only people",
+    agents: orderedAgents,
+    draftKey: draftKeyFor(PROJECT_CHAT_PEOPLE),
+    select,
+    registerComposer: (handle) => registerComposer(PROJECT_CHAT_PEOPLE, handle),
+    flush: (sent) => flushRecipient(PROJECT_CHAT_PEOPLE, sent),
+  }), [orderedAgents, draftKeyFor, select, registerComposer, flushRecipient]);
   const identity = useMemo<ProjectChatIdentity>(
     () => ({ companyId, projectId: project.id, currentUserId: userId, agentById }),
     [companyId, project.id, userId, agentById],
@@ -428,113 +377,12 @@ export function ProjectChatView({
 
   const agentsView = useQueryView(agents);
   const sessionView = useQueryView(session);
-  useLayoutEffect(() => {
-    setBreadcrumbs([
-      {
-        label: project.name,
-        leading: <ProjectTile color={project.color ?? null} icon={project.icon ?? null} size="sm" />,
-        leadingKey: `${project.id}:${project.color ?? ""}:${project.icon ?? ""}`,
-        documentTitle: project.name,
-        ...(isMobile ? {
-          trailing: (
-            <ProjectChatActionsMenu
-              canonicalProjectRef={canonicalProjectRef}
-              projectName={project.name}
-              activeAgent={activeAgent}
-            />
-          ),
-          trailingKey: `${canonicalProjectRef}:${activeAgent?.id ?? ""}`,
-        } : {}),
-      },
-    ]);
-  }, [setBreadcrumbs, project.id, project.name, project.color, project.icon, isMobile, canonicalProjectRef, activeAgent]);
-
-  const desktopToolbarActions = useMemo(
-    () =>
-      isMobile ? null : (
-        <ProjectChatActionsMenu
-          canonicalProjectRef={canonicalProjectRef}
-          projectName={project.name}
-          activeAgent={activeAgent}
-        />
-      ),
-    [isMobile, canonicalProjectRef, project.name, activeAgent],
-  );
-
-  useEffect(() => {
-    setBreadcrumbToolbarAction(desktopToolbarActions);
-    return () => setBreadcrumbToolbarAction(null);
-  }, [desktopToolbarActions, setBreadcrumbToolbarAction]);
-
-  const chatView = useQueryView(chat);
-
-  const bootstrappedChatKeyRef = useRef<string | null>(null);
-  const bootstrapKey =
-    effectiveChat?.id && effectiveChat.companyId === companyId
-      ? `${companyId}:${effectiveChat.id}`
-      : null;
-  if (bootstrapKey !== bootstrappedChatKeyRef.current) {
-    bootstrappedChatKeyRef.current = bootstrapKey;
-    if (bootstrapKey && effectiveChat?.id && isColdIssueChat(client, [effectiveChat.id, effectiveChat.identifier])) {
-      startIssueChatBootstrap(client, companyId, effectiveChat.id, [
-        effectiveChat.id,
-        effectiveChat.identifier,
-      ]);
-    }
-  }
-
-  const chatTargetKey = activeAgent?.id && !peopleOnly
-    ? `${companyId}:${userId ?? ""}:${project.id}:${activeAgent.id}`
-    : null;
-  const [engagedChatKey, setEngagedChatKey] = useState<string | null>(null);
-  useEffect(() => {
-    setEngagedChatKey((current) => (current === chatTargetKey ? current : null));
-  }, [chatTargetKey]);
-  const composerEngaged = chatTargetKey !== null && engagedChatKey === chatTargetKey;
-  const handleComposerEngage = useCallback(
-    (event: SyntheticEvent) => {
-      if (!chatTargetKey || engagedChatKey === chatTargetKey) return;
-      const target = event.target;
-      if (!(target instanceof HTMLElement)) return;
-      if (
-        target.matches("textarea, [contenteditable='true'], [role='textbox']") ||
-        Boolean(target.closest("[contenteditable='true'], [role='textbox']"))
-      ) {
-        setEngagedChatKey(chatTargetKey);
-      }
-    },
-    [chatTargetKey, engagedChatKey],
-  );
-
-  useAgentPrewarm({
-    agentId: activeAgent?.id,
-    companyId,
-    projectId: project.id,
-    issueId: effectiveChat?.id ?? null,
-    source: "composer",
-    mode: composerEngaged ? "full" : "memory_only",
-    enabled: Boolean(activeAgent?.id) && !peopleOnly,
+  useProjectPageHeader({
+    project,
+    canonicalProjectRef,
+    currentView: "chat",
+    projectChatAvailable: true,
   });
-
-  const creating = useRef<Promise<Issue> | null>(null);
-  useEffect(() => {
-    creating.current = null;
-  }, [companyId, userId, project.id, activeAgent?.id]);
-
-  const ensureIssue = useCallback(async () => {
-    if (!activeAgent) throw new Error("Agent not found");
-    if (effectiveChat) return effectiveChat;
-    const promise = (creating.current ??= projectsApi.ensureChat(project.id, activeAgent.id));
-    try {
-      const issue = await promise;
-      client.setQueryData(queryKeys.issues.detail(issue.id), issue);
-      client.setQueryData(queryKeys.projectChat.lane(companyId, project.id, userId, activeAgent.id), issue);
-      return issue;
-    } catch (error) {
-      creating.current = null;
-      throw error;
-    }
-  }, [activeAgent, effectiveChat, companyId, client, userId, project.id]);
 
   const noActiveAgents = !waitingForDefaultAgent && !agents.isPending && !activeAgent && agentsView.kind !== "error";
   useLayoutEffect(() => {
@@ -553,34 +401,116 @@ export function ProjectChatView({
     [project.id, project.name, project.urlKey, canonicalProjectRef],
   );
 
-  const conversationProp = useMemo(
-    () =>
-      activeAgent
-        ? {
-            agent: activeAgent,
-            issue: effectiveChat,
-            userId,
-            ensureIssue,
-            projectId: project.id,
-            pageContext: projectPageContext,
-            suppressBreadcrumbs: true as const,
-          }
-        : null,
-    [activeAgent, effectiveChat, userId, ensureIssue, project.id, projectPageContext],
+  const activeLane = useProjectChatFeedValue(
+    feed,
+    useCallback((open: ProjectChatFeedLanes) => activeAgent ? open.get(`agent:${activeAgent.id}`) ?? null : null, [activeAgent?.id]),
   );
+  const activeDockReady = recipientValue === PROJECT_CHAT_PEOPLE || Boolean(activeLane?.dock);
+  const [revealed, setRevealed] = useState(false);
+  const settled = !timelinePending && (peopleOnly || !activeAgent || activeLane?.ready || activeLane?.failed);
+  if (settled && !revealed) setRevealed(true);
+  const [dockedValue, setDockedValue] = useState(recipientValue);
+  if (activeDockReady && dockedValue !== recipientValue) setDockedValue(recipientValue);
 
-  const reconnecting =
-    agentsView.kind === "reconnecting" ||
-    sessionView.kind === "reconnecting" ||
-    chatView.kind === "reconnecting";
+  const recentLaneAgentIds = useMemo(() => {
+    const byLane = new Map(lanes.flatMap((lane) => (lane.mine ? [[lane.issueId, lane.agentId] as const] : [])));
+    const recent = new Set<string>();
+    for (let index = roomTimeline.entries.length - 1; index >= 0; index -= 1) {
+      const agentId = byLane.get(roomTimeline.entries[index]!.laneId ?? "");
+      if (agentId) recent.add(agentId);
+    }
+    for (const agentId of byLane.values()) recent.add(agentId);
+    return [...recent];
+  }, [lanes, roomTimeline.entries]);
+  const [openAgentIds, setOpenAgentIds] = useState<readonly string[]>([]);
+  if (activeAgent && !openAgentIds.includes(activeAgent.id)) setOpenAgentIds([...openAgentIds, activeAgent.id]);
+  const activeAgentById = useMemo(() => new Map(activeRoster.map((agent) => [agent.id, agent])), [activeRoster]);
+  const nextLaneAgentId = revealed && openAgentIds.length < OPEN_LANES
+    ? recentLaneAgentIds.find((id) => activeAgentById.has(id) && !openAgentIds.includes(id))
+    : undefined;
+  const openLanesReady = useProjectChatFeedValue(
+    feed,
+    useCallback((open: ProjectChatFeedLanes) => openAgentIds.every((id) => open.get(`agent:${id}`)?.ready), [openAgentIds]),
+  );
+  useEffect(() => {
+    if (!nextLaneAgentId) return;
+    const timer = window.setTimeout(
+      () => setOpenAgentIds((current) => current.includes(nextLaneAgentId) ? current : [...current, nextLaneAgentId]),
+      openLanesReady ? 0 : NEXT_LANE_DELAY_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [nextLaneAgentId, openLanesReady]);
 
-  if (agents.isPending || session.isPending || waitingForDefaultAgent || reconnecting) {
+  const location = useLocation();
+  const [pageAgentId, setPageAgentId] = useState<string | null>(null);
+  const pageAgentOpen = pageAgentId !== null && activeAgentById.has(pageAgentId) && openAgentIds.includes(pageAgentId);
+  const pageMayMove = !pageAgentOpen || (!panelVisible && !location.hash);
+  if (activeAgent && pageMayMove && pageAgentId !== activeAgent.id) setPageAgentId(activeAgent.id);
+
+  const laneTaskOpeners = useRef(new Map<string, (target: TaskPanelPeekTarget) => void>());
+  const [taskPeekCount, setTaskPeekCount] = useState(0);
+  const registerLaneTaskPeek = useCallback((agentId: string, open: ((target: TaskPanelPeekTarget) => void) | null) => {
+    if (open) laneTaskOpeners.current.set(agentId, open);
+    else laneTaskOpeners.current.delete(agentId);
+    setTaskPeekCount(laneTaskOpeners.current.size);
+  }, []);
+  const pageAgentIdRef = useRef(pageAgentId);
+  pageAgentIdRef.current = pageAgentId;
+  const activeAgentIdRef = useRef(activeAgent?.id ?? null);
+  activeAgentIdRef.current = activeAgent?.id ?? null;
+  const openProjectTaskInPanel = useCallback((target: TaskPanelPeekTarget) => {
+    const preferredAgentId = pageAgentIdRef.current ?? activeAgentIdRef.current;
+    const opener = (preferredAgentId ? laneTaskOpeners.current.get(preferredAgentId) : undefined)
+      ?? (activeAgentIdRef.current ? laneTaskOpeners.current.get(activeAgentIdRef.current) : undefined)
+      ?? laneTaskOpeners.current.values().next().value;
+    opener?.(target);
+  }, []);
+  const projectTaskPeek = useMemo<TaskPanelPeek | null>(() => (
+    taskPeekCount > 0
+      ? {
+          open: openProjectTaskInPanel,
+          isOpen: () => false,
+          opensOnClick: true,
+          currentTaskRefs: [...new Set([...lanes.map((lane) => lane.issueId), ...Object.values(laneIssueIds)])],
+        }
+      : null
+  ), [taskPeekCount, openProjectTaskInPanel, lanes, laneIssueIds]);
+
+  const laneUses = useRef(new Map<string, number>());
+  useEffect(() => {
+    if (activeAgent) laneUses.current.set(activeAgent.id, Date.now());
+  }, [activeAgent?.id]);
+  useEffect(() => {
+    if (openAgentIds.length <= OPEN_LANES || dockedValue !== recipientValue) return;
+    let closing: string | null = null;
+    for (const id of openAgentIds) {
+      if (id === activeAgent?.id || id === pageAgentId) continue;
+      const composer = composers.current.get(`agent:${id}`)?.current;
+      if (composer?.sending() || composer?.blockedReason()) continue;
+      if (closing === null || (laneUses.current.get(id) ?? 0) <= (laneUses.current.get(closing) ?? 0)) closing = id;
+    }
+    if (closing !== null) setOpenAgentIds((current) => current.filter((id) => id !== closing));
+  }, [openAgentIds, dockedValue, recipientValue, activeAgent?.id, pageAgentId]);
+
+  const shownLaneIds = useProjectChatFeedValue(
+    feed,
+    useCallback((open: ProjectChatFeedLanes) => [...open.values()].flatMap((lane) => (lane.ready && lane.issueId ? [lane.issueId] : [])).join("\0"), []),
+  );
+  const activeIssueId = activeLane?.issueId ?? null;
+  const timeline = useMemo<ProjectChatTimeline>(() => ({
+    ...roomTimeline,
+    otherLanes: peopleOnly || !activeIssueId ? lanes : lanes.filter((lane) => lane.issueId !== activeIssueId),
+    shownLanes: new Set(shownLaneIds.split("\0")),
+  }), [roomTimeline, lanes, activeIssueId, peopleOnly, shownLaneIds]);
+
+  if (agents.isPending || session.isPending || waitingForDefaultAgent
+    || agentsView.kind === "reconnecting" || sessionView.kind === "reconnecting") {
     return (
       <p className="py-4 text-sm text-muted-foreground">Loading project chat…</p>
     );
   }
 
-  const failed = [agentsView, sessionView, chatView].find((view) => view.kind === "error");
+  const failed = [agentsView, sessionView].find((view) => view.kind === "error");
   if (failed) {
     return (
       <QueryErrorState
@@ -593,62 +523,84 @@ export function ProjectChatView({
     );
   }
 
-  if ((activeAgent && chat.isPending) || timelinePending) {
-    return (
-      <p className="py-4 text-sm text-muted-foreground">Loading conversation…</p>
-    );
-  }
-
-  if (!activeAgent) {
-    return (
-      <ProjectChatRoom identity={identity} timeline={timeline} recipient={recipient} laneAgentName="">
-        <ProjectChatPeopleRoom mobile={isMobile}>
-          <p className="text-sm font-medium text-foreground">No active agents available for this project.</p>
-          <p className="text-sm text-muted-foreground">
-            You can still write to the people here. Create or resume an agent to work in {project.name}.
-          </p>
-          <div className="flex items-center gap-2">
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/agents/all">Browse agents</Link>
-            </Button>
-            <Button variant="ghost" size="sm" asChild>
-              <Link to={projectDetailHref(canonicalProjectRef, "general")}>Project settings</Link>
-            </Button>
-          </div>
-        </ProjectChatPeopleRoom>
-      </ProjectChatRoom>
-    );
-  }
-
-  return (
-    <ProjectChatRoom identity={identity} timeline={timeline} recipient={recipient} laneAgentName={activeAgent.name}>
-      <div
-        className="contents"
-        onFocusCapture={handleComposerEngage}
-        onKeyDownCapture={handleComposerEngage}
-      >
-        <TaskDetailSurface
-          key={`${project.id}:${activeAgent.id}:${userId}`}
-          conversation={conversationProp!}
-        />
-      </div>
-    </ProjectChatRoom>
-  );
-}
-
-function ProjectChatRoom({ identity, timeline, recipient, laneAgentName, children }: {
-  identity: ProjectChatIdentity;
-  timeline: ProjectChatTimeline;
-  recipient: ProjectChatRecipient;
-  laneAgentName: string;
-  children: ReactNode;
-}) {
   return (
     <ProjectChatIdentityContext.Provider value={identity}>
       <ProjectChatRecipientContext.Provider value={recipient}>
-        <ProjectChatLaneAgentContext.Provider value={laneAgentName}>
-          <ProjectChatTimelineContext.Provider value={timeline}>{children}</ProjectChatTimelineContext.Provider>
-        </ProjectChatLaneAgentContext.Provider>
+        <ProjectChatTimelineContext.Provider value={timeline}>
+          <div
+            ref={bindTaskViewport}
+            data-task-chat-shell=""
+            className="flex h-full min-h-0 w-full flex-col"
+          >
+            {openAgentIds.map((id) => {
+              const agent = activeAgentById.get(id);
+              const value: ProjectChatRecipientValue = `agent:${id}`;
+              return agent ? (
+                <ProjectChatLaneSurface
+                  key={`${project.id}:${id}:${userId}`}
+                  feed={feed}
+                  shell={shell}
+                  companyId={companyId}
+                  projectId={project.id}
+                  userId={userId}
+                  agent={agent}
+                  agents={orderedAgents}
+                  draftKey={draftKeyFor(value)}
+                  enabled={sessionReady}
+                  active={value === recipientValue}
+                  docked={value === dockedValue}
+                  dockReady={value === recipientValue && activeDockReady}
+                  ownsPage={id === pageAgentId}
+                  pageContext={projectPageContext}
+                  onTakePage={setPageAgentId}
+                  onFocusComposer={focusComposer}
+                  onIssue={handleLaneIssue}
+                  onRegisterTaskPeek={registerLaneTaskPeek}
+                  select={select}
+                  registerComposer={registerComposer}
+                  flush={flushRecipient}
+                />
+              ) : null;
+            })}
+            <TaskPanelPeekContext.Provider value={projectTaskPeek}>
+              <ProjectChatFeed
+                feed={feed}
+                revealed={revealed}
+                mobile={isMobile}
+                coordinator={coordinatorWorkspaceEnabled}
+                focusBlocked={!revealed}
+                shellRef={setShell}
+                notice={activeAgent ? null : (
+                  <>
+                    <p className="text-sm font-medium text-foreground">No active agents available for this project.</p>
+                    <p className="text-sm text-muted-foreground">
+                      You can still write to the people here. Create or resume an agent to work in {project.name}.
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <Button variant="outline" size="sm" asChild>
+                        <Link to="/agents/all">Browse agents</Link>
+                      </Button>
+                      <Button variant="ghost" size="sm" asChild>
+                        <Link to={projectDetailHref(canonicalProjectRef, "general")}>Project settings</Link>
+                      </Button>
+                    </div>
+                  </>
+                )}
+              >
+                {dockedValue === PROJECT_CHAT_PEOPLE ? (
+                  <ProjectChatRecipientContext.Provider value={peopleRecipient}>
+                    <TaskChatComposerDock mobile={isMobile} streamlined concealed={!revealed} waiting={recipientValue !== PROJECT_CHAT_PEOPLE}>
+                      <div className="relative isolate flex flex-col" data-testid="task-chat-composer-stack">
+                        <ProjectChatActivity />
+                        <ProjectChatPeopleComposer mobile={isMobile} />
+                      </div>
+                    </TaskChatComposerDock>
+                  </ProjectChatRecipientContext.Provider>
+                ) : null}
+              </ProjectChatFeed>
+            </TaskPanelPeekContext.Provider>
+          </div>
+        </ProjectChatTimelineContext.Provider>
       </ProjectChatRecipientContext.Provider>
     </ProjectChatIdentityContext.Provider>
   );

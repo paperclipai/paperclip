@@ -1746,8 +1746,17 @@ beforeEach(() => {
     expect(editable().textContent).toBe("line one");
   });
 
+  /** A signed-in person who has not chosen a send shortcut, so the instance default applies. */
+  function seedViewerWithoutShortcutChoice(client: QueryClient) {
+    client.setQueryData(queryKeys.auth.session, { user: { id: "user-1" } });
+    client.setQueryData(queryKeys.workspacePreferences.mine("user-1"), {
+      userId: "user-1", coordinatorWorkspaceEnabled: true, timeZone: null, submitWithModEnter: null, updatedAt: null,
+    });
+  }
+
   it.each([false, true])("uses the experimental shortcut preference for new tasks (legacy=%s)", async (legacy) => {
     const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+    seedViewerWithoutShortcutChoice(client);
     client.setQueryData(queryKeys.instance.experimentalSettings, { enableLegacyComposerSubmit: legacy });
     const creation = {
       value: "Create this task", onChange: vi.fn(), onSubmit: vi.fn().mockResolvedValue(undefined),
@@ -1774,6 +1783,7 @@ beforeEach(() => {
     });
     const getSettings = vi.spyOn(instanceSettingsApi, "getExperimental").mockReturnValue(pendingSettings);
     const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+    seedViewerWithoutShortcutChoice(client);
     const onAdd = vi.fn().mockResolvedValue(undefined);
     try {
       render(<QueryClientProvider client={client}><TaskChatComposer onAdd={onAdd} workMode="standard" /></QueryClientProvider>);
@@ -1803,6 +1813,7 @@ beforeEach(() => {
 
   it("restores the old shortcut for task replies and updates the preference without remounting", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+    seedViewerWithoutShortcutChoice(client);
     client.setQueryData(queryKeys.instance.experimentalSettings, { enableLegacyComposerSubmit: true });
     const onAdd = vi.fn().mockResolvedValue(undefined);
     render(<QueryClientProvider client={client}><TaskChatComposer onAdd={onAdd} workMode="standard" /></QueryClientProvider>);

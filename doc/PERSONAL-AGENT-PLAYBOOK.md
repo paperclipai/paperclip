@@ -73,7 +73,22 @@ can call the direct tools immediately after setup. For delegated work, use
 `paperclip_duet_request_work` on an eligible assigned task or
 `paperclip_duet_request_turn` with a stable request ID for a new intake.
 
-For a Paperclip message or assignment, ask Duet to check
+For a Paperclip message or assignment, select **Copy pickup prompt** below
+the current turn in the chat or task. If several turns are waiting, check
+the queue position and **View run** link first. If copying fails, select and
+copy the full prompt in the preview or choose **Try copying again**. Select
+**Open claude.ai/duet**. If the browser blocks the tab, open
+[claude.ai/duet](https://claude.ai/duet) manually. Paste the prompt and send
+it. Return to the original Paperclip chat or task for updates. Copying alone
+does not start work.
+
+If the offer expires, changes or stays pending, refresh Paperclip. Copy a
+prompt again only if the original turn still shows **Copy pickup prompt**.
+Do not substitute a different queued turn. Stop in the composer targets the
+current turn. A cancelled turn loses its pickup prompt. Other queued turns
+keep their own prompts.
+
+The prompt asks Duet to check
 `paperclip_duet_capabilities`, then `paperclip_duet_inbox`. Use
 `paperclip_duet_pick_up` with the exact queued run ID. An existing offer
 can be read and accepted directly. Retry with the same IDs. A pickup receipt

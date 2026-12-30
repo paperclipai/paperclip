@@ -34,6 +34,7 @@ describe("paperclipRunnerCreationLifecycle", () => {
 describe("ProviderApiPlacement helpers", () => {
   it("recognizes provider-API runner providers and agent configs", () => {
     expect(isProviderApiRunnerProvider("azure_foundry")).toBe(true);
+    expect(isProviderApiRunnerProvider("aws_agentcore")).toBe(true);
     expect(isProviderApiRunnerProvider("cursor_cloud")).toBe(true);
     expect(isProviderApiRunnerProvider("codex")).toBe(false);
     expect(isProviderApiRunnerProvider(null)).toBe(false);
@@ -44,6 +45,25 @@ describe("ProviderApiPlacement helpers", () => {
         adapterConfig: { provider: "azure_foundry" },
       }),
     ).toBe(true);
+    expect(
+      isProviderApiPlacementAgent({
+        adapterType: "paperclip_runner",
+        adapterConfig: {
+          provider: "aws_agentcore",
+          agentCoreMode: "runtime",
+          runtimeArn: "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/pc-strands-1",
+        },
+      }),
+    ).toBe(true);
+    expect(
+      isProviderApiPlacementAgent({
+        adapterType: "paperclip_runner",
+        adapterConfig: {
+          provider: "aws_agentcore",
+          agentCoreProfileId: "agentcore-primary",
+        },
+      }),
+    ).toBe(false);
     expect(
       isProviderApiPlacementAgent({
         adapterType: "paperclip_runner",

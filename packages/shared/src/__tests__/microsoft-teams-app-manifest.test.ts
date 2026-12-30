@@ -49,7 +49,7 @@ describe("Microsoft Teams app manifest builder and schemas", () => {
     ).toBeNull();
   });
 
-  it("builds a complete Teams v1.17 manifest with RSC permissions and commands", () => {
+  it("builds a complete Teams v1.25 manifest with supportsChannelFeatures, RSC permissions, and commands", () => {
     const manifest = buildMicrosoftTeamsAppManifest({
       clientId: clientId.toUpperCase(),
       agentName: "Release Coordinator",
@@ -57,7 +57,11 @@ describe("Microsoft Teams app manifest builder and schemas", () => {
         "https://paperclip.customer.example/api/webhooks/chat/microsoft-teams/ep_123",
     });
 
-    expect(manifest.manifestVersion).toBe("1.17");
+    expect(manifest.$schema).toBe(
+      "https://developer.microsoft.com/en-us/json-schemas/teams/v1.25/MicrosoftTeams.schema.json",
+    );
+    expect(manifest.manifestVersion).toBe("1.25");
+    expect(manifest.supportsChannelFeatures).toBe("tier1");
     expect(manifest.id).toBe(clientId);
     expect(manifest.icons).toEqual({
       color: "color.png",
