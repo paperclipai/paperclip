@@ -84,6 +84,7 @@ import {
 import { resolveSlackTaskAuthority } from "./connectors/slack-authority.js";
 import { resolveMicrosoftTeamsTaskAuthority } from "./connectors/microsoft-teams-authority.js";
 import { MICROSOFT_TEAMS_TOOLS, SLACK_TOOLS } from "@paperclipai/shared";
+import { discordToolsForSession, executeDiscordThread, type DiscordReader } from "./connectors/discord-catalog.js";
 import { MCP_APPS_CLIENT_CAPABILITY, MCP_APP_MAX_HTML_BYTES, mcpAppToolCallableFromApp, mcpAppToolVisibleToModel, readMcpAppResource, type McpAppCallToolResult, type McpAppResource, type McpAppToolUi } from "@paperclipai/shared";
 import { mcpAppCallToolResult, recordMcpAppView } from "./mcp-app-views.js";
 import { slackToolsForSession } from "./connectors/slack-catalog.js";
@@ -462,6 +463,7 @@ export type ToolGatewayProviderType =
   | "paperclip_plugin_connection"
   | "paperclip_virtual"
   | "paperclip_github_chat"
+  | "paperclip_discord_chat"
   | "paperclip_slack_chat"
   | "paperclip_microsoft_teams_chat"
   | "paperclip_speko_voice";
@@ -1697,6 +1699,7 @@ function sessionDiscoveryKey(session: ToolGatewaySession): string {
 export function createToolGatewayService(
   db: Db,
   options: {
+    readDiscordThread?: DiscordReader;
     pluginToolDispatcher?: PluginToolDispatcher;
     budgetHooks?: BudgetServiceHooks;
     /** Internal test seam for classification; never accepted from tool inputs. */
@@ -4233,6 +4236,18 @@ export function createToolGatewayService(
     return tool;
   }
 
+  function rejectDiscordApprovalReplay(): never {
+    throw new ToolGatewayHttpError(
+      409,
+      "Discord approval already used. Check the original action before continuing.",
+      "discord_replay_unavailable",
+    );
+  }
+
+  function discordTools(session: ToolGatewaySession) {
+    return options.readDiscordThread ? discordToolsForSession(db, session) : [];
+  }
+
   async function findToolForSession(
     session: ToolGatewaySession,
     toolName: string,
@@ -4255,7 +4270,7 @@ export function createToolGatewayService(
     const tool = verifiedTool ?? [...await toolsForAgent(session.companyId, session.agentId), ...connectedTools, ...virtualTools]
       .filter(sessionVisible)
       .find((candidate) => candidate.name === toolName)
-      ?? [...await githubBotToolsForSession(db, session), ...await slackToolsForSession(db, session), ...await microsoftTeamsToolsForSession(db, session), ...await spekoToolsForSession(db, session)]
+      ?? [...await githubBotToolsForSession(db, session), ...await slackToolsForSession(db, session), ...await discordTools(session), ...await microsoftTeamsToolsForSession(db, session), ...await spekoToolsForSession(db, session)]
         .filter(sessionVisible)
         .find((candidate) => candidate.name === toolName);
     if (!tool) {
@@ -4985,6 +5000,7 @@ export function createToolGatewayService(
       return [
         ...githubBotTools,
         ...slackTools,
+        ...(await discordTools(session)).filter(tool => !candidateConnectionIds || Boolean(tool.connectionId && candidateConnectionIds.has(tool.connectionId))),
         ...microsoftTeamsTools,
         ...spekoTools,
         ...connectedTools,
@@ -5138,7 +5154,7 @@ export function createToolGatewayService(
         ] : []),
       ]);
       const channelEntries = new Map(channels.map(row => [row.id, row]));
-      for (const tool of [...github, ...slack, ...microsoftTeams, ...voice]) {
+      for (const tool of [...github, ...slack, ...await discordTools(session), ...microsoftTeams, ...voice]) {
         const entry = tool.catalogEntryId && channelEntries.get(tool.catalogEntryId);
         if (!entry || entry.connectionId !== tool.connectionId || !isModelVisibleTool(tool)) continue;
         if (guestBot && (guestBot !== tool.connectionId || tool.providerType !== "paperclip_github_chat")) continue;
@@ -5298,6 +5314,13 @@ export function createToolGatewayService(
         if (error instanceof HttpError) throw new ToolGatewayHttpError(error.status, error.message, "speko_operation_rejected", asRecord(error.details) ?? {});
         throw error;
       }
+    }
+    if (tool.providerType === "paperclip_discord_chat") {
+      if (!options.readDiscordThread) throw new ToolGatewayHttpError(403, "Discord reader disabled", "discord_disabled");
+      const data = await executeDiscordThread(db, session, tool, parameters, options.readDiscordThread);
+      if (data.status !== "ok") throw new ToolGatewayHttpError(data.status === "invalid_arguments" ? 400 : 403,
+        "Discord thread unavailable. Check the parent, membership and requester access.", "discord_" + data.status);
+      return { content: JSON.stringify(data), data };
     }
     if (tool.providerType === "paperclip_slack_chat") {
       if (!session.agentId || !session.runId || !session.issueId) throw new ToolGatewayHttpError(403, "Slack task binding required", "slack_task_required");
@@ -12968,6 +12991,11 @@ export function createToolGatewayService(
       )
       .returning());
     if (!claimed) {
+      // Another caller claimed this approval after our read. Its result is
+      // authorized for that execution only, even if it has already settled.
+      if (invocation.providerType === "paperclip_discord_chat") {
+        rejectDiscordApprovalReplay();
+      }
       const settled = await waitForActionRequestExecution(actionRequest.id);
       const [settledInvocation] = await db
         .select()
@@ -13480,6 +13508,7 @@ export function createToolGatewayService(
     idempotencyKey?: string | null;
     session: ToolGatewaySession;
     toolName: string;
+    discord: boolean;
     argumentsHash: string;
     parameters: unknown;
   }) {
@@ -13522,6 +13551,11 @@ export function createToolGatewayService(
             "The action was declined. Do not retry the same call on your own; adjust your approach or report the decline on the task. If the person asks for the same action again in a new message, the call made for that message posts a fresh approval card.",
         },
       );
+    }
+    // Stored Discord receipts and history have no fresh destination checks.
+    // Never expose them through the generic approved-action cache or waiter.
+    if (input.discord && (actionRequest.status === "executed" || actionRequest.status === "executing")) {
+      rejectDiscordApprovalReplay();
     }
     if (actionRequest.status === "executed") {
       return {
@@ -16205,6 +16239,7 @@ export function createToolGatewayService(
       const completedRead = previous?.status === "succeeded" && matchesRequest(previous) ? previous : null;
       if (!input.approvedActionRequestId) {
         const replay = await replayMatchingAgentAction({
+          discord: tool.providerType === "paperclip_discord_chat",
           runDigest,
           idempotencyKey: input.idempotencyKey,
           session,

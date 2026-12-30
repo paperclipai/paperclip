@@ -1,6 +1,9 @@
 import { privateJsonEtag } from "../middleware/private-json-etag.js";
 import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import { assertSupportSessionMayUseConnections, googleConnectionIdsAmong, isCloudSupportSession } from "../services/cloud-support-session.js";
+import { z } from "zod";
+import { discordThreadReviewSchema } from "./discord-thread-review.js";
+import { reviewDiscordTool, withdrawDiscordReader } from "../services/connectors/discord-catalog.js";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
 import { normalizeOAuthProviderError } from "../services/tool-access/oauth/provider-errors.js";
 import {
@@ -3081,6 +3084,34 @@ export function toolAccessRoutes(
       res.json(result);
     },
   );
+
+  router.post("/tool-connections/:connectionId/catalog/discord-thread/review",
+    managementGuard("connections:configure", "POST /tool-connections/:connectionId/catalog/discord-thread/review"),
+    validate(discordThreadReviewSchema),
+    async (req, res) => {
+      assertBoard(req);
+      if (req.actor.source === "mcp_oauth") throw forbidden("Discord review is unavailable through MCP");
+      const existing = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
+      if (!existing) return;
+      activeToolMembership(req, existing.companyId);
+      if (!req.actor.userId || !(await isToolConnectionManager(req, existing.companyId))) {
+        throw forbidden("Discord operation review requires a connection manager");
+      }
+      const body = req.body as z.infer<typeof discordThreadReviewSchema>;
+      if ("check" in body) {
+        res.json(await reviewDiscordTool(db, existing.companyId, existing.id, body.agentId, req.actor.userId, body.check, true));
+        return;
+      }
+      const result = "withdraw" in body
+        ? await withdrawDiscordReader(db, existing.companyId, existing.id, body)
+        : await reviewDiscordTool(db, existing.companyId, existing.id, body.agentId, req.actor.userId, body.allow);
+      await logActivity(db, {
+        companyId: existing.companyId, actorType: "user", actorId: req.actor.userId,
+        action: "withdraw" in body ? "tool_connection.discord_thread_withdrawn" : "tool_connection.discord_thread_reviewed",
+        entityType: "tool_connection", entityId: existing.id, details: { ...body, ...result },
+      });
+      res.json(result);
+    });
 
   router.post("/tool-connections/:connectionId/catalog/refresh", managementGuard("connections:configure", "POST /tool-connections/:connectionId/catalog/refresh", { personal: true }), async (req, res) => {
     const existing = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");

@@ -35,6 +35,7 @@ import type { DeploymentMode } from "@paperclipai/shared";
 import { unauthorized } from "../errors.js";
 import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema, onboardingTelemetryEventSchema } from "@paperclipai/shared";
 import { z } from "zod";
+import { discordThreadReviewSchema } from "./discord-thread-review.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import {
   gitHubRepositoryPageQuerySchema,
@@ -1524,6 +1525,7 @@ const mcpSkillsBoardOperations = [
 ] as const;
 
 const BOARD_ONLY_OPERATIONS = new Set([
+  "POST /api/tool-connections/{connectionId}/catalog/discord-thread/review",
   // Workload identity status and key rotation are board-only (assertBoard in routes/workload-identity.ts).
   "GET /api/companies/{companyId}/workload-identity",
   "POST /api/companies/{companyId}/workload-identity/rotation",
@@ -14156,6 +14158,16 @@ registerCurrentRoute({
   "x-paperclip-transport": "rest",
   "x-paperclip-connection-management": "connections:configure",
   method: "post",
+  path: "/api/tool-connections/{connectionId}/catalog/discord-thread/review",
+  tags: ["tool-access"],
+  summary: "Check authority, review or withdraw a Discord thread reader",
+  body: discordThreadReviewSchema,
+});
+
+registerCurrentRoute({
+  method: "post",
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
   path: "/api/tool-connections/{connectionId}/catalog/refresh",
   tags: ["tool-access"],
   summary: "Refresh a tool connection catalog",
