@@ -50,9 +50,12 @@ async function directory(bundle: NativeRuntimeAssetReference): Promise<Directory
   return rememberBounded(directoryDescriptions, key, loaded);
 }
 
-async function describePackageFiles(item: AuthorizedSkillPackage): Promise<SkillManifestFiles> {
+async function describePackageFiles(
+  item: AuthorizedSkillPackage,
+  bundle: NativeRuntimeAssetReference,
+): Promise<SkillManifestFiles> {
   if (!item.files) throw new Error("Missing authorized skill manifest");
-  const key = item.reference.archiveSha256;
+  const key = `${item.reference.archiveSha256}:${item.reference.versionId}:${item.reference.digest}:${bundle.manifestDigest}:${item.reference.fileCount}:${item.reference.totalBytes}`;
   const cached = packageFileDescriptions.get(key);
   if (cached) {
     return rememberBounded(packageFileDescriptions, key, cached);
@@ -105,15 +108,15 @@ export async function preparePluginAssets(
       return send(operation);
     }
     const instructions = await directory(staged.instructions.bundle);
-    const offer = <T>(describe: (item: AuthorizedSkillPackage) => Promise<T>) =>
+    const offer = <T>(describe: (item: AuthorizedSkillPackage, bundle: NativeRuntimeAssetReference) => Promise<T>) =>
       mapWithConcurrency(staged.skills, 8, async ({ bundle }, index) => {
         const item = packages.get(index);
-        return item ? describe(item) : directory(bundle);
+        return item ? describe(item, bundle) : directory(bundle);
       });
     const assets: PluginEnvironmentTaskAssets = version === 2
       ? { version, instructions, skills: await offer(async item => ({ package: item.reference })) }
-      : { version: 1, instructions, skills: await offer(async item => ({
-        files: await describePackageFiles(item),
+      : { version: 1, instructions, skills: await offer(async (item, bundle) => ({
+        files: await describePackageFiles(item, bundle),
         package: item.reference,
       })) };
     const result = await send({ ...operation, assets });

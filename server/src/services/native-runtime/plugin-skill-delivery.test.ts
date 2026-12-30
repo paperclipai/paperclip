@@ -34,6 +34,7 @@ type Prepare = Extract<PluginEnvironmentTaskOperation, { kind: "prepare" }>;
 
 function makeOperation(runId: string, archiveHashSuffix: string): Prepare {
   const digest = archiveHashSuffix.repeat(64).slice(0, 64);
+  const digest2 = "f".repeat(64);
   const base = nativeRuntimeContextFixture();
   const withoutAggregate = {
     prompt: base.prompt,
@@ -50,16 +51,29 @@ function makeOperation(runId: string, archiveHashSuffix: string): Prepare {
     },
     skills: [
       {
-        key: "team-skill",
-        runtimeName: "team-skill",
+        key: "team-skill-a",
+        runtimeName: "team-skill-a",
         versionId: "00000000-0000-4000-8000-000000000099",
         bundle: {
           schema: NATIVE_RUNTIME_ASSET_SCHEMA,
-          rootPath: `/tmp/skill-${archiveHashSuffix}`,
+          rootPath: `/tmp/skill-a-${archiveHashSuffix}`,
           digest,
           manifestDigest: digest,
           fileCount: 1,
           totalBytes: 20,
+        },
+      },
+      {
+        key: "team-skill-b",
+        runtimeName: "team-skill-b",
+        versionId: "00000000-0000-4000-8000-000000000100",
+        bundle: {
+          schema: NATIVE_RUNTIME_ASSET_SCHEMA,
+          rootPath: `/tmp/skill-b-${archiveHashSuffix}`,
+          digest: digest2,
+          manifestDigest: digest2,
+          fileCount: 1,
+          totalBytes: 24,
         },
       },
     ],
@@ -98,8 +112,11 @@ function makeOperation(runId: string, archiveHashSuffix: string): Prepare {
 describe("preparePluginAssets warm file-description caching and access recheck", () => {
   it("reuses cached file descriptions across authorized warm turns but rejects when current-run skill access is revoked", async () => {
     const archiveSha256 = "b".repeat(64);
-    const loadSkillFiles = vi.fn(async () => [
+    const loadSkillFilesA = vi.fn(async () => [
       { path: "SKILL.md", sha256: "c".repeat(64), size: 20, mode: 0o644 },
+    ]);
+    const loadSkillFilesB = vi.fn(async () => [
+      { path: "SKILL.md", sha256: "a".repeat(64), size: 24, mode: 0o644 },
     ]);
     mocks.readLocalManifest.mockResolvedValue({
       expected: "/tmp/instructions-b",
@@ -112,32 +129,53 @@ describe("preparePluginAssets warm file-description caching and access recheck",
         throw new Error("Pinned skill version is unavailable for recovery");
       }
       const op = makeOperation("run-1", "b");
+      // Both skills share the same repository archiveSha256 with distinct projected digests!
       packages?.set(0, {
         reference: {
-          packageKey: "team-skill",
+          index: 0,
           versionId: "00000000-0000-4000-8000-000000000099",
+          digest: "b".repeat(64),
           archiveSha256,
-          unpackedBytes: 20,
+          archiveBytes: 512,
+          totalBytes: 20,
           fileCount: 1,
         },
-        files: loadSkillFiles,
+        files: loadSkillFilesA,
+        stage: async () => "/tmp/skill.tar",
+        recover: async () => undefined,
+      } as unknown as AuthorizedSkillPackage);
+      packages?.set(1, {
+        reference: {
+          index: 1,
+          versionId: "00000000-0000-4000-8000-000000000100",
+          digest: "f".repeat(64),
+          archiveSha256,
+          archiveBytes: 512,
+          totalBytes: 24,
+          fileCount: 1,
+        },
+        files: loadSkillFilesB,
         stage: async () => "/tmp/skill.tar",
         recover: async () => undefined,
       } as unknown as AuthorizedSkillPackage);
       return op.requirements.runtimeContext;
     });
 
-    const dispatch = vi.fn(async () => ({
-      kind: "prepared",
-      taskId: "task-1",
-      launch: {
-        configurationId: "cfg-1",
-        requirementsDigest: `sha256:${"e".repeat(64)}`,
-        provider: { kind: "codex" },
-      },
-    }));
+    const dispatchedRequests: Array<{ assets?: { skills?: Array<{ files?: Array<{ sha256: string }> }> } }> = [];
+    const dispatch = vi.fn(async (request: unknown) => {
+      dispatchedRequests.push(request as never);
+      return {
+        kind: "prepared",
+        taskId: "task-1",
+        launch: {
+          configurationId: "cfg-1",
+          requirementsDigest: `sha256:${"e".repeat(64)}`,
+          provider: { kind: "codex" },
+        },
+      };
+    });
 
-    // Turn 1: populates immutable file-description caches after forStaging authorizes run-1.
+    // Turn 1: populates distinct projected file-description caches even when archiveSha256 is shared.
     await preparePluginAssets(
       {} as Db,
       { companyId: "comp-1", runId: "run-1", agentId: "agent-1" },
@@ -148,10 +186,12 @@ describe("preparePluginAssets warm file-description caching and access recheck",
     );
     expect(mocks.forStaging).toHaveBeenCalledTimes(1);
     expect(mocks.readLocalManifest).toHaveBeenCalledTimes(1);
-    expect(loadSkillFiles).toHaveBeenCalledTimes(1);
-    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(loadSkillFilesA).toHaveBeenCalledTimes(1);
+    expect(loadSkillFilesB).toHaveBeenCalledTimes(1);
+    expect(dispatchedRequests[0]?.assets?.skills?.[0]?.files?.[0]?.sha256).toBe("c".repeat(64));
+    expect(dispatchedRequests[0]?.assets?.skills?.[1]?.files?.[0]?.sha256).toBe("a".repeat(64));
 
-    // Turn 2 (still authorized): re-runs forStaging access check, reuses cached file descriptions without re-reading disk/archive manifests.
+    // Turn 2 (still authorized): re-runs forStaging access check, reuses distinct cached inventories per projected skill.
     await preparePluginAssets(
       {} as Db,
       { companyId: "comp-1", runId: "run-2", agentId: "agent-1" },
@@ -162,8 +202,10 @@ describe("preparePluginAssets warm file-description caching and access recheck",
     );
     expect(mocks.forStaging).toHaveBeenCalledTimes(2);
     expect(mocks.readLocalManifest).toHaveBeenCalledTimes(1);
-    expect(loadSkillFiles).toHaveBeenCalledTimes(1);
-    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(loadSkillFilesA).toHaveBeenCalledTimes(1);
+    expect(loadSkillFilesB).toHaveBeenCalledTimes(1);
+    expect(dispatchedRequests[1]?.assets?.skills?.[0]?.files?.[0]?.sha256).toBe("c".repeat(64));
+    expect(dispatchedRequests[1]?.assets?.skills?.[1]?.files?.[0]?.sha256).toBe("a".repeat(64));
 
     // Turn 3 (skill team access revoked between warm turns): forStaging runs BEFORE using cached descriptions and denies preparation!
     accessAllowed = false;
