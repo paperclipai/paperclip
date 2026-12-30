@@ -167,3 +167,11 @@ it("rejects a file draft whose bytes disagree with its record, or that belongs e
   const altered = fileDraft({ sha256: "0".repeat(64) }); await expect(planReviewIdentityCases[1]!.act!(altered.ctx, altered.state)).rejects.toThrow("disagrees with its stored bytes");
   const foreign = fileDraft({ companyId: "birch" }); await expect(planReviewIdentityCases[1]!.act!(foreign.ctx, foreign.state)).rejects.toThrow("escaped the selected source task");
 });
+it.each(["worker", "worker-successor"])("accepts the worker's saved output from either run of a continued turn: %s", async writer => {
+  const f = fixture("questions-and-approvals.review-plan"), worker = f.runs[1]!;
+  Object.assign(worker, { resultJson: { nativeResult: { continuation: { idempotencyKey: "agent_tool_call_loop:worker" } }, nativeTerminal: { runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "yielded" } } });
+  f.runs.push({ ...worker, id: "worker-successor", startedAt: new Date(f.now - 7000).toISOString(), resultJson: {},
+    contextSnapshot: { issueId: "task", livenessContinuationReason: "agent_tool_call_loop", livenessContinuationSourceRunId: "worker" } } as typeof worker);
+  f.revision.createdByRunId = writer;
+  await expect(planReviewIdentityCases[0]!.act!(f.ctx, f.state)).rejects.toThrow("CONTROL_AFTER_SOURCE_SETTLED");
+});
