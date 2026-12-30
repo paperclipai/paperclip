@@ -635,6 +635,11 @@ function extractPortableScopedEnvInputs(
       continue;
     }
 
+    if (isPlainRecord(binding) && binding.type === "user_secret_ref") {
+      warnings.push(omittedSecretWarning(scope.warningPrefix, key));
+      continue;
+    }
+
     if (isPlainRecord(binding) && binding.type === "secret_ref") {
       warnings.push(omittedSecretWarning(scope.warningPrefix, key));
       inputs.push({

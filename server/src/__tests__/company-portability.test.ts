@@ -2443,6 +2443,12 @@ describe("company portability", () => {
             version: "latest",
           },
           LEGACY_PASSWORD: "/legacy-password-value",
+          PERSONAL_PUBLISHING_KEY: {
+            type: "user_secret_ref",
+            key: "personal_publishing_key",
+            version: "latest",
+            required: true,
+          },
           EMPTY_TOKEN: {
             type: "plain",
             value: "",
@@ -2467,6 +2473,7 @@ describe("company portability", () => {
       "Project launch secret OPENAI_API_KEY was omitted from export. Provide it again after import.",
       "Project launch secret GITHUB_TOKEN was omitted from export. Provide it again after import.",
       "Project launch secret LEGACY_PASSWORD was omitted from export. Provide it again after import.",
+      "Project launch secret PERSONAL_PUBLISHING_KEY was omitted from export. Provide it again after import.",
     ]);
     const extension = asTextFile(exported.files[".paperclip.yaml"]);
     expect(extension).not.toContain("legacy-password-value");
