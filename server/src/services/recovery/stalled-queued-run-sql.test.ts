@@ -72,38 +72,38 @@ describe.skipIf(!support.supported)("queuedRunStalledSql idle-agent watchdog", (
   });
 
   it("does not flag a queued run whose scheduledRetryAt has not yet aged past QUEUED_RUN_AGING_MS", async () => {
-    const { companyId, agentId } = await seedAgent("idle");
     const now = new Date();
+    const recentAgent = await seedAgent("idle");
     const recentDueId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: recentDueId,
+      companyId: recentAgent.companyId,
+      agentId: recentAgent.agentId,
+      status: "queued",
+      invocationSource: "automation",
+      triggerDetail: "system",
+      createdAt: new Date(now.getTime() - QUEUED_RUN_AGING_MS - 600_000),
+      scheduledRetryAt: new Date(now.getTime() - 60_000),
+    });
+
+    const futureAgent = await seedAgent("idle");
     const futureDueId = randomUUID();
-    await db.insert(heartbeatRuns).values([
-      {
-        id: recentDueId,
-        companyId,
-        agentId,
-        status: "queued",
-        invocationSource: "automation",
-        triggerDetail: "system",
-        createdAt: new Date(now.getTime() - QUEUED_RUN_AGING_MS - 600_000),
-        scheduledRetryAt: new Date(now.getTime() - 60_000),
-      },
-      {
-        id: futureDueId,
-        companyId,
-        agentId,
-        status: "queued",
-        invocationSource: "automation",
-        triggerDetail: "system",
-        createdAt: new Date(now.getTime() - QUEUED_RUN_AGING_MS - 300_000),
-        scheduledRetryAt: new Date(now.getTime() + 600_000),
-      },
-    ]);
+    await db.insert(heartbeatRuns).values({
+      id: futureDueId,
+      companyId: futureAgent.companyId,
+      agentId: futureAgent.agentId,
+      status: "queued",
+      invocationSource: "automation",
+      triggerDetail: "system",
+      createdAt: new Date(now.getTime() - QUEUED_RUN_AGING_MS - 300_000),
+      scheduledRetryAt: new Date(now.getTime() + 600_000),
+    });
 
     expect(await isStalled(recentDueId, now)).toBe(false);
     expect(await isStalled(futureDueId, now)).toBe(false);
   });
 
-  it("does not flag a queued run on a paused agent or a busy agent with an active running run and no pass-overs", async () => {
+  it("does not flag a queued run on a paused agent or when an idle agent already has a running run", async () => {
     const now = new Date();
     const paused = await seedAgent("paused");
     const pausedRunId = randomUUID();
@@ -118,14 +118,14 @@ describe.skipIf(!support.supported)("queuedRunStalledSql idle-agent watchdog", (
     });
     expect(await isStalled(pausedRunId, now)).toBe(false);
 
-    const busy = await seedAgent("running");
+    const idleWithRunning = await seedAgent("idle");
     const queuedRunId = randomUUID();
     const activeRunId = randomUUID();
     await db.insert(heartbeatRuns).values([
       {
         id: queuedRunId,
-        companyId: busy.companyId,
-        agentId: busy.agentId,
+        companyId: idleWithRunning.companyId,
+        agentId: idleWithRunning.agentId,
         status: "queued",
         invocationSource: "automation",
         triggerDetail: "system",
@@ -133,8 +133,8 @@ describe.skipIf(!support.supported)("queuedRunStalledSql idle-agent watchdog", (
       },
       {
         id: activeRunId,
-        companyId: busy.companyId,
-        agentId: busy.agentId,
+        companyId: idleWithRunning.companyId,
+        agentId: idleWithRunning.agentId,
         status: "running",
         invocationSource: "assignment",
         triggerDetail: "system",
