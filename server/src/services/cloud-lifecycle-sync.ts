@@ -44,13 +44,10 @@ export function isCloudPinnedPrimaryCompany(
   return Boolean(stackId) && cloudTenantPrimaryCompanyId(stackId!) === companyId;
 }
 
-/**
- * Ring the harness about a lifecycle change of the pinned primary company.
- * No-op (resolved promise) on self-hosted instances, non-primary companies,
- * or incomplete Cloud metadata. Never throws.
- */
-export async function notifyCloudOfPrimaryCompanyLifecycleChange(
+async function ringCloudPrimaryCompanyDoorbell(
   companyId: string,
+  path: "/v1/tenant/lifecycle-changed" | "/v1/tenant/branding-changed",
+  label: string,
   options: CloudLifecycleSyncOptions = {},
 ): Promise<void> {
   const env = options.env ?? process.env;
@@ -70,7 +67,7 @@ export async function notifyCloudOfPrimaryCompanyLifecycleChange(
         const timer = setTimeout(resolve, ms);
         timer.unref?.();
       }));
-  const url = `${context.cloudOrigin}/v1/tenant/lifecycle-changed`;
+  const url = `${context.cloudOrigin}${path}`;
 
   for (let attempt = 0; ; attempt += 1) {
     try {
@@ -91,16 +88,41 @@ export async function notifyCloudOfPrimaryCompanyLifecycleChange(
       if (attempt >= RETRY_DELAYS_MS.length) {
         logger.warn(
           { status: response.status, url },
-          "Cloud lifecycle doorbell got a server error; giving up",
+          `Cloud ${label} doorbell got a server error; giving up`,
         );
         return;
       }
     } catch (err) {
       if (attempt >= RETRY_DELAYS_MS.length) {
-        logger.warn({ err, url }, "Cloud lifecycle doorbell unreachable; giving up");
+        logger.warn({ err, url }, `Cloud ${label} doorbell unreachable; giving up`);
         return;
       }
     }
     await sleep(RETRY_DELAYS_MS[attempt]!);
   }
+}
+
+/**
+ * Ring the harness about a lifecycle change of the pinned primary company.
+ * No-op (resolved promise) on self-hosted instances, non-primary companies,
+ * or incomplete Cloud metadata. Never throws.
+ */
+export async function notifyCloudOfPrimaryCompanyLifecycleChange(
+  companyId: string,
+  options: CloudLifecycleSyncOptions = {},
+): Promise<void> {
+  await ringCloudPrimaryCompanyDoorbell(companyId, "/v1/tenant/lifecycle-changed", "lifecycle", options);
+}
+
+/**
+ * Ring the harness about a logo/branding change on the pinned primary company
+ * so cross-stack organization switchers reflect in-app logo uploads or
+ * removals. Hint-only: the harness reads the company logo back from this
+ * instance rather than trusting the notification body. Never throws.
+ */
+export async function notifyCloudOfPrimaryCompanyBrandingChange(
+  companyId: string,
+  options: CloudLifecycleSyncOptions = {},
+): Promise<void> {
+  await ringCloudPrimaryCompanyDoorbell(companyId, "/v1/tenant/branding-changed", "branding", options);
 }

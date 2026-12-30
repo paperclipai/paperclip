@@ -29,9 +29,11 @@ import {
 // implementation is env-gated (a no-op off Cloud), so these tests assert
 // WHEN the service rings it, not what the ring does.
 const notifyCloudSpy = vi.hoisted(() => vi.fn(async () => {}));
+const notifyCloudBrandingSpy = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock("../services/cloud-lifecycle-sync.js", () => ({
   isCloudPinnedPrimaryCompany: () => false,
   notifyCloudOfPrimaryCompanyLifecycleChange: notifyCloudSpy,
+  notifyCloudOfPrimaryCompanyBrandingChange: notifyCloudBrandingSpy,
 }));
 
 import { startAgentLifecycle } from "../services/agent-lifecycle.js";

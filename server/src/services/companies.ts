@@ -28,7 +28,10 @@ import {
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
-import { notifyCloudOfPrimaryCompanyLifecycleChange } from "./cloud-lifecycle-sync.js";
+import {
+  notifyCloudOfPrimaryCompanyBrandingChange,
+  notifyCloudOfPrimaryCompanyLifecycleChange,
+} from "./cloud-lifecycle-sync.js";
 import {
   MAX_ISSUE_PREFIX_ATTEMPTS,
   deriveIssuePrefixBase,
@@ -458,6 +461,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           reactivated: shouldLogReactivation ? { agentsRestored } : null,
           archiveCascade,
           unarchived: willReactivate && existing.status === "archived",
+          logoChanged: logoAssetId !== undefined && logoAssetId !== existing.logoAssetId,
           issuePrefixRederived,
         };
       });
@@ -471,6 +475,9 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       // leave Cloud unaware of a company that is in fact archived.
       if (result.archiveCascade || result.unarchived) {
         void notifyCloudOfPrimaryCompanyLifecycleChange(id);
+      }
+      if (result.logoChanged) {
+        void notifyCloudOfPrimaryCompanyBrandingChange(id);
       }
       if (result.issuePrefixRederived) {
         await logActivity(db, {

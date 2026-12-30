@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import {
   isCloudPinnedPrimaryCompany,
+  notifyCloudOfPrimaryCompanyBrandingChange,
   notifyCloudOfPrimaryCompanyLifecycleChange,
 } from "../services/cloud-lifecycle-sync.js";
 import { cloudTenantPrimaryCompanyId } from "../services/cloud-instance.js";
@@ -137,5 +138,36 @@ describe("notifyCloudOfPrimaryCompanyLifecycleChange", () => {
       },
     });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("notifyCloudOfPrimaryCompanyBrandingChange", () => {
+  it("rings the branding-changed doorbell with the tenant token and stack id", async () => {
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ synced: true }), { status: 200 }));
+    await notifyCloudOfPrimaryCompanyBrandingChange(PRIMARY_ID, {
+      env: CLOUD_ENV,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchImpl.mock.calls[0]! as unknown as [string, RequestInit];
+    expect(url).toBe("https://cloud.example.test/v1/tenant/branding-changed");
+    expect(init.method).toBe("POST");
+    expect(init.redirect).toBe("error");
+    const headers = new Headers(init.headers);
+    expect(headers.get("authorization")).toBe("Bearer tenant-token-test");
+    expect(headers.get("x-paperclip-cloud-stack-id")).toBe(STACK_ID);
+  });
+
+  it("is a silent no-op for non-primary companies and self-hosted instances", async () => {
+    const fetchImpl = vi.fn();
+    await notifyCloudOfPrimaryCompanyBrandingChange("other-company", {
+      env: CLOUD_ENV,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+    await notifyCloudOfPrimaryCompanyBrandingChange(PRIMARY_ID, {
+      env: {} as NodeJS.ProcessEnv,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
