@@ -111,6 +111,36 @@ export async function createSandboxCr(
   return { uid };
 }
 
+export async function getSandboxCr(
+  clients: KubeClients,
+  namespace: string,
+  name: string,
+): Promise<Record<string, unknown>> {
+  return (await clients.custom.getNamespacedCustomObject({
+    group: SANDBOX_GROUP,
+    version: SANDBOX_VERSION,
+    namespace,
+    plural: SANDBOX_PLURAL,
+    name,
+  })) as Record<string, unknown>;
+}
+
+export async function patchSandboxCr(
+  clients: KubeClients,
+  namespace: string,
+  name: string,
+  patch: Array<{ op: "add" | "remove"; path: string; value?: unknown }>,
+): Promise<void> {
+  await clients.custom.patchNamespacedCustomObject({
+    group: SANDBOX_GROUP,
+    version: SANDBOX_VERSION,
+    namespace,
+    plural: SANDBOX_PLURAL,
+    name,
+    body: patch,
+  });
+}
+
 export async function getSandboxCrStatus(
   clients: KubeClients,
   namespace: string,
