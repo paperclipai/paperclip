@@ -630,22 +630,18 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
 
     const recentsRegion = () => container.querySelector('[role="region"][aria-label="Recents"]')!;
     expect(recentsRegion().querySelector('a[href="/PAP/projects/alpha/issues"]')).toBeTruthy();
-    // Newly visited project appears at the top of Recents even when its updatedAt is older than recent tasks.
     const firstRecentLink = recentsRegion().querySelector<HTMLAnchorElement>("a");
     expect(firstRecentLink?.getAttribute("href")).toBe("/PAP/projects/alpha/issues");
 
-    // Pin the project directly from Recents.
     const pinAlpha = recentsRegion().querySelector<HTMLButtonElement>('button[aria-label="Pin Alpha Project"]')!;
     expect(pinAlpha).toBeTruthy();
     act(() => {
       pinAlpha.click();
     });
 
-    // Once pinned, Alpha Project moves to the pinned section and is not duplicated in Recents.
     expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/projects/alpha/issues"]')).toBeTruthy();
     expect(recentsRegion().querySelector('a[href="/PAP/projects/alpha/issues"]')).toBeNull();
 
-    // Unpinning returns it to Recents.
     const unpinAlpha = container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Alpha Project"]')!;
     act(() => {
       unpinAlpha.click();
@@ -653,8 +649,6 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/projects/alpha/issues"]')).toBeNull();
     expect(recentsRegion().querySelector('a[href="/PAP/projects/alpha/issues"]')).toBeTruthy();
 
-    // Unmount and remount on a different route (simulating page reload away from the project):
-    // the visited project persists in Recents.
     act(() => {
       root?.unmount();
     });

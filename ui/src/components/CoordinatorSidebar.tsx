@@ -380,8 +380,6 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       ?? primaryNavRef.current?.querySelector<HTMLAnchorElement>("a");
     pinnedLink?.focus();
   }, [unpinnedDestinations, orderedPins]);
-  // Only project IDs and visit timestamps are persisted locally per company/user.
-  // Labels, icons, and authorization always come from the company projects API.
   const scope = companyId ? getCoordinatorProjectVisitsScope(companyId, userId) : "";
   const subscribeProjectVisits = useCallback(
     (onStoreChange: () => void) =>

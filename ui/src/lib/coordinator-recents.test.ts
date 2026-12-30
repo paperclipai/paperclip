@@ -103,28 +103,23 @@ describe("CoordinatorSidebar Recents ordering", () => {
     const initial: CoordinatorProjectVisits = { scope, entries: {} };
     const olderProject = makeProject("proj-1", 5_000);
 
-    // Visiting an older project surfaces it at visit time rather than burying it at its old updatedAt.
     const first = recordProjectRecentVisit(initial, scope, olderProject, 10_000);
     expect(first).toEqual({ scope, entries: { "proj-1": 10_000 } });
 
-    // Revisiting/clicking the same project must not bump its timestamp or replace state.
     const revisit = recordProjectRecentVisit(first, scope, olderProject, 20_000);
     expect(revisit).toBe(first);
     expect(revisit.entries["proj-1"]).toBe(10_000);
 
-    // A project whose updatedAt is ahead of local clock keeps the newer timestamp.
     const aheadProject = makeProject("proj-ahead", 18_000);
     const second = recordProjectRecentVisit(first, scope, aheadProject, 15_000);
     expect(second.entries["proj-ahead"]).toBe(18_000);
     expect(recordProjectRecentVisit(second, scope, aheadProject, 25_000)).toBe(second);
 
-    // Falls back to `now` when updatedAt is epoch 0 / invalid.
     const noTimestamp = makeProject("proj-no-ts", 0);
     const third = recordProjectRecentVisit(second, scope, noTimestamp, 15_000);
     expect(third.entries["proj-no-ts"]).toBe(15_000);
     expect(recordProjectRecentVisit(third, scope, noTimestamp, 25_000)).toBe(third);
 
-    // Switching scopes clears prior scope entries.
     const otherScope = recordProjectRecentVisit(third, "company-2:user-1", olderProject, 30_000);
     expect(otherScope).toEqual({ scope: "company-2:user-1", entries: { "proj-1": 30_000 } });
   });
@@ -199,27 +194,22 @@ describe("CoordinatorSidebar Recents ordering", () => {
     persistCoordinatorProjectVisit("company-1", "user-1", projectA, 5_000);
     expect(listener).toHaveBeenCalledTimes(1);
 
-    // Revisiting the same project is a no-op and does not fire another notification.
     persistCoordinatorProjectVisit("company-1", "user-1", projectA, 9_000);
     expect(listener).toHaveBeenCalledTimes(1);
 
-    // Persisted entries survive a fresh in-memory cache reset (simulating a page reload).
     resetCoordinatorProjectVisitsForTests();
     const reloaded = readCoordinatorProjectVisits(scope);
     expect(reloaded).toEqual({ scope, entries: { "proj-a": 5_000 } });
     expect(readCoordinatorProjectVisits(otherScope)).toEqual({ scope: otherScope, entries: {} });
 
-    // Stable object reference across repeated reads when storage has not changed.
     expect(readCoordinatorProjectVisits(scope)).toBe(reloaded);
 
-    // Cross-tab storage events invalidate cache and notify listeners.
     const storageKey = `${COORDINATOR_PROJECT_VISITS_STORAGE_PREFIX}${encodeURIComponent(scope)}`;
     localStorage.setItem(storageKey, JSON.stringify({ "proj-a": 5_000, "proj-b": 8_000 }));
     window.dispatchEvent(new StorageEvent("storage", { key: storageKey }));
     expect(listener).toHaveBeenCalledTimes(2);
     expect(readCoordinatorProjectVisits(scope).entries).toEqual({ "proj-a": 5_000, "proj-b": 8_000 });
 
-    // Capping retains only the newest MAX_COORDINATOR_PROJECT_VISITS entries.
     for (let index = 0; index < MAX_COORDINATOR_PROJECT_VISITS + 5; index += 1) {
       persistCoordinatorProjectVisit("company-1", "user-1", makeProject(`proj-cap-${index}`, 100), 10_000 + index);
     }
@@ -270,11 +260,9 @@ describe("CoordinatorSidebar Recents ordering", () => {
     const listener = vi.fn();
     const unsubscribe = subscribeCoordinatorProjectVisits(scope, listener);
 
-    // Tab A records proj-a.
     persistCoordinatorProjectVisit("company-1", "user-1", makeProject("proj-a", 1_000), 5_000);
     expect(listener).toHaveBeenCalledTimes(1);
 
-    // Tab B concurrently overwrites storage with only proj-b.
     const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
     const concurrentPayload = JSON.stringify({ "proj-b": 6_000 });
     localStorage.setItem(storageKey, concurrentPayload);
@@ -282,13 +270,11 @@ describe("CoordinatorSidebar Recents ordering", () => {
 
     window.dispatchEvent(new StorageEvent("storage", { key: storageKey, newValue: concurrentPayload }));
 
-    // Tab A reconciles and restores proj-a alongside proj-b in storage.
     expect(setItemSpy).toHaveBeenCalledTimes(1);
     const reconciledRaw = localStorage.getItem(storageKey)!;
     expect(JSON.parse(reconciledRaw)).toEqual({ "proj-a": 5_000, "proj-b": 6_000 });
     expect(readCoordinatorProjectVisits(scope).entries).toEqual({ "proj-a": 5_000, "proj-b": 6_000 });
 
-    // Receiving the already-reconciled payload does not trigger another write.
     setItemSpy.mockClear();
     window.dispatchEvent(new StorageEvent("storage", { key: storageKey, newValue: reconciledRaw }));
     expect(setItemSpy).not.toHaveBeenCalled();

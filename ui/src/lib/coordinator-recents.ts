@@ -123,6 +123,54 @@ export function recordProjectRecentVisit(
   };
 }
 
+let globalStorageListenerAttached = false;
+
+function reconcileRemoteStorageWrite(scope: string, key: string, newValue: string | null): void {
+  snapshotCache.delete(scope);
+  const local = sessionAdditions.get(scope);
+  if (newValue === null || !local || Object.keys(local).length === 0) return;
+  const remoteEntries = parseStoredEntries(newValue);
+  const reconciled = mergeProjectVisitEntries(remoteEntries, local);
+  if (sameEntries(remoteEntries, reconciled)) return;
+  const serialized = JSON.stringify(reconciled);
+  try {
+    window.localStorage.setItem(key, serialized);
+    snapshotCache.set(scope, {
+      raw: serialized,
+      sessionVersion: sessionVersions.get(scope) ?? 0,
+      value: { scope, entries: reconciled },
+    });
+  } catch {
+    snapshotCache.set(scope, {
+      raw: newValue,
+      sessionVersion: sessionVersions.get(scope) ?? 0,
+      value: { scope, entries: reconciled },
+    });
+  }
+}
+
+function handleGlobalStorageEvent(event: StorageEvent): void {
+  if (event.key === null) {
+    snapshotCache.clear();
+    return;
+  }
+  if (!event.key.startsWith(COORDINATOR_PROJECT_VISITS_STORAGE_PREFIX)) return;
+  const encodedScope = event.key.slice(COORDINATOR_PROJECT_VISITS_STORAGE_PREFIX.length);
+  let scope: string;
+  try {
+    scope = decodeURIComponent(encodedScope);
+  } catch {
+    return;
+  }
+  reconcileRemoteStorageWrite(scope, event.key, event.newValue);
+}
+
+function ensureGlobalStorageReconciler(): void {
+  if (typeof window === "undefined" || globalStorageListenerAttached) return;
+  window.addEventListener("storage", handleGlobalStorageEvent);
+  globalStorageListenerAttached = true;
+}
+
 export function persistCoordinatorProjectVisit(
   companyId: string,
   userId: string | null | undefined,
@@ -144,6 +192,7 @@ export function persistCoordinatorProjectVisit(
   const key = storageKeyForScope(scope);
   let persistedValue = next;
   if (typeof window !== "undefined") {
+    ensureGlobalStorageReconciler();
     let latestRaw: string | null = null;
     try {
       latestRaw = window.localStorage.getItem(key);
@@ -157,8 +206,6 @@ export function persistCoordinatorProjectVisit(
       window.localStorage.setItem(key, serialized);
       snapshotCache.set(scope, { raw: serialized, sessionVersion: nextVersion, value: persistedValue });
     } catch {
-      // Storage may be full (getItem works while setItem throws). Keep the visit in
-      // sessionAdditions and cache against the current raw value so later reads preserve it.
       snapshotCache.set(scope, { raw: latestRaw, sessionVersion: nextVersion, value: persistedValue });
     }
     window.dispatchEvent(
@@ -177,6 +224,7 @@ export function subscribeCoordinatorProjectVisits(
   listener: () => void,
 ): () => void {
   if (typeof window === "undefined" || !scope) return () => {};
+  ensureGlobalStorageReconciler();
   const key = storageKeyForScope(scope);
   const onLocalUpdate = (event: Event) => {
     const detail = (event as CustomEvent<{ scope?: string }>).detail;
@@ -184,25 +232,6 @@ export function subscribeCoordinatorProjectVisits(
   };
   const onStorage = (event: StorageEvent) => {
     if (event.key !== null && event.key !== key) return;
-    snapshotCache.delete(scope);
-    const local = sessionAdditions.get(scope);
-    if (event.key === key && event.newValue !== null && local && Object.keys(local).length > 0) {
-      const remoteEntries = parseStoredEntries(event.newValue);
-      const reconciled = mergeProjectVisitEntries(remoteEntries, local);
-      if (!sameEntries(remoteEntries, reconciled)) {
-        const serialized = JSON.stringify(reconciled);
-        try {
-          window.localStorage.setItem(key, serialized);
-          snapshotCache.set(scope, {
-            raw: serialized,
-            sessionVersion: sessionVersions.get(scope) ?? 0,
-            value: { scope, entries: reconciled },
-          });
-        } catch {
-          // If storage is full, sessionAdditions still preserves local visits on read.
-        }
-      }
-    }
     listener();
   };
   window.addEventListener(COORDINATOR_PROJECT_VISITS_UPDATED_EVENT, onLocalUpdate);
@@ -214,6 +243,10 @@ export function subscribeCoordinatorProjectVisits(
 }
 
 export function resetCoordinatorProjectVisitsForTests(): void {
+  if (typeof window !== "undefined" && globalStorageListenerAttached) {
+    window.removeEventListener("storage", handleGlobalStorageEvent);
+    globalStorageListenerAttached = false;
+  }
   snapshotCache.clear();
   sessionAdditions.clear();
   sessionVersions.clear();
