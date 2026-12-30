@@ -35,11 +35,11 @@ export type TaskSidePanelTabPayload =
   | { kind: "properties" }
   | { kind: "subtasks" }
   | { kind: "artifacts" }
-  | { kind: "agent-tasks"; taskRef?: string; taskTitle?: string | null }
+  | { kind: "agent-tasks"; taskRef?: string; taskTitle?: string | null; taskHash?: string | null }
   | { kind: "attachment"; attachmentId: string }
   | { kind: "skill"; skillId: string }
   | { kind: "record"; recordId: string }
-  | { kind: "task"; taskRef: string }
+  | { kind: "task"; taskRef: string; hash?: string | null }
   | { kind: "issue-document"; documentKey: string; revisionId?: string; revisionNumber?: number; documentIssueId?: string }
   | {
       kind: "files-browser";
@@ -101,8 +101,11 @@ function parsePayload(value: unknown): TaskSidePanelTabPayload | null {
   if (kind === "subtasks") return { kind };
   if (kind === "artifacts") return { kind };
   if (kind === "agent-tasks") {
+    const taskHash = typeof input.taskHash === "string" && input.taskHash.startsWith("#") && input.taskHash.length > 1
+      ? input.taskHash
+      : undefined;
     return typeof input.taskRef === "string" && input.taskRef.length > 0
-      ? { kind, taskRef: input.taskRef, taskTitle: nullableString(input.taskTitle) ?? null }
+      ? { kind, taskRef: input.taskRef, taskTitle: nullableString(input.taskTitle) ?? null, ...(taskHash ? { taskHash } : {}) }
       : { kind };
   }
   if (kind === "attachment") {
@@ -115,7 +118,12 @@ function parsePayload(value: unknown): TaskSidePanelTabPayload | null {
     return typeof input.recordId === "string" && input.recordId.length > 0 ? { kind, recordId: input.recordId } : null;
   }
   if (kind === "task") {
-    return typeof input.taskRef === "string" && input.taskRef.length > 0 ? { kind, taskRef: input.taskRef } : null;
+    const hash = typeof input.hash === "string" && input.hash.startsWith("#") && input.hash.length > 1
+      ? input.hash
+      : undefined;
+    return typeof input.taskRef === "string" && input.taskRef.length > 0
+      ? { kind, taskRef: input.taskRef, ...(hash ? { hash } : {}) }
+      : null;
   }
   if (kind === "issue-document") {
     const revNum = positiveInteger(input.revisionNumber);
@@ -277,7 +285,7 @@ export function taskPanelRecordTab(recordId: string, title?: string | null): Sid
 
 const TASK_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export function taskPanelTaskTab(taskRef: string, title?: string | null): SidePanelTabRecord<TaskSidePanelTabPayload> {
+export function taskPanelTaskTab(taskRef: string, title?: string | null, hash?: string | null): SidePanelTabRecord<TaskSidePanelTabPayload> {
   const label = TASK_UUID_PATTERN.test(taskRef) ? title?.trim() || "Task" : taskRef;
   return {
     id: `task:${taskRef}`,
@@ -286,7 +294,7 @@ export function taskPanelTaskTab(taskRef: string, title?: string | null): SidePa
     ariaLabel: title?.trim() && label !== title.trim() ? `${label}: ${title.trim()}` : undefined,
     closable: true,
     contentMode: "padded",
-    payload: { kind: "task", taskRef },
+    payload: { kind: "task", taskRef, ...(hash ? { hash } : {}) },
   };
 }
 

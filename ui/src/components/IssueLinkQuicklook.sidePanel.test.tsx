@@ -21,6 +21,8 @@ async function render(value: TaskPanelPeek | null) {
       <IssueLinkQuicklook issuePathId="ACM-1" to="/issues/ACM-1">current</IssueLinkQuicklook>
       <IssueLinkQuicklook issuePathId="ACM-1" to="/issues/ACM-1#interaction-1">current-decision</IssueLinkQuicklook>
       <IssueLinkQuicklook issuePathId="ACM-3" to="/issues/ACM-3#interaction-9">decision</IssueLinkQuicklook>
+      <IssueLinkQuicklook issuePathId="ACM-4" to="/issues/ACM-4#comment-42">comment-link</IssueLinkQuicklook>
+      <IssueLinkQuicklook issuePathId="ACM-5" to="/issues/ACM-5#document-spec&revision=v2">doc-revision</IssueLinkQuicklook>
     </TaskPanelPeekContext.Provider></QueryClientProvider></MemoryRouter>,
   ));
 }
@@ -55,10 +57,18 @@ it("leaves a plain click, a modified Alt-click and a link to the task on the pag
   expect(open).not.toHaveBeenCalled();
 });
 
-it("opens fragment links to other tasks in the side panel when opensOnClick is true, while leaving current-task and modified clicks alone", async () => {
+it("opens fragment links to other tasks in the side panel with their hash when opensOnClick is true, while leaving current-task and modified clicks alone", async () => {
   await render({ ...peek, opensOnClick: true });
   expect(click("decision").defaultPrevented).toBe(true);
-  expect(open).toHaveBeenCalledWith({ taskRef: "ACM-3", title: null });
+  expect(open).toHaveBeenCalledWith({ taskRef: "ACM-3", title: null, hash: "#interaction-9" });
+  open.mockClear();
+
+  expect(click("comment-link").defaultPrevented).toBe(true);
+  expect(open).toHaveBeenCalledWith({ taskRef: "ACM-4", title: null, hash: "#comment-42" });
+  open.mockClear();
+
+  expect(click("doc-revision").defaultPrevented).toBe(true);
+  expect(open).toHaveBeenCalledWith({ taskRef: "ACM-5", title: null, hash: "#document-spec&revision=v2" });
   open.mockClear();
 
   expect(click("decision", { metaKey: true }).defaultPrevented).toBe(false);

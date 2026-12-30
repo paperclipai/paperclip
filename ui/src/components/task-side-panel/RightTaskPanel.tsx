@@ -71,6 +71,8 @@ const LazyTaskDetailSurface = lazy(() =>
 export interface RightTaskPanelProps {
   taskRef: string;
   initialTitle?: string | null;
+  initialHash?: string | null;
+  initialHashKey?: number;
   /** Optional externally managed stack so switching side-panel tabs preserves drill-down state. */
   initialStack?: RightTaskStackEntry[];
   onStackChange?: (stack: RightTaskStackEntry[]) => void;
@@ -126,6 +128,8 @@ function subViewContentMode(view: RightTaskSubView): "padded" | "prose" | "full-
 
 function EmbeddedTaskSlot({
   taskRef,
+  targetHash,
+  targetHashKey,
   active,
   activePluginPanelId,
   onOpenPanelView,
@@ -135,6 +139,8 @@ function EmbeddedTaskSlot({
   opensTasksOnClick,
 }: {
   taskRef: string;
+  targetHash?: string | null;
+  targetHashKey?: number;
   active: boolean;
   activePluginPanelId: string | null;
   onOpenPanelView: (ownerTaskRef: string, view: RightTaskSubView) => void;
@@ -162,6 +168,8 @@ function EmbeddedTaskSlot({
   const embeddedPanel = useMemo<EmbeddedTaskPanelHost>(
     () => ({
       taskRef,
+      targetHash: targetHash ?? null,
+      targetHashKey: targetHashKey ?? 0,
       onOpenPanelView: handleOpen,
       onSubPanelContextChange: handleContext,
       activePluginPanelId,
@@ -169,7 +177,7 @@ function EmbeddedTaskSlot({
       onTaskHidden: handleTaskHidden,
       opensTasksOnClick,
     }),
-    [taskRef, handleOpen, handleContext, activePluginPanelId, handleClosePlugin, handleTaskHidden, opensTasksOnClick],
+    [taskRef, targetHash, targetHashKey, handleOpen, handleContext, activePluginPanelId, handleClosePlugin, handleTaskHidden, opensTasksOnClick],
   );
 
   return (
@@ -199,6 +207,8 @@ function EmbeddedTaskSlot({
 export function RightTaskPanel({
   taskRef,
   initialTitle = null,
+  initialHash = null,
+  initialHashKey = 0,
   initialStack,
   onStackChange,
   centerTaskRefs = [],
@@ -208,8 +218,39 @@ export function RightTaskPanel({
 }: RightTaskPanelProps) {
   const handleScroll = useScrollbarWhileScrolling();
   const [stack, setStack] = useState<RightTaskStackEntry[]>(() =>
-    initialStack && initialStack.length > 0 ? initialStack : createRightTaskStack(taskRef, initialTitle),
+    initialStack && initialStack.length > 0
+      ? initialStack
+      : createRightTaskStack(taskRef, initialTitle, initialHash, initialHashKey || (initialHash ? 1 : 0)),
   );
+  const appliedInitialHashRef = useRef<{ hash: string | null; key: number }>({
+    hash: initialHash ?? null,
+    key: initialHashKey,
+  });
+  useEffect(() => {
+    const nextHash = initialHash ?? null;
+    if (
+      appliedInitialHashRef.current.hash === nextHash &&
+      appliedInitialHashRef.current.key === initialHashKey
+    ) {
+      return;
+    }
+    appliedInitialHashRef.current = { hash: nextHash, key: initialHashKey };
+    if (!nextHash) return;
+    setStack((previous) => {
+      const root = previous[0];
+      if (!root || root.view.kind !== "task") {
+        return createRightTaskStack(taskRef, initialTitle, nextHash, initialHashKey || 1);
+      }
+      return [{
+        ...root,
+        view: {
+          ...root.view,
+          hash: nextHash,
+          hashKey: initialHashKey || ((root.view.hashKey ?? 0) + 1),
+        },
+      }];
+    });
+  }, [initialHash, initialHashKey, initialTitle, taskRef]);
   const [contextsByTaskRef, setContextsByTaskRef] = useState<Map<string, EmbeddedTaskSubPanelContext>>(() => new Map());
   const stackRef = useRef(stack);
   stackRef.current = stack;
@@ -446,11 +487,18 @@ export function RightTaskPanel({
     ? rightTaskBreadcrumbLabel(previousEntry, resolvedIssuesByRef)
     : parentCrumb?.label ?? "";
 
+  const subViewHashKeyRef = useRef(0);
   const subViewTaskPeek = useMemo<TaskPanelPeek>(() => {
     const activeAliases = knownTaskAliases.get(activeOwner.taskRef) ?? [activeOwner.taskRef];
     return {
       open: (target: TaskPanelPeekTarget) => {
-        pushView(activeOwner.taskRef, { kind: "task", taskRef: target.taskRef, title: target.title });
+        const hashKey = target.hash ? ++subViewHashKeyRef.current : undefined;
+        pushView(activeOwner.taskRef, {
+          kind: "task",
+          taskRef: target.taskRef,
+          title: target.title,
+          ...(target.hash ? { hash: target.hash, hashKey } : {}),
+        });
       },
       isOpen: (ref: string) =>
         stack.some((entry) => entry.view.kind === "task" && (
@@ -914,7 +962,11 @@ export function RightTaskPanel({
             data-testid="right-task-open-full"
           >
             <Link
-              to={createIssueDetailPath(openTaskPathId)}
+              to={`${createIssueDetailPath(openTaskPathId)}${
+                stack[activeOwner.index]?.view.kind === "task"
+                  ? (stack[activeOwner.index]!.view as Extract<RightTaskSubView, { kind: "task" }>).hash ?? ""
+                  : ""
+              }`}
               state={activeTaskIssue ? withIssueDetailHeaderSeed(null, activeTaskIssue) : undefined}
               disableIssueQuicklook
             >
@@ -936,6 +988,8 @@ export function RightTaskPanel({
             <EmbeddedTaskSlot
               key={entry.id}
               taskRef={entry.view.taskRef}
+              targetHash={entry.view.hash ?? null}
+              targetHashKey={entry.view.hashKey ?? 0}
               active={isActiveSurface}
               activePluginPanelId={activePluginPanelId}
               onOpenPanelView={pushView}

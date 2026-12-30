@@ -190,7 +190,11 @@ describe("Coordinator chat task links in right-chat drawer", () => {
 
     const plainClick = dispatchClick(link);
     expect(plainClick.defaultPrevented).toBe(true);
-    expect(open).toHaveBeenCalledExactlyOnceWith({ taskRef: "PAP-15871", title: null });
+    expect(open).toHaveBeenCalledExactlyOnceWith({
+      taskRef: "PAP-15871",
+      title: null,
+      hash: "#interaction-interaction-15871",
+    });
 
     open.mockClear();
     const cmdClick = dispatchClick(link, { metaKey: true });
@@ -219,7 +223,11 @@ describe("Coordinator chat task links in right-chat drawer", () => {
 
     const event = dispatchClick(link);
     expect(event.defaultPrevented).toBe(true);
-    expect(open).toHaveBeenCalledExactlyOnceWith({ taskRef: "PAP-15871", title: null });
+    expect(open).toHaveBeenCalledExactlyOnceWith({
+      taskRef: "PAP-15871",
+      title: null,
+      hash: "#interaction-interaction-15871",
+    });
   });
 
   it("opens CoordinatorInteractionReceipt for another task in the right-hand task drawer with ChevronRight", async () => {
@@ -230,7 +238,11 @@ describe("Coordinator chat task links in right-chat drawer", () => {
 
     const event = dispatchClick(link);
     expect(event.defaultPrevented).toBe(true);
-    expect(open).toHaveBeenCalledExactlyOnceWith({ taskRef: "PAP-200", title: null });
+    expect(open).toHaveBeenCalledExactlyOnceWith({
+      taskRef: "PAP-200",
+      title: null,
+      hash: "#interaction-interaction-200",
+    });
   });
 
   it("opens TaskChatTaskCreatedCard in the right-hand task drawer and uses ChevronRight", async () => {
@@ -273,7 +285,7 @@ describe("Coordinator chat task links in right-chat drawer", () => {
 
     const commentEvent = dispatchClick(links[0]!);
     expect(commentEvent.defaultPrevented).toBe(true);
-    expect(open).toHaveBeenCalledExactlyOnceWith({ taskRef: "PAP-15871", title: null });
+    expect(open).toHaveBeenCalledExactlyOnceWith({ taskRef: "PAP-15871", title: null, hash: "#comment-12" });
 
     open.mockClear();
     const mentionEvent = dispatchClick(links[1]!);

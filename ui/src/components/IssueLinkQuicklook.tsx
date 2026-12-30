@@ -271,6 +271,18 @@ export function IssueQuicklookCard({
 
 export { ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS };
 
+function extractLinkHash(to: RouterDom.To): string | null {
+  if (typeof to === "string") {
+    const hashIndex = to.indexOf("#");
+    if (hashIndex < 0) return null;
+    const hash = to.slice(hashIndex).trim();
+    return hash.length > 1 ? hash : null;
+  }
+  const raw = typeof to.hash === "string" ? to.hash.trim() : "";
+  if (!raw || raw === "#") return null;
+  return raw.startsWith("#") ? raw : `#${raw}`;
+}
+
 export const IssueLinkQuicklook = React.forwardRef<
   HTMLAnchorElement,
   React.ComponentProps<typeof RouterDom.Link> & {
@@ -418,6 +430,8 @@ export const IssueLinkQuicklook = React.forwardRef<
   const peek = useTaskPanelPeek();
   const peekRef = data?.identifier ?? issuePrefetch?.identifier ?? issuePathId;
   const peekTitle = data?.title ?? issuePrefetch?.title ?? null;
+  const peekHash = extractLinkHash(to);
+  const peekTarget = { taskRef: peekRef, title: peekTitle, ...(peekHash ? { hash: peekHash } : {}) };
   const peekable = Boolean(peek)
     && !peek!.currentTaskRefs.includes(issuePathId)
     && !peek!.currentTaskRefs.includes(peekRef)
@@ -467,7 +481,7 @@ export const IssueLinkQuicklook = React.forwardRef<
         if (
           peekable
           && props.target !== "_blank"
-          && takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })
+          && takeTaskPanelPeekClick(event, peek, peekTarget)
         ) {
           return;
         }
@@ -520,7 +534,7 @@ export const IssueLinkQuicklook = React.forwardRef<
             compact
             titleOpensInSidePanel={peekable && Boolean(peek?.opensOnClick)}
             onTitleClick={peek && peekable ? (event) => {
-              if (takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })) {
+              if (takeTaskPanelPeekClick(event, peek, peekTarget)) {
                 close();
               }
             } : undefined}
@@ -528,7 +542,7 @@ export const IssueLinkQuicklook = React.forwardRef<
               shown: peek.isOpen(peekRef),
               onSelect: () => {
                 close();
-                peek.open({ taskRef: peekRef, title: peekTitle });
+                peek.open(peekTarget);
               },
             } : undefined}
           />

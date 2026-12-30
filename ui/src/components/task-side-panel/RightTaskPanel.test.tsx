@@ -233,7 +233,11 @@ vi.mock("@/pages/IssueDetail", () => ({
     }, [embeddedPanel, taskRef]);
 
     return (
-      <div data-testid={`embedded-task-${taskRef}`}>
+      <div
+        data-testid={`embedded-task-${taskRef}`}
+        data-target-hash={embeddedPanel?.targetHash ?? ""}
+        data-target-hash-key={String(embeddedPanel?.targetHashKey ?? 0)}
+      >
         <h2>Task {taskRef}</h2>
         <button
           type="button"
@@ -583,6 +587,31 @@ describe("RightTaskPanel", () => {
     await act(async () => crossTaskDocBtn.click());
     expect(container.querySelector('[data-testid="mock-document"]')?.getAttribute("data-annotation-link-pathname")).toBe(
       "/PAP/issues/PAP-999",
+    );
+  });
+
+  it("forwards target hash destinations to the embedded task surface and preserves them on Open task", async () => {
+    await renderPanel({
+      initialHash: "#interaction-dec-9",
+      initialHashKey: 1,
+    });
+
+    const surface = container.querySelector('[data-testid="embedded-task-PAP-302"]')!;
+    expect(surface.getAttribute("data-target-hash")).toBe("#interaction-dec-9");
+    expect(surface.getAttribute("data-target-hash-key")).toBe("1");
+    expect(container.querySelector('[data-testid="right-task-open-full"]')?.getAttribute("href")).toBe(
+      "/issues/PAP-302#interaction-dec-9",
+    );
+
+    // Navigating to a new hash on the same mounted task updates targetHash and key
+    await renderPanel({
+      initialHash: "#document-plan&revision=v2",
+      initialHashKey: 2,
+    });
+    expect(surface.getAttribute("data-target-hash")).toBe("#document-plan&revision=v2");
+    expect(surface.getAttribute("data-target-hash-key")).toBe("2");
+    expect(container.querySelector('[data-testid="right-task-open-full"]')?.getAttribute("href")).toBe(
+      "/issues/PAP-302#document-plan&revision=v2",
     );
   });
 });
