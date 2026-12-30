@@ -3158,8 +3158,6 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const tailStartedAtMs = paperclipRunnerTail
     ? (tailOwnerStartedAtMs ?? tailSegmentStartMs)
     : (tailSegmentStartMs ?? tailOwnerStartedAtMs);
-  // The same Working header spans admission and claim. Only its display clock
-  // includes the queue. A steering message starts its own visible segment.
   const queuedAtMs = paperclipRunnerTail ? toMs(tailOwner?.createdAt) : 0;
   const admissionMs = queuedAtMs > 0 && (tailStartedAtMs == null || queuedAtMs < tailStartedAtMs)
     ? queuedAtMs : tailStartedAtMs;

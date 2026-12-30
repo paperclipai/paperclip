@@ -179,7 +179,6 @@ interface RunnerHeaderProps {
   execution?: ExecutionProjection | null;
   preparationLabel?: string;
   startedAtMs: number | null;
-  /** Display only. Startup and connection guidance use the run or offer time. */
   turnStartedAtMs?: number | null;
   finishedAtMs?: number | null;
   continuedAfterSteering?: boolean;
