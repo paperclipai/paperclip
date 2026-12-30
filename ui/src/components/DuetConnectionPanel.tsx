@@ -156,7 +156,7 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
       </> : currentCode ? <DuetPairingFields pairing={currentCode} url={data.resourceUrl} />
       : canPair && (busy || (invite && !attempted.current)) ? <p role="status">Preparing a one-use code…</p>
       : canPair ? <>
-        <p>{binding ? "Your code was replaced or expired. A new code will replace any pending code." : "Claude Duet is disconnected."}</p>
+        <p>{binding ? "If you started setup in another tab, continue there. Creating a new code invalidates any previous code." : "Claude Duet is disconnected."}</p>
         <Button type="button" variant="outline" disabled={busy || state.isFetching}
           onClick={() => pair.mutate(binding?.id)}>{binding ? "Create new code" : "Reconnect Claude Duet"}</Button>
       </> : <p role="status">Access ended. {recovery}</p>}

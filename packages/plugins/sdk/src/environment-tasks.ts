@@ -415,6 +415,7 @@ export interface PluginEnvironmentTaskParams extends Omit<PluginEnvironmentDrive
   fresh?: import("./workspace-provider.js").PluginFreshWorkspace;
   operation: PluginEnvironmentTaskOperation;
   executionContextSupported?: 1;
+  statusErrorCodeSupported?: 1;
   executionContext?: PluginEnvironmentTaskExecutionContext;
 }
 

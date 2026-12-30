@@ -135,7 +135,7 @@ export function ProjectChatActivity() {
   const recipient = useProjectChatRecipient();
   if (!timeline || !recipient) return null;
   const selectable = new Set(recipient.agents.map((agent) => agent.id));
-  const working = timeline.otherLanes.filter((lane) => lane.working);
+  const working = timeline.otherLanes.filter((lane) => lane.working && !timeline.shownLanes.has(lane.issueId));
   const mine = timeline.otherLanes.filter((lane) => lane.mine && selectable.has(lane.agentId));
   const asking = mine.filter((lane) => lane.pendingQuestions > 0);
   const stuck = mine.filter((lane) => lane.needsRetry);
@@ -144,7 +144,7 @@ export function ProjectChatActivity() {
     <div
       role="status"
       data-testid="project-chat-activity"
-      className="mb-1 flex flex-wrap items-center gap-x-3 gap-y-1 px-3 text-xs text-muted-foreground"
+      className="flex flex-wrap items-center gap-x-3 gap-y-1 bg-background px-3 pb-1 text-xs text-muted-foreground"
     >
       {timeline.failed ? (
         <span className="text-destructive">

@@ -1,6 +1,7 @@
-import { agents, heartbeatRuns, museAgentBindings as bindings, type Db } from "@paperclipai/db";
-import { and, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
-import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
+import { agents, externalAgentHolds as holds, heartbeatRuns, museAgentBindings as bindings, type Db } from "@paperclipai/db";
+import { aiConnectionRouterBindingSchema } from "@paperclipai/shared";
+import { and, eq, gt, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
+import { inUuidArray, isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { notifyQueuedRunDispatch } from "../../services/run-dispatch-notifications.js";
 
 export const MUSE_CONTACT_PERSISTENCE_LAG_MS = 30_000;
@@ -18,21 +19,63 @@ function waitingForReceiver(now: number) {
   );
 }
 
+function stopHold() {
+  return and(
+    eq(holds.companyId, bindings.companyId), eq(holds.agentId, bindings.agentId), eq(holds.provider, "muse"),
+    isNull(holds.releasedAt), isNotNull(holds.stopBoundary),
+    or(eq(holds.workerUnknown, true), eq(holds.nativeEffectsUnknown, true)),
+  );
+}
+
+function waitingForMuse(now: number) {
+  return or(waitingForReceiver(now), isNotNull(holds.id));
+}
+
 export async function museDispatchMustWait(db: Db, companyId: string, agentId: string, bindingId: unknown) {
   if (typeof bindingId !== "string" || !isCanonicalUuid(bindingId)) return false;
-  const [held] = await db.select({ id: bindings.id }).from(bindings).where(and(
+  const [held] = await db.select({ id: bindings.id }).from(bindings).leftJoin(holds, stopHold()).where(and(
     eq(bindings.id, bindingId), eq(bindings.companyId, companyId), eq(bindings.agentId, agentId),
-    waitingForReceiver(Date.now()),
+    waitingForMuse(Date.now()),
   ));
   return !!held;
 }
 
-/** Parked work is driven by the receiver, not the generic queue redrive timer. */
+export type MuseQueueWait = "receiver" | "worker" | "effects";
+
+export async function museQueueWaitsByAgent(
+  db: Pick<Db, "select">,
+  companyId: string,
+  queuedAgents: readonly Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig">[],
+  now: Date,
+) {
+  const bindingByAgent = new Map<string, string>();
+  for (const agent of queuedAgents) {
+    const { provider, museBindingId } = agent.adapterConfig;
+    if (agent.companyId !== companyId || agent.adapterType !== "paperclip_runner" || provider !== "muse"
+        || typeof museBindingId !== "string" || !isCanonicalUuid(museBindingId)
+        || aiConnectionRouterBindingSchema.safeParse(agent.runtimeConfig?.aiConnection).success) continue;
+    bindingByAgent.set(agent.id, museBindingId);
+  }
+  const waits = new Map<string, MuseQueueWait>();
+  if (!bindingByAgent.size) return waits;
+  const rows = await db.select({
+    id: bindings.id, agentId: bindings.agentId, holdId: holds.id, effectsUnknown: holds.nativeEffectsUnknown,
+  }).from(bindings).leftJoin(holds, stopHold()).where(and(
+    eq(bindings.companyId, companyId), inUuidArray(bindings.id, [...new Set(bindingByAgent.values())]),
+    waitingForMuse(now.getTime()),
+  ));
+  for (const row of rows) {
+    if (bindingByAgent.get(row.agentId) !== row.id || waits.get(row.agentId) === "effects") continue;
+    waits.set(row.agentId, row.effectsUnknown ? "effects" : row.holdId ? "worker" : "receiver");
+  }
+  return waits;
+}
+
 export function excludeWaitingMuseRuns(db: Db) {
   const bindingId = textAsUuid(sql`${agents.adapterConfig}->>'museBindingId'`);
-  const held = db.select({ id: bindings.id }).from(bindings).where(and(
+  const held = db.select({ id: bindings.id }).from(bindings).leftJoin(holds, stopHold()).where(and(
     eq(bindings.companyId, heartbeatRuns.companyId), eq(bindings.agentId, heartbeatRuns.agentId),
-    eq(bindings.id, bindingId), waitingForReceiver(Date.now()),
+    eq(bindings.id, bindingId), waitingForMuse(Date.now()),
   ));
   return sql`case when ${heartbeatRuns.startedAt} is null and ${agents.adapterType} = 'paperclip_runner'
     and ${agents.adapterConfig}->>'provider' = 'muse'

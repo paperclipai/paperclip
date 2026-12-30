@@ -41,16 +41,13 @@ import { taskPinKey } from "@/lib/navigation-pin-keys";
 import { PinnedNavigationList, type PinnedNavigationItem } from "./SortablePinnedDnd";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NavigationPinButton, type PinControls } from "./NavigationPinButton";
-import { useExperimentalDecChatLayout } from "@/lib/experimental-dec-chat-layout";
 import {
   SidebarPinnedAgentGrid,
   buildPinnedAgentGridItems,
   mergeReorderedAgentPinKeys,
-  type SidebarPinnedAgentItem,
 } from "./SidebarPinnedAgentGrid";
 
 const NO_AGENTS: readonly Agent[] = [];
-const NO_PINNED_AGENT_GRID_ITEMS: readonly SidebarPinnedAgentItem[] = [];
 const NO_CHATS: readonly Issue[] = [];
 const NO_PROJECTS: readonly Project[] = [];
 const NO_RECENT_TASKS: never[] = [];
@@ -276,34 +273,29 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const agentList = agents.data ?? NO_AGENTS;
   const chatList = chats.data ?? NO_CHATS;
   const projectList = projects ?? NO_PROJECTS;
-  const pinnedAgentGridEnabled = useExperimentalDecChatLayout();
   const activeChatAgentId = useMemo(() => {
-    if (!pinnedAgentGridEnabled) return null;
     const ref = parseActiveChatAgentRef(location.pathname);
     if (!ref) return null;
     const match = agentList.find(
       (agent) => agent.status !== "terminated" && (agent.id === ref || agentRouteRef(agent) === ref),
     );
     return match?.id ?? null;
-  }, [pinnedAgentGridEnabled, location.pathname, agentList]);
+  }, [location.pathname, agentList]);
   const pinnedAgentGridItems = useMemo(
     () =>
-      pinnedAgentGridEnabled
-        ? buildPinnedAgentGridItems(
-            pinnedNavigation.pins,
-            agentList,
-            chatList,
-            { activeAgentId: activeChatAgentId },
-          )
-        : NO_PINNED_AGENT_GRID_ITEMS,
-    [pinnedAgentGridEnabled, pinnedNavigation.pins, agentList, chatList, activeChatAgentId],
+      buildPinnedAgentGridItems(
+        pinnedNavigation.pins,
+        agentList,
+        chatList,
+        { activeAgentId: activeChatAgentId },
+      ),
+    [pinnedNavigation.pins, agentList, chatList, activeChatAgentId],
   );
   const pinnedAgentGridKeys = useMemo(
     () => new Set(pinnedAgentGridItems.map((item) => item.key)),
     [pinnedAgentGridItems],
   );
   const unpinnedGridAgents = useMemo(() => {
-    if (!pinnedAgentGridEnabled) return NO_AGENTS;
     const unpinned: Array<{ agent: Agent; sortKey: string }> = [];
     for (const agent of agentList) {
       if (agent.status === "terminated") continue;
@@ -312,7 +304,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     }
     unpinned.sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0));
     return unpinned.map((entry) => entry.agent);
-  }, [pinnedAgentGridEnabled, agentList, pinnedAgentGridKeys]);
+  }, [agentList, pinnedAgentGridKeys]);
   const orderedPins = useMemo(() => {
     const items = buildPinnedNavigationItems(
       pinnedNavigation.pins,
@@ -322,7 +314,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       session.isSuccess ? projectList : undefined,
       { openNewProject },
     );
-    return pinnedAgentGridEnabled ? items.filter((item) => !pinnedAgentGridKeys.has(item.key)) : items;
+    return items.filter((item) => !pinnedAgentGridKeys.has(item.key));
   }, [
     pinnedNavigation.pins,
     agentList,
@@ -331,7 +323,6 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     projectList,
     session.isSuccess,
     openNewProject,
-    pinnedAgentGridEnabled,
     pinnedAgentGridKeys,
   ]);
   const pinnedKeys = useMemo(() => {
@@ -409,18 +400,16 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     </div>
     <nav ref={primaryNavRef} className="design-sidebar-navigation" aria-label="Workspace navigation">
       <div className="design-sidebar-primary design-sidebar-fixed-primary">
-        {pinnedAgentGridEnabled && (
-          <SidebarPinnedAgentGrid
-            items={pinnedAgentGridItems}
-            availableAgents={unpinnedGridAgents}
-            canPin={pinnedNavigation.canPin}
-            onPin={pinnedNavigation.toggle}
-            onUnpin={pinnedNavigation.toggle}
-            onReorder={(orderedAgentKeys) => {
-              pinnedNavigation.reorder(mergeReorderedAgentPinKeys(pinnedNavigation.pins, orderedAgentKeys));
-            }}
-          />
-        )}
+        <SidebarPinnedAgentGrid
+          items={pinnedAgentGridItems}
+          availableAgents={unpinnedGridAgents}
+          canPin={pinnedNavigation.canPin}
+          onPin={pinnedNavigation.toggle}
+          onUnpin={pinnedNavigation.toggle}
+          onReorder={(orderedAgentKeys) => {
+            pinnedNavigation.reorder(mergeReorderedAgentPinKeys(pinnedNavigation.pins, orderedAgentKeys));
+          }}
+        />
         {newTaskButton}
         <div className="design-sidebar-primary mt-2">
           {responsibilitiesHome && <SidebarNavItem className="design-sidebar-item" to="/responsibilities" label="Dashboard" icon={Compass} />}

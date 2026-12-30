@@ -49,12 +49,19 @@ describe("Grok direct write capabilities", () => {
   });
 
   it("uses ordinary comment and update routes, with agent attribution and no run metadata", async () => {
-    const api = vi.fn().mockResolvedValueOnce({ id: "comment-1", issueId: taskId, authorAgentId: agentId, body: "Done" })
+    const commentId = randomUUID();
+    const api = vi.fn().mockResolvedValueOnce({ id: commentId, issueId: taskId, authorAgentId: agentId, body: "Done" })
       .mockResolvedValueOnce({ id: taskId, status: "done" });
     const a = comment.schema.parse({ taskId, requestId, body: "Done" });
-    expect(await comment.run(principal, { ...a, companyId }, api, origin)).toEqual({ comment: { id: "comment-1", issueId: taskId, authorAgentId: agentId } });
+    expect(await comment.run(principal, { ...a, companyId }, api, origin)).toEqual({
+      comment: { id: commentId, issueId: taskId, authorAgentId: agentId },
+      url: `${origin}/GROK/issues/${taskId}#comment-${commentId}`,
+    });
     const b = update.schema.parse({ taskId, requestId, status: "done" });
-    expect(await update.run(principal, { ...b, companyId }, api, origin)).toEqual({ task: { id: taskId, status: "done" } });
+    expect(await update.run(principal, { ...b, companyId }, api, origin)).toEqual({
+      task: { id: taskId, status: "done" },
+      url: `${origin}/GROK/issues/${taskId}`,
+    });
     expect(api.mock.calls).toEqual([
       [principal, "POST", `/issues/${taskId}/comments`, { body: "Done" }],
       [principal, "PATCH", `/issues/${taskId}`, { status: "done" }],

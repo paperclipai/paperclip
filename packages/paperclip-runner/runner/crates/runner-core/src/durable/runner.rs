@@ -409,6 +409,10 @@ pub trait CommandExecutor {
         false
     }
 
+    fn retained_output_command_seq(&self) -> Option<u64> {
+        None
+    }
+
     /// Removes the prefix returned by `poll_events` after every event in that
     /// prefix is durably committed to the PRP outbox. Implementations that retain
     /// provider events must not remove them before this acknowledgement.
@@ -983,6 +987,7 @@ fn run_durable_runner_session<E: CommandExecutor>(
         }
         let mut sent_source_seq = state.acked_source_seq;
         let replayed_through_source_seq = state.highest_source_seq();
+        let mut quiet_through_command_seq = state.last_controller_command_seq;
         let mut ack_persistence = CumulativeAckPersistence::default();
 
         let mut lifecycle_after_reply = CommandLifecycle::Continue;
@@ -1237,19 +1242,23 @@ fn run_durable_runner_session<E: CommandExecutor>(
                     }
                 }
             }
-            let control_message = if control_frame_consumed
+            let live_output = control_frame_consumed
                 && state.highest_source_seq() > quiet_through_source_seq
-                && executor.provider_poll_is_live()
-            {
+                && executor.provider_poll_is_live();
+            let can_poll_provider = state.pending_provider_cleanup.is_none()
+                && state.acked_source_seq >= sent_source_seq;
+            let retained_output = can_poll_provider
+                && executor
+                    .retained_output_command_seq()
+                    .is_some_and(|seq| seq > quiet_through_command_seq);
+            let control_message = if live_output || retained_output {
                 transport.receive_queued_json()
             } else {
                 transport.receive_json()
             };
             control_frame_consumed = matches!(control_message, Ok(Some(_)));
             let source_seq_before_poll = state.highest_source_seq();
-            let polls_provider = matches!(control_message, Ok(None))
-                && state.pending_provider_cleanup.is_none()
-                && state.acked_source_seq >= sent_source_seq;
+            let polls_provider = can_poll_provider && matches!(control_message, Ok(None));
             poll_executor_events_when_control_idle(
                 &mut state,
                 &store,
@@ -1260,6 +1269,7 @@ fn run_durable_runner_session<E: CommandExecutor>(
             )?;
             if polls_provider {
                 quiet_through_source_seq = source_seq_before_poll;
+                quiet_through_command_seq = state.last_controller_command_seq;
                 if !config.turn_scoped {
                     idle_preparation.poll(&mut state, &store, &mut executor)?;
                 }

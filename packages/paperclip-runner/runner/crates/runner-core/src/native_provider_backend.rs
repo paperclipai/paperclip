@@ -635,6 +635,13 @@ impl CommandExecutor for NativeProviderCommandExecutor {
             .is_some_and(CommandExecutor::provider_poll_is_live)
     }
 
+    fn retained_output_command_seq(&self) -> Option<u64> {
+        match &self.selected {
+            Some(SelectedExecutor::Dot(executor)) => executor.retained_output_command_seq(),
+            _ => None,
+        }
+    }
+
     fn maintain_backpressured_provider(&mut self) -> Result<(), DurableRunnerError> {
         // A provider that has not yet been selected/restored cannot have
         // in-process cleanup to advance. Never launch one merely for ACK debt.

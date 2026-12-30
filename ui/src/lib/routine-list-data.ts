@@ -1,4 +1,4 @@
-import type { FolderListResult, RoutineListItem } from "@paperclipai/shared";
+import type { RoutineListItem } from "@paperclipai/shared";
 import { filterRoutines, matchesRoutineStatus, type RoutineViewState, type RoutineSortField, type RoutineSortDir } from "./routine-list-view";
 
 function timestampValue(value: Date | string | null | undefined) {
@@ -52,24 +52,9 @@ export function buildRoutineFilterOptions({ projects, agents, userById, routines
   };
 }
 
-export function selectRoutineRows(routines: RoutineListItem[], view: RoutineViewState, folders: FolderListResult | undefined, folderSelection: string) {
-  const visibleRoutines = routines.filter(routine => matchesRoutineStatus(routine.status, view.statuses));
-  const inFolder = view.groupBy !== "folder" || !folders || folderSelection === "all"
-    ? visibleRoutines
-    : visibleRoutines.filter(routine => folderSelection === "unfiled" ? !routine.folderId : routine.folderId === folderSelection);
-  const sortedRoutines = sortRoutines(filterRoutines(inFolder, view), view.sortField, view.sortDir);
-  if (!folders) return { visibleRoutines, sortedRoutines, railFolderResult: folders };
-  const counts = new Map<string, number>();
-  let unfiled = 0;
-  for (const routine of visibleRoutines) {
-    if (routine.folderId) counts.set(routine.folderId, (counts.get(routine.folderId) ?? 0) + 1);
-    else unfiled += 1;
-  }
+export function selectRoutineRows(routines: RoutineListItem[], view: RoutineViewState) {
   return {
-    visibleRoutines,
-    sortedRoutines,
-    railFolderResult: { ...folders, allCount: visibleRoutines.length, unfiledCount: unfiled,
-      folders: folders.folders.map(folder => ({ ...folder, itemCount: counts.get(folder.id) ?? 0 })),
-    },
+    visibleRoutines: routines.filter(routine => matchesRoutineStatus(routine.status, view.statuses)),
+    sortedRoutines: sortRoutines(filterRoutines(routines, view), view.sortField, view.sortDir),
   };
 }

@@ -67,9 +67,16 @@ export type CompanySummaryCacheBucket = {
   inFlight: Map<string, InFlightSummaryEntry>;
 };
 
+type SummaryClear = { atMs: number; companyId: string | null; cause: string };
+
+const MAX_RECENT_SUMMARY_CLEARS = 64;
+const RECENT_SUMMARY_CLEAR_WINDOW_MS = 5_000;
+const MAX_REPORTED_SUMMARY_CLEAR_CAUSES = 6;
+
 export type AttentionSummaryCacheStore = {
   hooked: boolean;
   globalGeneration: number;
+  recentClears: SummaryClear[];
   byCompanyId: Map<string, CompanySummaryCacheBucket>;
 };
 
@@ -114,7 +121,9 @@ function attentionSummarySwrWindowMs(): number {
   return Math.min(configured, MAX_ATTENTION_SUMMARY_SWR_WINDOW_MS);
 }
 
-function invalidateStoreForCompany(store: AttentionSummaryCacheStore, companyId?: string): void {
+function invalidateStoreForCompany(store: AttentionSummaryCacheStore, companyId: string | undefined, cause: string): void {
+  store.recentClears.push({ atMs: Date.now(), companyId: companyId ?? null, cause });
+  if (store.recentClears.length > MAX_RECENT_SUMMARY_CLEARS) store.recentClears.shift();
   if (!companyId) {
     store.globalGeneration += 1;
     for (const bucket of store.byCompanyId.values()) {
@@ -132,10 +141,24 @@ function invalidateStoreForCompany(store: AttentionSummaryCacheStore, companyId?
   bucket.inFlight.clear();
 }
 
-export function invalidateAttentionSummaryCache(targetDb?: Db | object, companyId?: string): void {
+export function recentAttentionSummaryClearCauses(db: object, companyId: string): string[] {
+  const since = Date.now() - RECENT_SUMMARY_CLEAR_WINDOW_MS;
+  const counts = new Map<string, number>();
+  for (const clear of summaryCacheStores.get(db)?.recentClears ?? []) {
+    if (clear.atMs < since || (clear.companyId !== null && clear.companyId !== companyId)) continue;
+    const label = clear.companyId === null ? `${clear.cause}:all` : clear.cause;
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return [...counts]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_REPORTED_SUMMARY_CLEAR_CAUSES)
+    .map(([label, count]) => `${label}=${count}`);
+}
+
+export function invalidateAttentionSummaryCache(targetDb?: Db | object, companyId?: string, cause = "direct"): void {
   if (targetDb && typeof targetDb === "object") {
     const store = summaryCacheStores.get(targetDb);
-    if (store) invalidateStoreForCompany(store, companyId);
+    if (store) invalidateStoreForCompany(store, companyId, cause);
   }
   for (const ref of summaryLiveDbRefs) {
     const dbRef = ref.deref();
@@ -145,7 +168,7 @@ export function invalidateAttentionSummaryCache(targetDb?: Db | object, companyI
     }
     if (dbRef === targetDb) continue;
     const store = summaryCacheStores.get(dbRef);
-    if (store) invalidateStoreForCompany(store, companyId);
+    if (store) invalidateStoreForCompany(store, companyId, cause);
   }
 }
 
@@ -158,6 +181,7 @@ export function getAttentionSummaryCacheStore(
     store = {
       hooked: false,
       globalGeneration: 0,
+      recentClears: [],
       byCompanyId: new Map(),
     };
     summaryCacheStores.set(db, store);
@@ -327,9 +351,10 @@ export async function readAttentionSummaryWithSwr(params: {
   options: { userId?: string | null; actor?: AuthorizationActor; excludeSources?: readonly string[] };
   now?: () => number;
   onStoreCreate?: (db: object, store: AttentionSummaryCacheStore) => void;
+  onForegroundLoad?: (clearCauses: string[]) => void;
   loadColdSummary: (callOptions: { background: boolean }) => Promise<AttentionSummary>;
 }): Promise<AttentionSummary> {
-  const { db, companyId, options, now, onStoreCreate, loadColdSummary } = params;
+  const { db, companyId, options, now, onStoreCreate, onForegroundLoad, loadColdSummary } = params;
   const ttlMs = attentionSummaryCacheTtlMs();
   const actorCacheKey = ttlMs > 0 && !isDatabaseTransactionHandle(db)
     ? buildAttentionSummaryCacheKey(companyId, options)
@@ -442,6 +467,7 @@ export async function readAttentionSummaryWithSwr(params: {
     bucket.entries.delete(actorCacheKey);
   }
 
+  onForegroundLoad?.(recentAttentionSummaryClearCauses(db, companyId));
   const pending = bucket.inFlight.get(actorCacheKey);
   if (
     pending &&
