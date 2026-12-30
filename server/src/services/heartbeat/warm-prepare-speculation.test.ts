@@ -763,144 +763,161 @@ describe("startWarmPrepareSpeculation", () => {
         },
       });
 
-      // Verify speculative attached-plugin fast lease rotation + resume metadata sync + atomic revert on resume failure.
+      // Verify speculative attached-plugin fast lease rotation + resume outcomes through acquireRunLease
+      // when the retained candidate already carries inherited `runnerTaskDispatched: true` from a prior turn.
       const { environmentLeases, environments, plugins } = await import("@paperclipai/db");
-      const { environmentService, isFastRotatedControllerFencedLease } = await import(
-        "../environments.js"
-      );
+      const { environmentService, isFastRotatedControllerFencedLease } = await import("../environments.js");
+      const { environmentRuntimeService } = await import("../environment-runtime.js");
+      const { registerAttachedTaskRunnerProbe } = await import("../native-runtime/attached-task-runners.js");
       const envSvc = environmentService(db);
       const pluginId = randomUUID();
+      const pluginKey = `test.warm-rotate.${pluginId.slice(0, 8)}`;
       const envId = randomUUID();
-      const prevRunId = randomUUID();
-      const nextRunId = randomUUID();
-      const prevLeaseId = randomUUID();
+      const [prevRunId, runRejectId, runMissingId, runReplacedId, runHappyId] = [
+        randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(),
+      ];
 
-      const [insertedPlugin] = await db
-        .insert(plugins)
-        .values({
-          id: pluginId,
-          pluginKey: `test.warm-rotate.${pluginId.slice(0, 8)}`,
-          packageName: "@paperclipai/test-warm-rotate",
-          version: "1.0.0",
-          apiVersion: 1,
-          categories: ["workspace"],
-          manifestJson: {
-            id: `test.warm-rotate.${pluginId.slice(0, 8)}`,
-            apiVersion: 1,
-            version: "1.0.0",
-            displayName: "Warm Rotate Test",
-            description: "Test plugin",
-            categories: ["workspace"],
-            capabilities: ["environment.drivers.register"],
-            entrypoints: { worker: "dist/worker.js" },
-          } as never,
-          status: "ready",
-        })
-        .returning({ updatedAt: plugins.updatedAt });
-      const pluginUpdatedAt = insertedPlugin!.updatedAt;
+      await db.insert(plugins).values({
+        id: pluginId, pluginKey, packageName: "@paperclipai/test-warm-rotate",
+        version: "1.0.0", apiVersion: 1, categories: ["workspace"], status: "ready",
+        manifestJson: {
+          id: pluginKey, apiVersion: 1, version: "1.0.0", displayName: "Warm Rotate Test",
+          description: "Test plugin", categories: ["workspace"],
+          capabilities: ["environment.drivers.register"],
+          environmentDrivers: [{ driverKey: "sandbox", displayName: "Sandbox", supportsTasks: true, warmTaskVersion: 1 }],
+          entrypoints: { worker: "dist/worker.js" },
+        } as never,
+      });
       await db.insert(environments).values({
-        id: envId,
-        name: `Warm Rotate Env ${envId.slice(0, 8)}`,
-        driver: "plugin",
-        status: "active",
-        config: { pluginKey: `test.warm-rotate.${pluginId.slice(0, 8)}`, driverKey: "sandbox" },
+        id: envId, name: `Warm Rotate Env ${envId.slice(0, 8)}`, driver: "plugin", status: "active",
+        config: { pluginKey, driverKey: "sandbox", runnerLifecycleMode: "warm", driverConfig: {} },
+      });
+      const mkRun = (id: string, status: "succeeded" | "running") => ({
+        id, companyId, agentId: targetAgentId, invocationSource: "on_demand" as const, status, runtimeMode: "native" as const,
       });
       await db.insert(heartbeatRuns).values([
-        {
-          id: prevRunId,
-          companyId,
-          agentId: targetAgentId,
-          invocationSource: "on_demand",
-          status: "succeeded",
-          runtimeMode: "native",
-        },
-        {
-          id: nextRunId,
-          companyId,
-          agentId: targetAgentId,
-          invocationSource: "on_demand",
-          status: "running",
-          runtimeMode: "native",
-        },
+        mkRun(prevRunId, "running"),
+        mkRun(runRejectId, "running"),
+        mkRun(runMissingId, "running"),
+        mkRun(runReplacedId, "running"),
+        mkRun(runHappyId, "running"),
       ]);
-      await db.insert(environmentLeases).values({
-        id: prevLeaseId,
-        companyId,
-        environmentId: envId,
-        executionWorkspaceId: null,
-        issueId,
-        heartbeatRunId: prevRunId,
-        status: "retained",
-        leasePolicy: "reuse_by_environment",
-        provider: "plugin:test:sandbox",
-        providerLeaseId: "prov-lease-1",
-        metadata: {
-          agentId: targetAgentId,
-          pluginId,
-          driverKey: "sandbox",
-          runnerTaskFingerprint: "fp-1",
-          providerMetadata: { remoteCwd: "/work" },
+
+      const attachedTaskIds = new Set<string>(["prov-lease-1", "prov-lease-2"]);
+      const unregisterProbe = registerAttachedTaskRunnerProbe((taskId) => attachedTaskIds.has(taskId));
+      let resumeBehavior:
+        | { kind: "ok"; providerLeaseId: string; metadata?: Record<string, unknown> }
+        | { kind: "missing" }
+        | { kind: "reject"; error: Error } = { kind: "ok", providerLeaseId: "prov-lease-1", metadata: { remoteCwd: "/work" } };
+      let resumeCalls = 0;
+      let acquireCalls = 0;
+      const workerToken = Symbol("warm-rotate-worker");
+      const supportedMethods = [
+        "environmentTask", "environmentAcquireLease", "environmentResumeLease",
+        "environmentReleaseLease", "environmentDestroyLease",
+      ];
+      const pluginWorkerManager = {
+        isRunning: (id: string) => id === pluginId,
+        getWorker: (id: string) => (id === pluginId ? { processToken: workerToken, supportedMethods } : undefined),
+        call: async (_id: string, method: string, rawParams?: unknown) => {
+          const params = (rawParams ?? {}) as Record<string, unknown>;
+          if (method === "environmentAcquireLease") {
+            acquireCalls += 1;
+            return { providerLeaseId: `prov-lease-${acquireCalls}`, metadata: { remoteCwd: "/work" } };
+          }
+          if (method === "environmentResumeLease") {
+            resumeCalls += 1;
+            if (resumeBehavior.kind === "reject") throw resumeBehavior.error;
+            if (resumeBehavior.kind === "missing") return { providerLeaseId: null };
+            return { providerLeaseId: resumeBehavior.providerLeaseId, metadata: resumeBehavior.metadata ?? { remoteCwd: "/work" } };
+          }
+          if (method === "environmentReleaseLease" || method === "environmentDestroyLease") {
+            return { providerLeaseId: String(params.providerLeaseId ?? ""), state: "stopped" };
+          }
+          if (method === "environmentTask") {
+            const op = (params.operation ?? {}) as { kind?: string };
+            const taskId = String(params.taskId ?? "prov-lease-1");
+            return op.kind === "status"
+              ? { kind: "status", taskId, phase: "completed", executionStopped: true, preparationStopped: true }
+              : { kind: "accepted", taskId };
+          }
+          throw new Error(`Unexpected RPC method ${method}`);
         },
-      });
+      };
 
-      const rotated = await envSvc.tryFastRotateAttachedPluginTaskLease({
-        companyId,
-        environmentId: envId,
-        executionWorkspaceId: null,
-        issueId,
-        heartbeatRunId: nextRunId,
-        agentId: targetAgentId,
-        pluginId,
-        expectedPluginUpdatedAtIso: pluginUpdatedAt.toISOString(),
-        driverKey: "sandbox",
-        provider: "plugin:test:sandbox",
-        expectedProviderLeaseId: "prov-lease-1",
-        expectedFingerprint: "fp-1",
-        checkSessionHandoff: false,
-        overlayMetadata: {
-          agentId: targetAgentId,
-          pluginId,
-          driverKey: "sandbox",
-          runnerTaskFingerprint: "fp-1",
-          runnerTaskLease: true,
-        },
-      });
-      expect(rotated).not.toBeNull();
-      expect(isFastRotatedControllerFencedLease(rotated)).toBe(true);
+      try {
+        const runtimeSvc = environmentRuntimeService(db, { pluginWorkerManager: pluginWorkerManager as never });
+        const envRecord = (await envSvc.getById(envId))!;
+        const markRetainedDispatched = async (leaseId: string, baseMeta: Record<string, unknown> | null, ownerRunId: string) => {
+          await db.update(environmentLeases).set({
+            status: "retained",
+            metadata: {
+              ...(baseMeta ?? {}),
+              runnerTaskDispatched: true,
+              runnerTaskSessionRetained: true,
+              runnerTaskIdentity: { runId: ownerRunId, sessionId: "sess-1" },
+            },
+          }).where(eq(environmentLeases.id, leaseId));
+        };
+        const acquireWithPreload = async (heartbeatRunId: string, preload = true) =>
+          runtimeSvc.acquireRunLease({
+            companyId, environment: envRecord, configuredEnvironment: envRecord,
+            issueId, agentId: targetAgentId, heartbeatRunId, persistedExecutionWorkspace: null,
+            adapterType: "paperclip_runner",
+            ...(preload
+              ? {
+                  preloadedPluginLeaseRows: {
+                    environmentId: envId, issueId, agentId: targetAgentId, driverKey: "sandbox", heartbeatRunId,
+                    rows: await db.select().from(environmentLeases).where(eq(environmentLeases.environmentId, envId)),
+                  },
+                }
+              : {}),
+          });
 
-      const syncedExpiry = new Date("2099-01-01T00:00:00.000Z");
-      const synced = await envSvc.syncFastRotatedAttachedPluginTaskLeaseResume({
-        companyId,
-        heartbeatRunId: nextRunId,
-        leaseId: rotated!.id,
-        expiresAt: syncedExpiry,
-        providerMetadata: { remoteCwd: "/work", resumedGen: 2 },
-      });
-      expect(synced?.expiresAt?.toISOString()).toBe(syncedExpiry.toISOString());
-      expect(synced?.metadata?.providerMetadata).toEqual({ remoteCwd: "/work", resumedGen: 2 });
-      expect(isFastRotatedControllerFencedLease(synced)).toBe(true);
+        // Turn 1 cold acquire primes cachedWarmDriver and creates a real dispatched retained lease.
+        const initial = await acquireWithPreload(prevRunId, false);
+        expect(acquireCalls).toBe(1);
+        await markRetainedDispatched(initial.lease.id, initial.lease.metadata, prevRunId);
 
-      const reverted = await envSvc.revertFastRotatedAttachedPluginTaskLease({
-        companyId,
-        heartbeatRunId: nextRunId,
-        fastLeaseId: rotated!.id,
-        previousLeaseId: prevLeaseId,
-      });
-      expect(reverted).toBe(true);
+        // Outcome 1: environmentResumeLease rejects -> reverts speculative lease and restores retained predecessor despite inherited runnerTaskDispatched: true.
+        resumeBehavior = { kind: "reject", error: new Error("resume_rpc_transient_boom") };
+        await expect(acquireWithPreload(runRejectId)).rejects.toThrow("resume_rpc_transient_boom");
+        const afterRejectRows = await db.select().from(environmentLeases).where(eq(environmentLeases.environmentId, envId));
+        expect(afterRejectRows).toHaveLength(1);
+        expect(afterRejectRows[0]?.id).toBe(initial.lease.id);
+        expect(afterRejectRows[0]?.status).toBe("retained");
+        expect(afterRejectRows[0]?.releasedAt).toBeNull();
 
-      const [restoredPrev] = await db
-        .select()
-        .from(environmentLeases)
-        .where(eq(environmentLeases.id, prevLeaseId));
-      const [deletedFast] = await db
-        .select()
-        .from(environmentLeases)
-        .where(eq(environmentLeases.id, rotated!.id));
-      expect(deletedFast).toBeUndefined();
-      expect(restoredPrev?.status).toBe("retained");
-      expect(restoredPrev?.releasedAt).toBeNull();
-      expect(restoredPrev?.cleanupStatus).toBeNull();
-      expect(restoredPrev?.metadata?.reusableLeaseSuccessor).toBeUndefined();
+        // Outcome 2: environmentResumeLease returns a mismatched task ID -> reverts speculative rotation to retained and fails closed without a 2nd resume RPC.
+        const resumeCallsBeforeMismatch = resumeCalls;
+        resumeBehavior = { kind: "ok", providerLeaseId: "prov-lease-2", metadata: { remoteCwd: "/work-2" } };
+        await expect(acquireWithPreload(runReplacedId)).rejects.toThrow(
+          "Reusable sandbox lease ownership changed during acquisition.",
+        );
+        expect(resumeCalls - resumeCallsBeforeMismatch).toBe(1);
+        const afterMismatchRows = await db.select().from(environmentLeases).where(eq(environmentLeases.environmentId, envId));
+        expect(afterMismatchRows).toHaveLength(1);
+        expect(afterMismatchRows[0]?.id).toBe(initial.lease.id);
+        expect(afterMismatchRows[0]?.status).toBe("retained");
+
+        // Outcome 3: Happy path resume with metadata sync -> fast-rotated controller-fenced lease.
+        resumeBehavior = { kind: "ok", providerLeaseId: "prov-lease-1", metadata: { remoteCwd: "/work-2", generation: 3 } };
+        const happyResult = await acquireWithPreload(runHappyId);
+        expect(isFastRotatedControllerFencedLease(happyResult.lease)).toBe(true);
+        expect(happyResult.lease.metadata?.providerMetadata).toEqual({ remoteCwd: "/work-2", generation: 3 });
+
+        // Outcome 4: missing task ({ providerLeaseId: null }) -> reverts, releases old lease, and acquires replacement via environmentAcquireLease.
+        await markRetainedDispatched(happyResult.lease.id, happyResult.lease.metadata, runHappyId);
+        resumeBehavior = { kind: "missing" };
+        const missingReplacement = await acquireWithPreload(runMissingId);
+        expect(acquireCalls).toBe(2);
+        expect(missingReplacement.lease.providerLeaseId).toBe("prov-lease-2");
+        expect(missingReplacement.lease.status).toBe("active");
+        const [releasedPrior] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, happyResult.lease.id));
+        expect(releasedPrior?.status).toBe("released");
+      } finally {
+        unregisterProbe();
+      }
     } finally {
       unsubscribe();
       await db.$client.end();

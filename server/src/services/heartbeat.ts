@@ -3846,7 +3846,7 @@ export function heartbeatService(
           environment: {
             ...workspaceSelection,
             preverifiedAccessPromise: preverifiedEnvironmentAccessPromise,
-            ...(wave2?.preloadedPluginLeaseRows ? { preloadedPluginLeaseRows: wave2.preloadedPluginLeaseRows } : {}),
+            ...(wave1?.sidecar.preloadedPluginLeaseRows ? { preloadedPluginLeaseRows: wave1.sidecar.preloadedPluginLeaseRows } : {}),
           },
           config: {
             mergedConfig,

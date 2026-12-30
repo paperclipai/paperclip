@@ -2848,7 +2848,10 @@ export function environmentService(db: Db) {
                 AND el.heartbeat_run_id = ${input.heartbeatRunId}::uuid
                 AND el.status = 'active'
                 AND el.released_at IS NULL
-                AND coalesce((el.metadata->>'runnerTaskDispatched')::boolean, false) = false
+                AND (el.metadata -> 'pluginLeaseCleanupMethod') IS NULL
+                AND (el.metadata -> 'runnerTaskStartup') IS NULL
+                AND (el.metadata -> 'runnerTaskStartupCleanup') IS NULL
+                AND coalesce(el.metadata #>> '{runnerTaskIdentity,runId}', '') <> ${input.heartbeatRunId}
               RETURNING el.id
             ),
             restored AS (
