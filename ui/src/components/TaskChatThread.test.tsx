@@ -2339,15 +2339,17 @@ describe("TaskChatThread runtime transcript selection", () => {
   });
 
   it.each([
-    { conversationMode: false, runtimeMode: "legacy" as const, adapterType: "" },
-    { conversationMode: true, runtimeMode: "native" as const, adapterType: "paperclip_runner" },
-  ])("offers Muse connection links and Stop before pickup (chat=$conversationMode)", async ({ conversationMode, runtimeMode, adapterType }) => {
+    { conversationMode: false, runtimeMode: "legacy" as const, adapterType: "", cause: "muse_receiver_wait", label: "Waiting for Muse connection" },
+    { conversationMode: true, runtimeMode: "native" as const, adapterType: "paperclip_runner", cause: "muse_receiver_wait", label: "Waiting for Muse connection" },
+    { conversationMode: false, runtimeMode: "legacy" as const, adapterType: "", cause: "muse_stop_wait", label: "Confirm earlier Muse worker stopped" },
+    { conversationMode: true, runtimeMode: "native" as const, adapterType: "paperclip_runner", cause: "muse_stop_wait", label: "Review unresolved Muse effects" },
+  ])("offers Muse connection links and Stop before pickup for $cause (chat=$conversationMode)", async ({ conversationMode, runtimeMode, adapterType, cause, label }) => {
     const run = nativeRunningRun();
     const muse = museRunnerAgent(run.agentId);
     const onCancelRun = vi.fn(async () => {});
     const onAdd = vi.fn(async () => {});
     const execution: ExecutionProjection = {
-      phase: "queued", label: "Waiting for Muse connection", cause: "muse_receiver_wait", canStop: true,
+      phase: "queued", label, cause, canStop: true,
       lastConfirmedActivityAt: null, retryAt: null, attempt: 0, maxAttempts: 3, recoveryOwner: null,
       nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
     };

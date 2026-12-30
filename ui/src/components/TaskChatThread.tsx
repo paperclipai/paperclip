@@ -3165,11 +3165,12 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     ? provider : null;
   const delayedExternalPickup = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider" && !!externalProvider;
   const workingGrok = externalProvider === "grok_bot" && tailStatus === "running" && liveRun?.execution?.phase === "working";
-  const queuedMuseReceiver = tailStatus === "queued" && externalProvider === "muse" && liveRun?.execution?.cause === "muse_receiver_wait";
-  const queuedExternalChat = conversationMode && tailStatus === "queued" && !queuedMuseReceiver
+  const queuedMuseConnection = tailStatus === "queued" && externalProvider === "muse"
+    && (liveRun?.execution?.cause === "muse_receiver_wait" || liveRun?.execution?.cause === "muse_stop_wait");
+  const queuedExternalChat = conversationMode && tailStatus === "queued" && !queuedMuseConnection
     && (externalProvider === "grok_bot" || externalProvider === "muse");
   const providerLabel = externalProvider === "openai_dot" ? "Dot" : externalProvider === "muse" ? "Muse" : "Grok Bot";
-  const waitAction = tailAgent && (delayedExternalPickup || queuedMuseReceiver || queuedExternalChat || workingGrok)
+  const waitAction = tailAgent && (delayedExternalPickup || queuedMuseConnection || queuedExternalChat || workingGrok)
     && !aiConnectionRouterBindingSchema.safeParse(tailAgent.runtimeConfig?.aiConnection).success
     ? <>
         {workingGrok && (conversationMode || queuedMessageQueue) && (
