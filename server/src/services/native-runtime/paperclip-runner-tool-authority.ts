@@ -551,7 +551,30 @@ type ContextAccessSource = {
   run: { responsibleUserId: string | null; contextSnapshot?: unknown };
 };
 
-const REQUEST_WORDING = "The person sees only the card, often in another conversation, and not your progress messages. When work cannot go on, the first sentence says what is missing and that the work waits for it. When you ask which one they mean, offer the ones you found as options. When an option or next step happens on another Paperclip page, put a Markdown link to that page in the card's description.";
+const REQUEST_WORDING = "The person sees only the card, often in another conversation, and not your progress messages. When work cannot go on, the first sentence says what is missing and that the work waits for it. When you ask which one they mean, offer the ones you found as options. When an option or next step happens on another Paperclip page, put a Markdown link to that page in prompt or, for questions, in payload.questionSet.description. Option labels do not show links.";
+const REQUEST_SUMMARY_MAX_LENGTH = 1000;
+
+function joinCardText(first: unknown, second: string): string {
+  const text = typeof first === "string" ? first.trim() : "";
+  if (!text || second.includes(text)) return second;
+  return text.includes(second) ? text : `${text}\n\n${second}`;
+}
+
+function placeQuestionDescription(prompt: string, payload: Record<string, unknown>) {
+  const { description: supplied, ...rest } = payload;
+  const description = typeof supplied === "string" ? supplied.trim() : "";
+  if (!description) return { summary: prompt, payload };
+  const questionSet = record(payload.questionSet);
+  if (Object.keys(questionSet).length > 0) {
+    return { summary: prompt, payload: { ...rest, questionSet: { ...questionSet, description: joinCardText(questionSet.description, description) } } };
+  }
+  const summary = joinCardText(prompt, description);
+  if (summary.length > REQUEST_SUMMARY_MAX_LENGTH) {
+    throw unprocessable("The card cannot show payload.description beside payload.questions at this length. Send payload.questionSet instead and put this text in payload.questionSet.description.");
+  }
+  return { summary, payload: rest };
+}
+
 const MUSE_HISTORY_BATCH_LIMIT = 50;
 
 export class PaperclipRunnerToolAuthority {
@@ -5254,6 +5277,9 @@ export class PaperclipRunnerToolAuthority {
         if (kind === "request_confirmation" && normalizedPayload.secretProposal !== undefined) {
           throw unprocessable("payload.secretProposal is server-owned metadata and cannot be supplied when creating an interaction");
         }
+        const card = kind === "ask_user_questions"
+          ? placeQuestionDescription(prompt, normalizedPayload)
+          : { summary: prompt, payload: normalizedPayload };
         let replayAcceptedInteractionIds: string[] = [];
         try {
           const execution = parseNativeExecutionInput(record(context.run.runnerProfileJson).nativeExecutionInput);
@@ -5272,11 +5298,11 @@ export class PaperclipRunnerToolAuthority {
           idempotencyKey,
           sourceRunId: this.binding.runId,
           title: requiredString(input.title),
-          summary: prompt,
+          summary: card.summary,
           ...(input.resolverPolicy === undefined ? {} : { resolverPolicy: input.resolverPolicy }),
           continuationPolicy: requiredString(input.continuationPolicy),
           payload: {
-            ...normalizedPayload,
+            ...card.payload,
             version: 1,
             prompt,
             ...(kind === "request_confirmation" ? {

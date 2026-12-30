@@ -51,6 +51,7 @@ import {
   provesNoRunProviderWorkInDb,
   replayPersistedPrpEvents,
 } from "./paperclip-control-plane-completion.js";
+import { tryFastCheckpointNativeSession } from "./paperclip-control-plane-checkpoint-fast.js";
 
 export interface PaperclipControlPlaneBinding {
   companyId: string;
@@ -376,6 +377,20 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     const publication = this.#taskSessionPublication && eligibleNativeTaskSessionPublication(snapshot)
       ? this.#taskSessionPublication : null;
     if (publication && !this.#taskSessionPublicationOwner) throw new Error("native_task_session_publication_owner_required");
+    if (
+      !publication &&
+      !snapshot.semanticResult &&
+      (await tryFastCheckpointNativeSession({
+        db: this.#db,
+        binding: this.#binding,
+        snapshot,
+        nativeRecovery: this.#nativeRecovery,
+        signal: options?.signal,
+        assertActive: () => this.#assertActive(options),
+      }))
+    ) {
+      return;
+    }
     await this.#db.transaction(async (tx) => {
       const recovery = this.#nativeRecovery;
       const owner = recovery?.owner ?? (publication ? this.#taskSessionPublicationOwner : undefined);
