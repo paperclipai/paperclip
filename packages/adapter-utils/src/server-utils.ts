@@ -3991,7 +3991,7 @@ export function ensurePathInEnv(
 ): NodeJS.ProcessEnv {
   const pathValue = pathValueFromEnv(env, platform);
   if (platform !== "win32") {
-    if (pathValue !== undefined) return env;
+    if (pathValue) return env;
     return { ...env, PATH: defaultPathForPlatform() };
   }
 

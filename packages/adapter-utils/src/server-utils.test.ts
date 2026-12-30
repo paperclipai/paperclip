@@ -115,11 +115,11 @@ describe("PATH environment-key normalization", () => {
     ).toBe("C:\\Path");
   });
 
-  it("preserves an explicitly empty PATH on POSIX", () => {
+  it("preserves empty PATH for lookup but restores the launch fallback on POSIX", () => {
     const env = { PATH: "", Path: "/tools" };
 
     expect(pathValueFromEnv(env, "linux")).toBe("");
-    expect(ensurePathInEnv(env, "linux")).toBe(env);
+    expect(ensurePathInEnv(env, "linux").PATH).toBeTruthy();
   });
 
   it("normalizes Windows PATH aliases before spawning children", () => {
