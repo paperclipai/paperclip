@@ -169,7 +169,15 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
   return sentences.some((sentence, index) => {
     const file = /\b(?:files?|attachments?|downloads?|pdf|spreadsheets?|workbooks?|slide decks?|powerpoints?|docx|xlsx|csv)\b|\b[^\s/]+\.(?:md|txt|json|pdf|docx?|xlsx?|csv|pptx?|png|jpe?g|svg|zip)\b/giu;
     const outputs = sentence.split(/(?:[;,]|\bbut\b)/iu).flatMap(clause => {
-      const creates = [...clause.matchAll(/\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b/giu)];
+      const creates = [...clause.matchAll(/\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b(?!\.\w)/giu)]
+        .filter(verb => {
+          if (!/^(?:export|build)$/iu.test(verb[0])) return true;
+          const before = clause.slice(0, verb.index);
+          if (/\b(?:a|an|the|its|their|our|your|my)\s+$/iu.test(before)) return false;
+          const after = clause.slice(verb.index + verb[0].length);
+          return !/\b(?:downloads?|uploads?|imports?|attachments?|files?|documents?|reports?|screens?)\s+or\s+$/iu.test(before)
+            || !/^\s+(?:(?:already|also|currently)\s+)?(?:has|had|is|was|reads|uses|shows|contains)\b/iu.test(after);
+        });
       return creates.flatMap((create, createIndex) => {
         const before = clause.slice(0, create.index);
         if (/\b(?:do not|don['’]t|never|no need to)\s*$/iu.test(before)) return [];
@@ -217,7 +225,11 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
             const directObject = /^\s*(?:(?:a|an|the|my|your|our|their|his|her|its|this|that)\s+(?:(?:new|separate|downloadable|attached)\s+)*([\p{L}\p{N}_-]+\s+)?|(?:(?:new|separate|downloadable|attached)\s+)*)["'`*]*(?:[^\s]*\/)?$/iu.exec(prefix);
             if (!destination && (!directObject || inputReference.test(directObject[1] ?? ""))) return false;
           } else if (!destination && inputReference.test(prefix)) return false;
-          if (/^files?$/iu.test(match[0]) && /^\s+(?:tools?|permissions?|systems?|formats?|names?|paths?|types?|sizes?|descriptors?)\b/iu.test(suffix)) return false;
+          if (/^files?$/iu.test(match[0])) {
+            if (/^:(?:line\b|\d)/iu.test(suffix)) return false;
+            if (/^\s+and\s+line\b/iu.test(suffix) && /\b(?:by|at|per|cite|cites|citing)\s+(?:(?:the|each|its|their)\s+)?$/iu.test(prefix)) return false;
+            if (/^\s+(?:tools?|permissions?|systems?|formats?|names?|paths?|types?|sizes?|descriptors?)\b/iu.test(suffix)) return false;
+          }
           return true;
         });
         const publication = /\b(?:downloadable|attached|attach|export|send|provide|return|give|publish)\b/iu.test(create[0] + output);

@@ -3,6 +3,13 @@ import { explicitlyRequestsFileOutput, explicitlyRequestsTaskDocumentOutput } fr
 
 describe("explicit file output requirements", () => {
   it.each([
+    "Export the findings as a CSV file and cite each source at file:line.",
+    "Review the changes by file and line. Export the review as review.md and attach it.",
+    "Create a file and line up its columns.",
+    "Write a summary of the export to report.md.",
+    "Open the report or export out/report.pdf.",
+    "You must each export report.pdf.",
+    "Attach the build log as build.txt.",
     "Prepare a requested file",
     "Make a Markdown file named checklist.md with three items.",
     "Write connection-proof.json with the computed result.",
@@ -76,6 +83,12 @@ describe("explicit file output requirements", () => {
     expect(explicitlyRequestsFileOutput(objective)).toBe(true);
   });
   it.each([
+    "A second assembly of figures a screen or export already has is a FAIL naming the assembler at file:line.",
+    "Export the verdict and cite each defect at file:line.",
+    "Export the verdict and cite each defect at file:12.",
+    "Export the verdict and cite each defect by file and line.",
+    "Write a summary of the export shown in ledger.csv.",
+    "A screen whose figures feed a download or export reads them through one assembler (guide.md).",
     "Explain how a newsletter works",
     "Read the file and explain what it does.",
     "Review the PDF and answer in the chat.",

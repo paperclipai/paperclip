@@ -567,6 +567,16 @@ describe("native final-response feedback", () => {
         .resolves.toContain("Completion report accepted");
     }
   });
+  it("accepts a published review with source citations unless a file is also requested", async () => {
+    const value = await fixture();
+    const objective = "Export the verdict and cite each defect at file:line.";
+    const report = { ...done, evidence: [{ ref: "https://github.com/example/project/issues/42#issuecomment-1" }] };
+    const binding = { ...value, objective, semanticToolReceipts: {} };
+    await expect(validateNativeDeliverableEvidence(db, binding, report)).resolves.toBeUndefined();
+    await expect(validateNativeDeliverableEvidence(db, {
+      ...binding, objective: objective + " Export the review as review.md and attach it.",
+    }, report)).rejects.toThrow("no accessible delivery evidence");
+  });
   it("does not use a published document link as the requested downloadable file", async () => {
     const value = await fixture();
     await db.update(issues).set({ description: "Save a document on this task. Export the results as a CSV." }).where(eq(issues.id, value.issueId));
