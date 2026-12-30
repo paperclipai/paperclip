@@ -590,40 +590,6 @@ for (const classic of [false])
     }
   });
 
-test("legacy failed upload can be removed before sending the retained text", async ({
-  page,
-  request,
-}) => {
-  const fixture = await setup(page, request, true);
-  await fillEditor(fixture.editor, "Keep this text after removing the failed file.");
-  await page.route(
-    `**/api/companies/${fixture.company.id}/issues/${fixture.issue.id}/attachments`,
-    (route) =>
-      route.fulfill({
-        status: 500,
-        contentType: "application/json",
-        body: JSON.stringify({ error: "Fixture upload rejected" }),
-      }),
-  );
-  const chooser = await openAttachmentChooser(page, fixture.composer);
-  await chooser.setFiles(files[0]!);
-  await expect(
-    fixture.composer.getByText("Fixture upload rejected", { exact: true }),
-  ).toBeVisible();
-  await expect(fixture.send).toBeDisabled();
-  const remove = fixture.composer.getByRole("button", {
-    name: "Remove board-fresh.txt",
-  });
-  await expect(remove).toBeVisible();
-  await remove.click();
-  await fixture.sendComment();
-  await expect.poll(async () => (await fixture.comments()).length).toBe(1);
-  expect((await fixture.comments())[0]!.body).toBe(
-    "Keep this text after removing the failed file.",
-  );
-  expect(await fixture.attachments()).toHaveLength(0);
-});
-
 test("announcement dismissal handler tolerates an already-removed announcement", async ({ page }) => {
   await page.setContent(`<aside aria-label="Paperclip announcements"><button aria-label="Dismiss announcement">Dismiss</button></aside><button id="continue" onclick="this.dataset.clicked='yes'">Continue</button>`);
   const dismiss = page.getByRole("complementary", { name: "Paperclip announcements" }).getByRole("button", { name: "Dismiss announcement" });

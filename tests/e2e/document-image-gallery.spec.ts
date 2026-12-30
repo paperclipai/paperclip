@@ -110,13 +110,6 @@ for (const mode of ["desktop", "mobile"] as const) {
       await page.reload();
       await expect(gallery).toContainText("2 / 3");
       await gallery.getByRole("button", { name: "Close", exact: true }).click();
-      if (mode === "classic") {
-        await page.getByRole("button", { name: "Return to latest", exact: true }).click();
-        await expect(page.getByRole("heading", { name: "New revision", exact: true })).toBeVisible();
-        await page.goto(`${taskPath}#document-design&revision=${saved.latestRevisionId}&interaction=another-review&image=1`);
-        await expect(gallery).toContainText("1 / 3");
-        await gallery.getByRole("button", { name: "Close", exact: true }).click();
-      }
       await page.goto(`${taskPath}#document-design&image=100`);
       await page.reload();
       await expect(page.getByRole("heading", { name: "New revision", exact: true })).toBeVisible();
