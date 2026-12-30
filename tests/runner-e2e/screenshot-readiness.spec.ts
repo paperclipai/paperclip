@@ -109,6 +109,7 @@ test("the current task is identifiable before and after its heading enters the b
     `);
     await waitForTaskIdentity(page, route, "RUN-1", 500);
     await waitForTaskChatRendered(page, "Saved task", 500);
+    await expect(waitForTaskChatRendered(page, "Unrelated task", 150)).rejects.toThrow();
   }
 });
 

@@ -2960,7 +2960,9 @@ describe("PaperclipControlPlanePort conformance", () => {
 
   it.each(["saved document", "registered attachment", "plain Ask"] as const)(
     "accepts native completion with %s", async (delivery) => {
-    const objective = delivery === "plain Ask" ? "What is two plus two?" : "Create a Markdown briefing document on this task.";
+    const objective = delivery === "plain Ask" ? "What is two plus two?" : delivery === "saved document"
+      ? "Create a Markdown briefing document on this task. If the push fails, publish tested file changes through the Git API."
+      : "Create a Markdown briefing document on this task.";
     const { companyId, agentId, issueId, runId, port, result } = await prepareFirstTaskCompletion("ordinary task", objective);
     await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId));
     const report: PrpStructuredRunResult = { ...result, evidence: [{ ref: "provider:opencode:agent-message" }], artifacts: [] };

@@ -36,7 +36,7 @@ import {
   type ChatProvider,
   type ConnectionRequiredUserAction,
 } from "@paperclipai/shared";
-import { validate } from "../middleware/validate.js";
+import { noFieldsBodySchema, validate } from "../middleware/validate.js";
 import {
   chatChannelService,
   type ChatChannelService,
@@ -565,7 +565,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
       );
   });
 
-  router.post("/chat-endpoints/:endpointId/provider-work/:actionId/retry", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/provider-work/:actionId/retry"), validate(z.object({}).strict()), async (req, res) => {
+  router.post("/chat-endpoints/:endpointId/provider-work/:actionId/retry", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/provider-work/:actionId/retry"), validate(noFieldsBodySchema), async (req, res) => {
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.json(await service.retrySlackFormReceipt(endpointId(req), String(req.params.actionId), connectionRequestContext(req)));
   });

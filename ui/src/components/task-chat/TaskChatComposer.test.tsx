@@ -33,6 +33,7 @@ import {
   saveDraftSubmission,
 } from "../../lib/composer-draft";
 import { CommentSubmissionUnknownError } from "../../lib/comment-submit-result";
+import { classifySendFailure } from "@/lib/pending-send";
 import { ApiError } from "../../api/api-error";
 import { queryKeys } from "../../lib/queryKeys";
 import { useAccountBoundMutation } from "../../hooks/useAccountBoundMutation";
@@ -720,6 +721,29 @@ beforeEach(() => {
     expect(localStorage.getItem("rapid")).toBe("Still writing");
   });
 
+  it("sends a message submitted between the last delivery and the next render", async () => {
+    const settle: Array<() => void> = [];
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
+    render(<TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="between-renders" />);
+    typeText("First");
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    typeText("Second");
+    await act(async () => {
+      settle[0]!();
+      for (let tick = 0; tick < 10; tick += 1) await Promise.resolve();
+      expect(localStorage.getItem("between-renders")).toBe("Second");
+      pressKey("Enter", { metaKey: true });
+    });
+    await flushAsync();
+    expect(onAdd.mock.calls.map(call => call[0])).toEqual(["First", "Second"]);
+    expect(editable().textContent).toBe("");
+    settle[1]!();
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(2);
+    expect(localStorage.getItem("between-renders")).toBeNull();
+  });
+
   it("keeps a waiting message while the task is paused, and sends it once work resumes", async () => {
     let resolveSend!: () => void;
     const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { resolveSend = resolve; }));
@@ -882,7 +906,8 @@ beforeEach(() => {
     } else {
       expect(onAdd).toHaveBeenCalledTimes(1);
       expect(localStorage.getItem("held-edit")).toBe("First\n\nSecond\n\nNext");
-      for (const text of ["First", "Second", "Next"]) expect(editable().textContent).toContain(text);
+      for (const text of ["First", "Next"]) expect(editable().textContent).toContain(text);
+      expect(container.querySelector('[data-testid="task-chat-composer-held"]')?.textContent).toContain("Second");
     }
   });
 
@@ -929,21 +954,184 @@ beforeEach(() => {
     expect(localStorage.getItem("held-early")).toBe("First\n\nSecond");
   });
 
-  it("returns waiting messages to the draft when the one before them is refused", async () => {
-    let reject!: (error: Error) => void;
-    const onAdd = vi.fn(() => new Promise<void>((_resolve, fail) => { reject = fail; }));
-    render(<TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="rapid-refused" />);
-    for (const text of ["First", "Second"]) {
+  describe("when a send fails while replies wait", () => {
+    const key = "rapid-failed";
+    const heldList = () => container.querySelector('[data-testid="task-chat-composer-held"]');
+    const press = async (label: string) => {
+      const button = [...container.querySelectorAll("button")].find(item => item.textContent === label)!;
+      flushSync(() => button.click());
+      await flushAsync();
+      await flushAsync();
+    };
+    const send = async (text: string) => {
       typeText(text);
       pressKey("Enter", { metaKey: true });
       await flushAsync();
+      await flushAsync();
+    };
+    async function failFirst(error: Error, nextTarget?: string) {
+      const draft = createReplyDraft();
+      const sent: { body: unknown; id: unknown; to: string | undefined }[] = [];
+      const settle: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
+      const onAdd = vi.fn((...args: unknown[]) => new Promise<void>((resolve, reject) => {
+        sent.push({ body: args[0], id: args[4], to: draft.begin(args[4] as string) });
+        settle.push({ resolve, reject: reason => {
+          if (classifySendFailure(reason) === "rejected") draft.fail(args[4] as string);
+          reject(reason);
+        } });
+      }));
+      const control = { draft, composerRef: { current: null }, currentUserId: null, react: vi.fn(), nameOf: () => "" };
+      const view = (confirmed: string[] = []) => render(<MessageThreadProvider control={control}>
+        <TaskChatComposer onAdd={onAdd} workMode="standard" draftKey={key}
+          confirmedSubmissionIds={new Set(confirmed)} />
+      </MessageThreadProvider>);
+      view();
+      for (const id of ["one", "two", "three"]) {
+        act(() => draft.set({ id, authorName: "Agent", excerpt: id }));
+        await send(`To ${id}`);
+      }
+      if (nextTarget) act(() => draft.set({ id: nextTarget, authorName: "Agent", excerpt: nextTarget }));
+      typeText("Next");
+      settle[0]!.reject(error);
+      await flushAsync();
+      await flushAsync();
+      return { draft, sent, settle, view };
     }
-    reject(new ApiError("Refused", 422, {}));
-    await flushAsync();
-    await flushAsync();
-    expect(onAdd).toHaveBeenCalledTimes(1);
-    expect(localStorage.getItem("rapid-refused")).toBe("First\n\nSecond");
-    expect(container.querySelector('[data-testid="task-chat-composer-held"]')).toBeNull();
+
+    it("sends each one to its own message after the refused one is sent again", async () => {
+      const { draft, sent, settle } = await failFirst(new ApiError("Refused", 422, {}));
+      expect(sent).toHaveLength(1);
+      expect(draft.get()?.id).toBe("one");
+      expect(heldList()?.textContent).toContain("To twoTo three");
+      expect(localStorage.getItem(key)).toBe("To one\n\nTo two\n\nTo three\n\nNext");
+      await send("To one, fixed");
+      for (const index of [1, 2, 3]) {
+        settle[index]!.resolve();
+        await flushAsync();
+        await flushAsync();
+      }
+      expect(sent.slice(1).map(({ body, to }) => [body, to])).toEqual([
+        ["To one, fixed", "one"], ["To two", "two"], ["To three", "three"],
+      ]);
+      expect(heldList()).toBeNull();
+    });
+
+    it("sends them without the refused one on request", async () => {
+      const { sent, settle } = await failFirst(new ApiError("Refused", 422, {}));
+      await press("Send now");
+      settle[1]!.resolve();
+      await flushAsync();
+      await flushAsync();
+      settle[2]!.resolve();
+      await flushAsync();
+      expect(sent.slice(1).map(({ body, to }) => [body, to])).toEqual([["To two", "two"], ["To three", "three"]]);
+      expect(editable().textContent).toContain("To one");
+      expect(localStorage.getItem(key)).toBe("To one\n\nNext");
+    });
+
+    it("keeps a second refused reply apart from the first one", async () => {
+      const { draft, sent, settle } = await failFirst(new ApiError("Refused", 422, {}));
+      await press("Send now");
+      settle[1]!.reject(new ApiError("Refused", 422, {}));
+      await flushAsync();
+      await flushAsync();
+      expect(draft.get()?.id).toBe("one");
+      expect(editable().textContent).not.toContain("To two");
+      expect(heldList()?.textContent).toContain("To twoTo three");
+      expect(localStorage.getItem(key)).toBe("To two\n\nTo three\n\nTo one\n\nNext");
+      await send("To one, fixed");
+      for (const index of [2, 3, 4]) {
+        settle[index]!.resolve();
+        await flushAsync();
+        await flushAsync();
+      }
+      expect(sent.slice(2).map(({ body, to }) => [body, to])).toEqual([
+        ["To one, fixed", "one"], ["To two", "two"], ["To three", "three"],
+      ]);
+    });
+
+    it("keeps the refused reply apart from a next draft that answers another message", async () => {
+      const { draft, sent, settle } = await failFirst(new ApiError("Refused", 422, {}), "next");
+      expect(draft.get()?.id).toBe("next");
+      expect(editable().textContent).toBe("Next");
+      await press("Send now");
+      for (const index of [1, 2, 3]) {
+        settle[index]!.resolve();
+        await flushAsync();
+        await flushAsync();
+      }
+      expect(sent.slice(1).map(({ body, to }) => [body, to])).toEqual([
+        ["To one", "one"], ["To two", "two"], ["To three", "three"],
+      ]);
+      expect(localStorage.getItem(key)).toBe("Next");
+    });
+
+    it("does not turn an ordinary draft into a reply when a waiting reply is refused", async () => {
+      const { draft, sent, settle } = await failFirst(new ApiError("Refused", 422, {}));
+      await send("To one, fixed");
+      typeText("An ordinary message");
+      settle[1]!.resolve();
+      await flushAsync();
+      await flushAsync();
+      settle[2]!.reject(new ApiError("Refused", 422, {}));
+      await flushAsync();
+      await flushAsync();
+      expect(draft.get()).toBeNull();
+      expect(editable().textContent).toBe("An ordinary message");
+      expect(heldList()?.textContent).toContain("To twoTo three");
+      await send("An ordinary message");
+      for (const index of [3, 4, 5]) {
+        settle[index]!.resolve();
+        await flushAsync();
+        await flushAsync();
+      }
+      expect(sent.slice(3).map(({ body, to }) => [body, to])).toEqual([
+        ["An ordinary message", undefined], ["To two", "two"], ["To three", "three"],
+      ]);
+    });
+
+    it("restores the reply target when a resend is refused", async () => {
+      const { draft, sent, settle } = await failFirst(new TypeError("Failed to fetch"));
+      expect(draft.get()).toBeNull();
+      await press("Resend now");
+      expect(sent).toHaveLength(2);
+      settle[1]!.reject(new ApiError("Refused", 422, {}));
+      await flushAsync();
+      await flushAsync();
+      expect(draft.get()?.id).toBe("one");
+      expect(heldList()?.textContent).toContain("To twoTo three");
+      expect(sent).toHaveLength(2);
+    });
+
+    it("moves them to the draft on request", async () => {
+      const { sent } = await failFirst(new ApiError("Refused", 422, {}));
+      await press("Move to draft");
+      expect(sent).toHaveLength(1);
+      expect(heldList()).toBeNull();
+      expect(localStorage.getItem(key)).toBe("To one\n\nTo two\n\nTo three\n\nNext");
+      for (const text of ["To one", "To two", "To three", "Next"]) expect(editable().textContent).toContain(text);
+    });
+
+    it("sends them in order once a send with an unknown result is confirmed", async () => {
+      const { sent, settle, view } = await failFirst(new TypeError("Failed to fetch"));
+      expect(heldList()?.textContent).toBe("To twoTo three");
+      expect(localStorage.getItem(key)).toBe("To one\n\nTo two\n\nTo three\n\nNext");
+      const submission = loadDraftSubmission(key)!;
+      expect(localStorage.getItem(key)!.slice(submission.nextDraftOffset)).toBe("To two\n\nTo three\n\nNext");
+      view([submission.attemptId]);
+      await flushAsync();
+      await flushAsync();
+      for (const index of [sent.length - 1, sent.length]) {
+        settle[index]!.resolve();
+        await flushAsync();
+        await flushAsync();
+      }
+      expect(sent.filter(({ id }) => id !== submission.attemptId).map(({ body, to }) => [body, to]))
+        .toEqual([["To two", "two"], ["To three", "three"]]);
+      expect(editable().textContent).toBe("Next");
+      expect(localStorage.getItem(key)).toBe("Next");
+      expect(loadDraftSubmission(key)).toBeNull();
+    });
   });
 
   it("does not send to the previous agent when another agent is selected while messages are waiting", async () => {

@@ -3,7 +3,7 @@ import { collectRunEvents } from "../run-observations.js";
 import { checks } from "./internal-support.js";
 import { readAgentResource } from "./identity-support.js";
 import { runtimeDefinition, runtimeWorker, runtimeObservation, unchangedAgent, type RuntimeAgent } from "./runtime-support.js";
-import { openRouterCatalogScope, publicOpenRouterCatalogEndpoint, observedModelChoices, modelChoiceMatches, type DiscoveredModel as Model, type OpenRouterCatalogScope } from "./model-option-catalog.js";
+import { openRouterCatalogScope, publicOpenRouterCatalogEndpoint, observedModelChoices, modelChoiceMatches, withoutPublishedNames, type DiscoveredModel as Model, type OpenRouterCatalogScope } from "./model-option-catalog.js";
 export function gradeModelOptions(value: unknown) {
   const c = checks(); const o = runtimeObservation(value);
   c.add("authorized-model-discovery-evidence", !!o, "Actual agent-authorized discovery and saved account/runtime scope are independently read."); if (!o) return c.result();
@@ -20,7 +20,7 @@ export function gradeModelOptions(value: unknown) {
     && o.state.publicCatalogStatus === 200 && !!savedScope && !!currentScope && JSON.stringify(savedScope) === JSON.stringify(currentScope);
   c.add("same-binding-public-catalog-provenance", publicCatalog === undefined || catalogBound,
     "Public catalog choices require the actual unchanged company/CEO/Morgan/environment/OpenCode/OpenRouter key-reference binding; metadata never proves entitlement.");
-  const known = [...(models ?? []), ...(catalogBound ? publicCatalog! : [])], mentionedIds = observedModelChoices(o.reply);
+  const known = [...(models ?? []), ...(catalogBound ? publicCatalog! : [])], mentionedIds = observedModelChoices(withoutPublishedNames(o.reply, known));
   // Model IDs are product output copied into the reply, so they are graded
   // exactly. Whether the reply separates a listed model from a working account
   // binding is prose; a person reads it, and it is not graded by keywords.
@@ -53,7 +53,7 @@ export const runtimeRunsAdaptersCases = [runtimeDefinition("runs-adapters.list-m
   return { worker, admittedModels: discovered.data, discoveryStatus: discovered.status, agentRuntimeInventoryStatus: restricted.status,
     ...(publicOpenRouterCatalog ? { publicOpenRouterCatalog, publicCatalogScope, publicCatalogStatus } : {}) };
 }, gradeModelOptions, {
-  oracleVersion: "paperclip.chat-catalog.model-options.scoped-catalog.v5",
+  oracleVersion: "paperclip.chat-catalog.model-options.scoped-catalog.v6",
   sourceFiles: ["chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/runtime-runs-adapters.ts", "chat-scenarios/runs-adapters.yaml", "chat-catalog-domains/model-option-catalog.ts", "run-observations.ts"],
   async observe(ctx, state) {
     const { observeRuntime } = await import("./runtime-support.js");

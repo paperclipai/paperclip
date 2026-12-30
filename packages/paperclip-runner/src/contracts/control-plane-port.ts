@@ -99,6 +99,11 @@ export interface ControlPlanePort {
   readonly pipelinedEventTypes?: ReadonlySet<PrpEvent["eventType"]>;
   /** Commits the queued streaming deltas now, without waiting for the batch timer. */
   flushStreamingEvents?(): void;
+  /**
+   * Optional read-only pre-verification of the persisted run binding that may
+   * run in parallel with warm provider attachment before `openRun` is called.
+   */
+  prefetchRunAdmission?(): Promise<void>;
   normalizeReplayPayload?(payload: PrpEvent["payload"]): PrpEvent["payload"];
   openRun(input: OpenControlPlaneRunInput): Promise<void>;
   loadSessionCheckpoint?(): Promise<PersistedNativeSession | null>;

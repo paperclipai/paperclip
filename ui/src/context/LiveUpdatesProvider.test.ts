@@ -264,6 +264,26 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     }
     client.clear();
   });
+  it.each([
+    ["join_request", "join.approved", true],
+    ["company_membership", "company_member.access_updated", true],
+    ["company_membership", "company_member.archived", true],
+    ["join_request", "join.rejected", false],
+    ["issue", "issue.comment_added", false],
+  ])("refreshes the cached list of people when who is in the company changes: %s %s", (entityType, action, refresh) => {
+    const client = new QueryClient();
+    const people = queryKeys.access.companyUserDirectory("company-1");
+    const members = queryKeys.access.companyMembers("company-1");
+    const otherCompany = queryKeys.access.companyUserDirectory("company-2");
+    for (const key of [people, members, otherCompany]) client.setQueryData(key, { users: [] });
+    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
+      entityType, entityId: "entity-1", action, actorType: "user", actorId: "user-2",
+    }, { userId: "user-1", agentId: null });
+    expect(client.getQueryState(people)?.isInvalidated).toBe(refresh);
+    expect(client.getQueryState(members)?.isInvalidated).toBe(refresh);
+    expect(client.getQueryState(otherCompany)?.isInvalidated).toBe(false);
+    client.clear();
+  });
   it("refreshes personal membership state when a primary changes on another device", () => {
     const client = new QueryClient();
     const invalidate = vi.spyOn(client, "invalidateQueries");
@@ -705,6 +725,33 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     expect(client.getQueryData(queryKeys.liveRuns("company-1"))).toEqual([
       expect.objectContaining({ startupStage: "restoring_session", startupSessionResumed: false }),
     ]);
+  });
+
+  it("leaves cached runs alone when streamed output only moves the activity time a little", () => {
+    const client = new QueryClient();
+    const keys = [queryKeys.liveRuns("company-1"), queryKeys.issues.liveRuns("issue-1")];
+    const activeRunKey = queryKeys.issues.activeRun("issue-1");
+    const run = { id: "run-1", status: "running", currentToolName: null, lastEventAt: "2026-04-06T12:00:00.000Z" };
+    for (const key of keys) client.setQueryData(key, [run]);
+    client.setQueryData(activeRunKey, run);
+    const read = () => [...keys, activeRunKey].map((key) => client.getQueryData(key));
+    const patch = (second: number, currentToolName: string | null = null) =>
+      __liveUpdatesTestUtils.applyRunLiveStatusPatchToCaches(client, "company-1", "/", {
+        runId: "run-1", agentId: "agent-1", issueId: "issue-1", currentToolName,
+        lastEventAt: `2026-04-06T12:00:0${second}.000Z`,
+      });
+
+    const before = read();
+    expect(patch(4)).toBe(true);
+    read().forEach((value, index) => expect(value).toBe(before[index]));
+
+    expect(patch(4, "bash")).toBe(true);
+    expect(client.getQueryData(activeRunKey)).toMatchObject({ currentToolName: "bash" });
+
+    patch(9, "bash");
+    expect(client.getQueryData(activeRunKey)).toMatchObject({ lastEventAt: "2026-04-06T12:00:09.000Z" });
+    expect(client.getQueryData(keys[0])).toEqual([expect.objectContaining({ lastEventAt: "2026-04-06T12:00:09.000Z" })]);
+    client.clear();
   });
 
   it("refreshes the task's execution projection when assignment progress changes", () => {

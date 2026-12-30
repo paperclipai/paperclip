@@ -111,3 +111,16 @@ it("omits the side panel button on the hover card and opens in the side panel on
   expect(titleClick.defaultPrevented).toBe(true);
   expect(open).toHaveBeenCalledWith({ taskRef: "ACM-2", title: "Other task" });
 });
+
+it.each([
+  ["See comment cde9461d-bc3f-4a1b-9c2d-0123456789ab for the request.", "See comment for the request."],
+  ["Write the FAQ (source comment cde9461d-bc3f-4a1b-9c2d-0123456789ab).", "Write the FAQ."],
+  ["Request ID: `cde9461d-bc3f-4a1b-9c2d-0123456789ab`. Keep it short.", "Request ID. Keep it short."],
+  ["Read /files/cde9461d-bc3f-4a1b-9c2d-0123456789ab/notes first.", "Read /files/cde9461d-bc3f-4a1b-9c2d-0123456789ab/notes first."],
+])("leaves record IDs out of the preview text of %s", async (description, shown) => {
+  const issue = { id: "one", title: "FAQ", updatedAt: new Date(0), status: "todo", priority: "medium", identifier: "ACM-2", description };
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={client}><IssueQuicklookCard issue={issue} linkTo="/issues/ACM-2" /></QueryClientProvider></MemoryRouter>,
+  ));
+  expect(container.querySelector('[data-slot="task-preview-description"]')?.textContent).toBe(shown);
+});

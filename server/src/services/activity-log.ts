@@ -382,6 +382,38 @@ export async function logActivity(
   return activity;
 }
 
+export async function prepareTransactionalIssueActivityWrite(
+  tx: Db,
+  input: LogActivityInput,
+  postCommitPublications?: ActivityPublication[],
+  options?: PersistActivityOptions,
+): Promise<{ executeInsert: () => Promise<{ id: string } | undefined> }> {
+  const prepared = await prepareActivityRow(tx, input, options);
+  await notifyIssueActivitySideEffects(tx, input);
+  const publication = buildActivityPublication(
+    input,
+    prepared.redactedDetails,
+    prepared.responsibleUserId,
+  );
+  const row = buildActivityLogRow(prepared);
+  return {
+    executeInsert: () =>
+      tx
+        .insert(activityLog)
+        .values(row)
+        .returning({ id: activityLog.id })
+        .execute()
+        .then((rows) => {
+          if (postCommitPublications) {
+            postCommitPublications.push(publication);
+          } else {
+            publishActivity(publication);
+          }
+          return rows[0];
+        }),
+  };
+}
+
 export async function logActivitiesBatch(
   db: Db,
   inputs: LogActivityInput[],

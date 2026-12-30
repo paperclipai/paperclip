@@ -226,13 +226,13 @@ describe("native workspace export warm reuse fence", () => {
     expect(f.call.mock.calls.map(call => call[1])).toEqual(["environmentResumeLease"]);
   });
 
-  it.each(["grok_bot", "muse"])("does not fence an exactly bound workspace-less %s run", async kind => {
+  it.each(["grok_bot", "claude_duet", "muse"])("does not fence an exactly bound workspace-less %s run", async kind => {
     const f = await seed(true);
     const binding = { runId: f.runId, companyId: f.input.companyId, agentId: f.input.agentId, issueId: f.input.issueId };
     const profile = { nativeWorkspaceSync: f.reference, nativeExecutionInput: {
       schema: kind === "muse" ? "paperclip.native-execution-input.v8" : "paperclip.native-execution-input.v6",
       binding, workspace: { access: "none", cwd: null }, provider: { kind, bridgeRevision: "muse-v1" } } };
-    await db.update(heartbeatRuns).set({ driverKind: kind === "muse" ? "muse_external" : "grok_bot_mcp",
+    await db.update(heartbeatRuns).set({ driverKind: kind === "muse" ? "muse_external" : `${kind}_mcp`,
       runnerProfileJson: profile }).where(eq(heartbeatRuns.id, f.runId));
     expect(await nativeWorkspaceExportPendingForLease(db, f.lease)).toBe(false);
     expect(await nativeWorkspaceExportPendingForResource(db, f.lease, f.nextRunId)).toBe(false);
