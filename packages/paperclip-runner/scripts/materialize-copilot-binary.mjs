@@ -34,7 +34,7 @@ export function materializePinnedCopilotBinary(options = {}) {
     throw new Error(`Expected ${distribution.packageName}@${COPILOT_VERSION}`);
   }
   const source = join(packageRoot, "copilot");
-  const bytes = readPinnedFile(source, 384 * 1024 * 1024, true);
+  const bytes = readPinnedFile(source, 384 * 1024 * 1024, options.targetDirectory === undefined ? "in-place" : "copy");
   const sourceDigest = createHash("sha256").update(bytes).digest("hex");
   if (sourceDigest !== distribution.executableDigest) throw new Error("Copilot executable digest does not match its pinned distribution");
   const inner = readPinnedCopilotInnerDistribution(bytes, `${options.platform ?? process.platform}-${options.architecture ?? process.arch}`);
@@ -110,12 +110,20 @@ export function writeCopilotMaterialization(output, files) {
   }
 }
 
-function readPinnedFile(path, maxBytes, executable = false) {
+function readPinnedFile(path, maxBytes, executableMode) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const before = fstatSync(fd, { bigint: true });
     if (!before.isFile() || before.size < 1n || before.size > BigInt(maxBytes)) throw new Error("Copilot distribution file is not a bounded regular file");
-    if (executable && ((before.mode & 0o111n) === 0n || (before.mode & 0o022n) !== 0n)) throw new Error("Copilot executable has unsafe permissions");
+    if (executableMode) {
+      // With umask 0002 npm can install an owned 0775 executable. Only copy
+      // its digest-verified buffer to a new 0755 file. Never use it in place.
+      const ownedCopy = executableMode === "copy" && (before.mode & 0o7777n) === 0o775n
+        && typeof process.geteuid === "function" && before.uid === BigInt(process.geteuid());
+      if ((before.mode & 0o111n) === 0n || ((before.mode & 0o022n) !== 0n && !ownedCopy)) {
+        throw new Error("Copilot executable has unsafe permissions");
+      }
+    }
     const bytes = readFileSync(fd);
     const after = fstatSync(fd, { bigint: true });
     const entry = lstatSync(path, { bigint: true });

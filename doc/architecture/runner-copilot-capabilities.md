@@ -426,6 +426,9 @@ Do not execute the mutable `npm-loader.js`, install hooks, or an ambient PATH
 binary. `materialize-copilot-binary.mjs` validates exact package/version, executable
 mode and bytes, then writes a native-closure manifest. Runtime descriptor leases
 must independently verify the trusted closure digest before every launch.
+With umask `0002`, the installer can read a `0775` executable owned by its
+effective user. It verifies the pinned bytes and writes a separate `0755`
+copy. It leaves the dependency unchanged and rejects `0775` for in-place use.
 
 | Platform | Executable SHA-256 | Bytes | Closure SHA-256 |
 | --- | --- | ---: | --- |

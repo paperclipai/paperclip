@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import * as fs from "node:fs";
@@ -5,7 +7,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
-import { COPILOT_DISTRIBUTIONS, materializePinnedCopilotBinary, resolveCopilotDistribution, writeCopilotMaterialization } from "./materialize-copilot-binary.mjs";
+import { COPILOT_VERSION, COPILOT_DISTRIBUTIONS, materializePinnedCopilotBinary, resolveCopilotDistribution, writeCopilotMaterialization } from "./materialize-copilot-binary.mjs";
 const directories = [];
 afterEach(async () => { await Promise.all(directories.splice(0).map((path) => rm(path, { recursive: true, force: true }))); });
 async function fixture(version = "1.0.88") {
@@ -33,7 +35,10 @@ test("refuses executable tampering even when package metadata claims the right v
 });
 test("refuses executable symlinks, directory entries and writable binaries", async () => {
   const packageRoot = await fixture(); const binary = join(packageRoot, "copilot");
+  await chmod(binary, 0o775);
+  assert.throws(() => materializePinnedCopilotBinary({ packageRoot, platform: "linux", architecture: "x64" }), /permissions/);
   await chmod(binary, 0o777);
+  assert.throws(() => materializePinnedCopilotBinary({ packageRoot, targetDirectory: packageRoot, platform: "linux", architecture: "x64" }), /permissions/);
   assert.throws(() => materializePinnedCopilotBinary({ packageRoot, platform: "linux", architecture: "x64" }), /permissions/);
   await rm(binary); await symlink(join(packageRoot, "package.json"), binary);
   assert.throws(() => materializePinnedCopilotBinary({ packageRoot, platform: "linux", architecture: "x64" }));
@@ -119,3 +124,57 @@ test("in-place failure leaves the pinned source executable untouched", async t =
   writeCopilotMaterialization(root, outputFiles().slice(1));
   assert.deepEqual(await readFile(join(root, "copilot")), before);
 });
+
+const target = "linux-x64";
+const distribution = COPILOT_DISTRIBUTIONS[target];
+const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+
+for (const mode of [0o755, 0o775]) {
+  test(`postinstall copies verified ${mode.toString(8)} Copilot input under umask 0002`, {
+    skip: process.platform !== "linux",
+  }, t => {
+    const root = fs.mkdtempSync(join(tmpdir(), "copilot-permissions-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const native = join(root, "node_modules", distribution.packageName);
+    const scripts = join(root, "scripts");
+    const runtime = join(root, "dist/drivers/acpx");
+    for (const dir of [native, scripts, runtime]) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(join(root, "package.json"), JSON.stringify({ name: "@paperclipai/paperclip-runner", type: "module" }));
+    fs.writeFileSync(join(native, "package.json"), JSON.stringify({
+      name: distribution.packageName, version: COPILOT_VERSION, exports: "./copilot",
+    }));
+    const source = join(native, "copilot");
+    const bytes = Buffer.from("synthetic executable");
+    fs.writeFileSync(source, bytes);
+    const entries = [{ path: "copilot", sha256: digest(bytes), size: bytes.length, executable: true }];
+    // Substitute only fixture pins, embedded archive parsing and the runtime verifier.
+    fs.copyFileSync(new URL("./install-copilot-assets.mjs", import.meta.url), join(scripts, "install-copilot-assets.mjs"));
+    const materializer = fs.readFileSync(new URL("./materialize-copilot-binary.mjs", import.meta.url), "utf8");
+    fs.writeFileSync(join(scripts, "materialize-copilot-binary.mjs"), materializer.replace(distribution.executableDigest, digest(bytes)));
+    fs.writeFileSync(join(scripts, "copilot-inner-distribution.mjs"), "export const readPinnedCopilotInnerDistribution = () => [];");
+    fs.writeFileSync(join(runtime, "qualified-profiles.js"), "export const QUALIFIED_ACPX_PROFILES = { copilot: {} };");
+    fs.writeFileSync(join(runtime, "copilot-installation.js"), `
+      export const COPILOT_CLOSURE_SHA256 = { "linux-x64": "${digest(JSON.stringify(entries))}" };
+      export function verifyCopilotInstallation() {}
+    `);
+    const run = () => spawnSync(process.execPath, ["--input-type=module", "-e", `
+      process.umask(0o002);
+      // Exercise Linux x64 package resolution on ARM hosts without executing native code.
+      Object.defineProperty(process, "arch", { value: "x64" });
+      const { installCopilotAssets } = await import("./scripts/install-copilot-assets.mjs");
+      console.log((await installCopilotAssets()).status);
+    `], { cwd: root, env: {}, encoding: "utf8" });
+    const output = join(root, "provider-assets/copilot", target, "copilot");
+    fs.chmodSync(source, mode);
+    const result = run();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), "installed");
+    assert.deepEqual(fs.readFileSync(output), bytes);
+    assert.equal(fs.statSync(output).mode & 0o777, 0o755);
+    assert.equal(fs.statSync(source).mode & 0o777, mode);
+    fs.rmSync(join(root, "provider-assets"), { recursive: true });
+    fs.writeFileSync(source, "altered");
+    assert.match(run().stderr, /digest does not match/);
+    assert.throws(() => fs.statSync(output), { code: "ENOENT" });
+  });
+}
