@@ -390,8 +390,16 @@ describe("project issues SQL query plans and active archives", () => {
     );
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
-  it("proves proposed composite partial index eliminates Sort on narrow_limited under force_generic_plan", async () => {
+  it("uses migrated composite partial index to eliminate Sort on narrow_limited under force_generic_plan", async () => {
     const svc = issueService(db);
+
+    const [indexRow] = await db.$client.unsafe(`
+      SELECT indisvalid, indisready, pg_get_indexdef(indexrelid) AS definition
+      FROM pg_index
+      WHERE indexrelid = 'issues_company_project_visible_updated_idx'::regclass
+    `);
+    expect(indexRow).toMatchObject({ indisvalid: true, indisready: true });
+    expect(String(indexRow?.definition ?? "")).toContain("updated_at DESC");
 
     const captureCandidatePlan = async (projectId: string) => {
       const { queries } = await captureClientQueries(db, () =>
@@ -427,25 +435,13 @@ describe("project issues SQL query plans and active archives", () => {
       };
     };
 
-    const beforeTiny = await captureCandidatePlan(tinyProjectId);
-    const beforeLarge = await captureCandidatePlan(largeProjectId);
+    const tinyPlan = await captureCandidatePlan(tinyProjectId);
+    const largePlan = await captureCandidatePlan(largeProjectId);
 
-    await db.$client.unsafe(`
-      CREATE INDEX CONCURRENTLY issues_company_project_visible_updated_idx
-      ON issues (company_id, project_id, updated_at DESC NULLS FIRST, id DESC)
-      WHERE hidden_at IS NULL AND conversation_agent_id IS NULL AND project_id IS NOT NULL
-    `);
-    await db.$client.unsafe(`ANALYZE issues`);
-
-    const afterTiny = await captureCandidatePlan(tinyProjectId);
-    const afterLarge = await captureCandidatePlan(largeProjectId);
-
-    expect(afterTiny.issuesIndex).toBe("issues_company_project_visible_updated_idx");
-    expect(afterTiny.hasNarrowSort).toBe(false);
-    expect(afterLarge.issuesIndex).toBe("issues_company_project_visible_updated_idx");
-    expect(afterLarge.hasNarrowSort).toBe(false);
-    expect(beforeTiny.hasNarrowSort).toBe(true);
-    expect(beforeLarge.hasNarrowSort).toBe(true);
+    expect(tinyPlan.issuesIndex).toBe("issues_company_project_visible_updated_idx");
+    expect(tinyPlan.hasNarrowSort).toBe(false);
+    expect(largePlan.issuesIndex).toBe("issues_company_project_visible_updated_idx");
+    expect(largePlan.hasNarrowSort).toBe(false);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("inlines integer LIMIT literals in non-narrow updated and priority candidate queries", async () => {

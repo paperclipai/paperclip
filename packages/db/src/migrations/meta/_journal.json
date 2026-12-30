@@ -4208,6 +4208,13 @@
       "when": 1798647099763,
       "tag": "0602_cynical_brother_voodoo",
       "breakpoints": true
+    },
+    {
+      "idx": 603,
+      "version": "7",
+      "when": 1798651116886,
+      "tag": "0603_gray_strong_guy",
+      "breakpoints": true
     }
   ]
 }
