@@ -16,10 +16,12 @@ export const ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE = "environment_provider_unava
 
 /**
  * `reason` names evidence that has neither a provider status nor a deadline:
- * the provider reported a provisional creation that did not finish, or a
- * control-plane database query failed while the lease was taken.
+ * the provider reported a provisional creation that did not finish, a
+ * control-plane database query failed while the lease was taken, or Paperclip
+ * archived the managed environment until its provider plugin runs again.
  */
-type TransientLeaseFailureReason = "acquisition_incomplete" | "provider_start_failed" | "database_error";
+type TransientLeaseFailureReason = "acquisition_incomplete" | "provider_start_failed" | "database_error"
+  | "provider_unavailable_archived";
 type TransientProviderEvidence = { httpStatus?: number; errorCode?: string; acquisitionTimedOut?: true; reason?: TransientLeaseFailureReason };
 
 function own(value: unknown, key: string): unknown {
@@ -138,6 +140,7 @@ const REASON_LABELS: Record<TransientLeaseFailureReason, string> = {
   acquisition_incomplete: "sandbox creation did not finish",
   provider_start_failed: "the provider could not start the sandbox",
   database_error: "a database query failed while recording the lease",
+  provider_unavailable_archived: "its provider plugin is not running",
 };
 
 function category(evidence: TransientProviderEvidence): ProviderFailure["category"] {
