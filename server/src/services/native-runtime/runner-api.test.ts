@@ -231,6 +231,17 @@ describe("runner API catalog", () => {
     expect(searchRunnerApi({ query: "for an the" }).results).toEqual([]);
   });
 
+  it("leads from a connection access summary to the call that runs an action as the other agent", () => {
+    const access = "GET /api/tool-connections/{connectionId}/test-agents/{agentId}/access";
+    const testCall = "POST /api/tool-connections/{connectionId}/test-calls";
+    expect(searchRunnerApi({ query: access }).results[0]?.description).toContain(testCall);
+    for (const query of [
+      "test connection as another agent",
+      "check whether an agent can read through a tool connection",
+    ]) expect(searchRunnerApi({ query, limit: 10 }).results.map(row => row.operationId), query).toContain(testCall);
+    expect(searchRunnerApi({ query: testCall }).results[0]?.description).toContain("agentId");
+  });
+
   it("ranks natural language, explains dedicated alternatives, and supports exact lookup", () => {
     expect(
       searchRunnerApi({ query: "create project" }).results.map(

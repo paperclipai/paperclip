@@ -14381,6 +14381,7 @@ registerCurrentRoute({
   path: "/api/tool-connections/{connectionId}/test-agents/{agentId}/access",
   tags: ["tool-access"],
   summary: "Summarize one agent's effective access to a tool connection",
+  description: "Reports what the agent is permitted to do; it does not call the connected service. To check that the agent can actually run an action, use POST /api/tool-connections/{connectionId}/test-calls with that agentId.",
 });
 
 registerCurrentRoute({
@@ -14389,7 +14390,8 @@ registerCurrentRoute({
   method: "post",
   path: "/api/tool-connections/{connectionId}/test-calls",
   tags: ["tool-access"],
-  summary: "Run a tool connection test call",
+  summary: "Run a tool connection test call as a chosen agent",
+  description: "Runs one real action through the connection as the agent in agentId, with that agent's permissions and without starting it. A call you make with your own tools shows only your own access, never another agent's.",
   body: toolConnectionTestCallSchema,
   responses: {
     200: r.ok(),
