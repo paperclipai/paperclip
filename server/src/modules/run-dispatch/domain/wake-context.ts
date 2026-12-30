@@ -197,6 +197,23 @@ export function allowsDependencyBlockedWake(
   );
 }
 
+const RETURNED_CONFIRMATION_INTERACTION_KINDS = new Set([
+  "request_confirmation",
+  "request_checkbox_confirmation",
+]);
+
+/** A confirmation accepted or rejected on a reviewed task returns the task to
+ * its creator as todo. Its continuation starts from todo, not from a parked
+ * review, so the run gate and the guarded checkout must let it start there. */
+export function isReturnedConfirmationContinuationWakeContext(contextSnapshot: unknown): boolean {
+  const context = parseObject(contextSnapshot);
+  const interactionKind = readNonEmptyString(context.interactionKind);
+  const interactionStatus = readNonEmptyString(context.interactionStatus);
+  return interactionKind !== null &&
+    RETURNED_CONFIRMATION_INTERACTION_KINDS.has(interactionKind) &&
+    (interactionStatus === "accepted" || interactionStatus === "rejected");
+}
+
 export function isResolvedInteractionContinuationWakeContext(contextSnapshot: unknown): boolean {
   const context = parseObject(contextSnapshot);
   const interactionId = readNonEmptyString(context.interactionId);

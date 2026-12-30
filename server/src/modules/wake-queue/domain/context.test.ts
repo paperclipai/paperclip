@@ -36,6 +36,40 @@ describe("enrichPromotedWakeContext", () => {
     expect(result.contextSnapshot.interactionStatus).toBe("accepted");
   });
 
+  it("carries the interaction mutation into promoted wake context and drops it for non-interaction wakes", () => {
+    const interaction = enrichPromotedWakeContext({
+      contextSnapshot: {
+        interactionId: "interaction-1",
+        interactionKind: "request_confirmation",
+        interactionStatus: "rejected",
+      },
+      reason: "issue_commented",
+      source: "automation",
+      triggerDetail: null,
+      payload: { mutation: "interaction" },
+    });
+    expect(interaction.contextSnapshot).toMatchObject({
+      mutation: "interaction",
+      interactionId: "interaction-1",
+      interactionStatus: "rejected",
+    });
+
+    const cleared = enrichPromotedWakeContext({
+      contextSnapshot: {
+        mutation: "interaction",
+        interactionId: "interaction-1",
+        interactionKind: "request_confirmation",
+        interactionStatus: "rejected",
+      },
+      reason: "issue_commented",
+      source: "automation",
+      triggerDetail: null,
+      payload: {},
+    });
+    expect(cleared.contextSnapshot).not.toHaveProperty("mutation");
+    expect(cleared.contextSnapshot).not.toHaveProperty("interactionId");
+  });
+
   it("sets the canonical id and latest-id fields when the recomputed list has entries, and still clears the stale projections", () => {
     const contextSnapshot: Record<string, unknown> = {
       wakeCommentIds: ["comment-1"],
