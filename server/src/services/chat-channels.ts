@@ -155,6 +155,7 @@ import {
 import { telegramIgnoresInboundMessage } from "./chat-channels/telegram/messages.js";
 
 import {
+  stripTeamsTitleMentions,
   teamsWebhookLifecycleEventFromPayload,
   teamsRootMentionCanEnableSetupDestination,
   teamsOrphanFollowUp,
@@ -2557,7 +2558,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             taskEndpoint.companyId,
             {
               title: safeTitle(
-                githubInboundTaskTitle(message.text, githubAutomatic, githubIssue),
+                taskEndpoint.provider === "microsoft-teams"
+                  ? stripTeamsTitleMentions(taskEndpoint, message)
+                  : githubInboundTaskTitle(message.text, githubAutomatic, githubIssue),
                 `${PROVIDER_LABELS[taskEndpoint.provider]} conversation`,
               ),
               titleNeedsGeneration: true,

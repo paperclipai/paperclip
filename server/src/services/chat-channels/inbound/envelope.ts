@@ -18,6 +18,7 @@ import {
 } from "../slack/messages.js";
 import {
   teamsActivitySentAt,
+  teamsBotMentionNames,
   teamsMessageIsSlashCommand,
   teamsMessageMentionedBot,
 } from "../microsoft-teams/messages.js";
@@ -336,6 +337,16 @@ export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
           ? { telegramUnwrappedTaskCommand: true }
           : {}),
         text: message.text.slice(0, MAX_INBOUND_TEXT),
+        ...(endpoint.provider === "microsoft-teams"
+          ? (() => {
+              const botMentionNames = teamsBotMentionNames(endpoint, message)
+                .map((name) => name.slice(0, 160))
+                .slice(0, 5);
+              return botMentionNames.length > 0
+                ? { teamsBotMentionNames: botMentionNames }
+                : {};
+            })()
+          : {}),
         ...((endpoint.provider === "microsoft-teams" &&
           teamsMessageIsSlashCommand(endpoint, message)) ||
         (endpoint.provider === "discord" &&
