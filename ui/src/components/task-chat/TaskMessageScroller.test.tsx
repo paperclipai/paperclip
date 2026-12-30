@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from "react";
+import { createPortal } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TaskMessageScroller, type ScrollingHistory } from "./TaskMessageScroller";
@@ -250,6 +251,21 @@ describe("task transcript focus", () => {
     input.focus();
     click(scroller.querySelector("p")!);
     expect(document.activeElement).toBe(scroller);
+  });
+
+  it("loads earlier messages from a wheel over a row that another component renders into the transcript", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(100);
+    const load = vi.fn();
+    const row = document.createElement("div");
+    act(() => root.render(<>
+      <TaskMessageScroller contentKey="fixture" transcriptKind="agent" scrollingHistory={{ hasMore: true, loading: false, load }}>
+        <div ref={(host) => { host?.append(row); }} />
+      </TaskMessageScroller>
+      {createPortal(<p>Message of another conversation</p>, row)}
+    </>));
+    row.querySelector("p")!.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -80 }));
+    await act(async () => { await Promise.resolve(); });
+    expect(load).toHaveBeenCalledOnce();
   });
 
   it("keeps the transcript scroller free of focus-ring border classes across task and chat modes", () => {

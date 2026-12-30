@@ -57,6 +57,7 @@ export interface QuestionFormProps {
   inlineTextOption?: { questionId: string; optionId: string; followUp: Question };
   draftKey?: string;
   draftView?: QuestionView;
+  serverChecksPatterns?: boolean;
   disabled?: boolean;
   imageUploadHandler?: (file: File) => Promise<string>;
   mentions?: MentionOption[];
@@ -86,6 +87,7 @@ function answerHasValue(answer: Answer | undefined): boolean {
 function answerError(
   question: Question,
   answer: Answer | undefined,
+  serverChecksPatterns = false,
 ): string | null {
   if (question.required && !answerHasValue(answer))
     return "This question is required.";
@@ -106,7 +108,7 @@ function answerError(
     return `Enter no more than ${validation.maxLength} characters.`;
   if (validation?.pattern) {
     const result = matchSafeQuestionValidationPattern(validation.pattern, value);
-    if (result === "unsupported")
+    if (result === "unsupported" && !serverChecksPatterns)
       return "This question has an unsupported validation pattern.";
     if (result === "no_match") return "Use the requested format.";
   }
@@ -275,6 +277,7 @@ function QuestionFormForRequest({
   inlineTextOption,
   draftKey,
   draftView,
+  serverChecksPatterns = false,
   disabled = false,
   imageUploadHandler,
   mentions,
@@ -347,10 +350,10 @@ function QuestionFormForRequest({
       Object.fromEntries(
         questionSet.questions.map((candidate) => [
           candidate.id,
-          answerError(candidate, activeAnswer(answers[candidate.id] ?? {}, customActive[candidate.id])),
+          answerError(candidate, activeAnswer(answers[candidate.id] ?? {}, customActive[candidate.id]), serverChecksPatterns),
         ]),
       ),
-    [answers, customActive, questionSet.questions],
+    [answers, customActive, questionSet.questions, serverChecksPatterns],
   );
   if (!question)
     return (
@@ -383,7 +386,7 @@ function QuestionFormForRequest({
       },
       customActive: { ...current.customActive, [question.id]: active },
     }));
-    if (answerError(question, activeAnswer(next, active)) == null) {
+    if (answerError(question, activeAnswer(next, active), serverChecksPatterns) == null) {
       setError((current) => current?.fromMissingAnswer ? null : current);
     }
   }
@@ -428,7 +431,7 @@ function QuestionFormForRequest({
       .map(([id, answer]) => [id, activeAnswer(answer, draft.customActive[id])]));
     const invalidIndex = questionSet.questions.findIndex(
       (candidate) =>
-        answerError(candidate, responseAnswers[candidate.id]) != null,
+        answerError(candidate, responseAnswers[candidate.id], serverChecksPatterns) != null,
     );
     if (invalidIndex >= 0) {
       setAttemptedQuestions((current) => ({ ...current, [questionSet.questions[invalidIndex]!.id]: true }));
@@ -457,9 +460,13 @@ function QuestionFormForRequest({
       await images.clear();
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === "AbortError") return;
+      const rejectedIndex = questionSet.questions.findIndex((candidate) =>
+        cause instanceof Error && cause.message.startsWith(`Question ${candidate.id} does not match the required format`));
+      if (rejectedIndex >= 0) setPage(rejectedIndex);
       setError({
-        message:
-          cause instanceof Error
+        message: rejectedIndex >= 0
+          ? "Use the requested format."
+          : cause instanceof Error
             ? cause.message
             : "The answers could not be submitted.",
       });

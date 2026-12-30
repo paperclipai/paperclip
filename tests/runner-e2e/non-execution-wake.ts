@@ -34,6 +34,21 @@ export function isAssigneeChangedUnstartedRun(run: {
     && recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
 }
 
+export function isHeldAnswerUnstartedRun(run: Parameters<typeof isAssigneeChangedUnstartedRun>[0] & { contextSnapshot?: Record<string, unknown> }) {
+  const wake = run.contextSnapshot;
+  return run.status === "cancelled" && run.errorCode === "issue_not_in_progress" && run.resultJson?.stopReason === "issue_not_in_progress"
+    && run.startedAt === null && run.logStore == null && run.logRef == null && run.nativeIssueId == null
+    && wake?.source === "issue.interaction.respond" && wake.interactionStatus === "answered" && typeof wake.interactionId === "string";
+}
+
+export function chatCompletionReportSkipped(run: { status?: unknown; contextSnapshot?: unknown; resultJson?: unknown }) {
+  const context = object(run.contextSnapshot), reported = context?.chatCompletionAlreadyReported, pending = context?.chatCompletionDeliveryIds;
+  return run.status === "succeeded" && object(run.resultJson)?.chatCompletionAlreadyReported === true
+    && context?.wakeReason === "chat_task_completed" && context.wakeSource === "automation" && context.chatCompletionUpdates == null
+    && Array.isArray(pending) && pending.length === 0
+    && Array.isArray(reported) && reported.length > 0 && reported.every(id => typeof id === "string" && id.length > 0);
+}
+
 /** A terminal issue may make a queued wake obsolete before provider admission. */
 export function isTerminalUnstartedWake(
   run: Record<string, unknown>,

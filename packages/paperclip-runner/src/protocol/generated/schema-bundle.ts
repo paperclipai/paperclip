@@ -1263,6 +1263,7 @@ export const providerDescriptorSchema = {
         "opencode_server",
         "claude_managed_agents_api",
         "aws_agentcore_harness_api",
+        "aws_agentcore_runtime_api",
         "azure_foundry_agent_api",
         "acpx_runtime",
         "openai_dot_mcp",
@@ -1294,6 +1295,7 @@ export const providerDescriptorSchema = {
       "enum": [
         "anthropic_managed_agents",
         "aws_bedrock_agentcore_harness",
+        "aws_bedrock_agentcore_runtime",
         "azure_foundry_agent",
         "openai_dot",
         "grok_bot",
@@ -1519,6 +1521,19 @@ export const providerDescriptorSchema = {
         {
           "properties": {
             "provider": {
+              "const": "aws_agentcore"
+            },
+            "driver": {
+              "const": "aws_agentcore_runtime_api"
+            },
+            "executionKind": {
+              "const": "remote_service"
+            }
+          }
+        },
+        {
+          "properties": {
+            "provider": {
               "const": "azure_foundry"
             },
             "driver": {
@@ -1669,10 +1684,14 @@ export const providerDescriptorSchema = {
         "properties": {
           "provider": {
             "const": "aws_agentcore"
+          },
+          "driver": {
+            "const": "aws_agentcore_harness_api"
           }
         },
         "required": [
-          "provider"
+          "provider",
+          "driver"
         ]
       },
       "then": {
@@ -1687,6 +1706,32 @@ export const providerDescriptorSchema = {
           "endpointQualifier",
           "memoryId",
           "eventExpiryDays"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "provider": {
+            "const": "aws_agentcore"
+          },
+          "driver": {
+            "const": "aws_agentcore_runtime_api"
+          }
+        },
+        "required": [
+          "provider",
+          "driver"
+        ]
+      },
+      "then": {
+        "properties": {
+          "service": {
+            "const": "aws_bedrock_agentcore_runtime"
+          }
+        },
+        "required": [
+          "service"
         ]
       }
     },

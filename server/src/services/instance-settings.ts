@@ -271,6 +271,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       // The AWS connector graduated from Experimental; ignore historical off values.
       enableAwsConnector: true,
       enableAzureFoundry: parsed.data.enableAzureFoundry ?? false,
+      enableAwsAgentcore: parsed.data.enableAwsAgentcore ?? false,
       enableByocStorage: parsed.data.enableByocStorage ?? false,
       enableOpenAiDot: parsed.data.enableOpenAiDot ?? false,
       enableMuse: parsed.data.enableMuse ?? false,
@@ -354,6 +355,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableGoogleWorkspaceSelfManagedConnector: true,
     enableAwsConnector: true,
     enableAzureFoundry: false,
+    enableAwsAgentcore: false,
     enableByocStorage: false,
     enableAgentChat: true,
     // An unrelated malformed field must not erase an explicit opt-out.

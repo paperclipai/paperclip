@@ -54,7 +54,10 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
-import { agentInstructionsService, agentInstructionsBundleMode } from "../agent-instructions.js";
+import {
+  agentInstructionsService,
+  agentInstructionsBundleMode,
+} from "../agent-instructions.js";
 import { agentInstructionRevisionService } from "../agent-instruction-revisions.js";
 import {
   readDurableAgentFileBytes,
@@ -65,6 +68,7 @@ import {
   getCachedInstructionBundle,
   isRealInstructionCacheDbHandle,
   managedAgentInstructionBundleMap,
+  readImplicitManagedRootSnapshotKey,
   readManagedAgentInstructionCacheGeneration,
   rememberInstructionBundle,
   rememberManagedAgentInstructionBundle,
@@ -412,8 +416,15 @@ export async function publishSkillVersion(db: Db, version: StoredSkillVersion): 
 
 async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFiles = false) {
   const cacheKey = `${resolvePaperclipInstanceRoot()}:${agent.companyId}:${agent.id}:${agentFiles ? "agent_files" : "export"}`;
-  const canUseDbManagedCache = isRealInstructionCacheDbHandle(db) && (agentFiles || agentInstructionsBundleMode(agent) === "managed");
-  const configKey = canUseDbManagedCache ? sha256(JSON.stringify(agent.adapterConfig ?? null)) : "";
+  const bundleMode = agentInstructionsBundleMode(agent);
+  const canUseDbManagedCache = isRealInstructionCacheDbHandle(db) && (agentFiles || bundleMode !== "external");
+  const implicitManagedRootKey =
+    canUseDbManagedCache && !agentFiles && bundleMode === null
+      ? await readImplicitManagedRootSnapshotKey(agent)
+      : "";
+  const configKey = canUseDbManagedCache
+    ? sha256(JSON.stringify([agent.name ?? "", agent.adapterConfig ?? null, bundleMode, implicitManagedRootKey]))
+    : "";
   if (canUseDbManagedCache) {
     const dbCached = managedAgentInstructionBundleMap(db).get(cacheKey);
     if (dbCached && dbCached.configKey === configKey) {

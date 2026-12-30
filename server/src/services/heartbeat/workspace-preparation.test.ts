@@ -811,6 +811,30 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(acquire).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])("starts and continues a task whose project was saved with only a folder name (own worktree: %s)", async isolated => {
+    const { input, issue } = await fixture(isolated);
+    await db.update(projectWorkspaces).set({ cwd: "acorn-field-notes" }).where(eq(projectWorkspaces.id, issue.projectWorkspaceId!));
+    const first = await prepareHeartbeatWorkspace(db, input);
+    const { cwd } = first.executionWorkspace;
+    expect((await realpath(cwd)).startsWith(join(await realpath(home), "instances"))).toBe(true);
+    expect(first.resolvedWorkspace.unusedSavedFolder).toEqual({ savedOn: "project", folder: "acorn-field-notes" });
+    await writeFile(join(cwd, "index.html"), "site");
+    await reuse(input, first.persistedExecutionWorkspace!);
+    const next = await prepareHeartbeatWorkspace(db, input);
+    expect(next.executionWorkspace.cwd).toBe(cwd);
+    expect(await readFile(join(cwd, "index.html"), "utf8")).toBe("site");
+  }, 90_000);
+
+  it("uses the project's repository when the project was saved with only a folder name", async () => {
+    const { input, issue, source, run } = await fixture();
+    input.task.context.executionIdentityRunId = run.id;
+    await db.update(projectWorkspaces).set({ cwd: "acorn-field-notes", repoUrl: source }).where(eq(projectWorkspaces.id, issue.projectWorkspaceId!));
+    const { executionWorkspace, resolvedWorkspace } = await prepareHeartbeatWorkspace(db, input);
+    expect(executionWorkspace.cwd).not.toBe(source);
+    expect(await readFile(join(executionWorkspace.cwd, "README.md"), "utf8")).toBe("source content\n");
+    expect(resolvedWorkspace.repoUrl).toBe(source);
+  }, 90_000);
+
   it("names an incompatible project storage environment when a volume-free server rejects the run", async () => {
     const { input, envOrchestrator } = await fixture();
     const storage = await createPluginWorkspaceFixture(db, input.agent.companyId);
