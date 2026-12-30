@@ -586,6 +586,7 @@ describe("openapi routes", () => {
   it("separates a queued message from its task, and names where archived companies and routine firings are found", () => {
     const paths = (buildOpenApiSpec() as any).paths;
     expect(paths["/api/issues/{id}/queued-comments"].get.description).toContain("not a separate task");
+    expect(paths["/api/issues/{id}/queued-comments"].get.description).toContain("only this queue shows that it still waits for delivery");
     expect(paths["/api/issues/{id}/queued-comments/{commentId}"].delete.description).toContain("Do not cancel the task instead");
     expect(paths["/api/issues/{id}/cancel"].post.description).toContain("/api/issues/{id}/queued-comments");
     expect(paths["/api/companies/{companyId}/archive"].post.description).toContain("/<prefix>/companies");
