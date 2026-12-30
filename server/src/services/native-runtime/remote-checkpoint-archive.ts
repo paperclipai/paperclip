@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { constants, copyFileSync, cpSync, lstatSync, mkdtempSync, readdirSync, readlinkSync, renameSync, rmSync, unlinkSync } from "node:fs";
+import { constants, copyFileSync, lstatSync, readdirSync, readlinkSync, renameSync, rmSync, unlinkSync } from "node:fs";
+import { copyFile, cp, lstat, mkdtemp, readdir, readlink, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { Readable, Transform } from "node:stream";
@@ -95,30 +96,36 @@ function replaceHardlinkedFile(absolute: string): void {
   renameSync(temporary, absolute);
 }
 
-function splitLocalCheckpointHardlinks(root: string): void {
+async function replaceHardlinkedFileAsync(absolute: string): Promise<void> {
+  const temporary = `${absolute}.${randomUUID()}.paperclip-checkpoint-copy`;
+  await copyFile(absolute, temporary, constants.COPYFILE_EXCL);
+  await rename(temporary, absolute);
+}
+
+async function splitLocalCheckpointHardlinks(root: string): Promise<void> {
   const pending = [root];
   while (pending.length > 0) {
     const directory = pending.pop()!;
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
       const absolute = join(directory, entry.name);
-      const metadata = lstatSync(absolute);
+      const metadata = await lstat(absolute);
       if (metadata.isSymbolicLink()) continue;
       if (metadata.isDirectory()) {
         pending.push(absolute);
         continue;
       }
-      if (metadata.isFile() && metadata.nlink > 1) replaceHardlinkedFile(absolute);
+      if (metadata.isFile() && metadata.nlink > 1) await replaceHardlinkedFileAsync(absolute);
     }
   }
 }
 
-function localCheckpointTreeHasHardlinkedFile(root: string): boolean {
+async function localCheckpointTreeHasHardlinkedFile(root: string): Promise<boolean> {
   const pending = [root];
   while (pending.length > 0) {
     const directory = pending.pop()!;
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
       const absolute = join(directory, entry.name);
-      const metadata = lstatSync(absolute);
+      const metadata = await lstat(absolute);
       if (metadata.isSymbolicLink()) continue;
       if (metadata.isDirectory()) {
         pending.push(absolute);
@@ -130,21 +137,71 @@ function localCheckpointTreeHasHardlinkedFile(root: string): boolean {
   return false;
 }
 
+async function localCheckpointSymlinkLookupAsync(root: string): Promise<CheckpointSymlinkLookup> {
+  const links = new Map<string, string>();
+  const pending = [{ absolute: root, relative: "" }];
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    for (const entry of await readdir(current.absolute, { withFileTypes: true })) {
+      const absolute = join(current.absolute, entry.name);
+      const relative = current.relative ? `${current.relative}/${entry.name}` : entry.name;
+      const metadata = await lstat(absolute);
+      if (metadata.isSymbolicLink()) {
+        links.set(relative, await readlink(absolute));
+        continue;
+      }
+      if (metadata.isDirectory()) pending.push({ absolute, relative });
+    }
+  }
+  return (relativePath) => links.get(relativePath) ?? null;
+}
+
+async function assertSafeLocalCheckpointTreeAsync(
+  root: string,
+  options?: { allowHardlinkedFiles?: boolean },
+): Promise<void> {
+  const lookup = await localCheckpointSymlinkLookupAsync(root);
+  const pending = [root];
+  while (pending.length > 0) {
+    const directory = pending.pop()!;
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      const metadata = await lstat(path);
+      if (metadata.isSymbolicLink()) {
+        const relative = path.slice(root.length).replace(/^[/\\]/, "").split("\\").join("/");
+        if (!isConfinedCheckpointSymlinkChain(relative, await readlink(path), lookup)) {
+          throw new Error("runner_remote_checkpoint_unsafe_entry");
+        }
+        continue;
+      }
+      if (metadata.isDirectory()) {
+        pending.push(path);
+        continue;
+      }
+      if (!metadata.isFile() || (!options?.allowHardlinkedFiles && metadata.nlink > 1)) {
+        throw new Error("runner_remote_checkpoint_unsafe_entry");
+      }
+    }
+  }
+}
+
 /** Copy an older saved checkpoint into a private staging tree and split hard links. */
-export function prepareLocalCheckpointRestore(sourcePath: string): { path: string; stagingParent: string | null } {
-  assertSafeLocalCheckpointTree(sourcePath, undefined, { allowHardlinkedFiles: true });
-  if (!localCheckpointTreeHasHardlinkedFile(sourcePath)) {
+export async function prepareLocalCheckpointRestore(
+  sourcePath: string,
+): Promise<{ path: string; stagingParent: string | null }> {
+  await assertSafeLocalCheckpointTreeAsync(sourcePath, { allowHardlinkedFiles: true });
+  if (!(await localCheckpointTreeHasHardlinkedFile(sourcePath))) {
     return { path: sourcePath, stagingParent: null };
   }
-  const stagingParent = mkdtempSync(join(tmpdir(), "paperclip-checkpoint-restore-"));
+  const stagingParent = await mkdtemp(join(tmpdir(), "paperclip-checkpoint-restore-"));
   const copied = join(stagingParent, "content");
   try {
-    cpSync(sourcePath, copied, { recursive: true, verbatimSymlinks: true });
-    splitLocalCheckpointHardlinks(copied);
-    assertSafeLocalCheckpointTree(copied);
+    await cp(sourcePath, copied, { recursive: true, verbatimSymlinks: true });
+    await splitLocalCheckpointHardlinks(copied);
+    await assertSafeLocalCheckpointTreeAsync(copied);
     return { path: copied, stagingParent };
   } catch (error) {
-    rmSync(stagingParent, { recursive: true, force: true });
+    await rm(stagingParent, { recursive: true, force: true });
     throw error;
   }
 }
@@ -207,7 +264,6 @@ export async function omitUnsafeRemoteCheckpointEntries(
     throw new Error("runner_remote_checkpoint_archive_too_large");
   }
   const kept: Array<{ header: tar.Headers; body: Buffer }> = [];
-  const fileBodies = new Map<string, Buffer>();
   const pendingHardlinks: Array<{ header: tar.Headers; relative: string }> = [];
   const pendingSymlinks: Array<{ header: tar.Headers; body: Buffer; relative: string; target: string }> = [];
   const symlinkTargets = new Map<string, string>();
@@ -257,7 +313,6 @@ export async function omitUnsafeRemoteCheckpointEntries(
           if (relative) pendingHardlinks.push({ header, relative });
         } else if (type === "file" || type === "directory") {
           kept.push({ header, body });
-          if (type === "file" && relative) fileBodies.set(relative, body);
         }
         next();
       } catch (error) {
@@ -281,6 +336,12 @@ export async function omitUnsafeRemoteCheckpointEntries(
     if (isConfinedCheckpointSymlinkChain(pending.relative, pending.target, lookup)) {
       kept.push({ header: pending.header, body: pending.body });
     }
+  }
+  const fileBodies = new Map<string, Buffer>();
+  for (const entry of kept) {
+    if ((entry.header.type ?? "file") !== "file") continue;
+    const relative = normalizeCheckpointArchiveName(entry.header.name ?? "");
+    if (relative) fileBodies.set(relative, entry.body);
   }
   for (const pending of pendingHardlinks) {
     const targetName = normalizeCheckpointArchiveName(pending.header.linkname ?? "");

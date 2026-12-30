@@ -21794,7 +21794,7 @@ export async function stageRemoteRunnerDirectory(input: {
   let sourcePath = input.sourcePath;
   try {
     if (input.checkpointRestore) {
-      const prepared = prepareLocalCheckpointRestore(input.sourcePath);
+      const prepared = await prepareLocalCheckpointRestore(input.sourcePath);
       sourcePath = prepared.path;
       checkpointRestoreStaging = prepared.stagingParent;
     }
