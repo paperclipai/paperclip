@@ -4320,7 +4320,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         <TaskChatPresentationProvider
           mode={streamlinedUiEnabled ? "streamlined" : "production"}
         >
-          <ChatShareScope items={initialPaintItems}>
+          <ChatShareScope items={initialPaintItems} unsupported={laneSlot !== null}>
           <div
             className={cn(
               "relative flex min-h-0 flex-1 flex-col",
