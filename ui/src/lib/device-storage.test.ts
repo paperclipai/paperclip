@@ -26,6 +26,7 @@ const OWNERS: Record<keyof typeof DEVICE_STORAGE_KEYS, string[]> = {
   recordDetailDrawerWidth: ["components/records/RecordDetailContent.tsx"],
   artifactsLayout: ["pages/Artifacts.tsx"],
   diffLineWrap: ["lib/diff-line-wrap.ts"],
+  galleryAutoplayVideos: ["lib/gallery-autoplay.ts"],
   skillStudioPaneSizes: ["pages/SkillStudio.tsx"],
   taskDetailPropertiesPaneWidth: ["components/PropertiesPanel.tsx"],
   designSandbox: ["context/DesignSandboxContext.tsx"],
