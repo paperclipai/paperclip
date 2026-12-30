@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act } from "react";
+import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project } from "@paperclipai/shared";
 import { BreadcrumbBar } from "@/components/BreadcrumbBar";
 import { BreadcrumbProvider } from "@/context/BreadcrumbContext";
+import { Link } from "@/lib/router";
 import { useProjectPageHeader, type ProjectHeaderView } from "./ProjectPageHeader";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -50,6 +51,11 @@ const PROJECT: Project = {
   updatedAt: new Date("2026-04-01T00:00:00.000Z"),
 };
 
+const mockState = vi.hoisted(() => ({
+  isMobile: false,
+  coordinatorEnabled: true,
+}));
+
 const issuesGetMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@/api/issues", () => ({
@@ -71,7 +77,7 @@ vi.mock("@/context/CompanyContext", () => ({
 
 vi.mock("@/context/SidebarContext", () => ({
   useSidebar: () => ({
-    isMobile: false,
+    isMobile: mockState.isMobile,
     toggleSidebar: vi.fn(),
   }),
 }));
@@ -84,7 +90,7 @@ vi.mock("@/context/PanelContext", () => ({
 }));
 
 vi.mock("@/components/coordinator/CoordinatorPresentation", () => ({
-  useCoordinatorPresentation: () => true,
+  useCoordinatorPresentation: () => mockState.coordinatorEnabled,
 }));
 
 vi.mock("@/plugins/slots", () => ({
@@ -100,9 +106,13 @@ vi.mock("@/plugins/launchers", () => ({
 function HeaderHarness({
   currentView,
   projectChatAvailable = true,
+  leadingAction,
+  extraContent,
 }: {
   currentView: ProjectHeaderView;
   projectChatAvailable?: boolean;
+  leadingAction?: ReactNode;
+  extraContent?: ReactNode;
 }) {
   const location = useLocation();
   useProjectPageHeader({
@@ -111,9 +121,15 @@ function HeaderHarness({
     currentView,
     projectChatAvailable,
     documentTitle: currentView === "settings" ? `General — ${PROJECT.name}` : PROJECT.name,
+    leadingAction,
   });
 
-  return <div data-testid="current-path">{location.pathname}</div>;
+  return (
+    <>
+      <div data-testid="current-path">{location.pathname}</div>
+      {extraContent}
+    </>
+  );
 }
 
 describe("ProjectPageHeader", () => {
@@ -123,6 +139,8 @@ describe("ProjectPageHeader", () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
+    mockState.isMobile = false;
+    mockState.coordinatorEnabled = true;
     issuesGetMock.mockReset();
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -139,18 +157,26 @@ describe("ProjectPageHeader", () => {
     vi.clearAllMocks();
   });
 
-  function renderAt(path: string, projectChatAvailable = true) {
+  function renderAt(
+    path: string,
+    options: {
+      projectChatAvailable?: boolean;
+      leadingAction?: ReactNode;
+      extraContent?: ReactNode;
+    } = {},
+  ) {
+    const { projectChatAvailable = true, leadingAction, extraContent } = options;
     act(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
-          <MemoryRouter key={`${path}:${projectChatAvailable}`} initialEntries={[path]}>
+          <MemoryRouter key={`${path}:${projectChatAvailable}:${mockState.isMobile}:${mockState.coordinatorEnabled}`} initialEntries={[path]}>
             <BreadcrumbProvider companyName="Paperclip">
               <BreadcrumbBar />
               <Routes>
-                <Route path="/:companyPrefix/projects/:projectId" element={<HeaderHarness currentView="chat" projectChatAvailable={projectChatAvailable} />} />
-                <Route path="/:companyPrefix/projects/:projectId/issues" element={<HeaderHarness currentView="chat" projectChatAvailable={projectChatAvailable} />} />
-                <Route path="/:companyPrefix/projects/:projectId/issues/:filter" element={<HeaderHarness currentView="tasks" projectChatAvailable={projectChatAvailable} />} />
-                <Route path="/:companyPrefix/projects/:projectId/configuration" element={<HeaderHarness currentView="settings" projectChatAvailable={projectChatAvailable} />} />
+                <Route path="/:companyPrefix/projects/:projectId" element={<HeaderHarness currentView="chat" projectChatAvailable={projectChatAvailable} leadingAction={leadingAction} extraContent={extraContent} />} />
+                <Route path="/:companyPrefix/projects/:projectId/issues" element={<HeaderHarness currentView="chat" projectChatAvailable={projectChatAvailable} leadingAction={leadingAction} extraContent={extraContent} />} />
+                <Route path="/:companyPrefix/projects/:projectId/issues/:filter" element={<HeaderHarness currentView="tasks" projectChatAvailable={projectChatAvailable} leadingAction={leadingAction} extraContent={extraContent} />} />
+                <Route path="/:companyPrefix/projects/:projectId/configuration" element={<HeaderHarness currentView="settings" projectChatAvailable={projectChatAvailable} leadingAction={leadingAction} extraContent={extraContent} />} />
               </Routes>
             </BreadcrumbProvider>
           </MemoryRouter>
@@ -168,22 +194,47 @@ describe("ProjectPageHeader", () => {
     });
   }
 
+  function hoverLink(link: HTMLAnchorElement) {
+    act(() => {
+      link.dispatchEvent(new MouseEvent("pointerenter", { bubbles: true }));
+      link.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+      link.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      vi.advanceTimersByTime(500);
+    });
+  }
+
   it("does not open a task preview popover or fetch an issue when hovering View project tasks", () => {
-    renderAt("/PAP/projects/paperclip-core/issues");
+    issuesGetMock.mockResolvedValue({
+      id: "issue-123",
+      identifier: "PAP-123",
+      title: "Real task",
+      status: "todo",
+      priority: "medium",
+    });
+
+    renderAt("/PAP/projects/paperclip-core/issues", {
+      extraContent: (
+        <Link to="/issues/PAP-123" data-testid="control-task-link">
+          PAP-123
+        </Link>
+      ),
+    });
+
+    // Positive control: hovering a real task link through the same event path triggers the issue preview fetch.
+    const controlTaskLink = container.querySelector<HTMLAnchorElement>('[data-testid="control-task-link"]');
+    expect(controlTaskLink).not.toBeNull();
+    hoverLink(controlTaskLink!);
+    expect(issuesGetMock).toHaveBeenCalledWith("PAP-123", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+
+    issuesGetMock.mockClear();
     openKebabMenu();
 
     const tasksLink = document.body.querySelector<HTMLAnchorElement>('[data-testid="project-tasks-link"]');
     expect(tasksLink).not.toBeNull();
     expect(tasksLink?.getAttribute("href")).toBe("/PAP/projects/paperclip-core/issues/all");
 
-    act(() => {
-      tasksLink!.dispatchEvent(new MouseEvent("pointerenter", { bubbles: true }));
-      tasksLink!.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
-      tasksLink!.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
-      vi.advanceTimersByTime(500);
-    });
+    hoverLink(tasksLink!);
 
-    expect(document.body.querySelector("[data-quicklook]")).toBeNull();
     expect(document.body.textContent).not.toContain("Unable to load task preview.");
     expect(issuesGetMock).not.toHaveBeenCalled();
   });
@@ -243,10 +294,32 @@ describe("ProjectPageHeader", () => {
   });
 
   it("omits Back to chat and Project chat menu item when project chat is unavailable", () => {
-    renderAt("/PAP/projects/paperclip-core/issues/all", false);
+    renderAt("/PAP/projects/paperclip-core/issues/all", { projectChatAvailable: false });
     expect(container.querySelector("h1")?.textContent?.trim()).toBe("Paperclip");
     expect(container.querySelector("h1 a")).toBeNull();
     expect(container.querySelector('[data-testid="project-back-to-chat-link"]')).toBeNull();
+
+    openKebabMenu();
+    const items = [...document.body.querySelectorAll<HTMLAnchorElement>('[role="menu"] [role="menuitem"]')];
+    expect(items.map((item) => item.textContent?.trim())).toEqual(["Project settings"]);
+  });
+
+  it("renders project star action and settings menu on Classic mobile header", () => {
+    mockState.isMobile = true;
+    mockState.coordinatorEnabled = false;
+
+    renderAt("/PAP/projects/paperclip-core/issues/all", {
+      projectChatAvailable: false,
+      leadingAction: (
+        <button type="button" data-testid="project-star-button" aria-label="Star Paperclip">
+          Star
+        </button>
+      ),
+    });
+
+    expect(container.querySelector("h1")?.textContent?.trim()).toBe("Paperclip");
+    expect(container.querySelector('[data-testid="project-star-button"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="project-chat-actions-menu"]')).not.toBeNull();
 
     openKebabMenu();
     const items = [...document.body.querySelectorAll<HTMLAnchorElement>('[role="menu"] [role="menuitem"]')];

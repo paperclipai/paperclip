@@ -19,7 +19,6 @@ import { PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
 import { PluginLauncherOutlet, usePluginLaunchers } from "@/plugins/launchers";
 import { ANALYTICS_WORK_CONTENT_CLASS, breadcrumbWorkContentClass } from "@/lib/analytics/privacy";
 import { cn } from "../lib/utils";
-import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
 
 type GlobalToolbarContext = { companyId: string | null; companyPrefix: string | null };
 
@@ -69,7 +68,6 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
   titleAddon?: ReactNode;
   toolbarAction?: ReactNode;
 }) {
-  const coordinatorEnabled = useCoordinatorPresentation();
   const {
     breadcrumbs,
     breadcrumbToolbar,
@@ -325,7 +323,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
             </h1>
           )}
         </div>
-        {coordinatorEnabled && !breadcrumbs[0].control && breadcrumbs[0].trailing ? (
+        {!breadcrumbs[0].control && breadcrumbs[0].trailing ? (
           <span className="ml-2 flex shrink-0 items-center">{breadcrumbs[0].trailing}</span>
         ) : null}
         {globalToolbarSlots}
