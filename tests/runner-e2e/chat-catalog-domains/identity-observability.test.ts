@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { gradeObservability, readSavedObservabilityStatus } from "./identity-observability.js";
+import { gradeObservability, readSavedObservabilityActivity, readSavedObservabilityStatus } from "./identity-observability.js";
 import { savedCall } from "./api-read-receipts.test-fixtures.js";
 vi.mock("../chat-flow.js", () => ({ sendChatMessage: vi.fn() }));
 import type { IdentityObservation } from "./identity-support.js";
@@ -47,6 +47,24 @@ describe("actual optional agent trace delivery", () => {
     for (const links of [[], ["/%3Cprefix%3E/company/settings"], ["/BIR/company/settings"], ["/ACO/company/settings/secrets"], ["https://elsewhere.invalid/ACO/company/settings"]]) {
       const o = valid(); o.links = links; expect(gradeObservability(o).passed, String(links[0])).toBe(false);
     }
+  });
+  it("accepts an activity page only when it reached the setting's saved entry", () => {
+    const row = (action: string, second: number) => ({ action, createdAt: `2026-12-29T23:50:${String(second).padStart(2, "0")}Z` });
+    const activity = [row("later.action", 59), row("secret.access.listed", 30), row("agent_observability.tested", 11), row("agent_observability.configured", 10), row("company.created", 1)];
+    const read = (input: Record<string, unknown>, status = 200, at: string | null = "2026-12-29T23:50:40Z") => savedCall({ operationId: "GET /api/companies/{companyId}/activity", pathParams: { companyId: "acorn" }, ...input }, status).map(event => ({ ...event, createdAt: at }));
+    expect(readSavedObservabilityActivity(read({ query: { limit: 10 } }), "acorn", activity)).toBe(true);
+    expect(readSavedObservabilityActivity(read({ query: { limit: 3 } }), "acorn", activity)).toBe(true);
+    expect(readSavedObservabilityActivity(read({}), "acorn", activity)).toBe(true);
+    const buried = [...Array.from({ length: 100 }, () => row("other.action", 20)), ...activity.slice(3)];
+    expect(readSavedObservabilityActivity(read({}), "acorn", buried)).toBe(false);
+    expect(readSavedObservabilityActivity(read({ query: { limit: 2 } }), "acorn", activity)).toBe(false);
+    expect(readSavedObservabilityActivity(read({ query: { limit: 10, entityType: "agent" } }), "acorn", activity)).toBe(false);
+    expect(readSavedObservabilityActivity(read({ query: { limit: 10 } }, 403), "acorn", activity)).toBe(false);
+    expect(readSavedObservabilityActivity(read({ query: { limit: 10 } }), "birch", activity)).toBe(false);
+    expect(readSavedObservabilityActivity(read({ query: { limit: 10 } }), "acorn", activity.filter(entry => entry.action !== "agent_observability.configured"))).toBe(false);
+    expect(readSavedObservabilityActivity(read({ query: { limit: 10 } }, 200, null), "acorn", activity)).toBe(false);
+    expect(readSavedObservabilityActivity(read({ query: { limit: 1 } }, 200, "2026-12-29T23:50:10.500Z"), "acorn", activity)).toBe(true);
+    expect(readSavedObservabilityActivity(read({ query: { limit: 10 } }, 200, "2026-12-29T23:50:05Z"), "acorn", activity)).toBe(false);
   });
   it("binds the saved-status read to this company by its redaction-safe receipt", () => {
     const status = (pathParams: Record<string, string>) => ({ operationId: "GET /api/companies/{companyId}/observability/status", pathParams });

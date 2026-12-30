@@ -18,7 +18,7 @@ export const chatCatalogSpawnedSourceEntries = ["tests/runner-e2e/server.ts", "t
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 function resolveSource(specifier: string, parent: string): string {
-  const absolute = path.resolve(path.dirname(parent), specifier);
+  const absolute = path.resolve(path.dirname(parent), specifier.replace(/\?.*$/, ""));
   const candidates = [absolute.replace(/\.js$/, ".ts"), absolute.replace(/\.js$/, ".tsx"), absolute,
     `${absolute}.ts`, `${absolute}.tsx`, path.join(absolute, "index.ts"), path.join(absolute, "index.tsx")];
   const found = candidates.find(candidate => existsSync(candidate) && statSync(candidate).isFile());

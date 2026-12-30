@@ -107,7 +107,7 @@ describe("durable Dot Runner integration (part 2)", () => {
     }
   }, 30_000);
 
-  it("accepts an explicit short Grok contract claim without a model-authored report or operation IDs", async () => {
+  it("recovers an exact compact Grok reply after a lost finish response", async () => {
     const { heartbeat, issueId, assignment, assignmentId, call, status, work, close } =
       await startGrokChatAssignment("What is 58 minus 16?", { includeAssignment: "default", accept: false });
     try {
@@ -126,12 +126,30 @@ describe("durable Dot Runner integration (part 2)", () => {
       const operations = () => db.select({ id: dotRunnerOperations.requestId }).from(dotRunnerOperations)
         .where(eq(dotRunnerOperations.assignmentId, assignmentId));
       expect(await operations()).toEqual([]);
-      expect(await call("paperclip_grok_tool", input)).toMatchObject({ phase: "finish", status: "completed" });
-      expect(await status(assignmentId)).toMatchObject({ status: "completed" });
+      const dropped = await call.send("paperclip_grok_tool", input).set("X-Test-Drop-Response", "1")
+        .then(() => null, (error: NodeJS.ErrnoException) => error.code);
+      expect(dropped).toBe("ECONNRESET");
+      const finish = await vi.waitFor(async () => {
+        const receipt = await status(assignmentId);
+        expect(receipt).toMatchObject({ status: "completed" });
+        return receipt;
+      }, { timeout: 8_000 });
+      expect(await call("paperclip_grok_tool", input)).toEqual({ ...finish, phase: "finish" });
       const receipts = await operations();
       expect(receipts).toHaveLength(3);
       expect(new Set(receipts.map(row => row.id)).size).toBe(3);
       await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+      expect(await call("paperclip_grok_tool", input)).toEqual({ ...finish, phase: "finish" });
+      for (const changed of [
+        { ...input, requestId: randomUUID() },
+        { ...input, arguments: { ...input.arguments, summary: "43" } },
+        { ...input, arguments: { ...input.arguments, satisfiedContract: "wrong" } },
+        { ...input, arguments: { ...input.arguments, feedbackReceipt: randomUUID() } },
+        { ...input, arguments: { ...input.arguments, feedbackCursor: randomUUID() } },
+      ]) {
+        expect((await call.send("paperclip_grok_tool", changed)).body.result).toMatchObject({ isError: true });
+      }
+      expect(new Set((await operations()).map(row => row.id))).toEqual(new Set(receipts.map(row => row.id)));
       expect(await db.select({ body: issueComments.body }).from(issueComments)
         .where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, assignment.runId))))
         .toEqual([{ body: answer }]);

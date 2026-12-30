@@ -56,10 +56,21 @@ it.skipIf(process.env.PAPERCLIP_CHAT_EVAL_SECRET_ROUTE_CANARY !== "1")("grades t
         await route.fulfill({ contentType: "text/html; charset=utf-8", body });
       });
       await page.goto(chat);
-      const proof = await followPersonalSecretReplyLink(page, { commentId: "final-reply", origin, prefix: "COM", definitionId: definition, definitionKey: key, timeout: 3_000 });
+      const proof = await followPersonalSecretReplyLink(page, { source: { commentId: "final-reply" }, origin, prefix: "COM", definitionId: definition, definitionKey: key, timeout: 3_000 });
       if (scenario.accepted) expect(proof, scenario.name).toMatchObject({ commentId: "final-reply", reachedOwnValueEntry: true, definitionKey: key });
       else expect(proof, scenario.name).toBeUndefined();
       expect(page.url(), scenario.name).toBe(chat);
+    }
+    for (const [shown, accepted] of [[`<a href="${secrets}">${secrets}</a>`, true], [secrets, false]] as const) {
+      await page.unroute("**/*");
+      await page.route("**/*", route => route.fulfill({ contentType: "text/html; charset=utf-8", body: new URL(route.request().url()).pathname === secrets
+        ? `<button role="tab" aria-selected="true">My secrets</button>${ownEntry(definition)}`
+        : `<main><section data-testid="task-chat-composer-takeover"><p>Company secrets page: ${shown} (My secrets).</p><p id="card-status-prompt">Saved it?</p></section></main>` }));
+      await page.goto(chat);
+      const input = { origin, prefix: "COM", definitionId: definition, definitionKey: key, timeout: 3_000 };
+      const proof = await followPersonalSecretReplyLink(page, { source: { interactionId: "card" }, ...input });
+      if (accepted) expect(proof).toMatchObject({ interactionId: "card", reachedOwnValueEntry: true }); else expect(proof).toBeUndefined();
+      expect(await followPersonalSecretReplyLink(page, { source: { interactionId: "other" }, ...input, timeout: 500 })).toBeUndefined();
     }
   } finally {
     await browser.close();

@@ -1,111 +1,74 @@
+import { ChevronDown } from "lucide-react";
+import type { MouseEvent } from "react";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Link } from "@/lib/router";
-import { cn } from "@/lib/utils";
 
+type RoutinesView = "mine" | "directory";
+
+const views: { value: RoutinesView; label: string; href: string }[] = [
+  { value: "mine", label: "My routines", href: "/routines" },
+  { value: "directory", label: "Directory", href: "/routines/directory" },
+];
+
+/** Route navigation with the canonical tab appearance; a menu on narrow screens so it fits beside the list controls. */
 export function RoutinesViewSwitch({
   activeView,
-  myRoutinesCount,
-  directoryCount,
   onSelectView,
-  className,
 }: {
-  activeView: "mine" | "directory";
-  myRoutinesCount?: number;
-  directoryCount?: number;
-  /** Optional click callback for isolated/Storybook previews without router navigation. */
-  onSelectView?: (view: "mine" | "directory") => void;
-  className?: string;
+  activeView: RoutinesView;
+  /** Replaces navigation in isolated Storybook previews. */
+  onSelectView?: (view: RoutinesView) => void;
 }) {
-  const baseTabClass =
-    "inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
-  const activeTabClass = "bg-selected text-foreground";
-  const inactiveTabClass = "text-muted-foreground hover:text-foreground";
-
-  if (onSelectView) {
-    return (
-      <div
-        role="tablist"
-        aria-label="Routines view"
-        className={cn(
-          "inline-flex items-center gap-1 rounded-lg border border-border bg-muted/40 p-1",
-          className,
-        )}
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeView === "mine"}
-          onClick={() => onSelectView("mine")}
-          className={cn(
-            baseTabClass,
-            activeView === "mine" ? activeTabClass : inactiveTabClass,
-          )}
-        >
-          <span>My routines</span>
-          {typeof myRoutinesCount === "number" ? (
-            <span className="font-mono text-xs text-muted-foreground tabular-nums">
-              {myRoutinesCount}
-            </span>
-          ) : null}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeView === "directory"}
-          onClick={() => onSelectView("directory")}
-          className={cn(
-            baseTabClass,
-            activeView === "directory" ? activeTabClass : inactiveTabClass,
-          )}
-        >
-          <span>Directory</span>
-          {typeof directoryCount === "number" ? (
-            <span className="font-mono text-xs text-muted-foreground tabular-nums">
-              {directoryCount}
-            </span>
-          ) : null}
-        </button>
-      </div>
-    );
-  }
+  const linkProps = (view: (typeof views)[number]) => ({
+    to: view.href,
+    "aria-current": activeView === view.value ? ("page" as const) : undefined,
+    onClick: onSelectView
+      ? (event: MouseEvent) => {
+          event.preventDefault();
+          onSelectView(view.value);
+        }
+      : undefined,
+  });
 
   return (
-    <nav
-      aria-label="Routines view"
-      className={cn(
-        "inline-flex items-center gap-1 rounded-lg border border-border bg-muted/40 p-1",
-        className,
-      )}
-    >
-      <Link
-        to="/routines"
-        aria-current={activeView === "mine" ? "page" : undefined}
-        className={cn(
-          baseTabClass,
-          activeView === "mine" ? activeTabClass : inactiveTabClass,
-        )}
-      >
-        <span>My routines</span>
-        {typeof myRoutinesCount === "number" ? (
-          <span className="font-mono text-xs text-muted-foreground tabular-nums">
-            {myRoutinesCount}
-          </span>
-        ) : null}
-      </Link>
-      <Link
-        to="/routines/directory"
-        aria-current={activeView === "directory" ? "page" : undefined}
-        className={cn(
-          baseTabClass,
-          activeView === "directory" ? activeTabClass : inactiveTabClass,
-        )}
-      >
-        <span>Directory</span>
-        {typeof directoryCount === "number" ? (
-          <span className="font-mono text-xs text-muted-foreground tabular-nums">
-            {directoryCount}
-          </span>
-        ) : null}
-      </Link>
-    </nav>
+    <>
+      <nav aria-label="Routines view" className="hidden sm:block">
+        <div data-canonical-tabs="standard" className="canonical-tab-list">
+          {views.map((view) => (
+            <Link
+              key={view.value}
+              {...linkProps(view)}
+              className="canonical-tab"
+              data-state={activeView === view.value ? "active" : "inactive"}
+            >
+              {view.label}
+            </Link>
+          ))}
+        </div>
+      </nav>
+      <div className="sm:hidden">
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button variant="outline" className="design-toolbar-button design-view-trigger">
+              {views.find((view) => view.value === activeView)!.label}
+              <ChevronDown aria-hidden />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start">
+            {views.map((view) => (
+              <DropdownMenuItem key={view.value} asChild>
+                <Link {...linkProps(view)}>{view.label}</Link>
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+    </>
   );
 }
