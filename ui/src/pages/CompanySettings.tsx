@@ -581,8 +581,8 @@ export function CompanySettings() {
         </div>
         <div className="space-y-3 bg-destructive/5 px-4 py-4">
           <p className="text-sm text-muted-foreground">
-            Archive this organization to hide it from the sidebar. This persists in
-            the database.
+            Archive this organization to stop its agents, cancel their running
+            work and hide it from the sidebar. Its data is kept.
           </p>
           {lifecycleAccess.isKnown && !canArchive && (
             <p className="text-sm text-muted-foreground">
@@ -601,7 +601,7 @@ export function CompanySettings() {
               onClick={() => {
                 if (!selectedCompanyId) return;
                 const confirmed = window.confirm(
-                  `Archive organization "${selectedCompany.name}"? It will be hidden from the sidebar.`
+                  `Archive organization "${selectedCompany.name}"? Its agents stop, their running work is cancelled, and it is hidden from the sidebar. Its data is kept.`
                 );
                 if (!confirmed) return;
                 archiveMutation.mutate({ companyId: selectedCompanyId });

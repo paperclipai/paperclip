@@ -381,6 +381,17 @@ function loadSpecRoutes() {
 }
 
 describe("openapi routes", () => {
+  it("tells agents what lifecycle controls do to running work and where a person finds them", () => {
+    const { paths } = buildOpenApiSpec();
+    expect(paths["/api/companies/{companyId}/archive"].post.description).toContain("stops its agents and cancels their queued and running work");
+    expect(paths["/api/health/dev-server/restart"].post.description).toContain("No settings page has a restart control");
+    expect(paths["/api/routines/{id}"].patch.description).toContain("A task that the routine already started keeps running");
+    expect(paths["/api/issues/{id}/tree-holds"].post.description).toContain("list the parent's subtasks");
+    for (const path of ["/api/companies/{companyId}/feedback-traces", "/api/issues/{id}/feedback-traces"]) {
+      expect(paths[path].get.description).toContain("paperclipai feedback export");
+    }
+  });
+
   it("describes cached link results with the lookup shape and shared batch bound", () => {
     const paths = buildOpenApiSpec().paths;
     const batch = paths["/api/companies/{companyId}/link-previews/cached"].get;
