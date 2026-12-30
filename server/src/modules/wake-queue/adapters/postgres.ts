@@ -20,7 +20,7 @@ import { CHAT_COMPLETION_WAKE_REASON, isCompletedOnboardingHandoffWake, settleRe
 import { isAuthorizedIssueTimerWake } from "../../../services/issue-timers.js";
 import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-outcome-report.js";
 import { currentConversationCommentCondition, isConversation, isConversationReset } from "../../../services/agent-conversations.js";
-import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
+import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup, listExecutionBlockersForIssues } from "../../../services/execution-blocker.js";
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
@@ -265,10 +265,10 @@ function buildHost(tx: Db, deps: WakeQueuePostgresAdapterDeps): WakeQueueHost {
   };
 }
 
-function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun): WakeQueueTransaction {
+function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun | null): WakeQueueTransaction {
   const treeControlSvc = issueTreeControlService(tx);
   const issuesSvc = issueService(tx);
-  const interruptQueueId = run.runtimeMode !== "native" && run.status === "cancelled"
+  const interruptQueueId = run && run.runtimeMode !== "native" && run.status === "cancelled"
     ? readNonEmptyString(run.resultJson?.queuedCommentInterruptQueueId)
     : null;
 
@@ -296,8 +296,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
               excludedWakeIds?.length ? notInArray(agentWakeupRequests.id, excludedWakeIds) : undefined,
               sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+              run === null ? sql`${agentWakeupRequests.payload} -> 'executionWait' IS NULL` : undefined,
+              run === null ? sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') NOT LIKE 'chat-inbound:%'` : undefined,
               interruptQueueId ? eq(agentWakeupRequests.id, interruptQueueId) : undefined,
-              interruptQueueId ? eq(agentWakeupRequests.agentId, run.agentId) : undefined,
+              interruptQueueId && run ? eq(agentWakeupRequests.agentId, run.agentId) : undefined,
             ),
           )
           .orderBy(asc(agentWakeupRequests.requestedAt))
@@ -374,10 +376,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .select({ id: issueComments.id, deletedAt: issueComments.deletedAt, createdByRunId: issueComments.createdByRunId })
         .from(issueComments)
         .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, queryableCommentIds), currentConversationCommentCondition()));
-      const targetsFinishingRunAgent = wakeAgentId === finishingRunAgentId;
+      const targetsFinishingRunAgent = Boolean(finishingRunAgentId && wakeAgentId === finishingRunAgentId);
       const liveAndUnauthored = queryableCommentIds.filter((commentId) => {
         const row = rows.find((candidate) => candidate.id === commentId);
-        return Boolean(row && !row.deletedAt && (!targetsFinishingRunAgent || row.createdByRunId !== finishingRunId));
+        return Boolean(row && !row.deletedAt && (!targetsFinishingRunAgent || !finishingRunId || row.createdByRunId !== finishingRunId));
       });
       // Promoting a saved wake whose comments a completed run already
       // received would deliver them twice and can reopen finished work.
@@ -386,7 +388,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       const liveNonSelfCommentIds = retainDeliveredCommentBindings
         ? liveAndUnauthored
         : liveAndUnauthored.filter(commentId => !delivered.has(commentId));
-      const containedSelfAuthoredComment = rows.some(
+      const containedSelfAuthoredComment = Boolean(finishingRunId) && rows.some(
         (row) => targetsFinishingRunAgent && !row.deletedAt && row.createdByRunId === finishingRunId,
       );
       return { liveNonSelfCommentIds, containedSelfAuthoredComment, deliveredCommentIds: [...delivered] };
@@ -531,14 +533,14 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .from(issueComments)
         .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, commentIds)));
       return {
-        allSelfAuthored: rows.length > 0 && rows.every((row) => row.createdByRunId === finishingRunId),
+        allSelfAuthored: Boolean(finishingRunId) && rows.length > 0 && rows.every((row) => row.createdByRunId === finishingRunId),
         includesPersonComment: rows.some((row) => !row.deletedAt && row.authorUserId !== null && row.createdByRunId === null &&
           row.authorAgentId === null && row.derivedAuthorAgentId === null && (row.authorType === "user" || row.authorType === null)),
       };
     },
 
     async isWatcherCommentDuringFinishingRun({ companyId, issueId, finishingRunId, commentIds }) {
-      if (run.companyId !== companyId || run.id !== finishingRunId || !run.startedAt) return false;
+      if (!run || run.companyId !== companyId || run.id !== finishingRunId || !run.startedAt) return false;
       const uniqueCommentIds = [...new Set(commentIds)];
       if (uniqueCommentIds.length === 0) return false;
       const [task] = await tx.select({ createdByAgentId: issues.createdByAgentId, parentId: issues.parentId })
@@ -566,6 +568,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
 
     async isCompletedDelegationMention({ companyId, issueId, finishingRunId, wakeAgentId, commentIds }) {
       if (
+        !run ||
         run.companyId !== companyId || run.id !== finishingRunId ||
         readNonEmptyString(parseObject(run.contextSnapshot).issueId) !== issueId
       ) return false;
@@ -1663,17 +1666,43 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
             (candidate.executionRunId === run.id || candidate.checkoutRunId === run.id),
         );
         const secondaryIssues: IssueSnapshot[] = [];
-        for (const secondary of secondaryCandidates) {
-          const [activeSecondaryRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-            eq(heartbeatRuns.companyId, input.companyId),
-            sql`${heartbeatRuns.id} <> ${run.id}`,
-            or(eq(heartbeatRuns.nativeIssueId, secondary.id),
-              sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${secondary.id}`),
-            inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
-          )).limit(1);
-          if (activeSecondaryRun) continue;
-          if (await getExecutionBlocker(tx, secondary.companyId, secondary.id)) continue;
-          secondaryIssues.push(toIssueSnapshot(secondary));
+        if (secondaryCandidates.length > 0) {
+          const secondaryIds = secondaryCandidates.map((candidate) => candidate.id);
+          const activeSecondaryRuns = await tx
+            .select({
+              nativeIssueId: heartbeatRuns.nativeIssueId,
+              contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'issueId'`,
+            })
+            .from(heartbeatRuns)
+            .where(and(
+              eq(heartbeatRuns.companyId, input.companyId),
+              sql`${heartbeatRuns.id} <> ${run.id}`,
+              or(
+                inArray(heartbeatRuns.nativeIssueId, secondaryIds),
+                inArray(sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`, secondaryIds),
+              ),
+              inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+            ));
+          const activeSecondaryIssueIds = new Set<string>();
+          for (const activeRun of activeSecondaryRuns) {
+            if (activeRun.nativeIssueId) activeSecondaryIssueIds.add(activeRun.nativeIssueId);
+            if (activeRun.contextIssueId) activeSecondaryIssueIds.add(activeRun.contextIssueId);
+          }
+          const idleSecondaryCandidates = secondaryCandidates.filter(
+            (candidate) => !activeSecondaryIssueIds.has(candidate.id),
+          );
+          if (idleSecondaryCandidates.length > 0) {
+            const blockers = await listExecutionBlockersForIssues(
+              tx as unknown as Db,
+              input.companyId,
+              idleSecondaryCandidates.map((candidate) => candidate.id),
+            );
+            for (const secondary of idleSecondaryCandidates) {
+              if (!blockers.get(secondary.id)) {
+                secondaryIssues.push(toIssueSnapshot(secondary));
+              }
+            }
+          }
         }
 
         const returnPrimaryOutcome = async (
@@ -1851,6 +1880,50 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
             sql`${issues.executionRunId} is null`));
         }
         return { ...result, run: runSnapshot };
+      });
+    },
+
+    async withStrandedIssueLock(input, fn) {
+      return db.transaction(async (rawTx) => {
+        const tx = rawTx as unknown as Db;
+        const lockedRows = await tx.execute<{ id: string }>(sql`
+          select id from issues
+          where company_id = ${input.companyId} and id = ${input.issueId}
+          for update
+        `);
+        if (lockedRows.length === 0) {
+          return { outcome: { kind: "released" }, postCommitEffects: [] };
+        }
+        const [issueRow] = await tx
+          .select()
+          .from(issues)
+          .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId)))
+          .limit(1);
+        if (!issueRow || issueRow.executionRunId) {
+          return { outcome: { kind: "released" }, postCommitEffects: [] };
+        }
+        const [activeRun] = await tx
+          .select({ id: heartbeatRuns.id })
+          .from(heartbeatRuns)
+          .where(and(
+            eq(heartbeatRuns.companyId, input.companyId),
+            or(
+              eq(heartbeatRuns.nativeIssueId, issueRow.id),
+              sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueRow.id}`,
+            ),
+            inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+          ))
+          .limit(1);
+        if (activeRun) {
+          return { outcome: { kind: "released" }, postCommitEffects: [] };
+        }
+        if (await getExecutionBlocker(tx, input.companyId, issueRow.id)) {
+          return { outcome: { kind: "released" }, postCommitEffects: [] };
+        }
+        return fn(
+          { issue: toIssueSnapshot(issueRow) },
+          { host: buildHost(tx, deps), transaction: buildTransaction(tx, deps, db, null) },
+        );
       });
     },
   };

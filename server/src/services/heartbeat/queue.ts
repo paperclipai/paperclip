@@ -680,7 +680,7 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
     & Partial<Pick<ReturnType<typeof budgetService>, "recordRunAttempt" | "markRunAttemptPreLeaseFailed">>;
   instanceSettings: Pick<ReturnType<typeof instanceSettingsService>, "getExperimental">;
   runDispatch: Pick<ReturnType<typeof createRunDispatch>, "cancelStaleQueuedRun">;
-  wakeQueue: Pick<ReturnType<typeof createWakeQueue>, "preflightIssueWake" | "admitIssueWake">;
+  wakeQueue: Pick<ReturnType<typeof createWakeQueue>, "preflightIssueWake" | "admitIssueWake" | "resumeStrandedDeferredWakes">;
   activeRunExecutions: Set<string>;
   activeRunExecutionPromises: Set<Promise<void>>;
   activeWakeupPromises: Set<Promise<unknown>>;
@@ -3300,6 +3300,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
             .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     const releasedNativeSources = new Set<string>();
+    const resumedStrandedIssues = new Set<string>();
     for (const { wake } of strandedQueues) {
       const ownerWake = isDependencyResolvedWakePayload(wake.payload) || isAssignmentWakePayload(wake.payload)
         || wake.payload?.mutation === "annotation_reaction";
@@ -3335,11 +3336,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (!latest) {
         // A wake deferred behind another issue's run (e.g. secondary checkout)
         // has no prior run scoped to this issue. Once its execution lock is
-        // cleared and no execution blocker or explicit wait holds it, re-admit
-        // the saved wake directly so it does not stall indefinitely.
+        // cleared and no execution blocker or explicit wait holds it, drain
+        // the issue's deferred queue atomically through wake-queue so receipt
+        // claiming, owed-answer/reopen checks, and post-commit effects match
+        // normal release promotion.
         if (wake.payload?.executionWait) continue;
-        if (await getExecutionBlocker(db, wake.companyId, issueIdStr)) continue;
         if (wake.idempotencyKey?.startsWith("chat-inbound:")) {
+          if (await getExecutionBlocker(db, wake.companyId, issueIdStr)) continue;
           const chatScope = { companyId: wake.companyId, issueId: issueIdStr, requestId: wake.id };
           await resumeDeferredChatWake(db, { ...chatScope, agentId: wake.agentId, recoverySweep: true })
             .then(decline => decline ?? null, err => err instanceof PersistedExecutionWaitRefusal ? null : deferredChatWakeDeclineForError(err))
@@ -3359,58 +3362,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
           continue;
         }
-        const [issueRow] = await db
-          .select({ status: issues.status })
-          .from(issues)
-          .where(and(eq(issues.companyId, wake.companyId), eq(issues.id, issueIdStr)))
-          .limit(1);
-        if (!issueRow) continue;
-        if (issueRow.status === "done" || issueRow.status === "cancelled") {
-          const isUserReopenable =
-            wake.requestedByActorType === "user" &&
-            (queuedCommentIdsFromWakePayload(wake.payload).length > 0 ||
-              wake.payload?.mutation === "interaction" ||
-              wake.reason === "issue_reopened_via_comment");
-          if (!isUserReopenable) {
-            const now = new Date();
-            await db.update(agentWakeupRequests).set({
-              status: "cancelled",
-              finishedAt: now,
-              updatedAt: now,
-              error: "Deferred execution wake no longer applies to a terminal task",
-            }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.status, "deferred_issue_execution")));
-            continue;
+        const strandedIssueKey = `${wake.companyId}:${issueIdStr}`;
+        if (resumedStrandedIssues.has(strandedIssueKey)) continue;
+        resumedStrandedIssues.add(strandedIssueKey);
+        await wakeQueue.resumeStrandedDeferredWakes({
+          companyId: wake.companyId,
+          issueId: issueIdStr,
+          now: new Date(),
+        }).then(async (drained) => {
+          if (drained.postCommitEffects.length > 0) {
+            await applyWakeQueuePostCommitEffects(drained.postCommitEffects);
           }
-        }
-        const context = parseObject(parseObject(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]);
-        const { executionWait: _wait, [DEFERRED_WAKE_CONTEXT_KEY]: _context, ...payload } = parseObject(wake.payload);
-        const resumedRun = await enqueueWakeup(wake.agentId, {
-          source: wake.source as WakeupOptions["source"],
-          triggerDetail: wake.triggerDetail as WakeupOptions["triggerDetail"],
-          reason: wake.reason ?? undefined,
-          payload,
-          contextSnapshot: context,
-          requestedByActorType: wake.requestedByActorType as WakeupOptions["requestedByActorType"],
-          requestedByActorId: wake.requestedByActorId ?? undefined,
-          ...(payload.mutation === "annotation_reaction" ? { allowRunCoalescing: false } : {}),
-        }, undefined, wake.payload?.interactionOrigin).catch(err => {
-          if (err instanceof PersistedExecutionWaitRefusal) return null;
+        }).catch(err => {
           scope.onError?.(err);
-          logger.warn({ err, requestId: wake.id }, "failed to resume deferred wake with no prior issue run");
-          return null;
+          logger.warn({ err, requestId: wake.id, issueId: issueIdStr }, "failed to resume deferred wake with no prior issue run");
         });
-        if (resumedRun) {
-          const now = new Date();
-          await db.update(agentWakeupRequests).set({
-            status: "coalesced",
-            runId: resumedRun.id,
-            finishedAt: now,
-            updatedAt: now,
-          }).where(and(
-            eq(agentWakeupRequests.id, wake.id),
-            eq(agentWakeupRequests.status, "deferred_issue_execution"),
-          ));
-        }
         continue;
       }
       if (!latest.finishedAt || !isHeartbeatRunTerminalStatus(latest.status)) continue;

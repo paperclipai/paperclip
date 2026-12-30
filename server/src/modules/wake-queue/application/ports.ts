@@ -105,7 +105,7 @@ export type PromoteDeferredWakeInput = {
   wakeId: string;
   deferredAgent: InvokableAgentSnapshot;
   issue: IssueSnapshot;
-  finishingRun: RunSnapshot;
+  finishingRun: RunSnapshot | null;
   contextSnapshot: Record<string, unknown>;
   reason: string;
   source: string;
@@ -130,8 +130,8 @@ export interface WakeQueueTransaction {
     companyId: string;
     issueId: string;
     wakeAgentId: string;
-    finishingRunId: string;
-    finishingRunAgentId: string;
+    finishingRunId: string | null;
+    finishingRunAgentId: string | null;
     queuedCommentIds: string[];
     /** A resolved card still needs its live message edge for chat authorization. */
     retainDeliveredCommentBindings?: boolean;
@@ -184,7 +184,7 @@ export interface WakeQueueTransaction {
   getCommentSelfAuthorship(input: {
     companyId: string;
     issueId: string;
-    finishingRunId: string;
+    finishingRunId: string | null;
     commentIds: string[];
   }): Promise<{ allSelfAuthored: boolean; includesPersonComment: boolean }>;
   /** Proves all candidate comments only report completed child work in the finishing parent's own run. */
@@ -208,7 +208,7 @@ export interface WakeQueueTransaction {
     commentIds: string[];
   }): Promise<boolean>;
   /** Reopens to todo, or straight to in_progress for an owed answer, which continues the assignee's own execution. */
-  reopenIssue(input: { companyId: string; issueId: string; runId: string; status?: "todo" | "in_progress" }): Promise<IssueSnapshot | null>;
+  reopenIssue(input: { companyId: string; issueId: string; runId: string | null; status?: "todo" | "in_progress" }): Promise<IssueSnapshot | null>;
   /**
    * Settles a deferred chat wake whose only news an earlier reply in the same conversation
    * already reported (a delegated task's completion, or a declined tool action), so it ends
@@ -295,6 +295,13 @@ export interface IssueLockWriter {
       ports: { host: WakeQueueHost; transaction: WakeQueueTransaction },
     ) => Promise<ReleaseTransactionResult>,
   ): Promise<ReleaseTransactionResult & { run: RunSnapshot }>;
+  withStrandedIssueLock?(
+    input: { companyId: string; issueId: string; now: Date },
+    fn: (
+      locked: { issue: IssueSnapshot },
+      ports: { host: WakeQueueHost; transaction: WakeQueueTransaction },
+    ) => Promise<ReleaseTransactionResult>,
+  ): Promise<ReleaseTransactionResult>;
 }
 
 export type StrandedAssignedIssueEscalationInput = {
