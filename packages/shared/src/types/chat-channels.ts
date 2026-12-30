@@ -212,10 +212,11 @@ export type MicrosoftTeamsRscPermissionName =
   | "ChannelSettings.Read.Group";
 
 export interface MicrosoftTeamsAppManifest {
-  $schema: "https://developer.microsoft.com/en-us/json-schemas/teams/v1.17/MicrosoftTeams.schema.json";
-  manifestVersion: "1.17";
+  $schema: "https://developer.microsoft.com/en-us/json-schemas/teams/v1.25/MicrosoftTeams.schema.json";
+  manifestVersion: "1.25";
   version: string;
   id: string;
+  supportsChannelFeatures: "tier1";
   developer: {
     name: string;
     websiteUrl: string;
