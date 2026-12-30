@@ -24,13 +24,15 @@ import {
 } from "@paperclipai/db";
 import { defaultGitHubReviewPolicy } from "@paperclipai/shared";
 import { seedBoundChatAuthorization } from "./helpers/bound-chat-authorization.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { seedGitHubReviewWait } from "./helpers/github-review-wait.js";
 import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
-import { readInheritedGitHubReviewWait } from "../services/chat-channels/github/review-wait.js";
+import { readInheritedGitHubReviewWait, readInheritedGitHubReviewWaits } from "../services/chat-channels/github/review-wait.js";
 import { chatRunSourceMessageIds } from "../services/chat-channels/run-origin.js";
 import { loadSharedAttentionLivenessFacts } from "../services/issue-review-attention-queries.js";
-import { listExternalReviewWaits } from "../services/native-runtime/external-review-wait.js";
+import { authorizeChatConversationsForBoundRuns } from "../services/native-runtime/chat-attachment-reuse.js";
+import { listActiveChatEndpoints, listExternalReviewWaits } from "../services/native-runtime/external-review-wait.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
@@ -561,24 +563,71 @@ describePostgres("external review wait GitHub inheritance short-circuit", () => 
     }
 
     await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, ghRevoked.connectionId));
-    const subPhaseOrder: string[] = [];
-    const waits = await listExternalReviewWaits(db, slack.companyId, [slack.issueId, ghRevoked.issueId], {
-      traceSubPhase: async (subPhase, work) => {
-        subPhaseOrder.push(`start:${subPhase}`);
-        if (subPhase === "external_waits.github_inherited") {
-          await new Promise((resolve) => setTimeout(resolve, 25));
-        }
-        const res = await work(() => undefined);
-        subPhaseOrder.push(`end:${subPhase}`);
-        return res;
-      },
-    });
-    expect(waits.map((w) => w.issueId)).toEqual([slack.issueId]);
-    const githubStartIdx = subPhaseOrder.indexOf("start:external_waits.github_inherited");
-    const githubEndIdx = subPhaseOrder.indexOf("end:external_waits.github_inherited");
-    const authStartIdx = subPhaseOrder.indexOf("start:external_waits.chat_authorization");
-    expect(githubStartIdx).toBeGreaterThanOrEqual(0);
-    expect(authStartIdx).toBeGreaterThanOrEqual(0);
-    expect(authStartIdx).toBeLessThan(githubEndIdx);
+    const activeEndpoints = await listActiveChatEndpoints(db, slack.companyId);
+    const meteredDb = createDb(temporary.connectionString, { maxConnections: 4 });
+    const meter = meterDatabaseStatements(meteredDb, temporary.connectionString);
+    try {
+      const inheritedBefore = meter.read();
+      await readInheritedGitHubReviewWaits(
+        meteredDb,
+        [
+          {
+            id: slack.runId,
+            companyId: slack.companyId,
+            agentId: slack.agentId,
+            responsibleUserId: slack.userId,
+            activeIdentityContextId: slackCtxId,
+            nativeIssueId: slack.issueId,
+            issueId: slack.issueId,
+            contextSnapshot: slack.context,
+          },
+          ghRevoked.run,
+        ],
+        { lookupReviewFor: (_run, position) => position === 1 },
+      );
+      const inheritedAfter = meter.read();
+      const inheritedWaitsCount = inheritedAfter.waits - inheritedBefore.waits;
+      const inheritedStatementsCount = inheritedAfter.statements - inheritedBefore.statements;
+
+      const authBefore = meter.read();
+      await authorizeChatConversationsForBoundRuns(meteredDb, slack.companyId, [
+        {
+          binding: {
+            companyId: slack.companyId,
+            issueId: slack.issueId,
+            runId: slack.runId,
+            agentId: slack.agentId,
+          },
+          contextSnapshot: slack.context,
+        },
+      ]);
+      const authAfter = meter.read();
+      const authWaitsCount = authAfter.waits - authBefore.waits;
+      const authStatementsCount = authAfter.statements - authBefore.statements;
+
+      meter.startLog();
+      const combinedBefore = meter.read();
+      const waits = await listExternalReviewWaits(
+        meteredDb,
+        slack.companyId,
+        [slack.issueId, ghRevoked.issueId],
+        { activeEndpoints },
+      );
+      const combinedAfter = meter.read();
+      const recorded = meter.stopLog();
+      const combinedWaitsCount = combinedAfter.waits - combinedBefore.waits;
+      const combinedStatementsCount = combinedAfter.statements - combinedBefore.statements;
+
+      expect(waits.map((w) => w.issueId)).toEqual([slack.issueId]);
+      expect(combinedStatementsCount).toBe(1 + inheritedStatementsCount + authStatementsCount);
+      expect(combinedWaitsCount).toBeLessThan(1 + inheritedWaitsCount + authWaitsCount);
+      const walkStmt = recorded.find((entry) => /with recursive walk/i.test(entry.sql));
+      expect(walkStmt).toBeDefined();
+      const sameWaveAsWalk = recorded.filter((entry) => entry.waitIndex === walkStmt!.waitIndex);
+      expect(sameWaveAsWalk.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 1 });
+    }
   });
 });
