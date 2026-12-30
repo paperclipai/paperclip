@@ -13,6 +13,14 @@ and `packages` to find its producer and payload. Payload limits are defined in
 `packages/db/src/run-event-payload.ts`. The server appends events through
 `appendRunEvent` in `server/src/services/heartbeat.ts`.
 
+## Tool results in the run transcript
+
+The formatted transcript groups tool events by execution ID within a run.
+Each card stays at the position of its first event. It shows progress while
+the tool runs and the result or error when the tool finishes. Raw mode keeps
+the individual events. An ACPX tool with no output reports zero bytes. A
+tool that prints the text `null` reports four bytes.
+
 ## Payload storage
 
 Structured events remain in `heartbeat_run_events`. When the instance's existing

@@ -71,6 +71,43 @@ describe("RunTranscriptView session replay", () => {
     document.documentElement.removeAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE);
   });
 
+  it("updates the same masked tool card from progress to a literal null result", () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const started = {
+      kind: "provider_activity", family: "tool_execution", ts: "2026-03-12T00:00:00.000Z",
+      title: "Tool execution", summary: "Bash", eventType: "tool.execution.started", status: "running",
+      payload: { executionId: "a", progress: "Starting", output: "null", outputBytes: 4 },
+    } as const;
+    const progress = {
+      ...started, eventType: "tool.execution.progressed", summary: "tool call",
+      payload: { ...started.payload, progress: "Reading config" },
+    };
+    const completed = {
+      ...started, eventType: "tool.execution.completed", status: "completed", summary: "tool call",
+      payload: { ...started.payload, progress: null },
+    } as const;
+    const update = (rows: TranscriptEntry[]) => flushSync(() => root?.render(<RunTranscriptView entries={rows} streaming />));
+    update([started]);
+    const button = container.querySelector("button");
+    update([started, progress]);
+    expect(container.querySelectorAll("button")).toHaveLength(1);
+    expect(replayLeaks("Reading config")).toEqual({ rendered: true, recorded: false });
+    expect(container.textContent).not.toContain("null");
+    update([started, progress, completed]);
+    expect(container.querySelector("button")).toBe(button);
+    expect(container.textContent).toContain("Bash");
+    expect(container.textContent).not.toContain("Reading config");
+    expect(container.querySelector("pre")?.textContent).toBe("null");
+    const failure = { ...completed, status: "failed" as const, payload: { ...completed.payload, output: "Permission denied" } };
+    update([started, failure, progress]);
+    expect(container.querySelector("pre")?.textContent).toBe("Permission denied");
+    expect(container.textContent).toContain("✕");
+    flushSync(() => root?.render(<RunTranscriptView entries={[started, progress, completed]} mode="raw" />));
+    for (const event of [started, progress, completed]) expect(container.textContent).toContain(event.eventType);
+  });
+
   it("masks the whole transcript by default", () => {
     render();
     expect(replayLeaks("Updated the onboarding checklist")).toEqual({ rendered: true, recorded: false });

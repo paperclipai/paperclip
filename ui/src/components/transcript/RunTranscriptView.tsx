@@ -14,7 +14,7 @@ import {
   TerminalSquare,
   User,
 } from "lucide-react";
-import { toolTaxonomy } from "../task-chat/tool-taxonomy";
+import { meaningfulProviderToolSummary, toolTaxonomy } from "../task-chat/tool-taxonomy";
 import { ANALYTICS_MASK_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 
 /** Family glyph for a tool block/row; the taxonomy falls back to Wrench. */
@@ -147,6 +147,7 @@ type TranscriptBlock =
     }
   | {
       type: "provider_activity";
+      executionId?: string;
       ts: string;
       family: Extract<TranscriptEntry, { kind: "provider_activity" }>["family"];
       eventType: string;
@@ -555,6 +556,7 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
   const blocks: TranscriptBlock[] = [];
   const pendingToolBlocks = new Map<string, Extract<TranscriptBlock, { type: "tool" }>>();
   const pendingActivityBlocks = new Map<string, Extract<TranscriptBlock, { type: "activity" }>>();
+  const executions = new Map<string, Extract<TranscriptBlock, { type: "provider_activity" }>>();
 
   for (const entry of entries) {
     const previous = blocks[blocks.length - 1];
@@ -597,7 +599,33 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
     }
 
     if (entry.kind === "provider_activity") {
-      blocks.push({ type: "provider_activity", ts: entry.ts, family: entry.family, eventType: entry.eventType, status: entry.status, title: entry.title, summary: entry.summary, payload: entry.payload });
+      const executionId = entry.family === "tool_execution" && typeof entry.payload.executionId === "string"
+        ? entry.payload.executionId.trim() : undefined;
+      const existing = executionId ? executions.get(executionId) : undefined;
+      if (existing) {
+        // Keep the first position and tool identity. Only the latest frame owns the result.
+        if (existing.status !== "running" && entry.status === "running") continue;
+        existing.eventType = entry.eventType;
+        existing.status = entry.status;
+        existing.payload = entry.payload;
+        if (entry.summary !== entry.eventType && meaningfulProviderToolSummary(entry.summary)) {
+          existing.summary = entry.summary;
+        }
+        continue;
+      }
+      const block: Extract<TranscriptBlock, { type: "provider_activity" }> = {
+        type: "provider_activity",
+        executionId,
+        ts: entry.ts,
+        family: entry.family,
+        eventType: entry.eventType,
+        status: entry.status,
+        title: entry.title,
+        summary: entry.summary,
+        payload: entry.payload,
+      };
+      if (executionId) executions.set(executionId, block);
+      blocks.push(block);
       continue;
     }
 
@@ -859,6 +887,7 @@ function transcriptBlockIdentity(block: TranscriptBlock): string {
     case "event":
       return `event:${block.label}:${block.ts}`;
     case "provider_activity":
+      if (block.executionId) return `tool_execution:${block.executionId}`;
       return `provider_activity:${block.eventType}:${block.ts}`;
   }
 }
@@ -868,7 +897,12 @@ function TranscriptProviderActivity({ block, density }: { block: Extract<Transcr
   const steps = Array.isArray(block.payload.steps) ? block.payload.steps.map(asRecord).filter((value): value is Record<string, unknown> => value !== null) : [];
   const children = Array.isArray(block.payload.children) ? block.payload.children.map(asRecord).filter((value): value is Record<string, unknown> => value !== null) : [];
   const sources = Array.isArray(block.payload.sources) ? block.payload.sources.map(asRecord).filter((value): value is Record<string, unknown> => value !== null) : [];
-  const output = typeof block.payload.output === "string" ? block.payload.output.slice(-(8 * 1024)) : "";
+  // Older runners encoded absent output as the string "null". Prefer live
+  // progress while running, but always preserve literal text in the result.
+  const progress = block.family === "tool_execution" && block.status === "running" && typeof block.payload.progress === "string"
+    ? block.payload.progress : "";
+  const detail = progress || block.payload.output;
+  const output = typeof detail === "string" ? detail.slice(-(8 * 1024)) : "";
   return <div className={cn("rounded-xl border p-2", block.status === "failed" ? uiStyle("border-red-500/30 bg-red-500/[0.05]", "border-destructive/30 bg-danger-surface") : "border-border/70 bg-muted/20")} data-provider-family={block.family}>
     <button type="button" className="flex min-h-8 w-full items-center gap-2 text-left" onClick={() => setOpen((value) => !value)} aria-expanded={open}>
       <span aria-hidden="true">{block.status === "running" ? "⏳" : block.status === "failed" ? "✕" : block.status === "interrupted" ? "■" : "✓"}</span>
