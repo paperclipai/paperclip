@@ -47,10 +47,10 @@ export function CoordinatorChatPendingQuestion({ item }: { item: AttentionItem }
   const href = `${(task.href ?? `/issues/${task.id}`).split("#")[0]}#interaction-${item.subject.id}`;
   return <section data-testid="coordinator-chat-pending-question" className="space-y-3">
     <p className="text-sm text-muted-foreground">{item.originAgentName ?? "Your agent"} needs your input on {task.title ? <span className={ANALYTICS_WORK_CONTENT_CLASS}>{task.title}</span> : (task.identifier ?? "this task")}.</p>
-    <article className="coordinator-decision-card space-y-4 rounded-xl border border-border bg-card p-6">
+    <article data-decision-card className="rounded-xl border border-border bg-card p-(--sz-18px) shadow-sm">
       <Suspense fallback={null}>
-        <LazyAttentionInteractionResolver companyId={task.companyId} issueId={task.id} interactionId={item.subject.id} initialInteraction={item.interaction} currentUserId={userId} presentation="coordinator-decision" footerSlot={<Link to={href} className="flex max-w-full items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
-          <span className="shrink-0">{task.identifier ?? "Open task"}</span><span className={cn("truncate", ANALYTICS_MASK_CLASS)}>{task.title}</span><ArrowUpRight className="size-4 shrink-0" />
+        <LazyAttentionInteractionResolver companyId={task.companyId} issueId={task.id} interactionId={item.subject.id} initialInteraction={item.interaction} currentUserId={userId} presentation="task-question" footerSlot={<Link to={href} className="flex max-w-full items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground">
+          <span className="shrink-0 font-medium">{task.identifier ?? "Open task"}</span><span className={cn("truncate", ANALYTICS_MASK_CLASS)}>{task.title}</span><ArrowUpRight className="size-3.5 shrink-0" />
         </Link>} />
       </Suspense>
 

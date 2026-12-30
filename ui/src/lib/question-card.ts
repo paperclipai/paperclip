@@ -77,6 +77,37 @@ export function questionResponseForInteraction(
   };
 }
 
+export function questionCardTitle(interaction: AskUserQuestionsInteraction): string {
+  return (
+    interaction.title?.trim() ||
+    interaction.payload.questionSet?.title?.trim() ||
+    interaction.payload.title?.trim() ||
+    "Questions"
+  );
+}
+
+export function questionCardDescription(
+  interaction: AskUserQuestionsInteraction,
+  questionSet: PaperclipQuestionSet,
+): string | undefined {
+  const setDescription = questionSet.description?.trim();
+  if (setDescription) return setDescription;
+  const summary = interaction.summary?.trim();
+  if (!summary) return undefined;
+  const title = questionCardTitle(interaction);
+  if (summary === title) return undefined;
+  if (
+    questionSet.questions.some(
+      (question) =>
+        question.prompt.trim() === summary ||
+        question.helpText?.trim() === summary,
+    )
+  ) {
+    return undefined;
+  }
+  return summary;
+}
+
 export function hasTextConstraints(question: PaperclipQuestionSet["questions"][number]): boolean {
   const rules = question.textValidation;
   return Boolean(rules && (rules.pattern || rules.minLength != null || rules.maxLength != null

@@ -75,6 +75,7 @@ import { QuestionAnswerValue } from "./task-chat/QuestionAnswerValue";
 import { hasTextConstraints } from "@/lib/question-card";
 import { interactionQuestionDraftKey, retireQuestionDraft, useQuestionDraft, type QuestionView } from "@/lib/question-draft";
 import { InteractionQuestionForm } from "./task-chat/InteractionQuestionForm";
+import { questionCardTitle } from "@/lib/question-card";
 import { isOnboardingWelcomeChoice } from "@/lib/onboarding-chat";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskCommitment } from "./coordinator/CoordinatorTaskCommitment";
@@ -145,7 +146,7 @@ interface IssueThreadInteractionCardProps {
   interaction: IssueThreadInteraction;
   /** Reuse the resolver without the task timeline's audit/header chrome. */
   footerSlot?: ReactNode;
-  presentationVariant?: "default" | "coordinator-decision";
+  presentationVariant?: "default" | "coordinator-decision" | "task-question";
   /**
    * The Needs You card's audience line already says who may answer, so the
    * compact decision keeps its own clause for screen readers only (PAP-767).
@@ -1370,6 +1371,7 @@ function AskUserQuestionsCard({
   draftKey,
   questionView,
   compact = false,
+  taskQuestion = false,
   onSubmitInteractionAnswers,
   onUploadImage,
   onCancelInteraction,
@@ -1380,6 +1382,7 @@ function AskUserQuestionsCard({
   draftKey?: string;
   questionView?: QuestionView;
   compact?: boolean;
+  taskQuestion?: boolean;
   onUploadImage?: (file: File) => Promise<string>;
   onSubmitInteractionAnswers?: (
     interaction: AskUserQuestionsInteraction,
@@ -1546,6 +1549,23 @@ function AskUserQuestionsCard({
     : null;
   const compactAsk = questionSet?.title ?? interaction.payload.title ?? interaction.title ?? onlyPrompt ?? "Answer these questions";
   const promptStated = compactAsk === onlyPrompt;
+
+  if (taskQuestion && interaction.status === "pending") {
+    return (
+      <InteractionQuestionForm
+        interaction={interaction}
+        headerTitle={questionCardTitle(interaction)}
+        footerSlot={footerSlot}
+        presentation="default"
+        draftKey={draftKey}
+        draftView={questionView}
+        errorMessage={resolutionErrorMessage}
+        onSubmitInteractionAnswers={onSubmitInteractionAnswers}
+        onCancelInteraction={onCancelInteraction}
+        onUploadImage={uploadImage}
+      />
+    );
+  }
 
   return (
     <div className="space-y-4">
@@ -4511,7 +4531,8 @@ export function IssueThreadInteractionCard({
   externalReferences,
 }: IssueThreadInteractionCardProps) {
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
-  const compactDecision = presentationVariant === "coordinator-decision";
+  const taskQuestion = presentationVariant === "task-question";
+  const compactDecision = presentationVariant === "coordinator-decision" || taskQuestion;
   // Single enforcement point (PAP-424, plan from PAP-420; extended by PAP-437):
   // a card that should never be drawn — a degenerate `ask_user_questions`
   // (placeholder junk like the onboarding `Test / A` card, no genuine question)
@@ -4850,6 +4871,7 @@ export function IssueThreadInteractionCard({
               footerSlot={footerSlot}
               interaction={interaction}
               compact={compactDecision}
+              taskQuestion={taskQuestion}
               onSubmitInteractionAnswers={onSubmitInteractionAnswers}
               onCancelInteraction={onCancelInteraction}
               externalReferences={externalReferences}

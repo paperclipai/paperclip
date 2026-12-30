@@ -4,6 +4,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  CircleHelp,
   Loader2,
   Search,
 } from "lucide-react";
@@ -47,6 +48,7 @@ type FormError = { message: string; fromMissingAnswer?: boolean };
 
 export interface QuestionFormProps {
   footerSlot?: ReactNode;
+  headerTitle?: string;
   id: string;
   presentation?: "default" | "decision";
   /** A decision card's ask already is this (single) question's prompt. */
@@ -213,7 +215,7 @@ function SelectOption({
         </span>
       </span>
       <span className="min-w-0 flex-1">
-        <span className="flex flex-wrap items-center gap-1.5 text-sm font-medium leading-5 text-foreground">
+        <span className="block text-sm font-medium leading-5 text-foreground">
           <MarkdownBody
             mediaMode="render"
             linkIssueReferences={true}
@@ -223,7 +225,7 @@ function SelectOption({
             {label}
           </MarkdownBody>
           {recommended ? (
-            <span className="rounded-sm bg-background/70 px-1.5 py-0.5 text-(length:--text-micro) leading-4 font-medium text-muted-foreground">
+            <span className="ml-1.5 inline-flex shrink-0 align-baseline rounded-sm bg-background/70 px-1.5 py-0.5 text-(length:--text-micro) leading-4 font-medium text-muted-foreground">
               Recommended
             </span>
           ) : null}
@@ -268,6 +270,7 @@ export function QuestionForm(props: QuestionFormProps) {
 
 function QuestionFormForRequest({
   footerSlot,
+  headerTitle,
   id,
   presentation = "default",
   promptStated = false,
@@ -570,6 +573,7 @@ function QuestionFormForRequest({
   // A Needs You decision card renders the question directly under the card's
   // ask, numbered when there are several, without a nested inset container.
   const decision = presentation === "decision";
+  const inlineHeader = Boolean(headerTitle && !takeoverActions);
   const body = <>
       {questionSet.description ? (
         <div
@@ -593,7 +597,7 @@ function QuestionFormForRequest({
           {question.answerMode === "text" ? <span>Write an answer</span> : null}
         </div>
       ) : null}
-      {pagination ? (
+      {pagination && !inlineHeader ? (
         takeoverActions ? (
           <TaskChatComposerTakeoverControls>
             {pagination}
@@ -612,7 +616,7 @@ function QuestionFormForRequest({
         ) : null}
         <div ref={promptRef} tabIndex={-1} className={cn("leading-5", decision ? "text-(length:--text-compact)" : "text-sm", decision && promptStated && "sr-only", uiRefresh && decision && !promptStated && "flex flex-wrap items-baseline justify-between gap-x-2")}>
           <div id={`${id}-${question.id}-prompt`} className="flex items-start gap-1 font-medium text-foreground">
-            {decision && questionSet.questions.length > 1 ? <span>{page + 1}.</span> : null}
+            {decision && questionSet.questions.length > 1 ? <span className="shrink-0 tabular-nums">{page + 1}.</span> : null}
             <MarkdownBody
               mediaMode="render"
               linkIssueReferences={true}
@@ -764,9 +768,31 @@ function QuestionFormForRequest({
       ) : null}
   </>;
   return (
-    <div
-      key={question.id}
-      className="tc-question-page min-w-0 wrap-anywhere"
+    <>
+      {inlineHeader ? (
+        <div
+          className="mb-3 flex min-w-0 items-center gap-2"
+          data-testid="question-card-header"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <CircleHelp
+              aria-hidden
+              className="tc-question-icon h-4 w-4 shrink-0 text-muted-foreground"
+            />
+            <strong className="min-w-0 truncate text-sm font-medium text-foreground">
+              {headerTitle}
+            </strong>
+          </div>
+          {pagination ? (
+            <div className="ml-auto flex shrink-0 items-center text-sm text-muted-foreground">
+              {pagination}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      <div
+        key={question.id}
+        className="tc-question-page min-w-0 wrap-anywhere"
       onKeyDown={(event) => {
         if (
           disabled ||
@@ -795,7 +821,7 @@ function QuestionFormForRequest({
           </div>
         ) : null}
       </div>
-      <DecisionCardFooter leading={footerSlot} className="mt-3">
+      <DecisionCardFooter leading={footerSlot} className={footerSlot ? "mt-4" : "mt-3"}>
         <div className={cn(!footerSlot && "mt-3", "flex flex-wrap items-center justify-end gap-2")}>
           {cancelAction ? (
             <Button
@@ -847,6 +873,7 @@ function QuestionFormForRequest({
           }}
         />
       ) : null}
-    </div>
+      </div>
+    </>
   );
 }
