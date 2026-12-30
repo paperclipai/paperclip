@@ -543,6 +543,12 @@ export interface StartAwsBedrockInferenceProxyInput {
   publicServerBaseUrl?: string | null;
   remoteBinding?: RemoteAwsBedrockProxyBinding;
   upstreamFetch?: typeof fetch;
+  /**
+   * Optional per-request live access verifier for local loopback proxy sessions,
+   * ensuring mid-run grant revocations, connection disables, membership/install
+   * removals, or secret epoch rotations stop inference immediately.
+   */
+  verifyAccess?: () => Promise<AwsStsCredentialRequest | void>;
 }
 
 interface LocalAwsProxySession {
@@ -555,6 +561,7 @@ interface LocalAwsProxySession {
   credentialRequest: AwsStsCredentialRequest;
   discoveredModels: ReadonlyArray<{ id: string; label?: string }>;
   upstreamFetch: typeof fetch;
+  verifyAccess?: () => Promise<AwsStsCredentialRequest | void>;
   revoked: boolean;
 }
 
@@ -642,9 +649,13 @@ export function verifyAwsBedrockProxyClaims(
 
   let parsed: Partial<AwsBedrockProxyTokenClaims>;
   try {
-    parsed = JSON.parse(
+    const parsedRaw: unknown = JSON.parse(
       Buffer.from(payloadB64, "base64url").toString("utf8"),
-    ) as Partial<AwsBedrockProxyTokenClaims>;
+    );
+    if (!parsedRaw || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
+      return null;
+    }
+    parsed = parsedRaw as Partial<AwsBedrockProxyTokenClaims>;
   } catch {
     return null;
   }
@@ -758,10 +769,11 @@ function normalizeNativeBedrockOpenAiBody(
   rawBody: Buffer,
 ): { body: Buffer; modelId: string } {
   try {
-    const parsed = JSON.parse(rawBody.toString("utf8")) as Record<
-      string,
-      unknown
-    >;
+    const parsedRaw: unknown = JSON.parse(rawBody.toString("utf8"));
+    if (!parsedRaw || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
+      return { body: rawBody, modelId: "" };
+    }
+    const parsed = parsedRaw as Record<string, unknown>;
     const rawModel = typeof parsed.model === "string" ? parsed.model : "";
     const modelId = stripProviderModelPrefix(rawModel);
     if (modelId && modelId !== rawModel) {
@@ -1036,13 +1048,22 @@ async function forwardAnthropicMessagesToBedrock(input: {
     writeJsonProxyError(input.res, 404, "Unsupported Bedrock Anthropic route.");
     return;
   }
-  let parsed: Record<string, unknown>;
+  let parsedRaw: unknown;
   try {
-    parsed = JSON.parse(input.rawBody.toString("utf8")) as Record<string, unknown>;
+    parsedRaw = JSON.parse(input.rawBody.toString("utf8"));
   } catch {
     writeJsonProxyError(input.res, 400, "Invalid Anthropic Messages JSON payload.");
     return;
   }
+  if (!parsedRaw || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
+    writeJsonProxyError(
+      input.res,
+      400,
+      "Anthropic Messages JSON payload must be an object.",
+    );
+    return;
+  }
+  const parsed = parsedRaw as Record<string, unknown>;
   const modelId = stripProviderModelPrefix(
     typeof parsed.model === "string" ? parsed.model : "",
   );
@@ -1351,13 +1372,22 @@ async function forwardOpenAiToBedrockConverse(input: {
   upstreamFetch: typeof fetch;
   res: ServerResponse;
 }): Promise<void> {
-  let reqJson: Record<string, unknown>;
+  let parsedReqRaw: unknown;
   try {
-    reqJson = JSON.parse(input.rawBody.toString("utf8")) as Record<string, unknown>;
+    parsedReqRaw = JSON.parse(input.rawBody.toString("utf8"));
   } catch {
     writeJsonProxyError(input.res, 400, "Invalid JSON request body.");
     return;
   }
+  if (
+    !parsedReqRaw ||
+    typeof parsedReqRaw !== "object" ||
+    Array.isArray(parsedReqRaw)
+  ) {
+    writeJsonProxyError(input.res, 400, "JSON request body must be an object.");
+    return;
+  }
+  const reqJson = parsedReqRaw as Record<string, unknown>;
 
   const systemBlocks: Array<{ text: string }> = [];
   const messages: Array<{
@@ -2150,12 +2180,23 @@ export async function startAwsBedrockInferenceProxy(
     credentialRequest: input.credentialRequest,
     discoveredModels: input.discoveredModels ?? [],
     upstreamFetch: input.upstreamFetch ?? globalThis.fetch,
+    verifyAccess: input.verifyAccess,
     revoked: false,
   };
 
   const sockets = new Set<Socket>();
   const server = createServer((req, res) => {
-    void handleLocalAwsProxyRequest(session, req, res);
+    handleLocalAwsProxyRequest(session, req, res).catch(() => {
+      if (!res.headersSent && !res.writableEnded) {
+        writeJsonProxyError(
+          res,
+          500,
+          "Internal AWS Bedrock inference proxy error.",
+        );
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    });
   });
   server.on("connection", (socket) => {
     sockets.add(socket);
@@ -2231,9 +2272,27 @@ async function handleLocalAwsProxyRequest(
   }
   const relSubpath = rawPathname.slice(session.pathPrefix.length);
 
+  let activeCredentialRequest = session.credentialRequest;
+  if (session.verifyAccess) {
+    try {
+      const refreshedRequest = await session.verifyAccess();
+      if (refreshedRequest) {
+        activeCredentialRequest = refreshedRequest;
+      }
+    } catch {
+      writeJsonProxyError(
+        res,
+        401,
+        "AWS Bedrock & AgentCore connection access is no longer authorized.",
+        "authentication_error",
+      );
+      return;
+    }
+  }
+
   await streamAuthenticatedAwsBedrockProxyRequest({
     credentialCache: session.credentialCache,
-    credentialRequest: session.credentialRequest,
+    credentialRequest: activeCredentialRequest,
     region: session.region,
     bedrockRuntimeOrigin: session.bedrockRuntimeOrigin,
     pathPrefix: session.pathPrefix,

@@ -23,6 +23,7 @@ import {
   connectionGrantMembers,
   connectionGrants,
   environmentLeases,
+  heartbeatRuns,
   teamMembers,
   teams,
   toolConnectionInstalls,
@@ -1246,6 +1247,53 @@ export async function prepareManagedAiRuntime(
             probeLeaseId,
             targetLeaseId,
           },
+          verifyAccess: !isRemoteTarget
+            ? async () => {
+                if (input.runId) {
+                  const [liveRun] = await db
+                    .select({ status: heartbeatRuns.status })
+                    .from(heartbeatRuns)
+                    .where(
+                      and(
+                        eq(heartbeatRuns.companyId, input.companyId),
+                        eq(heartbeatRuns.id, input.runId),
+                      ),
+                    )
+                    .limit(1);
+                  if (!liveRun || liveRun.status !== "running") {
+                    throw unprocessable(
+                      "AWS Bedrock inference proxy run is no longer active.",
+                    );
+                  }
+                }
+                const rechecked = await service.select({
+                  ...input,
+                  userId: input.responsibleUserId,
+                  model: input.config.model,
+                  runnerProvider: input.config.provider,
+                  acpxAgent: input.config.acpxAgent,
+                });
+                if (
+                  rechecked.connection.id !== selection.connection.id ||
+                  rechecked.grant.id !== selection.grant.id
+                ) {
+                  throw unprocessable(
+                    "AWS Bedrock & AgentCore connection grant is no longer active.",
+                  );
+                }
+                if (freshness) {
+                  const currentFreshness = await readFreshness();
+                  if (
+                    !currentFreshness ||
+                    currentFreshness.epoch !== freshness.epoch
+                  ) {
+                    throw unprocessable(
+                      "AWS Bedrock & AgentCore credential session epoch has expired.",
+                    );
+                  }
+                }
+              }
+            : undefined,
           upstreamFetch: input.awsProxyUpstreamFetch,
         });
         releaseFoundryProxy = async () => {

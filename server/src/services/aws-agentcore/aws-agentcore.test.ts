@@ -308,6 +308,60 @@ describe("AWS Bedrock & AgentCore core services — SigV4, EventStream, STS cach
       await started.release();
     }
 
+    // Verify local proxy rejects non-object JSON payloads (such as `null`) with 400 without crashing,
+    // and enforces live `verifyAccess` revocations with 401 before forwarding requests!
+    let grantActive = true;
+    const localAnthropicProxy = await startAwsBedrockInferenceProxy({
+      bedrockRuntimeOrigin: fakeOrigin,
+      pathPrefix: "/anthropic",
+      region: "us-east-1",
+      credentialCache: cache,
+      verifyAccess: async () => {
+        if (!grantActive) {
+          throw new Error("Grant revoked");
+        }
+      },
+      credentialRequest: {
+        companyId: "11111111-1111-4111-8111-111111111111",
+        connectionId: "22222222-2222-4222-8222-222222222222",
+        connectionName: "AWS Test",
+        secretRevisionOrHash: "static-1",
+        region: "us-east-1",
+        authMode: "iam_access_key",
+        accessKeyId: "AKIAEXAMPLE123456789",
+        secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+      },
+    });
+    try {
+      const nullBodyResp = await fetch(`${localAnthropicProxy.baseUrl}/v1/messages`, {
+        method: "POST",
+        headers: {
+          "x-api-key": localAnthropicProxy.apiKey,
+          "Content-Type": "application/json",
+        },
+        body: "null",
+      });
+      expect(nullBodyResp.status).toBe(400);
+
+      grantActive = false;
+      const revokedResp = await fetch(`${localAnthropicProxy.baseUrl}/v1/messages`, {
+        method: "POST",
+        headers: {
+          "x-api-key": localAnthropicProxy.apiKey,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+          max_tokens: 64,
+          stream: true,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+      expect(revokedResp.status).toBe(401);
+    } finally {
+      await localAnthropicProxy.release();
+    }
+
     // Verify stateless multi-replica proxy token signing & Anthropic eventstream->SSE
     const proxyClaims = {
       v: 1 as const,
