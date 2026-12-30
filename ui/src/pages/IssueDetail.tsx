@@ -6984,6 +6984,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     ],
   );
 
+  const embeddedDocumentHashHandled = Boolean(embeddedPanel?.documentHashHandled);
   const handledEmbeddedDocumentHashRef = useRef<string | null>(null);
   useEffect(() => {
     if (!isEmbeddedPanel || behindPage || !issue?.id) return;
@@ -6991,11 +6992,13 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       handledEmbeddedDocumentHashRef.current = null;
       return;
     }
+    if (embeddedDocumentHashHandled) return;
     const route = resolveIssueDocumentDeepLink(activeHash);
     if (!route) return;
     const key = `${issue.id}:${activeHashKey}:${activeHash}`;
     if (handledEmbeddedDocumentHashRef.current === key) return;
     handledEmbeddedDocumentHashRef.current = key;
+    embeddedPanelRef.current?.onDocumentHashHandled?.(embeddedPanelRef.current.targetHashKey ?? 0);
     const documentKey = route.kind === "continuation-summary" ? "continuation-summary" : route.documentKey;
     const parsedTarget = parseDocumentAnnotationHash(activeHash);
     const docTarget = parsedTarget?.documentKey === documentKey ? parsedTarget : null;
@@ -7018,7 +7021,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       ...(docTarget?.threadId ? { threadId: docTarget.threadId } : {}),
       ...(docTarget?.commentId ? { commentId: docTarget.commentId } : {}),
     });
-  }, [isEmbeddedPanel, behindPage, issue?.id, issue?.documentSummaries, activeHash, activeHashKey]);
+  }, [isEmbeddedPanel, behindPage, issue?.id, issue?.documentSummaries, activeHash, activeHashKey, embeddedDocumentHashHandled]);
 
   useEffect(() => {
     if (isEmbeddedPanel || behindPage) return;

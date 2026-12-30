@@ -5,7 +5,14 @@ import type { TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
 import type { TaskSidePanelProps } from "./TaskSidePanel";
 
 export type RightTaskSubView =
-  | { kind: "task"; taskRef: string; title?: string | null; hash?: string | null; hashKey?: number }
+  | {
+      kind: "task";
+      taskRef: string;
+      title?: string | null;
+      hash?: string | null;
+      hashKey?: number;
+      handledDocumentHashKey?: number;
+    }
   | { kind: "properties"; label: string }
   | { kind: "subtasks"; label: string }
   | { kind: "artifacts"; label: string }
@@ -83,6 +90,10 @@ export interface EmbeddedTaskPanelHost {
   targetHash?: string | null;
   /** Monotonic key that changes whenever a link targets a hash inside this embedded task. */
   targetHashKey?: number;
+  /** True when targetHash's document deep-link has already been applied for targetHashKey. */
+  documentHashHandled?: boolean;
+  /** Notifies the host that targetHashKey's document deep-link has been applied so remounts do not replay it. */
+  onDocumentHashHandled?: (hashKey: number) => void;
   /** Opens any right-panel resource inside the same right panel with a breadcrumb. */
   onOpenPanelView: (view: RightTaskSubView) => void;
   /** Reports loaded issue metadata & sub-panel context to the right-panel host. */

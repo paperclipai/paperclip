@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useFileViewer } from "@/context/FileViewerContext";
 import { useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
-import type { EmbeddedTaskPanelHost, EmbeddedTaskSubPanelContext } from "./right-task-types";
+import type { EmbeddedTaskPanelHost, EmbeddedTaskSubPanelContext, RightTaskStackEntry } from "./right-task-types";
 import { RightTaskPanel } from "./RightTaskPanel";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -124,16 +124,22 @@ vi.mock("./TaskDocumentPanel", () => ({
     isolateUrl?: boolean;
     locationHash?: string;
     annotationLinkPathname?: string;
-  }) => (
-    <div
-      data-testid="mock-document"
-      data-isolate-url={String(Boolean(isolateUrl))}
-      data-location-hash={locationHash ?? ""}
-      data-annotation-link-pathname={annotationLinkPathname ?? ""}
-    >
-      Document {documentKey} on {issueId}
-    </div>
-  ),
+  }) => {
+    const peek = useTaskPanelPeek();
+    return (
+      <div
+        data-testid="mock-document"
+        data-isolate-url={String(Boolean(isolateUrl))}
+        data-location-hash={locationHash ?? ""}
+        data-annotation-link-pathname={annotationLinkPathname ?? ""}
+      >
+        Document {documentKey} on {issueId}
+        <button type="button" onClick={() => peek?.open({ taskRef: "PAP-303", title: "Linked task" })}>
+          Open linked task PAP-303
+        </button>
+      </div>
+    );
+  },
 }));
 vi.mock("./TaskAttachmentPanel", () => ({
   TaskAttachmentPanel: ({ attachmentId }: { attachmentId: string }) => (
@@ -232,11 +238,29 @@ vi.mock("@/pages/IssueDetail", () => ({
       return () => embeddedPanel.onSubPanelContextChange?.(null);
     }, [embeddedPanel, taskRef]);
 
+    useEffect(() => {
+      const hash = embeddedPanel?.targetHash ?? null;
+      if (!embeddedPanel || !hash || !hash.startsWith("#document-") || embeddedPanel.documentHashHandled) return;
+      const documentKey = hash.slice("#document-".length).split("&")[0]!;
+      embeddedPanel.onDocumentHashHandled?.(embeddedPanel.targetHashKey ?? 0);
+      embeddedPanel.onOpenPanelView({
+        kind: "issue-document",
+        documentKey,
+        label: documentKey === "plan" ? "Plan" : documentKey,
+      });
+    }, [
+      embeddedPanel,
+      embeddedPanel?.documentHashHandled,
+      embeddedPanel?.targetHash,
+      embeddedPanel?.targetHashKey,
+    ]);
+
     return (
       <div
         data-testid={`embedded-task-${taskRef}`}
         data-target-hash={embeddedPanel?.targetHash ?? ""}
         data-target-hash-key={String(embeddedPanel?.targetHashKey ?? 0)}
+        data-document-hash-handled={String(Boolean(embeddedPanel?.documentHashHandled))}
       >
         <h2>Task {taskRef}</h2>
         <button
@@ -605,13 +629,77 @@ describe("RightTaskPanel", () => {
 
     // Navigating to a new hash on the same mounted task updates targetHash and key
     await renderPanel({
-      initialHash: "#document-plan&revision=v2",
+      initialHash: "#comment-42",
       initialHashKey: 2,
     });
-    expect(surface.getAttribute("data-target-hash")).toBe("#document-plan&revision=v2");
+    expect(surface.getAttribute("data-target-hash")).toBe("#comment-42");
     expect(surface.getAttribute("data-target-hash-key")).toBe("2");
     expect(container.querySelector('[data-testid="right-task-open-full"]')?.getAttribute("href")).toBe(
-      "/issues/PAP-302#document-plan&revision=v2",
+      "/issues/PAP-302#comment-42",
     );
+  });
+
+  it("does not replay an already-handled document hash when remounting with a restored stack", async () => {
+    let savedStack: RightTaskStackEntry[] | undefined;
+    await renderPanel({
+      initialHash: "#document-spec",
+      initialHashKey: 1,
+      onStackChange: (next) => {
+        savedStack = next;
+      },
+    });
+
+    // Opening task A via #document-spec opens the document subview and marks the hash handled.
+    expect(container.querySelector('[data-testid="mock-document"]')?.textContent).toContain("Document spec on id-PAP-302");
+    expect(savedStack?.[0]?.view.kind).toBe("task");
+    if (savedStack?.[0]?.view.kind === "task") {
+      expect(savedStack[0].view.handledDocumentHashKey).toBe(1);
+    }
+
+    // Follow a link from the document to task B (PAP-303).
+    const openLinkedTaskBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === "Open linked task PAP-303",
+    )!;
+    await act(async () => openLinkedTaskBtn.click());
+    expect(container.querySelector('[data-right-task-surface="PAP-303"]')?.hasAttribute("hidden")).toBe(false);
+    expect(savedStack?.map((entry) => entry.id)).toEqual([
+      "task:PAP-302",
+      "PAP-302:document:spec",
+      "task:PAP-303",
+    ]);
+
+    // Simulate switching tabs in TaskSidePanel (unmount) and switching back (remount with savedStack).
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await renderPanel({
+      initialHash: "#document-spec",
+      initialHashKey: 1,
+      initialStack: savedStack,
+      onStackChange: (next) => {
+        savedStack = next;
+      },
+    });
+
+    // Task B must remain the active top view; task A must not replay #document-spec.
+    expect(container.querySelector('[data-right-task-surface="PAP-303"]')?.hasAttribute("hidden")).toBe(false);
+    expect(container.querySelector('[data-testid="mock-document"]')).toBeNull();
+    expect(savedStack?.map((entry) => entry.id)).toEqual([
+      "task:PAP-302",
+      "PAP-302:document:spec",
+      "task:PAP-303",
+    ]);
+
+    // A new explicit document hash request (incremented initialHashKey) still opens that document.
+    await renderPanel({
+      initialHash: "#document-plan",
+      initialHashKey: 2,
+      initialStack: savedStack,
+      onStackChange: (next) => {
+        savedStack = next;
+      },
+    });
+    expect(container.querySelector('[data-testid="mock-plan"]')?.textContent).toContain("Plan for PAP-302");
   });
 });
