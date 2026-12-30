@@ -224,7 +224,10 @@ export async function loadInteractionLane(
         createdAt: issueThreadInteractions.createdAt,
         updatedAt: issueThreadInteractions.updatedAt,
         active: sql<boolean>`coalesce(${activeIssueInteractionCondition()}, false)`,
-        reviewCovering: sql<boolean>`coalesce(${reviewCoverageInteractionCondition()}, false)`,
+        // The task question list only consumes feed rows. Keep its query independent of run history.
+        reviewCovering: questionIssueIds
+          ? sql<boolean>`false`
+          : sql<boolean>`coalesce(${reviewCoverageInteractionCondition()}, false)`,
         required: sql<boolean>`coalesce(not (${deferrableInteractionCondition()}), true)`,
         isDashboardIssue: sql<boolean>`exists (select 1 from ${issues} dashboard_issue where dashboard_issue.id = ${issueThreadInteractions.issueId} and dashboard_issue.origin_kind = ${RESPONSIBILITY_DASHBOARD_ORIGIN_KIND})`,
       })
