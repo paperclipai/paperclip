@@ -1,11 +1,12 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect, userEvent, within } from "storybook/test";
+import { expect, fireEvent, userEvent, waitFor, within } from "storybook/test";
 import { appearanceForPalette, type Agent, type Issue } from "@paperclipai/shared";
 import { CoordinatorSidebar } from "@/components/CoordinatorSidebar";
 import { agentChatPinKey } from "@/components/AgentChatPin";
+import { projectPinKey, taskPinKey } from "@/lib/navigation-pin-keys";
 import { getRecentTasksStorageKey, recordRecentTask } from "@/lib/recent-tasks";
 import { prepareFixtureApi } from "../../support/capability-gaps/api";
-import { storybookIssues } from "../../fixtures/paperclipData";
+import { storybookIssues, storybookProjects } from "../../fixtures/paperclipData";
 
 const COMPANY_ID = "company-storybook";
 const USER_ID = "user-board";
@@ -105,8 +106,12 @@ const STORY_RECENT_TASKS: Issue[] = [
   },
 ];
 
+const STORY_PROJECTS = storybookProjects.slice(0, 2).map((project) => ({ ...project, companyId: COMPANY_ID }));
+
 type Args = {
   pinnedCount: number;
+  /** Also pin two projects and a task below the built-in pages. */
+  pinContent?: boolean;
 };
 
 function PinnedAgentGridSidebarFrame(_args: Args) {
@@ -147,6 +152,9 @@ const meta = {
       ...STORY_AGENTS.slice(0, args.pinnedCount).map((agent) => agentChatPinKey(COMPANY_ID, agent.id)),
       "/routines",
       "/artifacts",
+      ...(args.pinContent
+        ? [...STORY_PROJECTS.map(projectPinKey), taskPinKey(COMPANY_ID, STORY_RECENT_TASKS[0]!.id)]
+        : []),
     ];
 
     const savedRecentKey = getRecentTasksStorageKey(COMPANY_ID, USER_ID);
@@ -157,7 +165,7 @@ const meta = {
     const fixture = prepareFixtureApi([
       { path: `/api/companies/${COMPANY_ID}/agents`, read: () => STORY_AGENTS },
       { path: `/api/companies/${COMPANY_ID}/chats`, read: () => STORY_CHATS },
-      { path: `/api/companies/${COMPANY_ID}/projects`, read: () => [] },
+      { path: `/api/companies/${COMPANY_ID}/projects`, read: () => STORY_PROJECTS },
       {
         path: `/api/companies/${COMPANY_ID}/issues/summaries`,
         read: ({ url }) => {
@@ -270,4 +278,41 @@ export const DefaultPrimaryAndUnread: Story = {
     await userEvent.hover(grid);
     await expect(within(grid).getByRole("button", { name: "Pin agent" })).toBeVisible();
   },
+};
+
+async function holdCommandKey(canvasElement: HTMLElement) {
+  const canvas = within(canvasElement);
+  const grid = await canvas.findByRole("region", { name: "Pinned agents" });
+  await within(grid).findByRole("link", { name: /Codie/ });
+  // The shortcut exists on macOS only.
+  if (!/mac/i.test(navigator.platform)) return;
+  await fireEvent.keyDown(canvasElement.ownerDocument.body, { key: "Meta", metaKey: true });
+  // Six agents (three pinned, three unread), two projects and a task; Routines and Library get no number.
+  await waitFor(() =>
+    expect(
+      Array.from(canvasElement.querySelectorAll('[data-slot="sidebar-shortcut-hint"]')).map((hint) => hint.textContent),
+    ).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"]),
+  );
+  // The pinned task is unread: its number covers the dot, in line with the project rows above.
+  const rowHints = Array.from(
+    canvasElement.querySelectorAll('.design-sidebar-pinned-row [data-slot="sidebar-shortcut-hint"]'),
+  );
+  await expect(canvasElement.querySelector('.design-sidebar-pinned-row [aria-label="Unread"]')).toContainElement(
+    rowHints.at(-1) as HTMLElement,
+  );
+  await expect(new Set(rowHints.map((hint) => Math.round(hint.getBoundingClientRect().right))).size).toBe(1);
+}
+
+export const CommandHeldDark: Story = {
+  name: "07 · Cmd held · Number hints · Dark (macOS)",
+  args: { pinnedCount: 3, pinContent: true },
+  globals: { theme: "dark" },
+  play: ({ canvasElement }) => holdCommandKey(canvasElement),
+};
+
+export const CommandHeldLight: Story = {
+  name: "08 · Cmd held · Number hints · Light (macOS)",
+  args: { pinnedCount: 3, pinContent: true },
+  globals: { theme: "light" },
+  play: ({ canvasElement }) => holdCommandKey(canvasElement),
 };

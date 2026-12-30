@@ -80,10 +80,16 @@ export function useRunnerSubmission({
     submissionRuns.some(run => !isLiveRunStatus(run.status))
   ));
   const pending = submission !== null && !settled;
+  const recheckAfterMs = !runId && interruption?.state === "working" ? interruption.recheckAfterMs : undefined;
   const interruptionWorking = useMemo(() => {
     if (runId || interruption?.state !== "working") return false;
     const { observedRunId, observedRunStatus } = interruption;
-    if (!observedRunId || !isLiveRunStatus(observedRunStatus)) return true;
+    if (!observedRunId) return true;
+    if (!isLiveRunStatus(observedRunStatus)) {
+      const checkingFailure = interruption.recheckAfterMs && !interruption.intentId && !interruption.retryWait &&
+        !interruption.nextRetryAt && !interruption.recoveryStep && (observedRunStatus === "failed" || observedRunStatus === "timed_out");
+      return !checkingFailure || !linkedRuns.some(run => run.runId === observedRunId && run.status === observedRunStatus);
+    }
     // History and replies can reach the thread before the task refreshes its working status.
     const observedRun = linkedRuns.find(run => run.runId === observedRunId);
     if (observedRun && !isLiveRunStatus(observedRun.status)) return false;
@@ -91,6 +97,14 @@ export function useRunnerSubmission({
   }, [runId, interruption, linkedRuns, comments]);
   const takingLonger = submission?.takingLonger ?? false;
   const attemptId = submission?.attemptId;
+
+  useEffect(() => {
+    if (!issueId || !recheckAfterMs) return;
+    const timeout = window.setTimeout(() => {
+      void Promise.resolve(refreshRef.current?.()).catch(() => undefined);
+    }, recheckAfterMs);
+    return () => window.clearTimeout(timeout);
+  }, [issueId, interruptionKey, recheckAfterMs]);
 
   useLayoutEffect(() => {
     if (settled) {

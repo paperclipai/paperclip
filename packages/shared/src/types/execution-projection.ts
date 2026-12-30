@@ -178,6 +178,7 @@ export interface TaskInterruptionPresentation {
   responsibility: "system" | "user";
   state: "working" | "retry_scheduled" | "failed" | "waiting_for_user" | "resolved";
   nextRetryAt: string | null;
+  recheckAfterMs?: number;
   canRetry: boolean;
   retryAction?: "move_forward";
   userAction: "approval" | "question" | "reconnect" | "provider_billing" | "assign_agent" | "choose_model" | "resume" | "budget" | "project_access"

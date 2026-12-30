@@ -13,7 +13,7 @@ import {
 } from "@/lib/run-answer-visibility";
 import { preparationReceiptIds, runFileCardAttachments } from "./task-chat/image-resources";
 import { RunFileCardsContext } from "./task-chat/RunFileCardsContext";
-import { SteeringReceiptLabels } from "./task-chat/TaskChatBubble";
+import { SteeringReceiptLabels, TailOpeningHeaderContext } from "./task-chat/TaskChatBubble";
 import { steeringReceiptLabels } from "@/lib/steering-receipts";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
 import { useProgressiveHistoryItems } from "@/components/task-chat/useProgressiveHistoryItems";
@@ -2506,6 +2506,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                 ? agentMap?.get(meta.agentId)?.icon
                 : undefined,
               standaloneHeader: true,
+              runStatus: source.status,
               animateFold: liveSeenRef.current.has(source.id),
               items: [],
               finalResponse: paperclipRunnerFinalResponse([], {
@@ -2741,6 +2742,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
               ? agentMap?.get(meta.agentId)?.icon
               : undefined,
             standaloneHeader: sourceIsPaperclipRunner,
+            runStatus: source.status,
             hasSavedReply: savedReplySegment,
             workHistory: (savedReplySegment || finalResponse) && workHistory ? {
               ...workHistory,
@@ -3156,6 +3158,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const tailStartedAtMs = paperclipRunnerTail
     ? (tailOwnerStartedAtMs ?? tailSegmentStartMs)
     : (tailSegmentStartMs ?? tailOwnerStartedAtMs);
+  const queuedAtMs = paperclipRunnerTail ? toMs(tailOwner?.createdAt) : 0;
+  const admissionMs = queuedAtMs > 0 && (tailStartedAtMs == null || queuedAtMs < tailStartedAtMs)
+    ? queuedAtMs : tailStartedAtMs;
+  const turnStartedAtMs = tailSegmentStartMs != null && tailSegmentStartMs > (admissionMs ?? 0)
+    ? tailSegmentStartMs : admissionMs;
   const tailFinishedAtMs = liveRun
     ? liveRun.finishedAt
       ? toMs(liveRun.finishedAt)
@@ -3246,7 +3253,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     : null;
   const visibleTailAgentName = tailAgentName ?? tailAgent?.name ?? null;
   const visibleTailAgentIcon = tailAgent?.icon ?? null;
-  const { items: groupedItems, tailOpening } = useMemo(() => {
+  const { items: groupedItems, tailOpening, tailOpeningId } = useMemo(() => {
     const first = threadItems[threadItems[0]?.kind === "brief" ? 1 : 0];
     const initialRun = first?.kind === "message" && first.origin === "fast_response"
       ? runs.reduce<RunTranscriptSource | undefined>((earliest, run) =>
@@ -3620,6 +3627,95 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const renderRunnerTurn = tailRunSource?.adapterType === "paperclip_runner" ||
     optimisticRunnerStartup ||
     (tailOpening && tailItems.some(item => item.kind === "message" && item.channel === "final" && item.text.trim()));
+  const tailOpeningItem = useMemo(() => {
+    if (!tailOpeningId) return undefined;
+    const last = displayedItems.at(-1);
+    return last?.kind === "message" && last.id === tailOpeningId ? last : undefined;
+  }, [displayedItems, tailOpeningId]);
+  const tailHasFinal = useMemo(() => {
+    if (!tailOpeningId || !renderRunnerTurn) return false;
+    const { rest } = partitionRunHealthItems(tailItems);
+    const awaiting = paperclipRunnerTail && heldRunnerAwaitingContinuation;
+    const terminal = isTerminalRunStatus(optimisticRunnerStartup ? "queued" : tailStatus);
+    const allowSummaryFallback = !paperclipRunnerTail ||
+      terminalHydratedRunIds.has(tailRunId ?? "") ||
+      tailEntries.some((entry) => entry.kind === "run_terminal");
+    return Boolean(
+      paperclipRunnerFinalResponse(
+        rest,
+        awaiting
+          ? { allowFallback: false, yielded: true, waitSummary: heldRunnerWaitSummary }
+          : { allowFallback: terminal && allowSummaryFallback },
+      ),
+    );
+  }, [
+    tailOpeningId,
+    renderRunnerTurn,
+    tailItems,
+    paperclipRunnerTail,
+    heldRunnerAwaitingContinuation,
+    optimisticRunnerStartup,
+    tailStatus,
+    terminalHydratedRunIds,
+    tailRunId,
+    tailEntries,
+    heldRunnerWaitSummary,
+  ]);
+  const tailOpeningHeaderValue = useMemo(() => {
+    if (!tailOpeningId || tailHasFinal || (!tailRunId && !optimisticRunnerStartup)) return null;
+    return {
+      commentId: tailOpeningId,
+      header: (
+        <TaskChatShimmerScope items={tailItems}>
+          <TaskChatRunnerHeader
+            compactBottom
+            runId={tailRunId}
+            agentName={tailOpeningItem?.authorName ?? visibleTailAgentName}
+            agentIcon={tailOpeningItem?.agentIcon ?? visibleTailAgentIcon}
+            agent={tailOpeningItem?.agent ?? tailAgent ?? (tailAgentId ? { id: tailAgentId } : undefined)}
+            reportedTasks={tailOpeningItem?.reportedTasks}
+            replyTo={tailOpeningItem?.replyTo}
+            fromTasks={reportingTasks}
+            status={optimisticRunnerStartup ? "queued" : tailStatus}
+            execution={liveRun?.id === tailRunId ? liveRun.execution : null}
+            preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
+            waitAction={waitAction}
+            startedAtMs={tailStartedAtMs}
+            turnStartedAtMs={turnStartedAtMs}
+            finishedAtMs={tailFinishedAtMs}
+            continuedAfterSteering={paperclipRunnerTail && tailTimelineAnchors.length > 0}
+            statusContent={tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup ? (
+              <TaskChatLiveRunPill status={tailStatus} execution={liveRun?.id === tailRunId ? liveRun.execution : null}
+                startedAtMs={tailStartedAtMs} finishedAtMs={tailFinishedAtMs} toolSummary={tailToolSummary} />
+            ) : undefined}
+          />
+        </TaskChatShimmerScope>
+      ),
+    };
+  }, [
+    tailOpeningId,
+    tailHasFinal,
+    tailRunId,
+    optimisticRunnerStartup,
+    tailItems,
+    tailOpeningItem,
+    visibleTailAgentName,
+    visibleTailAgentIcon,
+    tailAgent,
+    tailAgentId,
+    reportingTasks,
+    tailStatus,
+    liveRun,
+    submissionTakingLonger,
+    waitAction,
+    tailStartedAtMs,
+    turnStartedAtMs,
+    tailFinishedAtMs,
+    paperclipRunnerTail,
+    tailTimelineAnchors.length,
+    tailRunSource?.adapterType,
+    tailToolSummary,
+  ]);
   const awaitsFirstSign = conversationMode === true && (Boolean(liveRun) || optimisticRunnerStartup)
     && !showsOwnChatProgress(tailAgent) && (tailMessagedTasks.length === 0 || tailTimelineAnchors.length > 0);
   const handleCancelRun = useMemo(() => {
@@ -4402,6 +4498,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                         ) : null}
                       </div>
                     ) : (
+                      <TailOpeningHeaderContext.Provider value={tailOpeningHeaderValue}>
                       <SteeringReceiptLabels.Provider value={steeringReceiptLabelsById}>
                       <RunFileCardsContext.Provider value={runFileCards}>
                       <KnownTasksProvider tasks={knownTasks}>
@@ -4454,9 +4551,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                               {tailRunId || optimisticRunnerStartup ? (
                                 <div className="group/runner" data-testid="task-chat-live-transcript">
                                   <TaskChatShimmerScope items={tailItems}>
-                                  {!(tailOpening && renderRunnerTurn) && <TaskChatRunnerHeader
+                                  {!tailOpeningId && <TaskChatRunnerHeader
                                     runId={tailRunId}
-                                    agentName={tailOpening ? null : visibleTailAgentName}
+                                    agentName={visibleTailAgentName}
                                     agentIcon={visibleTailAgentIcon}
                                     agent={tailAgent ?? (tailAgentId ? { id: tailAgentId } : undefined)}
                                     fromTasks={reportingTasks}
@@ -4465,6 +4562,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                     preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
                                     waitAction={waitAction}
                                     startedAtMs={tailStartedAtMs}
+                                    turnStartedAtMs={turnStartedAtMs}
                                     finishedAtMs={tailFinishedAtMs}
                                     continuedAfterSteering={paperclipRunnerTail && tailTimelineAnchors.length > 0}
                                     statusContent={tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup ? (
@@ -4475,7 +4573,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                   {renderRunnerTurn ? (
                                     <TaskChatRunnerTurn
                                       attachments={attachments}
-                                      showHeader={Boolean(tailOpening)}
+                                      showHeader={false}
                                       fastReplyText={tailOpening}
                                       turnId={tailTimelineAnchors.length ? `${tailRunId}:turn:${tailTimelineAnchors.length}` : undefined}
                                       runId={tailRunId}
@@ -4563,6 +4661,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                       </KnownTasksProvider>
                       </RunFileCardsContext.Provider>
                       </SteeringReceiptLabels.Provider>
+                      </TailOpeningHeaderContext.Provider>
                     )}
                   </>
                 ) : null}

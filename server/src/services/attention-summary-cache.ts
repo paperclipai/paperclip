@@ -143,16 +143,24 @@ function invalidateStoreForCompany(store: AttentionSummaryCacheStore, companyId:
 
 export function recentAttentionSummaryClearCauses(db: object, companyId: string): string[] {
   const since = Date.now() - RECENT_SUMMARY_CLEAR_WINDOW_MS;
-  const counts = new Map<string, number>();
-  for (const clear of summaryCacheStores.get(db)?.recentClears ?? []) {
+  const stats = new Map<string, { count: number; lastSeq: number }>();
+  const recentClears = summaryCacheStores.get(db)?.recentClears ?? [];
+  for (let seq = 0; seq < recentClears.length; seq += 1) {
+    const clear = recentClears[seq]!;
     if (clear.atMs < since || (clear.companyId !== null && clear.companyId !== companyId)) continue;
     const label = clear.companyId === null ? `${clear.cause}:all` : clear.cause;
-    counts.set(label, (counts.get(label) ?? 0) + 1);
+    const existing = stats.get(label);
+    if (existing) {
+      existing.count += 1;
+      existing.lastSeq = seq;
+    } else {
+      stats.set(label, { count: 1, lastSeq: seq });
+    }
   }
-  return [...counts]
-    .sort((a, b) => b[1] - a[1])
+  return [...stats.entries()]
+    .sort((a, b) => b[1].count - a[1].count || b[1].lastSeq - a[1].lastSeq)
     .slice(0, MAX_REPORTED_SUMMARY_CLEAR_CAUSES)
-    .map(([label, count]) => `${label}=${count}`);
+    .map(([label, { count }]) => `${label}=${count}`);
 }
 
 export function invalidateAttentionSummaryCache(targetDb?: Db | object, companyId?: string, cause = "direct"): void {

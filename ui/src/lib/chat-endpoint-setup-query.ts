@@ -53,6 +53,23 @@ export function chatEndpointSetupPrincipalsQuery(
   });
 }
 
+export function chatEndpointResourcesQuery(
+  endpointId: string,
+  options?: {
+    enabled?: boolean;
+    live?: boolean;
+  },
+) {
+  return queryOptions({
+    queryKey: queryKeys.chatEndpoints.resources(endpointId),
+    queryFn: () => chatEndpointsApi.listResources(endpointId),
+    enabled: options?.enabled ?? Boolean(endpointId),
+    staleTime: 0,
+    refetchInterval: options?.live ? 5_000 : false,
+    refetchIntervalInBackground: false,
+  });
+}
+
 export function chatEndpointSetupTestStatusQuery(
   endpointId: string,
   options?: {
