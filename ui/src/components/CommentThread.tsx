@@ -423,7 +423,7 @@ function CommentCard({
         <div className="text-sm italic text-muted-foreground">Comment deleted</div>
       ) : (
         <>
-          <MarkdownBody className="text-sm" softBreaks externalReferences={externalReferences}
+          <MarkdownBody className="text-sm" softBreaks inlineImageLayout="thread" externalReferences={externalReferences}
             replayContent={chatReplayContent({ sourceChannel: comment.metadata?.sourceChannel })}>{comment.body}</MarkdownBody>
           <StandaloneSchemaBlockList markdown={comment.body} schemaBlocks={comment.schemaBlocks} />
           <CommentKvLabelsBar kvLabels={comment.kvLabels} />

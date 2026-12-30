@@ -147,6 +147,7 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
               className={isHuman ? "paperclip-markdown-on-accent" : undefined}
               softBreaks
               linkIssueReferences
+              inlineImageLayout="thread"
               externalReferences={brief.externalReferences}
               replayContent="work"
             >
