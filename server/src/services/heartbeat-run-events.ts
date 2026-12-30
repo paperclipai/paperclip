@@ -1,4 +1,4 @@
-import { liveRunRecoveryCommitNotifications, notifyLiveRunRecovery, publishLiveRunRecoverySettled } from "./live-run-recovery-notifications.js";
+import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { readNativeEventEvidenceOutcome } from "./native-runtime/evidence-classifier.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -10,7 +10,7 @@ import { and, asc, eq, getTableColumns, is, sql } from "drizzle-orm";
 import { PgDialect, PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRunEvents, heartbeatRuns, primeDatabaseWorkTransactionId, recordDatabaseStatement, runEventsDb } from "@paperclipai/db";
-import { DATABASE_WORK_CHANNEL } from "@paperclipai/db/work-signals";
+import { DATABASE_WORK_CHANNEL, withSingleStatementDatabaseWork } from "@paperclipai/db/work-signals";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { trackRunIntake } from "./run-intake-stall-watch.js";
@@ -205,11 +205,14 @@ async function appendOrdinaryRunEvents(
 const RUN_EVENT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const APPEND_RECOVERY_ONLY_ORDINARY_RUN_EVENT_SQL = `
-  with allocated_run_event as (
+  with statement_fence as materialized (
+    select pg_advisory_xact_lock(hashtextextended($13::text, 0)) as fenced
+  ), allocated_run_event as (
     update heartbeat_runs
     set next_event_seq = next_event_seq + 1,
         updated_at = $4::timestamptz
-    where id = $1::uuid and company_id = $2::uuid and agent_id = $3::uuid
+    where exists (select 1 from statement_fence)
+      and id = $1::uuid and company_id = $2::uuid and agent_id = $3::uuid
     returning company_id, id as run_id, agent_id, next_event_seq - 1 as seq
   ), inserted as (
     insert into heartbeat_run_events
@@ -241,38 +244,41 @@ async function appendRecoveryOnlyOrdinaryRunEvent(
   }
   input.assertWritable?.();
   const scope = { companyId: input.companyId, runId: input.runId, agentId: input.agentId };
-  const notifications = JSON.stringify(liveRunRecoveryCommitNotifications(targetDb, scope));
-  try {
-    const inserted = await retryDeadlockVictim(() =>
-      executeUnsafeSql<Record<string, unknown>>(
-        unsafeClient,
-        APPEND_RECOVERY_ONLY_ORDINARY_RUN_EVENT_SQL,
-        [
-          input.runId,
-          input.companyId,
-          input.agentId,
-          new Date().toISOString(),
-          input.eventType,
-          input.stream ?? null,
-          input.level ?? null,
-          input.color ?? null,
-          input.message ?? null,
-          serializeJsonbParam(input.payload),
-          DATABASE_WORK_CHANNEL,
-          notifications,
-        ],
-      ),
-    );
-    if (inserted.length !== 1) throw new Error("heartbeat_run_event_binding_mismatch");
-    input.assertWritable?.();
-    return {
-      row: decodeRunEventRow(inserted[0]!),
-      disposition: "committed",
-      highestContiguousSourceSeq: 0,
-    };
-  } finally {
-    publishLiveRunRecoverySettled(targetDb, scope);
-  }
+  return withSingleStatementDatabaseWork(
+    targetDb,
+    async (workConn, { statementFenceToken, getCommitNotifications }) => {
+      await notifyLiveRunRecovery(workConn, scope);
+      const notifications = JSON.stringify(getCommitNotifications());
+      const inserted = await retryDeadlockVictim(() =>
+        executeUnsafeSql<Record<string, unknown>>(
+          unsafeClient,
+          APPEND_RECOVERY_ONLY_ORDINARY_RUN_EVENT_SQL,
+          [
+            input.runId,
+            input.companyId,
+            input.agentId,
+            new Date().toISOString(),
+            input.eventType,
+            input.stream ?? null,
+            input.level ?? null,
+            input.color ?? null,
+            input.message ?? null,
+            serializeJsonbParam(input.payload),
+            DATABASE_WORK_CHANNEL,
+            notifications,
+            statementFenceToken,
+          ],
+        ),
+      );
+      if (inserted.length !== 1) throw new Error("heartbeat_run_event_binding_mismatch");
+      input.assertWritable?.();
+      return {
+        row: decodeRunEventRow(inserted[0]!),
+        disposition: "committed",
+        highestContiguousSourceSeq: 0,
+      };
+    },
+  );
 }
 
 async function appendRunEvent(

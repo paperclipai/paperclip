@@ -28,6 +28,7 @@ import {
   plugins,
   projects,
   runEventsDb,
+  subscribeDatabaseWork,
 } from "@paperclipai/db";
 import type { PluginEnvironmentTaskOperation } from "@paperclipai/plugin-sdk";
 import { runnerLaunchRequirementsDigest } from "@paperclipai/paperclip-runner";
@@ -37,6 +38,7 @@ import {
   parseNativeRuntimeContext,
   runnerProviderLaunchRequirements,
 } from "../vendor/paperclip-runner/index.js";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { executeEnvironmentTask, readPluginTaskError } from "../services/environment-task-runtime.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { withQueuedCommentIdsInWakePayload } from "../services/issue-queued-comment-queue.js";
@@ -798,21 +800,34 @@ describeEmbedded("warm PRP attach & pre-turn statement/RPC budgets (meterDatabas
     expect(postSessionCpPrimary.statements - preSessionCpPrimary.statements).toBe(4);
     expect(postSessionCpEvents.statements - preSessionCpEvents.statements).toBe(0);
 
-    await appendHeartbeatRunEvent(db, {
-      companyId: f.companyId,
-      runId: f.run2Id,
-      agentId: f.agentId,
-      eventType: "native.session_checkpointed",
-      stream: "system",
-      level: "info",
-      message: "Session checkpoint recorded",
-      payload: { sessionId: f.sessionId },
-    });
+    const recoveryWakes: string[] = [];
+    const unsubscribeRecovery = subscribeDatabaseWork(
+      db,
+      DELIVERY_QUEUES.nativeProcessSessions,
+      (event) => {
+        recoveryWakes.push(event);
+      },
+    );
+    try {
+      await appendHeartbeatRunEvent(db, {
+        companyId: f.companyId,
+        runId: f.run2Id,
+        agentId: f.agentId,
+        eventType: "native.process_start_requested",
+        stream: "system",
+        level: "info",
+        message: "Process start requested",
+        payload: { sessionId: f.sessionId },
+      });
+    } finally {
+      unsubscribeRecovery();
+    }
     const postRecoveryEventPrimary = primaryMeter.read();
     const postRecoveryEventEvents = runEventsMeter.read();
     expect(postRecoveryEventPrimary.statements - postSessionCpPrimary.statements).toBe(0);
     expect(postRecoveryEventEvents.statements - postSessionCpEvents.statements).toBe(1);
     expect(postRecoveryEventEvents.waits - postSessionCpEvents.waits).toBe(1);
+    expect(recoveryWakes).toEqual(["intent", "settled"]);
 
     // 3. claimFirstTurnQueuedInput() seals conversation turn queued input in 1 statement/wait.
     await db
