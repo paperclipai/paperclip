@@ -1155,7 +1155,6 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     if (req.actor.type === "agent") {
       await assertAgentCanMutateProjects(req, project.companyId);
       if (subjectType !== "agent") {
-        // Sharing with a person or team is the owner's step; name the page that holds it.
         throw boardAccessRequired(req);
       }
       if (!(await isDirectSubordinateAgent(db, project.companyId, req.actor.agentId, subjectId))) {

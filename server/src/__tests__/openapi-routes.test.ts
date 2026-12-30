@@ -743,7 +743,6 @@ describe("openapi routes", () => {
     for (const [routePath, item] of Object.entries<Record<string, any>>(spec.paths)) {
       for (const [method, operation] of Object.entries(item)) {
         const schema = operation?.requestBody?.content?.["application/json"]?.schema;
-        // `additionalProperties: {}` is a free-form record, which does carry fields.
         if (schema?.type !== "object" || !schema.properties || Object.keys(schema.properties).length > 0 || schema.additionalProperties) continue;
         withoutFields.push({ operation: `${method.toUpperCase()} ${routePath}`, required: operation.requestBody.required });
       }
@@ -752,11 +751,8 @@ describe("openapi routes", () => {
       "POST /api/issues/{id}/documents/{key}/revisions/{revisionId}/restore",
       "POST /api/routine-triggers/{id}/rotate-secret",
     ]));
-    // `required: false` is derived from the route's schema accepting an absent body.
     expect(withoutFields.filter(({ required }) => required !== false)).toEqual([]);
 
-    // Optional fields are still meaningful, including where the schema has a default:
-    // an absent body must not read as a completed call.
     for (const [method, routePath] of [
       ["patch", "/api/issues/{id}"],
       ["post", "/api/companies/{companyId}/folders/ensure-my"],

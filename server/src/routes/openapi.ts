@@ -822,9 +822,6 @@ const responses = {
   },
 };
 
-// A body is optional only when it has no fields and the route's schema accepts
-// its absence. Bodies with optional fields stay required, even where the schema
-// has a default, so that a client that forgot its fields is told so.
 const jsonBody = (schema: z.ZodTypeAny) => ({
   content: { "application/json": { schema } },
   required: !(hasNoFields(schema) && schema.safeParse(undefined).success),

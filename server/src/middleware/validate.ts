@@ -10,7 +10,6 @@ export interface ValidateOptions {
   allowUnauthenticated?: boolean;
 }
 
-/** Request body of an operation with no fields to send: an absent body means the same as `{}`. */
 export const noFieldsBodySchema = z.object({}).strict().default({});
 
 export function validate(schema: ZodSchema, options?: ValidateOptions) {

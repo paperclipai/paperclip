@@ -448,7 +448,6 @@ describeEmbeddedPostgres("agent privacy and subordinate delegation", { concurren
       .post(`/api/projects/${privateProject!.id}/access-members`)
       .send({ subjectType: "user", subjectId: f.outsiderUserId });
     expect(addUserRes.status).toBe(403);
-    // The agent hands the step to the person, so the denial names the page that holds the control.
     expect(addUserRes.body.details?.code).toBe("board_access_required");
     expect(addUserRes.body.details?.remediation).toContain(
       `[Open the project's access settings](/<prefix>/projects/${privateProject!.id}/configuration)`,
