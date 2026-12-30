@@ -1,13 +1,58 @@
-import { activityLog, agentFileRoots, agentInstructionRevisions, agents, fileStorageDb, type Db } from "@paperclipai/db";
+import { createHash } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { activityLog, agentFileRoots, agentInstructionHeads, agentInstructionRevisions, agents, fileStorageDb, type Db } from "@paperclipai/db";
 import type { NativeRuntimeAssetReference } from "../../vendor/paperclip-runner/index.js";
 import { onManagedAgentInstructionsChanged } from "../agent-file-durability.js";
+import { resolveManagedInstructionsRoot } from "../agent-instructions.js";
 import {
   cacheInvalidationBus,
   installDrizzleTableSettlementHooks,
   publishCacheInvalidation,
 } from "../cache-invalidation-bus.js";
+import { dirStatSignature, fileStatSignature } from "./skill-asset-cache.js";
 
 export type InstructionAssetFile = { path: string; content: Buffer; mode: number };
+
+export async function readImplicitManagedRootSnapshotKey(agent: {
+  id: string;
+  companyId: string;
+  name: string;
+  adapterConfig: unknown;
+}): Promise<string> {
+  const managedRoot = resolveManagedInstructionsRoot(agent);
+  try {
+    const stat = await fs.lstat(managedRoot, { bigint: true });
+    if (!stat.isDirectory()) return `non_dir:${fileStatSignature(stat)}`;
+    const hash = createHash("sha256");
+    hash.update(`root:${dirStatSignature(stat)}\n`);
+    const walk = async (dir: string, prefix: string): Promise<void> => {
+      const entries = (await fs.readdir(dir, { withFileTypes: true })).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      );
+      for (const entry of entries) {
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const full = path.join(dir, entry.name);
+        const entryStat = await fs.lstat(full, { bigint: true });
+        if (entryStat.isDirectory()) {
+          hash.update(`dir:${rel}:${dirStatSignature(entryStat)}\n`);
+          await walk(full, rel);
+        } else if (entryStat.isFile()) {
+          const content = await fs.readFile(full);
+          const contentDigest = createHash("sha256").update(content).digest("hex");
+          hash.update(`file:${rel}:${content.byteLength}:${contentDigest}\n`);
+        } else {
+          hash.update(`other:${rel}:${fileStatSignature(entryStat)}\n`);
+        }
+      }
+    };
+    await walk(managedRoot, "");
+    return `dir:${hash.digest("hex")}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return "absent";
+    return "unreadable";
+  }
+}
 
 export type CachedManagedInstructionBundleEntry = {
   configKey: string;
@@ -37,6 +82,7 @@ const managedInstructionHookedDbs = new WeakSet<object>();
 let managedAgentInstructionCacheGeneration = 0;
 const MANAGED_INSTRUCTION_WATCHED_TABLES: ReadonlySet<unknown> = new Set([
   agentFileRoots,
+  agentInstructionHeads,
   agentInstructionRevisions,
   agents,
   activityLog,

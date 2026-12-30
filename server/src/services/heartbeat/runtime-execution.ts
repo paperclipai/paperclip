@@ -110,6 +110,8 @@ import type { createHeartbeatRunControl } from "./run-control.js";
 import type { createHeartbeatQueue } from "./queue.js";
 import { secretOutputForms, type createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { createRunOutputSecretStore } from "../run-secret-redaction.js";
+import { getSecretProvider } from "../../secrets/provider-registry.js";
+import { createHash } from "node:crypto";
 import type { createAdapterExecutionControl } from "../adapter-execution-control.js";
 import type { executionWorkspaceService } from "../execution-workspaces.js";
 import type { workspaceOperationService } from "../workspace-operations.js";
@@ -226,6 +228,7 @@ export interface HeartbeatRuntimeExecutionInput {
     dispatchResolvedInteractionContinuationWithAtomicGate: <T>(dispatch: (markDispatchStarted: () => void) => Promise<T>) => Promise<
       { dispatched: true; resultPromise: Promise<T> } | { dispatched: false }
     >;
+    prestartedInteractionDeniedPromise?: Promise<boolean> | null;
   };
   output: Pick<AdapterExecutionContext, "onLog"> & {
     onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
@@ -310,6 +313,58 @@ export function shouldAttachProjectToolsMcpServer(
   executionTarget: { kind?: string; transport?: string } | null | undefined,
 ): boolean {
   return !isRemoteSandboxExecutionTarget(executionTarget);
+}
+
+export async function preEncryptOutputSecretRedactionsForContext(
+  context: Record<string, unknown>,
+  secretSources: readonly string[],
+): Promise<boolean> {
+  if (Array.isArray(context.paperclipOutputSecretRedactions)) return false;
+  const filtered = secretSources.filter((value) => Boolean(value) && secretOutputForms([value]).length > 0);
+  if (filtered.length === 0) return false;
+  const fingerprints = new Map(
+    filtered.map((value) => [createHash("sha256").update(value).digest("hex"), value] as const),
+  );
+  const provider = getSecretProvider("local_encrypted");
+  const entries = await Promise.all(
+    [...fingerprints.entries()].map(async ([fingerprintSha256, value]) => {
+      const prepared = await provider.createSecret({ value });
+      return { fingerprintSha256, material: prepared.material };
+    }),
+  );
+  context.paperclipOutputSecretRedactions = entries;
+  return true;
+}
+
+function hasAllPreEncryptedOutputSecretsInContext(
+  context: Record<string, unknown>,
+  outputSecretSources: readonly string[],
+): boolean {
+  if (outputSecretSources.length === 0) {
+    return !Array.isArray(context.paperclipOutputSecretRedactions);
+  }
+  if (!Array.isArray(context.paperclipOutputSecretRedactions)) return false;
+  const existing = new Set<string>();
+  for (const item of context.paperclipOutputSecretRedactions) {
+    if (
+      item &&
+      typeof item === "object" &&
+      typeof (item as { fingerprintSha256?: unknown }).fingerprintSha256 === "string"
+    ) {
+      existing.add((item as { fingerprintSha256: string }).fingerprintSha256);
+    }
+  }
+  if (existing.size !== context.paperclipOutputSecretRedactions.length) return false;
+  const required = new Set(
+    outputSecretSources
+      .filter(Boolean)
+      .map((value) => createHash("sha256").update(value).digest("hex")),
+  );
+  if (existing.size !== required.size) return false;
+  for (const fp of required) {
+    if (!existing.has(fp)) return false;
+  }
+  return true;
 }
 
 export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExecutionInput): Promise<HeartbeatRuntimeExecutionResult> {
@@ -682,11 +737,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       }
       const outputSecretStore = createRunOutputSecretStore(db);
       const outputSecretSources = identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0);
-      const canSkipEmptyOutputSecretStore =
-        outputSecretSources.length === 0 &&
-        !Array.isArray(context.paperclipOutputSecretRedactions) &&
+      const canSkipPrePersistedOutputSecretStore =
         !runOptions.nativeRestartRecovery &&
-        !runOptions.nativeLeaseOwner;
+        !runOptions.nativeLeaseOwner &&
+        hasAllPreEncryptedOutputSecretsInContext(context, outputSecretSources);
       const [usageRecorderResult, mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult, interactionDeniedResult] = await Promise.allSettled([
         prepareUsageRecorder(),
         !needsLegacyGateway(nativeExecution)
@@ -718,8 +772,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               sessionGoalControl.requestId,
             )
           : Promise.resolve(false),
-        canSkipEmptyOutputSecretStore
-          ? Promise.resolve([] as string[])
+        canSkipPrePersistedOutputSecretStore
+          ? Promise.resolve(outputSecretSources)
           : measureRunPhase("execution.secret_store", () => outputSecretStore.registerAndResolveAll(
               run.companyId,
               run.id,
@@ -728,7 +782,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
           ? readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner)
           : Promise.resolve(false),
-        preparedRunInteractionDeliveryDenied(db, run),
+        input.control.prestartedInteractionDeniedPromise ?? preparedRunInteractionDeliveryDenied(db, run),
       ]);
       prestartedInteractionDeniedResult = interactionDeniedResult;
       if (usageRecorderResult.status === "rejected") throw usageRecorderResult.reason;

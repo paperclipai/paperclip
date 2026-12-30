@@ -92,7 +92,7 @@ export function prepareHeartbeatRuntimeServiceIntents(input: {
 }
 
 export async function startHeartbeatRuntimeServices(db: Db, input: RuntimeServiceContext & {
-  persistedExecutionWorkspace: { id: string; metadata?: Record<string, unknown> | null } | null;
+  persistedExecutionWorkspace: { id: string; providerType?: string | null; metadata?: Record<string, unknown> | null } | null;
   hostExecutionWorkspaceConfig: Record<string, unknown>;
   skipHostProvision?: boolean;
   adapterEnv: RuntimeInput["adapterEnv"];
@@ -100,6 +100,17 @@ export async function startHeartbeatRuntimeServices(db: Db, input: RuntimeServic
 }) {
   const { run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog,
     persistedExecutionWorkspace, hostExecutionWorkspaceConfig, adapterEnv, workspaceOperationRecorder } = input;
+  const configuredServices = parseObject(hostExecutionWorkspaceConfig.workspaceRuntime).services;
+  const hasConfiguredServices = Array.isArray(configuredServices) && configuredServices.length > 0;
+  if (
+    input.skipHostProvision === true &&
+    !hasConfiguredServices &&
+    !executionWorkspace.created &&
+    persistedExecutionWorkspace?.providerType === "plugin" &&
+    (!issueId || readPendingFolderNotice(persistedExecutionWorkspace?.metadata, issueId) === null)
+  ) {
+    return [];
+  }
   const runtimeServices = await ensureRuntimeServicesForRun({
     db,
     runId: run.id,

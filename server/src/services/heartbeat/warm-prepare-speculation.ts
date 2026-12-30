@@ -60,6 +60,8 @@ export function startWarmPrepareSpeculation(params: {
   inputDigest: string;
   wakeCommentIds: readonly string[];
   selectedEnvironmentId: string | null;
+  localEnvironmentId?: string | null;
+  selectedEnvironmentForConfig?: { driver?: string | null } | null;
   storedSkillVersions: Record<string, string | null> | null;
   savedShadowedSkills: ReadonlyArray<{ key: string; shadowedBy: string }>;
   runId: string;
@@ -105,6 +107,15 @@ export function startWarmPrepareSpeculation(params: {
   const prepareAi = params.prepareAiRuntime ?? prepareManagedAiRuntime;
   let aiRuntimeSettledPromise: Promise<PromiseSettledResult<ManagedAiRuntime>> | null = null;
   let aiRuntimePromise: Promise<ManagedAiRuntime> | null = null;
+  const effectiveIsRemoteTarget =
+    params.isRemoteTarget ??
+    Boolean(
+      params.selectedEnvironmentForConfig
+        ? params.selectedEnvironmentForConfig.driver !== "local"
+        : params.selectedEnvironmentId &&
+            params.localEnvironmentId &&
+            params.selectedEnvironmentId !== params.localEnvironmentId,
+    );
   if (peeked && params.aiBinding) {
     const aiBinding = params.aiBinding;
     const rawAiPromise = params.time("configuration_ai_runtime", () =>
@@ -116,7 +127,7 @@ export function startWarmPrepareSpeculation(params: {
         binding: aiBinding,
         pluginWorkerManager: params.pluginWorkerManager,
         runId: params.runId,
-        isRemoteTarget: Boolean(params.isRemoteTarget),
+        isRemoteTarget: effectiveIsRemoteTarget,
         config: { ...peeked.resolvedConfig },
       }),
     );
@@ -440,6 +451,7 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
     inputDigest: warmState.warmInputDigest,
     wakeCommentIds: warmState.wakeCommentIds,
     selectedEnvironmentId,
+    selectedEnvironmentForConfig,
     storedSkillVersions: warmState.normalizedStoredSkillVersions,
     savedShadowedSkills: warmState.savedShadowedSkills,
     runId: run.id,
