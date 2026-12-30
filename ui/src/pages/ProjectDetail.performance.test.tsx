@@ -33,8 +33,8 @@ const api = vi.hoisted(() => ({
 }));
 
 const route = vi.hoisted(() => ({
-  params: { companyPrefix: "ACME", projectId: "platform-core" } as Record<string, string | undefined>,
-  pathname: "/ACME/projects/platform-core/issues",
+  params: { companyPrefix: "ACME", projectId: "platform-core", filter: "all" } as Record<string, string | undefined>,
+  pathname: "/ACME/projects/platform-core/issues/all",
   search: "",
   navigate: vi.fn(),
 }));
@@ -262,8 +262,8 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     ({ createIssue } = await vi.importActual<typeof import("../../storybook/fixtures/paperclipData")>(
       "../../storybook/fixtures/paperclipData",
     ));
-    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
-    route.pathname = "/ACME/projects/platform-core/issues";
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+    route.pathname = "/ACME/projects/platform-core/issues/all";
     route.search = "";
 
     const never = () => new Promise<never>(() => {});
@@ -354,8 +354,8 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     expect(api.listCompactIssues).not.toHaveBeenCalled();
 
     // Navigating by exact UUID remains unambiguous even when two projects share a slug.
-    route.params = { companyPrefix: "ACME", projectId: duplicateProjectId };
-    route.pathname = `/ACME/projects/${duplicateProjectId}/issues`;
+    route.params = { companyPrefix: "ACME", projectId: duplicateProjectId, filter: "all" };
+    route.pathname = `/ACME/projects/${duplicateProjectId}/issues/all`;
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -372,10 +372,10 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     );
   });
 
-  it("renders tasks directly on bare project URL with unified header actions and zero workspace/budget probes", async () => {
+  it("renders tasks directly on the project tasks URL with unified header actions and zero workspace/budget probes", async () => {
     const project = makeProject();
-    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
-    route.pathname = "/ACME/projects/platform-core";
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+    route.pathname = "/ACME/projects/platform-core/issues/all";
     client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
     client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
     api.getProject.mockResolvedValue(project);
@@ -446,8 +446,8 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
   });
 
   it("starts projectIssuesQuery in parallel on a cold UUID route before projectsApi.get resolves", async () => {
-    route.params = { companyPrefix: "ACME", projectId: PROJECT_ID };
-    route.pathname = `/ACME/projects/${PROJECT_ID}/issues`;
+    route.params = { companyPrefix: "ACME", projectId: PROJECT_ID, filter: "all" };
+    route.pathname = `/ACME/projects/${PROJECT_ID}/issues/all`;
     api.getProject.mockImplementation(() => new Promise<never>(() => {}));
     api.listCompactIssues.mockResolvedValue([
       createIssue({ id: "issue-uuid", companyId: COMPANY_ID, projectId: PROJECT_ID, title: "Parallel UUID task" }),
