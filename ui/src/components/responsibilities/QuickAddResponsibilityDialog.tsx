@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { ResponsibilityArea, ResponsibilityWithRollup } from "@paperclipai/shared";
 import { describeError } from "@/api/errors";
@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { NativeSelect } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { useComposerSubmit } from "@/hooks/useComposerSubmitKey";
 import { queryKeys } from "@/lib/queryKeys";
 
 const NO_AREA = "";
@@ -67,12 +68,7 @@ export function QuickAddResponsibilityDialog({
     create.mutate();
   };
 
-  // The sentence is one line: Enter adds it.
-  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
-    event.preventDefault();
-    event.currentTarget.form?.requestSubmit();
-  };
+  const submitShortcut = useComposerSubmit((event) => event.currentTarget.form?.requestSubmit());
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -90,7 +86,7 @@ export function QuickAddResponsibilityDialog({
               maxLength={200}
               placeholder="e.g. Every customer question gets an answer within a day."
               onChange={(event) => setText(event.target.value)}
-              onKeyDown={onKeyDown}
+              onKeyDown={submitShortcut.onKeyDown}
             />
           </label>
           {areas.length > 0 ? (
@@ -113,7 +109,11 @@ export function QuickAddResponsibilityDialog({
             <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
-            <Button type="submit" disabled={!sentence || create.isPending}>
+            <Button
+              type="submit"
+              title={`Add responsibility (${submitShortcut.shortcutLabel})`}
+              disabled={!sentence || create.isPending}
+            >
               {create.isPending ? "Adding…" : "Add responsibility"}
             </Button>
           </DialogFooter>

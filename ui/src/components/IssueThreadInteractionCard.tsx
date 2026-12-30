@@ -55,6 +55,8 @@ import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { PromptText } from "./PromptText";
 import { Button } from "./ui/button";
 import { Checkbox } from "./ui/checkbox";
+import { InteractionSuccessIcon } from "./InteractionSuccessBurst";
+import { useCelebrationTrigger, useInteractionCelebration } from "@/lib/interaction-celebration";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui/collapsible";
 import { PriorityIcon } from "./PriorityIcon";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
@@ -1299,8 +1301,8 @@ function QuestionOptionButton({
       tabIndex={0}
       className={cn(
         compact
-          ? "flex w-full cursor-pointer items-start gap-2.5 rounded-sm px-1 py-1 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          : "w-full cursor-pointer rounded-sm border px-4 py-3 text-left transition-colors outline-none focus-visible:border-ring focus-visible:ring-(length:--rad-3) focus-visible:ring-ring/50",
+          ? "tc-question-option flex w-full cursor-pointer items-start gap-2.5 rounded-sm px-1 py-1 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          : "tc-question-option w-full cursor-pointer rounded-sm border px-4 py-3 text-left transition-colors outline-none focus-visible:border-ring focus-visible:ring-(length:--rad-3) focus-visible:ring-ring/50",
         compact
           ? selected
             ? uiStyle("text-foreground", "bg-selected text-foreground")
@@ -1322,7 +1324,7 @@ function QuestionOptionButton({
       }}
     >
       {compact ? <span aria-hidden="true" className="flex h-5 shrink-0 items-center">
-        <span className={cn("flex size-4 items-center justify-center border", selectionMode === "single" ? "rounded-full" : "rounded-sm", selected ? uiStyle("border-foreground", "border-interactive") : uiStyle("border-muted-foreground/50", "border-input"))}>
+        <span className={cn("tc-option-indicator flex size-4 items-center justify-center border", selectionMode === "single" ? "rounded-full" : "rounded-sm", selected ? uiStyle("border-foreground", "border-interactive") : uiStyle("border-muted-foreground/50", "border-input"))} data-selected={selected ? "true" : "false"}>
           {selected ? <span className={cn("size-2", uiStyle("bg-foreground", "bg-interactive"), selectionMode === "single" ? "rounded-full" : "rounded-xs")} /> : null}
         </span>
       </span> : null}
@@ -1461,6 +1463,7 @@ function AskUserQuestionsCard({
   const [working, setWorking] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const { celebrating, triggerCelebration } = useCelebrationTrigger();
   const resolutionErrorMessage = useResolutionErrorMessage();
   const openGallery = useContext(IssueGalleryContext);
   const [lightboxImage, setLightboxImage] = useState<GalleryMediaItem | null>(null);
@@ -1560,6 +1563,7 @@ function AskUserQuestionsCard({
         return answers;
       }, answers => onSubmitInteractionAnswers(interaction, answers));
       retireQuestionDraft(draftKey);
+      triggerCelebration(interaction.id);
       await images.clear();
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
@@ -1830,6 +1834,8 @@ function AskUserQuestionsCard({
                 <Button
                   size="sm"
                   data-wrap-label
+                  data-celebrating={celebrating ? "true" : undefined}
+                  className={cn(celebrating && "interaction-celebrate-button")}
                   disabled={!onSubmitInteractionAnswers || !canSubmit || working || cancelling}
                   onClick={() => void handleSubmit()}
                 >
@@ -1837,6 +1843,15 @@ function AskUserQuestionsCard({
                     <>
                       <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
                       Submitting...
+                    </>
+                  ) : celebrating ? (
+                    <>
+                      <InteractionSuccessIcon
+                        celebrating
+                        variant="inline"
+                        celebratingClassName="h-3.5 w-3.5 shrink-0 text-current"
+                      />
+                      {interaction.payload.submitLabel ?? "Submit answers"}
                     </>
                   ) : (
                     interaction.payload.submitLabel ?? "Submit answers"
@@ -2639,6 +2654,7 @@ function RequestSecretProposalCard({
   const payload = interaction.payload.secretProposal!;
   const [working, setWorking] = useState<"accept" | "reject" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const { celebrating, triggerCelebration } = useCelebrationTrigger();
   const resolutionErrorMessage = useResolutionErrorMessage();
   const isPending = state === "pending";
 
@@ -2653,6 +2669,7 @@ function RequestSecretProposalCard({
     setActionError(null);
     try {
       await onAcceptInteraction(interaction);
+      triggerCelebration(interaction.id);
     } catch (error) {
       setActionError(resolutionErrorMessage(error));
     } finally {
@@ -2732,6 +2749,7 @@ function RequestSecretProposalCard({
           rejectRequiresReason={interaction.payload.rejectRequiresReason === true}
           reasonPlaceholder={interaction.payload.declineReasonPlaceholder ?? "Optional: explain why this binding should not be created."}
           working={working}
+          celebrating={celebrating}
           actionError={actionError}
           preparingApproval={isInteractionPreparingApproval(interaction)}
           canApprove={Boolean(onAcceptInteraction)}
@@ -2783,6 +2801,7 @@ function ConfirmationActionRow({
   rejectRequiresReason,
   reasonPlaceholder,
   working,
+  celebrating = false,
   actionError,
   approveDisabled = false,
   preparingApproval = false,
@@ -2820,6 +2839,7 @@ function ConfirmationActionRow({
   rejectRequiresReason: boolean;
   reasonPlaceholder: string;
   working: ReviseDraftWork | null;
+  celebrating?: boolean;
   actionError: string | null;
   approveDisabled?: boolean;
   preparingApproval?: boolean;
@@ -2868,7 +2888,11 @@ function ConfirmationActionRow({
     <Button
       size="sm"
       variant={revising ? "outline" : compact && approveVariant === "cta" ? "default" : approveVariant}
-      className={stackActionsOnMobile && !compact ? "col-span-2 w-full sm:col-auto sm:w-auto" : undefined}
+      data-celebrating={celebrating ? "true" : undefined}
+      className={cn(
+        stackActionsOnMobile && !compact && "col-span-2 w-full sm:col-auto sm:w-auto",
+        celebrating && "interaction-celebrate-button",
+      )}
       disabled={!canApprove || working !== null || approveDisabled || preparingApproval}
       onClick={onApprove}
     >
@@ -2876,6 +2900,15 @@ function ConfirmationActionRow({
         <>
           <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
           Approving…
+        </>
+      ) : celebrating ? (
+        <>
+          <InteractionSuccessIcon
+            celebrating
+            variant="inline"
+            celebratingClassName="h-3.5 w-3.5 shrink-0 text-current"
+          />
+          {approveLabel}
         </>
       ) : (
         approveLabel
@@ -3323,6 +3356,7 @@ function RequestConfirmationCard({
 }) {
   const [localWorking, setWorking] = useState<"accept" | "reject" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const { celebrating, triggerCelebration } = useCelebrationTrigger();
   const resolutionErrorMessage = useResolutionErrorMessage();
   const target = interaction.payload.target;
   // Keyed by the plan revision under review: a newer revision starts clean.
@@ -3394,6 +3428,7 @@ function RequestConfirmationCard({
     try {
       await onAcceptInteraction(interaction);
       if (draftKey) clearReviseDraft(draftKey);
+      triggerCelebration(interaction.id);
     } catch (error) {
       setActionError(resolutionErrorMessage(error));
     } finally {
@@ -3483,6 +3518,7 @@ function RequestConfirmationCard({
           rejectRequiresReason={rejectRequiresReason}
           reasonPlaceholder={reasonPlaceholder}
           working={working}
+          celebrating={celebrating}
           actionError={actionError}
           preparingApproval={isInteractionPreparingApproval(interaction)}
           canApprove={Boolean(onAcceptInteraction)}
@@ -3716,6 +3752,7 @@ function RequestCheckboxConfirmationCard({
   const [working, setWorking] = useState<"accept" | "reject" | null>(null);
   const [acceptAttempted, setAcceptAttempted] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const { celebrating, triggerCelebration } = useCelebrationTrigger();
   const resolutionErrorMessage = useResolutionErrorMessage();
 
   const optionSeed = useMemo(() => optionIds.join("\n"), [optionIds]);
@@ -3779,6 +3816,7 @@ function RequestCheckboxConfirmationCard({
     setActionError(null);
     try {
       await onAcceptInteraction(interaction, undefined, [...selectedOptionIds]);
+      triggerCelebration(interaction.id);
     } catch (error) {
       setActionError(resolutionErrorMessage(error));
     } finally {
@@ -3876,6 +3914,7 @@ function RequestCheckboxConfirmationCard({
           rejectRequiresReason={rejectRequiresReason}
           reasonPlaceholder={reasonPlaceholder}
           working={working}
+          celebrating={celebrating}
           actionError={actionError}
           preparingApproval={isInteractionPreparingApproval(interaction)}
           canApprove={Boolean(onAcceptInteraction)}
@@ -3969,6 +4008,7 @@ function RequestCheckboxConfirmationCard({
           rejectRequiresReason={rejectRequiresReason}
           reasonPlaceholder={reasonPlaceholder}
           working={working}
+          celebrating={celebrating}
           actionError={actionError}
           preparingApproval={isInteractionPreparingApproval(interaction)}
           canApprove={Boolean(onAcceptInteraction)}
@@ -4582,6 +4622,10 @@ export function IssueThreadInteractionCard({
   externalReferences,
 }: IssueThreadInteractionCardProps) {
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
+  const celebratingResolution = useInteractionCelebration(
+    interaction.id,
+    interaction.status === "accepted" || interaction.status === "answered",
+  );
   const taskQuestion = presentationVariant === "task-question";
   const compactDecision = presentationVariant === "coordinator-decision" || taskQuestion;
   // Single enforcement point (PAP-424, plan from PAP-420; extended by PAP-437):
@@ -4814,7 +4858,7 @@ export function IssueThreadInteractionCard({
     // denial with the same audience the header states (PAP-17287).
     <InteractionAudienceContext.Provider value={audience}>
       <CompactArtifactRowContext.Provider value={compactDecision ? artifactRow : null}>
-      <div data-presentation={presentationVariant} className={compactDecision ? cn("coordinator-decision-content min-w-0 space-y-4 wrap-anywhere", ANALYTICS_MASK_CLASS) : cn("min-w-0 rounded-lg border p-5 shadow-none wrap-anywhere", styles.shell, ANALYTICS_MASK_CLASS)}>
+      <div data-presentation={presentationVariant} data-celebrating={celebratingResolution ? "true" : undefined} className={compactDecision ? cn("coordinator-decision-content relative min-w-0 space-y-4 wrap-anywhere", celebratingResolution && "interaction-celebrate-card", ANALYTICS_MASK_CLASS) : cn("relative min-w-0 rounded-lg border p-5 shadow-none wrap-anywhere", styles.shell, celebratingResolution && "interaction-celebrate-card", ANALYTICS_MASK_CLASS)}>
         {compactDecision ? <>
           {!bodyNamesDecision ? <CompactDecisionAsk><PromptText>{compactTitle}</PromptText></CompactDecisionAsk> : null}
           {/* Questions and confirmations put the note under their ask (UI1). */}
@@ -4830,7 +4874,16 @@ export function IssueThreadInteractionCard({
                   styles.badge,
                 )}
               >
-                <StatusIcon className={cn("h-3.5 w-3.5", iconSpin && "animate-spin")} />
+                {celebratingResolution ? (
+                  <InteractionSuccessIcon
+                    celebrating
+                    variant="inline"
+                    icon={StatusIcon}
+                    celebratingClassName="h-3.5 w-3.5 shrink-0 text-current"
+                  />
+                ) : (
+                  <StatusIcon className={cn("h-3.5 w-3.5", iconSpin && "animate-spin")} />
+                )}
                 {isSecretProposal ? (
                   <span className="flex flex-col sm:flex-row sm:items-center sm:gap-1">
                     <span>Secret binding</span>

@@ -42,6 +42,7 @@ import { uiRefresh } from "@/lib/ui-refresh";
 import { AgentAvatar } from "./AgentAvatar";
 import { agentChatPinKey } from "./AgentChatPin";
 import { taskPinKey } from "@/lib/navigation-pin-keys";
+import { SidebarNumberShortcuts } from "./SidebarNumberShortcuts";
 import { PinnedNavigationList, type PinnedNavigationItem } from "./SortablePinnedDnd";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NavigationPinButton, type PinControls } from "./NavigationPinButton";
@@ -113,6 +114,7 @@ export function buildPinnedNavigationItems(
           to: item.to,
           label: item.label,
           icon: <item.icon className="size-4" />,
+          builtIn: true,
           ...(end !== undefined ? { end } : {}),
           ...(item.to === "/projects" && actions?.openNewProject
             ? {
@@ -379,6 +381,12 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     activeProjectRef,
     pinnedAgentGridKeys,
   ]);
+  // Cmd+number covers the person's own content in sidebar order: the agent grid,
+  // then pinned projects and tasks. Pinned built-in pages get no number.
+  const shortcutKeys = useMemo(
+    () => [...pinnedAgentGridItems, ...orderedPins.filter((item) => !item.builtIn)].map((item) => item.key),
+    [pinnedAgentGridItems, orderedPins],
+  );
   const pinnedKeys = useMemo(() => {
     const keys = new Set(orderedPins.map(item => item.key));
     for (const key of pinnedAgentGridKeys) keys.add(key);
@@ -539,7 +547,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     </SidebarSection></div>}
     {children}
   </>;
-  return <FlyoutAppearanceProvider><TruncatedTextMarqueeProvider><aside
+  return <SidebarNumberShortcuts keys={shortcutKeys}><FlyoutAppearanceProvider><TruncatedTextMarqueeProvider><aside
     data-sidebar-edit={editMode ? "true" : undefined}
     data-touch-sidebar={isTouchOrMobile ? "true" : undefined}
     className="coordinator-sidebar design-sidebar w-full min-w-0"
@@ -591,5 +599,5 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
         </>
       )}
     </nav>
-  </aside></TruncatedTextMarqueeProvider></FlyoutAppearanceProvider>;
+  </aside></TruncatedTextMarqueeProvider></FlyoutAppearanceProvider></SidebarNumberShortcuts>;
 }

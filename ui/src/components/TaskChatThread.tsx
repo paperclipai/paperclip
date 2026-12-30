@@ -3159,6 +3159,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const tailStartedAtMs = paperclipRunnerTail
     ? (tailOwnerStartedAtMs ?? tailSegmentStartMs)
     : (tailSegmentStartMs ?? tailOwnerStartedAtMs);
+  const queuedAtMs = paperclipRunnerTail ? toMs(tailOwner?.createdAt) : 0;
+  const admissionMs = queuedAtMs > 0 && (tailStartedAtMs == null || queuedAtMs < tailStartedAtMs)
+    ? queuedAtMs : tailStartedAtMs;
+  const turnStartedAtMs = tailSegmentStartMs != null && tailSegmentStartMs > (admissionMs ?? 0)
+    ? tailSegmentStartMs : admissionMs;
   const tailFinishedAtMs = liveRun
     ? liveRun.finishedAt
       ? toMs(liveRun.finishedAt)
@@ -3677,6 +3682,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
             preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
             waitAction={waitAction}
             startedAtMs={tailStartedAtMs}
+            turnStartedAtMs={turnStartedAtMs}
             finishedAtMs={tailFinishedAtMs}
             continuedAfterSteering={paperclipRunnerTail && tailTimelineAnchors.length > 0}
             statusContent={tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup ? (
@@ -3704,6 +3710,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     submissionTakingLonger,
     waitAction,
     tailStartedAtMs,
+    turnStartedAtMs,
     tailFinishedAtMs,
     paperclipRunnerTail,
     tailTimelineAnchors.length,
@@ -4558,6 +4565,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                     preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
                                     waitAction={waitAction}
                                     startedAtMs={tailStartedAtMs}
+                                    turnStartedAtMs={turnStartedAtMs}
                                     finishedAtMs={tailFinishedAtMs}
                                     continuedAfterSteering={paperclipRunnerTail && tailTimelineAnchors.length > 0}
                                     statusContent={tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup ? (

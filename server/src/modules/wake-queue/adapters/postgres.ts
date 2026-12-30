@@ -69,6 +69,7 @@ import { issueRecoveryActionService } from "../../../services/issue-recovery-act
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
 import { admitExplicitNativeContinuation } from "../../../services/explicit-native-continuation.js";
 import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
+import { attentionNeutralWakeupUpdate } from "../../../services/attention-live-invalidation.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
@@ -430,7 +431,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     async normalizeDeferredWakeCommentIds({ companyId, wakeId, payload, liveCommentIds, now }) {
       const rows = await tx
         .update(agentWakeupRequests)
-        .set({ payload: withQueuedCommentIdsInWakePayload(payload, liveCommentIds), updatedAt: now })
+        .set(attentionNeutralWakeupUpdate({ payload: withQueuedCommentIdsInWakePayload(payload, liveCommentIds), updatedAt: now }))
         .where(
           and(
             eq(agentWakeupRequests.id, wakeId),
@@ -1229,9 +1230,9 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
         issueId: coalescedIssueId,
         runId: input.activeExecutionRunId,
       });
-      if (synchronizeBatch && primary) await tx.update(agentWakeupRequests).set({
+      if (synchronizeBatch && primary) await tx.update(agentWakeupRequests).set(attentionNeutralWakeupUpdate({
         payload: withQueuedCommentIdsInWakePayload(primary.payload, commentIds, { preserveSource: true }), updatedAt: now,
-      }).where(and(eq(agentWakeupRequests.id, primary.id), eq(agentWakeupRequests.companyId, input.companyId),
+      })).where(and(eq(agentWakeupRequests.id, primary.id), eq(agentWakeupRequests.companyId, input.companyId),
         eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.runId, current.id), eq(agentWakeupRequests.status, primary.status)));
       const mergedRun = await tx
         .update(heartbeatRuns)
