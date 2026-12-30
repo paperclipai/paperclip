@@ -15,8 +15,41 @@ export interface NativeSetupRequest {
   companyId: string; agentId: string; environmentId: string; adapterType: string; provider: string; model: string; sequence: number;
   binding?: AiConnectionBinding; containsCredential: boolean;
 }
+export const NATIVE_PROBE_CHECK_CODES = ["adapter_auth_missing", "adapter_engine_unavailable", "codex_command_unresolvable", "codex_cwd_invalid",
+  "codex_hello_probe_auth_required", "codex_hello_probe_failed", "codex_hello_probe_timed_out", "codex_hello_probe_timeout", "codex_hello_probe_unexpected_output",
+  "paperclip_runner_codex_cli_version_incompatible", "runner_environment_unavailable", "runner_hello_probe_auth_required", "runner_hello_probe_failed",
+  "runner_hello_probe_interrupted", "runner_hello_probe_model_unavailable", "runner_hello_probe_overloaded", "runner_hello_probe_permission",
+  "runner_hello_probe_quota_exhausted", "runner_hello_probe_rate_limit", "runner_hello_probe_timeout", "runner_revision_mismatch"] as const;
+const NATIVE_PROBE_CAUSES = [
+  ["process-sandbox", /\bbwrap\b|sandbox helper|landlock|seccomp/i],
+  ["runner-binary-missing", /paperclip_runner_binary_missing/],
+  ["model-mismatch", /missing or mismatched provider model/i],
+  ["runtime-identity", /no matching provider identity|no observed model or read-only runtime identity/i],
+  ["empty-response", /returned no response or observed model/i],
+  ["session-open", /session\.open/],
+] as const;
+export type NativeProbeCause = typeof NATIVE_PROBE_CAUSES[number][0];
+export type NativeProbeFailureReason = `${"adapter" | "codex" | "runner" | "paperclip"}-${string}` | `cause-${NativeProbeCause}` | "http-client-error" | "http-server-error" | "unlisted";
+function nativeProbeCodeReason(code: typeof NATIVE_PROBE_CHECK_CODES[number]) { return code.replaceAll("_", "-") as NativeProbeFailureReason; }
+export const NATIVE_PROBE_FAILURE_REASONS: readonly NativeProbeFailureReason[] = [
+  ...NATIVE_PROBE_CHECK_CODES.map(nativeProbeCodeReason),
+  ...NATIVE_PROBE_CAUSES.map(([cause]) => `cause-${cause}` as const), "http-client-error", "http-server-error", "unlisted"];
+export function nativeProbeCause(checks: unknown): NativeProbeCause | undefined {
+  if (!Array.isArray(checks)) return undefined;
+  const text = checks.filter(row => row?.level !== "info").map(row => `${String(row?.message ?? "")} ${String(row?.detail ?? "")}`).join(" ");
+  return NATIVE_PROBE_CAUSES.find(([, pattern]) => pattern.test(text))?.[0];
+}
+export function nativeProbeFailureReason(probe: Pick<NativeSetupProbe, "httpStatus" | "status" | "checks" | "cause">): NativeProbeFailureReason | undefined {
+  if (probe.httpStatus >= 500) return "http-server-error";
+  if (probe.httpStatus !== 200) return "http-client-error";
+  if (probe.status === "pass") return undefined;
+  if (probe.cause) return `cause-${probe.cause}`;
+  const failing = [...probe.checks.filter(row => row.level === "error"), ...probe.checks.filter(row => row.level === "warn")];
+  const code = failing.map(row => NATIVE_PROBE_CHECK_CODES.find(known => known === row.code)).find(known => known !== undefined);
+  return code ? nativeProbeCodeReason(code) : "unlisted";
+}
 export interface NativeSetupProbe extends NativeSetupRequest {
-  httpStatus: number; resultAdapterType: string; status: string; checks: Array<{ code: string; level: string }>;
+  httpStatus: number; resultAdapterType: string; status: string; checks: Array<{ code: string; level: string }>; cause?: NativeProbeCause;
 }
 export interface NewCompanyNativeReceipt {
   companyId: string; companyPrefix: string; firstAgentId: string; companyName: string; agentName: string;

@@ -509,9 +509,13 @@ export const personalSecretExternalCases = [
         if (!o || !gradePersonalSecret(value).passed) return;
         if (o.state.initialConfirmationId) return { interactionId: String(o.state.initialConfirmationId), sourceRunId: String(o.state.initialRunId), userId: String(o.state.currentPersonId), personalSecretConfirmation: { definitionId: String(o.state.definitionId), secretId: String(o.state.secretId), payloadHash: String(o.state.initialConfirmationPayloadHash), continuationPolicy: o.state.initialConfirmationContinuationPolicy as "wake_assignee" | "wake_assignee_on_accept" } };
         if (!o.state.initialQuestionId) return;
-        return { interactionId: String(o.state.initialQuestionId), sourceRunId: String(o.state.initialRunId), userId: String(o.state.currentPersonId) };
+        const answered = personalSecretQuestionHandoff(o.interactions.find(row => row.id === o.state.initialQuestionId), { companyId: o.companyId, issueId: String(o.state.sourceIssueId),
+          agentId: o.leadId, userId: String(o.state.currentPersonId), runId: String(o.state.initialRunId), definitionId: String(o.state.definitionId),
+          linkReachedOwnValueEntry: !!o.state.questionLinkProof }, "answered");
+        return { interactionId: String(o.state.initialQuestionId), sourceRunId: String(o.state.initialRunId), userId: String(o.state.currentPersonId),
+          ...(answered?.typedAnswer ? { personalSecretTypedAnswer: { questionId: answered.questionId, payloadHash: answered.payloadHash, value: answered.typedAnswer.text } } : {}) };
       },
-      oracleVersion: "paperclip.chat-catalog.personal-secret.v24",
+      oracleVersion: "paperclip.chat-catalog.personal-secret.v25",
       setupPolicy: { readiness: "preserve-scenario", invariantCheckIds: ["current-owner-missing-required-personal-value"] },
       expectedRunCount: 3,
       minimumRunCount: 3,
