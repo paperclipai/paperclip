@@ -486,4 +486,286 @@ describe("project issues SQL query plans and active archives", () => {
     expect(seedRawSection).not.toMatch(/LIMIT\s+\$\d+/i);
     expect(seedRawSection).toMatch(/LIMIT\s+50\b/i);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("caps overlapped DB statements at 3 concurrent queries even on >500-issue chunked pages", async () => {
+    const svc = issueService(db);
+    const client = db.$client as unknown as {
+      unsafe: (...args: unknown[]) => Promise<unknown>;
+    };
+    const origUnsafe = client.unsafe.bind(client);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let statementCount = 0;
+    client.unsafe = (...args: unknown[]) => {
+      inFlight++;
+      statementCount++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      const p = origUnsafe(...args);
+      const trackDone = () => {
+        inFlight--;
+      };
+      if (p && typeof (p as Promise<unknown>).finally === "function") {
+        (p as Promise<unknown>).then(trackDone, trackDone);
+      } else {
+        inFlight--;
+      }
+      return p;
+    };
+
+    try {
+      const rows = await svc.list(companyId, {
+        listProjection: "index",
+        projectId: largeProjectId,
+        readStateForUserId: userId,
+        inboxArchive: { mode: "include", userId },
+        includeBlockedBy: true,
+        includeLiveDescendantSummary: true,
+        includeAgentCreatedTasks: true,
+        includeRoutineExecutions: true,
+        limit: 600,
+        offset: 0,
+        sortField: "updated",
+        sortDir: "desc",
+      });
+      expect(rows).toHaveLength(600);
+      // Chunked >500-issue page issues multiple side queries, yet max concurrent
+      // statements across pageQuery + labels + Wave 3 must never exceed 3.
+      expect(statementCount).toBeGreaterThan(6);
+      expect(maxInFlight).toBeLessThanOrEqual(3);
+    } finally {
+      client.unsafe = origUnsafe;
+    }
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("exercises partial-watermark overflow (>10,000 recent comments/logs) with exact ranking parity", async () => {
+    const svc = issueService(db);
+    const aboveWatermarkId = randomUUID();
+    const equalWatermarkId = randomUUID();
+    const belowWatermarkId = randomUUID();
+    const oldUpdatedAt = new Date(Date.now() - 95 * 24 * 60 * 60 * 1000);
+
+    await db.insert(issues).values([
+      {
+        id: aboveWatermarkId,
+        companyId,
+        projectId: largeProjectId,
+        title: "Old Issue Above Partial Watermark",
+        status: "done",
+        assigneeAgentId: agentId,
+        createdAt: oldUpdatedAt,
+        updatedAt: oldUpdatedAt,
+      },
+      {
+        id: equalWatermarkId,
+        companyId,
+        projectId: largeProjectId,
+        title: "Old Issue Equal To Partial Watermark",
+        status: "done",
+        assigneeAgentId: agentId,
+        createdAt: oldUpdatedAt,
+        updatedAt: oldUpdatedAt,
+      },
+      {
+        id: belowWatermarkId,
+        companyId,
+        projectId: largeProjectId,
+        title: "Old Issue Below Partial Watermark",
+        status: "done",
+        assigneeAgentId: agentId,
+        createdAt: oldUpdatedAt,
+        updatedAt: oldUpdatedAt,
+      },
+    ]);
+
+    // Insert 10,200 recent comments and 10,200 recent activity logs on otherProjectId
+    // spaced 1 second apart starting from now() - 10 minutes, overflowing the 10,000-row
+    // scanCap so use_partial_comments and use_partial_logs both activate.
+    const anchorMs = Date.now() - 10 * 60_000;
+    const anchorIso = new Date(anchorMs).toISOString();
+    await db.$client.unsafe(`
+      WITH other_issues AS (
+        SELECT id, row_number() OVER (ORDER BY id) AS rn
+        FROM issues
+        WHERE company_id = '${companyId}'::uuid AND project_id = '${otherProjectId}'::uuid
+      )
+      INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, body, created_at, updated_at)
+      SELECT
+        gen_random_uuid(),
+        '${companyId}'::uuid,
+        oi.id,
+        '${agentId}'::uuid,
+        'Overflow comment ' || g::text,
+        '${anchorIso}'::timestamptz - (g || ' seconds')::interval,
+        '${anchorIso}'::timestamptz - (g || ' seconds')::interval
+      FROM generate_series(1, 10200) AS g
+      JOIN other_issues oi ON oi.rn = ((g - 1) % 2000) + 1
+    `);
+    await db.$client.unsafe(`
+      WITH other_issues AS (
+        SELECT id, row_number() OVER (ORDER BY id) AS rn
+        FROM issues
+        WHERE company_id = '${companyId}'::uuid AND project_id = '${otherProjectId}'::uuid
+      )
+      INSERT INTO activity_log (id, company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
+      SELECT
+        gen_random_uuid(),
+        '${companyId}'::uuid,
+        'agent',
+        '${agentId}',
+        'issue.updated',
+        'issue',
+        oi.id::text,
+        '{"status":"done"}'::jsonb,
+        '${anchorIso}'::timestamptz - (g || ' seconds')::interval
+      FROM generate_series(1, 10200) AS g
+      JOIN other_issues oi ON oi.rn = ((g - 1) % 2000) + 1
+    `);
+
+    // Determine exact 10,001st comment and log timestamps (the partial scan watermarks).
+    const [commentWmRow] = await db.$client.unsafe(`
+      SELECT MIN(created_at) AS wm FROM (
+        SELECT created_at FROM issue_comments
+        WHERE company_id = '${companyId}'::uuid
+        ORDER BY created_at DESC
+        LIMIT 10001
+      ) s
+    `);
+    const [logWmRow] = await db.$client.unsafe(`
+      SELECT MIN(created_at) AS wm FROM (
+        SELECT created_at FROM activity_log
+        WHERE company_id = '${companyId}'::uuid
+          AND entity_type = 'issue'
+          AND action NOT IN ('issue.read_marked', 'issue.read_unmarked', 'issue.inbox_archived', 'issue.inbox_unarchived')
+        ORDER BY created_at DESC
+        LIMIT 10001
+      ) s
+    `);
+    const commentWm = new Date(commentWmRow!.wm as string | Date);
+    const logWm = new Date(logWmRow!.wm as string | Date);
+
+    // Place activity strictly above, equal to, and strictly below the watermarks
+    // (all strictly newer than the 200th issue's t_cutoff ~100h ago).
+    const aboveCommentAt = new Date(commentWm.getTime() + 60_000);
+    const equalCommentAt = new Date(commentWm.getTime());
+    const belowCommentAt = new Date(commentWm.getTime() - 120_000);
+    const belowLogAt = new Date(logWm.getTime() - 60_000);
+
+    await db.insert(issueComments).values([
+      {
+        id: randomUUID(),
+        companyId,
+        issueId: aboveWatermarkId,
+        authorAgentId: agentId,
+        body: "Above watermark comment",
+        createdAt: aboveCommentAt,
+        updatedAt: aboveCommentAt,
+      },
+      {
+        id: randomUUID(),
+        companyId,
+        issueId: equalWatermarkId,
+        authorAgentId: agentId,
+        body: "Equal watermark comment",
+        createdAt: equalCommentAt,
+        updatedAt: equalCommentAt,
+      },
+      {
+        id: randomUUID(),
+        companyId,
+        issueId: belowWatermarkId,
+        authorAgentId: agentId,
+        body: "Below watermark comment",
+        createdAt: belowCommentAt,
+        updatedAt: belowCommentAt,
+      },
+    ]);
+    await db.insert(activityLog).values({
+      id: randomUUID(),
+      companyId,
+      actorType: "agent",
+      actorId: agentId,
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: belowWatermarkId,
+      details: { status: "done" },
+      createdAt: belowLogAt,
+    });
+
+    await db.$client.unsafe(`ANALYZE issue_comments; ANALYZE activity_log;`);
+
+    const { result: paged, queries } = await captureClientQueries(db, () =>
+      svc.list(companyId, {
+        listProjection: "index",
+        projectId: largeProjectId,
+        inboxArchive: { mode: "include", userId },
+        includeAgentCreatedTasks: true,
+        includeRoutineExecutions: true,
+        limit: 200,
+        offset: 0,
+        sortField: "updated",
+        sortDir: "desc",
+      }),
+    );
+
+    const candidatesQuery = queries.find((q) => q.query.includes("narrow_limited"));
+    expect(candidatesQuery).toBeDefined();
+
+    // Confirm both bounded scans actually overflowed the 10,000-row scanCap (10,001 rows)
+    // and activated the partial-watermark flags (`use_partial_comments`, `use_partial_logs`).
+    const plan = await explainGenericPlanTree(db, candidatesQuery!);
+    const allNodes = flattenRawPlan(plan);
+    const commentScanCte = allNodes.find(
+      (n) => n["Subplan Name"] === "CTE recent_company_comments_scan",
+    );
+    const logScanCte = allNodes.find(
+      (n) => n["Subplan Name"] === "CTE recent_company_logs_scan",
+    );
+    expect(Number(commentScanCte?.["Actual Rows"] ?? 0)).toBe(10001);
+    expect(Number(logScanCte?.["Actual Rows"] ?? 0)).toBe(10001);
+
+    // Execute the exact CTE prefix through `recent_cutoff_flags` to verify the
+    // partial-watermark boolean flags are true (and full-scan flags are false).
+    const flagsPrefixEnd = candidatesQuery!.query.indexOf("inline_probed AS (");
+    expect(flagsPrefixEnd).toBeGreaterThan(0);
+    const flagsQuery = `${candidatesQuery!.query.slice(0, flagsPrefixEnd).replace(/,\s*$/, "")}
+      SELECT use_recent_comments, use_partial_comments, use_recent_logs, use_partial_logs
+      FROM recent_cutoff_flags`;
+    const maxParamIndex = Math.max(
+      0,
+      ...[...flagsQuery.matchAll(/\$(\d+)/g)].map((m) => Number(m[1])),
+    );
+    const [flagsRow] = (await db.$client.unsafe(
+      flagsQuery,
+      candidatesQuery!.params.slice(0, maxParamIndex) as never,
+    )) as Array<{
+      use_recent_comments: boolean;
+      use_partial_comments: boolean;
+      use_recent_logs: boolean;
+      use_partial_logs: boolean;
+    }>;
+    expect(flagsRow).toEqual({
+      use_recent_comments: false,
+      use_partial_comments: true,
+      use_recent_logs: false,
+      use_partial_logs: true,
+    });
+
+    // All three watermark-relative old issues must appear in the top 200 and match
+    // the full-scan oracle's exact ordering.
+    const pagedIds = paged.map((r) => r.id);
+    expect(pagedIds).toContain(aboveWatermarkId);
+    expect(pagedIds).toContain(equalWatermarkId);
+    expect(pagedIds).toContain(belowWatermarkId);
+
+    const oracle = await svc.list(companyId, {
+      listProjection: "index",
+      projectId: largeProjectId,
+      inboxArchive: { mode: "include", userId },
+      includeAgentCreatedTasks: true,
+      includeRoutineExecutions: true,
+      sortField: "updated",
+      sortDir: "desc",
+    });
+    expect(pagedIds).toEqual(oracle.slice(0, 200).map((r) => r.id));
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 });
