@@ -27,9 +27,12 @@ export const RUNNER_REVISION_WAIT_RETRY_REASON = "runner_revision_wait";
 export const STORAGE_UNAVAILABLE_WAIT_RETRY_REASON = "storage_unavailable_wait";
 /** Waits for an agent computer that refused new workspaces while it updates. */
 export const RUNTIME_UPDATE_WAIT_RETRY_REASON = "runtime_update_wait";
+/** Waits for a runtime provider that had no free capacity for the run. */
+export const RUNTIME_CAPACITY_WAIT_RETRY_REASON = "runtime_capacity_wait";
 export const AGENT_DIRECTORY_BUSY_RETRY_REASON = "agent_directory_busy";
 export const PREPARATION_WAIT_RETRY_REASONS: ReadonlySet<string> = new Set([
   RUNNER_REVISION_WAIT_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON,
+  RUNTIME_CAPACITY_WAIT_RETRY_REASON,
 ]);
 export function isPreparationWaitRetryReason(reason: string | null | undefined): boolean {
   return typeof reason === "string" && PREPARATION_WAIT_RETRY_REASONS.has(reason);
@@ -119,8 +122,22 @@ export function isNonAssigneeWorkspaceBusyRetry(
       contextSnapshot.workspaceBusyDeferredWhileAssignee === false) ||
     ((retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON || retryReason === PROVIDER_LIMIT_WAIT_RETRY_REASON) &&
       contextSnapshot.aiConnectionBusyDeferredWhileAssignee === false) ||
-    (retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON && contextSnapshot.preparationWaitDeferredWhileAssignee === false)
+    ((retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON || isPreparationWaitRetryReason(retryReason)) &&
+      contextSnapshot.preparationWaitDeferredWhileAssignee === false)
   );
+}
+
+/**
+ * True when a run was admitted for an agent that does not own the task: from
+ * the marker that dispatch saved for a mention, or through an earlier wait.
+ */
+export function wasAdmittedAsNonAssignee(run: {
+  runnerProfileJson?: unknown;
+  scheduledRetryReason?: string | null;
+  contextSnapshot?: unknown;
+}): boolean {
+  return parseObject(run.runnerProfileJson).aiConnectionNonAssigneeCommentWake === true
+    || isNonAssigneeWorkspaceBusyRetry(run.scheduledRetryReason, parseObject(run.contextSnapshot));
 }
 
 export function extractWakeCommentIds(

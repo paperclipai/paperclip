@@ -405,6 +405,7 @@ describe("durable task Retry admission", () => {
     { errorCode: "workspace_storage_incomplete", selectedAt: "preparation" as const, retryReason: "transient_failure" },
     { errorCode: "workspace_storage_pending", selectedAt: "admission" as const, retryReason: "transient_failure" },
     { errorCode: "workspace_runtime_updating", selectedAt: "preparation" as const, retryReason: "runtime_update_wait" },
+    { errorCode: "workspace_runtime_capacity_unavailable", selectedAt: "preparation" as const, retryReason: "runtime_capacity_wait" },
   ])("revalidates automatic retry when a fresh-workspace Retry fails before provider work with $errorCode ($selectedAt)", async ({ errorCode, selectedAt, retryReason }) => {
     const f = await seedFreshAttemptStoppedByShutdown(selectedAt);
     await db.update(heartbeatRuns).set({
@@ -415,7 +416,8 @@ describe("durable task Retry admission", () => {
         workspaceProviderFailure: {
           kind: "provider",
           reason: errorCode === "workspace_storage_pending" ? "storage_pending"
-            : errorCode === "workspace_runtime_updating" ? "runtime_updating" : "remote_incomplete",
+            : errorCode === "workspace_runtime_updating" ? "runtime_updating"
+            : errorCode === "workspace_runtime_capacity_unavailable" ? "capacity_unavailable" : "remote_incomplete",
           retryable: true,
         },
       },

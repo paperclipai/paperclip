@@ -63,6 +63,21 @@ describe("personal send shortcut", () => {
     expect(toggle().getAttribute("aria-checked")).toBe("true");
   });
 
+  it.each([
+    ["MacIntel", "Use ⌘+Return to send", "Return", "Enter"],
+    ["Win32", "Use Ctrl+Enter to send", "Enter", "Return"],
+  ])("uses one name for the key on %s", async (platform, title, label, other) => {
+    const spy = vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    try {
+      await render(<ComposerSubmitSetting />);
+      expect(container.textContent).toContain(title);
+      expect(container.textContent).toContain(`${label} adds a new line`);
+      expect(container.textContent).not.toContain(other);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   function type(textarea: HTMLTextAreaElement, value: string) {
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, value);

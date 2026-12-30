@@ -12,10 +12,10 @@ function renderHelp(platform: string, coordinatorDecisions = true) {
   host.innerHTML = renderToStaticMarkup(
     <KeyboardShortcutsCheatsheetContent coordinatorDecisions={coordinatorDecisions} />,
   );
-  return { text: host.textContent, footer: host.querySelector("p")?.textContent };
+  return { text: host.textContent, keys: [...host.querySelectorAll("kbd")].map((key) => key.textContent), footer: host.querySelector("p")?.textContent };
 }
 
-describe("KeyboardShortcutsCheatsheet sidebar number shortcut", () => {
+describe("KeyboardShortcutsCheatsheet", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
@@ -41,5 +41,16 @@ describe("KeyboardShortcutsCheatsheet sidebar number shortcut", () => {
     const { text, footer } = renderHelp(platform, coordinatorDecisions);
     expect(text).not.toContain(SHORTCUT_LABEL);
     expect(footer).toMatch(/disabled in text fields$/);
+  });
+
+  it.each([
+    ["Return", "Enter", "MacIntel"],
+    ["Enter", "Return", "Win32"],
+  ])("names the key %s, never %s, on %s", (label, other, platform) => {
+    for (const coordinatorDecisions of [true, false]) {
+      const { keys } = renderHelp(platform, coordinatorDecisions);
+      expect(keys).toContain(label);
+      expect(keys).not.toContain(other);
+    }
   });
 });

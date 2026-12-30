@@ -24,6 +24,13 @@ export const WORKSPACE_OPERATION_FAILURE_REASONS = [
    * than a transient failure.
    */
   "runtime_updating",
+  /**
+   * The provider has no free capacity for a new runtime or cannot start the
+   * saved one for that reason. No work started. Core holds the run and retries
+   * until capacity is free. A provider may also report this reason from
+   * `onEnvironmentAcquireLease`.
+   */
+  "capacity_unavailable",
   /** The selected runtime's saved connection is invalid. */
   "runtime_connection_invalid",
   /** A remote storage or runtime request failed or returned an unusable result. */
@@ -49,7 +56,7 @@ function validateReason(value: unknown): PluginWorkspaceOperationFailureReason |
 }
 
 /**
- * Throw from `onWorkspaceOperation` to tell Core why the operation failed. Any
+ * Throw from `onWorkspaceOperation` or `onEnvironmentAcquireLease` to tell Core why the operation failed. Any
  * error with an own `workspaceFailureReason` from the closed set is forwarded the
  * same way; the message stays local to the worker's RPC error text.
  */

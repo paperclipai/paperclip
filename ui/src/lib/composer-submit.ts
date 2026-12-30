@@ -1,3 +1,4 @@
+import { commandKeyLabel, enterKeyLabel } from "./keyboardShortcuts";
 import type { ComposerSubmitKey } from "./list-selection";
 
 export type { ComposerSubmitKey };
@@ -27,5 +28,5 @@ export function isComposerSubmitEvent(event: SubmitKeyEvent, submitKey: Composer
 }
 
 export function composerSubmitKeyLabel(submitKey: ComposerSubmitKey): string {
-  return submitKey === "mod-enter" ? "⌘/Ctrl+Enter" : "Enter";
+  return submitKey === "mod-enter" ? `${commandKeyLabel()}+${enterKeyLabel()}` : enterKeyLabel();
 }

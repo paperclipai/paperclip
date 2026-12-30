@@ -344,6 +344,18 @@ describeEmbeddedPostgres("issue-agent-participation-candidates perf & parity", (
       expect(usedIndexes).toContain("issues_company_agent_creator_idx");
       expect(usedIndexes).toContain("issue_comments_company_agent_author_idx");
       expect(usedIndexes).toContain("activity_log_company_agent_issue_idx");
+      const recursiveUnions = overviewPlanNodes.filter(
+        (node) => node["Node Type"] === "Recursive Union",
+      );
+      const recursiveUnionIndexNames = new Set(
+        recursiveUnions.flatMap((ru) =>
+          collectPlanNodes(ru)
+            .map((node) => (typeof node["Index Name"] === "string" ? node["Index Name"] : null))
+            .filter(Boolean),
+        ),
+      );
+      expect(recursiveUnionIndexNames).toContain("issue_comments_company_agent_author_idx");
+      expect(recursiveUnionIndexNames).toContain("activity_log_company_agent_issue_idx");
 
       const updatedAsc = await svc.list(companyId, {
         ...baseFilters,
@@ -815,9 +827,141 @@ describeEmbeddedPostgres("issue-agent-participation-candidates perf & parity", (
       );
       expect(candidateQuery).toBeDefined();
       expect(candidateQuery!.query).not.toMatch(/LIMIT\s+\$\d+/i);
+      // Mid-volume (remaining_cnt 301..3000) must resolve in a single candidate
+      // query even when company-wide recent logs exceed the 10k scan cap,
+      // without deferring to multi-round-trip adaptive slices or re-running
+      // agent_participant_ids.
+      expect(
+        queries.filter((q) => q.query.includes("recent_comment_scan AS MATERIALIZED")),
+      ).toHaveLength(0);
+      expect(
+        queries.filter((q) => q.query.includes("agent_participant_ids AS MATERIALIZED")),
+      ).toHaveLength(1);
       const planNodes = collectPlanNodes(await explainGenericPlanTree(planDb, candidateQuery!));
       expect(sumLoopsForIndex(planNodes, "issue_comments_company_issue_created_at_idx")).toBeLessThanOrEqual(15);
       expect(sumLoopsForIndex(planNodes, "activity_log_company_entity_created_idx")).toBeLessThanOrEqual(15);
+
+      // Also verify limit=200 (the Tasks list page size) resolves in a single
+      // candidate query with exact parity under company-wide log overflow.
+      const { result: top200, queries: top200Queries } = await captureClientQueries(planDb, () =>
+        svc.list(companyId, {
+          ...baseFilters,
+          limit: 200,
+          offset: 0,
+        }),
+      );
+      expect(JSON.parse(JSON.stringify(top200))).toEqual(
+        JSON.parse(JSON.stringify(expected.slice(0, 200))),
+      );
+      expect(
+        top200Queries.filter((q) => q.query.includes("recent_comment_scan AS MATERIALIZED")),
+      ).toHaveLength(0);
+      expect(
+        top200Queries.filter((q) => q.query.includes("agent_participant_ids AS MATERIALIZED")),
+      ).toHaveLength(1);
+    } finally {
+      await planDb.$client.end();
+    }
+  });
+
+  it("keeps latest-row lateral probes for small remaining sets (<=300) when a participating issue has heavy duplicate activity", async () => {
+    const companyId = randomUUID();
+    const userId = `small-busy-user-${randomUUID()}`;
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "Small Busy History Co",
+      issuePrefix: `SB${companyId.slice(0, 5).toUpperCase()}`,
+    });
+    const [targetAgent, otherAgent] = await ctx.db
+      .insert(agents)
+      .values([
+        { companyId, name: "Small Set Agent", adapterType: "process", status: "active" },
+        { companyId, name: "Busy Peer Actor", adapterType: "process", status: "active" },
+      ])
+      .returning();
+
+    await ctx.db.$client.unsafe(
+      `insert into issues(id, company_id, title, status, priority, assignee_agent_id, created_by_agent_id, created_at, updated_at)
+       select gen_random_uuid(), $1::uuid, 'Small ' || n, 'done', 'medium', $2::uuid, $3::uuid,
+              '2026-01-01T00:00:00Z'::timestamptz + n * interval '1 second',
+              '2026-01-01T00:00:00Z'::timestamptz + n * interval '1 second'
+       from generate_series(1, 40) n`,
+      [companyId, targetAgent!.id, otherAgent!.id],
+    );
+
+    const [busyRemainingIssue] = await ctx.db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Old participating issue with thousands of recent logs",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: targetAgent!.id,
+        createdByAgentId: otherAgent!.id,
+        createdAt: new Date("2025-10-01T00:00:00Z"),
+        updatedAt: new Date("2025-10-01T00:00:00Z"),
+      })
+      .returning();
+
+    await ctx.db.$client.unsafe(
+      `insert into activity_log(company_id, entity_type, entity_id, actor_type, actor_id, agent_id, action, details, created_at)
+       select $1::uuid, 'issue', $2::text, 'agent', $3::text, $3::uuid, 'issue.updated', '{}'::jsonb,
+              '2026-06-01T00:00:00Z'::timestamptz + n * interval '1 second'
+       from generate_series(1, 2500) n`,
+      [companyId, busyRemainingIssue!.id, otherAgent!.id],
+    );
+    await ctx.db.$client.unsafe("VACUUM ANALYZE issues, issue_comments, activity_log");
+
+    const planDb = createDb(ctx.connectionString, { maxConnections: 1 });
+    try {
+      const svc = issueService(planDb);
+      const readCondition = await issueReadSqlCondition(planDb, {
+        type: "board",
+        source: "session",
+        userId,
+        authorizingUserId: userId,
+      } as never);
+      const baseFilters: IssueFilters = {
+        readCondition,
+        participantAgentId: targetAgent!.id,
+        listProjection: "index",
+        includeRoutineExecutions: true,
+        includeAgentCreatedTasks: true,
+        sortField: "updated",
+        sortDir: "desc",
+      };
+
+      const expected = await svc.list(companyId, {
+        ...baseFilters,
+        participantAgentId: undefined,
+        limit: undefined,
+        offset: 0,
+      });
+      expect(expected[0]!.id).toBe(busyRemainingIssue!.id);
+
+      const { result: top5, queries } = await captureClientQueries(planDb, () =>
+        svc.list(companyId, {
+          ...baseFilters,
+          limit: 5,
+          offset: 0,
+        }),
+      );
+      expect(JSON.parse(JSON.stringify(top5))).toEqual(
+        JSON.parse(JSON.stringify(expected.slice(0, 5))),
+      );
+
+      const candidateQuery = queries.find((q) =>
+        q.query.includes("agent_participant_ids AS MATERIALIZED"),
+      );
+      expect(candidateQuery).toBeDefined();
+      const planNodes = collectPlanNodes(await explainGenericPlanTree(planDb, candidateQuery!));
+      // For <=300 remaining issues, the latest-row LATERAL LIMIT 1 path must
+      // stop after reading 1 log row for busyRemainingIssue instead of scanning
+      // all 2,500 duplicate rows in remaining_logs_agg.
+      const totalLogRowsRead = planNodes
+        .filter((node) => node["Index Name"] === "activity_log_company_entity_created_idx")
+        .reduce((sum, node) => sum + Number(node["Actual Rows"] ?? 0) * Number(node["Actual Loops"] ?? 0), 0);
+      expect(totalLogRowsRead).toBeLessThan(100);
     } finally {
       await planDb.$client.end();
     }

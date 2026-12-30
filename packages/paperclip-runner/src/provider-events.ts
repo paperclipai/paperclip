@@ -2240,7 +2240,7 @@ export function canonicalProviderEventsFromAcpxRuntimeEvent(
     const output =
       typeof event.rawOutput === "string"
         ? event.rawOutput
-        : event.rawOutput === undefined
+        : event.rawOutput == null
           ? ""
           : JSON.stringify(event.rawOutput);
     const detail = boundedToolDetail(event.paperclipToolDetail) ?? {};

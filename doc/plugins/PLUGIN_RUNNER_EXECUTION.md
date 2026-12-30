@@ -390,13 +390,20 @@ property. The reason must come from `WORKSPACE_OPERATION_FAILURE_REASONS`:
 | Reason | Retrying the same workspace can help |
 | --- | --- |
 | `unsupported_operation`, `configuration_unavailable`, `credential_unavailable`, `storage_grant_unavailable`, `binding_mismatch`, `runtime_connection_invalid` | No |
-| `storage_pending`, `runtime_unavailable`, `remote_incomplete`, `context_changed`, `deadline_exceeded` | Yes |
+| `storage_pending`, `runtime_unavailable`, `runtime_updating`, `capacity_unavailable`, `remote_incomplete`, `context_changed`, `deadline_exceeded` | Yes |
 
 ```ts
 import { PluginWorkspaceOperationError } from "@paperclipai/plugin-sdk";
 
 throw new PluginWorkspaceOperationError("storage_grant_unavailable", "Project mount grants unavailable");
 ```
+
+`capacity_unavailable` means that the provider has no free capacity to create or
+start the runtime. `onEnvironmentAcquireLease` and
+`onEnvironmentStartInteractiveSetup` forward the same reason. Core does not count
+it as a failed attempt: the run waits as a scheduled retry
+(`runtime_capacity_wait`) and tries again every two minutes, for about four
+hours. Report it only when no work started and no allocation remains to clean up.
 
 The SDK sends only the reason. Core never reads the provider's message, so a
 message cannot reach the run, the API, or Core logs. The run keeps its

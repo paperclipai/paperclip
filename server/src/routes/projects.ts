@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import multer from "multer";
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { inUuidArray } from "../database-id-filter.js";
 import { activityLog } from "@paperclipai/db";
 import type { StorageService } from "../storage/types.js";
@@ -75,6 +75,7 @@ import { issueReadSqlCondition, projectReadSqlCondition } from "../services/auth
 import { loadTaskGroups } from "../services/task-groups.js";
 import { getConversationByAgentRefWithReadState, withConversationReadState } from "../services/agent-chat-read-state.js";
 import { issueService } from "../services/issues.js";
+import { taskAsksPersonCondition } from "../services/task-groups.js";
 import { listProjectChatLinkedTaskIds, listProjectChatTimeline, postProjectChatMessage, type ProjectChatCursor } from "../services/project-chat.js";
 import { trackProjectCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
@@ -111,6 +112,7 @@ import { getTelemetryClient } from "../telemetry.js";
 import { appendWithCap } from "../adapters/utils.js";
 import { secretService } from "../services/secrets.js";
 
+const ASKING_TASKS_LIMIT = 500;
 const WORKSPACE_CONTROL_OUTPUT_MAX_CHARS = 256 * 1024;
 const SHARED_WORKSPACE_STOP_AND_RESTART_ACTIONS = new Set(["stop", "restart"]);
 
@@ -871,7 +873,7 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     const searchCondition = trimmedSearch
       ? sql`(${issues.title} ILIKE ${`%${escapedSearch}%`} ESCAPE '\\' OR coalesce(${issues.identifier}, '') ILIKE ${`%${escapedSearch}%`} ESCAPE '\\')`
       : undefined;
-    const rows = await db
+    const readRows = (condition: SQL | undefined, count: number) => db
       .select({
         issueId: issues.id,
         identifier: issues.identifier,
@@ -895,14 +897,21 @@ export function projectRoutes(db: Db, storage?: StorageService) {
         isNull(issues.hiddenAt),
         readable,
         searchCondition,
-        cursor
-          ? sql`(${issues.updatedAt}, ${issues.id}) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)`
-          : undefined,
+        condition,
       ))
       .orderBy(desc(issues.updatedAt), desc(issues.id))
-      .limit(limit + 1);
+      .limit(count);
+    const rows = await readRows(cursor
+      ? sql`(${issues.updatedAt}, ${issues.id}) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)`
+      : undefined, limit + 1);
     const page = rows.slice(0, limit);
     const last = page.at(-1);
+    // A task that waits for an answer is on the first page, however long ago it last changed.
+    if (!cursor && rows.length > limit) {
+      const listed = new Set(page.map((row) => row.issueId));
+      const asking = await readRows(taskAsksPersonCondition(project.companyId, req.actor.userId), ASKING_TASKS_LIMIT);
+      page.push(...asking.filter((row) => !listed.has(row.issueId)));
+    }
     const taskIds = page.map((row) => row.issueId);
     const groups = await loadTaskGroups(db, {
       companyId: project.companyId,

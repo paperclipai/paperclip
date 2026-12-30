@@ -73,6 +73,8 @@ import {
   environmentRunOrchestrator,
   EnvironmentRunError,
 } from "../services/environment-run-orchestrator.ts";
+import { EnvironmentProviderUnavailableError } from "../services/environment-provider-unavailable-error.js";
+import { MANAGED_ENVIRONMENT_ARCHIVE_TOKEN_METADATA_KEY } from "../services/managed-environment-archive.js";
 import { REMOTE_RUNNER_RECONNECT_GRACE_MS } from "../services/native-runtime/native-runner-recovery-contract.js";
 import type { Environment, EnvironmentLease, ExecutionWorkspace } from "@paperclipai/shared";
 import type { RealizedExecutionWorkspace } from "../services/workspace-runtime.ts";
@@ -824,6 +826,51 @@ describe("environmentRunOrchestrator — realizeForRun", () => {
   });
 });
 
+
+describe("archived environment resolution", () => {
+  const acquireInput = {
+    companyId: "company-1", selectedEnvironmentId: "env-1", localEnvironmentId: "local", adapterType: "paperclip_runner",
+    issueId: "task-1", heartbeatRunId: "run-1", agentId: "agent-1", persistedExecutionWorkspace: null, executionWorkspaceSettings: null,
+  };
+  const archivedSandbox = (metadata: Record<string, unknown> | null): Environment => ({
+    ...makeEnvironment("sandbox"), name: "Paperclip Sandbox (Legacy)", status: "archived",
+    config: { provider: "daytona" }, metadata,
+  });
+
+  beforeEach(() => vi.clearAllMocks());
+
+  it("retries a managed sandbox that Paperclip archived while its provider was unavailable", async () => {
+    mockGetEnvironment.mockResolvedValue(archivedSandbox({
+      managedByPaperclip: true, managedSandboxProvider: "daytona", [MANAGED_ENVIRONMENT_ARCHIVE_TOKEN_METADATA_KEY]: randomUUID(),
+    }));
+    const runtime = makeMockRuntime();
+    const failure = await environmentRunOrchestrator({} as never, { environmentRuntime: runtime })
+      .acquireForRun(acquireInput).catch((err: unknown) => err);
+    expect(failure).toBeInstanceOf(EnvironmentProviderUnavailableError);
+    expect(failure).toMatchObject({
+      code: "environment_provider_unavailable",
+      environmentId: "env-1",
+      environmentName: "Paperclip Sandbox (Legacy)",
+      providerFailure: { provider: "sandbox", phase: "startup", retryability: "transient" },
+    });
+    expect((failure as EnvironmentProviderUnavailableError).cause).toMatchObject({ code: "environment_inactive" });
+    expect(runtime.acquireRunLease).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["an operator-archived managed sandbox", { managedByPaperclip: true, managedSandboxProvider: "daytona" }],
+    ["an archived user sandbox", null],
+    ["a user sandbox carrying a stray archive marker", { [MANAGED_ENVIRONMENT_ARCHIVE_TOKEN_METADATA_KEY]: randomUUID() }],
+  ])("keeps %s a permanent environment_inactive failure", async (_label, metadata) => {
+    mockGetEnvironment.mockResolvedValue(archivedSandbox(metadata));
+    const runtime = makeMockRuntime();
+    const failure = await environmentRunOrchestrator({} as never, { environmentRuntime: runtime })
+      .acquireForRun(acquireInput).catch((err: unknown) => err);
+    expect(failure).toBeInstanceOf(EnvironmentRunError);
+    expect(failure).toMatchObject({ code: "environment_inactive" });
+    expect(runtime.acquireRunLease).not.toHaveBeenCalled();
+  });
+});
 
 describe("native runner lifecycle changes before lease acquisition", () => {
   it.each([undefined, "account:generation"])("uses a warm plugin lease only with a managed credential identity: %s", async managedAiCredentialIdentity => {

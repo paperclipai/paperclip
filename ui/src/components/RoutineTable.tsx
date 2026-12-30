@@ -57,7 +57,7 @@ export function RoutineTable({
                 {routineColumns.find((column) => column.id === id)!.label}
               </span>
             ))}
-            <span role="columnheader" className="text-right">Actions</span>
+            <span role="columnheader" className="sticky right-0 z-10 -mr-3 bg-background pr-3 pl-2 text-right">Actions</span>
           </div>
         </div>
         {grouped ? children : <div role="rowgroup">{children}</div>}
@@ -93,17 +93,13 @@ export function RoutineTableGroup({
         <div role="cell">
           <IssueGroupHeader
             label={label}
+            labelClassName="text-base"
             collapsible
             collapsed={!open}
             onToggle={() => onOpenChange(!open)}
             // Stays in view while the table scrolls sideways.
             className="sticky left-0 mt-4 w-fit max-w-xs gap-2 pl-3 sm:max-w-xl"
-            trailing={
-              <span className="flex h-6 items-center gap-1">
-                <span className="count-badge text-xs text-muted-foreground">{count}</span>
-                {actions}
-              </span>
-            }
+            trailing={actions ? <span className="flex h-6 items-center">{actions}</span> : undefined}
           />
         </div>
       </div>
