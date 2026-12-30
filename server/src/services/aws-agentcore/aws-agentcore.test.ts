@@ -1,0 +1,492 @@
+import { crc32 } from "node:zlib";
+import http from "node:http";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  AwsAgentCoreClient,
+  AwsEventStreamDecoder,
+  AwsStsCredentialCache,
+  buildAwsAgentCoreRoleSetup,
+  canonicalizeSigV4Path,
+  canonicalizeSigV4Query,
+  signAwsBedrockProxyClaims,
+  signAwsSigV4Request,
+  startAwsBedrockInferenceProxy,
+  streamAuthenticatedAwsBedrockProxyRequest,
+  verifyAwsBedrockProxyClaims,
+} from "./index.js";
+
+function encodeAwsEventStreamFrame(
+  headers: Record<string, string>,
+  payload: Buffer,
+): Buffer {
+  const headerChunks: Buffer[] = [];
+  for (const [name, value] of Object.entries(headers)) {
+    const nameBuf = Buffer.from(name, "utf8");
+    const valBuf = Buffer.from(value, "utf8");
+    const hdr = Buffer.alloc(1 + nameBuf.length + 1 + 2 + valBuf.length);
+    hdr[0] = nameBuf.length;
+    nameBuf.copy(hdr, 1);
+    hdr[1 + nameBuf.length] = 7; // string header type
+    hdr.writeUInt16BE(valBuf.length, 2 + nameBuf.length);
+    valBuf.copy(hdr, 4 + nameBuf.length);
+    headerChunks.push(hdr);
+  }
+  const headersBuf = Buffer.concat(headerChunks);
+  const totalLen = 12 + headersBuf.length + payload.length + 4;
+  const prelude = Buffer.alloc(8);
+  prelude.writeUInt32BE(totalLen, 0);
+  prelude.writeUInt32BE(headersBuf.length, 4);
+  const preludeCrc = Buffer.alloc(4);
+  preludeCrc.writeUInt32BE(crc32(prelude) >>> 0, 0);
+  const withoutMsgCrc = Buffer.concat([
+    prelude,
+    preludeCrc,
+    headersBuf,
+    payload,
+  ]);
+  const msgCrc = Buffer.alloc(4);
+  msgCrc.writeUInt32BE(crc32(withoutMsgCrc) >>> 0, 0);
+  return Buffer.concat([withoutMsgCrc, msgCrc]);
+}
+
+describe("AWS Bedrock & AgentCore core services — SigV4, EventStream, STS cache, and Bedrock proxy", () => {
+  const servers: http.Server[] = [];
+
+  afterEach(async () => {
+    while (servers.length > 0) {
+      const srv = servers.pop()!;
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  it("double-encodes pre-escaped AgentCore Runtime ARN path segments for non-S3 SigV4 signing", () => {
+    const encodedArn = encodeURIComponent(
+      "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/my_agent-abc123",
+    );
+    const rawPath = `/runtimes/${encodedArn}/invocations`;
+    const canonical = canonicalizeSigV4Path(rawPath, false);
+    expect(canonical).toContain("%253A");
+    expect(canonical).toContain("%252F");
+
+    const query = canonicalizeSigV4Query(
+      new URLSearchParams({ b: "2", a: "hello world" }),
+    );
+    expect(query).toBe("a=hello%20world&b=2");
+
+    const signed = signAwsSigV4Request({
+      method: "POST",
+      url: `https://bedrock-agentcore.us-east-1.amazonaws.com${rawPath}?qualifier=DEFAULT`,
+      region: "us-east-1",
+      service: "bedrock-agentcore",
+      headers: { "content-type": "application/json" },
+      body: '{"prompt":"hi"}',
+      credentials: {
+        accessKeyId: "AKIAEXAMPLE123456789",
+        secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        sessionToken: "AQoEXAMPLETOKEN",
+      },
+      now: new Date("2026-05-01T12:00:00.000Z"),
+    });
+    expect(signed.Authorization).toMatch(
+      /^AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE123456789\/20260501\/us-east-1\/bedrock-agentcore\/aws4_request/,
+    );
+    expect(signed["x-amz-security-token"]).toBe("AQoEXAMPLETOKEN");
+  });
+
+  it("decodes AWS binary eventstream frames split across arbitrary 3-byte TCP boundaries", () => {
+    const frame1 = encodeAwsEventStreamFrame(
+      { ":message-type": "event", ":event-type": "chunk" },
+      Buffer.from(
+        JSON.stringify({
+          bytes: Buffer.from(
+            JSON.stringify({
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "text_delta", text: "Hello " },
+            }),
+          ).toString("base64"),
+        }),
+      ),
+    );
+    const frame2 = encodeAwsEventStreamFrame(
+      { ":message-type": "event", ":event-type": "chunk" },
+      Buffer.from(
+        JSON.stringify({
+          bytes: Buffer.from(
+            JSON.stringify({
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "text_delta", text: "Bedrock!" },
+            }),
+          ).toString("base64"),
+        }),
+      ),
+    );
+    const combined = Buffer.concat([frame1, frame2]);
+
+    const decoder = new AwsEventStreamDecoder();
+    const collected = [];
+    for (let offset = 0; offset < combined.length; offset += 3) {
+      collected.push(...decoder.push(combined.subarray(offset, offset + 3)));
+    }
+    expect(collected).toHaveLength(2);
+    expect(collected[0]!.headers[":event-type"]).toBe("chunk");
+    const parsed0 = JSON.parse(collected[0]!.payload.toString("utf8"));
+    const inner0 = JSON.parse(Buffer.from(parsed0.bytes, "base64").toString("utf8"));
+    expect(inner0.delta.text).toBe("Hello ");
+  });
+
+  it("caches OIDC STS credentials without background timers, deduplicates concurrent refreshes, and builds least-privilege CloudFormation setup", async () => {
+    let stsCallCount = 0;
+    let nowMs = 1_700_000_000_000;
+    const cache = new AwsStsCredentialCache({
+      now: () => nowMs,
+      transport: {
+        assumeRoleWithWebIdentity: async () => {
+          stsCallCount += 1;
+          return {
+            accessKeyId: `ASIAFAKEKEY00000000${stsCallCount}`,
+            secretAccessKey: `secret-${stsCallCount}`,
+            sessionToken: `token-${stsCallCount}`,
+            expiration: new Date(nowMs + 3600_000),
+          };
+        },
+        assumeRole: async () => {
+          throw new Error("unexpected assumeRole call");
+        },
+      },
+    });
+
+    const reqInput = {
+      companyId: "11111111-1111-4111-8111-111111111111",
+      connectionId: "22222222-2222-4222-8222-222222222222",
+      connectionName: "Company AWS",
+      secretRevisionOrHash: "v1-e1",
+      region: "us-east-1",
+      authMode: "iam_role_oidc" as const,
+      roleArn: "arn:aws:iam::123456789012:role/paperclip-aws-agentcore",
+      expectedIssuer: "https://paperclip.example.com/oidc/companies/11111111-1111-4111-8111-111111111111",
+      signConnectionToken: async () => ({
+        token: "eyJhbGciOiJSUzI1NiJ9.fake.jwt",
+        expiresAt: new Date(nowMs + 300_000).toISOString(),
+        issuer: "https://paperclip.example.com/oidc/companies/11111111-1111-4111-8111-111111111111",
+      }),
+    };
+
+    const [first, second] = await Promise.all([
+      cache.getCredentials(reqInput),
+      cache.getCredentials(reqInput),
+    ]);
+    expect(stsCallCount).toBe(1);
+    expect(first.accessKeyId).toBe("ASIAFAKEKEY000000001");
+    expect(second.accessKeyId).toBe("ASIAFAKEKEY000000001");
+
+    // Advance inside refresh window -> triggers background or demand refresh cleanly
+    nowMs += 3500_000;
+    const refreshed = await cache.getCredentials(reqInput, {
+      minRemainingMs: 600_000,
+    });
+    expect(stsCallCount).toBe(2);
+    expect(refreshed.accessKeyId).toBe("ASIAFAKEKEY000000002");
+
+    const setup = buildAwsAgentCoreRoleSetup({
+      issuer: "https://paperclip.example.com/oidc/companies/11111111-1111-4111-8111-111111111111",
+      connectionId: "22222222-2222-4222-8222-222222222222",
+      region: "us-east-1",
+      s3Bucket: "acme-paperclip-sandboxes",
+    });
+    expect(setup.subject).toBe("connection:22222222-2222-4222-8222-222222222222");
+    expect(setup.cloudFormationTemplate).toContain("AssumeRoleWithWebIdentity");
+    expect(setup.cloudFormationTemplate).toContain("bedrock-agentcore:InvokeAgentRuntime");
+    expect(setup.cloudFormationTemplate).toContain("acme-paperclip-sandboxes");
+  });
+
+  it("proxies OpenAI Responses (clamping max_output_tokens < 16 to 16) and translates Bedrock Anthropic eventstream into Anthropic SSE", async () => {
+    let observedOpenAiBody = null as Record<string, unknown> | null;
+    let observedBedrockAuth = "";
+
+    const fakeBedrockServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const bodyStr = Buffer.concat(chunks).toString("utf8");
+      observedBedrockAuth = String(req.headers.authorization ?? "");
+
+      if (req.url?.startsWith("/openai/v1/responses")) {
+        observedOpenAiBody = JSON.parse(bodyStr);
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end('data: {"type":"response.output_text.delta","delta":"OK"}\n\ndata: [DONE]\n\n');
+        return;
+      }
+
+      if (req.url?.includes("/invoke-with-response-stream")) {
+        const frameStart = encodeAwsEventStreamFrame(
+          { ":message-type": "event", ":event-type": "chunk" },
+          Buffer.from(
+            JSON.stringify({
+              bytes: Buffer.from(
+                JSON.stringify({
+                  type: "message_start",
+                  message: { id: "msg_1", role: "assistant", usage: { input_tokens: 10, output_tokens: 0 } },
+                }),
+              ).toString("base64"),
+            }),
+          ),
+        );
+        const frameDelta = encodeAwsEventStreamFrame(
+          { ":message-type": "event", ":event-type": "chunk" },
+          Buffer.from(
+            JSON.stringify({
+              bytes: Buffer.from(
+                JSON.stringify({
+                  type: "content_block_delta",
+                  index: 0,
+                  delta: { type: "text_delta", text: "Claude via Bedrock!" },
+                }),
+              ).toString("base64"),
+            }),
+          ),
+        );
+        const frameStop = encodeAwsEventStreamFrame(
+          { ":message-type": "event", ":event-type": "chunk" },
+          Buffer.from(
+            JSON.stringify({
+              bytes: Buffer.from(JSON.stringify({ type: "message_stop" })).toString("base64"),
+            }),
+          ),
+        );
+        res.writeHead(200, { "Content-Type": "application/vnd.amazon.eventstream" });
+        res.end(Buffer.concat([frameStart, frameDelta, frameStop]));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    await new Promise<void>((resolve) => fakeBedrockServer.listen(0, "127.0.0.1", () => resolve()));
+    servers.push(fakeBedrockServer);
+    const addr = fakeBedrockServer.address() as { port: number };
+    const fakeOrigin = `http://127.0.0.1:${addr.port}`;
+
+    const cache = new AwsStsCredentialCache();
+    const started = await startAwsBedrockInferenceProxy({
+      bedrockRuntimeOrigin: fakeOrigin,
+      pathPrefix: "/openai/v1",
+      region: "us-east-1",
+      credentialCache: cache,
+      credentialRequest: {
+        companyId: "11111111-1111-4111-8111-111111111111",
+        connectionId: "22222222-2222-4222-8222-222222222222",
+        connectionName: "AWS Test",
+        secretRevisionOrHash: "static-1",
+        region: "us-east-1",
+        authMode: "iam_access_key",
+        accessKeyId: "AKIAEXAMPLE123456789",
+        secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+      },
+    });
+
+    try {
+      const resp = await fetch(`${started.baseUrl}/responses`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${started.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "us.openai.gpt-6-luna",
+          input: "ping",
+          max_output_tokens: 1,
+          stream: true,
+        }),
+      });
+      expect(resp.status).toBe(200);
+      expect(await resp.text()).toContain("response.output_text.delta");
+      expect(observedOpenAiBody?.max_output_tokens).toBe(16);
+      expect(observedBedrockAuth).toContain("AWS4-HMAC-SHA256");
+    } finally {
+      await started.release();
+    }
+
+    // Verify stateless multi-replica proxy token signing & Anthropic eventstream->SSE
+    const proxyClaims = {
+      v: 1 as const,
+      proxyId: "33333333-3333-4333-8333-333333333333",
+      companyId: "11111111-1111-4111-8111-111111111111",
+      connectionId: "22222222-2222-4222-8222-222222222222",
+      grantId: "44444444-4444-4444-8444-444444444444",
+      secretId: null,
+      secretEpoch: null,
+      runId: "55555555-5555-4555-8555-555555555555",
+      pathPrefix: "/anthropic" as const,
+      exp: Math.floor(Date.now() / 1000) + 600,
+    };
+    const signedToken = signAwsBedrockProxyClaims(proxyClaims);
+    const verified = verifyAwsBedrockProxyClaims(
+      proxyClaims.proxyId,
+      signedToken,
+      Date.now(),
+    );
+    expect(verified?.connectionId).toBe(proxyClaims.connectionId);
+
+    const anthropicProxyServer = http.createServer(async (req, res) => {
+      await streamAuthenticatedAwsBedrockProxyRequest({
+        req,
+        res,
+        pathPrefix: "/anthropic",
+        relativeSubpath: "/v1/messages",
+        querySuffix: "",
+        bedrockRuntimeOrigin: fakeOrigin,
+        region: "us-east-1",
+        upstreamFetch: globalThis.fetch,
+        credentialCache: cache,
+        credentialRequest: {
+          companyId: proxyClaims.companyId,
+          connectionId: proxyClaims.connectionId,
+          connectionName: "AWS Test",
+          secretRevisionOrHash: "static-1",
+          region: "us-east-1",
+          authMode: "iam_access_key",
+          accessKeyId: "AKIAEXAMPLE123456789",
+          secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        },
+      });
+    });
+    await new Promise<void>((resolve) => anthropicProxyServer.listen(0, "127.0.0.1", () => resolve()));
+    servers.push(anthropicProxyServer);
+    const anthropicPort = (anthropicProxyServer.address() as { port: number }).port;
+
+    const claudeResp = await fetch(`http://127.0.0.1:${anthropicPort}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        max_tokens: 64,
+        stream: true,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    expect(claudeResp.status).toBe(200);
+    const sseText = await claudeResp.text();
+    expect(sseText).toContain("event: message_start");
+    expect(sseText).toContain("Claude via Bedrock!");
+    expect(sseText).toContain("event: message_stop");
+  });
+
+  it("runs preflight discovery against STS GetCallerIdentity, Bedrock ListInferenceProfiles, and AgentCore POST /runtimes/", async () => {
+    const fakeAws = http.createServer(async (req, res) => {
+      if (req.method === "POST" && req.url === "/") {
+        res.writeHead(200, { "Content-Type": "text/xml" });
+        res.end(
+          `<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:aws:sts::123456789012:assumed-role/paperclip-role/session</Arn></GetCallerIdentityResult></GetCallerIdentityResponse>`,
+        );
+        return;
+      }
+      if (req.url?.startsWith("/inference-profiles")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            inferenceProfileSummaries: [
+              {
+                inferenceProfileId: "us.openai.gpt-6-luna",
+                inferenceProfileName: "OpenAI GPT-6 Luna (US)",
+                status: "ACTIVE",
+                type: "SYSTEM_DEFINED",
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url?.startsWith("/runtimes/")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            agentRuntimes: [
+              {
+                agentRuntimeArn:
+                  "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/strands_triage-abc123",
+                agentRuntimeId: "strands_triage-abc123",
+                agentRuntimeName: "strands_triage",
+                agentRuntimeVersion: "2",
+                status: "READY",
+                description: "Native Strands triage agent",
+                protocolConfiguration: { serverProtocol: "HTTP" },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => fakeAws.listen(0, "127.0.0.1", () => resolve()));
+    servers.push(fakeAws);
+    const origin = `http://127.0.0.1:${(fakeAws.address() as { port: number }).port}`;
+
+    const client = new AwsAgentCoreClient(
+      {
+        region: "us-east-1",
+        authMode: "iam_access_key",
+        accessKeyId: "AKIAEXAMPLE123456789",
+      },
+      "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+      { companyId: "11111111-1111-4111-8111-111111111111" },
+      {
+        awsOriginsForTest: {
+          stsOrigin: origin,
+          bedrockControlOrigin: origin,
+          agentCoreControlOrigin: origin,
+        },
+      },
+    );
+
+    const preflight = await client.preflight();
+    expect(preflight.ok).toBe(true);
+    expect(preflight.accountId).toBe("123456789012");
+    expect(preflight.models.map((m) => m.id)).toContain("us.openai.gpt-6-luna");
+    expect(preflight.runtimes).toHaveLength(1);
+    expect(preflight.runtimes[0]!.name).toBe("strands_triage");
+    expect(preflight.runtimes[0]!.protocols).toEqual(["invocations"]);
+  });
+
+  it("includes Bedrock Responses API project/* resources and GetInvoke/DeleteInvoke permissions in generated CloudFormation role setup", () => {
+    const setup = buildAwsAgentCoreRoleSetup({
+      issuer: "https://paperclip.example.com/oidc/companies/11111111-1111-4111-8111-111111111111",
+      connectionId: "22222222-2222-4222-8222-222222222222",
+      region: "us-east-1",
+      s3Bucket: "example-byoc-bucket",
+    });
+    const statements = setup.permissionsPolicy.Statement as Array<{
+      Sid?: string;
+      Action?: string[];
+      Resource?: string | string[];
+    }>;
+    const discovery = statements.find((s) => s.Sid === "PaperclipBedrockDiscovery");
+    expect(discovery?.Action).toContain("bedrock:CallWithBearerToken");
+    expect(discovery?.Resource).toBe("*");
+
+    const inference = statements.find((s) => s.Sid === "PaperclipBedrockInference");
+    expect(inference?.Action).toEqual(
+      expect.arrayContaining([
+        "bedrock:InvokeModel",
+        "bedrock:InvokeModelWithResponseStream",
+        "bedrock:GetInvoke",
+        "bedrock:DeleteInvoke",
+      ]),
+    );
+    expect(inference?.Resource).toEqual(
+      expect.arrayContaining([
+        "arn:aws:bedrock:*::foundation-model/*",
+        "arn:aws:bedrock:*:*:inference-profile/*",
+        "arn:aws:bedrock:*:*:application-inference-profile/*",
+        "arn:aws:bedrock:*:*:project/*",
+        "arn:aws:bedrock:*:*:default-prompt-router/*",
+      ]),
+    );
+  });
+});

@@ -3,9 +3,9 @@
  * `secret_ref` config bindings only with an explicit company context.
  */
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companySecretBindings } from "@paperclipai/db";
+import { companySecretBindings, environments, plugins } from "@paperclipai/db";
 import type { EnvSecretRefBinding, SecretProjectionClass, SecretVersionSelector } from "@paperclipai/shared";
 import { envBindingSecretRefSchema } from "@paperclipai/shared";
 import {
@@ -194,7 +194,74 @@ export function createPluginSecretsHandler(
     const matchingVersion = rows.filter(
       (row) => row.versionSelector === String(input.versionSelector),
     );
-    return matchingVersion;
+    if (matchingVersion.length > 0) {
+      return matchingVersion;
+    }
+
+    // Plugin environment drivers (`driver: "plugin"`, e.g. `byoc-computer`) bind
+    // their `driverConfig` secret references to `{ targetType: "environment", targetId: environment.id }`.
+    // Allow the owning plugin worker (and never any other plugin) to resolve those bindings.
+    const envConditions = [
+      eq(companySecretBindings.companyId, input.companyId),
+      eq(companySecretBindings.targetType, "environment"),
+      eq(companySecretBindings.secretId, input.secretId),
+    ];
+    if (input.configPath) {
+      envConditions.push(eq(companySecretBindings.configPath, input.configPath));
+    }
+    const envBindingRows = (
+      await db
+        .select()
+        .from(companySecretBindings)
+        .where(and(...envConditions))
+    ).filter(
+      (row) =>
+        row.versionSelector === String(input.versionSelector) &&
+        isUuidSecretRef(row.targetId),
+    );
+    if (envBindingRows.length === 0) {
+      return [];
+    }
+
+    const [pluginRow] = await db
+      .select({ pluginKey: plugins.pluginKey })
+      .from(plugins)
+      .where(eq(plugins.id, pluginId))
+      .limit(1);
+    if (!pluginRow?.pluginKey) {
+      return [];
+    }
+
+    const envIds = [...new Set(envBindingRows.map((row) => row.targetId))];
+    const ownedEnvs = await db
+      .select({ id: environments.id, driver: environments.driver, config: environments.config })
+      .from(environments)
+      .where(inArray(environments.id, envIds));
+    const ownedEnvIds = new Set(
+      ownedEnvs
+        .filter(
+          (env) =>
+            env.driver === "plugin" &&
+            isPlainRecord(env.config) &&
+            env.config.pluginKey === pluginRow.pluginKey,
+        )
+        .map((env) => env.id),
+    );
+
+    const ownedBindings = envBindingRows.filter((row) => ownedEnvIds.has(row.targetId));
+    if (ownedBindings.length <= 1) {
+      return ownedBindings;
+    }
+    // Multiple environments owned by the same plugin in the same company may share one
+    // secret at the same `configPath`; collapse identical `(configPath, versionSelector)`
+    // bindings while still rejecting genuinely ambiguous multi-path lookups.
+    const byConfigPath = new Map<string, (typeof ownedBindings)[number]>();
+    for (const row of ownedBindings) {
+      if (!byConfigPath.has(row.configPath)) {
+        byConfigPath.set(row.configPath, row);
+      }
+    }
+    return [...byConfigPath.values()];
   }
 
   return {
@@ -238,8 +305,8 @@ export function createPluginSecretsHandler(
       const binding = bindings[0]!;
       return secretService(db).resolveSecretValue(companyId, bindingRef.secretId, versionSelector, {
         bindingContext: {
-          consumerType: "plugin",
-          consumerId: pluginId,
+          consumerType: binding.targetType === "environment" ? "environment" : "plugin",
+          consumerId: binding.targetType === "environment" ? binding.targetId : pluginId,
           configPath: binding.configPath,
           actorType: params.actorType ?? "plugin",
           actorId: params.actorId ?? pluginId,

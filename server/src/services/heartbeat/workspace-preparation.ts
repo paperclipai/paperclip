@@ -751,11 +751,13 @@ async function prepareHeartbeatWorkspaceLocked(
         // External providers receive workspace.access=none and cwd=null.
         const controllerDir = providerApiPlacement?.provider === "azure_foundry"
           ? "azure-foundry-controllers"
-          : providerApiPlacement
-            ? "cursor-cloud-controllers"
-            : (persistedNativeExecutionInput?.provider.kind ?? mergedConfig.provider) === "muse"
-              ? "muse-controllers"
-              : "dot-controllers";
+          : providerApiPlacement?.provider === "aws_agentcore"
+            ? "aws-agentcore-controllers"
+            : providerApiPlacement
+              ? "cursor-cloud-controllers"
+              : (persistedNativeExecutionInput?.provider.kind ?? mergedConfig.provider) === "muse"
+                ? "muse-controllers"
+                : "dot-controllers";
         const cwd = path.resolve(resolvePaperclipInstanceRoot(), "runtime", "paperclip-runner", controllerDir, agent.companyId, ...(providerApiPlacement ? [agent.id, issueId ?? run.id] : [run.id]));
         await fs.mkdir(cwd, { recursive: true, mode: 0o700 });
         return { cwd, source: "agent_home" as const, projectId: null, workspaceId: null, repoUrl: null, repoRef: null,

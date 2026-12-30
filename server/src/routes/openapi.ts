@@ -47,6 +47,13 @@ import {
   microsoftFoundryConnectionSummarySchema,
   microsoftFoundryDiscoveredModelSchema,
   microsoftFoundryDiscoveredAgentSchema,
+  awsAgentCorePreflightRequestSchema,
+  awsAgentCorePreflightResultSchema,
+  awsAgentCoreConnectionSummarySchema,
+  awsAgentCoreDiscoveredModelSchema,
+  awsAgentCoreDiscoveredRuntimeSchema,
+  awsAgentCoreRoleSetupRequestSchema,
+  awsAgentCoreRoleSetupResultSchema,
   probeCompanyStorageBackendSchema,
   upsertCompanyStorageBackendSchema,
   updateDecisionModelSchema,
@@ -13514,6 +13521,100 @@ registerCurrentRoute({
       projectEndpoint: z.string(),
       portalUrl: z.string(),
       agents: z.array(microsoftFoundryDiscoveredAgentSchema),
+    })),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/companies/{companyId}/aws-agentcore/connections",
+  tags: ["ai-connections"],
+  summary: "List AWS Bedrock & AgentCore connections visible to the responsible user",
+  responses: {
+    200: r.ok(z.object({
+      connections: z.array(awsAgentCoreConnectionSummarySchema.extend({ enabled: z.boolean() })),
+    })),
+    401: r.unauthorized,
+    403: r.forbidden,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/companies/{companyId}/aws-agentcore/connections/role-setup",
+  tags: ["ai-connections"],
+  summary: "Generate Workload Identity OIDC IAM role setup and CloudFormation template for AWS Bedrock & AgentCore",
+  body: awsAgentCoreRoleSetupRequestSchema,
+  responses: {
+    200: r.ok(awsAgentCoreRoleSetupResultSchema),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/companies/{companyId}/aws-agentcore/connections/preflight",
+  tags: ["ai-connections"],
+  summary: "Validate an AWS Bedrock & AgentCore connection and discover callable Bedrock models and AgentCore runtimes",
+  body: awsAgentCorePreflightRequestSchema,
+  responses: {
+    200: r.ok(awsAgentCorePreflightResultSchema),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/companies/{companyId}/aws-agentcore/connections/{connectionId}/models",
+  tags: ["ai-connections"],
+  summary: "Discover callable Bedrock inference profiles and models on a saved AWS Bedrock & AgentCore connection",
+  responses: {
+    200: r.ok(z.object({
+      connectionId: z.string().uuid(),
+      region: z.string(),
+      openAiBaseUrl: z.string(),
+      models: z.array(awsAgentCoreDiscoveredModelSchema),
+    })),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/companies/{companyId}/aws-agentcore/connections/{connectionId}/runtimes",
+  tags: ["ai-connections"],
+  summary: "Discover deployed Bedrock AgentCore runtimes on a saved AWS Bedrock & AgentCore connection",
+  responses: {
+    200: r.ok(z.object({
+      connectionId: z.string().uuid(),
+      region: z.string(),
+      consoleUrl: z.string(),
+      runtimes: z.array(awsAgentCoreDiscoveredRuntimeSchema),
     })),
     401: r.unauthorized,
     403: r.forbidden,

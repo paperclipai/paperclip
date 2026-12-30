@@ -35,6 +35,7 @@ import {
   aiRoutingHarness,
   isToolConnectionAttentionHealth,
   parseMicrosoftFoundryProjectEndpoint,
+  resolveAwsAgentCoreRegionEndpoints,
   supportsYouComInference,
   type AiConnectionBinding,
 } from "@paperclipai/shared";
@@ -77,6 +78,14 @@ import {
   startFoundryEntraInferenceProxy,
   type EntraTokenCache,
 } from "./microsoft-foundry/index.js";
+import {
+  AwsStsCredentialError,
+  defaultAwsStsCredentialCache,
+  hashAwsCredentialForCache,
+  startAwsBedrockInferenceProxy,
+  type AwsStsCredentialCache,
+} from "./aws-agentcore/index.js";
+import { workloadIdentityService } from "./workload-identity.js";
 
 export function isAiConnectionBusy(error: unknown): error is HttpError {
   return error instanceof HttpError && error.status === 422 &&
@@ -670,6 +679,8 @@ export async function prepareManagedAiRuntime(
     pluginWorkerManager?: PluginWorkerManager;
     foundryTokenCache?: EntraTokenCache;
     foundryProxyUpstreamFetch?: typeof fetch;
+    awsStsCredentialCache?: AwsStsCredentialCache;
+    awsProxyUpstreamFetch?: typeof fetch;
     executionTarget?: AdapterExecutionTarget | null;
     isRemoteTarget?: boolean;
     runId?: string | null;
@@ -1121,6 +1132,124 @@ export async function prepareManagedAiRuntime(
         effectiveRouting = { ...effectiveRouting, baseUrl: foundryProxy.baseUrl };
       } catch (error) {
         if (error instanceof EntraTokenError) {
+          throw unprocessable(error.message, { code: error.code });
+        }
+        throw error;
+      }
+    }
+    if (
+      effectiveRouting?.kind === "aws-agentcore" &&
+      effectiveRouting.awsAgentcore
+    ) {
+      const awsCfg = effectiveRouting.awsAgentcore;
+      const awsEndpoints = resolveAwsAgentCoreRegionEndpoints(awsCfg.region);
+      if (!awsEndpoints) {
+        throw unprocessable(
+          "AWS Bedrock & AgentCore connection has an invalid region.",
+        );
+      }
+      const pathPrefix = harness === "claude_local" ? "/anthropic" : "/openai/v1";
+      const isRemoteTarget =
+        input.isRemoteTarget ?? input.executionTarget?.kind === "remote";
+      let publicServerBaseUrl: string | null = null;
+      if (isRemoteTarget) {
+        const serverRunEnv = await serverEnvironmentForRuns();
+        const fallbackApiUrl =
+          (typeof configuredEnv.PAPERCLIP_API_URL === "string" &&
+            configuredEnv.PAPERCLIP_API_URL.trim()) ||
+          process.env.PAPERCLIP_RUNNER_PUBLIC_URL?.trim() ||
+          process.env.PUBLIC_BASE_URL?.trim() ||
+          serverRunEnv.PAPERCLIP_API_URL?.trim() ||
+          null;
+        publicServerBaseUrl = resolvePublicPaperclipBaseUrl(fallbackApiUrl);
+        if (!publicServerBaseUrl) {
+          throw unprocessable(
+            "Remote execution with AWS Bedrock & AgentCore requires PAPERCLIP_PUBLIC_URL or PAPERCLIP_API_URL so Paperclip can sign short-lived SigV4 Bedrock requests.",
+            { code: "aws_agentcore_remote_callback_missing" },
+          );
+        }
+      }
+      let probeLeaseId: string | null = null;
+      let releaseProbeLease: (() => Promise<void>) | undefined;
+      if (isRemoteTarget && !input.runId) {
+        probeLeaseId = randomUUID();
+        await db.insert(environmentLeases).values({
+          id: probeLeaseId,
+          companyId: input.companyId,
+          environmentId: null,
+          status: "active",
+          leasePolicy: "ephemeral",
+          provider: "aws-bedrock-ai-probe",
+          providerLeaseId: `aws-bedrock-probe:${probeLeaseId}`,
+          expiresAt: new Date(Date.now() + 5 * 60_000),
+        });
+        let probeLeaseDeleted = false;
+        const createdProbeLeaseId = probeLeaseId;
+        releaseProbeLease = async () => {
+          if (probeLeaseDeleted) return;
+          await db
+            .delete(environmentLeases)
+            .where(
+              and(
+                eq(environmentLeases.companyId, input.companyId),
+                eq(environmentLeases.id, createdProbeLeaseId),
+              ),
+            );
+          probeLeaseDeleted = true;
+        };
+        releaseFoundryProxy = releaseProbeLease;
+      }
+      const targetLeaseId =
+        input.executionTarget?.kind === "remote" &&
+        typeof input.executionTarget.leaseId === "string" &&
+        input.executionTarget.leaseId.trim().length > 0
+          ? input.executionTarget.leaseId.trim()
+          : null;
+      const identitySvc = workloadIdentityService(db);
+      try {
+        const awsProxy = await startAwsBedrockInferenceProxy({
+          credentialCache:
+            input.awsStsCredentialCache ?? defaultAwsStsCredentialCache,
+          credentialRequest: {
+            companyId: input.companyId,
+            connectionId: selection.connection.id,
+            connectionName: selection.connection.name,
+            secretRevisionOrHash: freshness
+              ? `v${freshness.version}-e${freshness.epoch}`
+              : hashAwsCredentialForCache(value),
+            region: awsCfg.region,
+            authMode: awsCfg.authMode,
+            roleArn: awsCfg.roleArn,
+            accessKeyId: awsCfg.accessKeyId,
+            secretAccessKey: value,
+            expectedIssuer: awsCfg.workloadIdentityIssuer ?? null,
+            signConnectionToken: (signInput) =>
+              identitySvc.signConnectionToken(signInput),
+          },
+          region: awsCfg.region,
+          bedrockRuntimeOrigin: awsEndpoints.bedrockRuntimeOrigin,
+          pathPrefix,
+          discoveredModels: effectiveRouting.models,
+          isRemoteTarget,
+          publicServerBaseUrl,
+          remoteBinding: {
+            grantId: selection.grant.id,
+            secretId: credentialRef?.secretId ?? null,
+            secretEpoch: freshness?.epoch ?? null,
+            runId: input.runId ?? null,
+            probeLeaseId,
+            targetLeaseId,
+          },
+          upstreamFetch: input.awsProxyUpstreamFetch,
+        });
+        releaseFoundryProxy = async () => {
+          await awsProxy.release();
+          await releaseProbeLease?.();
+        };
+        runtimeRoutingCredential = awsProxy.apiKey;
+        effectiveRouting = { ...effectiveRouting, baseUrl: awsProxy.baseUrl };
+      } catch (error) {
+        if (error instanceof AwsStsCredentialError) {
           throw unprocessable(error.message, { code: error.code });
         }
         throw error;

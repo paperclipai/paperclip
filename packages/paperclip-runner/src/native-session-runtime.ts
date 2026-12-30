@@ -3717,7 +3717,10 @@ export async function executeNativeSession(
               modelEnvelope.events = `${modelEnvelope.events}\n\n${supplemental}`;
             }
           }
-          if (input.provider.kind === "azure_foundry") {
+          if (
+            input.provider.kind === "azure_foundry" ||
+            (input.provider.kind === "aws_agentcore" && "awsAgentCoreRuntimeProfile" in input.provider)
+          ) {
             modelEnvelope = boundFoundryModelEnvelopeForPrpCommand(
               modelEnvelope,
               input.completionContract.contract.criteria,

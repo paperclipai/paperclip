@@ -11,6 +11,7 @@ import {
   companySecrets,
   companySecretVersions,
   createDb,
+  environments,
   plugins,
   secretAccessEvents,
 } from "@paperclipai/db";
@@ -93,6 +94,7 @@ describeEmbeddedPostgres("createPluginSecretsHandler shared vault integration", 
     await db.delete(companySecretVersions);
     await db.delete(companySecrets);
     await db.delete(companySecretProviderConfigs);
+    await db.delete(environments);
     await db.delete(plugins);
     await db.delete(companies);
   });
@@ -209,5 +211,79 @@ describeEmbeddedPostgres("createPluginSecretsHandler shared vault integration", 
       .from(secretAccessEvents)
       .where(eq(secretAccessEvents.secretId, foreignSecret.id));
     expect(events).toHaveLength(0);
+  });
+
+  it("resolves environment-bound secrets for driver=plugin environments owned by the calling plugin and rejects foreign plugins", async () => {
+    await seedPlugin();
+    const otherPluginId = "22222222-2222-4222-8222-222222222222";
+    await db.insert(plugins).values({
+      id: otherPluginId,
+      pluginKey: "paperclip.other-plugin",
+      packageName: "@paperclipai/other-plugin",
+      version: "0.0.1",
+      apiVersion: 1,
+      categories: ["automation"],
+      manifestJson: {
+        id: "paperclip.other-plugin",
+        apiVersion: 1,
+        version: "0.0.1",
+        displayName: "Other Plugin",
+        description: "Other plugin",
+        author: "Paperclip",
+        categories: ["automation"],
+        capabilities: [],
+        entrypoints: { worker: "./dist/worker.js" },
+      },
+      status: "ready",
+      installOrder: 2,
+    });
+
+    const companyId = await seedCompany("BYOC Co");
+    const svc = secretService(db);
+    const launcherSecret = await svc.create(companyId, {
+      name: `byoc-launcher-token-${randomUUID()}`,
+      provider: "local_encrypted",
+      value: "pc_byoc_v1|https://computer.example.com|secret-token-1234567890",
+    });
+
+    const envId = randomUUID();
+    await db.insert(environments).values({
+      id: envId,
+      name: "BYOC EKS Environment",
+      driver: "plugin",
+      status: "active",
+      config: {
+        pluginKey: "paperclip.plugin-secrets-test",
+        driverKey: "byoc-computer",
+        driverConfig: {
+          launcherOrigin: "https://computer.example.com",
+          launcherToken: `secret://${launcherSecret.id}`,
+        },
+      },
+      envVars: {},
+    });
+
+    await svc.replaceSecretRefsForInstanceTarget(
+      { targetType: "environment", targetId: envId },
+      [{ secretId: launcherSecret.id, configPath: "launcherToken" }],
+    );
+
+    const owningHandler = createPluginSecretsHandler({ db, pluginId });
+    await expect(
+      owningHandler.resolve({
+        companyId,
+        configPath: "launcherToken",
+        secretRef: { type: "secret_ref", secretId: launcherSecret.id, version: "latest" },
+      }),
+    ).resolves.toBe("pc_byoc_v1|https://computer.example.com|secret-token-1234567890");
+
+    const foreignPluginHandler = createPluginSecretsHandler({ db, pluginId: otherPluginId });
+    await expect(
+      foreignPluginHandler.resolve({
+        companyId,
+        configPath: "launcherToken",
+        secretRef: { type: "secret_ref", secretId: launcherSecret.id, version: "latest" },
+      }),
+    ).rejects.toThrow(/not bound/i);
   });
 });

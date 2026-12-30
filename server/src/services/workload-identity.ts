@@ -250,6 +250,8 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date } = 
       /** The issuer recorded when the connection was set up; signing stops if the instance address changed. */
       expectedIssuer?: string | null;
       origin?: WorkloadIdentityIssuerOrigin;
+      /** Permits signing for an unsaved preflight UUID when no tool_connections row exists yet. */
+      allowUnsavedPreflight?: boolean;
     }) {
       if (!/^[\x21-\x7e]{1,256}$/.test(input.audience)) {
         throw unprocessable("Invalid workload identity audience", { code: "workload_identity_audience_invalid" });
@@ -270,12 +272,16 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date } = 
         .from(toolConnections).where(and(
           eq(toolConnections.id, input.connectionId), eq(toolConnections.companyId, input.companyId),
         ));
-      if (!connection) throw notFound("Connection not found");
-      // Disabling a connection must stop new cloud credentials at once.
-      // A draft is being set up and tested; a disabled, archived or switched-off connection gets nothing.
-      const usable = connection.status === "draft" || (connection.status === "active" && connection.enabled);
-      if (!usable) {
-        throw unprocessable("This connection is not active.", { code: "workload_identity_connection_inactive" });
+      if (!connection && !input.allowUnsavedPreflight) {
+        throw notFound("Connection not found");
+      }
+      if (connection) {
+        // Disabling a connection must stop new cloud credentials at once.
+        // A draft is being set up and tested; a disabled, archived or switched-off connection gets nothing.
+        const usable = connection.status === "draft" || (connection.status === "active" && connection.enabled);
+        if (!usable) {
+          throw unprocessable("This connection is not active.", { code: "workload_identity_connection_inactive" });
+        }
       }
 
       const key = await ensureActiveKey(input.companyId);
@@ -292,12 +298,17 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date } = 
       const signature = sign("sha256", Buffer.from(signingInput), { key: privateKey, dsaEncoding: "ieee-p1363" });
       await db.insert(toolAccessAuditEvents).values({
         companyId: input.companyId,
-        connectionId: input.connectionId,
+        connectionId: connection ? input.connectionId : null,
         actorType: "system",
         actorId: "workload-identity",
         action: "workload_identity.token_issued",
         outcome: "success",
-        details: { keyId: key.keyId, audience: input.audience, expiresAt: new Date(expiresAt * 1000).toISOString() },
+        details: {
+          keyId: key.keyId,
+          audience: input.audience,
+          expiresAt: new Date(expiresAt * 1000).toISOString(),
+          ...(!connection ? { preflightConnectionId: input.connectionId } : {}),
+        },
       });
       return {
         token: `${signingInput}.${base64Url(signature)}`,
