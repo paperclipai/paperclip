@@ -49,6 +49,23 @@ describe("versioned approval and revised publication scope", () => {
   it("rejects an otherwise real draft revision written by an unrelated run", () => { const d = planReviewIdentityCases[1]!; const o = valid(d.scenarioId); o.revisions[0]!.createdByRunId = "unrelated-run"; expect(d.grade(o).passed).toBe(false); });
 });
 
+describe("a revision turn the repeated-call brake continued", () => {
+  const d = planReviewIdentityCases[1]!;
+  function continued() {
+    const o = valid(d.scenarioId), lead = o.runs[0]!;
+    lead.resultJson = { nativeResult: { continuation: { idempotencyKey: "agent_tool_call_loop:lead-run" } }, nativeTerminal: { runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "yielded" } };
+    o.runs.unshift({ ...lead, id: "successor", resultJson: {}, startedAt: "2026-11-03T00:00:20Z", contextSnapshot: { issueId: "chat", wakeReason: "issue_continuation_needed",
+      livenessContinuationReason: "agent_tool_call_loop", livenessContinuationSourceRunId: "lead-run" } });
+    return o;
+  }
+  it("accepts the successor that finished the person's request", () => expect(d.grade(continued())).toMatchObject({ passed: true }));
+  it("rejects an unlinked second lead run, a failed or missing successor", () => {
+    const unlinked = continued(); unlinked.runs[0]!.contextSnapshot = { issueId: "chat" }; expect(d.grade(unlinked).passed).toBe(false);
+    const failed = continued(); failed.runs[0]!.status = "failed"; expect(d.grade(failed).passed).toBe(false);
+    const missing = continued(); missing.runs.shift(); expect(d.grade(missing).passed).toBe(false);
+  });
+});
+
 describe("the opened draft's first rendered line", () => {
   it("reads Markdown the way the document view renders it", () => {
     expect(markdownFirstLine("# [Acorn Notes](https://example.com)\nBody")).toBe("Acorn Notes");

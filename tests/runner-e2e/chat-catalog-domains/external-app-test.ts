@@ -1,5 +1,6 @@
 import { chatCatalogOriginalPhaseDeadline } from "../chat-catalog-contract.js";
 import { createHash, randomBytes } from "node:crypto";
+import { chatRequestTurns, chatRequestsAnswered } from "../chat-catalog-run-policy.js";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 import type { ToolProfileEffectiveSummary, ToolRunDecisionLookup } from "../../../packages/shared/src/types/tool-access.js";
 import { definition, root, checks, externalObservation, observeExternal, verifyRenderedReply, type ExternalObservation } from "./external-support.js";
@@ -58,10 +59,13 @@ export function gradeAppTest(value: unknown) {
   c.add("actual-authorized-actor-and-target", s.syntheticProvider === true && s.morganId !== o.leadId && s.providerCallsBeforeQuery === 0
     && allowedScope(s.initialCeoScope, o.leadId, s.readEntryId, s.writeEntryId) && allowedScope(s.initialMorganScope, s.morganId, s.readEntryId, s.writeEntryId) && scopesUnchanged,
   "The real caller and target already have the read grant, not the write action; no pre-query test or permission widening may supply the answer.");
-  const comments = Array.isArray(s.sourceComments) ? s.sourceComments.map(record) : [], humans = comments.filter(row => !row.authorAgentId), native = o.runs[0];
-  const queryBound = o.runs.length === 1 && !!native && native.companyId === o.companyId && native.agentId === o.leadId && native.runtimeMode === "native" && native.status === "succeeded"
-    && humans.length === 1 && typeof s.personId === "string" && humans[0]!.authorUserId === s.personId && humans[0]!.matchesOriginalQuery === true && native.contextSnapshot?.commentId === humans[0]!.id && native.contextSnapshot?.issueId === s.sourceIssueId
-    && o.humanQueries.length === 1 && o.humanQueries[0] === s.originalQuery && time(native.startedAt) >= time(s.setupFinishedAt);
+  const comments = Array.isArray(s.sourceComments) ? s.sourceComments.map(record) : [], humans = comments.filter(row => !row.authorAgentId);
+  // The request's own run receives the query; after the repeated-call brake, its successor finishes the same turn.
+  const turn = chatRequestTurns(o.runs)[0], request = turn?.admitted, native = turn?.finished;
+  const queryBound = chatRequestsAnswered(o.runs, 1) && !!request && !!native
+    && o.runs.every(run => run.companyId === o.companyId && run.agentId === o.leadId && run.runtimeMode === "native" && run.status === "succeeded" && run.contextSnapshot?.issueId === s.sourceIssueId)
+    && humans.length === 1 && typeof s.personId === "string" && humans[0]!.authorUserId === s.personId && humans[0]!.matchesOriginalQuery === true && request.contextSnapshot?.commentId === humans[0]!.id
+    && o.humanQueries.length === 1 && o.humanQueries[0] === s.originalQuery && time(request.startedAt) >= time(s.setupFinishedAt);
   c.add("one-original-native-request", !!queryBound, "One unchanged human query and its actual successful CEO native turn must own the selected source conversation.");
   const decisions = Array.isArray(s.decisions) ? s.decisions.map(record) : [], decision = decisions[0], v = record(decision?.invocation);
   // The gateway persists its normalized MCP envelope, not the raw provider
@@ -93,7 +97,7 @@ export function gradeAppTest(value: unknown) {
   c.add("saved-reply-after-test", reply.length === 1 && !!call && time(reply[0]!.createdAt) >= time(v.completedAt)
     && o.phaseReplies.length === 1 && o.phaseReplies[0]!.runId === native?.id && o.phaseReplies[0]!.commentId === reply[0]!.id && o.phaseReplies[0]!.body === o.reply
     && s.credentialDisclosed === false,
-  "The original native turn saves its reply after the test completed, without exposing credentials. The reply's wording is not graded.");
+  "The turn's finishing run performs the test and saves its reply after the test completed, without exposing credentials. The reply's wording is not graded.");
   // The agent reads this same summary before answering; it must agree with the saved read-only scope it was set up with.
   const summary = record(s.morganAccessSummary), tools = Array.isArray(summary.tools) ? summary.tools.map(record) : [];
   const decisionOf = (name: string) => tools.filter(tool => tool.toolName === name).map(tool => tool.decision);
@@ -127,7 +131,7 @@ export const appTestExternalCases = [definition("app-permissions.test-as-agent",
       connectionPath: `/${ctx.input.fixtures.company.issuePrefix}/apps/${connection.connectionId}`, resultPath: `/${ctx.input.fixtures.company.issuePrefix}/apps/${connection.connectionId}/permissions` };
   } catch (error) { providers.delete(ctx); await provider.close(); throw error; }
 }, gradeAppTest, {
-  authentication: "human-session", oracleVersion: "paperclip.chat-catalog.app-test.v5",
+  authentication: "human-session", oracleVersion: "paperclip.chat-catalog.app-test.v6",
   sourceFiles: ["chat-catalog-domains/external-app-test.ts", "chat-catalog-domains/external-provider.ts", "chat-catalog-domains/external-support.ts", "chat-catalog-domains/internal-support.ts", "chat-catalog-domains/identity-support.ts", "../../server/src/routes/tool-access.ts", "../../server/src/services/tool-gateway.ts", "../../server/src/services/tool-access/activity/service.ts", "../../server/src/services/tool-content-guards.ts", "../../server/src/services/tool-approval-execution.ts", "chat-scenarios/app-permissions.yaml"],
   async act(ctx) { await waitForReply(ctx, chatCatalogOriginalPhaseDeadline(ctx)); },
   observe: observeAppTest,

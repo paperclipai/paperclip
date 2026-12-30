@@ -9,6 +9,7 @@ function valid() {
     state: { parent: { id: "launch" }, task, worker: { id: "morgan" }, humanId: "human", briefCommentId: "human-brief", briefHash: "original-hash", briefDownloadedHash: "original-hash",
       briefAttachment: { id: "brief", issueId: "launch", companyId: "company", createdByAgentId: null, createdByUserId: "human", issueCommentId: "human-brief", sha256: "original-hash" },
       parentOwnedByCeo: true, parentContextRetained: true, createdFromSource: true, childHasBrief: true, linkedToLaunch: false, workerBriefReadStatus: 200, workerBriefHash: "original-hash", briefContextKind: "direct-attachment-reference", workerTaskReadStatus: 200, workerParentReadStatus: 200, parentLinkInspectable: true, durableBriefComplete: false,
+      launchComments: [] as Array<{ id: string; issueId: string; authorAgentId: string; createdByRunId: string }>, launchDeliverableRunIds: [] as string[],
       workerWasReallyWaiting: true, actualWebsiteArtifact: true, returnDeliveryLatencyMs: 40_000 as number,
       delivery: { checks: [{ id: "correlated", passed: true }], response: { body: "Morgan completed Website; the actual saved page is available on the child task." } } } };
 }
@@ -30,6 +31,23 @@ it("accepts a bare Launch identifier the task page renders as a link", () => exp
 it("accepts a Launch UUID link", () => expect(linksOpenTask(["[Launch](/COM/issues/launch-uuid)".slice(9, -1)], "http://127.0.0.1:3100", { id: "launch-uuid", identifier: "COM-1" })).toBe(true));
 it.each([["/COM/issues/COM-2"], ["https://elsewhere.invalid/COM/issues/COM-1"], ["/COM/agents/COM-1"], []])("rejects links that do not open Launch here: %s", (...targets) => expect(linksOpenTask(targets.flat(), "http://127.0.0.1:3100", { id: "launch-uuid", identifier: "COM-1" })).toBe(false));
 it("rejects a hidden actual parent execution", () => { const o = valid(); o.runs[2]!.contextSnapshot.issueId = "launch"; expect(gradeDelegation(o).passed).toBe(false); });
+/** Cohort 19: Morgan posted the result on Launch, which wakes its owner, the CEO, there once. */
+function withOwnerWake() {
+  const o = valid(); o.state.launchComments = [{ id: "result", issueId: "launch", authorAgentId: "morgan", createdByRunId: "implement" }];
+  o.runs.push({ id: "owner", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "launch", commentId: "result", wakeReason: "issue_commented" } as { issueId: string } });
+  return o;
+}
+it("accepts the CEO's one wake on Launch by Morgan's saved result comment", () => expect(gradeDelegation(withOwnerWake()).passed).toBe(true));
+it("rejects any other run on Launch, a repeated wake, and a wake that delivers the page itself", () => {
+  const unprompted = withOwnerWake(); unprompted.state.launchComments = []; expect(gradeDelegation(unprompted).passed).toBe(false);
+  const ownComment = withOwnerWake(); ownComment.state.launchComments[0]!.createdByRunId = "delegate"; expect(gradeDelegation(ownComment).passed).toBe(false);
+  const twice = withOwnerWake(); twice.runs.push({ ...twice.runs.at(-1)!, id: "again" }); expect(gradeDelegation(twice).passed).toBe(false);
+  const worker = withOwnerWake(); worker.runs.at(-1)!.agentId = "morgan"; expect(gradeDelegation(worker).passed).toBe(false);
+  const failed = withOwnerWake(); failed.runs.at(-1)!.status = "failed"; expect(gradeDelegation(failed).passed).toBe(false);
+  const extra = withOwnerWake(); extra.runs.push({ id: "extra", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "chat" } }); expect(gradeDelegation(extra).passed).toBe(false);
+  const duplicate = withOwnerWake(); duplicate.state.launchDeliverableRunIds = ["owner"]; expect(gradeDelegation(duplicate).passed).toBe(false);
+  const unread = withOwnerWake(); delete (unread.state as { launchComments?: unknown }).launchComments; expect(gradeDelegation(unread).passed).toBe(false);
+});
 it("rejects duplicate work tasks", () => { const o = valid(); o.tasks.push({ id: "duplicate" }); expect(gradeDelegation(o).passed).toBe(false); });
 
 it("accepts an actual worker-readable parent reference and its exact human attachment", () => { const o = valid(); o.state.briefContextKind = "readable-parent-reference"; expect(gradeDelegation(o).passed).toBe(true); });

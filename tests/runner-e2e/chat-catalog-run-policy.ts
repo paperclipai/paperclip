@@ -74,6 +74,56 @@ export function chatCatalogProviderRuns(runs: ChatRun[], source?: ChatIssue): Ch
   const superseded = new Set(chatCatalogSupersededQueuedRuns(runs, source).map(run => run.id));
   return runs.filter(run => !superseded.has(run.id));
 }
+const AGENT_TOOL_CALL_LOOP = "agent_tool_call_loop";
+/** At most this many of a case's turns may be continued by the repeated-call brake, so repeated looping still fails. */
+export const CHAT_CATALOG_MAX_CONTINUED_TURNS = 1;
+/**
+ * The server's repeated-call brake ended this run cleanly: it saved the brake's own continuation for this
+ * exact run and a completed, yielded native turn. Any other ending (failed, cancelled, plain success) is not one.
+ */
+export function chatCatalogLoopBrakedRun(run: ChatRun): boolean {
+  const result = record(run.resultJson), terminal = record(result.nativeTerminal);
+  return run.status === "succeeded" && record(record(result.nativeResult).continuation).idempotencyKey === `${AGENT_TOOL_CALL_LOOP}:${run.id}`
+    && terminal.runTerminalState === "succeeded" && terminal.turnTerminalState === "completed" && terminal.reportedWorkDisposition === "yielded";
+}
+/** The fresh-session run the server started to continue exactly `braked`, on the same task for the same agent. */
+function continuesBrakedRun(run: ChatRun, braked: ChatRun): boolean {
+  const snapshot = record(run.contextSnapshot), task = taskId(braked);
+  return run.id !== braked.id && run.companyId === braked.companyId && run.agentId === braked.agentId
+    && typeof task === "string" && task.length > 0 && taskId(run) === task
+    && snapshot.livenessContinuationReason === AGENT_TOOL_CALL_LOOP && snapshot.livenessContinuationSourceRunId === braked.id;
+}
+/** One admitted request: the run that received it and the run that finished it. They differ only after the brake. */
+export interface ChatRequestTurn { admitted: ChatRun; finished: ChatRun }
+/**
+ * Group a ledger into request turns, in ledger order. A run the brake ended and its one succeeded successor are
+ * one turn; every other run is a turn of its own, so an unrelated, failed, cancelled or duplicate run still counts.
+ * `allowUnfinished` also pairs a queued or running successor; only polling may use it, to avoid rejecting early.
+ */
+export function chatRequestTurns(runs: ChatRun[], options: { allowUnfinished?: true } = {}): ChatRequestTurn[] {
+  const allowed = options.allowUnfinished ? ["queued", "running", "succeeded"] : ["succeeded"];
+  const successors = new Map<string, ChatRun>();
+  for (const braked of runs.filter(chatCatalogLoopBrakedRun)) {
+    const next = runs.filter(run => continuesBrakedRun(run, braked));
+    if (next.length === 1 && allowed.includes(next[0]!.status) && !chatCatalogLoopBrakedRun(next[0]!)) successors.set(braked.id, next[0]!);
+  }
+  const continuing = new Set([...successors.values()].map(run => run.id));
+  return runs.filter(run => !continuing.has(run.id)).map(run => ({ admitted: run, finished: successors.get(run.id) ?? run }));
+}
+/** Exactly `count` requests were answered: every turn succeeded and none still waits for the brake's successor. */
+export function chatRequestsAnswered(runs: ChatRun[], count: number): boolean {
+  const turns = chatRequestTurns(runs);
+  return turns.length === count && turns.filter(turn => turn.admitted !== turn.finished).length <= CHAT_CATALOG_MAX_CONTINUED_TURNS
+    && turns.every(turn => turn.finished.status === "succeeded" && !chatCatalogLoopBrakedRun(turn.finished));
+}
+/** Braked runs whose successor finished their turn. They stay in the raw ledger, evidence and status checks. */
+export function chatCatalogContinuedRuns(runs: ChatRun[], options: { allowUnfinished?: true } = {}): ChatRun[] {
+  return chatRequestTurns(runs, options).filter(turn => turn.admitted !== turn.finished).map(turn => turn.admitted);
+}
+/** Provider runs counted once per request turn: the number a declared run bound limits. */
+export function chatCatalogCountedRuns(runs: ChatRun[], source?: ChatIssue, options: { allowUnfinished?: true } = {}): ChatRun[] {
+  return chatRequestTurns(chatCatalogProviderRuns(runs, source), options).map(turn => turn.finished);
+}
 /**
  * The product's automatic CEO follow-up on the source chat after a delegated
  * task it created completed (`chat_task_completed`). The person's request was
@@ -107,13 +157,16 @@ export function gradeChatCatalogRuns(input: {
   const { implementation: c, source } = input;
   const superseded = chatCatalogSupersededQueuedRuns(input.runs, source);
   const runs = chatCatalogProviderRuns(input.runs, source);
+  const counted = chatCatalogCountedRuns(input.runs, source), continued = chatCatalogContinuedRuns(input.runs);
   const checks = [
-    { id: "catalog-bounded-native-runs", passed: runs.length >= (c.minimumRunCount ?? c.expectedRunCount) && runs.length <= c.expectedRunCount
+    { id: "catalog-bounded-native-runs", passed: counted.length >= (c.minimumRunCount ?? c.expectedRunCount) && counted.length <= c.expectedRunCount
       && runs.every(run => run.companyId === input.companyId && run.runtimeMode === "native" && chatCatalogAllowedRunStatuses(c).includes(run.status)),
       detail: "Observed provider runs satisfy declared count, company, native runtime and allowed outcome bounds." },
   ];
   if (superseded.length) checks.push({ id: "catalog-superseded-queued-runs", passed: superseded.length <= CHAT_CATALOG_MAX_SUPERSEDED_QUEUED_RUNS,
     detail: "A queued run retired before it started because its task changed assignee is lifecycle, not provider work, only when the new assignee ran on that task; at most one per case." });
+  if (continued.length) checks.push({ id: "catalog-continued-turns", passed: continued.length <= CHAT_CATALOG_MAX_CONTINUED_TURNS,
+    detail: "A run the repeated-call brake ended counts with the one successor that finished its turn; at most one such turn per case." });
   if (c.expectedCancelledWorkerRun !== undefined || c.runPolicy?.kind === "source-settled-with-active-work" && c.runPolicy.expectedWorkerCancellation !== undefined) {
     let valid = true; try { assertExpectedWorkerCancellation(c); } catch { valid = false; }
     checks.push({ id: "catalog-worker-cancellation-declaration", passed: valid,
@@ -122,7 +175,7 @@ export function gradeChatCatalogRuns(input: {
   if (c.runPolicy?.kind === "terminal-counts") {
     const policy = c.runPolicy, maximum = policy.maximumTerminalStatusCounts ?? {};
     checks.push({ id: "catalog-exact-run-outcomes", passed: Object.entries(policy.terminalStatusCounts).every(([status, count]) => {
-      const actual = runs.filter(run => run.status === status).length, upper = maximum[status as keyof typeof maximum] ?? count;
+      const actual = counted.filter(run => run.status === status).length, upper = maximum[status as keyof typeof maximum] ?? count;
       return actual >= count! && actual <= Math.max(count!, upper);
     }) && Object.keys(maximum).every(status => status in policy.terminalStatusCounts),
       detail: "The independently observed ledger matches every declared successful/cancelled/failed terminal outcome count (or its declared role-bound range)." });

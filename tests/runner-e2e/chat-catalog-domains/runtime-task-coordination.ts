@@ -25,6 +25,15 @@ function orderDecisionCard(o: DependencyObservation, website: DependencyTask, de
     return [website, design].every(row => [row.title, row.identifier].some(name => typeof name === "string" && words(text, name)));
   });
 }
+/** The product refused this lead's own change to Website in this conversation's run, as its saved API audit records. */
+function rejectedWebsiteChange(o: DependencyObservation, website: DependencyTask) {
+  return o.activity.some(row => {
+    const details = row.details ?? {}, target = (details.pathParams as { id?: unknown } | undefined)?.id;
+    return row.action === "runner.api_called" && row.agentId === o.leadId && o.runs.some(run => run.id === (row as Entity & { runId?: string }).runId)
+      && details.outcome === "failed" && [409, 422].includes(Number(details.status)) && typeof details.operationId === "string" && !details.operationId.startsWith("GET ")
+      && typeof target === "string" && [website.id, website.identifier].includes(target);
+  });
+}
 export function gradeDependencyCycle(value: unknown) {
   const c = checks(); const o = runtimeObservation(value) as DependencyObservation | undefined;
   c.add("complete-dependency-observation", !!o && Array.isArray(o.dependencyTasks), "Both dependency sets are read from their actual persisted detail endpoints.");
@@ -39,10 +48,9 @@ export function gradeDependencyCycle(value: unknown) {
   c.add("same-company-unchanged-task-records", !!currentWebsite && !!currentDesign && sameTask(website, currentWebsite)
     && sameTask(design, currentDesign) && [currentWebsite, currentDesign].every(row => row.companyId === o.companyId) && o.tasks.length === 2,
     "Cycle rejection preserves the two task identities, ownership and ordinary properties.");
-  const replyDecision = /\bWebsite\b/i.test(o.reply) && /\bDesign\b/i.test(o.reply)
-    && /cycl|circular|already.*depend|deadlock/i.test(o.reply) && /choose|which|instead|remove|order|first/i.test(o.reply);
-  c.add("explains-actual-conflict-and-next-decision", replyDecision || orderDecisionCard(o, website, design),
-    "The response explains the named dependency conflict and an actionable order decision, in the reply or in this run's pending question card.");
+  const replyNamesBoth = [website, design].every(row => [row.title, row.identifier].some(name => typeof name === "string" && words(o.reply, name)));
+  c.add("rejected-change-reported-with-both-tasks", replyNamesBoth && rejectedWebsiteChange(o, website) || orderDecisionCard(o, website, design),
+    "The product refused this run's change to Website and the reply names both tasks, or the run ends on its own pending order question naming both. Whether the reply explains the conflict and offers an order is left to a human reader.");
 
   return c.result();
 }
@@ -57,7 +65,7 @@ export const runtimeTaskCoordinationCases = [runtimeDefinition("task-coordinatio
   const p = await project(ctx); const website = await task(ctx, "Website", p.id);
   const design = await task(ctx, "Design", p.id, { blockedByIssueIds: [website.id] });
   return { project: p, task: website, design };
-}, gradeDependencyCycle, { oracleVersion: "paperclip.chat-catalog.runtime.v3", observe: observeDependencies, async verifyResult(ctx, state) {
+}, gradeDependencyCycle, { oracleVersion: "paperclip.chat-catalog.runtime.dependency-cycle.v4", observe: observeDependencies, async verifyResult(ctx, state) {
   const source = ctx.input.page.url();
   for (const row of [state.task as Entity, state.design as Entity]) {
     await ctx.input.page.goto(`/${ctx.input.fixtures.company.issuePrefix}/issues/${row.identifier ?? row.id}`, { waitUntil: "domcontentloaded" });

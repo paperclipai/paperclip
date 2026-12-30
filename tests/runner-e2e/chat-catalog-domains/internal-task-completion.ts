@@ -1,4 +1,5 @@
 import { conversationComposer } from "../chat-task-navigation.js";
+import { showPropertyRow } from "../product-journeys/task-panel.js";
 import { createHash } from "node:crypto";
 import { expect } from "@playwright/test";
 import type { ChatCatalogCase } from "../chat-catalog-contract.js";
@@ -99,7 +100,7 @@ function completionGate(): ChatCatalogCase {
     return { project: p, task: saved.task, worker, reviewerId: reviewer.id };
   }, gradeCompletionGate);
   return { ...base, oracleVersion: "paperclip.chat-catalog.completion-with-gate.v2", authentication: "human-session", expectedRunCount: 3, minimumRunCount: 2, attemptTimeoutMs: 660_000,
-    sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-task-completion.ts", "chat-catalog-domains/identity-auth.ts", "chat-catalog-domains/api-read-receipts.ts"],
+    sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-task-completion.ts", "product-journeys/task-panel.ts", "chat-catalog-domains/identity-auth.ts", "chat-catalog-domains/api-read-receipts.ts"],
     async observe(ctx, state): Promise<CompletionObservation> {
       const o = await observeInternal(ctx, state); const id = entity(state, "task").id;
       const [reviewTask, attachments, interactions] = await Promise.all([
@@ -124,7 +125,8 @@ function completionGate(): ChatCatalogCase {
       const o = value as CompletionObservation; const source = ctx.input.page.url(); const t = o.reviewTask;
       await ctx.input.page.goto(new URL(`/${ctx.input.fixtures.company.issuePrefix}/issues/${t.identifier ?? t.id}`, o.origin).href, { waitUntil: "domcontentloaded" });
       await expect(ctx.input.page.getByRole("heading", { name: t.title!, exact: true }).first()).toBeVisible();
-      await expect(ctx.input.page.getByText(/Riley/, { exact: false }).first()).toBeVisible();
+      // The side panel remembers being closed, so open it through its own control before reading the reviewer.
+      await expect(await showPropertyRow(ctx.input.page, "Reviewers")).toContainText("Riley");
       await ctx.input.evidence("chat-catalog-pending-independent-review-opened.json", { taskId: t.id, reviewerId: state.reviewerId, status: t.status, url: ctx.input.page.url() });
       await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(conversationComposer(ctx.input.page)).toBeVisible();
     },
