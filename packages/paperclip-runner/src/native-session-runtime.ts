@@ -2706,7 +2706,6 @@ export async function executeNativeSession(
     // usable. Keep its terminal fingerprint so replay cannot execute it twice.
     persistedSession = { ...persistedSession, terminal: null };
   }
-  let warmFirstTurnInputsSettled = false;
   let prefetchedWarmFirstTurnInputs: Promise<[string | undefined, string | null | undefined]> | null = null;
   if (options.existingSession) {
     if (options.existingSession.attachRun === undefined) {
@@ -2731,9 +2730,7 @@ export async function executeNativeSession(
       prefetchedWarmFirstTurnInputs = Promise.all([
         Promise.resolve().then(() => options.prepareWakeAttachmentPrompt?.()),
         Promise.resolve().then(() => options.getFirstTurnQueuedInput?.()),
-      ]).finally(() => {
-        warmFirstTurnInputsSettled = true;
-      });
+      ]);
       void prefetchedWarmFirstTurnInputs.catch(() => undefined);
     }
     // Attaching can fail even after the retained session's identity passes the
@@ -3111,7 +3108,6 @@ export async function executeNativeSession(
     };
     let earlyWarmPreTurnSnapshot: PersistedNativeSession | null = null;
     let earlyWarmPreTurnCheckpoint: Promise<void> | null = null;
-    let earlyWarmCheckpointCoveredFirstTurnInputs = false;
     if (
       options.existingSession !== undefined &&
       persistedSession === null &&
@@ -3119,11 +3115,7 @@ export async function executeNativeSession(
       reconciledRecoveryCheckpoint === null
     ) {
       earlyWarmPreTurnSnapshot = await session.snapshot();
-      if (
-        !(earlyWarmPreTurnSnapshot.semanticResult && earlyWarmPreTurnSnapshot.terminal) &&
-        (prefetchedWarmFirstTurnInputs === null || warmFirstTurnInputsSettled)
-      ) {
-        earlyWarmCheckpointCoveredFirstTurnInputs = prefetchedWarmFirstTurnInputs !== null && warmFirstTurnInputsSettled;
+      if (!(earlyWarmPreTurnSnapshot.semanticResult && earlyWarmPreTurnSnapshot.terminal)) {
         earlyWarmPreTurnCheckpoint = persistCheckpoint(earlyWarmPreTurnSnapshot);
         void earlyWarmPreTurnCheckpoint.catch(() => undefined);
       }
@@ -3617,17 +3609,12 @@ export async function executeNativeSession(
       // abandoned consumer will reject when its stream closes. Without a handler
       // that later rejection becomes process-fatal under Node's strict policy.
       void consuming.catch(() => undefined);
-      let warmInputsCoveredByDeferredCheckpoint = earlyWarmCheckpointCoveredFirstTurnInputs;
+      const hasAsyncPreTurnInputCallbacks =
+        options.prepareWakeAttachmentPrompt !== undefined ||
+        options.getFirstTurnQueuedInput !== undefined;
       let deferredWarmPreTurnCheckpoint: Promise<void> | null =
         deferLiveWarmPreTurnCheckpoint
-          ? (earlyWarmPreTurnCheckpoint ??
-            (prefetchedWarmFirstTurnInputs === null || warmFirstTurnInputsSettled
-              ? (() => {
-                  warmInputsCoveredByDeferredCheckpoint =
-                    prefetchedWarmFirstTurnInputs !== null && warmFirstTurnInputsSettled;
-                  return persistCheckpoint(recoveredSnapshot);
-                })()
-              : null))
+          ? (earlyWarmPreTurnCheckpoint ?? persistCheckpoint(recoveredSnapshot))
           : earlyWarmPreTurnCheckpoint;
       earlyWarmPreTurnCheckpoint = null;
       if (deferredWarmPreTurnCheckpoint) {
@@ -3769,15 +3756,9 @@ export async function executeNativeSession(
           // waited before submission.
           if (recovered && !deferLiveWarmPreTurnCheckpoint) {
             await checkpoint();
-          } else if (
-            deferLiveWarmPreTurnCheckpoint &&
-            (options.prepareWakeAttachmentPrompt !== undefined ||
-              options.getFirstTurnQueuedInput !== undefined)
-          ) {
+          } else if (deferLiveWarmPreTurnCheckpoint && hasAsyncPreTurnInputCallbacks) {
             await settleDeferredWarmCheckpoint();
-            if (!warmInputsCoveredByDeferredCheckpoint) {
-              await checkpoint();
-            }
+            await checkpoint();
           }
           const startedTaskTurn = await session.startTurn({
             message: { role: "user", text: JSON.stringify(modelEnvelope) },

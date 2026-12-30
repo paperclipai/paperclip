@@ -411,14 +411,14 @@ export async function assertNativeRunnerCheckpointOwner(tx: CheckpointTransactio
 
 const ACTIVE_OWNER_CHECKPOINT_SAVE_SQL = `
   with locked_owner as (
-    select lease_expires_at, controller_generation, lease_owner from native_run_finalizations
+    select lease_expires_at from native_run_finalizations
     where company_id = $1::uuid and issue_id = $2::uuid and run_id = $3::uuid and controller_boot_id = $4::text
-      and ($5::integer is null or controller_generation = $5::integer)
-      and ($6::text is null or lease_owner = $6::text)
+      and controller_generation = $5::integer
+      and lease_owner = $6::text
       and lease_owner is not null
     for update
   ), owner as (
-    select controller_generation, lease_owner from locked_owner where lease_expires_at > clock_timestamp()
+    select 1 from locked_owner where lease_expires_at > clock_timestamp()
   ), header as (
     select material from "native_runner_checkpoints"
     where $10::boolean and (select count(*) from owner) = 1
@@ -451,9 +451,7 @@ const ACTIVE_OWNER_CHECKPOINT_SAVE_SQL = `
     select pg_notify($13::text, payload) from admitted cross join jsonb_array_elements_text($14::jsonb) as notification(payload)
   )
   select (select count(*)::int from owner) as owned, (select count(*)::int from admitted) as admitted,
-    (select count(*)::int from written) as written, (select count(*)::int from notified) as notified,
-    (select controller_generation from owner limit 1) as resolved_generation,
-    (select lease_owner from owner limit 1) as resolved_lease_owner`;
+    (select count(*)::int from written) as written, (select count(*)::int from notified) as notified`;
 
 const localWrittenUpgradeHeaders = new Map<string, {
   headerCiphertext: string;
@@ -502,51 +500,36 @@ export function clearLocalWrittenUpgradeHeader(binding: Binding): void {
 
 export function nativeRunnerCheckpointWriter(
   db: Db,
-  initialOwner: Omit<NativeRunnerCheckpointOwner, "generation" | "leaseOwner"> & {
-    generation: number | null;
-    leaseOwner: string | null;
-  },
-  options?: {
-    resolveOwner?: () => Promise<{ generation: number; leaseOwner: string }>;
-    onPinnedOwner?: (resolved: { generation: number; leaseOwner: string }) => void;
-  },
+  owner: NativeRunnerCheckpointOwner,
 ) {
   const persistenceDb = checkpointDb(db);
-  const mutableOwner = { ...initialOwner };
   let previousWork = new Set<string>();
   let leaseExpiredOrSettled = false;
   return async (checkpoint: DurablePrpCheckpoint): Promise<void> => {
-    if (checkpoint.runId !== mutableOwner.runId) throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
-    const changed = await encryptParts(mutableOwner, checkpoint.changedRecords);
+    if (checkpoint.runId !== owner.runId) throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
+    const changed = await encryptParts(owner, checkpoint.changedRecords);
     const hasNewWork = checkpoint.workCommandIds.some(id => !previousWork.has(id));
     const touchesHeader = checkpoint.reset || checkpoint.changedRecords.has("header") || checkpoint.removedRecords.includes("header");
     const routine = !touchesHeader && checkpoint.removedRecords.length === 0 && !checkpoint.predecessor;
-    if (!leaseExpiredOrSettled && changed.length > 0 && mutableOwner.runId === mutableOwner.authorityRunId) {
-      const recovery = { companyId: mutableOwner.companyId, runId: mutableOwner.runId };
+    if (!leaseExpiredOrSettled && owner.leaseOwner !== null && changed.length > 0 && owner.runId === owner.authorityRunId) {
+      const recovery = { companyId: owner.companyId, runId: owner.runId };
       try {
         const [saved] = await persistenceDb.$client.unsafe<{
           owned: number;
           admitted: number;
           written: number;
-          resolved_generation: number | null;
-          resolved_lease_owner: string | null;
         }[]>(
           ACTIVE_OWNER_CHECKPOINT_SAVE_SQL, [
-            mutableOwner.companyId, mutableOwner.issueId, mutableOwner.runId, mutableOwner.bootId,
-            mutableOwner.generation === null ? null : String(mutableOwner.generation),
-            mutableOwner.leaseOwner,
+            owner.companyId, owner.issueId, owner.runId, owner.bootId,
+            String(owner.generation),
+            owner.leaseOwner,
             JSON.stringify(changed.map(part => ({ part: part.part, material: part.material }))),
             JSON.stringify(checkpoint.removedRecords), checkpoint.reset, touchesHeader,
             checkpoint.predecessor?.runId ?? null, checkpoint.predecessor?.normalizedSessionId ?? null,
             DATABASE_WORK_CHANNEL, JSON.stringify(routine ? [] : liveRunRecoveryCommitNotifications(persistenceDb, recovery))]);
         if (saved?.admitted === 1 && saved.written === changed.length) {
-          if ((mutableOwner.generation === null || mutableOwner.leaseOwner === null) && saved.resolved_generation !== null && saved.resolved_lease_owner) {
-            mutableOwner.generation = saved.resolved_generation;
-            mutableOwner.leaseOwner = saved.resolved_lease_owner;
-            options?.onPinnedOwner?.({ generation: saved.resolved_generation, leaseOwner: saved.resolved_lease_owner });
-          }
           previousWork = new Set(checkpoint.workCommandIds);
-          recordLocalUpgradeHeader(mutableOwner as NativeRunnerCheckpointOwner, checkpoint, changed);
+          recordLocalUpgradeHeader(owner, checkpoint, changed);
           return;
         }
         if (saved?.owned !== 1) leaseExpiredOrSettled = true;
@@ -554,14 +537,6 @@ export function nativeRunnerCheckpointWriter(
         if (!routine) publishLiveRunRecoverySettled(persistenceDb, recovery);
       }
     }
-    if (mutableOwner.generation === null || mutableOwner.leaseOwner === null) {
-      const resolved = await options?.resolveOwner?.();
-      if (!resolved?.leaseOwner) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
-      mutableOwner.generation = resolved.generation;
-      mutableOwner.leaseOwner = resolved.leaseOwner;
-      options?.onPinnedOwner?.(resolved);
-    }
-    const owner = mutableOwner as NativeRunnerCheckpointOwner;
     await persistenceDb.transaction(async tx => {
       if (owner.runId !== owner.authorityRunId) {
         await lockSourceRecoveryCoordinators(tx, owner.companyId, [owner.runId, owner.authorityRunId]);
@@ -709,81 +684,34 @@ export async function registerNativeRunnerCheckpoint(input: {
   }
   const boundWriters = writers;
   const boundPending = pendingByRun;
-  let pinnedFromSave: { generation: number; leaseOwner: string } | null = null;
-  let provisionalEntry: { fence: string; write: ReturnType<typeof nativeRunnerCheckpointWriter> } | null = null;
-  let ownerLookupPromise: Promise<{ generation: number; leaseOwner: string }> | null = null;
-  const lookupOwner = () => {
-    if (pinnedFromSave) return Promise.resolve(pinnedFromSave);
-    if (!ownerLookupPromise) {
-      ownerLookupPromise = (async () => {
-        const [owner] = await input.db.select().from(nativeRunFinalizations).where(and(
-          eq(nativeRunFinalizations.companyId, input.binding.companyId),
-          eq(nativeRunFinalizations.issueId, input.binding.issueId),
-          eq(nativeRunFinalizations.runId, authorityRunId),
-          eq(nativeRunFinalizations.controllerBootId, input.bootId),
-          gt(nativeRunFinalizations.leaseExpiresAt, sql`now()`)));
-        if (!owner?.leaseOwner) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
-        const resolved = { generation: owner.controllerGeneration, leaseOwner: owner.leaseOwner };
-        pinnedFromSave ??= resolved;
-        return resolved;
-      })();
-    }
-    return ownerLookupPromise;
-  };
-  if (authorityRunId === input.binding.runId && !boundWriters.has(input.binding.runId)) {
-    const provisionalWrite = nativeRunnerCheckpointWriter(
-      input.db,
-      { ...input.binding, authorityRunId, bootId: input.bootId, generation: null, leaseOwner: null },
-      {
-        resolveOwner: lookupOwner,
-        onPinnedOwner: (resolved) => {
-          pinnedFromSave = resolved;
-          if (provisionalEntry && boundWriters.get(input.binding.runId) === provisionalEntry) {
-            provisionalEntry.fence = JSON.stringify([authorityRunId, input.bootId, resolved.generation, resolved.leaseOwner]);
-          }
-        },
-      },
-    );
-    provisionalEntry = {
-      fence: JSON.stringify([authorityRunId, input.bootId, "provisional"]),
-      write: async (checkpoint) => {
-        try {
-          await provisionalWrite(checkpoint);
-        } catch (error) {
-          if (pinnedFromSave?.leaseOwner) {
-            void input.onFailure?.(authorityRunId, pinnedFromSave.leaseOwner).catch(() => undefined);
-          }
-          throw error;
-        }
-      },
-    };
-    boundWriters.set(input.binding.runId, provisionalEntry);
-  }
   const registrationWork = (async () => {
-    try {
-      const resolved = await lookupOwner();
-      const fence = JSON.stringify([authorityRunId, input.bootId, resolved.generation, resolved.leaseOwner]);
-      if (provisionalEntry && boundWriters.get(input.binding.runId) === provisionalEntry) {
-        provisionalEntry.fence = fence;
-        return;
-      }
-      if (boundWriters.get(input.binding.runId)?.fence !== fence) {
-        const write = nativeRunnerCheckpointWriter(input.db, {
-          ...input.binding, authorityRunId, bootId: input.bootId, generation: resolved.generation, leaseOwner: resolved.leaseOwner,
-        });
-        boundWriters.set(input.binding.runId, { fence, write: async checkpoint => {
-          try { await write(checkpoint); }
-          catch (error) {
-            void input.onFailure?.(authorityRunId, resolved.leaseOwner).catch(() => undefined);
+    const [owner] = await input.db.select().from(nativeRunFinalizations).where(and(
+      eq(nativeRunFinalizations.companyId, input.binding.companyId),
+      eq(nativeRunFinalizations.issueId, input.binding.issueId),
+      eq(nativeRunFinalizations.runId, authorityRunId),
+      eq(nativeRunFinalizations.controllerBootId, input.bootId),
+      gt(nativeRunFinalizations.leaseExpiresAt, sql`now()`)));
+    if (!owner?.leaseOwner) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
+    const fence = JSON.stringify([authorityRunId, input.bootId, owner.controllerGeneration, owner.leaseOwner]);
+    if (boundWriters.get(input.binding.runId)?.fence !== fence) {
+      const write = nativeRunnerCheckpointWriter(input.db, {
+        ...input.binding,
+        authorityRunId,
+        bootId: input.bootId,
+        generation: owner.controllerGeneration,
+        leaseOwner: owner.leaseOwner,
+      });
+      boundWriters.set(input.binding.runId, {
+        fence,
+        write: async (checkpoint) => {
+          try {
+            await write(checkpoint);
+          } catch (error) {
+            void input.onFailure?.(authorityRunId, owner.leaseOwner!).catch(() => undefined);
             throw error;
           }
-        } });
-      }
-    } catch (error) {
-      if (provisionalEntry && boundWriters.get(input.binding.runId) === provisionalEntry) {
-        boundWriters.delete(input.binding.runId);
-      }
-      throw error;
+        },
+      });
     }
   })();
   boundPending.set(input.binding.runId, registrationWork);

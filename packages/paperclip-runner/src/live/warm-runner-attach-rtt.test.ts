@@ -2122,8 +2122,8 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
               retainedFenceSession = next;
             },
             prepareWakeAttachmentPrompt: async () => {
-              await delay(20);
-              takenOverDuringInputPrep = true;
+              // Settles immediately during prefetch before the first pre-turn checkpoint,
+              // proving that takeover after the initial checkpoint still blocks startTurn.
               return "";
             },
             resolveMissingResult: async () => makeStructuredRunResult("Should not submit"),
@@ -2131,6 +2131,10 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
               async openRun() {},
               async checkpointSession() {
                 run2Checkpoints += 1;
+                if (run2Checkpoints === 1) {
+                  takenOverDuringInputPrep = true;
+                  return;
+                }
                 if (takenOverDuringInputPrep) {
                   throw new Error("native_runner_checkpoint_owner_lost");
                 }
@@ -2160,7 +2164,7 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
           }),
         ).rejects.toThrow("native_runner_checkpoint_owner_lost");
         expect(takenOverDuringInputPrep).toBe(true);
-        expect(run2Checkpoints).toBeGreaterThanOrEqual(1);
+        expect(run2Checkpoints).toBe(2);
         // The stale owner NEVER submitted `turn.start` to the warm runner!
         expect(warmTurnStartDispatches).toBe(1);
       } finally {

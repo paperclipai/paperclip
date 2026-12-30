@@ -6433,6 +6433,21 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
     } catch (error) {
       const failure = error instanceof Error ? error : new Error(String(error));
+      if (overlappedRegistrationPromise || overlappedPreparePromise) {
+        const [settledRegistration] = await Promise.allSettled([
+          overlappedRegistrationPromise,
+          overlappedPreparePromise,
+        ]);
+        overlappedRegistrationPromise = null;
+        overlappedPreparePromise = null;
+        if (
+          registration === null &&
+          settledRegistration.status === "fulfilled" &&
+          settledRegistration.value
+        ) {
+          registration = settledRegistration.value;
+        }
+      }
       // The future route is ours from registration onward, including failures
       // in template construction, capability admission, and result waiting.
       // Keep the prior release owned by close until its handoff is confirmed.
