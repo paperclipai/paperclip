@@ -61,6 +61,8 @@ import { prepareHeartbeatRuntimeServiceIntents, startHeartbeatRuntimeServices, r
 import { bindHeartbeatRunnerHomeMode, buildHeartbeatWorkspaceConfiguration, prepareHeartbeatExecutionConfiguration } from "./heartbeat/execution-configuration.js";
 import {
   createHeartbeatWarmSpeculationCoordinator,
+  startEarlyWarmAiAndAccessPrefetch,
+  type EarlyWarmAiAndAccessPrefetch,
   type WarmPrepareSpeculation,
 } from "./heartbeat/warm-prepare-speculation.js";
 import { defaultWarmTurnPrepareCache, type WarmTurnEarlyFingerprintPrefetch } from "./heartbeat/warm-turn-prepare-cache.js";
@@ -117,7 +119,11 @@ import {
   createHeartbeatScheduling,
   formatIssueIdentifierLink,
 } from "./heartbeat/scheduling.js";
-import { canApplyTaskWorkspaceSelectionAtAdmission, taskWorkspaceRuntimeSelectionEnabled } from "./execution-workspace-policy.js";
+import {
+  canApplyTaskWorkspaceSelectionAtAdmission,
+  parseProjectExecutionWorkspacePolicy,
+  taskWorkspaceRuntimeSelectionEnabled,
+} from "./execution-workspace-policy.js";
 import { agentExecutionStopBlocker } from "./agent-execution-stop.js";
 import {
   cancelHeartbeatNativeRun,
@@ -2120,6 +2126,9 @@ export function heartbeatService(
     let legacyPreparationFailedBeforeDispatch = false;
     let persistUsageCaptureFailure: (() => Promise<void>) | undefined;
     let earlyWarmFingerprintPrefetch = null as WarmTurnEarlyFingerprintPrefetch | null;
+    let earlyWarmAiAndAccessPrefetch = null as EarlyWarmAiAndAccessPrefetch<
+      import("./environment-run-orchestrator.js").VerifiedEnvironmentAccessProof
+    > | null;
     let wave1InstanceSettingsPromise: ReturnType<typeof instanceSettings.get> | null = null;
     const initialAttempt = await loadInitialRunAttempt({
       db,
@@ -2448,6 +2457,85 @@ export function heartbeatService(
         await releaseIssueExecutionAndPromote((await getRun(run.id))!, { suppressImmediateRecovery: true });
         await finalizeAgentStatus(agent.id, "succeeded");
         return;
+      }
+
+      if (
+        !earlyWarmFingerprintPrefetch &&
+        wave1?.hintedIssueId &&
+        wave1.issueContext &&
+        wave1.issueContext.workMode !== "skill_test"
+      ) {
+        const wave1RunContext = parseObject(run.contextSnapshot);
+        const earlyTaskEnvId =
+          parseIssueExecutionWorkspaceSettings(wave1.issueContext.executionWorkspaceSettings, {
+            includeEnvironmentId: true,
+          })?.environmentId ?? null;
+        const earlySelectedEnvironmentId =
+          earlyTaskEnvId ?? agent.defaultEnvironmentId ?? undefined;
+        const earlyDerivedCommentId = deriveCommentId(wave1RunContext);
+        const earlyWakeCommentIds = [
+          ...new Set([
+            ...wave1.hintedWakeCommentIds,
+            ...extractWakeCommentIds(wave1RunContext),
+            ...(earlyDerivedCommentId ? [earlyDerivedCommentId] : []),
+          ]),
+        ];
+        earlyWarmFingerprintPrefetch =
+          defaultWarmTurnPrepareCache.startEarlyFingerprintPrefetch(db, {
+            key: {
+              companyId: agent.companyId,
+              agentId: agent.id,
+              issueId: wave1.hintedIssueId,
+            },
+            selectedEnvironmentId: earlySelectedEnvironmentId,
+            wakeCommentIds: earlyWakeCommentIds,
+          });
+      }
+      if (earlyWarmFingerprintPrefetch && wave1?.issueContext) {
+        const wave1RunContext = parseObject(run.contextSnapshot);
+        const earlyTaskEnvId =
+          parseIssueExecutionWorkspaceSettings(wave1.issueContext.executionWorkspaceSettings, {
+            includeEnvironmentId: true,
+          })?.environmentId ?? null;
+        const earlySelectedEnvironmentId =
+          earlyTaskEnvId ?? agent.defaultEnvironmentId ?? null;
+        const earlySavedProfile = parseObject(run.runnerProfileJson);
+        earlyWarmAiAndAccessPrefetch = startEarlyWarmAiAndAccessPrefetch(db, {
+          run,
+          agent,
+          issueContext: wave1.issueContext,
+          contextSnapshot: wave1RunContext,
+          earlyFingerprintPrefetch: earlyWarmFingerprintPrefetch,
+          selectedEnvironmentId: earlySelectedEnvironmentId,
+          candidateEnvironment: wave1.candidateEnvironment,
+          localEnvironmentId: wave1.localEnvironment?.id ?? null,
+          adoptingLiveRunner: adoptsLiveRemoteRunner({
+            run,
+            restartRecovery: runOptions.nativeRestartRecovery,
+            leaseOwner: runOptions.nativeLeaseOwner,
+          }),
+          routerHasPersistedInput:
+            Object.keys(parseObject(earlySavedProfile.nativeExecutionInput)).length > 0,
+          persistedRouterPoolId: readNonEmptyString(earlySavedProfile.aiRouterPoolId),
+          pluginWorkerManager,
+          resolveResponsibleUserId: () =>
+            resolveResponsibleUserIdForRun({
+              run,
+              contextSnapshot: wave1RunContext,
+              issueContext: wave1.issueContext,
+              routineEnvContext: null,
+              preloadedWakeupRequest: wave1.sidecar.wakeupRequest,
+              preloadedWakeComments: wave1.wakeComments,
+            }),
+          preverifyEnvironmentAccess: ({ environmentId, actingUserId }) =>
+            envOrchestrator.preverifyEnvironmentAccess({
+              companyId: agent.companyId,
+              environmentId,
+              agentId: agent.id,
+              actingUserId,
+            }),
+          time: timePreparation,
+        });
       }
 
       const { wave2, preparedConversation } = await maybeExecuteWarmAttemptWave2({
@@ -3184,16 +3272,23 @@ export function heartbeatService(
             (!boundSourceWorkspace && !taskWorkspaceIntentRow?.intent && !issueContext?.projectWorkspaceId
               ? taskProjectContext
               : null);
+          const parsedRawWorkspacePolicy = workspacePolicyContext?.hasWorkspace
+            ? parseProjectExecutionWorkspacePolicy(
+                workspacePolicyContext.executionWorkspacePolicy,
+              )
+            : null;
           const [parsedProjectExecutionWorkspacePolicy, retainedTrust] = await Promise.all([
             workspacePolicyContext?.hasWorkspace
-              ? retryIdempotentDatabaseOperation(() =>
-                  effectiveProjectWorkspacePolicy(
-                    db,
-                    agent.companyId,
-                    workspacePolicyContext.executionWorkspacePolicy,
-                    workspacePolicyContext.hasGitSource,
-                  ),
-                )
+              ? parsedRawWorkspacePolicy?.storageProviderPluginId !== undefined
+                ? retryIdempotentDatabaseOperation(() =>
+                    effectiveProjectWorkspacePolicy(
+                      db,
+                      agent.companyId,
+                      workspacePolicyContext.executionWorkspacePolicy,
+                      workspacePolicyContext.hasGitSource,
+                    ),
+                  )
+                : Promise.resolve(parsedRawWorkspacePolicy)
               : Promise.resolve(sourcelessProjectWorkspacePolicy(workspacePolicyContext?.executionWorkspacePolicy)),
             timePreparation("trust_preset", () =>
               resolveAndRetainRunTrustPreset(db, {
@@ -3543,6 +3638,7 @@ export function heartbeatService(
         candidateEnvironment: wave1?.candidateEnvironment ?? null,
         pluginWorkerManager,
         earlyFingerprintPrefetch: earlyWarmFingerprintPrefetch,
+        earlyAiAndAccessPrefetch: earlyWarmAiAndAccessPrefetch,
         bindHomeMode: bindHeartbeatRunnerHomeMode,
       });
       let prefetchedWarm: WarmPrepareSpeculation | null = warmSpeculation.readCurrent();
@@ -3558,9 +3654,33 @@ export function heartbeatService(
       >>>;
       let workspaceSelection: Awaited<ReturnType<typeof selectWorkspace>>;
       let executionConfiguration: Awaited<ReturnType<typeof prepareHeartbeatExecutionConfiguration>>;
+      const earlyMatchedEnvAccessPromise =
+        earlyWarmAiAndAccessPrefetch?.consumeEnvironmentAccessIfMatching(
+          responsibleUserId ?? null,
+        ) ?? null;
       let preverifiedEnvironmentAccessPromise: Promise<
         import("./environment-run-orchestrator.js").VerifiedEnvironmentAccessProof | null
-      > | null = null;
+      > | null =
+        earlyMatchedEnvAccessPromise ??
+        (wave1?.candidateEnvironment &&
+        wave1.candidateEnvironment.status === "active" &&
+        wave1.candidateEnvironment.driver !== "local" &&
+        wave1.candidateEnvironment.id !== wave1.localEnvironment?.id
+          ? envOrchestrator
+              .preverifyEnvironmentAccess({
+                companyId: agent.companyId,
+                environmentId: wave1.candidateEnvironment.id,
+                agentId: agent.id,
+                actingUserId: responsibleUserId ?? null,
+              })
+              .catch(() => null)
+          : null);
+      const preverifiedEnvironmentId =
+        earlyMatchedEnvAccessPromise && earlyWarmAiAndAccessPrefetch?.environmentId
+          ? earlyWarmAiAndAccessPrefetch.environmentId
+          : preverifiedEnvironmentAccessPromise && wave1?.candidateEnvironment
+            ? wave1.candidateEnvironment.id
+            : null;
       try {
         preparedTaskAndEnvironment = await executeParallelTaskAndEnvironmentPreparation({
           context,
@@ -3592,14 +3712,18 @@ export function heartbeatService(
             workspaceSelection.selectedEnvironmentId &&
           workspaceSelection.selectedEnvironmentForConfig.status === "active"
         ) {
-          preverifiedEnvironmentAccessPromise = envOrchestrator
-            .preverifyEnvironmentAccess({
-              companyId: agent.companyId,
-              environmentId: workspaceSelection.selectedEnvironmentId,
-              agentId: agent.id,
-              actingUserId: responsibleUserId ?? null,
-            })
-            .catch(() => null);
+          if (preverifiedEnvironmentId !== workspaceSelection.selectedEnvironmentId) {
+            preverifiedEnvironmentAccessPromise = envOrchestrator
+              .preverifyEnvironmentAccess({
+                companyId: agent.companyId,
+                environmentId: workspaceSelection.selectedEnvironmentId,
+                agentId: agent.id,
+                actingUserId: responsibleUserId ?? null,
+              })
+              .catch(() => null);
+          }
+        } else {
+          preverifiedEnvironmentAccessPromise = null;
         }
         executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
           run, agent,
@@ -3627,6 +3751,7 @@ export function heartbeatService(
       } finally {
         await Promise.allSettled([
           (prefetchedWarm as WarmPrepareSpeculation | null)?.dispose(),
+          earlyWarmAiAndAccessPrefetch?.dispose(),
           earlyWarmFingerprintPrefetch?.drain(),
         ]);
       }
@@ -4002,18 +4127,35 @@ export function heartbeatService(
       };
       const dispatchResolvedInteractionContinuationWithAtomicGate = async <T>(
         dispatch: (markDispatchStarted: () => void) => Promise<T>,
+        gateOptions?: {
+          checkInteractionDeliveryDenied?: () => Promise<boolean>;
+          onInteractionDeliveryDenied?: () => Promise<void>;
+        },
       ) => {
         const relinquished = async () => runOptions.nativeLeaseOwner !== undefined && await nativeRecoveryClaimRelinquished({
           db, companyId: run.companyId, runId: run.id, leaseOwner: runOptions.nativeLeaseOwner });
-        // Admission can wait for accounting locks. Finish that wait before the
-        // final ownership gate, whose callback must enter the adapter directly.
-        const reservation = await measureRunPhase("execution.budget_reservation", () =>
-          reserveRunBudget(db, run.companyId, run.id,
-            readNonEmptyString(runLedgerScope.projectId), runLedgerScope, runOptions.nativeLeaseOwner, run.agentId))
-          .catch(async (error: unknown) => { throw await relinquished() ? new NativeControllerDetachedForRestartError() : error; });
+        // Admission can wait for accounting locks. Finish that wait (and any
+        // overlapped interaction-delivery recheck) before the final ownership
+        // gate, whose callback must enter the adapter directly.
+        const [reservationResult, deniedResult] = await Promise.allSettled([
+          measureRunPhase("execution.budget_reservation", () =>
+            reserveRunBudget(db, run.companyId, run.id,
+              readNonEmptyString(runLedgerScope.projectId), runLedgerScope, runOptions.nativeLeaseOwner, run.agentId))
+            .catch(async (error: unknown) => { throw await relinquished() ? new NativeControllerDetachedForRestartError() : error; }),
+          gateOptions?.checkInteractionDeliveryDenied
+            ? gateOptions.checkInteractionDeliveryDenied()
+            : Promise.resolve(false),
+        ]);
+        if (reservationResult.status === "rejected") throw reservationResult.reason;
+        const reservation = reservationResult.value;
         crashPoint("budget.reservation.after_hold_before_dispatch");
         let entered = false, handedOff = false;
         try {
+          if (deniedResult.status === "rejected") throw deniedResult.reason;
+          if (deniedResult.value) {
+            await gateOptions?.onInteractionDeliveryDenied?.();
+            return { dispatched: false as const };
+          }
           return await dispatchResolvedInteractionContinuationAfterAdmission((markDispatchStarted) => {
             entered = true;
             dispatchGateEntered = true;
@@ -5171,6 +5313,7 @@ export function heartbeatService(
           .catch(() => logger.warn({ runId: run.id }, "AI connection refresh or cleanup failed"));
       }
       if (cloudTrialRuntimeCleanup) await cloudTrialRuntimeCleanup().catch(() => logger.warn({ runId: run.id }, "Cloud trial inference proxy cleanup failed"));
+      await earlyWarmAiAndAccessPrefetch?.dispose();
       await earlyWarmFingerprintPrefetch?.drain();
       try {
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {

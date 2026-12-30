@@ -32,6 +32,7 @@ import { assertTaskWorkspaceExecutionAccess } from "../task-workspace-access.js"
 import { preparePluginWorkspace, type WorkspaceWorkers } from "../plugin-workspaces.js";
 import { hasAttachedTaskRunner } from "../native-runtime/attached-task-runners.js";
 import { findUnreleasedIdleWarmSessionForWorkspace } from "../native-runtime/native-session-executor.js";
+import { LEGACY_CONTROLLER_RENEW_MS, legacyControllerBootId } from "../legacy-controller-lease.js";
 import { readWorkspaceProviderBinding } from "@paperclipai/shared";
 import { nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
 import { readGitCacheRestoration } from "../git-workspace-restoration.js";
@@ -2313,7 +2314,35 @@ async function prepareHeartbeatWorkspaceLocked(
     ReturnType<typeof envOrchestrator.acquireForRun>
   > | undefined;
   try {
-    await controllerLease.assertOwned();
+    const attachedWarmCandidate =
+      agent.adapterType === "paperclip_runner" &&
+      selectedEnvironmentForConfig?.driver === "plugin" &&
+      !workspaceAcquisition &&
+      !runOptions.nativeRestartRecovery &&
+      !runOptions.nativeLeaseOwner &&
+      issueId
+        ? findUnreleasedIdleWarmSessionForWorkspace({
+            companyId: agent.companyId,
+            agentId: agent.id,
+            issueId,
+            executionWorkspaceId: persistedExecutionWorkspace?.id ?? null,
+            environmentId: selectedEnvironmentForConfig.id,
+          })
+        : null;
+    const canRelyOnFastRotateControllerFence = Boolean(
+      attachedWarmCandidate?.pluginTaskId &&
+        hasAttachedTaskRunner(attachedWarmCandidate.pluginTaskId) &&
+        (run.runtimeMode === "native" ||
+          !run.controllerBootId ||
+          (run.controllerBootId === legacyControllerBootId &&
+            (run.controllerLeaseExpiresAt?.getTime() ?? 0) - Date.now() >
+              2 * LEGACY_CONTROLLER_RENEW_MS)),
+    );
+    if (!canRelyOnFastRotateControllerFence) {
+      await controllerLease.assertOwned();
+    } else {
+      input.signal?.throwIfAborted();
+    }
     const remoteRecovery = runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
       ? runOptions.nativeRestartRecovery : null;
     const sandboxRecovery = remoteRecovery && remoteRecovery.remote.kind !== "plugin_task" ? remoteRecovery.remote : null;
@@ -2384,7 +2413,13 @@ async function prepareHeartbeatWorkspaceLocked(
         } } : {}),
       });
     });
-    await controllerLease.assertOwned();
+    const fastRotatedAttachedWarmLease =
+      canRelyOnFastRotateControllerFence &&
+      acquiredEnvironment.lease.metadata?.runnerTaskReused === true &&
+      acquiredEnvironment.lease.providerLeaseId === attachedWarmCandidate?.pluginTaskId;
+    if (!fastRotatedAttachedWarmLease) {
+      await controllerLease.assertOwned();
+    }
     input.signal?.throwIfAborted();
     if (!deferredCleanReuseWritesSettled && !canDeferCleanReuseWritesToRunSettlement) {
       await settlePreAcquireWorkspaceWrites();

@@ -4704,6 +4704,7 @@ function createPluginEnvironmentDriver(
                 pluginId: plugin.id,
                 pluginKey: parsed.config.pluginKey,
                 driverKey: parsed.config.driverKey,
+                ...(input.purpose ? { purpose: input.purpose, loginCommandKey: input.loginCommandKey } : {}),
               },
             }),
           );

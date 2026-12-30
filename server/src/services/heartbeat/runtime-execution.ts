@@ -225,7 +225,13 @@ export interface HeartbeatRuntimeExecutionInput {
   control: {
     executionControl: ReturnType<typeof createAdapterExecutionControl>;
     executionPhaseContext: Parameters<typeof withAdapterExecutionPhase>[0];
-    dispatchResolvedInteractionContinuationWithAtomicGate: <T>(dispatch: (markDispatchStarted: () => void) => Promise<T>) => Promise<
+    dispatchResolvedInteractionContinuationWithAtomicGate: <T>(
+      dispatch: (markDispatchStarted: () => void) => Promise<T>,
+      gateOptions?: {
+        checkInteractionDeliveryDenied?: () => Promise<boolean>;
+        onInteractionDeliveryDenied?: () => Promise<void>;
+      },
+    ) => Promise<
       { dispatched: true; resultPromise: Promise<T> } | { dispatched: false }
     >;
   };
@@ -377,24 +383,42 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   const { nativeInstructionWorkingCopy, collectStoppedInstructions, nativeInstructionReservation, releaseInstructionCopy } = input.instructions;
   const { providerTraceCapture, nativeRunnerPreparationSpans, attestedQuestionResponseAtMs, attemptStartedAtMs, environmentAcquireStartedAtMs, environmentRealizeEndedAtMs } = input.trace;
   const { executionControl, executionPhaseContext, dispatchResolvedInteractionContinuationWithAtomicGate } = input.control;
-  let prestartedInteractionDeniedResult: PromiseSettledResult<boolean> | null = null;
-  const dispatchWithTiming: HeartbeatRuntimeExecutionInput["control"]["dispatchResolvedInteractionContinuationWithAtomicGate"] = async dispatch => {
-    let denied: boolean;
-    if (prestartedInteractionDeniedResult) {
-      const settled = prestartedInteractionDeniedResult;
-      prestartedInteractionDeniedResult = null;
-      if (settled.status === "rejected") throw settled.reason;
-      denied = settled.value;
-    } else {
-      denied = await preparedRunInteractionDeliveryDenied(db, run);
-    }
-    if (denied) {
+  let prestartedInteractionDeniedPromise: Promise<boolean> | null = null;
+  const dispatchWithTiming = <T>(
+    dispatch: (markDispatchStarted: () => void) => Promise<T>,
+  ): Promise<{ dispatched: true; resultPromise: Promise<T> } | { dispatched: false }> => {
+    const checkDenied = () => {
+      if (prestartedInteractionDeniedPromise) {
+        const pending = prestartedInteractionDeniedPromise;
+        prestartedInteractionDeniedPromise = null;
+        return pending;
+      }
+      return preparedRunInteractionDeliveryDenied(db, run);
+    };
+    const handleDenied = async () => {
       await input.services.cancelRunInternal(run.id, "Queued agent input is no longer permitted.", {
         errorCode: INTERACTION_DELIVERY_DENIED, suppressImmediateRecovery: true,
       });
-      return { dispatched: false };
+    };
+    if (dispatchResolvedInteractionContinuationWithAtomicGate.length >= 2) {
+      return dispatchWithAdmissionTiming(
+        run.id,
+        (providerDispatch) =>
+          dispatchResolvedInteractionContinuationWithAtomicGate(providerDispatch, {
+            checkInteractionDeliveryDenied: checkDenied,
+            onInteractionDeliveryDenied: handleDenied,
+          }),
+        dispatch,
+      );
     }
-    return dispatchWithAdmissionTiming(run.id, dispatchResolvedInteractionContinuationWithAtomicGate, dispatch);
+    return (async () => {
+      const denied = await checkDenied();
+      if (denied) {
+        await handleDenied();
+        return { dispatched: false as const };
+      }
+      return dispatchWithAdmissionTiming(run.id, dispatchResolvedInteractionContinuationWithAtomicGate, dispatch);
+    })();
   };
   const { identityRedactor, appendIdentityRedactedLog, onLog, onAdapterEvent, onAdapterEventBatch, onAdapterMeta } = input.output;
   const { executionWorkspacesSvc, instanceSettings, envOrchestrator, upsertTaskSession, getRun, cancelRunInternal, enqueueWakeup, persistRunProcessMetadata, recordCurrentHeartbeatRunRuntimeProgress, dispatchPendingNativeStatusWakeups } = input.services;
@@ -740,7 +764,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         !runOptions.nativeRestartRecovery &&
         !runOptions.nativeLeaseOwner &&
         hasAllPreEncryptedOutputSecretsInContext(context, outputSecretSources);
-      const [usageRecorderResult, mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult, interactionDeniedResult] = await Promise.allSettled([
+      prestartedInteractionDeniedPromise = preparedRunInteractionDeliveryDenied(db, run);
+      prestartedInteractionDeniedPromise.catch(() => {});
+      const [usageRecorderResult, mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult] = await Promise.allSettled([
         prepareUsageRecorder(),
         !needsLegacyGateway(nativeExecution)
           ? Promise.resolve([])
@@ -781,9 +807,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
           ? readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner)
           : Promise.resolve(false),
-        preparedRunInteractionDeliveryDenied(db, run),
       ]);
-      prestartedInteractionDeniedResult = interactionDeniedResult;
       if (usageRecorderResult.status === "rejected") throw usageRecorderResult.reason;
       const nativeUsageRecorder = usageRecorderResult.value;
       usageRecorder = nativeUsageRecorder;
