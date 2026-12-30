@@ -141,6 +141,9 @@ const DOT_CHAT_OFFER_TOOLS = new Set([
   "request_human_input", "get_approval", "get_approval_context", "list_approvals",
   "list_assigned_skills", "read_assigned_skill", "load_skill", "search_skills", "read_agent_instructions",
 ]);
+const DOT_CHAT_OFFER_WITH_SEARCH = new Set([...DOT_CHAT_OFFER_TOOLS, "search_tasks"]);
+const DOT_IDENTIFIER_INSTRUCTIONS =
+  " Pass a task identifier as query to search_tasks. Follow nextCursor until an exact identifier match or the end. Use only that match's id as taskId.";
 const DOT_DEFERRED_TOOL_INSTRUCTIONS =
   "Accept explicitly with paperclip_dot_accept using this assignmentId and a stable requestId. Follow completionInstructions for the reply. " +
   "After acceptance, use the listed read tools through paperclip_dot_tool. Only if you need an operation in deferredToolIds, call paperclip_dot_read once with the same assignmentId to load the full catalog. Do not accept again.";
@@ -152,7 +155,10 @@ function previewDotChatTools(tools: unknown, wake: Record<string, unknown> | und
     wake.commentIds[0] !== messageId || wake.latestCommentId !== messageId) return;
   if (!Array.isArray(tools) || !tools.every(tool => typeof tool?.operationId === "string" && tool.operationId.trim() &&
     (!DOT_CHAT_OFFER_TOOLS.has(tool.operationId) || tool.inputSchema))) return;
-  return previewDirectChatTools(tools, DOT_CHAT_OFFER_TOOLS);
+  const canSearch = tools.some(tool => tool.operationId === "search_tasks" && tool.inputSchema?.properties?.query?.type === "string");
+  const catalog = previewDirectChatTools(tools, canSearch ? DOT_CHAT_OFFER_WITH_SEARCH : DOT_CHAT_OFFER_TOOLS);
+  if (!catalog) return;
+  return { catalog, instructions: DOT_DEFERRED_TOOL_INSTRUCTIONS + (canSearch ? DOT_IDENTIFIER_INSTRUCTIONS : "") };
 }
 
 function inlineDotInstructions(instructions: unknown) {
@@ -801,8 +807,8 @@ function createBroker(db: Db) {
       if (options.compactReply && !compact) throw fail("This shortcut is only available for a current compact direct operator chat.");
       return { assignmentId, revision: assignment.revision, status: assignment.status,
         expiresAt: assignment.expiresAt,
-        ...(dotPreview ? { toolUsageInstructions: DOT_DEFERRED_TOOL_INSTRUCTIONS } : {}),
-        ...assignment.projection, ...(grokTools ? { tools: grokTools } : {}), ...toolPreview, ...dotPreview,
+        ...(dotPreview ? { toolUsageInstructions: dotPreview.instructions } : {}),
+        ...assignment.projection, ...(grokTools ? { tools: grokTools } : {}), ...toolPreview, ...dotPreview?.catalog,
         ...(inlineDotReply ? inlineDotInstructions(assignment.projection.instructions) : {}),
         ...(assignmentInboxAfter !== undefined ? { assignmentInboxAfter } : {}),
         requestOrigin: fromBotConversation ? (duet ? "duet_conversation" : grok ? "grok_conversation" : "dot_conversation") : "paperclip",
