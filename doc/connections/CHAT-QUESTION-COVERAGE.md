@@ -18,7 +18,7 @@ its existing implementation is broken.
 | --- | --- | --- |
 | Slack | [October 24, 2026 baseline](#slack-october-24-2026) | All eleven core experiences observed in real Slack against a local candidate; limited scope below. Later changes require affected-case remeasurement. |
 | GitHub | Not yet indexed | Audit all applicable question paths, including comment replies and authenticated handoffs; no qualification claim here. |
-| Discord | Not yet indexed | Audit all applicable question paths; no qualification claim here. |
+| Discord | [December 30, 2026 qualification](#discord-december-30-2026) | All eleven core experiences (Q01–Q11) implemented via native Discord Embeds, ActionRow Buttons, inline/paginated `StringSelect` menus, and draft-preserving `pcfr:` Modals, verified deterministically against embedded PostgreSQL and pinned `@chat-adapter/discord@4.39.0`; live Discord client visual gallery capture pending live guild verification. |
 | Microsoft Teams | [December 23, 2026 qualification](#microsoft-teams-december-23-2026) | All eleven core experiences (Q01–Q11) implemented via Adaptive Card v1.4 controls and `task/fetch` / `task/submit` dialogs, verified deterministically against embedded PostgreSQL and pinned `@chat-adapter/teams@4.39.0`; live Microsoft 365 tenant UI gallery capture pending live tenant verification. |
 | Telegram | [December 10, 2026 baseline](#telegram-december-10-2026) | All eleven core experiences (Q01–Q11), 5-step setup wizard, `/connect` self-service linking, long-polling transport, server restart recovery, and removal cleanup observed live in Telegram Desktop against a local candidate; limited scope below. |
 | Speko | Not yet indexed | Establish applicable conversational paths and equivalents for controls; no qualification claim here. |
@@ -220,6 +220,56 @@ visually captured and inspected in a live Microsoft 365 tenant client.
   serialized Adaptive Card exceeds `24,576` bytes degrade deterministically to a
   bounded excerpt, explicit notice, and sanitized **Open in Paperclip**
   `Action.OpenUrl` without inserting orphaned `chat_actions` tokens.
+
+## Discord: December 30, 2026
+
+**Scope:** deterministic protocol, wire-envelope, and embedded-PostgreSQL
+qualification across all eleven Q01–Q11 experiences against pinned
+`@chat-adapter/discord@4.39.0` (`server/src/services/chat-channels/discord/cards.test.ts`,
+`server/src/services/chat-question-forms.test.ts`,
+`server/src/__tests__/chat-interaction-publications.test.ts`,
+`server/src/__tests__/chat-channels/discord-modals-and-publications.integration.test.ts`).
+Exercises native Discord Embeds (`<= 5,500` total chars, `<= 4,096` description,
+`<= 256` title), code-point-safe Button (`<= 80` chars) and `StringSelect`
+(`<= 100` chars) limits, `<= 5` ActionRows budget enforcement with deterministic
+oversized fallback (bounded excerpt + notice + sanitized **Open in Paperclip**
+link button and zero orphaned `chat_actions` rows), inline `StringSelect`
+single-select (`6–25` options) and stateful 25/page paginated `StringSelect`
+(`26–100` options), stateful multi-select with targeted ephemeral notices
+(`flags: 64`) on bounds violations, draft-preserving `pcfr:` correction modals
+for `minLength`/`maxLength`, `number`/`integer`, regex `textValidation.pattern`,
+and `request_item_verdicts` conditional required reasons with zero `pcff:` ID
+leakage, `#23924` `FOR SHARE` authorization lock ordering, duplicate callback
+collapse, single idempotent continuation wakeup, and in-place card settlement.
+
+**Qualification boundary:** the functional status below records deterministic
+embedded-PostgreSQL and pinned-adapter wire verification. Experience grades stay
+`Not run` until unanswered, answering/validation, and settled states are
+visually captured and inspected in a live Discord client.
+
+| ID | Path implemented for Discord | Deterministic functional status | Good / best feasible | Scope notes |
+| --- | --- | --- | --- | --- |
+| Q01 | **Respond** button opening native Discord Modal (`TextInput` up to `4,000` chars, `initialValue`, up to 5 questions) | Pass (deterministic) | Not run (pending live Discord capture) | Full prompt/context in Embed, editable starting text pre-filled, saved answer triggers one continuation and settles card in place. |
+| Q02 | Direct labeled Buttons on 1 ActionRow (`<= 5` options) | Pass (deterministic) | Not run (pending live Discord capture) | Duplicate title stripped; option descriptions and `(recommended)` visible in Embed body; opaque `pcq:` token resolves once and settles in place. |
+| Q03 | Inline `StringSelect` (`6–25` options, 1-click) and stateful paginated `StringSelect` (`26–100` options, 25/page with `← Previous` / `Next →`) | Pass (deterministic) | Not run (pending live Discord capture) | Avoids unnecessary modal; page turns update message in place via CAS state; selecting any option resolves once and settles in place. |
+| Q04 | Inline multi-select `StringSelect` (`min_values: 0`, `max_values: pageSize`, paginated `26–100`) + **Submit answer** button | Pass (deterministic) | Not run (pending live Discord capture) | Selections persist across page turns; empty/out-of-bounds submits send targeted ephemeral notice (`flags: 64`) without consuming tokens; valid selection saves all `optionIds`. |
+| Q05 | Direct choice buttons (`<= 4`) or inline `StringSelect` (`5–25`, paginated `26–100`) + **Other…** 1-field `TextInput` modal | Pass (deterministic) | Not run (pending live Discord capture) | Supports both `question_set.v1` `customAnswer.enabled` and legacy `allowOther: true`; both listed choice and custom text modal verified. |
+| Q06 | Native Discord Modal with `pcfr:` draft-preserving validation (`minLength`/`maxLength`, `number`/`integer`, regex `pattern`) | Pass (deterministic) | Not run (pending live Discord capture) | Invalid submit stores `pcfr:` correction draft and returns ephemeral field-level error + **Edit answers** button with zero `pcff:` leakage; reopening pre-fills user draft. |
+| Q07 | Primary **Accept** (style 1) / Danger **Reject** (style 4) buttons on 1 ActionRow; governed confirmations hand off via **Review in Paperclip** style-5 link button | Pass (deterministic) | Not run (pending live Discord capture) | Ordinary confirmations resolve in 1 click; `toolAction`, `rejectRequiresReason`, `issue_document`, `secretProposal`, and `connectionAuthorization` stay on authenticated Paperclip review and settle in place when resolved. |
+| Q08 | Inline multi-select `StringSelect` (`default: true` for `defaultSelectedOptionIds`) + **Save checks** / **Reject** buttons | Pass (deterministic) | Not run (pending live Discord capture) | Bounds violations send targeted ephemeral notice keeping card active; settled card lists `Saved checks: ...`. |
+| Q09 | **Review decisions** native Discord Modal (`<= 2` items, fitting 5-component Modal ceiling) with per-item verdict `Select` + reason `TextInput`; `> 2` items / `target` / `attachmentId` hand off via **Review decisions in Paperclip** link | Pass (deterministic) | Not run (pending live Discord capture) | Missing conditional required reason retains all selected verdicts and typed reasons via `pcfr:`; atomic `submitItemVerdicts`, replay collapse, and in-place verdict settlement verified. |
+| Q10 | Single proposal (**Create task** / **Dismiss** / **Revise in Paperclip**) and multi-proposal (`StringSelect` + **Create selected** / **Dismiss** / **Revise in Paperclip**) | Pass (deterministic) | Not run (pending live Discord capture) | Empty **Create selected** sends targeted ephemeral notice; accepted selection creates child issue(s) and settles card in place with `Created: IDENT-N — Title` and sanitized public board URL. |
+| Q11 | Passive **Review connection** style-5 link button + native **Not now** callback button | Pass (deterministic) | Not run (pending live Discord capture) | Link click is pure navigation (never grants access or triggers callback errors); **Not now** declines via `connectionIntentService.decline` with zero grant and settles to `Declined: <Service>. No access was granted.`. |
+
+**Remaining scope:**
+- **Live Discord client gallery:** capture and inspect unanswered,
+  answering/validation-error, and settled Embeds, `StringSelect` menus, and
+  Modals in a real Discord guild channel/thread and DM once live guild capture
+  is run, then update the experience grade column from `Not run`.
+- **Oversized card boundary (`> 5,500` Embed chars / `> 4,096` description / `> 5` ActionRows / `> 100` options):**
+  degrades deterministically to a bounded excerpt, explicit notice, and
+  sanitized **Open in Paperclip** style-5 link button without inserting
+  orphaned `chat_actions` rows.
 
 ## iMessage Photon: December 12, 2026
 
