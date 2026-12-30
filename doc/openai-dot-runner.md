@@ -153,10 +153,12 @@ acceptance with `paperclip_dot_operation_status` before executing tools.
 Neither a delivered webhook nor an inbox read starts work.
 
 For a low-risk direct text message from the pairing operator, the offered
-`paperclip_dot_read` response can start with `toolUsageInstructions` before
-the assignment text. In this case, `tools` includes reply, control, and skill
-schemas plus `search_tasks`, `get_task`, `list_task_documents`, and
-`read_task_document` when available. After explicit acceptance, Dot can
+`paperclip_dot_read` response puts acceptance and completion instructions
+before the longer assignment context. `currentMessage`, when present, is the
+exact message already present in the prepared assignment text. The offer
+lists `search_tasks`, `get_task`, `list_task_documents`, and `read_task_document`
+first when available, followed by its other reply, control, and skill tools.
+After explicit acceptance, Dot can
 look up a task identifier with `search_tasks` and read its saved report
 without a second catalog read. Search can return similar identifiers.
 Use only the exact match's `id` as `taskId`. For an operation in `deferredToolIds`,
