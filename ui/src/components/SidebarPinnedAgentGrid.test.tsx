@@ -5,8 +5,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue } from "@paperclipai/shared";
+import { AlertDialog, AlertDialogContent, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { SIDEBAR_SHORTCUT_HINT_DELAY_MS } from "@/hooks/useSidebarNumberShortcuts";
 import * as AgentChatPinModule from "./AgentChatPin";
+import { SidebarNumberShortcuts } from "./SidebarNumberShortcuts";
 import { agentChatPinKey } from "./AgentChatPin";
 import {
   PIN_PICKER_PAGE_SIZE,
@@ -1467,5 +1471,225 @@ describe("SidebarPinnedAgentGrid", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
+  const originalPlatform = Object.getOwnPropertyDescriptor(navigator, "platform");
+  let container: HTMLDivElement;
+  let root: Root;
+  let pathname = "";
+  let setPins: (pins: string[]) => void = () => {};
+
+  const pin = (id: string) => agentChatPinKey(COMPANY_ID, id);
+
+  function setPlatform(value: string) {
+    Object.defineProperty(navigator, "platform", { value, configurable: true });
+  }
+
+  function Harness({ initialPins, roster }: { initialPins: string[]; roster: Agent[] }) {
+    const [pins, updatePins] = useState(initialPins);
+    setPins = updatePins;
+    pathname = useLocation().pathname;
+    const items = buildPinnedAgentGridItems(pins, roster, []);
+    return (
+      <SidebarNumberShortcuts keys={items.map((item) => item.key)}>
+        <SidebarPinnedAgentGrid
+          items={items}
+          availableAgents={[agents[3]!]}
+          canPin={true}
+          onPin={vi.fn()}
+          onUnpin={vi.fn()}
+          onReorder={vi.fn()}
+        />
+        <textarea aria-label="Message" onKeyDown={(event) => event.stopPropagation()} />
+      </SidebarNumberShortcuts>
+    );
+  }
+
+  function mount(ids: string[], roster: Agent[] = agents) {
+    act(() => {
+      root.render(
+        <MemoryRouter initialEntries={["/PAP/issues"]}>
+          <TooltipProvider>
+            <Harness initialPins={ids.map(pin)} roster={roster} />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+    });
+  }
+
+  function key(type: "keydown" | "keyup", init: KeyboardEventInit, target: EventTarget = document.body) {
+    const event = new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init });
+    act(() => {
+      target.dispatchEvent(event);
+    });
+    return event;
+  }
+
+  const pressNumber = (n: number, init: KeyboardEventInit = {}, target?: EventTarget) =>
+    key("keydown", { key: String(n), code: `Digit${n}`, metaKey: true, ...init }, target);
+
+  const wait = (ms: number) => act(() => void vi.advanceTimersByTime(ms));
+
+  function holdCommand() {
+    key("keydown", { key: "Meta", metaKey: true });
+    wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS);
+  }
+
+  /** Agent ID to number, read from what is on screen. */
+  function hints() {
+    return Array.from(container.querySelectorAll<HTMLElement>('[data-slot="sidebar-shortcut-hint"]')).map(
+      (hint) => [
+        hint.closest<HTMLElement>('[data-slot="pinned-agent-tile-wrapper"]')?.dataset.agentId,
+        hint.textContent,
+      ],
+    );
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    setPlatform("MacIntel");
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    vi.useRealTimers();
+    if (originalPlatform) Object.defineProperty(navigator, "platform", originalPlatform);
+    else Reflect.deleteProperty(navigator, "platform");
+  });
+
+  it("opens the agent at that position at once, also from a text field that stops key events", () => {
+    mount(["agent-codie", "agent-mayer", "agent-speko"]);
+
+    expect(pressNumber(2).defaultPrevented).toBe(true);
+    expect(pathname).toBe("/PAP/chats/agent-mayer");
+
+    pressNumber(3, {}, container.querySelector("textarea")!);
+    expect(pathname).toBe("/PAP/chats/agent-speko");
+
+    // AZERTY: the unshifted "1" key types "&".
+    pressNumber(1, { key: "&" });
+    expect(pathname).toBe("/PAP/chats/agent-codie");
+  });
+
+  it("numbers follow the tile order after a reorder, a pin and an unpin", () => {
+    mount(["agent-codie", "agent-mayer", "agent-speko"]);
+    holdCommand();
+    expect(hints()).toEqual([["agent-codie", "1"], ["agent-mayer", "2"], ["agent-speko", "3"]]);
+
+    act(() => setPins(["agent-speko", "agent-codie", "agent-mayer"].map(pin)));
+    expect(hints()).toEqual([["agent-speko", "1"], ["agent-codie", "2"], ["agent-mayer", "3"]]);
+    pressNumber(1);
+    expect(pathname).toBe("/PAP/chats/agent-speko");
+
+    act(() => setPins(["agent-nova", "agent-speko", "agent-mayer"].map(pin)));
+    expect(hints()).toEqual([["agent-nova", "1"], ["agent-speko", "2"], ["agent-mayer", "3"]]);
+    pressNumber(3);
+    expect(pathname).toBe("/PAP/chats/agent-mayer");
+  });
+
+  it("numbers only the first nine agents", () => {
+    const roster = Array.from({ length: 10 }, (_, index) => makeAgent(`agent-${index + 1}`, `Agent ${index + 1}`));
+    mount(roster.map((agent) => agent.id), roster);
+    holdCommand();
+    expect(hints().map(([, label]) => label)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+    pressNumber(9);
+    expect(pathname).toBe("/PAP/chats/agent-9");
+  });
+
+  it("shows the hints only after a short hold and hides them on release", () => {
+    mount(["agent-codie", "agent-mayer"]);
+    key("keydown", { key: "Meta", metaKey: true });
+    wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS - 1);
+    expect(hints()).toEqual([]);
+    wait(1);
+    expect(hints()).toHaveLength(2);
+    key("keyup", { key: "Meta" });
+    expect(hints()).toEqual([]);
+  });
+
+  it("never shows the hints for Cmd+C, even when Cmd stays down", () => {
+    mount(["agent-codie"]);
+    key("keydown", { key: "Meta", metaKey: true });
+    key("keydown", { key: "c", code: "KeyC", metaKey: true });
+    wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS * 2);
+    expect(hints()).toEqual([]);
+  });
+
+  it("clears shown and pending hints when the window loses focus", () => {
+    mount(["agent-codie"]);
+    holdCommand();
+    expect(hints()).toHaveLength(1);
+    act(() => void window.dispatchEvent(new Event("blur")));
+    expect(hints()).toEqual([]);
+
+    key("keydown", { key: "Meta", metaKey: true });
+    act(() => void window.dispatchEvent(new Event("blur")));
+    wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS * 2);
+    expect(hints()).toEqual([]);
+  });
+
+  it("clears the hints when the pointer moves without Cmd after a missed release", () => {
+    mount(["agent-codie"]);
+    holdCommand();
+    act(() => void window.dispatchEvent(new MouseEvent("pointermove", { metaKey: true })));
+    expect(hints()).toHaveLength(1);
+    act(() => void window.dispatchEvent(new MouseEvent("pointermove")));
+    expect(hints()).toEqual([]);
+  });
+
+  it("leaves the key alone for an empty position, other modifiers and an open dialog", () => {
+    mount(["agent-codie"]);
+    expect(pressNumber(2).defaultPrevented).toBe(false);
+    for (const modifier of ["shiftKey", "altKey", "ctrlKey"] as const) {
+      expect(pressNumber(1, { [modifier]: true }).defaultPrevented).toBe(false);
+    }
+    expect(pressNumber(1, { metaKey: false }).defaultPrevented).toBe(false);
+
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    document.body.appendChild(dialog);
+    expect(pressNumber(1).defaultPrevented).toBe(false);
+    dialog.remove();
+    expect(pathname).toBe("/PAP/issues");
+  });
+
+  it.each([
+    ["confirmation", <AlertDialog open><AlertDialogContent><AlertDialogTitle>Undo to this point?</AlertDialogTitle></AlertDialogContent></AlertDialog>],
+    ["dialog", <Dialog open><DialogContent><DialogTitle>Rename</DialogTitle></DialogContent></Dialog>],
+  ])("does nothing while the app's own %s is open", (_name, overlay) => {
+    mount(["agent-codie"]);
+    const overlayHost = document.createElement("div");
+    document.body.appendChild(overlayHost);
+    const overlayRoot = createRoot(overlayHost);
+    act(() => overlayRoot.render(overlay));
+
+    expect(pressNumber(1).defaultPrevented).toBe(false);
+    expect(pathname).toBe("/PAP/issues");
+    holdCommand();
+    expect(hints()).toEqual([]);
+    key("keyup", { key: "Meta" });
+
+    act(() => overlayRoot.unmount());
+    overlayHost.remove();
+    expect(pressNumber(1).defaultPrevented).toBe(true);
+    expect(pathname).toBe("/PAP/chats/agent-codie");
+  });
+
+  it("stays off outside macOS, where Ctrl+number and Alt+number belong to the browser", () => {
+    setPlatform("Win32");
+    mount(["agent-codie"]);
+    key("keydown", { key: "Control", ctrlKey: true });
+    wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS);
+    expect(hints()).toEqual([]);
+    expect(pressNumber(1, { metaKey: false, ctrlKey: true }).defaultPrevented).toBe(false);
+    expect(pathname).toBe("/PAP/issues");
+    expect(container.querySelector("[aria-keyshortcuts]")).toBeNull();
   });
 });

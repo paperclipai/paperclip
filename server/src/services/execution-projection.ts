@@ -27,7 +27,7 @@ import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arb
 import { isExternalRunnerControllerHandoff } from "./native-runtime/native-runner-recovery-contract.js";
 import { activeNativeReviewRunIds, readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
-import { duetPickupStatesForRuns, museOfferHeldSql, museQueueWaitsByAgent, type MuseQueueWait } from "../modules/external-agents/index.js";
+import { duetPickupStatesForRuns, museDetectorCheckOverdue, museOfferHeldSql, museQueueWaitsByAgent, type MuseQueueWait } from "../modules/external-agents/index.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { ACPX_STALLED_TOOL_ERROR_CODE } from "./native-runtime/native-provider-failure.js";
@@ -108,8 +108,9 @@ const externalProviderLabels = {
   grok_bot: "Grok Bot",
   claude_duet: "Claude Duet",
 } as const;
+const museSilentLabel = "No recent Muse detector check";
 type ExternalProviderWait =
-  | { provider: keyof typeof externalProviderLabels; offeredAt?: Date; reconnecting?: false; held?: boolean }
+  | { provider: keyof typeof externalProviderLabels; offeredAt?: Date; reconnecting?: false; held?: boolean; receiverContactAt?: Date | null }
   | { provider: "grok_bot"; reconnecting: true };
 type Recovery = Pick<
   typeof issueRecoveryActions.$inferSelect,
@@ -295,7 +296,8 @@ export async function executionProjectionsForRuns(
     // Read each provider journal once for the batch, never once per task.
     museRunIds.length
       ? read(async () => db
-        .select({ runId: museRunnerAssignments.runId, offeredAt: museRunnerAssignments.offeredAt, held: museOfferHeldSql() })
+        .select({ runId: museRunnerAssignments.runId, offeredAt: museRunnerAssignments.offeredAt, held: museOfferHeldSql(),
+          receiverContactAt: museAgentBindings.receiverContactAt })
         .from(museRunnerAssignments)
         .innerJoin(museAgentBindings, and(
           eq(museAgentBindings.id, museRunnerAssignments.bindingId),
@@ -489,7 +491,9 @@ export async function executionProjectionsForRuns(
   const duetOffers = new Map<string, string>();
   const coordinatorByRun = new Map(coordinators.map(row => [row.runId, row]));
   const waitingByRun = new Map<string, ExternalProviderWait>();
-  for (const { runId, offeredAt, held } of museOffered) waitingByRun.set(runId, { provider: "muse", offeredAt, held });
+  for (const { runId, offeredAt, held, receiverContactAt } of museOffered) {
+    waitingByRun.set(runId, { provider: "muse", offeredAt, held, receiverContactAt });
+  }
   const reviewHandoffs: string[] = [];
   for (const assignment of dotJournalAssignments) {
     const { runId, provider, offeredAt, offered, matchingGrokSession, controllerGeneration, phase } = assignment;
@@ -929,6 +933,12 @@ export function projectExecution(
         projection.nextAction = "Check the notice in Muse’s main chat and use Stop in Paperclip.";
         return set("waiting_for_provider", "Muse paused for review");
       }
+      if (waitingForProvider.provider === "muse" && !projection.cause
+        && museDetectorCheckOverdue(waitingForProvider.receiverContactAt, now.getTime())) {
+        projection.cause = "muse_receiver_wait";
+        projection.nextAction = "Muse has not accepted this assignment. Check the detector in Runtime settings.";
+        return set("waiting_for_provider", museSilentLabel);
+      }
       return set("waiting_for_provider", `Waiting for ${externalProviderLabels[waitingForProvider.provider]}`);
     }
     return leaseConfirmed || processConfirmed
@@ -995,7 +1005,7 @@ export function projectExecution(
     return set("queued", `Waiting for ${agentQueue.agentName}`);
   }
   if (run.status === "queued" && !run.startedAt && !projection.cause && museWait) {
-    if (museWait !== "receiver") {
+    if (museWait === "worker" || museWait === "effects") {
       projection.cause = "muse_stop_wait";
       projection.nextAction = museWait === "effects"
         ? "Review the previous run's unresolved operations in the Muse connection before starting new work."
@@ -1004,7 +1014,7 @@ export function projectExecution(
     }
     projection.cause = "muse_receiver_wait";
     projection.nextAction = "Check the Muse connection on the agent's Runtime page. Paperclip keeps this run queued.";
-    return set("queued", "Waiting for Muse connection");
+    return set("queued", museWait === "silent" ? museSilentLabel : "Waiting for Muse connection");
   }
   return projection;
 }

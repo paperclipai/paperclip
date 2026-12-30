@@ -14,6 +14,7 @@ import { describeError } from "@/api/errors";
 import { useCompany } from "@/context/CompanyContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { buildAgentOnboardingPrompt } from "@/lib/agent-onboarding-prompt";
+import { dotConnectionQuery } from "@/lib/dot-connection-query";
 import { buildDotSetupPrompt } from "@/lib/dot-setup-prompt";
 import { GrokBotSetup } from "./GrokBotSetup";
 import { DuetSetup } from "./DuetSetup";
@@ -64,14 +65,9 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const museDisabledReason = museHidden
     ? "Muse is managed by your hosting operator. Contact support to request access."
     : "Enable Muse in experimental settings to connect your personal Muse.";
-  const key = ["dot-binding", companyId, invitation?.agent.id];
-  const state = useQuery({ queryKey: key,
-    queryFn: ({ signal }) => dotInvitationsApi.connection(companyId, invitation!.agent.id, signal),
-    enabled: preset === "dot" && !!invitation,
-    staleTime: 0,
-    refetchInterval: query => query.state.error ? false : query.state.data?.agentLifecycleState === "ready" && query.state.data.canConfigureConnection
-      && query.state.data.binding?.status === "ready" && query.state.data.binding.subscriptionVerified ? false : 2500,
-  });
+  const options = dotConnectionQuery(companyId, preset === "dot" ? invitation?.agent.id : undefined, "invitation");
+  const key = options.queryKey;
+  const state = useQuery(options);
   const generate = useMutation({
     mutationFn: async (kind: ExternalAgentPreset) => {
       if (kind === "dot") {
@@ -133,8 +129,10 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
     && state.data?.canConfigureConnection;
   const connection: DotConnectionState = {
     phase: checksReady ? agentReady ? "ready" : finishingSetup ? "finishing" : "ready"
+      : binding?.subscriptionExpired ? "connected"
       : binding?.hasPendingChallenge ? "testing" : binding?.subscriptionVerified ? "subscribed" : binding?.connected ? "connected" : "waiting",
     problem: state.error ? "offline"
+      : binding?.subscriptionExpired ? "subscription_expired"
       : checksReady && !agentReady && !finishingSetup ? "agent_unavailable"
       : binding?.status === "pairing" && !preparePairing && !pair.isPending && !state.isFetching && !pair.error && pairing?.bindingId !== binding.id ? "prompt_unavailable" // query-error-ok: derived connection-state label;copy rendered by the dialog
       : binding?.challengeExpiresAt && !binding.hasPendingChallenge && binding.status !== "ready" ? "event_timeout" : undefined,

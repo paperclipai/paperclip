@@ -3828,6 +3828,73 @@ async function tryFastInvocationBlockRead(
   return { handled: true, block: null };
 }
 
+async function tryFastNoAttemptedRunsPolicy(
+  db: Db,
+  companyId: string,
+): Promise<boolean> {
+  if (!canUseSingleQueryBudgetRead(db)) return false;
+  const rawRows = await db.execute<{
+    company_found: boolean;
+    has_attempted_runs_policy: boolean;
+  }>(sql`
+    SELECT
+      EXISTS (
+        SELECT 1 FROM ${companies} AS c
+        WHERE c.id = ${companyId}::uuid
+      ) AS company_found,
+      EXISTS (
+        SELECT 1 FROM ${budgetPolicies} AS bp
+        WHERE bp.company_id = ${companyId}::uuid
+          AND bp.is_active = true
+          AND bp.metric = 'attempted_runs'
+          AND bp.amount > 0
+      ) AS has_attempted_runs_policy
+  `);
+  const rows = Array.isArray(rawRows)
+    ? rawRows
+    : ((rawRows as { rows?: Array<{ company_found: boolean; has_attempted_runs_policy: boolean }> } | null | undefined)?.rows ?? []);
+  const row = rows[0];
+  if (!row?.company_found) throw notFound("Company not found");
+  return !row.has_attempted_runs_policy;
+}
+
+async function tryFastNoAttemptedRunsOrExistingAttempt(
+  db: Db,
+  companyId: string,
+  heartbeatRunId: string | null,
+): Promise<boolean> {
+  if (!canUseSingleQueryBudgetRead(db)) return false;
+  const rawRows = await db.execute<{
+    company_found: boolean;
+    has_existing_attempt: boolean;
+    has_attempted_runs_policy: boolean;
+  }>(sql`
+    SELECT
+      EXISTS (
+        SELECT 1 FROM ${companies} AS c
+        WHERE c.id = ${companyId}::uuid
+      ) AS company_found,
+      CASE WHEN ${heartbeatRunId !== null} THEN EXISTS (
+        SELECT 1 FROM ${budgetRunAttempts} AS bra
+        WHERE bra.company_id = ${companyId}::uuid
+          AND bra.heartbeat_run_id = ${heartbeatRunId}::uuid
+      ) ELSE false END AS has_existing_attempt,
+      EXISTS (
+        SELECT 1 FROM ${budgetPolicies} AS bp
+        WHERE bp.company_id = ${companyId}::uuid
+          AND bp.is_active = true
+          AND bp.metric = 'attempted_runs'
+          AND bp.amount > 0
+      ) AS has_attempted_runs_policy
+  `);
+  const rows = Array.isArray(rawRows)
+    ? rawRows
+    : ((rawRows as { rows?: Array<{ company_found: boolean; has_existing_attempt: boolean; has_attempted_runs_policy: boolean }> } | null | undefined)?.rows ?? []);
+  const row = rows[0];
+  if (!row?.company_found) throw notFound("Company not found");
+  return !row.has_existing_attempt && !row.has_attempted_runs_policy;
+}
+
 export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
   ensureCostSpendReadCacheHooks(db);
   const mutate = <T>(companyId: string, work: (service: ReturnType<typeof budgetServiceInTransaction>) => Promise<T>,
@@ -3914,14 +3981,22 @@ export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
         return withAccountingReadSnapshot(db, companyId,
           tx => budgetServiceInTransaction(tx).getInvocationBlock(companyId, agentId, context));
       }),
-    recordRunAttempt: (companyId: string, input: RunAttemptRecordInput) =>
-      withAccountingTransaction(db, companyId, async (tx, publications) =>
+    recordRunAttempt: async (companyId: string, input: RunAttemptRecordInput) => {
+      if (await tryFastNoAttemptedRunsPolicy(db, companyId)) {
+        return { allowed: true as const, block: null };
+      }
+      return withAccountingTransaction(db, companyId, async (tx, publications) =>
         budgetServiceInTransaction(tx, publications, { evaluate: true, now: new Date() }).recordRunAttempt(companyId, input),
-      ),
-    markRunAttemptPreLeaseFailed: (companyId: string, input: Omit<RunAttemptRecordInput, "outcome">) =>
-      withAccountingTransaction(db, companyId, async (tx, publications) =>
+      );
+    },
+    markRunAttemptPreLeaseFailed: async (companyId: string, input: Omit<RunAttemptRecordInput, "outcome">) => {
+      if (await tryFastNoAttemptedRunsOrExistingAttempt(db, companyId, input.heartbeatRunId ?? null)) {
+        return;
+      }
+      return withAccountingTransaction(db, companyId, async (tx, publications) =>
         budgetServiceInTransaction(tx, publications, { evaluate: true, now: new Date() }).markRunAttemptPreLeaseFailed(companyId, input),
-      ),
+      );
+    },
     resolveIncident: async (companyId: string, incidentId: string, input: BudgetIncidentResolutionInput, actorUserId: string,
       actorSource?: string | null, options: { activityDetails?: Record<string, unknown> } = {}) => {
       const [scope] = await db.select({ scopeType: budgetIncidents.scopeType, scopeId: budgetIncidents.scopeId }).from(budgetIncidents)

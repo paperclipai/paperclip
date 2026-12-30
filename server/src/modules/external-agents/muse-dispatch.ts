@@ -40,7 +40,11 @@ export async function museDispatchMustWait(db: Db, companyId: string, agentId: s
   return !!held;
 }
 
-export type MuseQueueWait = "receiver" | "worker" | "effects";
+export function museDetectorCheckOverdue(contact: Date | null | undefined, now: number) {
+  return !!contact && now - contact.getTime() > silenceLimitMs;
+}
+
+export type MuseQueueWait = "receiver" | "silent" | "worker" | "effects";
 
 export async function museQueueWaitsByAgent(
   db: Pick<Db, "select">,
@@ -60,13 +64,15 @@ export async function museQueueWaitsByAgent(
   if (!bindingByAgent.size) return waits;
   const rows = await db.select({
     id: bindings.id, agentId: bindings.agentId, holdId: holds.id, effectsUnknown: holds.nativeEffectsUnknown,
+    status: bindings.status,
   }).from(bindings).leftJoin(holds, stopHold()).where(and(
     eq(bindings.companyId, companyId), inUuidArray(bindings.id, [...new Set(bindingByAgent.values())]),
     waitingForMuse(now.getTime()),
   ));
   for (const row of rows) {
     if (bindingByAgent.get(row.agentId) !== row.id || waits.get(row.agentId) === "effects") continue;
-    waits.set(row.agentId, row.effectsUnknown ? "effects" : row.holdId ? "worker" : "receiver");
+    waits.set(row.agentId, row.effectsUnknown ? "effects" : row.holdId ? "worker"
+      : row.status === "ready" ? "silent" : "receiver");
   }
   return waits;
 }
@@ -84,10 +90,10 @@ export function excludeWaitingMuseRuns(db: Db) {
 }
 
 export function isReturningMuseReceiver(binding: Binding, now: number, contact?: Date) {
-  return binding.status === "ready" && !!binding.verifiedReplyAt && !!binding.receiverContactAt
+  return binding.status === "ready" && !!binding.verifiedReplyAt
     && (!contact || now - contact.getTime() <= silenceLimitMs)
     && (!binding.qualificationExpiresAt || binding.qualificationExpiresAt.getTime() > now)
-    && now - binding.receiverContactAt.getTime() > silenceLimitMs;
+    && museDetectorCheckOverdue(binding.receiverContactAt, now);
 }
 
 /** Caller holds the current binding lock. A contact can only request a normal

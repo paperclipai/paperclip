@@ -378,6 +378,21 @@ describeEmbeddedPostgres("activity service", () => {
     } while (activityCursor);
     const expected = [...linkRows, ...recordRows].sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime());
     expect(pagedActivity).toEqual(expected.map((row) => row.id));
+
+    for (const newerRows of [400, 1_200]) {
+      await db.insert(activityLog).values(Array.from({ length: newerRows }, (_, index) => ({
+        id: randomUUID(), companyId, actorType: "system" as const, actorId: "system", action: "issue.updated",
+        entityType: "issue", entityId: issueId, createdAt: new Date(base + 200_000 + index),
+      })));
+      const runsBehindNewerRows: string[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await service.runsForIssue(companyId, issueId, null, { limit: 2, before: cursor });
+        runsBehindNewerRows.push(...page.map((run) => run.runId));
+        cursor = page.length === 2 ? page.at(-1)?.runId : undefined;
+      } while (cursor);
+      expect(runsBehindNewerRows).toEqual(runRows.map((run) => run.id).reverse());
+    }
   });
 
   it("filters company activity rows whose entity is a private issue", async () => {

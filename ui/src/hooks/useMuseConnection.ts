@@ -26,6 +26,8 @@ export function museConnectionState(connection: MuseConnection | undefined,
   now = Date.now()): MuseConnectionState {
   const b = connection?.binding;
   const stopProblem = museStopProblem(b);
+  const credentialProblem = b?.status === "revoked" || b?.credentialState === "revoked" ? "disconnected"
+    : b?.credentialState === "expired" ? "connection_expired" : undefined;
   const passed = !!b?.paired && b.receiverDetected && b.backgroundReplyVerified;
   const finishing = connection?.canConfigureConnection && ["preparing", "verifying"].includes(connection.agentLifecycleState);
   const ready = !stopProblem && passed && b.credentialState === "active" && b.status === "ready" && connection?.agentLifecycleState === "ready"
@@ -39,9 +41,10 @@ export function museConnectionState(connection: MuseConnection | undefined,
       : b.credentialState === "pending" ? "authorization"
       : b.credentialState === "active" && !b.clientVersion ? "client" : undefined,
     receiverContactStale: !offline && now >= receiverStaleAt(connection),
-    problem: offline ? "offline" : stopProblem ? stopProblem
-      : b?.status === "revoked" ? "disconnected" : b?.credentialState === "expired" ? "connection_expired" : b?.credentialState === "revoked" ? "disconnected" : connection && !connection.enabled ? "disabled" : promptUnavailable && !b?.paired ? "prompt_unavailable"
-      : passed && !ready && !finishing ? "agent_unavailable" : expiredTest ? "no_recent_response" : undefined,
+    previousChecksReason: !offline && stopProblem ? credentialProblem : undefined,
+    problem: offline ? "offline" : stopProblem ?? credentialProblem
+      ?? (connection && !connection.enabled ? "disabled" : promptUnavailable && !b?.paired ? "prompt_unavailable"
+      : passed && !ready && !finishing ? "agent_unavailable" : expiredTest ? "no_recent_response" : undefined),
   };
 }
 

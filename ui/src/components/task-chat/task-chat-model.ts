@@ -149,6 +149,7 @@ export interface TaskChatMessageItem {
   questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
   hasContinuation?: boolean;
+  isTailOpening?: boolean;
   fastReplyText?: string;
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
@@ -683,6 +684,7 @@ export interface TaskChatTurnItem {
   animateFold?: boolean;
   /** New-runner turns keep Worked/Stopped fixed above their ordered timeline. */
   standaloneHeader?: boolean;
+  runStatus?: string;
   /** This segment resumes the same native run after a steering input. */
   continuedAfterSteering?: boolean;
   runActive?: boolean;

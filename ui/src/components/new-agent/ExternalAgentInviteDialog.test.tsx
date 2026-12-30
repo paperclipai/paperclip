@@ -95,6 +95,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
 
   afterEach(() => {
     flushSync(() => root?.unmount());
+    vi.useRealTimers();
     vi.restoreAllMocks();
     root = null;
     host.remove();
@@ -130,6 +131,35 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     await flushReact();
     return client;
   }
+
+  it("replaces Done with resubscription guidance if Dot expires in the open invitation", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval"] });
+    const connection = { enabled: true, resourceUrl: "https://paperclip.example/mcp/runner",
+      agentLifecycleState: "ready", canConfigureConnection: true };
+    const binding = { id: "paired-1", status: "ready", connected: true };
+    const ready = { ...connection, binding: { ...binding, subscriptionVerified: true, subscriptionExpiresInMs: 60_000 } };
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
+    mocks.getDotConnection.mockResolvedValueOnce(ready)
+      .mockResolvedValueOnce({ ...connection, binding: { ...binding, subscriptionVerified: false, subscriptionExpired: true, hasPendingChallenge: true } })
+      .mockResolvedValue(ready);
+    await renderDialog({ experimental: { enableOpenAiDot: true } });
+    Array.from(document.querySelectorAll("button")).find(button => button.textContent?.includes("Your Dot in ChatGPT"))!.click();
+    await flushReact();
+    expect(document.body.textContent).toContain("Done");
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(mocks.getDotConnection).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await flushReact();
+    expect(document.body.textContent).toContain("paperclip.dot.mailbox_updated");
+    expect(document.body.textContent).toContain("Task updates enabled: needs attention");
+    expect(document.body.textContent).toContain("You do not need to pair it again");
+    expect(document.body.textContent).not.toContain("Done");
+    expect(document.body.textContent).not.toContain("Set up the plugin manually");
+    await vi.advanceTimersByTimeAsync(2500);
+    await flushReact();
+    expect(document.body.textContent).toContain("Done");
+    expect(mocks.pairDot).not.toHaveBeenCalled();
+  });
 
   it("gives a new Dot user the manual plugin path next to the setup prompt", async () => {
     const resourceUrl = "https://paperclip.example/mcp/runner";
@@ -471,14 +501,15 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
   });
 
   it.each([
-    ["revoked", "worker_reported", false, "Verify that the earlier Muse worker stopped"],
-    ["ready", "cannot_confirm", false, "Verify that the earlier Muse worker stopped"],
-    ["pairing", "worker_reported", false, "Verify that the earlier Muse worker stopped"],
-    ["connected", "operator_attested", true, "check which changes were saved"],
-  ] as const)("routes a %s Muse invitation with a Stop hold to the existing agent", async (status, stop, nativeEffectsUnknown, message) => {
+    ["revoked", "revoked", "worker_reported", false, "Verify that the earlier Muse worker stopped"],
+    ["ready", "expired", "operator_attested", true, "check which changes were saved"],
+    ["ready", "active", "cannot_confirm", false, "Verify that the earlier Muse worker stopped"],
+    ["pairing", "pending", "worker_reported", false, "Verify that the earlier Muse worker stopped"],
+    ["connected", "active", "operator_attested", true, "check which changes were saved"],
+  ] as const)("routes a %s Muse invitation with %s credentials and a Stop hold to the existing agent", async (status, credentialState, stop, nativeEffectsUnknown, message) => {
     const binding = {
       id: "binding", generation: 1, revision: 2, status, paired: status !== "pairing",
-      credentialState: status === "revoked" ? "revoked" : status === "pairing" ? "pending" : "active",
+      credentialState,
       receiverDetected: status !== "pairing", backgroundReplyVerified: status === "ready" || status === "revoked",
       stop: { status: stop, nativeEffectsUnknown },
     };
@@ -489,6 +520,15 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     const client = await renderDialog({ experimental: { enableMuse: true }, initialPreset: "muse" });
     await vi.waitFor(() => expect(document.body.textContent).toContain(message));
     expect(document.body.textContent).toContain("Reconnecting Maia in Acme won’t clear the earlier Stop");
+    const checks = document.querySelector('[aria-label="Muse connection checks"]')!;
+    if (credentialState === "revoked" || credentialState === "expired") {
+      const reason = credentialState === "revoked" ? "Muse is disconnected." : "This Muse connection expired.";
+      expect(checks.firstElementChild?.textContent).toBe(reason + " These checks show the last recorded setup results.");
+      expect(checks.querySelectorAll("ol li")).toHaveLength(3);
+      expect(checks.textContent).toContain("Background reply verified: complete");
+    } else {
+      expect(checks.textContent).not.toContain("last recorded setup results");
+    }
     expect(document.querySelector('a[href="/agents/maia/runtime"]')?.textContent).toBe("Review in Runtime settings");
     expect(document.body.textContent).not.toContain("Muse can receive assignments");
     expect(document.body.textContent).not.toContain("Reconnect Muse");
@@ -508,7 +548,8 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
         "company-1", "maia", { bindingId: binding.id, generation: binding.generation, expectedRevision: binding.revision },
       ));
     } else {
-      await vi.waitFor(() => expect(document.body.textContent).toContain(status === "ready" ? "Muse is connected" : "Reconnect Muse"));
+      await vi.waitFor(() => expect(document.body.textContent).toContain(credentialState === "active" ? "Muse is connected" : "Reconnect Muse"));
+      expect(document.body.textContent).not.toContain("last recorded setup results");
     }
     client.clear();
   });
