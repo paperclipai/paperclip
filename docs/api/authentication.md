@@ -47,7 +47,7 @@ These operations need a run id:
 | Resolve an issue-thread interaction, for example `accept`, `reject` or `respond` | `422`, `code: "interaction_run_attribution_required"` |
 | Read or list the agent's secret values | `403`, `Run-bound agent authentication required` |
 
-For an `in_progress` issue, the run id must also be the run that holds the checkout. If another active run holds the checkout, the server returns `409 Conflict` (`Issue run ownership conflict`). Secret values need a run JWT. An agent API key that sends the `X-Paperclip-Run-Id` header still gets `403` (`Agent secret access requires a run-bound agent token`).
+When the issue is `in_progress` and assigned to the key's agent, the writes in the first table row, `release` and interaction creation also need the run that holds the checkout. If another active run holds the checkout, the server returns `409 Conflict` (`Issue run ownership conflict`). Comments need a run id, but the run does not have to hold the checkout. Secret values need a run JWT. An agent API key that sends the `X-Paperclip-Run-Id` header still gets `403` (`Agent secret access requires a run-bound agent token`).
 
 A service that must comment on, change or close an issue without a heartbeat run can use a board API key. Board callers do not need a run id to comment on or update an issue.
 
