@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { RunnerdDotDriver, externalRunnerExitMessage, type RunnerdDotDriverOptions } from "./runnerd-dot-driver.js";
-import { GROK_EXTERNAL_CODEC, RunnerdExternalDriver } from "../external/runnerd-external-driver.js";
+import { DOT_EXTERNAL_CODEC, DUET_EXTERNAL_CODEC, GROK_EXTERNAL_CODEC, RunnerdExternalDriver } from "../external/runnerd-external-driver.js";
 import { describeRunnerdNativeSessionBackend } from "../../backends/codex-native-backend.js";
 import { createNativeSessionBackend } from "../../backends/native-backend-factory.js";
 import * as controlPlane from "../../control-plane/durable-prp-control-plane.js";
@@ -133,17 +133,31 @@ it.each([
   }
 }, 45000);
 
-it.each(["local", "local pending finish", "custom local directory", "external launcher", "grok external launcher", "grok legacy external launcher", "duet external launcher", "external launcher empty controller"])("reattaches the %s Rust bridge without duplicate operations and refuses lost checkpoints", async launch => {
+it.each([
+  { launch: "local", provider: "openai_dot" },
+  { launch: "local pending finish", provider: "openai_dot" },
+  { launch: "custom local directory", provider: "openai_dot" },
+  { launch: "external launcher", provider: "openai_dot" },
+  { launch: "dot legacy external launcher", provider: "openai_dot" },
+  { launch: "external launcher empty controller", provider: "openai_dot" },
+  { launch: "grok external launcher", provider: "grok_bot" },
+  { launch: "grok legacy external launcher", provider: "grok_bot" },
+  { launch: "duet external launcher", provider: "claude_duet" },
+  { launch: "duet legacy external launcher", provider: "claude_duet" },
+  { launch: "duet external launcher empty controller", provider: "claude_duet" },
+] as const)("reattaches the $launch Rust bridge without duplicate operations and refuses lost checkpoints", async ({ launch, provider }) => {
   const root = await mkdtemp(join(tmpdir(), "dot-driver-recovery-"));
   await writeFile(join(root, "AGENTS.md"), "Use only the synthetic counter.");
-  const input = execution(root, launch === "duet external launcher" ? "claude_duet" : launch.startsWith("grok ") ? "grok_bot" : "openai_dot");
+  const input = execution(root, provider);
+  const codec = { openai_dot: DOT_EXTERNAL_CODEC, grok_bot: GROK_EXTERNAL_CODEC, claude_duet: DUET_EXTERNAL_CODEC }[provider];
   let send: ((op: ExternalProviderOperation) => Promise<void>) | undefined;
   let spawned: { pid: number; processGroupId: number | null; startedAt: string } | undefined;
   let calls = 0;
   const settlements = new Map<string, unknown>();
   const dispatches: unknown[] = [];
   let controllerPort = 0;
-  const emptyController = launch === "external launcher empty controller";
+  const emptyController = launch.endsWith("empty controller");
+  const legacy = launch.includes("legacy");
   const pendingFinish = launch === "local pending finish";
   const firstCompletion = vi.fn(() => new Promise<string>(() => {}));
   const recoveredCompletion = vi.fn(async () => "Completion accepted");
@@ -192,8 +206,8 @@ it.each(["local", "local pending finish", "custom local directory", "external la
       }) };
     };
   }
-  const driver = launch === "grok legacy external launcher"
-    ? new RunnerdExternalDriver(options, { ...GROK_EXTERNAL_CODEC, combinedStartup: false })
+  const driver = legacy
+    ? new RunnerdExternalDriver(options, { ...codec, combinedStartup: false })
     : new RunnerdDotDriver(options);
   let session: Awaited<ReturnType<typeof driver.openSession>> | undefined;
   const operation = (action: ExternalProviderOperation["action"], args: Record<string, unknown>): ExternalProviderOperation => ({
@@ -206,9 +220,9 @@ it.each(["local", "local pending finish", "custom local directory", "external la
   try {
     session = await driver.openSession({ runId: input.binding.runId, normalizedSessionId: input.session.normalizedSessionId!, workingDirectory: root });
     const initialStartup = startupCommands();
-    expect(initialStartup.map(([type, , commandId]) => [type, commandId])).toEqual(launch === "grok external launcher"
-      ? [["run.attach", "dot_attach"]]
-      : [["run.prepare", "dot_prepare"], ["session.open", "dot_open"]]);
+    expect(initialStartup.map(([type, , commandId]) => [type, commandId])).toEqual(legacy
+      ? [["run.prepare", "dot_prepare"], ["session.open", "dot_open"]]
+      : [["run.attach", "dot_attach"]]);
     const prompt = `${"Earlier conversation context. ".repeat(300)}
 Authorization: Bearer synthetic-provider-secret
 Current request: Read the synthetic counter.`;
@@ -280,7 +294,11 @@ Current request: Read the synthetic counter.`;
     await session.interrupt!({ reason: "Synthetic test complete" });
     await session.close({ reason: "Synthetic test complete" });
     await rm(join(runnerState, "dot-provider-state.json"));
-    expect(await recoveredDriver.recoverSession(snapshot, { signal: new AbortController().signal })).toMatchObject({ recovered: false });
+    expect(await recoveredDriver.recoverSession(snapshot, { signal: new AbortController().signal })).toMatchObject({
+      recovered: false, reason: `${codec.displayName} bridge checkpoint missing; external work requires reconciliation`,
+    });
+    expect(startupCommands()).toEqual([...initialStartup, ...initialStartup]);
+    expect(dispatches).toHaveLength(1);
   } finally {
     commandSpy.mockRestore();
     await session?.close({ reason: "Test cleanup", force: true }).catch(() => {});
