@@ -81,6 +81,11 @@ export const skillPolicySubjectSchema = z.discriminatedUnion("type", [
       .refine((values) => new Set(values).size === values.length, "Agent IDs must be unique"),
   }).strict(),
   z.object({ type: z.literal("roles"), roles: nonEmptyUniqueStrings }).strict(),
+  z.object({
+    type: z.literal("teams"),
+    teamIds: z.array(z.string().guid()).min(1).max(500)
+      .refine((values) => new Set(values).size === values.length, "Team IDs must be unique"),
+  }).strict(),
 ]);
 
 export const skillPolicyResourceSelectorSchema = z.object({

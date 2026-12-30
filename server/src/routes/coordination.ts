@@ -16,6 +16,7 @@ import {
 } from "@paperclipai/shared";
 import { z } from "zod";
 import { forbidden, notFound, unauthorized } from "../errors.js";
+import { isDirectSubordinateAgent } from "../services/agent-privacy.js";
 import {
   accessService,
   heartbeatService,
@@ -47,7 +48,11 @@ import {
   upsertRoutineEventTrigger,
 } from "../services/coordination/index.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
-import { agentPersonInCompany } from "./agent-person-authz.js";
+import {
+  agentPersonInCompany,
+  assertAgentCanMutateRoutines,
+  isRoutineReadableByRequest,
+} from "./agent-person-authz.js";
 import { assertAuthenticated, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
 
 const listRequirementsQuerySchema = z.object({
@@ -98,29 +103,61 @@ export function coordinationRoutes(
     assertCompanyAccess(req, routine.companyId);
     if (req.actor.type === "board") return routine;
     if (req.actor.type !== "agent" || !req.actor.agentId) throw unauthorized();
+    await assertAgentCanMutateRoutines(db, req, routine.companyId);
     if (
       routine.assigneeAgentId !== req.actor.agentId &&
       !(await agentActsForRoutinePerson(req, routine))
     ) {
-      throw forbidden(
-        "Agents can only manage routines assigned to themselves, or routines the person they work for is responsible for",
-      );
+      let canManageSubordinate = false;
+      if (
+        routine.assigneeAgentId &&
+        (await isDirectSubordinateAgent(db, routine.companyId, req.actor.agentId, routine.assigneeAgentId))
+      ) {
+        const person = await agentPersonInCompany(db, req, routine.companyId);
+        canManageSubordinate = Boolean(
+          person &&
+            (person.role === "owner" ||
+              person.role === "admin" ||
+              (await access.canUser(routine.companyId, person.userId, "tasks:assign"))),
+        );
+      }
+      if (!canManageSubordinate) {
+        throw forbidden(
+          "Agents can only manage routines assigned to themselves, or routines the person they work for is responsible for",
+        );
+      }
     }
     return routine;
   }
 
   async function assertAgentCanAssign(
     req: Request,
-    routine: { companyId: string; responsibleUserId: string | null },
+    routine: { companyId: string; responsibleUserId: string | null; assigneeAgentId?: string | null },
     runsIt: boolean,
   ) {
     if (req.actor.type !== "agent" || runsIt) return;
     const actsFor = await agentActsForRoutinePerson(req, routine);
-    if (!actsFor || !(await access.canUser(routine.companyId, actsFor, "tasks:assign"))) {
-      throw forbidden(
-        "Agents can change routine triggers only on routines they run, unless the person they act for may assign tasks",
-      );
+    if (actsFor && (await access.canUser(routine.companyId, actsFor, "tasks:assign"))) {
+      return;
     }
+    if (
+      routine.assigneeAgentId &&
+      req.actor.agentId &&
+      (await isDirectSubordinateAgent(db, routine.companyId, req.actor.agentId, routine.assigneeAgentId))
+    ) {
+      const person = await agentPersonInCompany(db, req, routine.companyId);
+      if (
+        person &&
+        (person.role === "owner" ||
+          person.role === "admin" ||
+          (await access.canUser(routine.companyId, person.userId, "tasks:assign")))
+      ) {
+        return;
+      }
+    }
+    throw forbidden(
+      "Agents can change routine triggers only on routines they run, unless the person they act for may assign tasks",
+    );
   }
 
   async function logCoordActivity(
@@ -554,23 +591,33 @@ export function coordinationRoutes(
   // Routine Record & Review Event Triggers
   // ---------------------------------------------------------------------------
 
-  async function resolveRoutineCompanyId(routineId: string): Promise<string> {
+  async function resolveRoutineForEventTriggers(routineId: string) {
     const [row] = await db
-      .select({ companyId: routines.companyId })
+      .select({
+        companyId: routines.companyId,
+        assigneeAgentId: routines.assigneeAgentId,
+        projectId: routines.projectId,
+      })
       .from(routines)
       .where(eq(routines.id, routineId))
       .limit(1);
     if (!row) throw notFound("Routine not found");
-    return row.companyId;
+    return row;
   }
 
   router.get("/routines/:routineId/event-triggers", async (req, res) => {
     assertAuthenticated(req);
     const routineId = req.params.routineId as string;
-    const companyId = await resolveRoutineCompanyId(routineId);
-    assertCompanyAccess(req, companyId);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
-    const map = await listRoutineEventTriggersForRoutinesInTx(db, companyId, [routineId], actor);
+    const routine = await resolveRoutineForEventTriggers(routineId);
+    if (!hasCompanyAccess(req, routine.companyId)) {
+      throw notFound("Routine not found");
+    }
+    assertCompanyAccess(req, routine.companyId);
+    if (!(await isRoutineReadableByRequest(db, req, routine))) {
+      throw notFound("Routine not found");
+    }
+    const actor = await resolveRecordServiceActor(db, req, routine.companyId);
+    const map = await listRoutineEventTriggersForRoutinesInTx(db, routine.companyId, [routineId], actor);
     const list = map.get(routineId) ?? [];
     res.json({ eventTriggers: list, triggers: list });
   });

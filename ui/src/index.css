@@ -1,5 +1,6 @@
 @import "./motion-tokens.css";
-@import "tailwindcss";
+@import "tailwindcss" source("./");
+@source "../index.html";
 @plugin "@tailwindcss/typography";
 
 /* offline-recovery:start */
@@ -242,6 +243,7 @@
   --native-select-caret-stroke: 1.5px;
   --native-select-end-padding: calc(var(--spacing) * 9);
   --composer-effort-track-height: calc(var(--spacing) * 3);
+  --composer-mention-surface: color-mix(in srgb, var(--muted-highlight) 75%, var(--composer-surface, var(--background)));
   --composer-effort-thumb-size: calc(var(--spacing) * 7);
   --composer-effort-hover-scale: 1.08;
   --composer-effort-press-scale: 1.16;
@@ -423,6 +425,15 @@
   --sz-record-drawer-viewport-margin: 48px;
   --sz-record-popover-max-w: calc(100vw - var(--spacing) * 4);
   --sz-record-popover-max-h: 80dvh;
+  /* Record media preview dialog sizing: subtract DialogContent's mobile top
+     offset (`max(1rem, env(safe-area-inset-top))`) and bottom safe area so
+     footer actions and native video controls stay inside the viewport on
+     notched devices and installed PWAs (`viewport-fit=cover`). */
+  --record-media-dialog-max-h: calc(
+    100dvh - max(1rem, env(safe-area-inset-top)) - max(1rem, env(safe-area-inset-bottom))
+  );
+  --record-media-dialog-video-h: min(840px, var(--record-media-dialog-max-h));
+  --record-media-dialog-image-max-h: max(12rem, calc(var(--record-media-dialog-max-h) - 13rem));
   --sz-tweak-panel-max: 70vh; /* Task Chat Redesign dev tweak panel scroll cap. */
 
   /* New-task dialog geometry inputs and gap tokens. The derived top/height
@@ -459,13 +470,11 @@
      hardcoded ms / cubic-bezier in components (enforced by a check script).
      ──────────────────────────────────────────────────────────────────────── */
 
-  /* Shared easing and instant/fast duration primitives are in the imported
-     motion-tokens.css so JavaScript motion uses the same defaults.
+  /* Shared easing and instant/fast/base/slow duration primitives are in the
+     imported motion-tokens.css so JavaScript motion uses the same defaults.
      --motion-ease-out is declared by the decision/quicklook block below. */
 
   /* Duration primitives (tunable) */
-  --motion-duration-base: 240ms;
-  --motion-duration-slow: 360ms;
   --motion-duration-deliberate: 520ms;
 
   /* State/component-scoped — grouped for the tweak panel (tunable) */
@@ -532,6 +541,10 @@
   --side-panel-tab-label-expanded-max-width: calc(var(--side-panel-tab-label-max-width) + var(--sz-18px));
   --side-panel-tab-label-fade-width: var(--sz-32px);
   --sidebar-nav-action-fade-width: calc(var(--spacing) * 4);
+  --sidebar-pinned-agent-grid-cols: repeat(3, minmax(0, 1fr));
+  --sidebar-agent-working-glow-rest: drop-shadow(0 0 1.5px color-mix(in srgb, var(--interactive) 72%, transparent)) drop-shadow(0 0 5px color-mix(in srgb, var(--interactive) 38%, transparent));
+  --sidebar-agent-working-glow-peak: drop-shadow(0 0 2px color-mix(in srgb, var(--interactive) 92%, transparent)) drop-shadow(0 0 8px color-mix(in srgb, var(--interactive) 58%, transparent));
+  --motion-sidebar-agent-working-glow: 2.4s;
   --side-panel-tab-radius: var(--radius-xl);
   --side-panel-control-radius: var(--radius-xl);
   --side-panel-launcher-width: var(--sz-320px);
@@ -579,8 +592,9 @@
   --artifact-row-gap: 12px;
   --artifact-play-scrim: rgba(0, 0, 0, 0.55);
   --artifact-hover-ease: 300ms cubic-bezier(0.3, 0, 0.1, 1);
-  --tc-interaction-card-max-h: 50dvh;
+  --tc-interaction-card-max-h: 72dvh;
   --tc-mobile-interaction-card-max-h: var(--tc-interaction-card-max-h);
+  --tc-tool-action-preview-max-h: 48dvh;
   --tc-takeover-pad-expanded: var(--sz-18px);
   --tc-takeover-pad-y-compact: calc(var(--spacing) * 2.5);
   --tc-takeover-pad-x-compact: calc(var(--spacing) * 3.5);
@@ -593,6 +607,7 @@
   --profile-popover-header-height: 76px;
   --profile-popover-row-height: 38px;
   --profile-popover-row-gap: 9px;
+  --profile-popover-close-delay: 250ms;
   --profile-popover-label-line-height: 18px;
   --profile-popover-meta-line-height: 15px;
   --shadow-profile-popover: 0 18px 45px oklch(0 0 0 / 18%);
@@ -619,11 +634,8 @@
   --tc-status-notice-warning-border: color-mix(in oklch, var(--status-task-todo) 40%, transparent);
   --tc-status-notice-warning-bg: color-mix(in oklch, var(--status-task-todo) 8%, transparent);
 
-  /* Agent-comment comparison fill used by TaskChatLab. The chosen production
-     treatment sits directly on the page surface; this token keeps the darker
-     card available as an explicit lab alternative. */
+  /* Agent-comment surface fill used by task-chat description bubbles. */
   --bubble-agent: oklch(0.97 0 0);
-  --bubble-agent-card-padding-inline: 0.875rem;
 
   /* Redesigned thread viewport bound: lets the thread own its scroll (auto-
      follow + pinned composer) inside the page flow. The issue header lives
@@ -654,6 +666,37 @@
   --mobile-chat-viewport-height: 100dvh;
   --tc-composer-editor-max-height: min(var(--sz-28dvh), calc(var(--mobile-chat-viewport-height) * 0.4));
   --mobile-nav-height: 4rem;
+  --mobile-nav-float-offset: calc(var(--spacing) * 2);
+  --mobile-nav-float-inset: calc(var(--spacing) * 3.5);
+  --mobile-nav-pill-height: calc(var(--spacing) * 14);
+  --mobile-nav-pill-max-w: 28rem;
+  --mobile-nav-glass-blur: 20px;
+  --mobile-nav-glass-saturate: 190%;
+  --mobile-nav-glass-brightness: 1.04;
+  --mobile-nav-glass-bg: rgba(255, 255, 255, 0.54);
+  --mobile-nav-glass-rim: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.96) 0%,
+    rgba(255, 255, 255, 0.34) 36%,
+    rgba(255, 255, 255, 0.16) 64%,
+    rgba(255, 255, 255, 0.72) 100%
+  );
+  --mobile-nav-glass-shadow:
+    0 10px 30px -6px rgba(15, 23, 42, 0.14),
+    0 2px 8px -2px rgba(15, 23, 42, 0.06),
+    inset 0 0.5px 0 0 rgba(255, 255, 255, 0.92),
+    inset 0 -0.5px 0 0 rgba(15, 23, 42, 0.06),
+    inset 0 0 14px rgba(255, 255, 255, 0.24);
+  --mobile-nav-active-bg: rgba(15, 23, 42, 0.07);
+  --mobile-nav-active-rim: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.85) 0%,
+    rgba(255, 255, 255, 0.2) 50%,
+    rgba(255, 255, 255, 0.55) 100%
+  );
+  --mobile-nav-active-shadow:
+    inset 0 0.5px 0 0 rgba(255, 255, 255, 0.8),
+    0 1px 3px rgba(15, 23, 42, 0.06);
   --tc-composer-visible-nav-offset: calc(var(--mobile-nav-height) + var(--spacing) * 1.5 + var(--sz-safe-bottom));
   /* With the dock's pb-1, leave 12px below the card when the nav hides. */
   --tc-composer-hidden-nav-offset: calc(var(--sz-safe-bottom) + var(--spacing) * 2);
@@ -791,6 +834,33 @@
 
 .dark {
   --background: oklch(0.205 0 0);
+  --mobile-nav-glass-blur: 22px;
+  --mobile-nav-glass-saturate: 185%;
+  --mobile-nav-glass-brightness: 1.06;
+  --mobile-nav-glass-bg: rgba(24, 24, 27, 0.56);
+  --mobile-nav-glass-rim: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.34) 0%,
+    rgba(255, 255, 255, 0.09) 36%,
+    rgba(255, 255, 255, 0.05) 64%,
+    rgba(255, 255, 255, 0.22) 100%
+  );
+  --mobile-nav-glass-shadow:
+    0 12px 34px -6px rgba(0, 0, 0, 0.56),
+    0 2px 10px -2px rgba(0, 0, 0, 0.34),
+    inset 0 0.5px 0 0 rgba(255, 255, 255, 0.14),
+    inset 0 -0.5px 0 0 rgba(255, 255, 255, 0.04);
+  --mobile-nav-active-bg: rgba(255, 255, 255, 0.13);
+  --mobile-nav-active-rim: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.32) 0%,
+    rgba(255, 255, 255, 0.08) 50%,
+    rgba(255, 255, 255, 0.18) 100%
+  );
+  --mobile-nav-active-shadow:
+    inset 0 0.5px 0 0 rgba(255, 255, 255, 0.18),
+    0 1px 6px rgba(0, 0, 0, 0.24);
+  --composer-mention-surface: color-mix(in srgb, var(--foreground) 10%, var(--composer-surface, var(--background)));
   --foreground: oklch(0.985 0 0);
   --artifact-shadow-sheet: drop-shadow(0 3.406px 10px rgba(26, 26, 26, 0.18));
   --artifact-shadow-print: 0 3.406px 20px rgba(26, 26, 26, 0.18);
@@ -865,6 +935,8 @@
   --status-task-icon-done: #34d06f;
   --status-task-icon-cancelled: #9a958a;
   --skill-mention-foreground: var(--color-violet-300);
+  --sidebar-agent-working-glow-rest: drop-shadow(0 0 1.5px color-mix(in srgb, var(--interactive) 80%, transparent)) drop-shadow(0 0 6px color-mix(in srgb, var(--interactive) 46%, transparent));
+  --sidebar-agent-working-glow-peak: drop-shadow(0 0 2px color-mix(in srgb, var(--interactive) 96%, transparent)) drop-shadow(0 0 10px color-mix(in srgb, var(--interactive) 66%, transparent));
 }
 
 .dark:where([data-ui-refresh]),
@@ -1210,8 +1282,9 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   }
 }
 
-/* Keep the nav on the compositor; the composer follows the same easing and
-   duration while the page retains its reserved bottom space. */
+/* Keep the nav on the compositor; avoid opacity/isolation on the outer wrapper
+   so it never creates a backdrop root that blocks backdrop-filter refraction
+   on the floating Liquid Glass pill under [data-ui-refresh]. */
 .mobile-bottom-nav {
   transform: translateY(0);
   transition: transform var(--motion-mobile-nav-enter) var(--motion-ease-out-expo);
@@ -1225,6 +1298,171 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   pointer-events: none;
 }
 
+[data-ui-refresh] .mobile-bottom-nav {
+  padding-inline: var(--mobile-nav-float-inset);
+  padding-bottom: calc(var(--mobile-nav-float-offset) + var(--sz-safe-bottom));
+  pointer-events: none;
+}
+
+[data-ui-refresh] .mobile-bottom-nav[data-visible="false"] {
+  transform: translateY(calc(100% + var(--mobile-nav-float-offset) + var(--spacing) * 6));
+}
+
+[data-ui-refresh] .mobile-bottom-nav-pill {
+  position: relative;
+  height: var(--mobile-nav-pill-height);
+  max-width: var(--mobile-nav-pill-max-w);
+  padding: var(--spacing);
+  border-radius: 9999px;
+  background: var(--mobile-nav-glass-bg);
+  box-shadow: var(--mobile-nav-glass-shadow);
+  -webkit-backdrop-filter:
+    blur(var(--mobile-nav-glass-blur))
+    saturate(var(--mobile-nav-glass-saturate))
+    brightness(var(--mobile-nav-glass-brightness));
+  backdrop-filter:
+    blur(var(--mobile-nav-glass-blur))
+    saturate(var(--mobile-nav-glass-saturate))
+    brightness(var(--mobile-nav-glass-brightness));
+  pointer-events: auto;
+}
+
+/* Razor-thin diagonal specular rim light (iOS 26 Liquid Glass edge bevel)
+   without adding any surface gradient across the glass interior. */
+[data-ui-refresh] .mobile-bottom-nav-pill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  padding: 1px;
+  border-radius: inherit;
+  background: var(--mobile-nav-glass-rim);
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 2;
+}
+
+[data-ui-refresh] .mobile-bottom-nav-indicator {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  z-index: 0;
+  pointer-events: none;
+  will-change: transform;
+}
+
+[data-ui-refresh] .mobile-bottom-nav-indicator[data-animated="true"] {
+  transition: transform 380ms cubic-bezier(0.32, 1.16, 0.42, 1);
+}
+
+[data-ui-refresh] .mobile-bottom-nav-indicator-lens {
+  position: relative;
+  display: block;
+  height: 100%;
+  width: 100%;
+  border-radius: 9999px;
+  background: var(--mobile-nav-active-bg);
+  box-shadow: var(--mobile-nav-active-shadow);
+  opacity: 0;
+  transform: scale(0.9);
+  transition:
+    opacity 180ms ease,
+    transform 240ms cubic-bezier(0.32, 1.16, 0.42, 1);
+}
+
+[data-ui-refresh] .mobile-bottom-nav-indicator[data-active="true"] .mobile-bottom-nav-indicator-lens {
+  opacity: 1;
+  transform: scale(1);
+}
+
+[data-ui-refresh] .mobile-bottom-nav-indicator-lens::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  padding: 1px;
+  border-radius: inherit;
+  background: var(--mobile-nav-active-rim);
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+[data-ui-refresh] .mobile-bottom-nav-indicator-lens[data-gliding="true"] {
+  animation: mobile-nav-lens-glide 380ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes mobile-nav-lens-glide {
+  0% {
+    transform: scale(1, 1);
+  }
+  32% {
+    transform: scale(1.09, 1.05);
+    filter: brightness(1.08);
+  }
+  100% {
+    transform: scale(1, 1);
+    filter: brightness(1);
+  }
+}
+
+[data-ui-refresh] .mobile-bottom-nav-item {
+  position: relative;
+  z-index: 1;
+  border-radius: 9999px;
+  transition:
+    color var(--motion-duration-fast, 160ms) ease,
+    transform var(--motion-duration-fast, 140ms) var(--motion-ease-out-expo);
+}
+
+[data-ui-refresh] .mobile-bottom-nav-item:active {
+  transform: scale(0.94);
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  [data-ui-refresh] .mobile-bottom-nav-pill {
+    background: var(--sidebar);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  [data-ui-refresh] .mobile-bottom-nav-pill {
+    background: var(--sidebar);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.14);
+    border: 1px solid var(--border);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  [data-ui-refresh] .mobile-bottom-nav-pill::after,
+  [data-ui-refresh] .mobile-bottom-nav-indicator-lens::after {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-ui-refresh] .mobile-bottom-nav-indicator[data-animated="true"] {
+    transition: none;
+  }
+
+  [data-ui-refresh] .mobile-bottom-nav-indicator-lens,
+  [data-ui-refresh] .mobile-bottom-nav-indicator-lens[data-gliding="true"] {
+    animation: none;
+    transition: none;
+  }
+}
+
 .mobile-nav-composer {
   transition: bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
 }
@@ -1233,28 +1471,23 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.5);
 }
 
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]),
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]) body,
-html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]),
-html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]) body {
+html[data-fixed-task-viewport],
+html[data-fixed-task-viewport] body {
   position: fixed;
   inset: 0;
   width: 100%;
 }
 
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]),
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]) body,
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]) #root,
-html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]),
-html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]) body,
-html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]) #root {
+html[data-fixed-task-viewport],
+html[data-fixed-task-viewport] body,
+html[data-fixed-task-viewport] #root {
   height: 100%;
   overflow: hidden !important;
   overscroll-behavior: none;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]),
-.paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat],
+.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] {
   position: fixed;
   inset: 0;
   display: flex;
@@ -1264,37 +1497,37 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   overflow: hidden;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]) :is(.app-main-row, .app-content-row),
-.paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) :is(.app-main-row, .app-content-row) {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] :is(.app-main-row, .app-content-row),
+.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] :is(.app-main-row, .app-content-row) {
   display: flex;
   flex: 1;
   min-height: 0;
   overflow: hidden;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]) .app-content-column,
-.paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) .app-content-column {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] .app-content-column,
+.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] .app-content-column {
   flex: 1;
   min-height: 0;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]) .app-breadcrumb,
-.paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) .app-breadcrumb {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] .app-breadcrumb,
+.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] .app-breadcrumb {
   flex-shrink: 0;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] #main-content {
   display: flex;
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
 }
 
-.paperclip-app-shell[data-mobile="true"]:has([data-task-chat-shell]) #main-content {
-  padding-bottom: var(--tc-composer-visible-nav-offset);
+.paperclip-app-shell[data-mobile="true"][data-layout-chat] #main-content {
+  padding-bottom: 0;
 }
 
-.paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) #main-content {
+.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] #main-content {
   min-height: 0;
   overflow-y: auto;
 }
@@ -1303,35 +1536,49 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   bottom: 0;
 }
 
-.paperclip-app-shell[data-mobile="true"][data-keyboard-open="true"]:has([data-task-chat-shell]) #main-content {
-  padding-bottom: 0;
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-chat] .task-chat-loading-shell {
+  padding-bottom: var(--tc-composer-visible-nav-offset);
 }
 
-/* Reading away from the latest message tucks the composer away with
-   the auto-hiding bottom nav so the thread takes the full height; heading back
-   toward the latest message brings both back. The shell clips the dock as it
-   slides below the main column. Typing (keyboard open) never collapses it. */
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content {
-  transition: padding-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
+/* Mobile task chat keeps the scroller full-height with invariant bottom
+   padding so showing or hiding the composer and bottom nav never resizes the
+   main pane or jumps the reading position. Both bars move on the compositor
+   via transform. Typing (keyboard open) keeps the composer in normal flex flow
+   above the keyboard. */
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-thread"] {
+  position: relative;
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-composer-dock"] {
+  position: absolute;
+  inset-inline: 0;
+  bottom: calc(var(--mobile-nav-height) + var(--sz-safe-bottom));
+  z-index: 20;
+  padding-bottom: calc(var(--spacing) * 2.5);
+  transform: translateY(0);
+  will-change: transform;
   transition:
-    margin-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo)),
+    transform var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo)),
     visibility 0s;
 }
 
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content[data-mobile-nav="hidden"] {
-  padding-bottom: 0;
-}
-
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-composer-dock"] {
-  margin-bottom: calc(-1 * var(--task-composer-dock-height, 0px));
+  transform: translateY(calc(100% + var(--mobile-nav-height) + var(--sz-safe-bottom)));
   visibility: hidden;
   pointer-events: none;
   transition:
-    margin-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit)) var(--mobile-nav-motion-ease, var(--motion-ease-standard)),
+    transform var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit)) var(--mobile-nav-motion-ease, var(--motion-ease-standard)),
     visibility 0s linear var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit));
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-scroller"] > .paperclip-mobile-thread,
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-task-chat-empty-scroller] {
+  padding-bottom: calc(var(--task-composer-dock-height, 0px) + var(--mobile-nav-height) + var(--sz-safe-bottom) + var(--spacing) * 3);
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-scroller"] ~ button {
+  bottom: calc(var(--task-composer-dock-height, 0px) + var(--mobile-nav-height) + var(--sz-safe-bottom) + var(--spacing) * 3);
+  transition: bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-scroller"] ~ button {
@@ -1368,6 +1615,13 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 
 :where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
   max-height: min(
+    var(--tc-interaction-card-max-h),
+    max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) - var(--spacing) * 22))
+  );
+}
+
+:where([data-ui-refresh]) .paperclip-app-shell[data-mobile="true"] [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
+  max-height: min(
     var(--tc-mobile-interaction-card-max-h),
     max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) - var(--spacing) * 22))
   );
@@ -1381,18 +1635,22 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   bottom: calc(var(--task-composer-dock-height, 0px) + var(--spacing) * 3);
 }
 
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-takeover-scroll-scrub="true"]) #main-content[data-mobile-nav="hidden"] {
-  padding-bottom: var(--tc-composer-visible-nav-offset);
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] > .paperclip-mobile-thread {
+  padding-bottom: calc(var(--task-takeover-resting-dock-height, var(--task-composer-dock-height, 0px)) + var(--mobile-nav-height) + var(--sz-safe-bottom) + var(--tc-takeover-thread-gap, calc(var(--spacing) * 4)));
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] > [data-testid="task-chat-composer-dock"] {
-  margin-bottom: 0;
+  transform: translateY(0);
   visibility: visible;
   pointer-events: none;
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] > [data-testid="task-chat-composer-dock"] > * {
   pointer-events: auto;
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] ~ button {
+  bottom: calc(var(--task-composer-dock-height, 0px) + var(--mobile-nav-height) + var(--sz-safe-bottom) + var(--spacing) * 3);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1520,6 +1778,9 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   scrollbar-width: thin;
   scrollbar-color: transparent transparent;
 }
+:where(.scrollbar-while-scrolling > *) {
+  scrollbar-color: transparent transparent;
+}
 .scrollbar-while-scrolling::-webkit-scrollbar {
   width: var(--scrollbar-size);
   height: var(--scrollbar-size);
@@ -1577,8 +1838,25 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 /* The task-chat shell owns its desktop scroll viewport. Release Layout's
    otherwise-useful reserved main scrollbar gutter so that viewport can meet
    the properties-pane border instead of stopping one scrollbar-width early. */
-#main-content:has([data-task-chat-shell]) {
+.paperclip-app-shell[data-layout-chat] #main-content {
   scrollbar-gutter: auto;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  #main-content[data-task-transition="open"] {
+    animation: task-detail-enter var(--motion-duration-slow) var(--motion-ease-out-expo);
+  }
+  #main-content[data-task-transition="return"] {
+    animation: task-list-return var(--motion-duration-base) var(--motion-ease-standard);
+  }
+}
+@keyframes task-detail-enter {
+  from { opacity: 0; translate: 0 calc(4 * var(--spacing)); }
+  to { opacity: 1; translate: none; }
+}
+@keyframes task-list-return {
+  from { opacity: 0; translate: calc(-2 * var(--spacing)) 0; }
+  to { opacity: 1; translate: none; }
 }
 
 /* Paper task-detail properties rhythm: values share the 12px label scale and
@@ -1803,12 +2081,12 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 :where([data-ui-refresh]) .tc-question-icon { color: var(--interactive); }
 .tc-question-option { transition-duration: var(--motion-duration-instant); }
 .tc-question-page { animation: tc-fade-in var(--motion-question-page-enter) var(--motion-ease-standard) both; }
-.tc-question-markdown {
+.paperclip-markdown.tc-question-markdown {
   font-size: inherit;
   line-height: inherit;
   color: inherit;
 }
-.tc-question-markdown :where(p, ul, ol, li, blockquote) {
+.paperclip-markdown.tc-question-markdown :where(p, ul, ol, li, blockquote) {
   font-size: inherit;
   line-height: inherit;
   color: inherit;
@@ -1822,13 +2100,13 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   object-fit: contain;
   margin-block: var(--question-markdown-image-margin-y);
 }
-.tc-question-markdown-inline {
+.paperclip-markdown.tc-question-markdown-inline {
   display: inline;
   font-size: inherit;
   line-height: inherit;
   color: inherit;
 }
-.tc-question-markdown-inline p {
+.paperclip-markdown.tc-question-markdown-inline p {
   display: inline;
   margin: 0;
   font-size: inherit;
@@ -1871,42 +2149,6 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 .tc-cursor { animation: tc-cursor-blink var(--motion-streaming-cursor-blink) step-end infinite; }
 .tc-enter-plan-entry { animation: tc-fade-rise var(--motion-plan-check) var(--motion-ease-out-expo) both; }
 
-/* ────────────────────────────────────────────────────────────────────────
-   Agent-bubble treatment explorations (PAP-501). Scoped to the TaskChatLab
-   stage via [data-bubble-variant]; the live thread never sets that attribute,
-   so these overrides remain lab-only comparisons. Feedback: the former
-   dark-mode agent card (oklch 0.24) read too light against the near-black page
-   for the bulk of the text. The production treatment now sits directly on
-   the page background; the card alternatives remain available for comparison.
-   ──────────────────────────────────────────────────────────────────────── */
-
-/* Former production treatment, retained as a direct before/after comparison
-   for the darker default. */
-[data-bubble-variant="former"] { --bubble-agent: oklch(0.955 0 0); }
-.dark [data-bubble-variant="former"] { --bubble-agent: oklch(0.24 0 0); }
-
-/* B · Hairline flush — near-page fill + a 1px hairline for gentle definition
-   without any brightness lift. */
-[data-bubble-variant="hairline"] { --bubble-agent: var(--background); }
-[data-bubble-variant="hairline"] [data-testid="task-chat-agent-bubble"] {
-  border: 1px solid var(--border);
-}
-.dark [data-bubble-variant="hairline"] { --bubble-agent: oklch(0.17 0 0); }
-.dark [data-bubble-variant="hairline"] [data-testid="task-chat-agent-bubble"] {
-  border-color: oklch(1 0 0 / 8%);
-}
-
-/* Card variants restore the shared card geometry that production no longer
-   applies to agent prose. */
-[data-bubble-variant="former"] [data-testid="task-chat-agent-bubble"],
-[data-bubble-variant="darker"] [data-testid="task-chat-agent-bubble"],
-[data-bubble-variant="hairline"] [data-testid="task-chat-agent-bubble"] {
-  background: var(--bubble-agent);
-  border-radius: var(--radius-2xl);
-  padding-left: var(--bubble-agent-card-padding-inline);
-  padding-right: var(--bubble-agent-card-padding-inline);
-  max-width: var(--pct-85);
-}
 /* Live-line viewport (PAP-361): exactly one line-height tall, clipping the
    wrapped interstitial block. On wrap, the inner block translates up whole
    line-heights (set inline as translateY(-(n−1)·1lh)) so the completed line
@@ -1981,8 +2223,21 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   }
 }
 .properties-panel-docked {
-  transition: width var(--motion-pane-reveal) var(--motion-ease-pane-reveal),
-    opacity var(--motion-pane-reveal) var(--motion-ease-pane-reveal);
+  transition: width calc(var(--motion-pane-reveal) * var(--chat-tasks-motion-scale, 1)) var(--chat-tasks-motion-ease-fluid, var(--motion-ease-pane-reveal)),
+    opacity calc(var(--motion-pane-reveal) * 0.85 * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-pane-reveal);
+}
+.properties-panel-docked-inner {
+  transform: translate3d(0, 0, 0) scale(1);
+  transform-origin: right center;
+  transition: transform calc(var(--motion-pane-reveal) * var(--chat-tasks-motion-scale, 1)) var(--chat-tasks-motion-ease-fluid, var(--motion-ease-pane-reveal));
+}
+.properties-panel-docked[data-panel-open="false"] .properties-panel-docked-inner {
+  transform: translate3d(var(--chat-tasks-motion-panel-travel, 18px), 0, 0) scale(0.985);
+}
+[data-reduced-motion="true"] .properties-panel-docked,
+[data-reduced-motion="true"] .properties-panel-docked-inner {
+  transition: none;
+  transform: none;
 }
 .sidebar-shell[data-width-resetting="true"],
 .sidebar-shell[data-width-resetting="true"] > .sidebar-shell-panel { transition: width var(--motion-pane-width-reset) var(--motion-ease-pane-width-reset); }
@@ -2060,8 +2315,10 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   .tc-line-scroll-inner,
   .tc-pane-glide,
   .properties-panel-docked,
+  .properties-panel-docked-inner,
   .side-panel-tab-motion,
   .side-panel-tab-close-motion { transition: none; }
+  .properties-panel-docked[data-panel-open="false"] .properties-panel-docked-inner { transform: none; }
   /* The pill keyframes carry the X-centering; with animation:none restore it. */
   .tc-scroll-pill-in,
   .tc-scroll-pill-out { transform: translate(-50%, 0); }
@@ -2669,6 +2926,35 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   white-space: normal;
 }
 
+.paperclip-task-chat-composer[data-composer-compact="true"] .paperclip-mdxeditor .mdxeditor-root-contenteditable {
+  height: 2rem;
+  min-height: 2rem;
+  line-height: 2rem;
+}
+
+.paperclip-task-chat-composer[data-composer-compact="true"] .paperclip-mdxeditor [class*="_placeholder_"] {
+  display: flex;
+  align-items: center;
+  top: 0;
+  height: 2rem;
+  min-height: 2rem;
+  padding-top: 0;
+  padding-bottom: 0;
+  line-height: 1.25;
+  transform: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.paperclip-task-chat-composer[data-composer-compact="true"] .paperclip-mdxeditor [class*="_placeholder_"] > p {
+  margin: 0;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .paperclip-mdxeditor-content {
   font-size: inherit;
   line-height: inherit;
@@ -2732,6 +3018,11 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   user-select: none;
 }
 
+.paperclip-mdxeditor-content a.paperclip-mention-chip:has(> [data-mention-display]) {
+  background-color: var(--composer-mention-surface);
+  border-color: color-mix(in srgb, var(--foreground) 3%, var(--composer-mention-surface));
+}
+
 /* Strip the MDXEditor's default inline-code styling from the text inside chips
    (the link label otherwise picks up a monospace font + gray tint). */
 .paperclip-mdxeditor-content a.paperclip-mention-chip code,
@@ -2746,6 +3037,18 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 a.paperclip-mention-chip::before {
   content: "";
   flex: none;
+}
+
+/* Keep the editor's Markdown label intact under the visible chip. */
+.paperclip-mdxeditor-content a.paperclip-mention-chip:has(> [data-mention-display]:not(:empty)) {
+  --mention-label-display: none;
+}
+.paperclip-mdxeditor-content a.paperclip-mention-chip > :not([data-mention-display]) {
+  display: var(--mention-label-display, inline);
+}
+.paperclip-mdxeditor-content [data-mention-display]:empty,
+.paperclip-mdxeditor-content a.paperclip-mention-chip:is([data-mention-kind="issue"], [data-mention-kind="user"])::before {
+  display: none;
 }
 
 .paperclip-mdxeditor-content a.paperclip-mention-chip[data-mention-kind="project"]::before,
@@ -3132,6 +3435,98 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   --tw-prose-invert-td-borders: color-mix(in oklab, currentColor 22%, transparent);
 }
 
+.paperclip-toast-markdown {
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  max-height: 12rem;
+  overflow-y: auto;
+}
+
+.paperclip-toast-markdown :where(p, ul, ol, blockquote, pre) {
+  margin-top: 0.25rem;
+  margin-bottom: 0.25rem;
+}
+
+.paperclip-toast-markdown > :first-child {
+  margin-top: 0;
+}
+
+.paperclip-toast-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.paperclip-toast-markdown :where(h1, h2, h3, h4, h5, h6) {
+  margin-top: 0.35rem;
+  margin-bottom: 0.15rem;
+  font-size: inherit;
+  font-weight: var(--font-weight-semibold);
+  line-height: inherit;
+  color: inherit;
+}
+
+.paperclip-toast-markdown strong {
+  font-weight: var(--font-weight-semibold);
+}
+
+.paperclip-toast-markdown :where(ul, ol) {
+  padding-left: 1.15rem;
+}
+
+.paperclip-toast-markdown ul {
+  list-style-type: disc;
+}
+
+.paperclip-toast-markdown ol {
+  list-style-type: decimal;
+}
+
+.paperclip-toast-markdown li {
+  margin: 0.1rem 0;
+}
+
+.paperclip-toast-markdown li > :where(p, ul, ol) {
+  margin-top: 0.15rem;
+  margin-bottom: 0.15rem;
+}
+
+.paperclip-toast-markdown blockquote {
+  border-left: 2px solid color-mix(in oklab, currentColor 40%, transparent);
+  padding-left: 0.5rem;
+}
+
+.paperclip-toast-markdown code {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+
+.paperclip-toast-markdown :not(pre) > code {
+  background-color: color-mix(in oklab, currentColor 12%, transparent);
+  padding: 0.1em 0.3em;
+  border-radius: 3px;
+  font-weight: var(--font-weight-medium);
+}
+
+.paperclip-toast-markdown pre {
+  border: 1px solid color-mix(in oklab, currentColor 18%, transparent);
+  border-radius: var(--radius-md);
+  background-color: color-mix(in oklab, currentColor 8%, transparent);
+  padding: 0.3rem 0.45rem;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.paperclip-toast-markdown pre code {
+  background: none;
+  padding: 0;
+}
+
+.paperclip-toast-markdown a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .paperclip-markdown > :first-child {
   margin-top: 0;
 }
@@ -3258,17 +3653,23 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
 }
 
 /* Inline issue references in markdown: no pill chrome, just a status icon
-   beside the link label — keeps the pair from splitting across lines. */
+   beside the link label. Allow long labels to wrap inside narrow mobile and
+   task containers while the leading icon stays attached to the first token. */
 .paperclip-markdown-issue-ref {
   display: inline;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* External object URL decorations follow the same pattern: the host renders
-   the icon prefix, the link text is left untouched (Postel's Law). */
+   the icon prefix, the link text is left untouched (Postel's Law) and wraps
+   naturally inside narrow containers. */
 .paperclip-markdown-external-ref {
   display: inline;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* Optional link enrichment uses the same semantic status vocabulary in each theme. */
@@ -3548,7 +3949,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
 [class*="_dialogContent_"],
 [class*="_largeDialogContent_"],
 [class*="_popoverContent_"],
-[class*="_linkDialogPopoverContent_"],
 [class*="_tableColumnEditorPopoverContent_"],
 [class*="_toolbarButtonDropdownContainer_"],
 [class*="_toolbarNodeKindSelectContainer_"] {
@@ -3664,7 +4064,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
    - components/FileViewerSheet.tsx — half-migrated var(--paperclip-code-highlight-*, fallback) pattern at the time of Batch 1; RESOLVED in Batch 4 via *-resolved wrapper tokens (see the Batch 4 MISC token block below) — no longer allowlisted.
 */
 :root {
-  --hex-959596: #959596; /* Muted feed actor/verb/title text (ActivityFeed.tsx, FeedCard.tsx) — PRIOR-ART-flagged gap cluster, no existing token match. */
   --hex-1d1d1d: #1d1d1d; /* OnboardingWizard.tsx dark decorative panel background, singleton. */
   --hex-22d3ee: #22d3ee; /* OrgChart.tsx agent status dot — 'running' (independent palette from --status-agent-*, see TOKEN-AUDIT.md 1.2). */
   --hex-4ade80: #4ade80; /* OrgChart.tsx agent status dot — 'active'. */
@@ -3732,6 +4131,13 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --text-nano: 10px;
   --text-micro: 11px;
   --text-compact: 13px;
+  --minichat-width: 24.25rem;
+  --minichat-height: 32.25rem;
+  --minichat-inset: 1rem;
+  --minichat-spring-stiffness: 420;
+  --minichat-spring-damping: 32;
+  --minichat-spring-mass: 0.85;
+  --minichat-fade-duration: 0.2;
   /* The onboarding arc's question. A quarter larger than the 36px it was, so
      the step's one question carries the screen it is alone on. Off Tailwind's
      scale (text-4xl is 36, text-5xl 48), hence a token rather than a step. */
@@ -3774,8 +4180,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --sz-390px: 390px;
   --sz-64px: 64px;
   --sz-3px: 3px; /* Extracted from ui/src/components/ActivityCharts.tsx (gap-[3px]). */
-  --sz-calc-1: calc(100% - 1.5rem); /* Extracted from ui/src/components/ActivityFeed.tsx (w-[calc(100%-1.5rem)]). */
-  --sz-calc-2: calc(100% - 0.75rem); /* Extracted from ui/src/components/ActivityFeed.tsx (w-[calc(100%-0.75rem)]). */
   --sz-16rem: 16rem; /* Extracted from ui/src/components/ActivityFeed.tsx (max-w-[16rem]). */
   --sz-20rem: 20rem; /* AgentSkillReleasePicker.tsx release menu width cap. */
   --sz-18px: 18px; /* Extracted from ui/src/components/ActivityFeed.tsx (p-[18px]). */
@@ -3799,7 +4203,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --sz-5_75rem: 5.75rem; /* Extracted from ui/src/components/BlockedInboxView.tsx (w-[5.75rem]). */
   --sz-12rem: 12rem; /* Extracted from ui/src/components/BlockedInboxView.tsx (max-w-[12rem]). */
   --sz-200px: 200px; /* Extracted from ui/src/components/ChatComposer.test.tsx (max-h-[200px]). */
-  --sz-22px: 22px; /* Extracted from ui/src/components/ChatComposer.test.tsx (max-h-[22px]). */
   --sz-60px: 60px; /* Extracted from ui/src/components/CommentThread.tsx (min-h-[60px]). */
   --sz-220px: 220px; /* Extracted from ui/src/components/CompanySwitcher.tsx (w-[220px]). */
   --sz-88vh: 88vh; /* Extracted from ui/src/components/DocumentAnnotationPanel.tsx (max-h-[88vh]). */
@@ -3889,7 +4292,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --sz-30rem: 30rem; /* Extracted from ui/src/pages/AgentDetail.tsx (w-[30rem]). */
   --sz-38rem: 38rem; /* Extracted from ui/src/pages/AgentDetail.tsx (max-h-[38rem]). */
   --sz-7rem: 7rem; /* Extracted from ui/src/pages/Agents.test.tsx (min-w-[7rem]). */
-  --sz-calc-29: calc(100% + 3rem); /* Extracted from ui/src/pages/BoardChat.tsx (h-[calc(100%+3rem)]). */
   --sz-22rem: 22rem; /* Extracted from ui/src/pages/CompanyEnvironments.tsx (h-[22rem]). */
   --sz-560px: 560px; /* Extracted from ui/src/pages/CompanyExport.tsx (min-h-[560px]). */
   --sz-520px: 520px; /* Extracted from ui/src/pages/CompanyExport.tsx (min-h-[520px]). */
@@ -3910,8 +4312,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --sz-calc-37: min(100%,22rem); /* Extracted from ui/src/pages/IssueDetail.tsx (w-[min(100%,22rem)]). */
   --sz-85dvh: 85dvh; /* Extracted from ui/src/pages/IssueDetail.tsx (max-h-[85dvh]). */
   --sz-calc-38: calc(100dvh - 9rem); /* Extracted from ui/src/pages/OrgChart.tsx (h-[calc(100dvh-9rem)]). */
-  --sz-720px: 720px; /* Extracted from ui/src/pages/RunTranscriptUxLab.tsx (max-h-[720px]). */
-  --sz-460px: 460px; /* Extracted from ui/src/pages/RunTranscriptUxLab.tsx (max-h-[460px]). */
   --sz-960px: 960px; /* Extracted from ui/src/pages/Search.tsx (max-w-[960px]). */
   --sz-70px: 70px; /* Extracted from ui/src/pages/Secrets.tsx (min-h-[70px]). */
   --sz-calc-41: min(520px,calc(100vw - 2rem)); /* Extracted from ui/src/pages/Secrets.tsx (w-[min(520px,calc(100vw-2rem))]). */
@@ -3924,7 +4324,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --rad-14: 14px; /* Extracted from ui/src/pages/CompanySettings.tsx (rounded-[14px]). */
   --rad-28: 28px; /* Extracted from ui/src/pages/InviteUxLab.tsx (rounded-[28px]). */
   --rad-24: 24px; /* Extracted from ui/src/pages/InviteUxLab.tsx (rounded-[24px]). */
-  --rad-32: 32px; /* Extracted from ui/src/pages/InviteUxLab.tsx (rounded-[32px]). */
   --pct-90: 90%; /* Extracted from ui/src/components/DocumentDiffModal.tsx (max-w-[90%]). */
   --pct-80: 80%; /* TaskChatThread composer width (PAP-498 follow-up). */
   --pct-50: 50%; /* Extracted from ui/src/components/ImageGalleryModal.tsx (max-w-[50%]). */
@@ -4020,8 +4419,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --gtc-34: 320px minmax(0,1fr); /* Extracted from ui/src/pages/InstanceAccess.tsx (grid-cols-[320px_minmax(0,1fr)]). */
   --gtc-35: minmax(10rem,14rem) 1fr; /* Extracted from ui/src/pages/InstanceExperimentalSettings.tsx (grid-cols-[minmax(10rem,14rem)_1fr]). */
   --gtc-36: minmax(0,1.15fr) minmax(360px,0.85fr); /* Extracted from ui/src/pages/InviteLanding.tsx (grid-cols-[minmax(0,1.15fr)_minmax(360px,0.85fr)]). */
-  --gtc-37: minmax(0,1.15fr) minmax(320px,0.85fr); /* Extracted from ui/src/pages/InviteUxLab.tsx (grid-cols-[minmax(0,1.15fr)_minmax(320px,0.85fr)]). */
-  --gtc-38: minmax(0,0.92fr) minmax(0,1.08fr); /* Extracted from ui/src/pages/InviteUxLab.tsx (grid-cols-[minmax(0,0.92fr)_minmax(0,1.08fr)]). */
   --gtc-39: minmax(0,1.2fr) 320px; /* Extracted from ui/src/pages/InviteUxLab.tsx (grid-cols-[minmax(0,1.2fr)_320px]). */
   --gtc-40: minmax(0,1fr) 320px; /* Extracted from ui/src/pages/IssueChatLongThreadPerf.tsx (grid-cols-[minmax(0,1fr)_320px]). */
   --gtc-52: minmax(0,1.4fr) minmax(220px,0.8fr); /* Extracted from ui/src/pages/PluginSettings.tsx (grid-cols-[minmax(0,1.4fr)_minmax(220px,0.8fr)]). */
@@ -4124,12 +4521,7 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
    * allow ui/src/components/ui/scroll-area.tsx — rounded-[inherit] is a CSS keyword, not a literal value; nothing to extract
    * allow ui/src/components/ui/dialog.tsx — tw-animate-css plugin utilities (zoom-in-[0.97], zoom-out-[0.97], slide-in-from-top-[1%], slide-out-to-top-[1%], animate-in, animate-out, fade-in-0, fade-out-0) are dead/no-op classes today (the tw-animate-css plugin is not installed and no matching @utility exists in this file; confirmed via grep of the built storybook-static CSS — none of these class names emit any rule); nothing to tokenize without visually changing a currently-inert class
    * allow ui/src/components/ui/alert-dialog.tsx — same tw-animate-css dead-class situation as dialog.tsx (zoom-out-[0.97], zoom-in-[0.97])
-   * allow ui/src/components/ProjectWorkspaceSummaryCard.tsx — min-[420px]: is a Tailwind arbitrary BREAKPOINT variant (responsive container-query-style prefix), not a value applied to a property; the variant position cannot reference a CSS custom property, so it cannot be tokenized without changing Tailwind's own variant syntax
    * allow ui/src/components/FileTree.tsx — max-[480px]: arbitrary breakpoint variant (x2), same reasoning as min-[420px] above
-   * allow ui/src/pages/RunTranscriptUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
-   * allow ui/src/pages/InviteUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
-   * allow ui/src/pages/IssueChatUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
-   * allow ui/src/pages/SystemNoticeUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
 
    Test-fixture hex-literal policy (Batch 4, resolving TOKEN-AUDIT.md section
    8 item 10 "Needs human decision" for these specific sites): the following
@@ -4244,6 +4636,9 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   overflow-anchor: none;
   scrollbar-gutter: stable;
 }
+.task-chat-scroll-viewport [data-thread-anchor] { contain-intrinsic-block-size: auto none; }
+.group\/runner:has([data-work-disclosure]) .runner-turn-status { display: none; }
+.task-chat-scroll-viewport [data-offscreen-row] { content-visibility: auto; }
 
 .task-chat-loading-shell .animate-pulse {
   animation: none;
@@ -4938,7 +5333,7 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
 /* Proposal typography is shared by Storybook and the opt-in sandbox. Aliases
    migrate existing production-component recipes without restyling the ordinary
    app or stories outside the proposal theme. */
-html:has(.design-proposal-theme) {
+html[data-design-proposal] {
   --font-mono: var(--font-paper-mono);
   --default-mono-font-family: var(--font-paper-mono);
   --font-weight-medium: var(--font-weight-normal);
@@ -4948,19 +5343,19 @@ html:has(.design-proposal-theme) {
 }
 /* Legacy micro utilities get the full xs size/leading recipe. New proposal
    code uses text-xs directly; shared component defaults stay compatible. */
-html:has(.design-proposal-theme) [class~="text-(length:--text-micro)"] {
+html[data-design-proposal] [class~="text-(length:--text-micro)"] {
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
 }
 /* Tailwind prose and preflight also contain literal medium/bolder weights.
    Preserve explicit strong-heading rules and compact reasoning inheritance. */
-html:has(.design-proposal-theme) :where(b, strong) { font-weight: var(--font-weight-semibold); }
-html:has(.design-proposal-theme) .paperclip-markdown :where(a, code, blockquote) { font-weight: var(--font-weight-normal); }
+html[data-design-proposal] :where(b, strong) { font-weight: var(--font-weight-semibold); }
+html[data-design-proposal] .paperclip-markdown :where(a, code, blockquote) { font-weight: var(--font-weight-normal); }
 
 /* Conversation proposal: two size/leading recipes, shared by saved threads,
    synthetic previews and the composer. Page headers and other prose are outside
    these explicit regions. Removing the proposal theme restores ordinary UI. */
-html:has(.design-proposal-theme) [data-conversation-typography] {
+html[data-design-proposal] [data-conversation-typography] {
   --conversation-human-foreground: #fff;
   --conversation-body-size: var(--text-sm);
   --conversation-body-leading: calc(var(--text-sm) * var(--text-sm--line-height));
@@ -4972,10 +5367,10 @@ html:has(.design-proposal-theme) [data-conversation-typography] {
 }
 /* Collapse inherited contrast tiers without changing semantic status colors,
    SVG icons, action-button variants or keyboard-focus treatments. */
-html:has(.design-proposal-theme) [data-conversation-typography] :where([class*="text-muted-foreground"], [class*="text-foreground"]):where(:not(svg, [data-slot="button"])) {
+html[data-design-proposal] [data-conversation-typography] :where([class*="text-muted-foreground"], [class*="text-foreground"]):where(:not(svg, [data-slot="button"])) {
   color: inherit;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] :is(
+html[data-design-proposal] [data-conversation-typography] :is(
   [data-conversation-meta], [data-conversation-message], [data-testid="task-chat-agent-identity"],
   [data-testid="task-chat-turn-summary"], [data-testid="task-chat-activity-phase"],
   [data-testid="task-chat-tool-card"], [data-testid="task-chat-protocol-activity-row"],
@@ -4988,18 +5383,18 @@ html:has(.design-proposal-theme) [data-conversation-typography] :is(
   line-height: var(--conversation-meta-leading);
   color: var(--muted-foreground);
 }
-html:has(.design-proposal-theme) [data-conversation-typography] :is(
+html[data-design-proposal] [data-conversation-typography] :is(
   [data-testid="task-chat-agent-identity"], [data-testid="task-chat-human-identity"]
 ) { font-weight: var(--font-weight-normal); }
 /* Nested text utilities and tool output share their owning role's rhythm. */
-html:has(.design-proposal-theme) [data-conversation-typography] :where(
+html[data-design-proposal] [data-conversation-typography] :where(
   [class~="text-xs"], [class~="text-sm"], [class~="text-(length:--text-micro)"],
   [class~="leading-relaxed"], [class~="leading-4"], [class~="leading-none"]
 ):where(:not([data-slot="button"])) {
   font-size: inherit;
   line-height: inherit;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] :where(
+html[data-design-proposal] [data-conversation-typography] :where(
   [data-conversation-text], [data-testid="task-chat-thinking"] .paperclip-markdown,
   [data-testid="task-chat-composer-input"],
   [data-testid="task-chat-live-run-pill"] > span:first-child,
@@ -5009,30 +5404,30 @@ html:has(.design-proposal-theme) [data-conversation-typography] :where(
   line-height: var(--conversation-body-leading);
   color: var(--muted-foreground);
 }
-html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-text="final"] { color: var(--foreground); }
-html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-text="human"] { color: var(--conversation-human-foreground); }
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown {
+html[data-design-proposal] [data-conversation-typography] [data-conversation-text="final"] { color: var(--foreground); }
+html[data-design-proposal] [data-conversation-typography] [data-conversation-text="human"] { color: var(--conversation-human-foreground); }
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown {
   font-size: inherit;
   line-height: inherit;
   color: inherit;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown :is(h1, h2, h3, h4, h5, h6, p, ul, ol, li, blockquote, a, code, strong, b, em, th, td) {
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown :is(h1, h2, h3, h4, h5, h6, p, ul, ol, li, blockquote, a, code, strong, b, em, th, td) {
   font-size: inherit;
   line-height: inherit;
   color: inherit;
   letter-spacing: normal;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown :is(h1, h2, h3, h4, h5, h6) { font-weight: var(--font-weight-normal); }
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown :is(strong, b) { font-weight: var(--font-weight-semibold); }
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown :is(h1, h2, h3, h4, h5, h6) { font-weight: var(--font-weight-normal); }
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown :is(strong, b) { font-weight: var(--font-weight-semibold); }
 /* Existing shared code-block rules use !important; retain their layout while
    allowing authored message and diagnostic roles to own size and contrast. */
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown pre {
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown pre {
   font-size: inherit !important;
   line-height: inherit;
   color: inherit !important;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown :is(a, a:hover, a:focus-visible) { color: inherit; }
-html:has(.design-proposal-theme) [data-conversation-typography] .shimmer-text {
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown :is(a, a:hover, a:focus-visible) { color: inherit; }
+html[data-design-proposal] [data-conversation-typography] .shimmer-text {
   --shimmer-base: var(--foreground);
   --shimmer-highlight: color-mix(in oklch, var(--foreground) 35%, transparent);
   /* Two identical waves make the endpoints coincide without a blank dwell. */
@@ -5042,7 +5437,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] .shimmer-text {
 /* One text-clipped background spans both Inter and Paper Mono. Descendants
    inherit its text fill, rather than starting a separate sweep for each font.
    Removing the lifecycle hook restores ordinary muted metadata and hover. */
-html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-tool-running="true"] {
+html[data-design-proposal] [data-conversation-typography] [data-conversation-tool-running="true"] {
   color: var(--foreground);
   --shimmer-base: var(--foreground);
   --shimmer-highlight: color-mix(in oklch, var(--foreground) 35%, transparent);
@@ -5053,7 +5448,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] [data-conversati
   -webkit-text-fill-color: transparent;
   animation: shimmer-text-slide var(--motion-conversation-tool-shimmer) linear infinite;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-tool-running="true"] > span {
+html[data-design-proposal] [data-conversation-typography] [data-conversation-tool-running="true"] > span {
   background: none;
   animation: none;
   -webkit-text-fill-color: inherit;
@@ -5061,7 +5456,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] [data-conversati
 
 
 /* Agent identity uses the body size with foreground semibold emphasis. */
-html:has(.design-proposal-theme) [data-conversation-typography] :is([data-testid="task-chat-agent-identity"], [data-testid="task-chat-agent-identity"] > span:last-child) {
+html[data-design-proposal] [data-conversation-typography] :is([data-testid="task-chat-agent-identity"], [data-testid="task-chat-agent-identity"] > span:last-child) {
   font-size: var(--conversation-body-size);
   line-height: var(--conversation-body-leading);
   font-weight: var(--font-weight-semibold);
@@ -5069,7 +5464,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] :is([data-testid
 }
 /* Restore the neutral interactive metadata treatment suppressed by contrast
    normalization. Preserve semantic status accents and action-button variants. */
-html:has(.design-proposal-theme) [data-conversation-typography] :is(
+html[data-design-proposal] [data-conversation-typography] :is(
   button[data-testid="task-chat-turn-summary"],
   button[data-testid="task-chat-activity-phase-toggle"],
   [data-activity-item-id] > button,
@@ -5108,7 +5503,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] :is(
   .conversation-handoff-activity { transition: none; }
   [data-handoff-state="settled"] [data-testid="task-chat-bubble-attached-turn"] { animation: none; }
   .conversation-stream-word { animation: none; }
-  html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-tool-running="true"] {
+  html[data-design-proposal] [data-conversation-typography] [data-conversation-tool-running="true"] {
     animation: none;
     background-image: none;
     -webkit-text-fill-color: currentColor;
@@ -5119,7 +5514,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] :is(
    colors already match Paper's dark tokens in .dark above. Scope at html so
    Radix portals inherit the same values; removing the story marker restores
    the existing production theme. Source: Paper Dark mode frame 3LXU-2. */
-html.dark:has(.design-proposal-theme) {
+html.dark[data-design-proposal] {
   --background: #1a1a1a;
   --muted-alt: #202020;
   --card: var(--background);
@@ -5136,42 +5531,42 @@ html.dark:has(.design-proposal-theme) {
 }
 /* Light proposals inherit production semantic colors. Proposal-only surface
    names alias existing production tokens rather than introducing a palette. */
-html:not(.dark):has(.design-proposal-theme) {
+html:not(.dark)[data-design-proposal] {
   --muted-alt: var(--secondary);
   --design-sidebar-surface: var(--primary-sidebar-background);
   --design-sidebar-item-foreground: color-mix(in oklab, var(--foreground) 80%, transparent);
   --design-sidebar-item-highlight: var(--sidebar-accent);
   --design-sidebar-item-active-foreground: var(--sidebar-accent-foreground);
 }
-html:where([data-ui-refresh]):not(.dark):has(.design-proposal-theme) {
+html:where([data-ui-refresh]):not(.dark)[data-design-proposal] {
   --design-sidebar-surface: var(--sidebar);
   --design-sidebar-item-foreground: var(--connect-apps-foreground);
 }
 .design-proposal-theme { color: var(--muted-foreground); }
-html.dark:has(.design-proposal-theme) .pane-resize-handle { --ring: var(--pane-resize-highlight); }
+html.dark[data-design-proposal] .pane-resize-handle { --ring: var(--pane-resize-highlight); }
 :where([data-ui-refresh]) .pane-resize-handle:not(:focus-visible) { --ring: var(--input); }
-html:has(.design-proposal-theme) :is(body, #storybook-root) { background: var(--background); }
-html:has(.design-proposal-theme) [data-slot="input"] { background: var(--background-alt); border-color: var(--border); color: var(--muted-foreground); }
-html:has(.design-proposal-theme) [data-slot="input"]:focus-visible { border-color: var(--ring); }
+html[data-design-proposal] :is(body, #storybook-root) { background: var(--background); }
+html[data-design-proposal] [data-slot="input"] { background: var(--background-alt); border-color: var(--border); color: var(--muted-foreground); }
+html[data-design-proposal] [data-slot="input"]:focus-visible { border-color: var(--ring); }
 /* Bright edge with a softer outer halo, matching the production focus treatment.
    Trigger wrappers replace Button's slot, so include those identities too.
    Resize controls keep their separate neutral interaction color. */
-html:has(.design-proposal-theme) :where([data-slot="input"], [data-slot="textarea"], [data-slot="button"], [data-slot="tooltip-trigger"], [data-slot="dropdown-menu-trigger"], [data-slot="popover-trigger"], [data-slot="select-trigger"], [data-slot="checkbox"], [data-slot="tabs-trigger"], [role="tab"], select):focus-visible:where(:not([aria-invalid="true"], [data-variant="destructive"], .pane-resize-handle, .pane-resize-handle *, .design-task-search input)) {
+html[data-design-proposal] :where([data-slot="input"], [data-slot="textarea"], [data-slot="button"], [data-slot="tooltip-trigger"], [data-slot="dropdown-menu-trigger"], [data-slot="popover-trigger"], [data-slot="select-trigger"], [data-slot="checkbox"], [data-slot="tabs-trigger"], [role="tab"], select):focus-visible:where(:not([aria-invalid="true"], [data-variant="destructive"], .pane-resize-handle, .pane-resize-handle *, .design-task-search input)) {
   --tw-ring-color: var(--focus-ring-halo);
   --tw-ring-shadow: var(--focus-ring-shadow);
   outline: var(--focus-ring-stroke-width) solid var(--ring);
   outline-offset: calc(-1 * var(--focus-ring-stroke-width));
   box-shadow: var(--focus-ring-shadow);
 }
-html:has(.design-proposal-theme) :where(.task-row-link, .task-row-status-link, .cell-marquee, .activity-row-refreshed, .task-list-sort-button, .design-page-content, .design-sidebar-recent-list, .design-sidebar a, .task-filter-search input):focus-visible {
+html[data-design-proposal] :where(.task-row-link, .task-row-status-link, .cell-marquee, .activity-row-refreshed, .task-list-sort-button, .design-page-content, .design-sidebar-recent-list, .design-sidebar a, .task-filter-search input):focus-visible {
   outline: var(--focus-ring-stroke-width) solid var(--ring);
   outline-offset: calc(-1 * var(--focus-ring-stroke-width));
   box-shadow: var(--focus-ring-shadow);
 }
-html:has(.design-proposal-theme) [data-slot="card"] { border-color: var(--border); }
-html:has(.design-proposal-theme) [data-slot="card"][data-elevation="middle"] { background: var(--muted-alt); }
-html:has(.design-proposal-theme) [data-slot="card"][data-elevation="high"] { background: var(--muted); }
-html:has(.design-proposal-theme) [data-slot="card-title"] { color: var(--foreground); }
+html[data-design-proposal] [data-slot="card"] { border-color: var(--border); }
+html[data-design-proposal] [data-slot="card"][data-elevation="middle"] { background: var(--muted-alt); }
+html[data-design-proposal] [data-slot="card"][data-elevation="high"] { background: var(--muted); }
+html[data-design-proposal] [data-slot="card-title"] { color: var(--foreground); }
 .task-list-columns-scroll { overflow-x: auto; isolation: isolate; }
 .task-list-viewport,
 .horizontal-scroll-viewport { position: relative; min-width: 0; background: var(--task-list-surface); }
@@ -5229,6 +5624,7 @@ html:has(.design-proposal-theme) [data-slot="card-title"] { color: var(--foregro
   grid-row: 1;
   padding-inline-start: calc(var(--task-row-depth) * var(--task-row-indent-step));
 }
+.task-row-refreshed[data-status-hidden="true"] [data-slot="task-row-status-slot"] { display: none; }
 .task-row-refreshed[data-title-hidden="true"] [data-slot="task-row-content"] { display: none; }
 .task-row-refreshed[data-title-hidden="true"] [data-slot="task-row-leading"] { flex: 1; }
 .task-row-refreshed[data-columns="all"] [data-slot="task-row-trailing"]:empty { display: none; }
@@ -5569,10 +5965,10 @@ html:has(.design-proposal-theme) [data-slot="card-title"] { color: var(--foregro
 .design-sidebar-navigation [class~="group/sidebar-section"] > div { min-height: 0; }
 /* Navigation and streamlined properties intentionally share this exact label
    recipe: sans, nano, normal, uppercase, 150% leading and 0.1em tracking. */
-html:has(.design-proposal-theme) :is([data-slot="sidebar-group-label"], [data-slot="property-section-label"][data-streamlined="true"]),
+html[data-design-proposal] :is([data-slot="sidebar-group-label"], [data-slot="property-section-label"][data-streamlined="true"]),
 .coordinator-sidebar [data-slot="sidebar-group-label"],
 :where([data-ui-refresh]) [data-slot="property-section-label"][data-streamlined="true"],
-html:has(.design-proposal-theme) .design-navigation-group-label {
+html[data-design-proposal] .design-navigation-group-label {
   font-family: var(--font-sans);
   font-size: var(--text-nano);
   font-weight: var(--font-weight-normal);
@@ -5582,7 +5978,6 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
   color: color-mix(in oklab, var(--muted-foreground) 60%, transparent);
 }
 .design-sidebar .design-sidebar-item { min-height: var(--design-sidebar-item-height); margin-inline: var(--design-sidebar-item-inset); padding-inline: var(--design-sidebar-item-inset); color: var(--design-sidebar-item-foreground); font-size: var(--design-sidebar-label-size); line-height: var(--design-sidebar-label-leading); }
-.design-sidebar-project-toggle { width: calc(100% - var(--design-sidebar-item-inset) * 2); }
 .design-sidebar .design-sidebar-item:is(:hover, [aria-current="page"]) { background: var(--design-sidebar-item-highlight); color: var(--design-sidebar-item-active-foreground); }
 :where([data-ui-refresh]) .design-sidebar-recents .design-sidebar-item[aria-current="page"]:where(:not(:hover)) {
   background: transparent;
@@ -5599,8 +5994,12 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
   > .design-sidebar-pinned-item { padding-inline-end: calc(var(--spacing) * 16); background: var(--design-sidebar-item-highlight); }
   > button:not(.design-sidebar-item) { opacity: 1; pointer-events: auto; }
 }
+.design-sidebar-pinned-row[data-has-quick-action="true"]:is(:hover, :focus-within) > .design-sidebar-pinned-item {
+  padding-inline-end: calc(var(--spacing) * 23);
+}
 @media (pointer: coarse) {
   .design-sidebar-pinned-row > .design-sidebar-pinned-item { padding-inline-end: calc(var(--spacing) * 16); }
+  .design-sidebar-pinned-row[data-has-quick-action="true"] > .design-sidebar-pinned-item { padding-inline-end: calc(var(--spacing) * 23); }
   .design-sidebar-pinned-row > button:not(.design-sidebar-item) { pointer-events: auto; }
 }
 .design-sidebar-new-task { display: flex; justify-content: flex-start; width: calc(100% - var(--design-sidebar-item-inset) * 2); height: var(--design-sidebar-item-height); margin-inline: var(--design-sidebar-item-inset); padding-inline: var(--design-sidebar-item-inset); gap: calc(var(--spacing) * 2.5); font-size: var(--design-sidebar-label-size); line-height: var(--design-sidebar-label-leading); font-weight: var(--font-weight-medium); color: var(--design-sidebar-item-foreground); }
@@ -5634,6 +6033,61 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
 .design-sidebar-recent-content { display: flex; flex-shrink: 0; flex-direction: column; gap: var(--design-sidebar-item-gap); }
 .design-sidebar-recent-list:focus-visible { outline: var(--design-page-focus-width) solid var(--ring); outline-offset: calc(-1 * var(--design-page-focus-width)); }
 .design-sidebar-recent-list .design-sidebar-item { flex-shrink: 0; }
+.coordinator-sidebar .design-sidebar-navigation { gap: 0; padding-inline: 0; }
+.coordinator-sidebar .design-sidebar-fixed-primary {
+  padding-inline: var(--design-sidebar-inset);
+  padding-block-end: calc(var(--spacing) * 1.5);
+}
+.coordinator-sidebar .design-sidebar-scroll-frame {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex: 1;
+  min-height: var(--design-sidebar-item-height);
+  min-width: 0;
+}
+.design-sidebar-scroll-viewport {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: var(--task-list-edge-fade-width);
+}
+.design-sidebar-scroll-viewport:focus-visible {
+  outline: var(--design-page-focus-width) solid var(--ring);
+  outline-offset: calc(-1 * var(--design-page-focus-width));
+}
+.design-sidebar-scroll-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--design-page-toolbar-gap);
+  min-width: 0;
+  padding-inline: var(--design-sidebar-inset);
+}
+.coordinator-sidebar .design-sidebar-recents { flex: none; }
+.design-sidebar-scroll-frame::before,
+.design-sidebar-scroll-frame::after {
+  position: absolute;
+  inset-inline: 0;
+  z-index: var(--z-20);
+  pointer-events: none;
+}
+.design-sidebar-scroll-frame[data-overflow-top="true"]::before {
+  content: "";
+  inset-block-start: 0;
+  height: var(--task-list-edge-fade-width);
+  border-block-start: var(--task-row-rule-width) solid var(--border);
+  background: linear-gradient(to bottom, var(--design-sidebar-surface), transparent);
+}
+.design-sidebar-scroll-frame[data-overflow-bottom="true"]::after {
+  content: "";
+  inset-block-end: 0;
+  height: var(--task-list-edge-fade-width);
+  background: linear-gradient(to top, var(--design-sidebar-surface), transparent);
+}
+
 .design-sidebar-account { flex-shrink: 0; }
 .design-sidebar-account [aria-label="Open account menu"] { font-size: var(--design-sidebar-label-size); line-height: var(--design-sidebar-label-leading); color: var(--foreground); }
 .design-sidebar-account [data-slot="avatar-fallback"] { background: var(--muted-highlight); color: var(--muted-foreground); }
@@ -5656,6 +6110,9 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
 .design-task-search input { min-width: 0; height: 100%; padding: 0; border: none; border-radius: 0; background: transparent; color: var(--foreground); box-shadow: none; font-size: var(--design-page-type-size); line-height: var(--design-page-type-leading); }
 .design-task-search input:focus-visible { outline: none; box-shadow: none; }
 .design-task-search input::-webkit-search-cancel-button { display: none; }
+@media (pointer: coarse) {
+  .design-task-search input { font-size: var(--text-base); }
+}
 .design-view-toggle { display: flex; border: var(--task-row-rule-width) solid var(--design-page-control-border); border-radius: var(--design-page-control-radius); }
 .design-view-toggle .design-toolbar-button { height: calc(var(--design-page-control-height) - var(--task-row-rule-width) * 2); border-radius: 0; background: transparent; }
 .design-view-toggle .design-toolbar-button:first-child { border-start-start-radius: var(--design-page-control-radius); border-end-start-radius: var(--design-page-control-radius); }
@@ -5749,7 +6206,7 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
   flex-wrap: wrap;
   gap: var(--collection-toolbar-gap);
 }
-[data-canonical-toolbar] :is(button:not([data-toolbar-clear], .canonical-tab), a[data-slot="button"], select, [data-toolbar-control]) {
+[data-canonical-toolbar] :is(button:not([data-toolbar-clear], [data-toolbar-search-trigger], .canonical-tab), a[data-slot="button"], select, [data-toolbar-control]) {
   height: var(--collection-toolbar-height);
   border: var(--task-row-rule-width) solid var(--collection-toolbar-border);
   border-radius: var(--collection-toolbar-radius);
@@ -5764,13 +6221,24 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
 [data-canonical-toolbar] select:not([multiple], .appearance-none) {
   padding-inline-end: var(--native-select-end-padding);
 }
-[data-canonical-toolbar] button:not([data-toolbar-clear]):is([data-size="icon"], [data-size="icon-sm"], [data-size="icon-xs"], .design-toolbar-icon) {
+[data-canonical-toolbar] button:not([data-toolbar-clear], [data-toolbar-search-trigger]):is([data-size="icon"], [data-size="icon-sm"], [data-size="icon-xs"], .design-toolbar-icon) {
   width: var(--collection-toolbar-height);
   padding-inline: 0;
+  border-color: transparent;
+  background-color: transparent;
+  box-shadow: none;
 }
-[data-canonical-toolbar] :is(button:not([data-toolbar-clear], .canonical-tab), a[data-slot="button"], select, [data-toolbar-control]):is(:hover, [aria-pressed="true"], [aria-selected="true"], [data-active="true"], [data-state="open"]) {
+[data-canonical-toolbar] button[data-toolbar-icon-bare]:not([data-toolbar-search-trigger]) {
+  border-color: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+[data-canonical-toolbar] :is(button:not([data-toolbar-clear], [data-toolbar-search-trigger], .canonical-tab), a[data-slot="button"], select, [data-toolbar-control]):is(:hover, [aria-pressed="true"], [aria-selected="true"], [data-active="true"], [data-state="open"]) {
   color: var(--foreground);
   background-color: var(--muted-highlight);
+}
+[data-canonical-toolbar] button:not([data-toolbar-clear], [data-toolbar-search-trigger]):is([data-size="icon"], [data-size="icon-sm"], [data-size="icon-xs"], .design-toolbar-icon, [data-toolbar-icon-bare]):is(:hover, [aria-pressed="true"], [data-active="true"], [data-state="open"]) {
+  border-color: transparent;
 }
 [data-canonical-toolbar] button:is([data-toolbar-primary], .design-new-task) {
   margin-inline-start: 0;
@@ -5804,7 +6272,84 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
   border-start-end-radius: var(--collection-toolbar-radius);
   border-end-end-radius: var(--collection-toolbar-radius);
 }
-:where([data-ui-refresh]) [data-canonical-toolbar] button:focus-visible,
+.issues-view-mode-toggle {
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: repeat(2, 1fr);
+  align-items: center;
+  flex-shrink: 0;
+  height: calc(var(--spacing) * 8);
+  border: var(--task-row-rule-width) solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+.issues-view-mode-toggle-indicator {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  width: 50%;
+  border-radius: 0;
+  background-color: var(--accent);
+  pointer-events: none;
+  transform: translateX(0%);
+  transition: transform var(--motion-duration-fast) var(--motion-ease-out-expo);
+}
+.issues-view-mode-toggle[data-view-mode="board"] .issues-view-mode-toggle-indicator {
+  transform: translateX(100%);
+}
+.issues-view-mode-toggle .issues-view-mode-toggle-button {
+  position: relative;
+  z-index: var(--z-1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: calc(var(--spacing) * 8);
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  box-shadow: none;
+  color: var(--muted-foreground);
+  transition: color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+.issues-view-mode-toggle .issues-view-mode-toggle-button:is(:hover, [aria-pressed="true"]) {
+  background-color: transparent;
+  color: var(--foreground);
+}
+.issues-view-mode-toggle .issues-view-mode-toggle-button:focus-visible {
+  outline: var(--focus-ring-stroke-width) solid var(--ring);
+  outline-offset: calc(-1 * var(--focus-ring-stroke-width));
+}
+[data-canonical-toolbar] .issues-view-mode-toggle {
+  height: var(--collection-toolbar-height);
+  border-color: var(--collection-toolbar-border);
+  border-radius: var(--collection-toolbar-radius);
+}
+[data-canonical-toolbar] .issues-view-mode-toggle button.issues-view-mode-toggle-button {
+  width: calc(var(--collection-toolbar-height) - var(--task-row-rule-width) * 2);
+  height: 100%;
+  padding-inline: 0;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  color: var(--muted-foreground);
+}
+[data-canonical-toolbar] .issues-view-mode-toggle button.issues-view-mode-toggle-button:is(:hover, [aria-pressed="true"]) {
+  background-color: transparent;
+  color: var(--foreground);
+}
+[data-canonical-toolbar] .issues-view-mode-toggle button.issues-view-mode-toggle-button:focus-visible {
+  outline: var(--focus-ring-stroke-width) solid var(--ring);
+  outline-offset: calc(-1 * var(--focus-ring-stroke-width));
+}
+@media (prefers-reduced-motion: reduce) {
+  .issues-view-mode-toggle-indicator,
+  .issues-view-mode-toggle .issues-view-mode-toggle-button {
+    transition: none;
+  }
+}
+[data-canonical-toolbar] button:not([data-toolbar-search-trigger]):focus-visible,
 :where([data-ui-refresh]) [data-inbox-folders] button:focus-visible,
 :where([data-ui-refresh]) .task-filter-option [data-slot="checkbox"]:focus-visible {
   outline: var(--focus-ring-stroke-width) solid var(--ring);
@@ -5816,6 +6361,99 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
 }
 [data-canonical-toolbar] [data-toolbar-search] input {
   background: transparent;
+}
+[data-toolbar-search][data-toolbar-search-size="compact"] {
+  --collection-toolbar-height: calc(var(--spacing) * 6);
+  --design-page-control-height: calc(var(--spacing) * 6);
+  --design-page-icon-size: calc(var(--spacing) * 3.5);
+  --design-page-search-width: calc(var(--spacing) * 44);
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"] {
+  overflow: hidden;
+  transition:
+    width var(--motion-duration-base) var(--motion-ease-out-expo),
+    background-color var(--motion-duration-fast) var(--motion-ease-standard),
+    border-color var(--motion-duration-fast) var(--motion-ease-standard),
+    box-shadow var(--motion-duration-fast) var(--motion-ease-standard),
+    padding-inline var(--motion-duration-base) var(--motion-ease-out-expo),
+    gap var(--motion-duration-base) var(--motion-ease-out-expo);
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"] [data-toolbar-search-trigger] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: var(--design-page-icon-size);
+  height: var(--design-page-icon-size);
+  padding: 0;
+  border: 0;
+  border-radius: var(--collection-toolbar-radius);
+  background-color: transparent;
+  color: inherit;
+  cursor: pointer;
+  transition:
+    width var(--motion-duration-base) var(--motion-ease-out-expo),
+    height var(--motion-duration-base) var(--motion-ease-out-expo),
+    color var(--motion-duration-fast) var(--motion-ease-standard),
+    background-color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"] [data-toolbar-search-trigger] > svg {
+  width: var(--design-page-icon-size);
+  height: var(--design-page-icon-size);
+  flex-shrink: 0;
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="false"] {
+  width: var(--collection-toolbar-height);
+  min-width: var(--collection-toolbar-height);
+  padding-inline: 0;
+  gap: 0;
+  border-color: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="false"]:hover {
+  border-color: transparent;
+  background-color: var(--muted-highlight);
+  color: var(--foreground);
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="false"] [data-toolbar-search-trigger] {
+  width: var(--collection-toolbar-height);
+  height: var(--collection-toolbar-height);
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="false"] [data-toolbar-search-trigger]:hover {
+  background-color: transparent;
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="false"]:has([data-toolbar-search-trigger]:focus-visible) {
+  outline: var(--focus-ring-stroke-width) solid var(--ring);
+  outline-offset: var(--focus-ring-stroke-width);
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"] [data-toolbar-search-trigger]:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"] input {
+  transition: opacity var(--motion-duration-fast) var(--motion-ease-standard);
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="false"] input {
+  flex: 0 0 0;
+  width: 0;
+  min-width: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="true"] {
+  width: min(var(--design-page-search-width), 100%);
+  min-width: 0;
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="true"] input {
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-toolbar-search][data-toolbar-search-expandable="true"],
+  [data-toolbar-search][data-toolbar-search-expandable="true"] [data-toolbar-search-trigger],
+  [data-toolbar-search][data-toolbar-search-expandable="true"] input {
+    transition: none;
+  }
 }
 
 /* Canonical pill tabs: Compact (12px) and Standard (14px).
@@ -6062,7 +6700,6 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   height: calc(var(--spacing) * 4.5);
 }
 .coordinator-workspace [data-conversation-text] { font-size: var(--coordinator-body-size); line-height: var(--coordinator-body-leading); }
-.coordinator-workspace [data-conversation-text="progress"] { font-size: var(--text-sm); line-height: var(--text-sm--line-height); }
 .coordinator-workspace [data-conversation-text] .paperclip-markdown { font-size: inherit; line-height: inherit; }
 .coordinator-workspace [data-conversation-text="human"] { background: var(--bubble-human-bg); color: var(--bubble-human-fg); }
 .coordinator-workspace [data-question-answer] { background: var(--card); }
@@ -6124,9 +6761,14 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 :where([data-ui-refresh]) .paperclip-task-chat-composer {
   background-color: var(--composer-surface);
 }
-:where([data-ui-refresh]) .paperclip-task-chat-composer:has([contenteditable]:focus-visible) {
+:where([data-ui-refresh]) .paperclip-task-chat-composer:not([data-new-issue-body] *):has([contenteditable]:focus-visible),
+:where([data-ui-refresh]) [data-new-issue-body][data-editor-tab-focus] .paperclip-task-chat-composer {
   outline: var(--focus-ring-stroke-width) solid var(--ring);
   outline-offset: calc(-1 * var(--focus-ring-stroke-width));
+}
+:where([data-ui-refresh]) [data-new-issue-body][data-editor-tab-focus] .paperclip-task-chat-composer {
+  position: relative;
+  z-index: 1;
 }
 .coordinator-workspace [cmdk-root] { height: auto; flex: none; }
 .coordinator-workspace [cmdk-list] { flex: none; }
@@ -6138,17 +6780,12 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 .coordinator-decision-card :is(h2,h3) { font-size: var(--text-base); line-height: var(--text-base--line-height); font-weight: var(--font-weight-medium); }
 .coordinator-decision-card :is(p, label) { font-size: var(--text-sm); line-height: var(--text-sm--line-height); }
 .coordinator-decision-card [data-attention-context] :is(p, span, button, time) { font-size: var(--text-xs); line-height: var(--text-xs--line-height); }
-:where([data-ui-refresh]) [data-inbox-folders] nav {
-  border-bottom: var(--task-row-rule-width) solid var(--border);
-}
 :where([data-ui-refresh]) [data-inbox-folders] nav button {
   color: var(--muted-foreground);
 }
+:where([data-ui-refresh]) [data-inbox-folders] nav a[aria-current="page"],
 :where([data-ui-refresh]) [data-inbox-folders] nav button[aria-current="page"] {
-  background: transparent;
-  border-radius: 0;
   color: var(--foreground);
-  box-shadow: inset 0 calc(-1 * var(--focus-ring-stroke-width)) var(--foreground);
 }
 :where([data-ui-refresh]) .coordinator-decision-card [data-attention-requester] {
   color: var(--foreground);
@@ -6165,14 +6802,54 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
     min-height: calc(var(--spacing) * 11);
   }
 }
-/* The Needs You toolbar fits one row: the search takes what the filters leave. */
-[data-canonical-toolbar="inbox"] { justify-content: space-between; }
-[data-canonical-toolbar="inbox"] .design-toolbar-actions { margin-inline-start: 0; }
+/* The Needs You toolbar fits one row: folder tabs on the left, search and controls on the right. */
+[data-canonical-toolbar="inbox"] { justify-content: space-between; align-items: center; gap: calc(var(--spacing) * 3); }
+[data-ui-refresh] [data-canonical-toolbar="inbox"] .design-toolbar-actions,
+[data-canonical-toolbar="inbox"] > .design-toolbar-actions { margin-inline-start: auto; flex-wrap: nowrap; }
 @media (width < 48rem) {
-  [data-canonical-toolbar="inbox"] [data-toolbar-search] { width: 100%; }
+  [data-canonical-toolbar="inbox"] { flex-wrap: wrap; }
+  [data-ui-refresh] [data-canonical-toolbar="inbox"] .design-toolbar-actions,
+  [data-canonical-toolbar="inbox"] > .design-toolbar-actions { flex-wrap: wrap; }
+  [data-canonical-toolbar="inbox"] [data-toolbar-search]:not([data-toolbar-search-expandable="true"]),
+  [data-canonical-toolbar="inbox"] [data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="true"] { width: 100%; }
 }
-.coordinator-needs-you:not([data-coordinator-decision-history]) > :not([role="toolbar"], [data-inbox-folders]) { max-width: var(--container-4xl); margin-inline: auto; }
-[data-coordinator-decision-history] > :not([data-decision-history]),
+.coordinator-needs-you[data-three-column="true"] {
+  height: calc(100% + var(--main-content-gutter));
+  margin-bottom: calc(var(--main-content-gutter) * -1);
+  margin-inline: calc(var(--main-content-gutter) * -1);
+  width: auto;
+}
+.coordinator-needs-you[data-three-column="true"] > [data-inbox-folders] {
+  padding-inline: var(--main-content-gutter);
+}
+[data-canonical-toolbar="inbox"] [aria-label="Inbox views"] a[data-slot="button"] {
+  border-color: transparent;
+  background-color: transparent;
+  color: var(--muted-foreground);
+  box-shadow: none;
+}
+[data-canonical-toolbar="inbox"] [aria-label="Inbox views"] a[data-slot="button"]:hover {
+  color: var(--foreground);
+  background-color: var(--muted-highlight);
+}
+[data-canonical-toolbar="inbox"] [aria-label="Inbox views"] a[data-slot="button"][aria-current="page"] {
+  color: var(--foreground);
+  background-color: var(--muted-highlight);
+  font-weight: var(--font-weight-medium);
+}
+.coordinator-needs-you [data-decision-columns] .coordinator-decision-motion,
+.coordinator-needs-you [data-decision-columns] .coordinator-decision-motion:has(.coordinator-decision-card[data-keyboard-selected="true"]),
+.coordinator-needs-you [data-decision-columns] .coordinator-decision-card,
+.coordinator-needs-you [data-decision-columns] .coordinator-decision-card[data-keyboard-selected="true"] {
+  border: 0;
+  border-color: transparent;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.coordinator-needs-you:not([data-coordinator-decision-history]) > :not([role="toolbar"], [data-inbox-folders], [data-decision-columns]) { max-width: var(--container-4xl); margin-inline: auto; }
+[data-coordinator-decision-history]:not([data-three-column="true"]) > :not([data-decision-history]),
 [data-coordinator-decision-history] > [data-decision-history] > :not([role="toolbar"], [data-inbox-folders]) { max-width: var(--container-4xl); }
 .coordinator-needs-you [data-toolbar-search] input { flex: 1; width: auto; }
 .inbox-run-table {
@@ -6344,9 +7021,340 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 .coordinator-task-light::before { content: ""; position: absolute; inset: 0; background: linear-gradient(110deg, transparent 15%, color-mix(in oklab, var(--coordinator-task-light-cool) 18%, transparent) 37%, color-mix(in oklab, var(--foreground) 20%, transparent) 50%, color-mix(in oklab, var(--coordinator-task-light-warm) 18%, transparent) 63%, transparent 85%); animation: coordinator-task-light-pass var(--coordinator-task-light-duration) var(--coordinator-task-ease) both; }
 :where([data-ui-refresh]) .coordinator-task-light::before { background: linear-gradient(110deg, transparent 15%, color-mix(in oklab, var(--interactive) 18%, transparent) 37%, color-mix(in oklab, var(--foreground) 20%, transparent) 50%, color-mix(in oklab, var(--interactive) 18%, transparent) 63%, transparent 85%); }
 .coordinator-created-task, .coordinator-decision-receipt { display: flex; align-items: center; gap: calc(var(--spacing) * 3); padding: calc(var(--spacing) * 4); color: var(--foreground); transition: background-color var(--motion-fast, 120ms); }
+.coordinator-created-task-list { align-items: flex-start; gap: calc(var(--spacing) * 2); padding: calc(var(--spacing) * 1.5) calc(var(--spacing) * 2); border-radius: var(--radius-md); transition: background-color calc(var(--motion-duration-fast) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-standard), transform calc(var(--motion-duration-fast) * var(--chat-tasks-motion-scale, 1)) var(--chat-tasks-motion-ease-spring-snap, var(--motion-ease-out-expo)); will-change: transform; }
 .coordinator-created-task:hover, .coordinator-decision-receipt:hover { background: var(--accent); }
+.coordinator-created-task-list:hover [data-status-icon-slot="true"] { transform: scale(var(--chat-tasks-motion-hover-icon-scale, 1.09)); }
+.coordinator-created-task-list [data-status-icon-slot="true"] { transition: transform calc(var(--motion-duration-fast) * var(--chat-tasks-motion-scale, 1)) var(--chat-tasks-motion-ease-spring-snap, var(--motion-ease-out-expo)); }
+.coordinator-created-task-list:active { background: var(--selected, var(--accent)); transform: scale(var(--chat-tasks-motion-press-scale, 0.986)); }
 .coordinator-created-task:focus-visible, .coordinator-decision-receipt:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 .coordinator-decision-receipt { border: 1px solid var(--border); border-radius: 14px; background: var(--card); padding-block: calc(var(--spacing) * 3); }
+
+/* Chat right-side tasks panel semantic transitions (arrivals, moves, bursts, updates, drill-in) */
+.chat-tasks-chevron {
+  transition: transform calc(var(--chat-tasks-motion-accordion-open, 300ms) * var(--chat-tasks-motion-scale, 1)) var(--chat-tasks-motion-ease-spring-snap, var(--motion-ease-out-expo));
+}
+.chat-tasks-row {
+  position: relative;
+  border-radius: var(--radius-md);
+}
+.chat-tasks-row-wash {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: 0;
+}
+.chat-tasks-row-wash::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translate3d(-115%, 0, 0);
+  will-change: transform;
+}
+.chat-tasks-row-wash[data-task-cue="arrived"] {
+  background: color-mix(in oklab, var(--interactive) 15%, transparent);
+  animation: chat-tasks-row-wash calc(var(--chat-tasks-motion-wash, 860ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="arrived"]::before {
+  background: linear-gradient(108deg, transparent 16%, color-mix(in oklab, var(--interactive) 28%, transparent) 44%, color-mix(in oklab, var(--foreground) 14%, transparent) 50%, color-mix(in oklab, var(--interactive) 22%, transparent) 58%, transparent 84%);
+  animation: chat-tasks-sheen-sweep calc(var(--chat-tasks-motion-sweep, 640ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="needs_you"] {
+  background: color-mix(in oklab, var(--warning) 19%, transparent);
+  animation: chat-tasks-row-wash-attention calc(var(--chat-tasks-motion-wash, 860ms) * 1.1 * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="needs_you"]::before {
+  background: linear-gradient(108deg, transparent 16%, color-mix(in oklab, var(--warning) 32%, transparent) 44%, color-mix(in oklab, var(--foreground) 16%, transparent) 50%, color-mix(in oklab, var(--warning) 26%, transparent) 58%, transparent 84%);
+  animation: chat-tasks-sheen-sweep calc(var(--chat-tasks-motion-sweep, 640ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="working"] {
+  background: color-mix(in oklab, var(--interactive) 14%, transparent);
+  animation: chat-tasks-row-wash calc(var(--chat-tasks-motion-wash, 860ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="working"]::before {
+  background: linear-gradient(108deg, transparent 18%, color-mix(in oklab, var(--interactive) 24%, transparent) 46%, color-mix(in oklab, var(--foreground) 12%, transparent) 50%, color-mix(in oklab, var(--interactive) 20%, transparent) 56%, transparent 82%);
+  animation: chat-tasks-sheen-sweep calc(var(--chat-tasks-motion-sweep, 640ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="resolved"] {
+  background: color-mix(in oklab, var(--success) 19%, transparent);
+  animation: chat-tasks-row-wash-celebrate calc(var(--chat-tasks-motion-wash, 860ms) * 1.15 * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="resolved"]::before {
+  background: linear-gradient(108deg, transparent 14%, color-mix(in oklab, var(--success) 34%, transparent) 42%, color-mix(in oklab, var(--foreground) 18%, transparent) 50%, color-mix(in oklab, var(--success) 26%, transparent) 58%, transparent 86%);
+  animation: chat-tasks-sheen-sweep calc(var(--chat-tasks-motion-sweep, 640ms) * 1.05 * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="updated"] {
+  background: color-mix(in oklab, var(--foreground) 9%, transparent);
+  animation: chat-tasks-row-wash calc(var(--chat-tasks-motion-wash, 860ms) * 0.85 * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="updated"]::before {
+  background: linear-gradient(108deg, transparent 20%, color-mix(in oklab, var(--foreground) 14%, transparent) 50%, transparent 80%);
+  animation: chat-tasks-sheen-sweep calc(var(--chat-tasks-motion-sweep, 640ms) * 0.9 * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+
+/* Celebratory completion micro-burst & escalation attention ring inside status slot */
+.chat-tasks-done-ring,
+.chat-tasks-attention-ring {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: calc(var(--spacing) * 4);
+  height: calc(var(--spacing) * 4);
+  border-radius: 9999px;
+  pointer-events: none;
+}
+.chat-tasks-done-ring {
+  border: 1.5px solid var(--status-task-icon-done, var(--success));
+  animation: chat-tasks-ring-burst calc(var(--chat-tasks-motion-burst, 540ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-attention-ring {
+  border: 1.5px solid var(--warning);
+  animation: chat-tasks-ring-burst calc(var(--chat-tasks-motion-burst, 540ms) * 1.15 * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-attention-ring[data-tone="blocked"] {
+  border-color: var(--destructive);
+}
+.chat-tasks-done-spark {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 3px;
+  height: 3px;
+  border-radius: 9999px;
+  background: var(--status-task-icon-done, var(--success));
+  pointer-events: none;
+  margin-top: -1.5px;
+  margin-left: -1.5px;
+  animation: chat-tasks-spark-burst calc(var(--chat-tasks-motion-burst, 540ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+
+/* Section header celebratory pulse, sheen sweep & count pill pop */
+.chat-tasks-group-trigger {
+  position: relative;
+  transition: color calc(var(--motion-duration-fast) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-standard), background-color calc(var(--motion-duration-fast) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-standard), transform calc(var(--motion-duration-fast) * var(--chat-tasks-motion-scale, 1)) var(--chat-tasks-motion-ease-spring-snap, var(--motion-ease-out-expo));
+}
+.chat-tasks-group-trigger:active {
+  transform: scale(var(--chat-tasks-motion-group-press-scale, 0.99));
+}
+.chat-tasks-group-pulse {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+}
+.chat-tasks-group-pulse::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translate3d(-115%, 0, 0);
+}
+.chat-tasks-group-pulse[data-group-pulse="resolved"] {
+  animation: chat-tasks-group-pulse-resolved calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-group-pulse[data-group-pulse="resolved"]::before {
+  background: linear-gradient(108deg, transparent 15%, color-mix(in oklab, var(--success) 30%, transparent) 46%, color-mix(in oklab, var(--foreground) 14%, transparent) 52%, transparent 82%);
+  animation: chat-tasks-sheen-sweep calc(var(--chat-tasks-motion-sweep, 640ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-group-pulse[data-group-pulse="needs_you"] {
+  animation: chat-tasks-group-pulse-needs-you calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-group-pulse[data-group-pulse="needs_you"]::before {
+  background: linear-gradient(108deg, transparent 15%, color-mix(in oklab, var(--warning) 30%, transparent) 46%, color-mix(in oklab, var(--foreground) 14%, transparent) 52%, transparent 82%);
+  animation: chat-tasks-sheen-sweep calc(var(--chat-tasks-motion-sweep, 640ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-group-pulse[data-group-pulse="added"] {
+  animation: chat-tasks-group-pulse-added calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-group-pulse[data-group-pulse="added"]::before {
+  background: linear-gradient(108deg, transparent 15%, color-mix(in oklab, var(--interactive) 26%, transparent) 46%, color-mix(in oklab, var(--foreground) 12%, transparent) 52%, transparent 82%);
+  animation: chat-tasks-sheen-sweep calc(var(--chat-tasks-motion-sweep, 640ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-pill {
+  position: relative;
+  border-radius: 9999px;
+  padding-inline: calc(var(--spacing) * 1.25);
+  transition: color calc(var(--chat-tasks-motion-count, 260ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo);
+}
+.chat-tasks-count-pill-flash {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.chat-tasks-count-pill-flash[data-count-flash="resolved"] {
+  animation: chat-tasks-count-flash-resolved calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-pill-flash[data-count-flash="needs_you"] {
+  animation: chat-tasks-count-flash-needs-you calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-pill-flash[data-count-flash="working"] {
+  animation: chat-tasks-count-flash-working calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-digits[data-count-text-flash="resolved-0"] {
+  animation: chat-tasks-count-text-resolved-a calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-digits[data-count-text-flash="resolved-1"] {
+  animation: chat-tasks-count-text-resolved-b calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-digits[data-count-text-flash="needs_you-0"] {
+  animation: chat-tasks-count-text-needs-you-a calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-digits[data-count-text-flash="needs_you-1"] {
+  animation: chat-tasks-count-text-needs-you-b calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-digits[data-count-text-flash="working-0"] {
+  animation: chat-tasks-count-text-working-a calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-digits[data-count-text-flash="working-1"] {
+  animation: chat-tasks-count-text-working-b calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-delta {
+  position: absolute;
+  left: 100%;
+  top: 50%;
+  margin-left: calc(var(--spacing) * 1);
+  font-size: var(--text-micro, 11px);
+  font-weight: 600;
+  line-height: 1;
+  pointer-events: none;
+  white-space: nowrap;
+  animation: chat-tasks-delta-float calc(var(--chat-tasks-motion-group-pulse, 680ms) * 1.15 * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-delta[data-tone="resolved"] { color: var(--success); }
+.chat-tasks-count-delta[data-tone="needs_you"] { color: var(--warning); }
+.chat-tasks-count-delta[data-tone="added"] { color: var(--interactive); }
+
+.chat-tasks-detail-enter {
+  animation: chat-tasks-detail-enter calc(var(--motion-duration-base) * 1.15 * var(--chat-tasks-motion-scale, 1)) var(--chat-tasks-motion-ease-fluid, var(--motion-ease-out-expo)) both;
+}
+.chat-tasks-list-return {
+  animation: chat-tasks-list-return calc(var(--motion-duration-fast) * 1.25 * var(--chat-tasks-motion-scale, 1)) var(--chat-tasks-motion-ease-fluid, var(--motion-ease-out-expo)) both;
+}
+@keyframes chat-tasks-row-wash {
+  0% { opacity: 0; }
+  14% { opacity: 1; }
+  100% { opacity: 0; }
+}
+@keyframes chat-tasks-row-wash-attention {
+  0% { opacity: 0; }
+  14% { opacity: 1; }
+  40% { opacity: 0.55; }
+  58% { opacity: 0.85; }
+  100% { opacity: 0; }
+}
+@keyframes chat-tasks-row-wash-celebrate {
+  0% { opacity: 0; }
+  12% { opacity: 1; }
+  45% { opacity: 0.72; }
+  100% { opacity: 0; }
+}
+@keyframes chat-tasks-sheen-sweep {
+  0% { transform: translate3d(-115%, 0, 0); opacity: 0; }
+  15% { opacity: 1; }
+  85% { opacity: 0.9; }
+  100% { transform: translate3d(115%, 0, 0); opacity: 0; }
+}
+@keyframes chat-tasks-ring-burst {
+  0% { transform: scale(0.65); opacity: 0.8; }
+  100% { transform: scale(2.05); opacity: 0; }
+}
+@keyframes chat-tasks-spark-burst {
+  0% { transform: rotate(var(--spark-angle, 0deg)) translate3d(0, -3px, 0) scale(0.5); opacity: 0; }
+  22% { opacity: 1; transform: rotate(var(--spark-angle, 0deg)) translate3d(0, -8px, 0) scale(1.1); }
+  100% { transform: rotate(var(--spark-angle, 0deg)) translate3d(0, -13px, 0) scale(0.2); opacity: 0; }
+}
+@keyframes chat-tasks-group-pulse-resolved {
+  0% { background-color: transparent; }
+  20% { background-color: color-mix(in oklab, var(--success) 20%, transparent); }
+  100% { background-color: transparent; }
+}
+@keyframes chat-tasks-group-pulse-needs-you {
+  0% { background-color: transparent; }
+  20% { background-color: color-mix(in oklab, var(--warning) 22%, transparent); }
+  100% { background-color: transparent; }
+}
+@keyframes chat-tasks-group-pulse-added {
+  0% { background-color: transparent; }
+  20% { background-color: color-mix(in oklab, var(--interactive) 16%, transparent); }
+  100% { background-color: transparent; }
+}
+@keyframes chat-tasks-count-flash-resolved {
+  0% { background-color: transparent; }
+  22% { background-color: color-mix(in oklab, var(--success) 22%, transparent); }
+  100% { background-color: transparent; }
+}
+@keyframes chat-tasks-count-flash-needs-you {
+  0% { background-color: transparent; }
+  22% { background-color: color-mix(in oklab, var(--warning) 24%, transparent); }
+  100% { background-color: transparent; }
+}
+@keyframes chat-tasks-count-flash-working {
+  0% { background-color: transparent; }
+  22% { background-color: color-mix(in oklab, var(--interactive) 18%, transparent); }
+  100% { background-color: transparent; }
+}
+@keyframes chat-tasks-count-text-resolved-a {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--success); }
+  100% { color: var(--muted-foreground); }
+}
+@keyframes chat-tasks-count-text-resolved-b {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--success); }
+  100% { color: var(--muted-foreground); }
+}
+@keyframes chat-tasks-count-text-needs-you-a {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--warning); }
+  100% { color: var(--muted-foreground); }
+}
+@keyframes chat-tasks-count-text-needs-you-b {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--warning); }
+  100% { color: var(--muted-foreground); }
+}
+@keyframes chat-tasks-count-text-working-a {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--interactive); }
+  100% { color: var(--muted-foreground); }
+}
+@keyframes chat-tasks-count-text-working-b {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--interactive); }
+  100% { color: var(--muted-foreground); }
+}
+@keyframes chat-tasks-delta-float {
+  0% { opacity: 0; transform: translate3d(0, -30%, 0) scale(0.75); }
+  22% { opacity: 1; transform: translate3d(0, -65%, 0) scale(1.06); }
+  100% { opacity: 0; transform: translate3d(0, -130%, 0) scale(0.92); }
+}
+@keyframes chat-tasks-detail-enter {
+  from { opacity: 0; transform: translate3d(var(--chat-tasks-motion-detail-travel, 20px), 0, 0) scale(0.986); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes chat-tasks-list-return {
+  from { opacity: 0.52; transform: translate3d(calc(var(--chat-tasks-motion-detail-travel, 20px) * -0.45), 0, 0) scale(0.992); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+[data-reduced-motion="true"] .chat-tasks-chevron,
+[data-reduced-motion="true"] .coordinator-created-task-list,
+[data-reduced-motion="true"] .coordinator-created-task-list [data-status-icon-slot="true"],
+[data-reduced-motion="true"] .chat-tasks-group-trigger,
+[data-reduced-motion="true"] .chat-tasks-count-pill { transition: none; transform: none; }
+[data-reduced-motion="true"] .chat-tasks-row-wash,
+[data-reduced-motion="true"] .chat-tasks-row-wash::before,
+[data-reduced-motion="true"] .chat-tasks-done-ring,
+[data-reduced-motion="true"] .chat-tasks-attention-ring,
+[data-reduced-motion="true"] .chat-tasks-done-spark,
+[data-reduced-motion="true"] .chat-tasks-group-pulse,
+[data-reduced-motion="true"] .chat-tasks-group-pulse::before,
+[data-reduced-motion="true"] .chat-tasks-count-pill-flash,
+[data-reduced-motion="true"] .chat-tasks-count-digits,
+[data-reduced-motion="true"] .chat-tasks-count-delta,
+[data-reduced-motion="true"] .chat-tasks-detail-enter,
+[data-reduced-motion="true"] .chat-tasks-list-return { animation: none; }
 @keyframes coordinator-task-arrive { from { opacity: 0; transform: translateY(var(--coordinator-task-arrive-distance)); } to { opacity: 1; transform: none; } }
 @keyframes coordinator-task-gather { from { opacity: 0; } 20%, 45% { opacity: 1; } to { opacity: 0; } }
 @keyframes coordinator-task-light-pass { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
@@ -6354,6 +7362,23 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   .coordinator-task-commitment[data-motion] { animation: none; }
   .coordinator-task-commitment > .coordinator-task-light { display: none; }
   .coordinator-created-task, .coordinator-decision-receipt { transition: none; }
+  .chat-tasks-chevron,
+  .coordinator-created-task-list,
+  .coordinator-created-task-list [data-status-icon-slot="true"],
+  .chat-tasks-group-trigger,
+  .chat-tasks-count-pill { transition: none; transform: none; }
+  .chat-tasks-row-wash,
+  .chat-tasks-row-wash::before,
+  .chat-tasks-done-ring,
+  .chat-tasks-attention-ring,
+  .chat-tasks-done-spark,
+  .chat-tasks-group-pulse,
+  .chat-tasks-group-pulse::before,
+  .chat-tasks-count-pill-flash,
+  .chat-tasks-count-digits,
+  .chat-tasks-count-delta,
+  .chat-tasks-detail-enter,
+  .chat-tasks-list-return { animation: none; }
 }
 
 /* Agent detail page (Refine-v2): inside a filled panel, controls step up from
@@ -6452,7 +7477,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   .agent-config-panels > * {
     grid-column: 1 / -1;
   }
-  .agent-config-panels > [data-config-section="adapter"] {
+  .agent-config-panels:has(> [data-config-section="configuration"], > [data-config-section="environment"]) > [data-config-section="adapter"] {
     grid-column: 1;
   }
   .agent-config-panels:has(> [data-config-section="environment"]) > [data-config-section="adapter"] {
@@ -6561,6 +7586,9 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   background-color: var(--selected);
   color: var(--foreground);
 }
+[data-ui-refresh] .issues-view-mode-toggle-indicator {
+  background-color: var(--selected);
+}
 [data-ui-refresh] [data-toolbar-search] {
   max-width: 100%;
   min-width: 0;
@@ -6573,6 +7601,32 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 }
 [data-ui-refresh] [data-toolbar-search]:focus-within {
   background-color: var(--background);
+  border-color: var(--ring);
+  box-shadow: var(--focus-ring-shadow);
+  color: var(--ring);
+}
+[data-ui-refresh] [data-toolbar-search][data-toolbar-search-size="compact"] {
+  --collection-toolbar-height: calc(var(--spacing) * 6);
+  --design-page-control-height: calc(var(--spacing) * 6);
+  --design-page-icon-size: calc(var(--spacing) * 3.5);
+  --design-page-search-width: calc(var(--spacing) * 44);
+}
+[data-ui-refresh] [data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="false"] {
+  padding-inline: 0;
+  background-color: transparent;
+  border-color: transparent;
+}
+[data-ui-refresh] [data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="false"]:hover {
+  background-color: var(--muted-highlight);
+  border-color: transparent;
+  color: var(--foreground);
+}
+[data-ui-refresh] [data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="true"] {
+  padding-inline: var(--collection-toolbar-padding);
+  background-color: var(--muted);
+}
+[data-ui-refresh] [data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="true"]:focus-within {
+  background-color: var(--muted);
   border-color: var(--ring);
   box-shadow: var(--focus-ring-shadow);
   color: var(--ring);
@@ -6598,7 +7652,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
     margin-inline-end: calc(-1 * var(--collection-toolbar-padding));
   }
 }
-[data-ui-refresh] :is([data-slot="collection-toolbar-search"], [data-side-panel-launcher]) [data-toolbar-search] {
+[data-ui-refresh] :is([data-slot="collection-toolbar-search"], [data-side-panel-launcher]) [data-toolbar-search]:not([data-toolbar-search-expandable="true"]) {
   width: 100%;
 }
 [data-ui-refresh] [data-page="search"] [data-toolbar-search] {
@@ -6632,7 +7686,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
     --task-list-column-title-min: calc(var(--spacing) * 40);
   }
 }
-[data-ui-refresh] [data-canonical-toolbar]:not([data-canonical-toolbar="agent-skills"]):has([data-toolbar-search]) {
+[data-ui-refresh] [data-canonical-toolbar]:not([data-canonical-toolbar="agent-skills"], [data-canonical-toolbar="responsibilities"]):has([data-toolbar-search]) {
   container: list-tools / inline-size;
 }
 [data-ui-refresh] [data-canonical-toolbar="agent-skills"] {
@@ -6644,35 +7698,28 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 [data-ui-refresh] [data-canonical-toolbar="skills"] > button[data-toolbar-primary] {
   margin-inline-start: auto;
 }
-[data-ui-refresh] [data-canonical-toolbar="inbox"] [data-toolbar-search] {
+[data-ui-refresh] [data-canonical-toolbar="inbox"] [data-toolbar-search]:not([data-toolbar-search-expandable="true"]) {
   width: var(--design-page-search-width);
 }
-[data-ui-refresh] [data-canonical-toolbar="routines"] .design-toolbar-controls {
-  flex: 1;
-  align-items: center;
-}
-[data-ui-refresh] [data-canonical-toolbar="routines"] .design-toolbar-controls > [data-toolbar-primary] {
-  margin-inline-start: auto;
-}
 @container list-tools (max-width: 46rem) {
-  [data-ui-refresh] [data-canonical-toolbar] [data-toolbar-search] {
+  [data-ui-refresh] [data-canonical-toolbar] [data-toolbar-search]:not([data-toolbar-search-expandable="true"]) {
     flex: 1 1 var(--design-page-search-min);
     min-width: 0;
   }
 }
 @container list-tools (max-width: 30rem) {
-  [data-ui-refresh] [data-canonical-toolbar]:not([data-canonical-toolbar="tasks"], [data-canonical-toolbar="inbox"]) [data-toolbar-search] {
+  [data-ui-refresh] [data-canonical-toolbar]:not([data-canonical-toolbar="tasks"], [data-canonical-toolbar="inbox"]) [data-toolbar-search]:not([data-toolbar-search-expandable="true"]) {
     flex-basis: 100%;
   }
 }
 @container list-tools (max-width: 36rem) {
-  [data-ui-refresh] [data-canonical-toolbar="tasks"] > :first-child {
+  [data-ui-refresh] [data-canonical-toolbar="tasks"] > :first-child:not([data-toolbar-search], .design-toolbar-actions) {
     max-width: 46%;
   }
-  [data-ui-refresh] [data-canonical-toolbar="tasks"] [data-toolbar-search] {
+  [data-ui-refresh] [data-canonical-toolbar="tasks"]:has(> :first-child:not([data-toolbar-search], .design-toolbar-actions)) [data-toolbar-search]:not([data-toolbar-search-expandable="true"]) {
     flex-basis: calc(54% - var(--collection-toolbar-gap));
   }
-  [data-ui-refresh] [data-canonical-toolbar="inbox"] [data-toolbar-search] {
+  [data-ui-refresh] [data-canonical-toolbar="inbox"] [data-toolbar-search]:not([data-toolbar-search-expandable="true"]) {
     flex-basis: 40%;
   }
 }
@@ -6809,7 +7856,7 @@ span.paperclip-patch-line { display: block; }
   --agent-save-dot-unsaved: var(--color-amber-500);
 }
 .agent-markdown-name-field { background: var(--background-alt); }
-html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
+html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
 .agent-markdown-name-field [data-slot="input"] { background: transparent; }
 .agent-instruction-file-row { margin-block: var(--spacing); border-radius: var(--flyout-option-radius); background: transparent; }
 .agent-instruction-file-row:hover { background: var(--muted-highlight); color: var(--foreground); }
@@ -6984,6 +8031,89 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
   }
 }
 
+/* Mobile task list rows match the Tasks (Inbox) compact layout below Tailwind's
+   sm breakpoint: flush leading status glyph, single-line title + relative time,
+   no column header, no extra detail columns, and no horizontal scrolling. */
+@media (width < 40rem) {
+  .coordinator-task-list .design-task-list-panel {
+    margin-inline: calc(var(--spacing) * -2);
+  }
+  .task-list-viewport::before,
+  .task-list-viewport::after {
+    display: none;
+  }
+  .task-list-columns-scroll {
+    overflow-x: visible;
+  }
+  .task-list-columns-content {
+    min-width: 0;
+  }
+  .task-list-column-header,
+  .task-list-header-controls {
+    display: none;
+  }
+  .task-list-viewport .task-row-group {
+    border-block: 0;
+  }
+  .task-row-refreshed[data-columns="all"] {
+    display: flex;
+    align-items: center;
+    padding-inline: calc(var(--spacing) * 2);
+    border-radius: var(--task-row-radius);
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-leading"] {
+    flex: 0 0 auto;
+    align-items: center;
+    padding-top: 0;
+    gap: var(--spacing);
+  }
+  .task-row-refreshed[data-columns="all"][data-status-hidden="true"] [data-slot="task-row-status-slot"] {
+    display: contents;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-leading-control"]:empty {
+    display: none;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-tree-guide"] {
+    width: calc(var(--spacing) * 3);
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-tree-connector"] {
+    left: calc(var(--spacing) * 1.5);
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-content"] {
+    display: flex;
+    min-width: 0;
+    flex: 1 1 0%;
+    padding-inline-start: 0;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-title-cluster"] {
+    align-items: center;
+    gap: calc(var(--spacing) * 1.5);
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-title"] {
+    width: auto;
+    flex: 1 1 0%;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-mobile-meta"] {
+    font-size: var(--text-xs);
+    line-height: var(--text-xs--line-height);
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-trailing"] {
+    display: none;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-archive"] {
+    position: static;
+    transform: none;
+    translate: none;
+    flex-shrink: 0;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-archive"] [data-task-archive] {
+    max-width: none;
+    padding-inline: 0;
+    margin-inline-start: 0;
+    opacity: 1;
+  }
+}
+
 /* Compact hierarchy: leadership leads, report groups wrap to the viewport. */
 :root {
   --org-leader-width: 280px;
@@ -7069,8 +8199,7 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
   --org-mask-open: white;
   --org-mask-card: black;
 }
-#main-content:has(.agents-surface) { scrollbar-gutter: stable; }
-#main-content:has(.agents-org-surface) { padding: 0; overflow: hidden; }
+.paperclip-app-shell[data-layout-org] #main-content { padding: 0; overflow: hidden; }
 /* Reserve camera-control space in both views so only opacity changes. */
 .agents-org-controls-reveal { opacity: 0; visibility: hidden; pointer-events: none; transition: opacity var(--motion-duration-exit) var(--motion-ease-in), visibility 0s var(--motion-duration-exit); }
 .agents-org-controls-reveal[data-visible="true"] { opacity: 1; visibility: visible; pointer-events: auto; transition: opacity var(--motion-duration-enter) var(--motion-ease-out), visibility 0s; }
@@ -7094,11 +8223,11 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 @media (width < 48rem) {
   .agents-org-toolbar { padding: calc(var(--spacing) * 4); }
   .agents-org-controls-reveal:not([data-visible="true"]) { display: none; }
-  .paperclip-app-shell:has(.agents-org-surface) { display: flex; flex-direction: column; height: 100dvh; min-height: 0; overflow: hidden; }
-  .paperclip-app-shell:has(.agents-org-surface) :is(.app-main-row, .app-content-row) { display: flex; flex: 1; min-height: 0; overflow: hidden; }
-  .paperclip-app-shell:has(.agents-org-surface) .app-content-column { flex: 1; min-height: 0; }
-  .paperclip-app-shell:has(.agents-org-surface) .app-breadcrumb { flex-shrink: 0; }
-  #main-content:has(.agents-org-surface) { min-height: 0; padding-bottom: var(--tc-composer-visible-nav-offset); }
+  .paperclip-app-shell[data-layout-org] { display: flex; flex-direction: column; height: 100dvh; min-height: 0; overflow: hidden; }
+  .paperclip-app-shell[data-layout-org] :is(.app-main-row, .app-content-row) { display: flex; flex: 1; min-height: 0; overflow: hidden; }
+  .paperclip-app-shell[data-layout-org] .app-content-column { flex: 1; min-height: 0; }
+  .paperclip-app-shell[data-layout-org] .app-breadcrumb { flex-shrink: 0; }
+  .paperclip-app-shell[data-layout-org] #main-content { min-height: 0; padding-bottom: var(--tc-composer-visible-nav-offset); }
   .agents-org-toolbar [data-toolbar-search] { flex: 1; min-width: 0; }
   .agents-org-toolbar .design-toolbar-actions { width: 100%; justify-content: flex-end; gap: var(--spacing); }
   .agents-org-toolbar .org-chart-controls { gap: var(--spacing); }
@@ -7660,4 +8789,37 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 
 .unified-label-dot {
   background-color: var(--ul-dot);
+}
+
+@keyframes pinned-agent-tile-settle {
+  0% { transform: scale(1); }
+  28% { transform: scale(1.07, 0.92); }
+  62% { transform: scale(0.97, 1.04); }
+  84% { transform: scale(1.02, 0.99); }
+  100% { transform: scale(1); }
+}
+
+.pinned-agent-tile-settle {
+  animation: pinned-agent-tile-settle var(--motion-duration-slow) var(--motion-ease-out-expo) var(--motion-duration-instant) both;
+}
+
+@keyframes pinned-agent-working-glow-pulse {
+  0%, 100% { filter: var(--sidebar-agent-working-glow-rest); }
+  50% { filter: var(--sidebar-agent-working-glow-peak); }
+}
+
+.pinned-agent-working-character {
+  filter: var(--sidebar-agent-working-glow-rest);
+  animation: pinned-agent-working-glow-pulse var(--motion-sidebar-agent-working-glow) var(--motion-ease-in-out) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pinned-agent-tile-settle {
+    animation: none;
+  }
+
+  .pinned-agent-working-character {
+    animation: none;
+    filter: var(--sidebar-agent-working-glow-rest);
+  }
 }

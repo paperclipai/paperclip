@@ -2,6 +2,10 @@ import {
   slackMessageMeetsMentionRequirement,
   slackMessageMentionedBot,
 } from "../slack/messages.js";
+import {
+  teamsMessageMeetsMentionRequirement,
+  teamsMessageMentionedBot,
+} from "../microsoft-teams/messages.js";
 import { createTeamsDestinationAdmission } from "../microsoft-teams/destination-admission.js";
 import { isLeasedChatEndpoint } from "../runtime/receiver-policy.js";
 import { createTelegramDestinationAdmission } from "../telegram/destination-admission.js";
@@ -180,15 +184,23 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         endpoint.provider === "slack"
           ? slackMessageMentionedBot(currentEndpoint, trigger, message)
           : null;
+      const teamsMentionedBot =
+        endpoint.provider === "microsoft-teams"
+          ? teamsMessageMentionedBot(currentEndpoint, trigger, message)
+          : null;
+      const providerMentionedBot = slackMentionedBot ?? teamsMentionedBot;
       const mentionRequired =
-        endpoint.provider === "slack" &&
-        !slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message);
+        (endpoint.provider === "slack" &&
+          !slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message)) ||
+        (endpoint.provider === "microsoft-teams" &&
+          destinationAccepting &&
+          !teamsMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message));
       const admittedTrigger =
-        slackMentionedBot === false && normalized.trigger === "mention"
+        providerMentionedBot === false && normalized.trigger === "mention"
           ? "unaddressed_message"
           : normalized.trigger;
       const admittedEventKind =
-        endpoint.provider === "slack"
+        endpoint.provider === "slack" || endpoint.provider === "microsoft-teams"
           ? admittedTrigger === "direct_message"
             ? "direct_message"
             : admittedTrigger === "mention"
@@ -196,14 +208,16 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
               : "message"
           : eventKind;
       const admittedNormalized =
-        endpoint.provider === "slack" && slackMentionedBot !== null
+        (endpoint.provider === "slack" ||
+          endpoint.provider === "microsoft-teams") &&
+        providerMentionedBot !== null
           ? {
               ...normalized,
               kind: admittedEventKind,
               trigger: admittedTrigger,
               message: {
                 ...normalized.message,
-                mentionedBot: slackMentionedBot,
+                mentionedBot: providerMentionedBot,
               },
             }
           : normalized;

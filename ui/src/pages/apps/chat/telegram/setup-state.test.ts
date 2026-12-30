@@ -90,6 +90,16 @@ describe("Telegram setup state and validation", () => {
     expect(
       telegramSetupState({ endpoint: verified, repairing: true, avatarDone: true, identityReady: true }),
     ).toMatchObject({ availableStep: 1, defaultStep: 1, connected: false });
+
+    expect(
+      telegramSetupState({
+        endpoint: verified,
+        repairing: false,
+        avatarDone: true,
+        identityReady: false,
+        allowIdentitySkip: true,
+      }),
+    ).toMatchObject({ availableStep: 4, defaultStep: 3, connected: true });
   });
 
   it("builds safe t.me links with optional start deep-link parameter", () => {

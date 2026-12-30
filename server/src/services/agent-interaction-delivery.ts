@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, lte, or, sql } from "drizzle-orm";
 import { activityLog, agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
+import { inUuidArray } from "../database-id-filter.js";
 import { forbidden } from "../errors.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionInput } from "./agent-interaction-policy.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
@@ -432,12 +433,15 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
   return db.transaction(async tx => {
     if (issueId) await tx.select({ id: issues.id }).from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).for("update");
-    const wakes = await tx.select(INTERACTION_WAKE_COLUMNS).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
-      or(eq(agentWakeupRequests.runId, run.id), run.wakeupRequestId ? eq(agentWakeupRequests.id, run.wakeupRequestId) : undefined),
-    )).orderBy(asc(agentWakeupRequests.id)).for("update");
-    const [current] = await tx.select().from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId))).for("update");
+    const [wakes, currentRows] = await Promise.all([
+      tx.select(INTERACTION_WAKE_COLUMNS).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+        or(eq(agentWakeupRequests.runId, run.id), run.wakeupRequestId ? eq(agentWakeupRequests.id, run.wakeupRequestId) : undefined),
+      )).orderBy(asc(agentWakeupRequests.id)).for("update"),
+      tx.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId))).for("update"),
+    ]);
+    const current = currentRows[0];
     if (!current || current.status !== "queued") return { run: current ?? run, denied: false, denials: {} };
     if (record(current.resultJson).interactionDeliveryDenied === true) {
       return { run: current, denied: true, denials: record(record(current.resultJson)[DENIALS_KEY]) };
@@ -520,17 +524,57 @@ export async function recheckQueuedCommentInteractionDelivery(db: Db, input: {
 }
 
 export async function filterRunMessageInteractionDelivery(db: Executor, input: {
-  companyId: string; runId: string; issueId: string; commentIds: string[];
+  companyId: string;
+  runId: string;
+  issueId: string;
+  commentIds: string[];
+  preloadedRun?: { agentId: string; resultJson: unknown } | null;
+  preloadedComments?: Array<typeof issueComments.$inferSelect>;
 }): Promise<Set<string>> {
   if (!input.commentIds.length) return new Set();
-  const [run] = await db.select({ agentId: heartbeatRuns.agentId, resultJson: heartbeatRuns.resultJson })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+  const [run, prefetchedComments] = await Promise.all([
+    input.preloadedRun !== undefined
+      ? Promise.resolve(input.preloadedRun)
+      : db
+          .select({ agentId: heartbeatRuns.agentId, resultJson: heartbeatRuns.resultJson })
+          .from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
+          .then((rows) => rows[0] ?? null),
+    input.preloadedComments !== undefined
+      ? Promise.resolve(input.preloadedComments)
+      : db
+          .select()
+          .from(issueComments)
+          .where(
+            and(
+              eq(issueComments.companyId, input.companyId),
+              eq(issueComments.issueId, input.issueId),
+              inUuidArray(issueComments.id, input.commentIds),
+            ),
+          ),
+  ]);
   if (!run) return new Set();
+  const commentById = new Map(prefetchedComments.map((comment) => [comment.id, comment]));
   const previous = record(record(run.resultJson)[DENIALS_KEY]);
   const allowed = new Set<string>();
   const denied: Record<string, unknown> = {};
   for (const commentId of input.commentIds) {
-    const denial = previous[commentId] ?? await queuedCommentInteractionDenial(db, { ...input, agentId: run.agentId, commentId });
+    if (previous[commentId]) {
+      denied[commentId] = previous[commentId];
+      continue;
+    }
+    const comment = commentById.get(commentId);
+    if (
+      comment &&
+      !comment.authorAgentId &&
+      !comment.derivedAuthorAgentId &&
+      !comment.createdByRunId &&
+      (comment.authorUserId || comment.authorType === "system")
+    ) {
+      allowed.add(commentId);
+      continue;
+    }
+    const denial = await queuedCommentInteractionDenial(db, { ...input, agentId: run.agentId, commentId });
     if (denial) denied[commentId] = denial;
     else allowed.add(commentId);
   }
@@ -546,7 +590,7 @@ export async function preparedRunInteractionDeliveryDenied(db: Db, run: Run): Pr
   if (run.processPid) return false;
   const issueId = run.nativeIssueId ?? run.issueId ?? string(record(run.contextSnapshot).issueId);
   const inputIds = commentIds(run.contextSnapshot);
-  const [acceptedRows, wakes] = await Promise.all([
+  const [acceptedRows, wakes, currentRunRows, prefetchedComments] = await Promise.all([
     db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
       or(eq(heartbeatRunEvents.eventType, "turn.accepted"), eq(heartbeatRunEvents.eventType, "turn.started")),
@@ -555,10 +599,35 @@ export async function preparedRunInteractionDeliveryDenied(db: Db, run: Run): Pr
       eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
       or(eq(agentWakeupRequests.runId, run.id), run.wakeupRequestId ? eq(agentWakeupRequests.id, run.wakeupRequestId) : undefined),
     )).orderBy(asc(agentWakeupRequests.id)),
+    issueId && inputIds.length
+      ? db
+          .select({ agentId: heartbeatRuns.agentId, resultJson: heartbeatRuns.resultJson })
+          .from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)))
+      : Promise.resolve([]),
+    issueId && inputIds.length
+      ? db
+          .select()
+          .from(issueComments)
+          .where(
+            and(
+              eq(issueComments.companyId, run.companyId),
+              eq(issueComments.issueId, issueId),
+              inUuidArray(issueComments.id, inputIds),
+            ),
+          )
+      : Promise.resolve([]),
   ]);
   if (acceptedRows[0]) return false;
   const allowed = issueId && inputIds.length
-    ? await filterRunMessageInteractionDelivery(db, { companyId: run.companyId, runId: run.id, issueId, commentIds: inputIds })
+    ? await filterRunMessageInteractionDelivery(db, {
+        companyId: run.companyId,
+        runId: run.id,
+        issueId,
+        commentIds: inputIds,
+        preloadedRun: currentRunRows[0] ?? null,
+        preloadedComments: prefetchedComments,
+      })
     : new Set<string>();
   const denial = await recheckAssignmentWakes(db, run, wakes, issueId, inputIds.length > 0, false);
   if (!denial && allowed.size === inputIds.length) return false;

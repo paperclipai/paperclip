@@ -47,6 +47,11 @@ export type IssueAudienceContext = {
   conversationUserId: string | null;
   assigneeUserId: string | null;
   instigatorUserId: string | null;
+  /**
+   * The active person in the chat the task, or its nearest handed-off
+   * ancestor, came from (`chat_task_handoffs`; PAP-15194).
+   */
+  chatHandoffUserId?: string | null;
   issueStatus?: string | null;
   projectOwnerUserId?: string | null;
 };
@@ -147,11 +152,22 @@ export function decisionVerbs(...verbs: AttentionDecisionVerb[]): AttentionDecis
   return verbs;
 }
 
-export function issueHref(prefix: string, issue: Pick<IssueSubjectRow, "id" | "identifier">) {
+/** A 1:1 chat opens on its chat route, a task on its task page (PAP-15194). */
+export function issueHref(prefix: string, issue: Pick<IssueSubjectRow, "id" | "identifier" | "conversationAgentId" | "conversationProjectId">) {
+  if (issue.conversationAgentId && issue.conversationProjectId) {
+    return `/${prefix}/projects/${issue.conversationProjectId}?chat=${issue.conversationAgentId}`;
+  }
+  if (issue.conversationAgentId) return `/${prefix}/chats/${issue.conversationAgentId}`;
   return `/${prefix}/issues/${issue.identifier ?? issue.id}`;
 }
 
-export function issueSubject(prefix: string, issue: IssueSubjectRow): AttentionSubject {
+/**
+ * The task a card belongs to. A chat card links to its spot in the chat
+ * (`anchor`, e.g. `interaction-<id>`) and names the chat's agent, which the
+ * page hydration fills in as `conversationAgentName`.
+ */
+export function issueSubject(prefix: string, issue: IssueSubjectRow, chatAnchor?: string | null): AttentionSubject {
+  const chatAgentId = issue.conversationAgentId ?? null;
   return {
     kind: "issue",
     id: issue.id,
@@ -159,12 +175,13 @@ export function issueSubject(prefix: string, issue: IssueSubjectRow): AttentionS
     title: issue.title,
     identifier: issue.identifier,
     status: issue.status,
-    href: issueHref(prefix, issue),
+    href: `${issueHref(prefix, issue)}${chatAgentId && chatAnchor ? `#${chatAnchor}` : ""}`,
     metadata: {
       priority: issue.priority,
       assigneeAgentId: issue.assigneeAgentId,
       assigneeUserId: issue.assigneeUserId,
       ...(issue.reviewPolicy !== undefined ? { reviewPolicy: issue.reviewPolicy } : {}),
+      ...(chatAgentId ? { conversationAgentId: chatAgentId, conversationAgentName: null } : {}),
     },
   };
 }
@@ -402,7 +419,7 @@ export function buildInteractionItem(params: {
     activityAt: toIso(interaction.updatedAt),
     createdAt: toIso(interaction.createdAt),
     updatedAt: toIso(interaction.updatedAt),
-    relatedIssue: issueSubject(prefix, issue),
+    relatedIssue: issueSubject(prefix, issue, `interaction-${interaction.id}`),
     ...issueContext(issue),
     detail: null,
     resolverAudience: interactionResolverAudience(
@@ -441,6 +458,7 @@ export function resolveAttentionAudience(
   if (input.reviewParticipantUserId) return { kind: "user", userId: input.reviewParticipantUserId, reason: "reviewer" };
   if (ctx?.assigneeUserId) return { kind: "user", userId: ctx.assigneeUserId, reason: "assignee" };
   if (ctx?.instigatorUserId) return { kind: "user", userId: ctx.instigatorUserId, reason: "instigator" };
+  if (ctx?.chatHandoffUserId) return { kind: "user", userId: ctx.chatHandoffUserId, reason: "chat_handoff" };
   const escalation = escalationOwnerAudience(ctx, companyConfig);
   if (escalation) return escalation;
   return { kind: "pool", userId: null, reason: "none" };

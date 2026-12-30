@@ -8,7 +8,7 @@ import { eq } from "drizzle-orm";
 import express from "express";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agentApiKeys, agents, authUsers, boardApiKeys, chatEndpoints, chatGitHubRegistrations, chatIdentityLinks, chatSlackRegistrations, companies, companyMemberships, companySecrets, createDb, invites, joinRequests,
+  agentApiKeys, agents, authUsers, boardApiKeys, budgetPolicies, chatEndpoints, chatGitHubRegistrations, chatIdentityLinks, chatSlackRegistrations, companies, companyMemberships, companySecrets, costEvents, createDb, invites, joinRequests,
   mcpOauthGrants, principalPermissionGrants, routines, routineTriggers, toolApplications, toolConnections, toolMcpGateways, toolMcpGatewayTokens, toolProfiles,
 } from "@paperclipai/db";
 import { createApp } from "../app.js";
@@ -61,11 +61,12 @@ const CREATES_A_CREDENTIAL: Record<string, Record<string, number>> = {
   "insert(mcpOauthGrants)": { "services/public-mcp/oauth.ts": 2 },
   "insert(toolMcpGatewayTokens)": { "services/tool-gateway.ts": 1 },
   "insert(chatIdentityLinks)": {
-    "services/chat-channels/identity-links.ts": 1, "services/chat-channels/slack/commands.ts": 1, "services/chat-channels/slack/setup-services.ts": 1,
+    "services/chat-channels/identity-links.ts": 1, "services/chat-channels/microsoft-teams/commands.ts": 1,
+    "services/chat-channels/slack/commands.ts": 1, "services/chat-channels/slack/setup-services.ts": 1,
     "services/chat-channels/telegram/commands.ts": 1, "services/chat-github-management.ts": 1,
   },
   "update(chatIdentityLinks)": { "services/chat-channels/identity-links.ts": 2 },
-  // The chat side starts the links in the two `commands.ts` files: the person asks from their own account.
+  // The chat side starts the links in the three `commands.ts` files: the person asks from their own account.
   // Every other link writer takes who asked and refuses support sessions itself.
   "createLinkIntent(": { "routes/chat-channels.ts": 1, "services/chat-channels/identity-links.ts": 1, "services/connectors/slack/test-message.ts": 1 },
   "confirmIdentityLink(": { "routes/chat-channels.ts": 1, "services/chat-channels/identity-links.ts": 1 },
@@ -77,10 +78,10 @@ const CREATES_A_CREDENTIAL: Record<string, Record<string, number>> = {
   ".createNamedGatewayToken(": { "routes/tool-gateway.ts": 1, "services/heartbeat/run-preparation.ts": 2 },
   ".createPendingRevealGatewayToken(": { "routes/tool-gateway.ts": 1 },
   ".revealNamedGatewayToken(": { "routes/tool-gateway.ts": 1 },
-  ".createPairing(": { "routes/dot-runner.ts": 1, "routes/grok-bot.ts": 1, "routes/muse.ts": 1 },
+  ".createPairing(": { "routes/dot-runner.ts": 1, "routes/grok-bot.ts": 1, "routes/claude-duet.ts": 1, "routes/muse.ts": 1 },
   "createWebhookSecret(": { "services/routines.ts": 3 },
   // Creates an outside agent that then connects with its own sign-in.
-  "invitations.create(": { "routes/dot-runner.ts": 1, "routes/grok-bot.ts": 1, "routes/muse.ts": 1 },
+  "invitations.create(": { "routes/dot-runner.ts": 1, "routes/grok-bot.ts": 1, "routes/claude-duet.ts": 1, "routes/muse.ts": 1 },
   // Provider keys of a chat connection. Both functions refuse support sessions themselves.
   "persistCredentials(": {
     "services/chat-channels/credentials.ts": 1, "services/chat-channels/configuration.ts": 2, "services/chat-channels/github/app-setup.ts": 3,
@@ -278,6 +279,34 @@ describePostgres("lasting credentials and a Paperclip support session", () => {
     expect((await onlyForTheOwner(`/join-requests/${joining!.id}/claim-api-key`, { claimSecret })).token).toMatch(/^pcp_/);
   });
 
+  it("holds a joining agent that an agent approves while unpriced usage is blocked", async () => {
+    const key = `pcp_${randomUUID()}`;
+    await db.insert(agentApiKeys).values({ companyId, agentId, name: "Approver", keyHash: sha256(key), responsibleUserId: userId });
+    await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: agentId, membershipRole: "member", status: "active" }).onConflictDoNothing();
+    await db.insert(principalPermissionGrants).values({ companyId, principalType: "agent", principalId: agentId, permissionKey: "joins:approve" }).onConflictDoNothing();
+    await db.insert(budgetPolicies).values({ companyId, scopeType: "company", scopeId: companyId, windowKind: "calendar_month_utc", amount: 5000 });
+    await db.insert(costEvents).values({ companyId, agentId, provider: "google", biller: "google", billingType: "metered_api",
+      model: "gemini-unpriced", inputTokens: 100, outputTokens: 20, costCents: 0, costStatus: "unpriced", occurredAt: new Date() });
+    const approve = async (authorization?: string) => {
+      const [invite] = await db.insert(invites).values({ companyId, inviteType: "company_join", tokenHash: randomUUID(), allowedJoinTypes: "agent",
+        expiresAt: new Date(Date.now() + 60_000) }).returning();
+      const [joining] = await db.insert(joinRequests).values({ companyId, inviteId: invite!.id, requestType: "agent", requestIp: "127.0.0.1",
+        agentName: "Newcomer", adapterType: "process" }).returning();
+      const response = await fetch(`${origin}/api/companies/${companyId}/join-requests/${joining!.id}/approve`, { method: "POST",
+        headers: { "content-type": "application/json", origin: PUBLIC_ORIGIN, ...(authorization ? { authorization } : {}) }, body: "{}" });
+      const body = await response.json() as { createdAgentId: string };
+      expect(response.status, JSON.stringify(body)).toBe(200);
+      return (await db.select({ holds: agents.lifecycleHolds }).from(agents).where(eq(agents.id, body.createdAgentId)))[0]!.holds;
+    };
+    try {
+      expect(await approve(`Bearer ${key}`)).toContain("budget_unpriced");
+      expect(await approve()).not.toContain("budget_unpriced");
+    } finally {
+      await db.delete(costEvents);
+      await db.delete(budgetPolicies);
+    }
+  });
+
   it("refuses the other ways to leave access behind", async () => {
     const [application] = await db.insert(toolApplications).values({ companyId, name: "GitHub", type: "mcp_http" }).returning();
     const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id, name: "GitHub", uid: "github", transport: "mcp_remote" }).returning();
@@ -290,6 +319,8 @@ describePostgres("lasting credentials and a Paperclip support session", () => {
       [`/companies/${companyId}/dot-invitations`, {}],
       [`/companies/${companyId}/grok-invitations`, {}],
       [`/companies/${companyId}/agents/${agentId}/grok-binding`, {}],
+      [`/companies/${companyId}/duet-invitations`, {}],
+      [`/companies/${companyId}/agents/${agentId}/duet-binding`, {}],
       [`/companies/${companyId}/muse-invitations`, {}],
       [`/companies/${companyId}/agents/${agentId}/muse-binding`, {}],
       [`/companies/${companyId}/agent-setup-progress`, { purpose: "aws_connection", subjectId: randomUUID() }],

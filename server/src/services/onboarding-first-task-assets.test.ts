@@ -71,15 +71,11 @@ describe("buildOnboardingFirstTaskOpeningQuestion", () => {
 });
 
 describe("buildOnboardingFirstTaskBrief", () => {
-  it.each([
-    { usePlanProposal: false, mode: "confirmation" },
-    { usePlanProposal: true, mode: "plan" },
-  ])("invokes the skill with $mode mode without inlining the policy", async ({ usePlanProposal, mode }) => {
-    const brief = await buildOnboardingFirstTaskBrief({ usePlanProposal });
+  it("invokes the skill without inlining the policy", async () => {
+    const brief = await buildOnboardingFirstTaskBrief();
     expect(brief).toContain("Use the `first-task` skill (/first-task)");
     expect(brief).toContain("Read its SKILL.md");
     expect(brief).toContain("subsequent wakes of this task");
-    expect(brief).toContain(`Single-task proposal mode: \`${mode}\`.`);
     expect(brief).not.toContain("{{");
     expect(brief).not.toContain("Take the path the user picked.");
     expect(brief).not.toContain("request_confirmation");
@@ -87,13 +83,12 @@ describe("buildOnboardingFirstTaskBrief", () => {
   });
 });
 
-describe("first-task proposal mode policy", () => {
-  it("maps both persisted brief modes to their proposal forms", async () => {
+describe("first-task proposal policy", () => {
+  it("uses confirmation for single-task proposals and plan documents for interview or explicit plan requests", async () => {
     const skill = await readFile(new URL("../onboarding-assets/first-task/skills/first-task/SKILL.md", import.meta.url), "utf8");
-    expect(skill).toContain("`confirmation` means one `request_confirmation`");
-    expect(skill).toContain("`plan` means save a short `plan` document");
-    expect(skill).toContain("`request_checkbox_confirmation` targeting its saved revision");
-    expect(skill).toContain("explicit plan requests regardless of the single-task proposal mode");
+    expect(skill).toContain("For a single-task proposal, post one `request_confirmation` card describing the work, without a plan document.");
+    expect(skill).toContain("For the interview path or an explicit plan request, save a `plan` document");
+    expect(skill).toContain("Post one `request_checkbox_confirmation` targeting the saved plan revision.");
   });
 
   it("hands accepted file-producing child work to its own execution before reporting results", async () => {

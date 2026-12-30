@@ -2,6 +2,8 @@ import { createContext, useCallback, useContext, useEffect, useState, type React
 
 export interface Breadcrumb {
   label: string;
+  documentTitle?: string;
+  taskHeaderRef?: (node: HTMLElement | null) => void;
   href?: string;
   /** Optional handler for preserving local work before navigating. */
   onClick?: MouseEventHandler<HTMLAnchorElement>;
@@ -33,6 +35,8 @@ interface BreadcrumbContextValue {
   setBreadcrumbs: (crumbs: Breadcrumb[]) => void;
   breadcrumbToolbar: ReactNode | null;
   setBreadcrumbToolbar: (node: ReactNode | null) => void;
+  breadcrumbToolbarAction: ReactNode | null;
+  setBreadcrumbToolbarAction: (node: ReactNode | null) => void;
   breadcrumbPanelControl: BreadcrumbPanelControl | null;
   setBreadcrumbPanelControl: (control: BreadcrumbPanelControl | null) => void;
   mobileToolbar: ReactNode | null;
@@ -51,12 +55,16 @@ interface BreadcrumbProviderProps {
 
 const BreadcrumbContext = createContext<BreadcrumbContextValue | null>(null);
 
+export const DOCUMENT_TITLE_SEPARATOR = " • ";
+
 function breadcrumbsEqual(left: Breadcrumb[], right: Breadcrumb[]) {
   if (left === right) return true;
   if (left.length !== right.length) return false;
   for (let index = 0; index < left.length; index += 1) {
     if (
       left[index]?.label !== right[index]?.label
+      || left[index]?.documentTitle !== right[index]?.documentTitle
+      || left[index]?.taskHeaderRef !== right[index]?.taskHeaderRef
       || left[index]?.onClick !== right[index]?.onClick
       || left[index]?.href !== right[index]?.href
       || left[index]?.identifier !== right[index]?.identifier
@@ -74,19 +82,21 @@ export function buildDocumentTitle(breadcrumbs: Breadcrumb[], companyName?: stri
   const pageParts = breadcrumbs.length === 0
     ? []
     : [...breadcrumbs].reverse().map((breadcrumb) => {
+      const title = breadcrumb.documentTitle?.trim() || breadcrumb.label;
       const identifier = breadcrumb.identifier?.trim();
-      return identifier && identifier !== breadcrumb.label.trim()
-        ? `${identifier} — ${breadcrumb.label}`
-        : breadcrumb.label;
+      return identifier && identifier !== title.trim()
+        ? `${identifier} — ${title}`
+        : title;
     });
   const companyPart = companyName?.trim() ? [companyName.trim()] : [];
   const parts = [...pageParts, ...companyPart, "Paperclip"];
-  return parts.join(" • ");
+  return parts.join(DOCUMENT_TITLE_SEPARATOR);
 }
 
 export function BreadcrumbProvider({ children, companyName }: BreadcrumbProviderProps) {
   const [breadcrumbs, setBreadcrumbsState] = useState<Breadcrumb[]>([]);
   const [breadcrumbToolbar, setBreadcrumbToolbarState] = useState<ReactNode | null>(null);
+  const [breadcrumbToolbarAction, setBreadcrumbToolbarActionState] = useState<ReactNode | null>(null);
   const [breadcrumbPanelControl, setBreadcrumbPanelControlState] =
     useState<BreadcrumbPanelControl | null>(null);
   const [mobileToolbar, setMobileToolbarState] = useState<ReactNode | null>(null);
@@ -101,6 +111,10 @@ export function BreadcrumbProvider({ children, companyName }: BreadcrumbProvider
 
   const setBreadcrumbToolbar = useCallback((node: ReactNode | null) => {
     setBreadcrumbToolbarState(node);
+  }, []);
+
+  const setBreadcrumbToolbarAction = useCallback((node: ReactNode | null) => {
+    setBreadcrumbToolbarActionState(node);
   }, []);
 
   const setBreadcrumbPanelControl = useCallback((control: BreadcrumbPanelControl | null) => {
@@ -118,6 +132,8 @@ export function BreadcrumbProvider({ children, companyName }: BreadcrumbProvider
         setBreadcrumbs,
         breadcrumbToolbar,
         setBreadcrumbToolbar,
+        breadcrumbToolbarAction,
+        setBreadcrumbToolbarAction,
         breadcrumbPanelControl,
         setBreadcrumbPanelControl,
         mobileToolbar,
@@ -127,6 +143,10 @@ export function BreadcrumbProvider({ children, companyName }: BreadcrumbProvider
       {children}
     </BreadcrumbContext.Provider>
   );
+}
+
+export function useOptionalBreadcrumbs() {
+  return useContext(BreadcrumbContext);
 }
 
 export function useBreadcrumbs() {

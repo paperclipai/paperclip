@@ -3,9 +3,19 @@
 import type { ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import { queryKeys } from "./lib/queryKeys";
+
+const mockInstanceSettingsApi = vi.hoisted(() => ({
+  getExperimental: vi.fn(),
+}));
+
+vi.mock("@/api/instanceSettings", () => ({
+  instanceSettingsApi: mockInstanceSettingsApi,
+}));
 
 vi.hoisted(() => {
   const sheetProto = window.CSSStyleSheet.prototype as unknown as {
@@ -33,13 +43,13 @@ vi.mock("./components/Layout", async () => {
   const { Outlet } = await import("react-router-dom");
   return { Layout: () => <Outlet /> };
 });
-vi.mock("./components/ProductionLayout", async () => {
-  const { Outlet } = await import("react-router-dom");
-  return { ProductionLayout: () => <Outlet /> };
-});
 
 vi.mock("./components/OnboardingWizardVariant", () => ({
   OnboardingWizardVariant: () => null,
+}));
+
+vi.mock("./components/PluginAppShellOverlays", () => ({
+  PluginAppShellOverlays: () => null,
 }));
 
 vi.mock("./components/CloudAccessGate", async () => {
@@ -143,5 +153,87 @@ describe("App deep-link routing for links written outside the app", () => {
     await vi.waitFor(() => expect(container.textContent).not.toBe(""));
     expect(currentLocation(container)).toBe("/apps/not-a-real-page");
     flushSync(() => root.unmount());
+  });
+
+  it("waits for delayed experimental settings before redirecting /inbox bookmarks when opted out", async () => {
+    let resolveExperimental!: (value: { enableCombinedInboxTasks: boolean }) => void;
+    mockInstanceSettingsApi.getExperimental.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveExperimental = resolve;
+      }),
+    );
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    client.setQueryData(queryKeys.auth.session, { user: { id: "viewer" } });
+    client.setQueryData(queryKeys.workspacePreferences.mine("viewer"), {
+      userId: "viewer",
+      coordinatorWorkspaceEnabled: false,
+    });
+
+    const root = createRoot(container);
+    try {
+      flushSync(() => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <MemoryRouter initialEntries={["/PAP/inbox/unread"]}>
+              <LocationProbe />
+              <App />
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      });
+
+      // While experimental settings are still in flight, do not rewrite the URL to /PAP/issues?view=unread.
+      expect(currentLocation(container)).toBe("/PAP/inbox/unread");
+      expect(container.textContent).not.toContain("TASKS_PAGE");
+
+      resolveExperimental({ enableCombinedInboxTasks: false });
+      await vi.waitFor(() => expect(container.textContent).toContain("INBOX_PAGE"));
+      expect(currentLocation(container)).toBe("/PAP/inbox/unread");
+    } finally {
+      flushSync(() => root.unmount());
+      client.clear();
+    }
+  });
+
+  it("redirects /inbox bookmarks into Tasks once delayed experimental settings resolve enabled", async () => {
+    let resolveExperimental!: (value: { enableCombinedInboxTasks: boolean }) => void;
+    mockInstanceSettingsApi.getExperimental.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveExperimental = resolve;
+      }),
+    );
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    client.setQueryData(queryKeys.auth.session, { user: { id: "viewer" } });
+    client.setQueryData(queryKeys.workspacePreferences.mine("viewer"), {
+      userId: "viewer",
+      coordinatorWorkspaceEnabled: false,
+    });
+
+    const root = createRoot(container);
+    try {
+      flushSync(() => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <MemoryRouter initialEntries={["/PAP/inbox/unread"]}>
+              <LocationProbe />
+              <App />
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      });
+
+      expect(currentLocation(container)).toBe("/PAP/inbox/unread");
+
+      resolveExperimental({ enableCombinedInboxTasks: true });
+      await vi.waitFor(() => expect(container.textContent).toContain("TASKS_PAGE"));
+      expect(currentLocation(container)).toBe("/PAP/issues?view=unread");
+    } finally {
+      flushSync(() => root.unmount());
+      client.clear();
+    }
   });
 });

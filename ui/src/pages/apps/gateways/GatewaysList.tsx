@@ -8,7 +8,7 @@ import { useNavigate } from "@/lib/router";
 import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useToast } from "@/context/ToastContext";
-import { queryKeys } from "@/lib/queryKeys";
+import { toolApplicationsQuery, toolConnectionsQuery, toolProfilesQuery } from "@/lib/tools-queries";
 import { toolsApi } from "@/api/tools";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -57,25 +57,16 @@ export function GatewaysList() {
     refetchOnWindowFocus: false,
   });
   const profilesQuery = useQuery({
-    queryKey: queryKeys.tools.profiles(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listProfiles(selectedCompanyId!),
+    ...toolProfilesQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId,
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
   });
   const connectionsQuery = useQuery({
-    queryKey: queryKeys.tools.connections(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listConnections(selectedCompanyId!),
+    ...toolConnectionsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId,
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
   });
   const applicationsQuery = useQuery({
-    queryKey: queryKeys.tools.applications(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listApplications(selectedCompanyId!),
+    ...toolApplicationsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId,
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
   });
   const agentsQuery = useQuery({
     ...companyAgentsQuery(selectedCompanyId ?? "__none__"),

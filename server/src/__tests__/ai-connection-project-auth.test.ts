@@ -111,3 +111,19 @@ describe("managed AI project authentication", () => {
     expect((await execute.mock.results[0].value).exitCode).toBe(42);
   });
 });
+
+it.each([{ provider: "codex" }, { provider: "acpx", acpxAgent: "claude" }])(
+  "rejects unsupported You.com plugin Runner credentials before launch for $provider",
+  async (config) => {
+    const runnerTask = vi.fn();
+    const target = { kind: "remote", transport: "sandbox", remoteCwd: cwd, runnerTask } as Parameters<typeof assertManagedAiProjectAuth>[2];
+    const managedAiRouting = { kind: "youcom-inference", protocol: "chat", auth: "bearer", models: [] };
+    for (const deferRunnerTaskCapabilityCheck of [true, false]) {
+      await expect(assertManagedAiProjectAuth({ ...config, managedAiRouting }, "openai", target, { deferRunnerTaskCapabilityCheck }))
+        .rejects.toThrow("You.com");
+    }
+    await expect(assertManagedAiProjectAuth({ provider: "opencode", managedAiRouting }, "openai", target,
+      { deferRunnerTaskCapabilityCheck: true })).resolves.toBeUndefined();
+    expect(runnerTask).not.toHaveBeenCalled();
+  },
+);

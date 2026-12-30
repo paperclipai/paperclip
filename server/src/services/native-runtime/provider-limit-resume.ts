@@ -18,6 +18,7 @@ import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import { requestTaskRetry } from "../task-retry.js";
+import { isCanonicalExecutionUuid } from "../execution-identity.js";
 
 /** The chat service's Retry callback, which a connected conversation's Retry needs. */
 export type PrepareChatRetry = NonNullable<Parameters<typeof requestTaskRetry>[0]["prepareChatRetry"]>;
@@ -209,8 +210,8 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
   if (!action || action.status !== "active" || action.kind !== "active_run_watchdog" || action.cause !== NATIVE_PROVIDER_USAGE_LIMIT
     || action.evidence?.providerLimitResume) return { requested: false, reason: "not_waiting" };
   const runId = typeof action.evidence?.runId === "string" ? action.evidence.runId : null;
-  const [run] = runId ? await db.select().from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, action.companyId), sql`${heartbeatRuns.id}::text = ${runId}`)) : [];
+  const [run] = runId && isCanonicalExecutionUuid(runId) ? await db.select().from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, action.companyId), eq(heartbeatRuns.id, runId))) : [];
   const done = async (reason: NotRetriedReason, extra: Record<string, unknown> = {}) => {
     // Replace a promise to retry with what the user can do now.
     const nextAction = action.evidence?.providerLimitResetAt

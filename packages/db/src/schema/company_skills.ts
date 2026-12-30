@@ -85,7 +85,7 @@ export const companySkillMutationReceipts = pgTable("company_skill_mutation_rece
 export type SkillPackageStorageReceipt = {
   durable?: boolean;
   format: "tar-gzip-v1";
-  provider: "local_disk" | "s3";
+  provider: "local_disk" | "s3" | "azure_blob";
   archiveKey: string;
   archiveSha256: string;
   archiveBytes: number;
@@ -107,7 +107,7 @@ export type SkillPackageUploadOwnerStamp = {
 export type SkillPackageUpload = {
   token: string;
   legacy?: boolean;
-  provider: "local_disk" | "s3";
+  provider: "local_disk" | "s3" | "azure_blob";
   archiveKey: string;
   manifestKey: string;
   expiresAt: string;
@@ -175,6 +175,18 @@ export const companySkillVersions = pgTable(
     repositorySkillPath: text("repository_skill_path"),
     // The portable entrypoint belongs to the version. The original tree stays shared.
     repositoryWrapper: text("repository_wrapper"),
+    // Derived from the immutable version and its verified package manifest.
+    runtimeReceipt: jsonb("runtime_receipt").$type<{
+      version: 1;
+      packageId: string;
+      manifestSha256: string;
+      digest: string;
+      manifestDigest: string;
+      fileCount: number;
+      totalBytes: number;
+      archive: boolean;
+      policy?: string;
+    }>(),
     packageSnapshotId: uuid("package_snapshot_id").references(() => companySkillRepositorySnapshots.id, { onDelete: "restrict" }),
     packageFileMap: jsonb("package_file_map").$type<SkillPackageFileMapping[]>(),
     migrationAt: timestamp("migration_at", { withTimezone: true }).defaultNow(),

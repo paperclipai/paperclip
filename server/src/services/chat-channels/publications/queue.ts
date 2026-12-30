@@ -2,6 +2,7 @@ import { notifyChatResponseAvailability } from "../../chat-response-availability
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 
 import { unresolvedSlackPublicationCondition } from "../../connectors/slack-publication.js";
+import { unresolvedMicrosoftTeamsPublicationCondition } from "../../connectors/microsoft-teams-publication.js";
 
 import { settleExternalConversation } from "../../slack-conversation-lifecycle.js";
 
@@ -33,7 +34,7 @@ import {
 
 import { logger } from "../../../middleware/logger.js";
 
-import { publicationTransportOrderKey, publicationPrecedes } from "./order.js";
+import { publicationTransportOrderKey, earlierPublicationBlocksLater } from "./order.js";
 import type { createChatPublicationWorker } from "./worker.js";
 type PublicationQueueOptions = {
   PUBLICATION_ENDPOINT_CONCURRENCY: number;
@@ -72,9 +73,10 @@ export function createChatPublicationQueue(db: Db, options: PublicationQueueOpti
         )
       )`,
       sql`not (${unresolvedSlackPublicationCondition()})`,
+      sql`not (${unresolvedMicrosoftTeamsPublicationCondition()})`,
       // An explicit Board send promises both delivery and work. Keep
       // its text/files pending until the durable wake has been accepted.
-      sql`not exists (select 1 from chat_actions a where a.company_id = ${chatPublications.companyId} and a.endpoint_id = ${chatPublications.endpointId} and a.conversation_id = ${chatPublications.conversationId} and a.kind = 'slack_board_message' and a.status = 'received' and a.payload->>'commentId' = ${chatPublications.commentId}::text)`,
+      sql`not exists (select 1 from chat_actions a where a.company_id = ${chatPublications.companyId} and a.endpoint_id = ${chatPublications.endpointId} and a.provider_action_id = 'board-comment:' || ${chatPublications.commentId}::text and a.conversation_id = ${chatPublications.conversationId} and a.kind in ('slack_board_message', 'teams_board_message') and a.status = 'received' and a.payload->>'commentId' = ${chatPublications.commentId}::text)`,
       // Combine endpoint status, publication mode, and Microsoft Teams transfer
       // eligibility into one (company_id, id) probe on chat_endpoints instead of
       // three separate correlated subqueries per candidate publication.
@@ -171,13 +173,7 @@ export function createChatPublicationQueue(db: Db, options: PublicationQueueOpti
                 earlierPublication.conversationId,
                 chatPublications.conversationId,
               ),
-              publicationPrecedes(earlierPublication, chatPublications),
-              inArray(earlierPublication.state, [
-                "pending",
-                "retry",
-                "streaming",
-                "delivery_unknown",
-              ]),
+              earlierPublicationBlocksLater(earlierPublication, chatPublications),
             ),
           ),
       ),

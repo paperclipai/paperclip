@@ -122,6 +122,24 @@ describe("attached clarification evidence", () => {
     delete source.resultJson.apiToolReceipts;
     expect(clarificationQuestionFailure(point, question, choice)).toBe(`clarification_${choice ? "choice" : "text"}_native_path_invalid`);
   });
+  it("grades a semantic choice stored only as compatibility questions through reload", () => {
+    const f = recording(["semantic", "semantic"]);
+    const first = f.checkpoints[0].interactions[0];
+    const payload = { version: 1, questions: [{
+      id: "choice", prompt: "Morning or Afternoon?", required: true, selectionMode: "single",
+      allowOther: true, options: first.payload.questionSet.questions[0].options,
+    }] };
+    for (const point of f.checkpoints) {
+      point.interactions[0].payload = structuredClone(payload);
+      point.runs[0].resultJson.semanticToolReceipts[first.idempotencyKey].result.interaction.payload = structuredClone(payload);
+    }
+    expect(clarificationQuestionFailure(f.checkpoints[0], first, true)).toBeUndefined();
+    expect(failures(f)).toEqual([]);
+    payload.questions[0].selectionMode = "multi";
+    first.payload = payload;
+    f.checkpoints[0].runs[0].resultJson.semanticToolReceipts[first.idempotencyKey].result.interaction.payload = payload;
+    expect(clarificationQuestionFailure(f.checkpoints[0], first, true)).toBe("clarification_choice_form_invalid");
+  });
   it("distinguishes an invalid form from a correctly bound semantic question", () => {
     const point = recording(["semantic", "semantic"]).checkpoints[0], question = point.interactions[0];
     expect(clarificationQuestionFailure(point, question, true)).toBeUndefined();

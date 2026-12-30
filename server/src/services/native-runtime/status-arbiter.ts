@@ -748,7 +748,7 @@ export function arbitrateNativeStatus(input: {
     const action = input.assessment.blocker.unblockAction;
     if (input.assessment.blocker.scope === "task_wide") {
       const owner =
-        namedOtherAgent || input.assessment.blocker.boardOwned
+        namedOtherAgent || input.assessment.blocker.boardOwned || input.isConversation
           ? humanBlockerOwner(input.assessment.blocker)
           : { agentId: input.agentId };
       return {
@@ -762,7 +762,7 @@ export function arbitrateNativeStatus(input: {
           { kind: "bind_blocker", owner, action },
           // A named human or other-agent owner means the reporting agent should
           // not be immediately re-woken to repeat the blocked work.
-          ...(input.assessment.blocker.ownerUserId || namedOtherAgent ? [] : [{
+          ...(input.assessment.blocker.ownerUserId || namedOtherAgent || input.isConversation ? [] : [{
             kind: "notify_owner" as const, agentId: input.agentId, reason: "task_wide_blocker_bound",
           }]),
         ],

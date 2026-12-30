@@ -152,11 +152,11 @@ async function waitUntil(check: () => Promise<boolean>, timeoutMs: number) {
     const listener = await otherProcess.$client.listen(DATABASE_WORK_CHANNEL, payload => { payloads.push(payload); });
     enableDatabaseWorkNotifications(db);
     try {
-      await instanceSettingsService(db).updateExperimental({ enableStatusCards: true });
+      await instanceSettingsService(db).updateExperimental({ enableMcpTasks: true });
       await waitUntil(async () => payloads.length > 1, 5_000);
       const topics = payloads.map(payload => (JSON.parse(payload) as { topic: string }).topic);
       expect(topics[0]).toBe(INSTANCE_SETTINGS_CHANGED_TOPIC);
-      expect(topics).toContain("status-card-evaluation");
+      expect(topics).toContain("mcp-tasks");
       payloads.length = 0;
       await instanceSettingsService(db).updateGeneral({ censorUsernameInLogs: true });
       await waitUntil(async () => payloads.length > 0, 5_000);

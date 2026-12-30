@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   boundedOpenCodeTerminalError,
   openCodeProxyAssistantText,
+  openCodeProxyCompactionNotification,
   openCodeProxyDelegationNotification,
   openCodeProxyItemNotification,
   openCodeProxyTerminalNotification,
@@ -10,9 +11,69 @@ import {
   shouldAnnounceOpenCodeProxyTurn,
   shouldForwardOpenCodeProxyItem,
 } from "./opencode-proxy-events.js";
+import { canonicalProviderEventsFromCodex } from "../provider-events.js";
 import { createOpenCodeProxyOutput } from "./opencode-proxy-output.js";
 
 describe("OpenCode runnerd proxy event boundary", () => {
+  it("forwards canonical context.compacted events as thread/compacted notifications with distinct compaction IDs", () => {
+    const first = openCodeProxyCompactionNotification({
+      eventType: "context.compacted",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      payload: {
+        schema: "paperclip.context.compacted.v1",
+        compactionId: "msg-user-compact-1",
+        reason: "provider",
+        preTokens: null,
+        postTokens: null,
+        sameSession: true,
+      },
+    });
+    const second = openCodeProxyCompactionNotification({
+      eventType: "context.compacted",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      payload: {
+        schema: "paperclip.context.compacted.v1",
+        compactionId: "msg-user-compact-2",
+        reason: "provider",
+        preTokens: null,
+        postTokens: null,
+        sameSession: true,
+      },
+    });
+    expect(first).toEqual({
+      method: "thread/compacted",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        itemId: "msg-user-compact-1",
+        compactionId: "msg-user-compact-1",
+      },
+    });
+    expect(canonicalProviderEventsFromCodex(first!.method, first!.params)).toMatchObject([
+      {
+        eventType: "context.compacted",
+        itemId: "msg-user-compact-1",
+        payload: { schema: "paperclip.context.compacted.v1", compactionId: "msg-user-compact-1" },
+      },
+    ]);
+    expect(canonicalProviderEventsFromCodex(second!.method, second!.params)).toMatchObject([
+      {
+        eventType: "context.compacted",
+        itemId: "msg-user-compact-2",
+        payload: { schema: "paperclip.context.compacted.v1", compactionId: "msg-user-compact-2" },
+      },
+    ]);
+    expect(
+      openCodeProxyCompactionNotification({
+        eventType: "context.compacted",
+        threadId: "thread-1",
+        payload: { schema: "paperclip.context.compacted.v1", compactionId: "c-1" },
+      }),
+    ).toBeNull();
+  });
+
   it("drops only the duplicate session-scoped model item", () => {
     expect(shouldForwardOpenCodeProxyItem({ payload: { kind: "model" } })).toBe(false);
     expect(

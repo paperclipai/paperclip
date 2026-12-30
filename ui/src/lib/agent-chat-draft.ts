@@ -8,19 +8,21 @@ export function isAgentChatDraftId(id: string | null | undefined): boolean {
 export function agentChatDraft(
   agent: Agent,
   workMode: IssueWorkMode = "standard",
+  projectId: string | null = null,
 ): Issue {
   return {
-    id: `chat:${agent.id}`,
+    id: projectId ? `chat:${projectId}:${agent.id}` : `chat:${agent.id}`,
     companyId: agent.companyId,
     title: `Chat with ${agent.name}`,
     conversationAgentId: agent.id,
     conversationUserId: "draft",
+    conversationProjectId: projectId,
     conversationState: "waiting",
     status: "in_review",
     workMode,
     priority: "medium",
     reviewPolicy: null,
-    projectId: null,
+    projectId,
     projectWorkspaceId: null,
     goalId: null,
     parentId: null,

@@ -57,6 +57,7 @@ import {
 import {
   appendRetainedNativeCleanupEvent,
   createRunnerdBackend,
+  matchesRemoteWarmExecution,
   nativeControllerMigrationDescriptor,
   nativeSessionFailureDisposition,
   nativeSessionFailureSourceCode,
@@ -722,21 +723,23 @@ describe("a source whose provider session ended with a failed terminal", () => {
   // to that owner's state root and fail every later message the same way.
   it("continues the task in a fresh provider session with the same workspace", () => {
     const current = execution(currentRunId);
-    const source = { ...previousRun(), errorCode: "native_provider_terminal_failed" };
-    expect(rebindNativeSessionCheckpoint({ previousRun: source, currentExecution: current })).toBeNull();
-    const buildExecution = vi.fn(({ normalizedSessionId: sessionId, resumedSession }) => {
-      const built = execution(currentRunId);
-      built.session.normalizedSessionId = sessionId;
-      built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
-      return built;
-    });
-    const result = buildNativeExecutionWithCheckpoint({ previousRun: source, normalizedSessionId, buildExecution });
-    expect(result.checkpoint).toBeNull();
-    expect(result.normalizedSessionId).not.toBe(normalizedSessionId);
-    expect(result.execution.session.normalizedSessionId).toBe(result.normalizedSessionId);
-    expect(result.execution.task.prompt).toContain("complete handoff");
-    expect(result.execution.binding.executionWorkspaceId).toBe(current.binding.executionWorkspaceId);
-    expect(result.execution.workspace).toEqual(current.workspace);
+    for (const errorCode of ["native_provider_terminal_failed", "acpx_stalled_tool"]) {
+      const source = { ...previousRun(), errorCode };
+      expect(rebindNativeSessionCheckpoint({ previousRun: source, currentExecution: current }), errorCode).toBeNull();
+      const buildExecution = vi.fn(({ normalizedSessionId: sessionId, resumedSession }) => {
+        const built = execution(currentRunId);
+        built.session.normalizedSessionId = sessionId;
+        built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+        return built;
+      });
+      const result = buildNativeExecutionWithCheckpoint({ previousRun: source, normalizedSessionId, buildExecution });
+      expect(result.checkpoint).toBeNull();
+      expect(result.normalizedSessionId).not.toBe(normalizedSessionId);
+      expect(result.execution.session.normalizedSessionId).toBe(result.normalizedSessionId);
+      expect(result.execution.task.prompt).toContain("complete handoff");
+      expect(result.execution.binding.executionWorkspaceId).toBe(current.binding.executionWorkspaceId);
+      expect(result.execution.workspace).toEqual(current.workspace);
+    }
   });
 
   it("still resumes a source whose provider terminal is not a failed session", () => {
@@ -830,7 +833,7 @@ describe("a source that a fresh continuation replaced", () => {
 });
 
 describe("a session saved by the previous Claude or Codex ACPX runtime", () => {
-  // Earlier releases bundled Agent SDK 0.3.286 and Codex 0.160.0 or 0.170.0 behind
+  // Earlier releases bundled Agent SDK 0.3.286 or 0.3.328 and Codex 0.160.0 or 0.170.0 behind
   // the same bridge command digests. The saved provider records that runtime, so the
   // next run after the upgrade starts a fresh provider session in the same
   // workspace instead of resuming a conversation the new runtime cannot restore.
@@ -857,6 +860,7 @@ describe("a session saved by the previous Claude or Codex ACPX runtime", () => {
 
   it.each([
     ["claude", "claude-opus-5-5", "0.3.286"],
+    ["claude", "claude-opus-5-6", "0.3.328"],
     ["codex", "gpt-6.1-sol", "0.160.0"],
     ["codex", "gpt-6.3-astra", "0.170.0"],
   ] as const)("starts a fresh %s provider session in the same workspace", (acpxAgent, model, priorRuntime) => {
@@ -3927,5 +3931,72 @@ describe("buildNativeExecutionInput wake projection", () => {
       "Paperclip task context:\n- Issue: DOT-146",
     );
     expect(input.task.prompt).not.toContain("Use the child result.");
+  });
+
+  it.each([
+    ["a Codex chat message", {}, true],
+    ["a Claude chat message", { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" }, true],
+    ["a task comment", { conversationMode: false }, false],
+    ["another chat wake", { wakePayload: { reason: "issue_children_completed" } }, false],
+    ["a chat plan turn", { issue: { id: issueId, identifier: "DOT-146", title: "Chat", description: null, workMode: "planning" }, planningContext: { documentId: null, baseRevisionId: null, baseRevisionNumber: 0, markdown: "", sha256: `sha256:${"b".repeat(64)}`, reviewContext: {} } }, false],
+    ["an OpenCode chat message", { provider: "opencode", model: "openrouter/z-ai/glm-5.2" }, true],
+    ["a Grok chat message", { provider: "acpx", acpxAgent: "grok", model: "grok-4.7" }, true],
+    ["an Antigravity chat message", { provider: "acpx", acpxAgent: "antigravity", model: "gemini-3.1-pro-low" }, true],
+    ["another provider", { provider: "acpx", acpxAgent: "pi", model: "openrouter/z-ai/glm-5.2" }, false],
+  ] as const)("allows a direct reply without a report for %s only when it is safe", (_name, overrides, expected) => {
+    const input = buildNativeExecutionInput({
+      companyId,
+      runId: currentRunId,
+      issue: { id: issueId, identifier: "DOT-146", title: "Chat", description: null, workMode: "standard" },
+      taskPrompt: "Paperclip task context:\n- Issue: DOT-146",
+      wakePayload: { reason: "issue_commented" },
+      resumedSession: true,
+      conversationMode: true,
+      agentId,
+      workspace: { id: currentRunId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId,
+      provider: "codex",
+      model: "gpt-5.4",
+      completionContract: {
+        id: "70000000-0000-4000-8000-000000000007",
+        sha256: `sha256:${"a".repeat(64)}`,
+        schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Reply", criteria: [{ id: "objective", requirement: "Reply" }] },
+      },
+      runtimeContext: nativeRuntimeContextFixture(),
+      ...overrides,
+    });
+    expect("directReply" in input).toBe(expected);
+    const persisted = JSON.parse(JSON.stringify(input));
+    expect("directReply" in parseNativeExecutionInput(persisted)).toBe(expected);
+    expect(() => parseNativeExecutionInput({ ...persisted, directReply: "yes" })).toThrow("input.directReply must be true");
+  });
+
+  it("resumes a session saved without the direct reply permission and keeps an in-flight run on its saved input", () => {
+    const saved = execution(previousRunId);
+    expect("directReply" in saved).toBe(false);
+    const recordedFingerprint = previousRun().runnerProfileJson.nativeToolContractFingerprint;
+    const restarted = parseNativeExecutionInput(JSON.parse(JSON.stringify(saved)));
+    expect(restarted).toEqual(saved);
+    expect(nativeControllerMigrationDescriptor(restarted, recordedFingerprint))
+      .toEqual(nativeControllerMigrationDescriptor(saved, recordedFingerprint));
+
+    const resume = (previous: typeof saved, currentHasPermission: boolean) => buildNativeExecutionWithCheckpoint({
+      previousRun: previousRun({ nativeExecutionInput: JSON.parse(JSON.stringify(previous)) }),
+      normalizedSessionId,
+      buildExecution: () => ({
+        ...execution(currentRunId), ...(currentHasPermission ? { directReply: true as const } : {}),
+      }) as typeof saved,
+    });
+    const withPermission = { ...saved, directReply: true as const } as typeof saved;
+    for (const [previous, currentHasPermission] of [[saved, true], [withPermission, false], [withPermission, true]] as const) {
+      const resumed = resume(previous, currentHasPermission);
+      expect(resumed.normalizedSessionId).toBe(normalizedSessionId);
+      expect(resumed.checkpoint).toMatchObject({
+        sessionId: "provider-thread-123", identity: { runId: currentRunId },
+      });
+      expect("directReply" in resumed.execution).toBe(currentHasPermission);
+      expect(matchesRemoteWarmExecution(previous, resumed.execution, { codeModeEnabled: false })).toBe(true);
+    }
   });
 });

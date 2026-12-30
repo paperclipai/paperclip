@@ -30,18 +30,18 @@ it("funds both real history-turn scopes before the genuine setup message, withou
   expect(calls.events).toEqual(["fund-company", "fund-lead", "human-send"]);
 });
 
-it("waits for actual source verification while preserving the protected summarizer's paused identity", async () => {
+it("waits for actual source verification while preserving the protected built-in's paused identity", async () => {
   vi.useFakeTimers(); let leadReads = 0;
   const get = vi.fn(async (url: string) => {
     if (url === "/api/agents/lead") return ++leadReads === 1 ? { lifecycleState: "verifying", status: "paused" } : { lifecycleState: "ready", status: "idle" };
-    if (url.endsWith("summarizer/status")) return { definition: { key: "summarizer" }, agentId: "summarizer", agent: { status: "paused" } };
+    if (url.endsWith("reflection-coach/status")) return { definition: { key: "reflection-coach" }, agentId: "reflection-coach", agent: { status: "paused" } };
     return { status: "backlog" };
   });
   const ctx = { input: { fixtures: { company: { id: "company" }, agent: { id: "lead" } }, api: { get } }, allRuns: async () => [] } as unknown as ChatCatalogContext;
-  const pending = runtimeBuiltInCases[0]!.verifySetup!(ctx, { worker: { id: "summarizer" }, historicalTask: { id: "history" } });
+  const pending = runtimeBuiltInCases[0]!.verifySetup!(ctx, { worker: { id: "reflection-coach" }, historicalTask: { id: "history" } });
   await vi.advanceTimersByTimeAsync(2000);
   expect((await pending).passed).toBe(true); expect(leadReads).toBe(2);
-  expect(get.mock.calls.some(([url]) => url === "/api/agents/summarizer")).toBe(false);
+  expect(get.mock.calls.some(([url]) => url === "/api/agents/reflection-coach")).toBe(false);
 });
 
 it("rejects a real source verification error instead of forcing ready state", async () => {

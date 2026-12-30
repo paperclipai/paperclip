@@ -12,6 +12,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { CHAT_CONTROL_RECOVERY_ADMISSION_KEY } from "../chat-control-recovery-stop.js";
 import { buildNativeRuntimeContext, materializeSelectedSkills, rehydratePinnedSkillAssets } from "../native-runtime/runtime-context.js";
+import { subscribeCompanyLiveEvents } from "../live-events.js";
 import { applyConnectorSkills } from "../connector-runtime.js";
 import * as storageModule from "../../storage/index.js";
 import { createStorageService } from "../../storage/service.js";
@@ -38,6 +39,9 @@ import { legacyControllerClaim } from "../legacy-controller-lease.js";
 import { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { createHeartbeatInstructionWorkingCopy } from "./instruction-working-copy.js";
 import { environmentService } from "../environments.js";
+import * as dotRunnerBrokerModule from "../dot-runner-broker.js";
+import * as museRunnerBrokerModule from "../muse-runner-broker.js";
+import { resetTables } from "../../__tests__/helpers/reset-tables.js";
 
 // Keep the real contract, session, and runtime-selection transactions. Replace only
 // filesystem materialization and sandbox synchronization at their external boundaries.
@@ -65,10 +69,14 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     db = createDb(database.connectionString);
     await db.execute(sql`set client_min_messages = warning`);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); if (instructionRoot) await rm(instructionRoot, { recursive: true, force: true }); });
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
+    await database?.cleanup();
+    if (instructionRoot) await rm(instructionRoot, { recursive: true, force: true });
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterEach(() => vi.unstubAllEnvs());
   beforeEach(async () => {
-    await db.execute(sql`truncate table companies restart identity cascade`);
+    await resetTables(db, "companies");
     vi.clearAllMocks();
     vi.mocked(prepareNativeWorkspaceSync).mockResolvedValue(null);
     vi.mocked(buildNativeRuntimeContext).mockImplementation(async () => {
@@ -102,6 +110,55 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
   const read = (id: string) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)).then(rows => rows[0]!);
   const coordinators = (id: string) => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, id));
   const sandbox = { kind: "remote" as const, transport: "sandbox" as const, remoteCwd: "/workspace", reusableLeaseConfigured: false };
+
+  it.each(["grok_bot", "claude_duet", "muse"] as const)("keeps a managed %s task bound to its controller sandbox without workspace transfer", async (provider) => {
+    const { input, issue, run, agent } = await fixture();
+    const externalBindingId = randomUUID();
+    agent.adapterConfig = provider === "muse"
+      ? { provider: "muse", museBindingId: externalBindingId, allowUnmeteredProvider: true }
+      : { provider, externalBindingId, allowUnmeteredProvider: true };
+    await db.update(agents).set({ adapterConfig: agent.adapterConfig }).where(eq(agents.id, agent.id));
+    const lease = input.workspace.activeEnvironmentLease!.lease;
+    lease.providerLeaseId = `${provider}-managed-sandbox`;
+    const execute = vi.fn();
+    input.workspace.isDotRun = true;
+    input.workspace.executionTarget = { ...sandbox, leaseId: lease.id, runner: { execute } } as typeof input.workspace.executionTarget;
+    input.nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
+      persisted: run, enabled: true, grokEnabled: true, duetEnabled: true, museEnabled: true, runtimeConfig: {}, adapterConfig: agent.adapterConfig,
+      agent, issue, target: input.workspace.executionTarget, workspaceId: null,
+    });
+    const snapshot = vi.fn(async () => ({
+      bindingId: externalBindingId, bindingGeneration: 1, companyId: agent.companyId, agentId: agent.id,
+      acceptByUnixMs: Date.now() + 60_000, expiresAtUnixMs: Date.now() + 120_000,
+    }));
+    const originalMuseRunnerBroker = museRunnerBrokerModule.museRunnerBroker;
+    const originalDotRunnerBroker = dotRunnerBrokerModule.dotRunnerBroker;
+    const broker = provider === "muse"
+      ? vi.spyOn(museRunnerBrokerModule, "museRunnerBroker").mockImplementation((db) => ({ ...originalMuseRunnerBroker(db), snapshot }))
+      : vi.spyOn(dotRunnerBrokerModule, "dotRunnerBroker").mockImplementation((db) => ({ ...originalDotRunnerBroker(db), snapshot }));
+    const tempHome = await mkdtemp(join(tmpdir(), `paperclip-selection-${provider}-`));
+    vi.stubEnv("PAPERCLIP_HOME", tempHome);
+    const realWorkspaceSync = await vi.importActual<typeof import("../native-runtime/native-workspace-sync.js")>(
+      "../native-runtime/native-workspace-sync.js",
+    );
+    vi.mocked(prepareNativeWorkspaceSync).mockImplementationOnce(realWorkspaceSync.prepareNativeWorkspaceSync);
+    try {
+      expect(await selectHeartbeatRuntime(db, input)).toMatchObject({
+        selected: true, nativeWorkspaceSync: null, nativeExecution: {
+          provider: { kind: provider }, workspace: { access: "none", cwd: null },
+        },
+      });
+      expect(snapshot).toHaveBeenCalledWith(agent.companyId, agent.id, externalBindingId, ...(provider === "muse" ? [] : [provider]));
+      expect((await read(run.id)).runnerProfileJson?.nativeWorkspaceSync).toMatchObject({
+        controllerOnly: true, workspaceId: run.id, leaseId: lease.id,
+        providerLeaseId: lease.providerLeaseId, remoteCwd: sandbox.remoteCwd,
+      });
+      expect(execute).not.toHaveBeenCalled();
+    } finally {
+      broker.mockRestore();
+      await rm(tempHome, { recursive: true, force: true });
+    }
+  });
 
   it.each(["uninspected", "confirmed", "replaced"])("selects an independent native session after %s disk-only recovery", async placement => {
     const { input, run, issue } = await fixture();
@@ -371,12 +428,17 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
   it("keeps volume-backed local connector admission independent of object storage", async () => {
     const { input, run, storage, cleanup } = await connectorFixture(false);
     const put = vi.spyOn(storage, "putFile").mockRejectedValue(new Error("Local mode must not upload"));
+    const statuses: Array<Record<string, unknown>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(run.companyId, event => {
+      if (event.type === "heartbeat.run.status") statuses.push(event.payload);
+    });
     try {
       expect((await selectHeartbeatRuntime(db, input)).selected).toBe(true);
+      expect(statuses).toEqual([expect.objectContaining({ runId: run.id, status: "running", runtimeMode: "native" })]);
       expect((await read(run.id)).runnerProfileJson).not.toHaveProperty("nativeRuntimeSkillPreservation");
       expect(put).not.toHaveBeenCalled();
       expect(await hasLocalRuntimeSkillObligations(db)).toBe(true);
-    } finally { put.mockRestore(); await cleanup(); }
+    } finally { unsubscribe(); put.mockRestore(); await cleanup(); }
   });
 
   it("preserves preparation failure and skips runtime selection", async () => {
@@ -503,7 +565,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     const priorProfile = (await read(run.id)).runnerProfileJson;
     const processStartedAt = new Date(Date.now() - 60_000);
     await db.update(heartbeatRuns).set({ status: "succeeded", nativeSessionId: sessionId,
-      ...(priorIdentity ? { processPid: 11_356, processGroupId: 11_356, processStartedAt } : {}),
+      ...(priorIdentity ? { processPid: 11_356, processGroupId: 11_356, processStartedAt, processHostHash: "prior-process-space" } : {}),
       runnerProfileJson: { ...priorProfile, nativeExecutionInput: priorInput, sessionCheckpoint: {
         backendKind: "runner", driverKind: "codex_app_server", sessionId: "retained-provider-thread",
         providerSessionId: "retained-provider-thread", identity: { ...priorInput.binding, sessionId },
@@ -518,7 +580,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     if (!selected.selected) throw new Error("Expected follow-up native selection");
     const saved = await read(nextRun!.id);
     if (priorIdentity) {
-      expect(saved).toMatchObject({ processPid: 11_356, processGroupId: 11_356 });
+      expect(saved).toMatchObject({ processPid: 11_356, processGroupId: 11_356, processStartedAt, processHostHash: "prior-process-space" });
       expect(saved.runnerProfileJson?.inheritedProcessIdentityRunId).toBe(run.id);
       // Settled-process cleanup clears the predecessor before the follow-up's
       // accounting runs; the follow-up was refused before it launched.
@@ -537,6 +599,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
       expect(await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, nextRun!.id))).toEqual([]);
     } else {
       expect(saved.processPid).toBeNull();
+      expect(saved.processHostHash).toBeNull();
       expect(saved.runnerProfileJson?.inheritedProcessIdentityRunId).toBeUndefined();
     }
   });
@@ -1562,7 +1625,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     try {
       const selected = await selectHeartbeatRuntime(db, f.input);
       expect(selected.selected).toBe(true);
-      expect(selectionTxCalls).toBe(3);
+      expect(selectionTxCalls).toBe(2);
       expect(f.input.stopControllerLease).toHaveBeenCalledOnce();
       expect(await read(f.run.id)).toMatchObject({
         runtimeMode: "native",

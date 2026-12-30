@@ -187,9 +187,6 @@ export const OwnerAddsProjectMember: Story = {
   play: async ({ canvasElement, step }) => {
     const page = within(canvasElement.ownerDocument.body);
     await step("Choose a company member", async () => {
-      await userEvent.click(
-        await page.findByRole("button", { name: "Manage access" }),
-      );
       await openProjectMemberPicker(canvasElement);
       await userEvent.click(
         await page.findByRole("option", { name: /Sam Rivera/ }),

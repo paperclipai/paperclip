@@ -37,6 +37,7 @@ export type {
   LinuxProcessStartOptions,
   NativeAcpxAgent,
   NativeAcpxPermissionMode,
+  NativeAzureFoundryTurnInput,
   NativeCodexApprovalPolicy,
   NativeExecutionInput,
   NativeExecutionInputV4,
@@ -58,6 +59,8 @@ export type {
   NativeRunEvent,
   NativeRunResult,
   NativeRuntimeAssetReference,
+  RuntimeSkillDelivery,
+  RuntimeSkillPackage,
   NativeRunnerCheckpointErrorCode,
   NativeRuntimeContextSnapshot,
   NativeSession,
@@ -111,6 +114,7 @@ export const inspectDurablePrpCheckpointRunner = runner.inspectDurablePrpCheckpo
 export const revertUnattachedRelaunchRotation = runner.revertUnattachedRelaunchRotation;
 export const inspectUnclaimedBootstrapCheckpoint = runner.inspectUnclaimedBootstrapCheckpoint;
 export const inspectUnauthenticatedBootstrapCheckpoint = runner.inspectUnauthenticatedBootstrapCheckpoint;
+export const inspectUnauthenticatedContinuationCheckpoint = runner.inspectUnauthenticatedContinuationCheckpoint;
 export const inspectUnclaimedBootstrapState = runner.inspectUnclaimedBootstrapState;
 export const RUNNER_PRP_PROTOCOL_MIN = runner.RUNNER_PRP_PROTOCOL_MIN;
 export const RUNNER_PRP_PROTOCOL_MAX = runner.RUNNER_PRP_PROTOCOL_MAX;
@@ -126,6 +130,7 @@ export const admitToolInputSchema = runner.admitToolInputSchema;
 export const TOOL_INPUT_SCHEMA_MAX_BYTES = runner.TOOL_INPUT_SCHEMA_MAX_BYTES;
 export const canonicalToolInputSchema = runner.canonicalToolInputSchema;
 export const runnerLaunchPreparationDigest = runner.runnerLaunchPreparationDigest;
+export const validatePreparedRunnerLaunch = runner.validatePreparedRunnerLaunch;
 export const runnerLaunchRunDigest = runner.runnerLaunchRunDigest;
 export const inspectWarmRunTransition = runner.inspectWarmRunTransition;
 export const inspectStagedRunAttachment = runner.inspectStagedRunAttachment;
@@ -174,6 +179,7 @@ export const canonicalNativeRuntimeContextDigest =
   runner.canonicalNativeRuntimeContextDigest;
 export const createNativeSessionBackend = runner.createNativeSessionBackend;
 export const describeRunnerdNativeSessionBackend = runner.describeRunnerdNativeSessionBackend;
+export const nativePreparedTaskConstraints = runner.nativePreparedTaskConstraints;
 export const createPaperclipRunnerAuthorizedToolSet =
   runner.createPaperclipRunnerAuthorizedToolSet;
 export const createRunnerdCodexTransport: (
@@ -186,6 +192,7 @@ export const defaultCapabilityRunnerdBinaryAsync =
   runner.defaultCapabilityRunnerdBinaryAsync;
 export const runnerBinaryTarget = runner.runnerBinaryTarget;
 export const coldAdmissionTimeoutMs = runner.coldAdmissionTimeoutMs;
+export const releasedResumeAdmissionTimeoutMs = runner.releasedResumeAdmissionTimeoutMs;
 export const unreadSteeredMessageIds = runner.unreadSteeredMessageIds;
 export const executeNativeSession = runner.executeNativeSession;
 export const applyNativeSessionGoalControl =
@@ -203,6 +210,8 @@ export const parseHarnessRuntimeRequestResolution =
   runner.parseHarnessRuntimeRequestResolution;
 export const parseNativeExecutionInput = runner.parseNativeExecutionInput;
 export const buildNativeModelEnvelope = runner.buildNativeModelEnvelope;
+export const NATIVE_EXECUTION_INPUT_SCHEMA_V6 = runner.NATIVE_EXECUTION_INPUT_SCHEMA_V6;
+export const NATIVE_MODEL_ENVELOPE_SCHEMA = runner.NATIVE_MODEL_ENVELOPE_SCHEMA;
 export const isProviderMode = runner.isProviderMode;
 export const codexUsageBaselineForNextRun = runner.codexUsageBaselineForNextRun;
 export const parseNativeRuntimeContext = runner.parseNativeRuntimeContext;
@@ -250,6 +259,7 @@ export const nativeSessionCleanupBlock = runner.nativeSessionCleanupBlock;
 export const onNativeSessionCleanupSettled = runner.onNativeSessionCleanupSettled;
 export const onNativeSessionCleanupQuarantined = runner.onNativeSessionCleanupQuarantined;
 
+export const exitedRunnerLineageStopped = runner.exitedRunnerLineageStopped;
 export const probeAcpxClaudeInstallation = runner.probeAcpxClaudeInstallation;
 export const probeAcpxGrokInstallation = runner.probeAcpxGrokInstallation;
 export const probeAcpxPiInstallation = runner.probeAcpxPiInstallation;
@@ -271,6 +281,7 @@ export const BUNDLED_REMOTE_RUNNER_IDENTITY_MISMATCH = runner.BUNDLED_REMOTE_RUN
 
 export const externalOperationDigest = runner.externalOperationDigest;
 export const digestPaperclipSemanticContent = runner.digestPaperclipSemanticContent;
+export const redactPaperclipSemanticValue = runner.redactPaperclipSemanticValue;
 export const CONFIGURED_ENVIRONMENT_KEYS = runner.CONFIGURED_ENVIRONMENT_KEYS;
 export const GENERATED_RUNTIME_ENVIRONMENT_KEYS = runner.GENERATED_RUNTIME_ENVIRONMENT_KEYS;
 export const configuredEnvironmentProjection = runner.configuredEnvironmentProjection;
@@ -287,3 +298,5 @@ export const parseNativeCursorCloudConfig = runner.parseNativeCursorCloudConfig;
 
 export const archiveCursorCloudSessionCheckpoint = runner.archiveCursorCloudSessionCheckpoint;
 export const materializeNativeRuntimeSkills = runner.materializeNativeRuntimeSkills;
+export const remoteSkillNameFormatter = runner.remoteSkillNameFormatter;
+export const withInteractiveDecisionViewRequestHumanInput = runner.withInteractiveDecisionViewRequestHumanInput;

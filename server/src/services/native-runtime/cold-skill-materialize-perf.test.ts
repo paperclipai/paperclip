@@ -11,12 +11,10 @@ import {
   recordFileManifestVerification,
   relocateFileManifestVerification,
 } from "../file-manifest-cache.js";
-import { skillPackageManifest, skillPackageManifestBytes } from "../skill-package-files.js";
+import { MAX_SKILL_MANIFEST_BYTES, MAX_SKILL_PACKAGE_BYTES, skillPackageManifest, skillPackageManifestBytes, validateSkillPackageManifest } from "../skill-package-files.js";
 import {
   skillPackageStore,
-  SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_ARCHIVE_BYTES,
-  SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_MANIFEST_BYTES,
-  SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_TOTAL_BYTES,
+  withSkillPackageReadScope,
   SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES,
   type StoredSkillVersion,
 } from "../skill-package-store.js";
@@ -113,7 +111,7 @@ describe("cold-pod skill materialization & asset verification optimizations", ()
     expect(bundlePathOpens).toHaveLength(0);
   });
 
-  it("skillPackageStore.publication admits packages above 256 KiB up to the new limits and falls back above each upper bound", async () => {
+  it("buffers small archives, streams larger packages once and enforces the package bounds", async () => {
     const home = await fs.mkdtemp(path.join(tmpdir(), "paperclip-pub-limits-"));
     tempDirs.push(home);
     vi.stubEnv("PAPERCLIP_HOME", home);
@@ -143,7 +141,8 @@ describe("cold-pod skill materialization & asset verification optimizations", ()
       provider: "s3",
       getObject,
     } as unknown as StorageService;
-    const store = skillPackageStore({} as Db, storage);
+    const db = {} as Db;
+    const store = skillPackageStore(db, storage);
 
     const makeVersion = (snapshotId: string): StoredSkillVersion => ({
       id: versionId,
@@ -185,74 +184,37 @@ describe("cold-pod skill materialization & asset verification optimizations", ()
       },
     });
 
-    // 1. Package > 256 KiB (both totalBytes and archiveBytes exceed old cap): directly published
-    const mediumId = randomUUID();
-    const published = await store.publication(makeVersion(mediumId), makeRow(mediumId));
-    expect(published).not.toBeNull();
-    expect(published!.manifest.contentHash).toBe(manifest.contentHash);
-    expect(published!.archive.equals(archiveBytes)).toBe(true);
-    expect(getObject).toHaveBeenCalledTimes(2);
+    await withSkillPackageReadScope(db, async () => {
+      // Crossing the memory limit changes how the same verified archive is
+      // delivered. Both paths share a single fetch across staggered readers.
+      for (const size of [SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES, archiveBytes.length, 4 * 1024 * 1024]) {
+        const id = randomUUID();
+        const bytes = Buffer.alloc(size, 0x42);
+        objects.set("archive.tar.gz", bytes);
+        const row = makeRow(id, { archiveBytes: size });
+        row.storage.archiveSha256 = sha256(bytes);
+        store.remember(makeVersion(id), row);
+        getObject.mockClear();
+        expect((await store.manifest(companyId, id)).contentHash).toBe(manifest.contentHash);
+        for (let read = 0; read < 2; read++) {
+          await store.withArchive(companyId, id, async archive => {
+            expect(Buffer.isBuffer(archive)).toBe(size <= SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES);
+            const content = typeof archive === "string" ? await fs.readFile(archive) : archive;
+            expect(content.equals(bytes)).toBe(true);
+          }, true);
+        }
+        expect(getObject).toHaveBeenCalledTimes(2);
+      }
 
-    // 2. Package at exact new totalBytes and archiveBytes upper bounds: admitted and published
-    getObject.mockClear();
-    const atLimitManifest = {
-      format: "paperclip-skill-package/v1" as const,
-      contentHash: "a".repeat(64),
-      totalBytes: SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_TOTAL_BYTES,
-      files: [{
-        path: "SKILL.md",
-        kind: "skill" as const,
-        encoding: "utf8" as const,
-        executable: false,
-        size: SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_TOTAL_BYTES,
-        sha256: "b".repeat(64),
-      }],
-    };
-    const atLimitManifestBytes = skillPackageManifestBytes(atLimitManifest);
-    const atLimitArchiveBytes = Buffer.alloc(SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_ARCHIVE_BYTES, 0x43);
-    objects.set("limit-manifest.json", atLimitManifestBytes);
-    objects.set("limit-archive.tar.gz", atLimitArchiveBytes);
-    const atLimitId = randomUUID();
-    const atLimit = await store.publication(makeVersion(atLimitId), {
-      ...makeRow(atLimitId),
-      contentHash: atLimitManifest.contentHash,
-      storage: {
-        format: "tar-gzip-v1" as const,
-        provider: "s3",
-        manifestKey: "limit-manifest.json",
-        manifestBytes: atLimitManifestBytes.byteLength,
-        manifestSha256: sha256(atLimitManifestBytes),
-        archiveKey: "limit-archive.tar.gz",
-        archiveBytes: atLimitArchiveBytes.byteLength,
-        archiveSha256: sha256(atLimitArchiveBytes),
-        fileCount: 1,
-        totalBytes: SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_TOTAL_BYTES,
-      },
+      getObject.mockClear();
+      const id = randomUUID();
+      store.remember(makeVersion(id), makeRow(id, { archiveBytes: MAX_SKILL_PACKAGE_BYTES + MAX_SKILL_MANIFEST_BYTES + 1 }));
+      await expect(store.withArchive(companyId, id, async () => {}, true)).rejects.toThrow("Invalid skill package archive size");
+      expect(getObject).not.toHaveBeenCalled();
     });
-    expect(atLimit).not.toBeNull();
-    expect(atLimit!.manifest.totalBytes).toBe(SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_TOTAL_BYTES);
-    expect(atLimit!.archive.byteLength).toBe(SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_ARCHIVE_BYTES);
-    expect(getObject).toHaveBeenCalledTimes(2);
 
-    // 3. Receipts 1 byte above each new limit: rejected fail-closed (returns null without hitting storage)
-    getObject.mockClear();
-    const overTotalId = randomUUID();
-    expect(await store.publication(
-      makeVersion(overTotalId),
-      makeRow(overTotalId, { totalBytes: SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_TOTAL_BYTES + 1 }),
-    )).toBeNull();
-
-    const overArchiveId = randomUUID();
-    expect(await store.publication(
-      makeVersion(overArchiveId),
-      makeRow(overArchiveId, { archiveBytes: SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_ARCHIVE_BYTES + 1 }),
-    )).toBeNull();
-
-    const overManifestId = randomUUID();
-    expect(await store.publication(
-      makeVersion(overManifestId),
-      makeRow(overManifestId, { manifestBytes: SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_MANIFEST_BYTES + 1 }),
-    )).toBeNull();
-    expect(getObject).not.toHaveBeenCalled();
+    const atSize = (size: number) => ({ ...manifest, totalBytes: size, files: [{ ...manifest.files[0]!, size }] });
+    expect(validateSkillPackageManifest(atSize(MAX_SKILL_PACKAGE_BYTES)).totalBytes).toBe(MAX_SKILL_PACKAGE_BYTES);
+    expect(() => validateSkillPackageManifest(atSize(MAX_SKILL_PACKAGE_BYTES + 1))).toThrow("byte bound");
   });
 });

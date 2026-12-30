@@ -5,7 +5,7 @@ import { createIssueDetailPath } from "@/lib/issueDetailBreadcrumb";
 import { timeAgo } from "@/lib/timeAgo";
 import { cn } from "@/lib/utils";
 import { ArtifactRow } from "./ArtifactRow";
-import type { ArtifactSubject } from "./kinds";
+import { sourceLabel, type ArtifactSubject } from "./kinds";
 import { countLabel } from "./when";
 
 const ROW_RULE = "border-b border-(--task-row-rule-color)";
@@ -30,7 +30,7 @@ function TaskIdCell({ identifier }: { identifier?: string | null }) {
           data-testid="artifact-v1-list-task-id"
           className="relative z-10 rounded-sm font-(family-name:--task-row-font-mono) text-xs text-muted-foreground outline-none hover:text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring"
         >
-          {identifier}
+          {sourceLabel(identifier)}
         </Link>
       ) : null}
     </span>
@@ -102,7 +102,7 @@ export function ArtifactTaskListRow({
         <button
           type="button"
           aria-expanded={expanded}
-          aria-label={`${expanded ? "Collapse" : "Expand"} ${identifier} ${title}, ${countLabel(count)}`}
+          aria-label={`${expanded ? "Collapse" : "Expand"} ${sourceLabel(identifier)} ${title}, ${countLabel(count)}`}
           onClick={onToggle}
           data-testid="artifact-v1-list-task-toggle"
           className="absolute inset-0 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"

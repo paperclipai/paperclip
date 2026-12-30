@@ -13,9 +13,26 @@ describe("native runner lifecycle default on configuration writes", () => {
   });
 
   it("keeps an explicit per_turn for other native providers", () => {
-    for (const config of [{ provider: "acpx", acpxAgent: "grok" }, { provider: "acpx", acpxAgent: "pi" }, { provider: "cursor_cloud" }]) {
+    for (const config of [{ provider: "acpx", acpxAgent: "grok" }, { provider: "acpx", acpxAgent: "pi" }, { provider: "cursor_cloud" }, { provider: "azure_foundry" }]) {
       expect(normalize(config)).toMatchObject({ lifecycleMode: "per_turn" });
     }
+    const upgradedFoundry = normalize({ provider: "azure_foundry", codexPermissionMode: "never", foundryAgentName: "pc-langgraph-architect" });
+    expect(upgradedFoundry).toMatchObject({ provider: "azure_foundry", lifecycleMode: "per_turn", foundryAgentName: "pc-langgraph-architect" });
+    expect(upgradedFoundry).not.toHaveProperty("codexPermissionMode");
+
+    const upgradedAgentCore = normalize({
+      provider: "aws_agentcore",
+      agentCoreMode: "runtime",
+      codexPermissionMode: "never",
+      runtimeArn: "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/pc-strands-1",
+    });
+    expect(upgradedAgentCore).toMatchObject({
+      provider: "aws_agentcore",
+      agentCoreMode: "runtime",
+      lifecycleMode: "per_turn",
+      enablePaperclipMcp: true,
+    });
+    expect(upgradedAgentCore).not.toHaveProperty("codexPermissionMode");
   });
 
   it("preserves an explicit choice", () => {

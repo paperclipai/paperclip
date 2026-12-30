@@ -42,6 +42,23 @@ function makeAction(index: number, connectionId: string, catalogEntryId: string)
 }
 
 describe("warm_app_catalog single-run reuse and tool_authority overlap", () => {
+  it("skips discovery for deferred harnesses and runs that already fell back to search", async () => {
+    const read = vi.spyOn(directCandidates, "readDirectToolCandidates").mockResolvedValue([]);
+    for (const onDemand of [true, false]) {
+      const tools = createLiveAssignedMcpTools({
+        db: {} as Db,
+        binding: { companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID(), runId: randomUUID() },
+        gateway: {} as ToolGatewayService,
+        budget: { toolCatalog: onDemand ? { appToolDelivery: "deferred" } : undefined },
+      });
+      if (!onDemand) tools.deferDirectTools!();
+      await tools.discoverDirectTools!();
+      await tools.prepareDirectTools!(tools.definitions());
+      expect(read).not.toHaveBeenCalled();
+      tools.close?.();
+    }
+  });
+
   it("reuses per-run candidates and gateway resolutions across repeated prepareDirectTools calls with identical or changed reserved definitions", async () => {
     const connectionId = randomUUID();
     const entry1 = randomUUID();
@@ -187,12 +204,12 @@ describe("warm_app_catalog single-run reuse and tool_authority overlap", () => {
       }),
     } as unknown as ToolGatewayService;
 
-    const makeTools = (runId: string) => createLiveAssignedMcpTools({
+    const makeTools = (runId: string, maxBytes?: number) => createLiveAssignedMcpTools({
       db: {} as Db,
       binding: { companyId, agentId, issueId, runId },
       gateway,
       budget: {
-        toolCatalog: { maxOperations: 200 },
+        toolCatalog: { maxOperations: 200, maxBytes },
         reservedRunAttachBytes: 0,
       },
     });
@@ -206,6 +223,7 @@ describe("warm_app_catalog single-run reuse and tool_authority overlap", () => {
         normalizedSessionId: "sess-norm-1",
         assignedMcpTools,
         responsibilitiesEnabled,
+        codeModeEnabled: true,
       });
 
     // Turn 1: cold preparation selects both direct app tools
@@ -214,6 +232,11 @@ describe("warm_app_catalog single-run reuse and tool_authority overlap", () => {
     await turn1Authority.prepareDirectTools();
     const turn1DirectNames = [...turn1Tools.directToolNames!];
     expect(turn1DirectNames).toHaveLength(2);
+    const reservedScript = turn1Tools.reservedDefinitions?.find(tool => tool.name === "run_paperclip_script");
+    expect(reservedScript).toBeDefined();
+    expect(reservedScript?.description).not.toContain("get_identity");
+    const advertisedScript = turn1Authority.definitions().find(tool => tool.name === "run_paperclip_script");
+    for (const name of turn1DirectNames) expect(advertisedScript?.description).toContain(name);
     expect(turn1Authority.definitions().map(d => d.name)).toEqual(expect.arrayContaining(turn1DirectNames));
 
     // Turn 2: warm_app_catalog prepares turn2Tools, then hands off to Turn 2 PaperclipRunnerToolAuthority
@@ -242,8 +265,78 @@ describe("warm_app_catalog single-run reuse and tool_authority overlap", () => {
     expect(taken.directToolNames).toEqual(turn1DirectNames);
     expect(turn2WakeAuthority.definitions().map(d => d.name)).toEqual(expect.arrayContaining(turn1DirectNames));
 
+    // Find the smallest byte budget that fits both tools without preview text.
+    // Derive it from the current catalog so unrelated schema edits do not break the test.
+    const reserved = turn1Tools.reservedDefinitions!;
+    const candidates = turn1Tools.definitions().filter(tool => turn1DirectNames.includes(String(tool.name)));
+    let low = 0;
+    let high = 1024 * 1024;
+    while (low < high) {
+      const maxBytes = Math.floor((low + high) / 2);
+      const selected = await runner.selectRunnerDirectTools({
+        toolCatalog: { maxOperations: 200, maxBytes }, reserved, authorizedCandidates: () => candidates,
+      });
+      if (selected.length === turn1DirectNames.length) high = maxBytes;
+      else low = maxBytes + 1;
+    }
+    const tight = makeTools(randomUUID(), high);
+    const tightAuthority = makeAuthority("run-tight", tight);
+    await tightAuthority.prepareDirectTools();
+    expect(tight.directToolNames).toEqual(turn1DirectNames);
+    const script = tightAuthority.definitions().find(tool => tool.name === "run_paperclip_script");
+    expect(script).toEqual(reservedScript);
+    tight.close();
+
     turn1Tools.close?.();
     taken.close?.();
+  });
+
+  it("reuses a warm app catalog when only the reserved attach bytes change, unless fewer tools fit", async () => {
+    const connectionId = randomUUID();
+    const entries = [randomUUID(), randomUUID()];
+    vi.spyOn(directCandidates, "readDirectToolCandidates").mockResolvedValue(
+      entries.map((catalogEntryId, index) => ({ connectionId, catalogEntryId, toolName: `app__action_${index + 1}` })),
+    );
+    const gateway = {
+      createSession: vi.fn(async () => ({ id: "sess", token: "tok", expiresAt: new Date(Date.now() + 60_000) })),
+      revokeSession: vi.fn(async () => undefined),
+      resolveRunTools: vi.fn(async () => entries.map((id, index) => makeAction(index + 1, connectionId, id))),
+    } as unknown as ToolGatewayService;
+    const execution = (criterionId: string) => buildNativeExecutionInput({
+      companyId: "company", agentId: "agent", runId: "run", normalizedSessionId: "session", provider: "codex",
+      issue: { id: "issue", identifier: "ANS-1", title: "Answer", description: null, workMode: "standard" },
+      taskPrompt: "Answer",
+      workspace: { id: "run", cwd: tmpdir(), repoUrl: null, repoRef: null, branchName: null },
+      completionContract: {
+        id: "contract", sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Answer", criteria: [{ id: criterionId, requirement: "Done" }] },
+      },
+      runtimeContext: nativeRuntimeContextFixture(),
+    });
+    const makeTools = (reservedRunAttachBytes: number) => createLiveAssignedMcpTools({
+      db: {} as Db,
+      binding: { companyId: "company", agentId: "agent", issueId: "issue", runId: randomUUID() },
+      gateway,
+      budget: { toolCatalog: { maxOperations: 200 }, reservedRunAttachBytes },
+    });
+    const reserved = [{ name: "paperclip_finish", description: "Finish", inputSchema: { type: "object" } }];
+    const askingBytes = runner.nativeRunAttachReservedBytes(execution("objective"));
+    const answeredBytes = runner.nativeRunAttachReservedBytes(execution("human_response"));
+    expect(answeredBytes).toBeGreaterThan(askingBytes);
+
+    const asking = makeTools(askingBytes);
+    await asking.prepareDirectTools!(reserved);
+    expect(asking.directToolNames).toHaveLength(2);
+
+    using holder = warmAppCatalog();
+    const answered = makeTools(answeredBytes);
+    expect(await holder.matches(asking, answered)).toBe(true);
+    expect(answered.directToolNames).toEqual(asking.directToolNames);
+
+    const crowded = makeTools(Number.MAX_SAFE_INTEGER);
+    expect(await holder.matches(asking, crowded)).toBe(false);
+    expect(crowded.directToolNames).toEqual([]);
+    asking.close?.();
   });
 
   it("overlaps tool_authority prepareDirectTools with prepareRunnerEnvironment (github_access) and cleans up on env failure", async () => {

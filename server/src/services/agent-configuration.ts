@@ -3,12 +3,12 @@ import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js"
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { preserveAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
+import { assertExternalBotConfigurationTransition } from "./external-bot-authority.js";
 import { assertEphemeralAgentInstructions } from "./agent-instructions.js";
 import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyAgentConfigurationDispatch } from "./run-dispatch-notifications.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
-import { notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
 import { and, eq } from "drizzle-orm";
@@ -26,6 +26,10 @@ import { agentCredentialService } from "./agent-credentials.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
 import { budgetServiceInTransaction } from "./budgets.js";
 import { releaseProviderLimitWaits } from "./heartbeat/provider-limit-wait.js";
+import {
+  assertSingleAgentStarterBindingInTransaction,
+  readAgentAiConnectionId,
+} from "./ai-provider-exhaustion-signal.js";
 
 export async function lockAgentConfigurationInteractions(tx: Db, id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions) {
   const pluginOrigin = currentPluginInteractionOrigin();
@@ -125,6 +129,9 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
       existing.adapterConfig,
     );
   }
+  if (normalizedPatch.adapterType !== undefined || normalizedPatch.adapterConfig !== undefined) {
+    await assertExternalBotConfigurationTransition(db, existing, normalizedPatch);
+  }
   if(normalizedPatch.adapterType!==undefined&&normalizedPatch.adapterType!==existing.adapterType
     ||normalizedPatch.adapterConfig!==undefined&&!jsonEqual(normalizedPatch.adapterConfig,existing.adapterConfig))
     await notifyMuseContactVerification(db,{companyId:existing.companyId,agentId:existing.id});
@@ -137,8 +144,22 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
   if (normalizedPatch.runtimeConfig !== undefined || normalizedPatch.reportsTo !== undefined) {
     await notifyDeliveryWork(db, DELIVERY_QUEUES.agentTimers);
   }
-  if (normalizedPatch.adapterConfig !== undefined) {
-    await notifySkillVersionPinChange(db, existing.companyId, existing.adapterConfig ?? {}, normalizedPatch.adapterConfig);
+  if (
+    existing.status !== "terminated" &&
+    Object.prototype.hasOwnProperty.call(normalizedPatch, "runtimeConfig")
+  ) {
+    const nextConnectionId = readAgentAiConnectionId(normalizedPatch.runtimeConfig);
+    const prevConnectionId = readAgentAiConnectionId(existing.runtimeConfig);
+    if (nextConnectionId && nextConnectionId !== prevConnectionId) {
+      await assertSingleAgentStarterBindingInTransaction(db, {
+        companyId: existing.companyId,
+        targetAgentId: existing.id,
+        runtimeConfig: normalizedPatch.runtimeConfig,
+      });
+    }
+  }
+  if (options?.beforeUpdate) {
+    await options.beforeUpdate(db, existing, normalizedPatch);
   }
   assertEphemeralAgentInstructions({ ...existing, ...normalizedPatch });
   return normalizedPatch;
@@ -237,6 +258,9 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
         afterConfig: afterConfig as unknown as Record<string, unknown>,
       });
     }
+  }
+  if (options?.afterUpdate) {
+    await options.afterUpdate(txDb, normalizedUpdated);
   }
 }
 

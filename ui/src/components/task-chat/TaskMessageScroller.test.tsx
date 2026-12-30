@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from "react";
+import { createPortal } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TaskMessageScroller, type ScrollingHistory } from "./TaskMessageScroller";
@@ -31,11 +32,11 @@ describe("task transcript focus", () => {
   function render(
     kind: boolean | "agent",
     scrollingHistory?: ScrollingHistory,
-    entry?: { pathname: string; ready: boolean; visiblePath?: string; blocked?: boolean },
+    entry?: { pathname: string; ready: boolean; visiblePath?: string; blocked?: boolean; startAtTitle?: boolean; restore?: boolean; hash?: string },
   ) {
     act(() => root.render(
       <TranscriptEntryFocusProvider pathname={entry?.pathname ?? "/PAP/issues"}>
-        <TaskChatScrollNavigation.Provider value={entry ? { key: "entry", hash: "", restore: false, pathname: entry.visiblePath ?? entry.pathname } : null}>
+        <TaskChatScrollNavigation.Provider value={entry ? { key: "entry", hash: entry.hash ?? "", startAtTitle: entry.startAtTitle, restore: entry.restore ?? false, pathname: entry.visiblePath ?? entry.pathname } : null}>
           <TaskChatScrollReady.Provider value={entry?.ready ?? true}>
             <TaskMessageScroller contentKey="fixture" transcriptKind={kind === true ? "task" : kind === "agent" ? "agent" : undefined} entryFocusBlocked={entry?.blocked} scrollingHistory={scrollingHistory}>
               <p>Saved findings</p>
@@ -53,6 +54,50 @@ describe("task transcript focus", () => {
   function click(target: Element, init: MouseEventInit = {}) {
     act(() => { target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1, ...init })); });
   }
+
+  it.each([24, 700])("holds the title on a fresh Tasks open and Back with %i pixels of overflow", (overflow) => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(300);
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(300 + overflow);
+    const entry = { pathname: "/PAP/issues/PAP-7", startAtTitle: true };
+    render(true, undefined, { ...entry, ready: false });
+    const scroller = render(true, undefined, { ...entry, ready: true });
+    expect(scroller.scrollTop).toBe(0);
+    expect(scroller.nextElementSibling?.getAttribute("aria-label")).toBe("Scroll to latest");
+    act(() => root.render(null));
+    const restored = render(true, undefined, { pathname: entry.pathname, ready: true, restore: true });
+    expect(restored.scrollTop).toBe(0);
+    const latest = container.querySelector<HTMLButtonElement>('button[aria-label="Scroll to latest"]')!;
+    click(latest);
+    expect(restored.scrollTop).toBeGreaterThan(0);
+  });
+
+  it("keeps a message link ahead of the initial title position", () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(300);
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(1000);
+    const entry = { pathname: "/PAP/issues/PAP-7", startAtTitle: true, hash: "#report" };
+    const scroller = render(true, undefined, { ...entry, ready: false });
+    const target = scroller.querySelector("p")!;
+    target.id = "report";
+    scroller.scrollTop = 0;
+    vi.spyOn(target, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 320, 100, 20));
+    render(true, undefined, { ...entry, ready: true });
+    expect(scroller.scrollTop).toBe(320);
+  });
+
+  it("opens a chat from an Inbox card at the card, even with older history not loaded (PAP-15194)", () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(300);
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(2000);
+    const entry = { pathname: "/PAP/chats/agent-1", hash: "#interaction-int-1" };
+    const history = { hasMore: true, loading: false, load: vi.fn() };
+    const scroller = render(false, history, { ...entry, ready: false });
+    const target = scroller.querySelector("p")!;
+    target.id = "interaction-int-1";
+    scroller.scrollTop = 0;
+    vi.spyOn(target, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 540, 100, 20));
+    render(false, history, { ...entry, ready: true });
+    expect(scroller.scrollTop).toBe(540);
+    expect(history.load).not.toHaveBeenCalled();
+  });
 
   it("exposes a stable named tab stop without pagination and keeps the existing chat semantics", () => {
     const scroller = render(true);
@@ -206,6 +251,21 @@ describe("task transcript focus", () => {
     input.focus();
     click(scroller.querySelector("p")!);
     expect(document.activeElement).toBe(scroller);
+  });
+
+  it("loads earlier messages from a wheel over a row that another component renders into the transcript", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(100);
+    const load = vi.fn();
+    const row = document.createElement("div");
+    act(() => root.render(<>
+      <TaskMessageScroller contentKey="fixture" transcriptKind="agent" scrollingHistory={{ hasMore: true, loading: false, load }}>
+        <div ref={(host) => { host?.append(row); }} />
+      </TaskMessageScroller>
+      {createPortal(<p>Message of another conversation</p>, row)}
+    </>));
+    row.querySelector("p")!.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -80 }));
+    await act(async () => { await Promise.resolve(); });
+    expect(load).toHaveBeenCalledOnce();
   });
 
   it("keeps the transcript scroller free of focus-ring border classes across task and chat modes", () => {

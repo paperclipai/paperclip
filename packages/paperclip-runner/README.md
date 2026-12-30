@@ -456,11 +456,11 @@ and both must succeed before artifact metadata and source-bound hashes are
 recorded. Run Docker and native qualification on hosted CI rather than a local
 developer machine.
 
-Pi, Claude, and Antigravity cold provider admission have an absolute 60-second budget, and
-the runner's ACPX sidecar bounds their `session.open` at 60 seconds too (matching Pi and Claude's 60-second provider session handshake and Antigravity's 60-second runtime request timeout). Cold
-Claude and Antigravity `session.open` handshakes timed out at the earlier 30-second bound on loaded hosts. Warm run attachment
+Pi, Claude, Antigravity, OpenCode, and Codex provider admission have an absolute 60-second budget, and
+the runner's ACPX sidecar bounds Pi, Claude, and Antigravity `session.open` at 60 seconds too (matching Pi and Claude's 60-second provider session handshake, Antigravity's 60-second runtime request timeout, and Codex/OpenCode's separate 30-second `initialize` and 30-second `thread/start` or `thread/resume` bounds). Cold
+Claude, Antigravity, and Codex resumes timed out at the earlier 30-second bound on loaded hosts or large threads. Warm run attachment
 checkpoints the old ACPX sidecar and starts a new one, so it uses that same budget
-while retaining the existing Runner authority. Live adoption and ordinary
+while retaining the existing Runner authority. Other providers and ordinary
 commands retain their 30-second bounds. Closing the transport cancels admission;
 an acknowledgement received after the admission deadline cannot revive it.
 
@@ -484,6 +484,9 @@ New native sessions that support apps expose `paperclip_search_assigned_tools`
 and `paperclip_call_assigned_tool`, even before the first grant. The model
 can use a direct action immediately. Search covers direct actions, inherited
 access and overflow. Restricted runs keep their existing limits.
+OpenCode also lists `search_assigned_tools` and `call_assigned_tool` when each
+name is free and its operation is public. OpenCode adds the server prefix,
+so both spellings reach the same authorized operation.
 
 Core reserves space for required tools and the execution context. It then
 selects authorized actions that fit the harness and Runner limits. Individual

@@ -586,6 +586,8 @@ export function AgentChatPrototype({
         /^\/api\/companies\/[^/]+\/(adapters\/|environments)/.test(path)
       )
         return originalFetch(input, init);
+      if (/\/companies\/[^/]+\/recent-tasks\/me(?:\/.*)?$/.test(path))
+        return Response.json({ entries: [] });
       return Response.json([]);
     };
     queryClient.clear();

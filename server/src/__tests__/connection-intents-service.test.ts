@@ -17,6 +17,7 @@ import {
   companySecretBindings,
   companySecrets,
   connectionGrantDelegations,
+  connectionGrantMembers,
   connectionGrants,
   createDb,
   databaseStatementCount,
@@ -44,6 +45,7 @@ import { materializeNativeInteractionResponses } from "../services/native-runtim
 import { toolAccessService } from "../services/tool-access.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { connectionIntentService } from "../services/connection-intents.js";
+import { grantConnectionAgentTools } from "../services/connection-agent-access.js";
 import { connectionManagementService, createCapabilityProbeScope } from "../services/connection-management.js";
 import { resolveManagedGitHubIdentitySelection } from "../services/git-credentials.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -275,7 +277,7 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     const previous = await settings.getExperimental();
     const service = connectionIntentService(db);
     try {
-      await settings.updateExperimental({ enableChatConnectors: false, enableGitHubReviewBots: false });
+      await settings.updateExperimental({ enableChatConnectors: false });
       expect((await service.search(claims, "github")).results).toEqual(expect.arrayContaining([
         expect.objectContaining({ service: "github-code-review-bot" }),
         expect.objectContaining({ service: "github" }),
@@ -317,8 +319,95 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       const slackbotOn = (await service.search(claims, "slackbot")).results.find(item => item.service === "slackbot");
       expect(slackbotOn?.state).toBe("available");
       expect(slackbotOn?.methods.some(method => method.purpose === "channel")).toBe(true);
+
+      // Cloud posture (enableChatConnectors: true, enableMicrosoftTeamsBot: false):
+      // Microsoft Teams Bot stays hidden while aggregator Microsoft Teams remains discoverable.
+      await settings.updateExperimental({ enableChatConnectors: true, enableMicrosoftTeamsBot: false });
+      const teamsToolsOff = await service.search(claims, "Microsoft Teams");
+      expect(teamsToolsOff.results.some(item => item.service === "microsoft-teams-bot")).toBe(false);
+      expect(teamsToolsOff.results.some(item => item.aggregator?.targetService === "microsoft-teams")).toBe(true);
+      const teamsBotOff = await service.search(claims, "Microsoft Teams Bot");
+      expect(teamsBotOff.results.some(item => item.service === "microsoft-teams-bot")).toBe(false);
+
+      // Teams-only opt-in (enableChatConnectors: false, enableMicrosoftTeamsBot: true):
+      // Microsoft Teams Bot is discoverable while aggregator Microsoft Teams routes also remain discoverable.
+      await settings.updateExperimental({ enableChatConnectors: false, enableMicrosoftTeamsBot: true });
+      const teamsBotOn = await service.search(claims, "Microsoft Teams Bot");
+      const nativeTeamsBot = teamsBotOn.results.find(item => item.service === "microsoft-teams-bot");
+      expect(nativeTeamsBot?.state).toBe("available");
+      expect(nativeTeamsBot?.methods).toEqual([
+        expect.objectContaining({
+          key: "chat-agent",
+          purpose: "channel",
+          setupPath: expect.stringContaining("provider=microsoft-teams"),
+        }),
+      ]);
+      const teamsToolsOn = await service.search(claims, "Microsoft Teams");
+      expect(teamsToolsOn.results.some(item => item.aggregator?.targetService === "microsoft-teams")).toBe(true);
     } finally {
-      await settings.updateExperimental({ enableChatConnectors: previous.enableChatConnectors });
+      await settings.updateExperimental({
+        enableChatConnectors: previous.enableChatConnectors,
+        enableMicrosoftTeamsBot: previous.enableMicrosoftTeamsBot,
+      });
+    }
+  });
+
+  it("groups saved microsoft-teams chat connections under microsoft-teams-bot instead of connection:<id>", async () => {
+    const settings = instanceSettingsService(db);
+    const previous = await settings.getExperimental();
+    const service = connectionIntentService(db);
+    const [application] = await db.insert(toolApplications).values({
+      companyId: claims.company_id,
+      applicationKey: `chat:microsoft-teams:${randomUUID()}`,
+      name: "Microsoft Teams",
+      type: "chat",
+      status: "active",
+      metadata: { sourceTemplateKey: "microsoft-teams", purpose: "channel" },
+    }).returning();
+    const [connection] = await db.insert(toolConnections).values({
+      companyId: claims.company_id,
+      applicationId: application!.id,
+      name: "Maya · Microsoft Teams",
+      uid: `chat-microsoft-teams-${randomUUID()}`,
+      connectionKind: "managed",
+      connectionPurpose: "channel",
+      ownership: "customer",
+      transport: "chat_sdk",
+      authKind: "api_key",
+      credentialPolicy: "shared",
+      status: "active",
+      enabled: true,
+      healthStatus: "ok",
+      config: { provider: "microsoft-teams" },
+      transportConfig: {},
+    }).returning();
+    const [grant] = await db.insert(connectionGrants).values({
+      companyId: claims.company_id,
+      connectionId: connection!.id,
+      kind: "organization",
+      status: "active",
+      isDefault: true,
+    }).returning();
+    try {
+      await settings.updateExperimental({ enableChatConnectors: true, enableMicrosoftTeamsBot: false });
+      const offSearch = await service.search(claims, "Microsoft Teams Bot");
+      expect(offSearch.results.some(item => item.service === "microsoft-teams-bot")).toBe(false);
+      expect(offSearch.results.some(item => item.service === `connection:${connection!.id}`)).toBe(false);
+
+      await settings.updateExperimental({ enableChatConnectors: false, enableMicrosoftTeamsBot: true });
+      const onSearch = await service.search(claims, "Microsoft Teams Bot");
+      expect(onSearch.results.some(item => item.service === `connection:${connection!.id}`)).toBe(false);
+      const grouped = onSearch.results.find(item => item.service === "microsoft-teams-bot");
+      expect(grouped).toBeDefined();
+      expect(grouped?.state).not.toBe("unavailable");
+    } finally {
+      await db.delete(connectionGrants).where(eq(connectionGrants.id, grant!.id));
+      await db.delete(toolConnections).where(eq(toolConnections.id, connection!.id));
+      await db.delete(toolApplications).where(eq(toolApplications.id, application!.id));
+      await settings.updateExperimental({
+        enableChatConnectors: previous.enableChatConnectors,
+        enableMicrosoftTeamsBot: previous.enableMicrosoftTeamsBot,
+      });
     }
   });
 
@@ -521,6 +610,12 @@ describeEmbeddedPostgres("connectionIntentService", () => {
             auth: "api_key",
             purpose: "tool",
           }),
+          expect.objectContaining({
+            key: "github-app",
+            label: "GitHub App (Bot identity)",
+            auth: "api_key",
+            purpose: "tool",
+          }),
         ],
       }),
     );
@@ -550,6 +645,11 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       expect.objectContaining({
         key: "mcp-key",
         label: "Personal access token (advanced)",
+        auth: "api_key",
+      }),
+      expect.objectContaining({
+        key: "github-app",
+        label: "GitHub App (Bot identity)",
         auth: "api_key",
       }),
     ]);
@@ -1854,6 +1954,671 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     const controller = new AbortController();
     controller.abort(new Error("caller_aborted"));
     await expect(service.search(claims, "github", { signal: controller.signal })).rejects.toThrow("caller_aborted");
+  });
+
+  it("surfaces authorized saved AI connections (including routed Boundless) on matching AI provider results without leaking secrets", async () => {
+    const suffix = randomUUID().slice(0, 8);
+    const responsibleUserId = `ai-search-user-${suffix}`;
+    const otherUserId = `ai-search-other-${suffix}`;
+    const [company] = await db.insert(companies).values({
+      name: `AI Search Co ${suffix}`,
+      issuePrefix: `AIS${suffix.slice(0, 3).toUpperCase()}`,
+    }).returning();
+    const [otherCompany] = await db.insert(companies).values({
+      name: `AI Search Other Co ${suffix}`,
+      issuePrefix: `AIO${suffix.slice(0, 3).toUpperCase()}`,
+    }).returning();
+    const now = new Date();
+    await db.insert(authUsers).values([
+      { id: responsibleUserId, name: "Responsible User", email: `${responsibleUserId}@example.test`, emailVerified: true, createdAt: now, updatedAt: now },
+      { id: otherUserId, name: "Other User", email: `${otherUserId}@example.test`, emailVerified: true, createdAt: now, updatedAt: now },
+    ]);
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(agents).values({
+      id: agentId,
+      companyId: company!.id,
+      name: "Hiring Agent",
+      adapterType: "paperclip_runner",
+      adapterConfig: {},
+      runtimeConfig: {},
+    });
+    await db.insert(companyMemberships).values([
+      { companyId: company!.id, principalType: "user", principalId: responsibleUserId, membershipRole: "owner", status: "active" },
+      { companyId: company!.id, principalType: "user", principalId: otherUserId, membershipRole: "member", status: "active" },
+      { companyId: company!.id, principalType: "agent", principalId: agentId, membershipRole: "member", status: "active" },
+      { companyId: otherCompany!.id, principalType: "user", principalId: responsibleUserId, membershipRole: "owner", status: "active" },
+    ]);
+    await db.insert(principalPermissionGrants).values({
+      companyId: company!.id,
+      principalType: "agent",
+      principalId: agentId,
+      permissionKey: "tools:manage_connections",
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: company!.id,
+      title: "Configure Boundless agent",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: company!.id,
+      agentId,
+      status: "running",
+      responsibleUserId,
+      contextSnapshot: { issueId },
+    });
+
+    const [boundlessApp] = await db.insert(toolApplications).values({
+      companyId: company!.id,
+      applicationKey: `app-gallery:boundless:${suffix}`,
+      name: "Boundless",
+      type: "mcp_http",
+      metadata: { sourceTemplateKey: "boundless" },
+    }).returning();
+    const [otherBoundlessApp] = await db.insert(toolApplications).values({
+      companyId: otherCompany!.id,
+      applicationKey: `app-gallery:boundless-other:${suffix}`,
+      name: "Boundless",
+      type: "mcp_http",
+      metadata: { sourceTemplateKey: "boundless" },
+    }).returning();
+
+    const boundlessAiConfig = {
+      provider: "openai",
+      method: "api_key",
+      routing: { kind: "boundless", protocol: "chat" },
+    };
+
+    const insertAiConn = async (opts: {
+      companyId: string;
+      applicationId: string;
+      name: string;
+      kind: "organization" | "user";
+      subjectUserId?: string;
+      grantStatus?: "active" | "revoked";
+      connStatus?: "active" | "archived";
+      credentialPolicy?: "shared" | "per_user";
+      createdByUserId: string;
+      secretToken?: string;
+      audienceUserIds?: string[];
+    }) => {
+      const [conn] = await db.insert(toolConnections).values({
+        companyId: opts.companyId,
+        applicationId: opts.applicationId,
+        name: opts.name,
+        uid: `ai-${randomUUID()}`,
+        connectionPurpose: "ai",
+        transport: "runtime_auth",
+        authKind: "api_key",
+        credentialPolicy: opts.credentialPolicy ?? (opts.kind === "user" ? "per_user" : "shared"),
+        healthStatus: "ok",
+        status: opts.connStatus ?? "active",
+        enabled: true,
+        createdByUserId: opts.createdByUserId,
+        config: {
+          sourceTemplateKey: "boundless",
+          ai: boundlessAiConfig,
+          ...(opts.secretToken ? { apiKey: opts.secretToken } : {}),
+        },
+        transportConfig: opts.secretToken ? { authorization: `Bearer ${opts.secretToken}` } : {},
+      }).returning();
+      const [grant] = await db.insert(connectionGrants).values({
+        companyId: opts.companyId,
+        connectionId: conn!.id,
+        kind: opts.kind,
+        status: opts.grantStatus ?? "active",
+        subjectUserId: opts.subjectUserId ?? null,
+        createdByUserId: opts.createdByUserId,
+      }).returning();
+      if (opts.audienceUserIds?.length) {
+        await db.insert(connectionGrantMembers).values(
+          opts.audienceUserIds.map((uid) => ({
+            companyId: opts.companyId,
+            grantId: grant!.id,
+            subjectType: "user" as const,
+            subjectId: uid,
+          })),
+        );
+      }
+      return { connection: conn!, grant: grant! };
+    };
+
+    const companyBoundless = await insertAiConn({
+      companyId: company!.id,
+      applicationId: boundlessApp!.id,
+      name: "Company Boundless",
+      kind: "organization",
+      createdByUserId: responsibleUserId,
+      secretToken: "sk-secret-boundless-company-token",
+    });
+    const personalBoundless = await insertAiConn({
+      companyId: company!.id,
+      applicationId: boundlessApp!.id,
+      name: "My Personal Boundless",
+      kind: "user",
+      subjectUserId: responsibleUserId,
+      createdByUserId: responsibleUserId,
+      secretToken: "sk-secret-boundless-personal-token",
+    });
+    const customNamedBoundless = await insertAiConn({
+      companyId: company!.id,
+      applicationId: boundlessApp!.id,
+      name: "Acme Production LLM",
+      kind: "organization",
+      createdByUserId: responsibleUserId,
+    });
+    // Unauthorized / excluded connections:
+    await insertAiConn({
+      companyId: company!.id,
+      applicationId: boundlessApp!.id,
+      name: "Other User Boundless",
+      kind: "user",
+      subjectUserId: otherUserId,
+      createdByUserId: otherUserId,
+    });
+    await insertAiConn({
+      companyId: company!.id,
+      applicationId: boundlessApp!.id,
+      name: "Restricted Shared Boundless",
+      kind: "organization",
+      createdByUserId: otherUserId,
+      audienceUserIds: [otherUserId],
+    });
+    await insertAiConn({
+      companyId: company!.id,
+      applicationId: boundlessApp!.id,
+      name: "Revoked Boundless",
+      kind: "organization",
+      grantStatus: "revoked",
+      createdByUserId: responsibleUserId,
+    });
+    await insertAiConn({
+      companyId: company!.id,
+      applicationId: boundlessApp!.id,
+      name: "Archived Boundless",
+      kind: "organization",
+      connStatus: "archived",
+      createdByUserId: responsibleUserId,
+    });
+    await insertAiConn({
+      companyId: otherCompany!.id,
+      applicationId: otherBoundlessApp!.id,
+      name: "Other Company Boundless",
+      kind: "organization",
+      createdByUserId: responsibleUserId,
+    });
+
+    const aiClaims: RuntimeToolsTokenClaims = {
+      ...claims,
+      sub: agentId,
+      company_id: company!.id,
+      run_id: runId,
+      responsible_user_id: responsibleUserId,
+    };
+
+    const service = connectionIntentService(db);
+    const search = await service.search(aiClaims, "Boundless AI model provider, existing saved connection");
+    const boundlessResult = search.results.find((item) => item.service === "boundless");
+    expect(boundlessResult).toBeDefined();
+    expect(boundlessResult?.savedConnections).toEqual(expect.arrayContaining([
+      {
+        connectionId: companyBoundless.connection.id,
+        grantId: companyBoundless.grant.id,
+        name: "Company Boundless",
+        provider: "openai",
+        method: "api_key",
+        ownership: "shared",
+        status: "connected",
+        routingKind: "boundless",
+      },
+      {
+        connectionId: personalBoundless.connection.id,
+        grantId: personalBoundless.grant.id,
+        name: "My Personal Boundless",
+        provider: "openai",
+        method: "api_key",
+        ownership: "personal",
+        status: "connected",
+        routingKind: "boundless",
+      },
+      {
+        connectionId: customNamedBoundless.connection.id,
+        grantId: customNamedBoundless.grant.id,
+        name: "Acme Production LLM",
+        provider: "openai",
+        method: "api_key",
+        ownership: "shared",
+        status: "connected",
+        routingKind: "boundless",
+      },
+    ]));
+    expect(boundlessResult?.savedConnections).toHaveLength(3);
+    const serialized = JSON.stringify(search);
+    expect(serialized).not.toContain("sk-secret-boundless-company-token");
+    expect(serialized).not.toContain("sk-secret-boundless-personal-token");
+    expect(serialized).not.toContain("Other User Boundless");
+    expect(serialized).not.toContain("Restricted Shared Boundless");
+    expect(serialized).not.toContain("Revoked Boundless");
+    expect(serialized).not.toContain("Archived Boundless");
+    expect(serialized).not.toContain("Other Company Boundless");
+
+    // Searching by a saved connection's custom name finds the AI provider entry and its savedConnections.
+    const byName = await service.search(aiClaims, "Acme Production LLM");
+    expect(byName.results[0]?.service).toBe("boundless");
+    expect(byName.results[0]?.savedConnections?.map((c) => c.name)).toContain("Acme Production LLM");
+    expect(byName.instruction).toContain("savedConnections");
+
+    // Searching for an unauthorized connection name does not leak it.
+    const byUnauthorizedName = await service.search(aiClaims, "Other User Boundless");
+    expect(JSON.stringify(byUnauthorizedName.results)).not.toContain("Other User Boundless");
+
+    // Instruction distinguishes connected accounts from expired/needs_attention accounts.
+    expect(byName.instruction).toContain('status "connected"');
+    expect(byName.instruction).toContain('"expired"');
+
+    // Statement-count check: batching keeps AI connection authorization O(1) as saved AI connections grow,
+    // and unrelated tool searches skip AI connection list/auth reads entirely.
+    const beforeBaseline = databaseStatementCount();
+    await service.search(aiClaims, "boundless");
+    const statementsWithThree = databaseStatementCount() - beforeBaseline;
+
+    for (let i = 0; i < 6; i++) {
+      await insertAiConn({
+        companyId: company!.id,
+        applicationId: boundlessApp!.id,
+        name: `Extra Boundless ${i}`,
+        kind: "organization",
+        createdByUserId: responsibleUserId,
+      });
+    }
+    const beforeExpanded = databaseStatementCount();
+    const expandedSearch = await service.search(aiClaims, "boundless");
+    const statementsWithNine = databaseStatementCount() - beforeExpanded;
+    expect(expandedSearch.results.find((item) => item.service === "boundless")?.savedConnections).toHaveLength(9);
+    expect(statementsWithNine).toBeLessThanOrEqual(statementsWithThree + 2);
+
+    // Unrelated tool search does not query ai_provider_defaults even with 9 saved AI connections.
+    // First prove recordingDb observes ai_provider_defaults on a matching AI search.
+    const recorder = recordingDb(db);
+    const recordedService = connectionIntentService(recorder.db);
+    await recordedService.search(aiClaims, "boundless");
+    expect(recorder.statements.some((q) => q.includes('"ai_provider_defaults"'))).toBe(true);
+    recorder.statements.length = 0;
+    await recordedService.search(aiClaims, "linear");
+    expect(recorder.statements.length).toBeGreaterThan(0);
+    expect(recorder.statements.some((q) => q.includes('"ai_provider_defaults"'))).toBe(false);
+  });
+
+  it("omits savedConnections when the calling agent lacks connections:read permission or active membership", async () => {
+    const suffix = randomUUID().slice(0, 8);
+    const responsibleUserId = `ai-unauth-user-${suffix}`;
+    const [company] = await db.insert(companies).values({
+      name: `AI Unauth Co ${suffix}`,
+      issuePrefix: `AIU${suffix.slice(0, 3).toUpperCase()}`,
+    }).returning();
+    const now = new Date();
+    await db.insert(authUsers).values({ id: responsibleUserId, name: "Owner", email: `${responsibleUserId}@example.test`, emailVerified: true, createdAt: now, updatedAt: now });
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(agents).values({
+      id: agentId,
+      companyId: company!.id,
+      name: "Non-Member Agent",
+      adapterType: "paperclip_runner",
+      adapterConfig: {},
+      runtimeConfig: {},
+    });
+    // Only the user has membership; the agent does NOT have an active companyMemberships row.
+    await db.insert(companyMemberships).values({
+      companyId: company!.id,
+      principalType: "user",
+      principalId: responsibleUserId,
+      membershipRole: "owner",
+      status: "active",
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: company!.id,
+      title: "Search Boundless without agent membership",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: company!.id,
+      agentId,
+      status: "running",
+      responsibleUserId,
+      contextSnapshot: { issueId },
+    });
+    const [boundlessApp] = await db.insert(toolApplications).values({
+      companyId: company!.id,
+      applicationKey: `app-gallery:boundless-unauth:${suffix}`,
+      name: "Boundless",
+      type: "mcp_http",
+      metadata: { sourceTemplateKey: "boundless" },
+    }).returning();
+    const [conn] = await db.insert(toolConnections).values({
+      companyId: company!.id,
+      applicationId: boundlessApp!.id,
+      name: "Secret Company Boundless",
+      uid: `ai-${randomUUID()}`,
+      connectionPurpose: "ai",
+      transport: "runtime_auth",
+      authKind: "api_key",
+      credentialPolicy: "shared",
+      healthStatus: "ok",
+      status: "active",
+      enabled: true,
+      createdByUserId: responsibleUserId,
+      config: {
+        sourceTemplateKey: "boundless",
+        ai: { provider: "openai", method: "api_key", routing: { kind: "boundless", protocol: "chat" } },
+      },
+    }).returning();
+    await db.insert(connectionGrants).values({
+      companyId: company!.id,
+      connectionId: conn!.id,
+      kind: "organization",
+      status: "active",
+      createdByUserId: responsibleUserId,
+    });
+
+    const unauthClaims: RuntimeToolsTokenClaims = {
+      ...claims,
+      sub: agentId,
+      company_id: company!.id,
+      run_id: runId,
+      responsible_user_id: responsibleUserId,
+    };
+    const search = await connectionIntentService(db).search(unauthClaims, "boundless");
+    const boundlessResult = search.results.find((item) => item.service === "boundless");
+    expect(boundlessResult).toBeDefined();
+    expect(boundlessResult?.savedConnections).toBeUndefined();
+    expect(JSON.stringify(search)).not.toContain("Secret Company Boundless");
+
+    // Even with active agent membership, lacking tools:manage_connections (or scoped to tool-only) must still omit savedConnections.
+    await db.insert(companyMemberships).values({
+      companyId: company!.id,
+      principalType: "agent",
+      principalId: agentId,
+      membershipRole: "member",
+      status: "active",
+    });
+    const withoutGrant = await connectionIntentService(db).search(unauthClaims, "boundless");
+    expect(withoutGrant.results.find((item) => item.service === "boundless")?.savedConnections).toBeUndefined();
+
+    await db.insert(principalPermissionGrants).values({
+      companyId: company!.id,
+      principalType: "agent",
+      principalId: agentId,
+      permissionKey: "tools:manage_connections",
+      scope: { purposes: ["tool"] },
+    });
+    const toolOnlyGrant = await connectionIntentService(db).search(unauthClaims, "boundless");
+    expect(toolOnlyGrant.results.find((item) => item.service === "boundless")?.savedConnections).toBeUndefined();
+  });
+
+  it("rejects company-wide connections for low-trust agents with dedicated-connection guidance and allows a second dedicated connection", async () => {
+    const f = await accessFixture("plain");
+    const access = toolAccessService(db);
+
+    // Mark the requesting agent as low_trust_review.
+    await db
+      .update(agents)
+      .set({
+        permissions: {
+          trustPreset: "low_trust_review",
+          authorizationPolicy: {
+            trustPreset: "low_trust_review",
+            reviewPreset: { id: "low_trust_review", version: 1, rawOutputDisposition: "quarantine" },
+            trustBoundary: { companyId: f.company.id, mode: "low_trust_review", issueIds: [f.issue.id] },
+          },
+        },
+      })
+      .where(eq(agents.id, f.agent.id));
+
+    // Install the first Plain connection company-wide ("Any agent").
+    await access.finishGalleryAppConnection(f.company.id, f.connection.id, {
+      enabledCatalogEntryIds: f.catalog.map((tool) => tool.id),
+      askFirstCatalogEntryIds: [],
+      access: "all_agents",
+    }, { actorType: "user", actorId: "grant-user" });
+
+    // 1. Explicitly targeting the company-wide connectionId fails with clear guidance,
+    //    and a normal connection_request must NOT build a dead-end accessRequest card.
+    await expect(
+      f.service.request(f.claims, "plain", { connectionId: f.connection.id }),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: "You can't grant a low-trust agent access to a company-wide connection. Instead, create a dedicated Plain connection and assign it explicitly to this agent.",
+    });
+
+    const req = await f.service.request(f.claims, "plain");
+    expect(req.state).toBe("needs_user_action");
+    const loaded = await f.service.loadIntent(req.interactionId!);
+    expect(loaded.interaction.payload.accessRequest).toBeUndefined();
+
+    // 2. setupOptions must signal requestedAgentLowTrust and exclude the company-wide connection.
+    const setupOpts = await f.service.setupOptions(req.interactionId!, { canManageOrganizationGrant: true });
+    expect(setupOpts.requestedAgentLowTrust).toBe(true);
+    expect(setupOpts.existingConnections).toEqual([]);
+
+    // 3. updatePhase must refuse selecting all_agents audience for a low-trust requester.
+    await expect(
+      f.service.updatePhase(req.interactionId!, "authorizing", "grant-user", {
+        canManageOrganizationGrant: true,
+        setupAccess: { connectionId: f.connection.id, access: "all_agents" },
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: "You can't grant a low-trust agent access to a company-wide connection. Instead, create a dedicated Plain connection and assign it explicitly to this agent.",
+    });
+
+    // 4. Attempting to complete against the company-wide connection fails with the clear message.
+    await expect(
+      f.service.complete(req.interactionId!, f.connection.id, "grant-user", { canManageOrganizationGrant: true }),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: "You can't grant a low-trust agent access to a company-wide connection. Instead, create a dedicated Plain connection and assign it explicitly to this agent.",
+    });
+
+    // 5. Creating a second dedicated Plain connection (not installed company-wide) works end-to-end:
+    //    setupOptions surfaces ONLY the dedicated connection, complete() assigns it to the low-trust
+    //    agent, and standard agents continue using the original company-wide Plain connection.
+    const [dedicatedConn] = await db.insert(toolConnections).values({
+      companyId: f.company.id,
+      applicationId: f.connection.applicationId,
+      name: "Plain (Support)",
+      uid: `plain-dedicated-${randomUUID()}`,
+      connectionPurpose: "tool",
+      transport: "mcp_remote",
+      authKind: "oauth",
+      credentialPolicy: "shared",
+      healthStatus: "ok",
+      status: "active",
+      enabled: true,
+      config: { sourceTemplateKey: "plain", url: "https://mcp.plain.com/" },
+    }).returning();
+    await db.insert(connectionGrants).values({
+      companyId: f.company.id,
+      connectionId: dedicatedConn!.id,
+      kind: "organization",
+      status: "active",
+      createdByUserId: "grant-user",
+    });
+    const [dedicatedTool] = await db.insert(toolCatalogEntries).values({
+      companyId: f.company.id,
+      applicationId: f.connection.applicationId,
+      connectionId: dedicatedConn!.id,
+      name: "getThreads",
+      toolName: "getThreads",
+      entryKind: "tool",
+      status: "active",
+      riskLevel: "read",
+      versionHash: "v1",
+    }).returning();
+    await access.finishGalleryAppConnection(f.company.id, dedicatedConn!.id, {
+      enabledCatalogEntryIds: [dedicatedTool!.id],
+      askFirstCatalogEntryIds: [],
+      access: { agentIds: [] },
+    }, { actorType: "user", actorId: "grant-user" });
+
+    const setupOptsWithDedicated = await f.service.setupOptions(req.interactionId!, { canManageOrganizationGrant: true });
+    expect(setupOptsWithDedicated.existingConnections.map((c) => c.id)).toEqual([dedicatedConn!.id]);
+
+    const completed = await f.service.complete(req.interactionId!, dedicatedConn!.id, "grant-user", { canManageOrganizationGrant: true });
+    expect(completed.status).toBe("accepted");
+    expect(completed.result).toMatchObject({ outcome: "connected", connectionId: dedicatedConn!.id });
+
+    // Low-trust agent resolves the dedicated connection; standard agent resolves the company-wide connection.
+    await expect(f.service.usableConnectionForAgent({
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      responsibleUserId: "grant-user",
+      serviceSlug: "plain",
+    })).resolves.toMatchObject({ id: dedicatedConn!.id });
+    await expect(f.service.usableConnectionForAgent({
+      companyId: f.company.id,
+      agentId: f.otherAgent.id,
+      responsibleUserId: "grant-user",
+      serviceSlug: "plain",
+    })).resolves.toMatchObject({ id: f.connection.id });
+
+    // 6. A pre-existing accessRequest card targeting the company-wide connection
+    //    also fails with the dedicated-connection message rather than a generic policy block.
+    const staleAccessCard = await issueThreadInteractionService(db).createConnectionIntent(f.issue, {
+      payload: {
+        version: 1,
+        serviceSlug: "plain",
+        serviceName: "Plain",
+        requestingAgentId: f.agent.id,
+        requestingAgentName: f.agent.name,
+        phase: "requested",
+        accessRequest: {
+          connectionId: f.connection.id,
+          connectionName: f.connection.name,
+          tools: [{
+            catalogEntryId: f.catalog[0]!.id,
+            toolName: f.catalog[0]!.toolName,
+            versionHash: f.catalog[0]!.versionHash,
+            permission: "allowed",
+          }],
+        },
+      },
+      sourceRunId: f.claims.run_id,
+      addresseeUserId: "grant-user",
+      idempotencyKey: randomUUID(),
+    });
+    await expect(
+      f.service.complete(staleAccessCard.id, f.connection.id, "grant-user", { canManageOrganizationGrant: true }),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: "You can't grant a low-trust agent access to a company-wide connection. Instead, create a dedicated Plain connection and assign it explicitly to this agent.",
+    });
+
+    // 7. Direct grantConnectionAgentTools without an agent install distinguishes
+    //    deny_connection_not_installed from an explicit blocking policy.
+    await expect(
+      grantConnectionAgentTools(db, {
+        connection: f.connection,
+        agentId: f.agent.id,
+        userId: "grant-user",
+        tools: [{
+          catalogEntryId: f.catalog[0]!.id,
+          toolName: f.catalog[0]!.toolName,
+          versionHash: f.catalog[0]!.versionHash,
+          permission: "allowed",
+        }],
+        context: { issueId: f.issue.id, projectId: null },
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: "This connection is not installed for this agent. Assign a dedicated connection explicitly to this agent before granting tool access.",
+    });
+  });
+
+  it("enforces dedicated-connection rules for standard agents under task-scoped or run-scoped low_trust_review", async () => {
+    const f = await accessFixture("plain");
+    const access = toolAccessService(db);
+
+    await access.finishGalleryAppConnection(f.company.id, f.connection.id, {
+      enabledCatalogEntryIds: f.catalog.map((tool) => tool.id),
+      askFirstCatalogEntryIds: [],
+      access: "all_agents",
+    }, { actorType: "user", actorId: "grant-user" });
+
+    // Standard agent running with ONLY a run-scoped low_trust_review executionPolicy:
+    // must NOT report the company-wide connection as ready, must exclude it from setupOptions,
+    // and must reject all_agents audience and company-wide completion.
+    await db
+      .update(heartbeatRuns)
+      .set({
+        contextSnapshot: {
+          issueId: f.issue.id,
+          executionPolicy: {
+            mode: "normal",
+            commentRequired: false,
+            stages: [],
+            authorizationPolicy: {
+              trustPreset: "low_trust_review",
+              reviewPreset: { id: "low_trust_review", version: 1, rawOutputDisposition: "quarantine" },
+              trustBoundary: { companyId: f.company.id, mode: "low_trust_review", issueIds: [f.issue.id] },
+            },
+          },
+        },
+      })
+      .where(eq(heartbeatRuns.id, f.claims.run_id));
+
+    const runReq = await f.service.request(f.claims, "plain");
+    expect(runReq.state).toBe("needs_user_action");
+    expect((await f.service.loadIntent(runReq.interactionId!)).interaction.payload.accessRequest).toBeUndefined();
+    const runOpts = await f.service.setupOptions(runReq.interactionId!, { canManageOrganizationGrant: true });
+    expect(runOpts.requestedAgentLowTrust).toBe(true);
+    expect(runOpts.existingConnections).toEqual([]);
+    await expect(
+      f.service.updatePhase(runReq.interactionId!, "authorizing", "grant-user", {
+        canManageOrganizationGrant: true,
+        setupAccess: { connectionId: f.connection.id, access: "all_agents" },
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+    await expect(
+      f.service.complete(runReq.interactionId!, f.connection.id, "grant-user", { canManageOrganizationGrant: true }),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: "You can't grant a low-trust agent access to a company-wide connection. Instead, create a dedicated Plain connection and assign it explicitly to this agent.",
+    });
+
+    // Clear run policy and instead apply task-scoped low_trust_review on the issue:
+    // request() must still return needs_user_action (never ready via company-wide install).
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issue.id } }).where(eq(heartbeatRuns.id, f.claims.run_id));
+    await db
+      .update(issues)
+      .set({
+        executionPolicy: {
+          mode: "normal",
+          commentRequired: false,
+          stages: [],
+          authorizationPolicy: {
+            trustPreset: "low_trust_review",
+            reviewPreset: { id: "low_trust_review", version: 1, rawOutputDisposition: "quarantine" },
+            trustBoundary: { companyId: f.company.id, mode: "low_trust_review", issueIds: [f.issue.id] },
+          },
+        },
+      })
+      .where(eq(issues.id, f.issue.id));
+
+    const taskReq = await f.service.request(f.claims, "plain");
+    expect(taskReq.state).toBe("needs_user_action");
+    expect((await f.service.loadIntent(taskReq.interactionId!)).interaction.payload.accessRequest).toBeUndefined();
+    const taskOpts = await f.service.setupOptions(taskReq.interactionId!, { canManageOrganizationGrant: true });
+    expect(taskOpts.requestedAgentLowTrust).toBe(true);
+    expect(taskOpts.existingConnections).toEqual([]);
   });
 
 });

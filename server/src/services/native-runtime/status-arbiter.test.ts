@@ -185,14 +185,16 @@ describe("native status authority", () => {
     expect(arbitrate({ terminalState: "cancelled" }).reasonCode).toBe("cancellation_run_only");
   });
 
-  it("retries a turn whose OpenCode server was killed exactly once per chain, then blocks with a board Retry", () => {
+  it.each(["opencode_server_exited", "opencode_turn_stalled", "opencode_retry_stalled"] as const)(
+    "retries a failed OpenCode turn (%s) exactly once per chain, then blocks with a board Retry",
+    (code) => {
     const killed: PrpEvent = {
       schema: "paperclip.prp.event.v1", runId: "run", normalizedSessionId: "session", turnId: "turn",
       sourceInstanceId: "runner", sourceEventId: "failure", sourceSeq: 1, sourceKind: "runner",
       eventType: "turn.failed", schemaVersion: 1, priority: 0, emittedAt: "2026-01-01T00:00:00.000Z",
       payload: { status: "failed", providerTerminalObserved: false, error: {
-        code: "opencode_server_exited", message: "OpenCode stopped while the turn was running.",
-        opencodeFailure: { kind: "server_exited", signal: "SIGKILL", connectionError: "ECONNREFUSED" },
+        code, message: "OpenCode stopped while the turn was running.",
+        ...(code === "opencode_server_exited" ? { opencodeFailure: { kind: "server_exited", signal: "SIGKILL", connectionError: "ECONNREFUSED" } } : {}),
       } },
     };
     const terminal: PrpTerminalState = {
@@ -875,6 +877,17 @@ describe("native status authority", () => {
     for (const held of [{ isConversation: true }, { agentBlockerRecoverable: false }]) {
       expect(arbitrate({ assessment: blocked("agent"), agentBlockerRecoverable: true, ...held })).toMatchObject({ reasonCode: "task_wide_blocker_bound" });
     }
+  });
+
+  it.each(["external", "system", "agent", "unspecified"] as const)("leaves a chat waiting for the person after a %s blocker, without waking the agent that already replied", (ownerKind) => {
+    const action = "Ask me to retry when the notes app accepts writes.";
+    const blocked = assessment({ reportedDisposition: "blocked", objectiveSatisfied: false, allCriteriaSatisfied: false,
+      blocker: { unblockAction: action, boardOwned: false, ownerKind, scope: "task_wide" } });
+    expect(arbitrate({ assessment: blocked, isConversation: true, agentBlockerRecoverable: true })).toMatchObject({
+      toStatus: "blocked", reasonCode: "task_wide_blocker_bound", unblockDescriptor: { owner: "board", action },
+      effects: [{ kind: "bind_blocker", owner: "board", action }],
+    });
+    expect(arbitrate({ assessment: blocked }).unblockDescriptor).toEqual({ owner: { agentId: "agent" }, action });
   });
 
   it.each(["current_track", "task_wide"] as const)("falls back to board without reassigning when a non-dependency %s blocker names another agent", (scope) => {

@@ -1,10 +1,11 @@
+import { companySkillService } from "../company-skills.js";
 import { existsSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, writeFile, symlink, mkdir, open } from "node:fs/promises";
 import { join, dirname } from "node:path";
-import { and, eq, isNotNull } from "drizzle-orm";
+import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { agents, agentApiKeys, agentWakeupRequests, activityLog, assets, authUsers, issueAttachments, companyLogos, toolRuntimeMetricCounters, documents, heartbeatRuns, issues, projects, routineDocuments, routineRevisions, routines, runnerApiResponseReservations, companySkills, companySkillVersions, companySkillTestRuns, companyMemberships, principalPermissionGrants, budgetPolicies, companies } from "@paperclipai/db";
-import { issueWorkProducts } from "@paperclipai/db";
+import { issueComments, issueWorkProducts } from "@paperclipai/db";
 import { initializeRunIdentity } from "../run-identity.js";
 import { beforeAll, afterAll, beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import * as nativeSetupReadiness from "./setup-readiness.js";
@@ -58,6 +59,29 @@ describe("runner API against real HTTP routes", () => {
     }
   });
 
+  it("keeps inline rows and individual outcomes in the advertised task lookup batch", async () => {
+    const fixture = await server.fixture();
+    const authority = new PaperclipRunnerToolAuthority(server.db, { ...fixture.authority.binding, codeModeEnabled: true });
+    const large = randomUUID();
+    await server.db.insert(issues).values({
+      id: large, companyId: fixture.companyId, title: "Large task", description: "x".repeat(40_000),
+    });
+    const missing = randomUUID();
+    const tool = authority.definitions().find(item => item.name === "get_task");
+    const code = String(tool?.description).split("\n").slice(1).join("\n");
+    const ids = [large, missing, "invalid", fixture.blockerId];
+    await expect(authority.execute({
+      tool: "run_paperclip_script", callId: "lookup-batch", arguments: { code, args: { ids }, readOnly: true },
+    })).resolves.toMatchObject({
+      result: [
+        { taskId: large, ok: true, status: 200, artifactId: expect.any(String) },
+        { taskId: missing, ok: false, status: 404 },
+        { taskId: "invalid", error: expect.any(String) },
+        { taskId: fixture.blockerId, ok: true, status: 200, identifier: expect.stringMatching(/-2$/) },
+      ],
+    });
+  });
+
   it("discovers and reads registered PR work products through the admitted Runner API", async () => {
     const fixture = await server.fixture();
     const url = "https://github.com/example/repo/pull/1";
@@ -80,6 +104,25 @@ describe("runner API against real HTTP routes", () => {
     })).toMatchObject({
       ok: true, status: 200, data: { workProductsByIssueId: { [fixture.issueId]: [{ url }] } },
     });
+  });
+
+  it("discovers the exact posted comments operation and reads only the latest comment from another task", async () => {
+    const fixture = await server.fixture();
+    const [, latest] = await server.db.insert(issueComments).values([
+      { companyId: fixture.companyId, issueId: fixture.blockerId, body: "Earlier posted comment", createdAt: new Date(1) },
+      { companyId: fixture.companyId, issueId: fixture.blockerId, body: "Latest posted comment", createdAt: new Date(2) },
+    ]).returning();
+    const operationId = "GET /api/issues/{id}/comments";
+    const discovery = await fixture.authority.execute({
+      tool: "search_api", callId: "discover-posted-comments", arguments: { query: operationId, limit: 1 },
+    });
+    expect(discovery).toMatchObject({ total: 1, nextCursor: null, results: [{ operationId }] });
+
+    const read = await fixture.authority.execute({
+      tool: "call_api", callId: "read-latest-posted-comment",
+      arguments: { operationId, pathParams: { id: fixture.blockerId }, query: { order: "desc", limit: 1 } },
+    });
+    expect(read).toMatchObject({ ok: true, status: 200, data: [{ id: latest!.id, body: latest!.body }] });
   });
 
   it.each(["http_response", "runner_response"])("counts committed effects independently after losing the %s", async boundary => {
@@ -439,14 +482,9 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
       { companyId: fixture.companyId, principalType: "agent", principalId: fixture.agentId, permissionKey: "tasks:assign" },
       { companyId: fixture.companyId, principalType: "user", principalId: fixture.responsibleUserId!, permissionKey: "tasks:assign" },
     ]);
-    const skillDir = join(server.root, `parity-skill-${randomUUID()}`);
-    await mkdir(skillDir);
-    await writeFile(join(skillDir, "SKILL.md"), "# Parity skill\nReturn the supplied fixture input.\n");
-    const [skill] = await server.db.insert(companySkills).values({
-      companyId: fixture.companyId, key: `company/${fixture.companyId}/parity`, slug: "parity", name: "Parity skill",
-      markdown: "# Parity skill\n", sourceType: "local_path", sourceLocator: skillDir,
-      trustLevel: "markdown_only", compatibility: "compatible", fileInventory: [{ path: "SKILL.md", kind: "skill" }], metadata: { sourceKind: "managed_local" },
-    }).returning();
+    const skill = await companySkillService(server.db).createLocalSkill(fixture.companyId, {
+      name: "Parity skill", slug: "parity", markdown: "# Parity skill\nReturn the supplied fixture input.\n",
+    });
     const call = { tool: "call_api", callId: "skill-test-create", arguments: {
       operationId: "POST /api/companies/{companyId}/skills/{skillId}/test-runs", pathParams: { skillId: skill.id },
       body: { agentId: fixture.agentId, content: "Fixture input" },
@@ -888,6 +926,9 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_ENABLED", "false");
     try {
       expect(fixture.authority.definitions().some(tool => tool.name === "search_api")).toBe(false);
+      expect(fixture.authority.definitions().some(tool => tool.name === "get_task")).toBe(false);
+      await expect(fixture.authority.execute({ tool: "get_task", callId: "revoked-read", arguments: { taskId: fixture.blockerId } }))
+        .rejects.toMatchObject({ status: 403 });
       await expect(fixture.authority.execute({ tool: "call_api", callId: "revoked", arguments: {
         operationId: "POST /api/companies/{companyId}/projects", body: { name: "Must not exist" },
       } })).rejects.toThrow("not_advertised");
@@ -1568,6 +1609,173 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     expect((run.resultJson as Record<string, unknown>).apiResponseCaptureBytes).toBe(RUNNER_API_RESPONSE_MAX_BYTES);
   });
 
+  it("retries a real PostgreSQL 40P01 deadlock during API response capture reservation", async () => {
+    const fixture = await server.fixture();
+    let runLocked!: () => void;
+    const runHold = new Promise<void>(resolve => { runLocked = resolve; });
+    let writerBlockedCapture = false;
+    const writer = server.db.transaction(async tx => {
+      await tx.execute(sql`set local deadlock_timeout = '10s'`);
+      await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId)).for("update");
+      const [pidRow] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      const writerPid = pidRow!.pid;
+      runLocked();
+      for (let poll = 0; poll < 1_000 && !writerBlockedCapture; poll++) {
+        const rows = (await server.db.execute(
+          sql`select 1 from pg_stat_activity where ${writerPid} = any(pg_blocking_pids(pid))`,
+        )) as unknown as Array<unknown>;
+        if (rows[0]) writerBlockedCapture = true;
+        else await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, fixture.issueId)).for("update");
+    });
+    await Promise.race([runHold, writer]);
+
+    const result: any = await fixture.authority.execute({
+      tool: "save_api_response",
+      callId: randomUUID(),
+      arguments: { operationId: "GET /api/projects/{id}", pathParams: { id: fixture.projectId } },
+    });
+    await writer;
+
+    expect(writerBlockedCapture).toBe(true);
+    expect(result).toMatchObject({ ok: true, artifact: { artifactId: expect.any(String), byteSize: expect.any(Number) } });
+    const [run] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    expect((run.resultJson as Record<string, unknown>).apiResponseCaptureBytes).toBe(result.artifact.byteSize);
+  }, 60_000);
+
+  it("retries a transient 40P01 deadlock during saveResponse without discarding the uploaded object", async () => {
+    const fixture = await server.fixture();
+    await server.db.update(projects).set({ description: "x".repeat(32 * 1024) }).where(eq(projects.id, fixture.projectId));
+    const putFile = server.storage.putFile.bind(server.storage);
+    const transaction = server.db.transaction.bind(server.db);
+    let objectKey = "";
+    let transactionSpy: ReturnType<typeof vi.spyOn> | undefined;
+    const spy = vi.spyOn(server.storage, "putFile").mockImplementationOnce(async input => {
+      const saved = await putFile(input);
+      objectKey = saved.objectKey;
+      transactionSpy = vi.spyOn(server.db, "transaction").mockImplementationOnce(async (fn, config) =>
+        transaction(async tx => {
+          await tx.execute(sql`do $$ begin raise exception using errcode = '40P01', message = 'deadlock detected'; end $$`);
+          return fn(tx);
+        }, config),
+      );
+      return saved;
+    });
+    let result: any;
+    try {
+      result = await fixture.authority.execute({
+        tool: "call_api",
+        callId: randomUUID(),
+        arguments: { operationId: "GET /api/projects/{id}", pathParams: { id: fixture.projectId } },
+      });
+    } finally { spy.mockRestore(); transactionSpy?.mockRestore(); }
+    expect(result).toMatchObject({ ok: true, artifact: { artifactId: expect.any(String), byteSize: expect.any(Number) } });
+    expect((await server.storage.headObject(fixture.companyId, objectKey)).exists).toBe(true);
+    const [run] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    expect((run.resultJson as Record<string, unknown>).apiResponseCaptureBytes).toBe(result.artifact.byteSize);
+  });
+
+  it("retries a transient 40P01 deadlock during capture settlement and updates apiResponseCaptureBytes", async () => {
+    const fixture = await server.fixture();
+    await server.db.update(projects).set({ description: "x".repeat(32 * 1024) }).where(eq(projects.id, fixture.projectId));
+    const putFile = server.storage.putFile.bind(server.storage);
+    const transaction = server.db.transaction.bind(server.db);
+    let transactionSpy: ReturnType<typeof vi.spyOn> | undefined;
+    const spy = vi.spyOn(server.storage, "putFile").mockImplementationOnce(async input => {
+      const saved = await putFile(input);
+      let txCount = 0;
+      transactionSpy = vi.spyOn(server.db, "transaction").mockImplementation(async (fn, config) => {
+        txCount += 1;
+        if (txCount === 2) {
+          transactionSpy?.mockRestore();
+          return transaction(async tx => {
+            await tx.execute(sql`do $$ begin raise exception using errcode = '40P01', message = 'deadlock detected'; end $$`);
+            return fn(tx);
+          }, config);
+        }
+        return transaction(fn, config);
+      });
+      return saved;
+    });
+    let result: any;
+    try {
+      result = await fixture.authority.execute({
+        tool: "call_api",
+        callId: randomUUID(),
+        arguments: { operationId: "GET /api/projects/{id}", pathParams: { id: fixture.projectId } },
+      });
+    } finally { spy.mockRestore(); transactionSpy?.mockRestore(); }
+    expect(result).toMatchObject({ ok: true, artifact: { artifactId: expect.any(String), byteSize: expect.any(Number) } });
+    const [run] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    expect((run.resultJson as Record<string, unknown>).apiResponseCaptureBytes).toBe(result.artifact.byteSize);
+  });
+
+  it("settles a saved capture without waiting on the company capture advisory lock", async () => {
+    const fixture = await server.fixture();
+    await server.db.update(projects).set({ description: "x".repeat(32 * 1024) }).where(eq(projects.id, fixture.projectId));
+    const transaction = server.db.transaction.bind(server.db);
+    let holdAdvisory!: () => void;
+    const advisoryHeld = new Promise<void>(resolve => { holdAdvisory = resolve; });
+    let releaseAdvisory!: () => void;
+    const advisoryReleased = new Promise<void>(resolve => { releaseAdvisory = resolve; });
+    const holder = new Promise<void>((resolve, reject) => {
+      void (async () => {
+        const putFile = server.storage.putFile.bind(server.storage);
+        let holderPromise: Promise<void> | undefined;
+        const putSpy = vi.spyOn(server.storage, "putFile").mockImplementationOnce(async input => {
+          const saved = await putFile(input);
+          const txSpy = vi.spyOn(server.db, "transaction").mockImplementationOnce(async (fn, config) => {
+            const asset = await transaction(fn, config);
+            txSpy.mockRestore();
+            holderPromise = server.db.transaction(async tx => {
+              await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`runner-api-capture:${fixture.companyId}`}, 0))`);
+              holdAdvisory();
+              await advisoryReleased;
+            });
+            await advisoryHeld;
+            return asset;
+          });
+          return saved;
+        });
+        try {
+          const callPromise = fixture.authority.execute({
+            tool: "call_api",
+            callId: randomUUID(),
+            arguments: { operationId: "GET /api/projects/{id}", pathParams: { id: fixture.projectId } },
+          });
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const outcome = await Promise.race([
+            callPromise.then(value => ({ status: "fulfilled" as const, value })),
+            // test-budget:allow-sleep: bounded deadline to fail fast if settlement blocks on the company advisory lock
+            new Promise<{ status: "blocked" }>(r => { timer = setTimeout(() => r({ status: "blocked" }), 2_000); }),
+          ]).finally(() => {
+            if (timer !== undefined) clearTimeout(timer);
+          });
+          releaseAdvisory();
+          await holderPromise;
+          if (outcome.status === "blocked") {
+            await callPromise;
+            reject(new Error("settlement blocked on company capture advisory lock"));
+            return;
+          }
+          expect(outcome.value).toMatchObject({ ok: true, artifact: { byteSize: expect.any(Number) } });
+          resolve();
+        } catch (error) {
+          releaseAdvisory();
+          await holderPromise?.catch(() => undefined);
+          reject(error);
+        } finally {
+          putSpy.mockRestore();
+        }
+      })();
+    });
+    await holder;
+    const [run] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    expect((run.resultJson as Record<string, unknown>).apiResponseCaptureBytes).toBeGreaterThan(0);
+    expect((run.resultJson as Record<string, unknown>).apiResponseCaptureBytes).toBeLessThan(RUNNER_API_RESPONSE_MAX_BYTES);
+  });
+
   it("persists and range-reads asset sizes above two GiB", async () => {
     const fixture = await server.fixture();
     const offsetBytes = 3 * 1024 * 1024 * 1024;
@@ -1751,4 +1959,61 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     expect(treatmentTools.filter(name => !originalTools.includes(name))).toEqual(apiTools);
     expect(treatmentTools.filter(name => !apiTools.includes(String(name)))).toEqual(originalTools);
   });
+
+  async function titleFixture() {
+    const f = await server.fixture();
+    await server.db.update(issues).set({ title: "Provisional" }).where(eq(issues.id, f.issueId));
+    return { ...f, authority: new PaperclipRunnerToolAuthority(server.db, { ...f, workspaceRoot: f.workspace }) };
+  }
+
+  it("runner title tool: sets the title without a deadlock against a transaction that references the agent and then the run", async () => {
+    const f = await titleFixture();
+    let referenced!: () => void;
+    const agentReferenced = new Promise<void>(resolve => { referenced = resolve; });
+    let titled!: () => void;
+    const titleSettled = new Promise<void>(resolve => { titled = resolve; });
+    const writer = server.db.transaction(async tx => {
+      await tx.insert(activityLog).values({ companyId: f.companyId, actorType: "system", actorId: "test", action: "test.agent",
+        entityType: "agent", entityId: f.agentId, agentId: f.agentId });
+      referenced();
+      let settled = false;
+      void titleSettled.then(() => { settled = true; });
+      while (!settled) {
+        const [blocked] = await server.db.execute<{ blocked: boolean }>(sql`select exists (select 1 from pg_stat_activity
+          where datname = current_database() and cardinality(pg_blocking_pids(pid)) > 0) as blocked`);
+        if (blocked?.blocked) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      await tx.insert(activityLog).values({ companyId: f.companyId, actorType: "system", actorId: "test", action: "test.run",
+        entityType: "heartbeat_run", entityId: f.runId, agentId: f.agentId, runId: f.runId });
+    });
+    await Promise.race([agentReferenced, writer]);
+    const title = f.authority.execute({ tool: "set_task_title", callId: "title",
+      arguments: { title: "Settled title", idempotencyKey: "title" } }).finally(titled);
+    const [written, saved] = await Promise.allSettled([writer, title]);
+    expect(written).toMatchObject({ status: "fulfilled" });
+    expect(saved).toMatchObject({ status: "fulfilled" });
+    expect(await server.db.select({ title: issues.title }).from(issues).where(eq(issues.id, f.issueId))).toEqual([{ title: "Settled title" }]);
+  }, 60_000);
+
+  it("runner title tool: still refuses the title when the run ends before the locks are taken", async () => {
+    const f = await titleFixture();
+    let ended!: () => void;
+    const runEnded = new Promise<void>(resolve => { ended = resolve; });
+    let release!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const finisher = server.db.transaction(async tx => {
+      await tx.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.runId));
+      ended();
+      await released;
+    });
+    await runEnded;
+    const title = f.authority.execute({ tool: "set_task_title", callId: "late", arguments: { title: "Too late", idempotencyKey: "late" } })
+      .then(() => "saved", () => "refused");
+    await new Promise(resolve => setTimeout(resolve, 200));
+    release();
+    await finisher;
+    expect(await title).toBe("refused");
+    expect(await server.db.select({ title: issues.title }).from(issues).where(eq(issues.id, f.issueId))).toEqual([{ title: "Provisional" }]);
+  }, 60_000);
 });

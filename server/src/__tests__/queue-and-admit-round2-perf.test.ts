@@ -1,197 +1,50 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog,
-  agentRuntimeState,
   agentWakeupRequests,
   agents,
-  applyPendingMigrations,
-  authUsers,
-  budgetIncidents,
-  budgetPolicies,
-  budgetReservations,
   companies,
-  companyMemberships,
-  completionContracts,
-  createDb,
+  costEvents,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRunEvents,
   heartbeatRuns,
-  issueComments,
-  issueTreeHolds,
   issues,
   projects,
 } from "@paperclipai/db";
-import { eq, inArray } from "drizzle-orm";
-import { withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { eq } from "drizzle-orm";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
-import { recheckAdmittedRunBudgetReadOnly } from "../services/budgets.js";
+import { budgetService, recheckAdmittedRunBudgetReadOnly } from "../services/budgets.js";
 import {
   recheckRunBudgetReservationInTransaction,
   reserveRunBudget,
 } from "../services/budget-reservations.js";
-import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { captureClientQueries, captureTransactionQueries } from "./helpers/query-plan.js";
+import {
+  createRound2IntakeAdmitHarness,
+  getRound2IntakeAdmitDatabaseSupport,
+  type Round2IntakeAdmitHarness,
+} from "./helpers/round2-intake-admit-fixture.js";
 
-const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_INGRESS_QUEUE_DB_TEST_DATABASE_URL");
-const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
+const { externalDatabaseUrl, supported } = await getRound2IntakeAdmitDatabaseSupport();
 
-describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optimizations", () => {
-  let db: ReturnType<typeof createDb>;
-  let cleanupDb: (() => Promise<void>) | undefined;
-  const createdCompanyIds: string[] = [];
-  const createdUserIds: string[] = [];
+describe.skipIf(!supported)("Round 16 and Round 2 queue, budget reservation, and dispatch admission", () => {
+  let harness: Round2IntakeAdmitHarness;
 
   beforeAll(async () => {
-    if (externalDatabaseUrl) {
-      await applyPendingMigrations(externalDatabaseUrl);
-      db = createDb(externalDatabaseUrl);
-    } else {
-      const started = await startEmbeddedPostgresTestDatabase("paperclip-queue-admit-r2-");
-      cleanupDb = started.cleanup;
-      db = createDb(started.connectionString);
-    }
+    harness = await createRound2IntakeAdmitHarness(
+      externalDatabaseUrl,
+      "paperclip-queue-admit-r2-",
+    );
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterAll(async () => {
-    if (createdCompanyIds.length > 0 && db) {
-      await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(inArray(issues.companyId, createdCompanyIds));
-      await db.delete(budgetReservations).where(inArray(budgetReservations.companyId, createdCompanyIds));
-      await db.delete(budgetIncidents).where(inArray(budgetIncidents.companyId, createdCompanyIds));
-      await db.delete(budgetPolicies).where(inArray(budgetPolicies.companyId, createdCompanyIds));
-      await db.delete(issueTreeHolds).where(inArray(issueTreeHolds.companyId, createdCompanyIds));
-      await db.delete(heartbeatRunEvents).where(inArray(heartbeatRunEvents.companyId, createdCompanyIds));
-      await db.delete(activityLog).where(inArray(activityLog.companyId, createdCompanyIds));
-      await db.delete(issueComments).where(inArray(issueComments.companyId, createdCompanyIds));
-      await db.delete(heartbeatRuns).where(inArray(heartbeatRuns.companyId, createdCompanyIds));
-      await db.delete(agentWakeupRequests).where(inArray(agentWakeupRequests.companyId, createdCompanyIds));
-      await db.delete(agentRuntimeState).where(inArray(agentRuntimeState.companyId, createdCompanyIds));
-      await db.delete(completionContracts).where(inArray(completionContracts.companyId, createdCompanyIds));
-      await db.delete(issues).where(inArray(issues.companyId, createdCompanyIds));
-      await db.delete(projects).where(inArray(projects.companyId, createdCompanyIds));
-      await db.delete(agents).where(inArray(agents.companyId, createdCompanyIds));
-      await db.delete(companyMemberships).where(inArray(companyMemberships.companyId, createdCompanyIds));
-      await db.delete(companies).where(inArray(companies.id, createdCompanyIds));
-    }
-    if (createdUserIds.length > 0 && db) {
-      await db.delete(authUsers).where(inArray(authUsers.id, createdUserIds));
-    }
-    if (cleanupDb) await cleanupDb();
+    await harness?.teardown();
   });
 
-  async function seedFixture(opts: { paused?: boolean; runStatus?: "queued" | "running"; agentStatus?: "idle" | "paused" } = {}) {
-    const companyId = randomUUID();
-    createdCompanyIds.push(companyId);
-    const agentId = randomUUID();
-    const issueId = randomUUID();
-    const runId = randomUUID();
-    const wakeupRequestId = randomUUID();
-    const commentId = randomUUID();
-    const userId = `user-${randomUUID()}`;
-    createdUserIds.push(userId);
-
-    await db.insert(authUsers).values({
-      id: userId,
-      name: "Queue Admit User",
-      email: `${userId}@example.com`,
-      emailVerified: true,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    });
-    await db.insert(companies).values({
-      id: companyId,
-      name: "Queue Admit Co",
-      issuePrefix: `QAR${companyId.slice(0, 4).toUpperCase()}`,
-    });
-    await db.insert(companyMemberships).values({
-      companyId,
-      principalType: "user",
-      principalId: userId,
-      status: "active",
-      membershipRole: "owner",
-    });
-    await db.insert(agents).values({
-      id: agentId,
-      companyId,
-      name: "Queue Admit Agent",
-      role: "engineer",
-      status: opts.agentStatus ?? "idle",
-      lifecycleState: "ready",
-      adapterType: "paperclip_runner",
-      adapterConfig: { provider: "codex" },
-      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
-    });
-    await db.insert(issues).values({
-      id: issueId,
-      companyId,
-      title: "Queue admit task",
-      status: "todo",
-      assigneeAgentId: agentId,
-      visibility: "private",
-      createdByUserId: userId,
-      responsibleUserId: userId,
-    });
-    await db.insert(issueComments).values({
-      id: commentId,
-      companyId,
-      issueId,
-      authorUserId: userId,
-      authorType: "user",
-      origin: "comment",
-      clientRequestId: `req-${commentId}`,
-      body: "follow up",
-    });
-    await db.insert(agentWakeupRequests).values({
-      id: wakeupRequestId,
-      companyId,
-      agentId,
-      source: "on_demand",
-      triggerDetail: "manual",
-      reason: "issue_commented",
-      status: "queued",
-      requestedByActorType: "user",
-      requestedByActorId: userId,
-      payload: withQueuedCommentIdsInWakePayload({ issueId, commentId }, [commentId]),
-    });
-    await db.insert(heartbeatRuns).values({
-      id: runId,
-      companyId,
-      agentId,
-      issueId,
-      wakeupRequestId,
-      status: opts.runStatus ?? "running",
-      invocationSource: "on_demand",
-      triggerDetail: "manual",
-      responsibleUserId: userId,
-      runtimeMode: "native",
-      contextSnapshot: {
-        issueId,
-        wakeCommentId: commentId,
-        wakeCommentIds: [commentId],
-        wakeReason: "issue_commented",
-      },
-    });
-    await db
-      .update(agentWakeupRequests)
-      .set({ runId })
-      .where(eq(agentWakeupRequests.id, wakeupRequestId));
-    if (opts.paused) {
-      await db.insert(issueTreeHolds).values({
-        companyId,
-        rootIssueId: issueId,
-        mode: "pause",
-        status: "active",
-        reason: "Paused for test",
-      });
-    }
-    return { companyId, agentId, issueId, runId, wakeupRequestId, commentId, userId };
-  }
-
   it("skips duplicate budget_reservations query in recheckAdmittedRunBudgetReadOnly when reservationAmountCents is provided", async () => {
+    const { db, seedFixture } = harness;
     const fixture = await seedFixture({ runStatus: "running" });
     const reservation = await reserveRunBudget(
       db,
@@ -230,6 +83,7 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
   });
 
   it("completes dispatchResolvedInteractionIfCurrent without duplicate standalone budget_reservations lookup in Phase 2", async () => {
+    const { db, seedFixture } = harness;
     const fixture = await seedFixture({ runStatus: "running" });
     const reservation = await reserveRunBudget(
       db,
@@ -267,8 +121,6 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
       /select\s+"amount_cents"\s+from\s+"budget_reservations"/i.test(entry.query),
     );
     expect(standaloneAmountSelects).toHaveLength(0);
-    // Phase 2 skips the unused pre-transaction heartbeat_runs LEFT JOIN budget_reservations
-    // hint query when enforceContinuationOwnership is false (runs once in Phase 1 only).
     const preTxHintSelects = queries.filter((entry) =>
       /from\s+"heartbeat_runs"\s+left\s+join\s+"budget_reservations"/i.test(entry.query),
     );
@@ -276,6 +128,7 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
   });
 
   it("preserves fail-closed error precedence in pipelined reserveRunBudget when company or project is missing", async () => {
+    const { db, seedFixture } = harness;
     const fixture = await seedFixture({ runStatus: "running" });
     await expect(
       reserveRunBudget(db, randomUUID(), fixture.runId, randomUUID(), {}, undefined, fixture.agentId),
@@ -286,6 +139,7 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
   });
 
   it("preserves strict SQL lock dispatch order (companies -> projects -> agents -> issues -> heartbeat_runs) in pipelined reserveRunBudget and dispatchResolvedInteractionIfCurrent", async () => {
+    const { db, seedFixture } = harness;
     const fixture = await seedFixture({ runStatus: "running" });
     const projectId = randomUUID();
     const now = new Date();
@@ -339,6 +193,7 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
   });
 
   it("fails closed in recheckRunBudgetReservationInTransaction when agent is paused", async () => {
+    const { db, seedFixture } = harness;
     const fixture = await seedFixture({ runStatus: "running" });
     const reservation = await reserveRunBudget(
       db,
@@ -363,6 +218,7 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
   });
 
   it("claims a queued comment run cleanly and marks pre-lease failed when blocked by an active subtree pause hold", async () => {
+    const { db, seedFixture } = harness;
     const activeFixture = await seedFixture({ runStatus: "queued" });
     const pausedFixture = await seedFixture({ runStatus: "queued", paused: true });
 
@@ -403,5 +259,435 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
     const pausedClaim = await queue.claimQueuedRun(pausedRun!);
     expect(pausedClaim).toBeNull();
     expect(markRunAttemptPreLeaseFailed).toHaveBeenCalledTimes(1);
+  });
+
+  it("reuses locked company/project/agent scope rows in dispatchResolvedInteractionIfCurrent Phase 1 and still blocks paused projects", async () => {
+    const { db, seedFixture } = harness;
+    const fixture = await seedFixture({ runStatus: "running" });
+    const projectId = randomUUID();
+    const now = new Date();
+    await db.insert(projects).values({
+      id: projectId,
+      companyId: fixture.companyId,
+      name: "Retained Scope Project",
+      status: "in_progress",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.update(issues).set({ projectId, executionRunId: fixture.runId }).where(eq(issues.id, fixture.issueId));
+
+    const reservation = await reserveRunBudget(
+      db,
+      fixture.companyId,
+      fixture.runId,
+      projectId,
+      {},
+      undefined,
+      fixture.agentId,
+    );
+
+    const { result: outcome, queries } = await captureTransactionQueries(db, (wrappedDb) =>
+      createPostgresRunDispatchAdapter(wrappedDb).dispatchResolvedInteractionIfCurrent({
+        companyId: fixture.companyId,
+        runId: fixture.runId,
+        expectedStatus: "running",
+        reservationId: reservation.id,
+        enforceContinuationOwnership: false,
+        now: new Date(),
+        dispatch: async () => "ok",
+      }),
+    );
+    expect(outcome.dispatched).toBe(true);
+
+    const standaloneCompanyReads = queries.filter(
+      (entry) => /^\s*select\b/i.test(entry.query) && /from\s+"companies"\s+where/i.test(entry.query) && !/for\s+share/i.test(entry.query) && !/join/i.test(entry.query),
+    );
+    const standaloneAgentReads = queries.filter(
+      (entry) => /^\s*select\b/i.test(entry.query) && /from\s+"agents"\s+where/i.test(entry.query) && !/for\s+share/i.test(entry.query) && !/join/i.test(entry.query),
+    );
+    const standaloneProjectReads = queries.filter(
+      (entry) => /^\s*select\b/i.test(entry.query) && /from\s+"projects"\s+where/i.test(entry.query) && !/for\s+share/i.test(entry.query) && !/join/i.test(entry.query),
+    );
+    expect(standaloneCompanyReads).toHaveLength(0);
+    expect(standaloneAgentReads).toHaveLength(0);
+    expect(standaloneProjectReads).toHaveLength(0);
+
+    const pausedFixture = await seedFixture({ runStatus: "running" });
+    const pausedProjectId = randomUUID();
+    await db.insert(projects).values({
+      id: pausedProjectId,
+      companyId: pausedFixture.companyId,
+      name: "Paused Project",
+      status: "in_progress",
+      createdAt: now,
+      updatedAt: now,
+    });
+    const pausedReservation = await reserveRunBudget(
+      db,
+      pausedFixture.companyId,
+      pausedFixture.runId,
+      pausedProjectId,
+      {},
+      undefined,
+      pausedFixture.agentId,
+    );
+    await db.update(projects).set({ pausedAt: now, pauseReason: "manual" }).where(eq(projects.id, pausedProjectId));
+    const blocked = await createPostgresRunDispatchAdapter(db).dispatchResolvedInteractionIfCurrent({
+      companyId: pausedFixture.companyId,
+      runId: pausedFixture.runId,
+      expectedStatus: "running",
+      reservationId: pausedReservation.id,
+      enforceContinuationOwnership: false,
+      now: new Date(),
+      dispatch: async () => "should-not-run",
+    });
+    expect(blocked).toMatchObject({
+      dispatched: false,
+      admissionBlockReason: expect.stringContaining("Project is paused"),
+    });
+  });
+
+  it("executes getInvocationBlock, reserveRunBudget, and dispatchResolvedInteractionIfCurrent in 1 DB wait each (0 BEGIN/COMMIT transactions) when zero budget policies exist", async () => {
+    const { db, readCombinedMeter, seedFixture } = harness;
+    const fixture = await seedFixture({ runStatus: "running" });
+    await db
+      .update(issues)
+      .set({ executionRunId: fixture.runId })
+      .where(eq(issues.id, fixture.issueId));
+
+    const budgets = budgetService(db);
+    const invBefore = readCombinedMeter();
+    const invBlock = await budgets.getInvocationBlock(fixture.companyId, fixture.agentId, {
+      issueId: fixture.issueId,
+      projectId: null,
+    });
+    const invAfter = readCombinedMeter();
+    expect(invBlock).toBeNull();
+    expect(invAfter.statements - invBefore.statements).toBe(1);
+    expect(invAfter.waits - invBefore.waits).toBe(1);
+    expect(invAfter.transactions - invBefore.transactions).toBe(0);
+
+    const resBefore = readCombinedMeter();
+    const reservation = await reserveRunBudget(
+      db,
+      fixture.companyId,
+      fixture.runId,
+      null,
+      { issueId: fixture.issueId },
+      undefined,
+      fixture.agentId,
+    );
+    const resAfter = readCombinedMeter();
+    expect(reservation.state).toBe("held");
+    expect(reservation.reused).toBe(false);
+    expect(resAfter.statements - resBefore.statements).toBe(1);
+    expect(resAfter.waits - resBefore.waits).toBe(1);
+    expect(resAfter.transactions - resBefore.transactions).toBe(0);
+
+    const adapter = createPostgresRunDispatchAdapter(db);
+    let dispatchedCalls = 0;
+    const gateBefore = readCombinedMeter();
+    const outcome = await adapter.dispatchResolvedInteractionIfCurrent({
+      companyId: fixture.companyId,
+      runId: fixture.runId,
+      expectedStatus: "running",
+      reservationId: reservation.id,
+      enforceContinuationOwnership: false,
+      now: new Date(),
+      dispatch: async () => {
+        dispatchedCalls += 1;
+        return "fast-dispatched";
+      },
+    });
+    const gateAfter = readCombinedMeter();
+
+    expect(outcome.dispatched).toBe(true);
+    if (outcome.dispatched) {
+      expect(await outcome.resultPromise).toBe("fast-dispatched");
+    }
+    expect(dispatchedCalls).toBe(1);
+    expect(gateAfter.statements - gateBefore.statements).toBe(1);
+    expect(gateAfter.waits - gateBefore.waits).toBe(1);
+    expect(gateAfter.transactions - gateBefore.transactions).toBe(0);
+    expect(gateAfter.waits - resBefore.waits).toBe(2);
+
+    const [updatedRun] = await db
+      .select({
+        costAccountingPending: heartbeatRuns.costAccountingPending,
+        usageJson: heartbeatRuns.usageJson,
+      })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, fixture.runId));
+    expect(updatedRun?.costAccountingPending).toBe(true);
+    const budgetDispatch = (updatedRun?.usageJson as Record<string, unknown> | null)?.budgetDispatch as
+      | Record<string, unknown>
+      | undefined;
+    expect(budgetDispatch?.reservationId).toBe(reservation.id);
+    expect(typeof budgetDispatch?.admittedAt).toBe("string");
+    expect(typeof budgetDispatch?.handedOffAt).toBe("string");
+  });
+
+  it("still blocks dispatch when attempted_runs hard-stop, billed_cents hard-stop, scope pauses, or stale execution locks apply", async () => {
+    const { db, seedFixture } = harness;
+    const budgets = budgetService(db);
+    const adapter = createPostgresRunDispatchAdapter(db);
+
+    {
+      const fixture = await seedFixture({ runStatus: "running" });
+      await db.update(issues).set({ executionRunId: fixture.runId }).where(eq(issues.id, fixture.issueId));
+      const reservation = await reserveRunBudget(
+        db,
+        fixture.companyId,
+        fixture.runId,
+        null,
+        { issueId: fixture.issueId },
+        undefined,
+        fixture.agentId,
+      );
+      await budgets.upsertPolicy(
+        fixture.companyId,
+        {
+          scopeType: "company",
+          scopeId: fixture.companyId,
+          metric: "attempted_runs",
+          windowKind: "rolling_24h",
+          amount: 1,
+          warnPercent: 80,
+          hardStopEnabled: true,
+        },
+        fixture.userId,
+      );
+      await budgets.recordRunAttempt(fixture.companyId, {
+        agentId: fixture.agentId,
+        triggerKind: "manual",
+      });
+      const invocationBlock = await budgets.getInvocationBlock(fixture.companyId, fixture.agentId, {
+        issueId: fixture.issueId,
+        projectId: null,
+      });
+      expect(invocationBlock?.cause).toBe("budget_exhausted");
+
+      let dispatched = false;
+      const blocked = await adapter.dispatchResolvedInteractionIfCurrent({
+        companyId: fixture.companyId,
+        runId: fixture.runId,
+        expectedStatus: "running",
+        reservationId: reservation.id,
+        enforceContinuationOwnership: true,
+        now: new Date(),
+        dispatch: async () => {
+          dispatched = true;
+          return "should-not-dispatch";
+        },
+      });
+      expect(dispatched).toBe(false);
+      expect(blocked.dispatched).toBe(false);
+      expect("admissionBlockReason" in blocked && blocked.admissionBlockReason).toBeTruthy();
+    }
+
+    {
+      const fixture = await seedFixture({ runStatus: "running" });
+      await db.update(issues).set({ executionRunId: fixture.runId }).where(eq(issues.id, fixture.issueId));
+      const reservation = await reserveRunBudget(
+        db,
+        fixture.companyId,
+        fixture.runId,
+        null,
+        { issueId: fixture.issueId },
+        undefined,
+        fixture.agentId,
+      );
+      await budgets.upsertPolicy(
+        fixture.companyId,
+        {
+          scopeType: "agent",
+          scopeId: fixture.agentId,
+          metric: "billed_cents",
+          windowKind: "calendar_month_utc",
+          amount: 100,
+          warnPercent: 80,
+          hardStopEnabled: true,
+        },
+        fixture.userId,
+      );
+      await db.insert(costEvents).values({
+        companyId: fixture.companyId,
+        agentId: fixture.agentId,
+        usageKind: "agent",
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "authoritative",
+        model: "gpt-5",
+        inputTokens: 100,
+        outputTokens: 100,
+        costCents: 150,
+        occurredAt: new Date(),
+      });
+
+      let dispatched = false;
+      const blocked = await adapter.dispatchResolvedInteractionIfCurrent({
+        companyId: fixture.companyId,
+        runId: fixture.runId,
+        expectedStatus: "running",
+        reservationId: reservation.id,
+        enforceContinuationOwnership: true,
+        now: new Date(),
+        dispatch: async () => {
+          dispatched = true;
+          return "should-not-dispatch";
+        },
+      });
+      expect(dispatched).toBe(false);
+      expect(blocked.dispatched).toBe(false);
+      expect("admissionBlockReason" in blocked && blocked.admissionBlockReason).toBeTruthy();
+    }
+
+    {
+      const companyPaused = await seedFixture({ runStatus: "running" });
+      const res1 = await reserveRunBudget(
+        db,
+        companyPaused.companyId,
+        companyPaused.runId,
+        null,
+        {},
+        undefined,
+        companyPaused.agentId,
+      );
+      await db
+        .update(companies)
+        .set({ pausedAt: new Date(), status: "paused" })
+        .where(eq(companies.id, companyPaused.companyId));
+      let dispatched1 = false;
+      const blocked1 = await adapter.dispatchResolvedInteractionIfCurrent({
+        companyId: companyPaused.companyId,
+        runId: companyPaused.runId,
+        expectedStatus: "running",
+        reservationId: res1.id,
+        enforceContinuationOwnership: false,
+        now: new Date(),
+        dispatch: async () => {
+          dispatched1 = true;
+          return "nope";
+        },
+      });
+      expect(dispatched1).toBe(false);
+      expect(blocked1).toMatchObject({ dispatched: false });
+
+      const agentPaused = await seedFixture({ runStatus: "running" });
+      const res2 = await reserveRunBudget(
+        db,
+        agentPaused.companyId,
+        agentPaused.runId,
+        null,
+        {},
+        undefined,
+        agentPaused.agentId,
+      );
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentPaused.agentId));
+      let dispatched2 = false;
+      const blocked2 = await adapter.dispatchResolvedInteractionIfCurrent({
+        companyId: agentPaused.companyId,
+        runId: agentPaused.runId,
+        expectedStatus: "running",
+        reservationId: res2.id,
+        enforceContinuationOwnership: false,
+        now: new Date(),
+        dispatch: async () => {
+          dispatched2 = true;
+          return "nope";
+        },
+      });
+      expect(dispatched2).toBe(false);
+      expect(blocked2).toMatchObject({
+        dispatched: false,
+        admissionBlockReason: expect.stringContaining("Agent is paused"),
+      });
+    }
+
+    {
+      const stale = await seedFixture({ runStatus: "running" });
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, stale.issueId));
+      const reservation = await reserveRunBudget(
+        db,
+        stale.companyId,
+        stale.runId,
+        null,
+        { issueId: stale.issueId },
+        undefined,
+        stale.agentId,
+      );
+      let dispatched = false;
+      const cancelled = await adapter.dispatchResolvedInteractionIfCurrent({
+        companyId: stale.companyId,
+        runId: stale.runId,
+        expectedStatus: "running",
+        reservationId: reservation.id,
+        enforceContinuationOwnership: true,
+        now: new Date(),
+        dispatch: async () => {
+          dispatched = true;
+          return "should-not-dispatch";
+        },
+      });
+      expect(dispatched).toBe(false);
+      expect(cancelled.dispatched).toBe(false);
+      if (!cancelled.dispatched && "cancellation" in cancelled) {
+        expect(cancelled.cancellation.outcome).toBe("cancelled");
+      }
+      const [cancelledRun] = await db
+        .select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, stale.runId));
+      expect(cancelledRun?.status).toBe("cancelled");
+      expect(cancelledRun?.errorCode).toBe("issue_execution_lock_changed");
+      const [skippedWake] = await db
+        .select({ status: agentWakeupRequests.status })
+        .from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, stale.wakeupRequestId));
+      expect(skippedWake?.status).toBe("skipped");
+    }
+
+    {
+      const terminalCont = await seedFixture({ runStatus: "running" });
+      await db
+        .update(heartbeatRuns)
+        .set({ contextSnapshot: { issueId: terminalCont.issueId, wakeReason: "issue_assigned" } })
+        .where(eq(heartbeatRuns.id, terminalCont.runId));
+      await db
+        .update(issues)
+        .set({ executionRunId: terminalCont.runId, status: "cancelled" })
+        .where(eq(issues.id, terminalCont.issueId));
+      const reservation = await reserveRunBudget(
+        db,
+        terminalCont.companyId,
+        terminalCont.runId,
+        null,
+        { issueId: terminalCont.issueId },
+        undefined,
+        terminalCont.agentId,
+      );
+      let dispatched = false;
+      const cancelled = await adapter.dispatchResolvedInteractionIfCurrent({
+        companyId: terminalCont.companyId,
+        runId: terminalCont.runId,
+        expectedStatus: "running",
+        reservationId: reservation.id,
+        enforceContinuationOwnership: true,
+        now: new Date(),
+        dispatch: async () => {
+          dispatched = true;
+          return "should-not-dispatch";
+        },
+      });
+      expect(dispatched).toBe(false);
+      expect(cancelled.dispatched).toBe(false);
+      const [cancelledRun] = await db
+        .select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, terminalCont.runId));
+      expect(cancelledRun?.status).toBe("cancelled");
+      expect(cancelledRun?.errorCode).toBe("issue_terminal_status");
+    }
   });
 });

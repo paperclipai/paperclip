@@ -1,5 +1,13 @@
 import { z } from "zod";
 import { AI_PROVIDER_PLUGIN_HARNESSES, aiProviderPluginSlug } from "./ai-provider-plugin.js";
+import {
+  awsAgentCoreConnectionConfigSchema,
+  resolveAwsAgentCoreRegionEndpoints,
+} from "./aws-agentcore.js";
+import {
+  microsoftFoundryConnectionConfigSchema,
+  parseMicrosoftFoundryProjectEndpoint,
+} from "./microsoft-foundry.js";
 
 function parseIpv4Octets(hostname: string): [number, number, number, number] | null {
   const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
@@ -41,12 +49,24 @@ export function boundlessApiOrigin(region?: string | null): string {
     : "https://api.inference.boundless.network";
 }
 
+export const YOUCOM_API_ORIGIN = "https://api.you.com";
+
 const AWS_REGION_PATTERN = /^[a-z]{2}(?:-[a-z]+)+-\d$/;
 
 /** Value-free routing stored on the connection, never supplied by an agent binding. */
 export const aiProviderRoutingSchema = z
   .object({
-    kind: z.enum(["openrouter", "bedrock", "boundless", "gateway", "local", "plugin"]),
+    kind: z.enum([
+      "openrouter",
+      "bedrock",
+      "boundless",
+      "youcom-inference",
+      "microsoft-foundry",
+      "aws-agentcore",
+      "gateway",
+      "local",
+      "plugin",
+    ]),
     protocol: z.enum(["responses", "messages", "chat", "bedrock"]),
     baseUrl: z.string().trim().max(2048).optional(),
     auth: z
@@ -58,6 +78,8 @@ export const aiProviderRoutingSchema = z
       .min(1)
       .max(32)
       .optional(),
+    foundry: microsoftFoundryConnectionConfigSchema.optional(),
+    awsAgentcore: awsAgentCoreConnectionConfigSchema.optional(),
     pluginKey: z.string().trim().min(1).max(160).optional(),
     harnesses: z.array(z.enum(AI_PROVIDER_PLUGIN_HARNESSES)).min(1).max(8).optional(),
     models: z
@@ -92,6 +114,10 @@ export const aiProviderRoutingSchema = z
       (route.region && route.kind !== "boundless")
     )
       invalid("AWS settings require Bedrock.");
+    if (route.kind === "youcom-inference" &&
+        (route.baseUrl !== undefined || route.auth !== "bearer" || route.protocol !== "chat")) {
+      invalid("You.com uses its official inference endpoint and a bearer API key.");
+    }
     if (route.kind === "boundless") {
       if (
         route.baseUrl ||
@@ -99,6 +125,40 @@ export const aiProviderRoutingSchema = z
         (route.region !== undefined && !(BOUNDLESS_REGIONS as readonly string[]).includes(route.region))
       )
         invalid("Boundless uses its official US or EU endpoint and an API key.");
+    }
+    if (route.kind === "microsoft-foundry") {
+      if (
+        !route.foundry ||
+        route.baseUrl ||
+        route.region ||
+        route.auth !== "bearer" ||
+        route.protocol === "bedrock"
+      ) {
+        invalid("Microsoft Foundry requires a valid Foundry project configuration and bearer runtime auth.");
+      } else if (!parseMicrosoftFoundryProjectEndpoint(route.foundry.projectEndpoint)) {
+        invalid(
+          "Microsoft Foundry project endpoint must be https://<account>.services.ai.azure.com/api/projects/<project>.",
+        );
+      }
+    } else if (route.foundry) {
+      invalid("Microsoft Foundry settings require kind 'microsoft-foundry'.");
+    }
+    if (route.kind === "aws-agentcore") {
+      if (
+        !route.awsAgentcore ||
+        route.baseUrl ||
+        route.region ||
+        route.auth !== "bearer" ||
+        route.protocol === "bedrock"
+      ) {
+        invalid(
+          "AWS Bedrock & AgentCore requires a valid AWS configuration and bearer runtime auth.",
+        );
+      } else if (!resolveAwsAgentCoreRegionEndpoints(route.awsAgentcore.region)) {
+        invalid("AWS Bedrock & AgentCore requires a valid AWS region.");
+      }
+    } else if (route.awsAgentcore) {
+      invalid("AWS Bedrock & AgentCore settings require kind 'aws-agentcore'.");
     }
     if (route.kind === "plugin") {
       if (!route.pluginKey || route.baseUrl || route.region || route.auth !== "bearer" || route.protocol === "bedrock") {
@@ -165,6 +225,13 @@ export function aiRoutingHarness(
     )[String(runner)] ?? "unsupported"
   );
 }
+/** Plugin Runner transfers a routed URL and key only for OpenCode. */
+export function supportsYouComInference(harness: string, pluginRunner: boolean): boolean {
+  return pluginRunner
+    ? harness === "opencode_local"
+    : ["claude_local", "codex_local", "opencode_local", "hermes_local"].includes(harness);
+}
+
 export function isAiRoutingCompatible(
   route: AiProviderRouting,
   harness: string,
@@ -178,11 +245,20 @@ export function isAiRoutingCompatible(
       "pi_local",
       "hermes_local",
     ].includes(harness);
+  if (route.kind === "youcom-inference") return supportsYouComInference(harness, false);
   if (route.kind === "boundless")
     return [
       "claude_local",
       "codex_local",
       "opencode_local",
+      "hermes_local",
+    ].includes(harness);
+  if (route.kind === "microsoft-foundry" || route.kind === "aws-agentcore")
+    return [
+      "claude_local",
+      "codex_local",
+      "opencode_local",
+      "pi_local",
       "hermes_local",
     ].includes(harness);
   const protocolCompatible =
@@ -200,12 +276,38 @@ export function isAiRoutingCompatible(
 export function aiRoutingBaseUrl(
   route: AiProviderRouting,
   harness: string,
+  options: { allowLoopbackHttpForTest?: boolean } = {},
 ): string {
   if (route.kind === "openrouter") {
     return `https://openrouter.ai/api${harness === "claude_local" ? "" : "/v1"}`;
   }
   if (route.kind === "boundless") {
     return `${boundlessApiOrigin(route.region)}${harness === "claude_local" ? "" : "/v1"}`;
+  }
+  if (route.kind === "youcom-inference") {
+    return harness === "claude_local" ? YOUCOM_API_ORIGIN : `${YOUCOM_API_ORIGIN}/v1`;
+  }
+  if (route.kind === "microsoft-foundry") {
+    if (route.baseUrl) return route.baseUrl.replace(/\/+$/, "");
+    const parsed = route.foundry
+      ? parseMicrosoftFoundryProjectEndpoint(route.foundry.projectEndpoint, {
+          allowLoopbackHttpForTest: Boolean(options.allowLoopbackHttpForTest),
+        })
+      : null;
+    if (!parsed) return "";
+    return harness === "claude_local"
+      ? `${parsed.accountOrigin}/anthropic`
+      : parsed.openAiBaseUrl;
+  }
+  if (route.kind === "aws-agentcore") {
+    if (route.baseUrl) return route.baseUrl.replace(/\/+$/, "");
+    const endpoints = route.awsAgentcore
+      ? resolveAwsAgentCoreRegionEndpoints(route.awsAgentcore.region)
+      : null;
+    if (!endpoints) return "";
+    return harness === "claude_local"
+      ? `${endpoints.bedrockRuntimeOrigin}/anthropic`
+      : endpoints.openAiBaseUrl;
   }
   return (route.baseUrl ?? "").replace(/\/+$/, "");
 }
@@ -215,7 +317,18 @@ export function aiRoutingModel(
   harness: string,
   model: string,
 ): string {
-  if (!model || (harness !== "opencode_local" && !(harness === "pi_local" && route.kind === "openrouter"))) return model;
+  if (
+    !model ||
+    (harness !== "opencode_local" &&
+      !(
+        harness === "pi_local" &&
+        (route.kind === "openrouter" ||
+          route.kind === "microsoft-foundry" ||
+          route.kind === "aws-agentcore")
+      ))
+  ) {
+    return model;
+  }
   const prefix = route.kind === "openrouter" ? "openrouter" : "paperclip";
   return model.startsWith(`${prefix}/`) ? model : `${prefix}/${model}`;
 }
@@ -236,7 +349,7 @@ export function aiConnectionCatalogSlug(provider: string, routing?: Pick<AiProvi
 
 /** Direct catalog setup presets; legacy gateway links still open their existing setup. */
 export function aiProviderSetupPreset(source: string | null): {
-  provider: "openrouter" | "bedrock" | "boundless" | "gateway" | "local" | "google";
+  provider: "openrouter" | "bedrock" | "boundless" | "youcom-inference" | "microsoft-foundry" | "aws-agentcore" | "gateway" | "local" | "google";
   protocol?: AiProviderRouting["protocol"];
   label?: string;
 } | undefined {
@@ -248,7 +361,7 @@ export function aiProviderSetupPreset(source: string | null): {
     case "google":
     case "google-ai":
       return { provider: "google", label: "Antigravity" };
-    case "openrouter": case "bedrock": case "boundless": case "gateway": case "local": return { provider: source };
+    case "openrouter": case "bedrock": case "boundless": case "youcom-inference": case "microsoft-foundry": case "aws-agentcore": case "gateway": case "local": return { provider: source };
     default: return undefined;
   }
 }

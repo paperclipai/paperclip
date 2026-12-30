@@ -676,6 +676,7 @@ export interface CancelledTurnSettlement {
 }
 
 export interface HarnessSession {
+  readonly replaysSettledResult?: true;
   supportsTurnReasoning?(): boolean;
   downloadAttachment?: DownloadRunnerAttachment;
   turnControlCapabilities?(): NativeTurnControlCapabilities | null;
@@ -691,6 +692,8 @@ export interface HarnessSession {
     message: NativeUserMessage;
     /** Set by orchestration only after successful provider-session recovery. */
     continuation?: true;
+    /** Set by orchestration only for the one-shot in-session disposition-only recovery turn. */
+    dispositionOnlyRecovery?: true;
     requestedCollaborationMode?: "default" | "plan";
     /** OpenCode/OpenRouter only. Applies to this turn, never subsequent turns. */
     reasoningMode?: "default" | "disabled";
@@ -745,6 +748,8 @@ export interface HarnessSession {
   reconcile?(): Promise<Record<string, unknown>>;
   usage?(): Promise<Record<string, unknown> | null>;
   transcript?(): Promise<HarnessTranscriptSnapshot>;
+  /** Synchronously check latched integrity at completion admission. False requires the normal snapshot probe. */
+  checkProtocolIntegrityIfIdle?(): boolean;
   snapshot(): Promise<PersistedHarnessSession>;
   boundarySnapshot?(sourceSeq: number): PersistedHarnessSession | null;
   /** Return the confirmed released source, or false when active use was not released. */
