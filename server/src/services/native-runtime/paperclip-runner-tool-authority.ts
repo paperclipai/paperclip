@@ -1,6 +1,7 @@
 import { RENDERED_TASK_MARKDOWN_KEYS } from "../../lib/task-markdown-context.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
 import { canActorReadPrivateAgent, filterReadableAgentsForPrivacy } from "../agent-privacy.js";
+import { attentionNeutralRunUpdate } from "../attention-live-invalidation.js";
 import { authorizationDeniedDetails } from "../authorization.js";
 import { loadAuthorizedTaskProjectContext } from "../project-context.js";
 import { budgetServiceInTransaction } from "../budgets.js";
@@ -1855,7 +1856,7 @@ export class PaperclipRunnerToolAuthority {
       }
       if (Object.keys(receipts).length >= 1000) throw badRequest("Workspace mutation limit reached");
       receipts[key] = { digest, tool: call.tool, state: "pending" };
-      await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, bridgeToolReceipts: receipts } }).where(eq(heartbeatRuns.id, this.binding.runId));
+      await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, bridgeToolReceipts: receipts } })).where(eq(heartbeatRuns.id, this.binding.runId));
       return null;
     });
     if (prior) return prior.result;
@@ -1865,7 +1866,7 @@ export class PaperclipRunnerToolAuthority {
       const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId))).for("no key update");
       const resultJson = record(run?.resultJson), receipts = record(resultJson.bridgeToolReceipts);
       receipts[key] = { digest, tool: call.tool, state: "completed", result };
-      await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, bridgeToolReceipts: receipts } }).where(eq(heartbeatRuns.id, this.binding.runId));
+      await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, bridgeToolReceipts: receipts } })).where(eq(heartbeatRuns.id, this.binding.runId));
     });
     await logActivity(this.db, { companyId: this.binding.companyId, actorType: "agent", actorId: this.binding.agentId, runId: this.binding.runId,
       action: "runner.workspace_operation", entityType: "issue", entityId: this.binding.issueId, details: { tool: call.tool, requestFingerprint: digest, outcome: record(result).outcome ?? "completed" } });
@@ -1970,7 +1971,7 @@ export class PaperclipRunnerToolAuthority {
       assertRunnerApiDispatchable(operation, input, record(value));
       if (Object.keys(receipts).length >= 512) throw badRequest("Run API mutation limit reached");
       receipts[key] = { digest, operationId: operation.operationId, state: "pending" };
-      await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, apiToolReceipts: receipts } }).where(eq(heartbeatRuns.id, this.binding.runId));
+      await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, apiToolReceipts: receipts } })).where(eq(heartbeatRuns.id, this.binding.runId));
       return null;
     });
     if (prior) return prior.result;
@@ -1992,7 +1993,7 @@ export class PaperclipRunnerToolAuthority {
       const resultJson = record(run?.resultJson);
       const receipts = record(resultJson.apiToolReceipts);
       receipts[key] = { digest, operationId: operation.operationId, state: "completed", ...storedResult };
-      await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, apiToolReceipts: receipts } }).where(eq(heartbeatRuns.id, this.binding.runId));
+      await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, apiToolReceipts: receipts } })).where(eq(heartbeatRuns.id, this.binding.runId));
     });
     return result;
   }
@@ -2079,10 +2080,10 @@ export class PaperclipRunnerToolAuthority {
     receipt: Record<string, unknown>,
     claim = false,
   ) {
-    return this.db.update(heartbeatRuns).set({
+    return this.db.update(heartbeatRuns).set(attentionNeutralRunUpdate({
       resultJson: sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), '{proposePullRequestReceipts}',
         coalesce(${heartbeatRuns.resultJson} -> 'proposePullRequestReceipts', '{}'::jsonb) || ${JSON.stringify({ [key]: { digest, ...receipt } })}::jsonb)`,
-    }).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId),
+    })).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId),
       ...(claim ? [sql`not (coalesce(${heartbeatRuns.resultJson} -> 'proposePullRequestReceipts', '{}'::jsonb) ? ${key})`] : [])))
       .returning({ id: heartbeatRuns.id });
   }
@@ -2373,10 +2374,10 @@ export class PaperclipRunnerToolAuthority {
     const apiKey = await connections.credential(connection, 0, { responsibleUserId: current.run.responsibleUserId, actorType: "agent",
       actorId: this.binding.agentId, issueId: this.binding.issueId, heartbeatRunId: this.binding.runId });
     if (!apiKey) throw forbidden("Image generation needs an OpenAI API key");
-    const setReceipt = (receipt: Record<string, unknown>, claim = false) => this.db.update(heartbeatRuns).set({
+    const setReceipt = (receipt: Record<string, unknown>, claim = false) => this.db.update(heartbeatRuns).set(attentionNeutralRunUpdate({
       resultJson: sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), '{imageToolReceipts}',
         coalesce(${heartbeatRuns.resultJson} -> 'imageToolReceipts', '{}'::jsonb) || ${JSON.stringify({ [key]: { digest, ...receipt } })}::jsonb)`,
-    }).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId),
+    })).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId),
       ...(claim ? [sql`not (coalesce(${heartbeatRuns.resultJson} -> 'imageToolReceipts', '{}'::jsonb) ? ${key})`] : [])))
       .returning({ id: heartbeatRuns.id });
     // Claim the call before spending; a concurrent duplicate replays the winner.
@@ -2480,10 +2481,10 @@ export class PaperclipRunnerToolAuthority {
     const message = typeof charge.destination === "string"
       ? `An earlier attempt generated the image but did not confirm saving it. Check whether ${charge.destination} exists in the workspace before generating another.`
       : "An earlier image request may have been billed but returned no usable image.";
-    await this.db.update(heartbeatRuns).set({
+    await this.db.update(heartbeatRuns).set(attentionNeutralRunUpdate({
       resultJson: sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), '{imageToolReceipts}',
         coalesce(${heartbeatRuns.resultJson} -> 'imageToolReceipts', '{}'::jsonb) || ${JSON.stringify({ [key]: { ...receipt, state: "failed", error: message } })}::jsonb)`,
-    }).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId)));
+    })).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId)));
     throw badRequest(message);
   }
 
@@ -2653,14 +2654,14 @@ export class PaperclipRunnerToolAuthority {
           const resultJson = record(run.resultJson);
           const used = resultJson.apiResponseCaptureBytes;
           if (typeof used !== "number" || !Number.isSafeInteger(used) || used < RUNNER_API_RESPONSE_MAX_BYTES) return;
-          await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, apiResponseCaptureBytes: used - RUNNER_API_RESPONSE_MAX_BYTES + completedBytes } }).where(eq(heartbeatRuns.id, run.id));
+          await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, apiResponseCaptureBytes: used - RUNNER_API_RESPONSE_MAX_BYTES + completedBytes } })).where(eq(heartbeatRuns.id, run.id));
         }));
       } finally { release(); }
     } };
   }
 
   async #insertApiCaptureReservation(tx: Db, resultJson: Record<string, unknown>, used: number): Promise<string> {
-    await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, apiResponseCaptureBytes: used + RUNNER_API_RESPONSE_MAX_BYTES } }).where(eq(heartbeatRuns.id, this.binding.runId));
+    await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, apiResponseCaptureBytes: used + RUNNER_API_RESPONSE_MAX_BYTES } })).where(eq(heartbeatRuns.id, this.binding.runId));
     const [reservation] = await tx.insert(runnerApiResponseReservations).values({ companyId: this.binding.companyId, runId: this.binding.runId, reservedBytes: RUNNER_API_RESPONSE_MAX_BYTES }).returning({ id: runnerApiResponseReservations.id });
     return reservation.id;
   }
@@ -4916,7 +4917,7 @@ export class PaperclipRunnerToolAuthority {
         }
         if (Object.keys(attempts).length >= 512) throw badRequest("Run instruction mutation limit reached");
         attempts[key] = { operationId: tool, inputDigest: digest, targetAgentId };
-        await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, instructionToolAttempts: attempts } })
+        await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, instructionToolAttempts: attempts } }))
           .where(eq(heartbeatRuns.id, this.binding.runId));
         await tx.insert(activityLog).values({
           companyId: this.binding.companyId, actorType: "agent", actorId: this.binding.agentId,
@@ -4961,7 +4962,7 @@ export class PaperclipRunnerToolAuthority {
                 throw new Error("instruction_failure_receipt_conflict");
               }
               attempts[key] = { ...prior, failure };
-              await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, instructionToolAttempts: attempts } })
+              await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, instructionToolAttempts: attempts } }))
                 .where(eq(heartbeatRuns.id, this.binding.runId));
             });
           } catch (persistenceError) {
@@ -5099,10 +5100,10 @@ export class PaperclipRunnerToolAuthority {
         } satisfies ToolReceipt;
         await tx
           .update(heartbeatRuns)
-          .set({
+          .set(attentionNeutralRunUpdate({
             resultJson: { ...resultJson, semanticToolReceipts: receipts },
             updatedAt: new Date(),
-          })
+          }))
           .where(eq(heartbeatRuns.id, this.binding.runId));
         options.onBeforeCommit?.();
         return result;
@@ -5347,7 +5348,7 @@ export class PaperclipRunnerToolAuthority {
       }
       await tx
         .update(heartbeatRuns)
-        .set({ resultJson: { ...resultJson, scriptToolReceipts: receipts } })
+        .set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, scriptToolReceipts: receipts } }))
         .where(eq(heartbeatRuns.id, this.binding.runId));
     });
   }
@@ -5573,7 +5574,7 @@ export class PaperclipRunnerToolAuthority {
         }
         await tx
           .update(heartbeatRuns)
-          .set({ resultJson: { ...resultJson, scriptToolReceipts: receipts } })
+          .set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, scriptToolReceipts: receipts } }))
           .where(eq(heartbeatRuns.id, this.binding.runId));
         return null;
       });

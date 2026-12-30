@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { LIVE_EVENT_TYPES, type LiveEventType } from "@paperclipai/shared";
 import {
   ATTENTION_NEUTRAL_LIVE_EVENT_TYPES,
+  attentionNeutralRunUpdate,
   attentionSummaryClearCauseForLiveEvent,
   attentionSummaryClearCauseForMutation,
   mutationChangedNoRows,
@@ -9,6 +10,7 @@ import {
   shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert,
   shouldInvalidateAttentionSummaryForHeartbeatRunUpdate,
   shouldInvalidateAttentionSummaryForLiveEvent,
+  shouldInvalidateAttentionSummaryForWakeupUpdate,
 } from "./attention-live-invalidation.js";
 
 describe("shouldInvalidateAttentionSummaryForLiveEvent", () => {
@@ -164,5 +166,40 @@ describe("mutationChangedNoRows", () => {
     expect(mutationChangedNoRows([], true)).toBe(true);
     expect(mutationChangedNoRows([{}], true)).toBe(false);
     for (const unknown of [[], undefined, null, {}]) expect(mutationChangedNoRows(unknown, false)).toBe(false);
+  });
+});
+
+describe("writes that cannot change the attention summary", () => {
+  it("skips tool gateway audit activity and keeps every other activity", () => {
+    const logged = (action: unknown) => shouldInvalidateAttentionSummaryForLiveEvent({ type: "activity.logged", payload: { action } });
+    for (const action of ["call_allowed", "call_completed", "discovery", "session_created"]) {
+      expect(logged(`tool_gateway.${action}`)).toBe(false);
+    }
+    expect(logged("tool_gateway.call_deferred")).toBe(true);
+    expect(logged("cost.reported")).toBe(true);
+    expect(logged("issue.updated")).toBe(true);
+    expect(logged(undefined)).toBe(true);
+  });
+
+  it("skips a wakeup write only when it changes nothing but updatedAt", () => {
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ updatedAt: new Date(0) })).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ updatedAt: new Date(0), status: "queued" })).toBe(true);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({ updatedAt: new Date(0), payload: {} })).toBe(true);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate({})).toBe(true);
+    expect(shouldInvalidateAttentionSummaryForWakeupUpdate(undefined)).toBe(true);
+  });
+
+  it("skips a run result write only when the writer marks that object", () => {
+    const set = { resultJson: { apiToolReceipts: {} } };
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate(set)).toBe(true);
+    expect(attentionNeutralRunUpdate(set)).toBe(set);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate(set)).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ ...set })).toBe(true);
+  });
+
+  it("skips session and delivery bookkeeping on runs", () => {
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ sessionIdAfter: "s", nativePhase: "p" })).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ executionStatusDeliveryId: null })).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ executionStatusDeliveryId: null, status: "failed" })).toBe(true);
   });
 });
