@@ -317,15 +317,15 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
 
     const MAX_MATCH_WORK = chatCount * 3;
     let matchWorkCount = 0;
-    const originalFuzzy = searchableSelect.fuzzyTextMatchesQuery;
+    const originalScoreFields = searchableSelect.scoreFuzzyTextFields;
     const matchSpy = vi
-      .spyOn(searchableSelect, "fuzzyTextMatchesQuery")
-      .mockImplementation((text, query) => {
+      .spyOn(searchableSelect, "scoreFuzzyTextFields")
+      .mockImplementation((fields, query) => {
         matchWorkCount += 1;
         if (matchWorkCount > MAX_MATCH_WORK) {
           throw new Error(`Runaway chat picker match work: ${matchWorkCount} > ${MAX_MATCH_WORK}`);
         }
-        return originalFuzzy(text, query);
+        return originalScoreFields(fields, query);
       });
 
     const harness = mountElement(<ProjectContextSection project={projectFixture} />);
@@ -613,15 +613,15 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
 
     const MAX_MATCH_WORK = itemCount * 4;
     let matchWorkCount = 0;
-    const originalFuzzy = searchableSelect.fuzzyTextMatchesQuery;
+    const originalScoreFields = searchableSelect.scoreFuzzyTextFields;
     const matchSpy = vi
-      .spyOn(searchableSelect, "fuzzyTextMatchesQuery")
-      .mockImplementation((text, query) => {
+      .spyOn(searchableSelect, "scoreFuzzyTextFields")
+      .mockImplementation((fields, query) => {
         matchWorkCount += 1;
         if (matchWorkCount > MAX_MATCH_WORK) {
           throw new Error(`Runaway picker match work: ${matchWorkCount} > ${MAX_MATCH_WORK}`);
         }
-        return originalFuzzy(text, query);
+        return originalScoreFields(fields, query);
       });
 
     const chatsHarness = mountElement(
@@ -654,6 +654,7 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
       });
       expect(matchWorkCount).toBeLessThanOrEqual(itemCount);
       expect(document.body.textContent).toContain("Thread 240");
+      await chatsHarness.unmount();
 
       await artifactsHarness.mount();
       const beforeArtifactSearch = matchWorkCount;
@@ -1334,12 +1335,12 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
     });
 
     let matchWorkCount = 0;
-    const originalFuzzy = searchableSelect.fuzzyTextMatchesQuery;
+    const originalScoreRepo = searchableSelect.scorePreparedProjectRepository;
     const matchSpy = vi
-      .spyOn(searchableSelect, "fuzzyTextMatchesQuery")
-      .mockImplementation((text, query) => {
+      .spyOn(searchableSelect, "scorePreparedProjectRepository")
+      .mockImplementation((prepared, query) => {
         matchWorkCount += 1;
-        return originalFuzzy(text, query);
+        return originalScoreRepo(prepared, query);
       });
 
     const harness = mountElement(
