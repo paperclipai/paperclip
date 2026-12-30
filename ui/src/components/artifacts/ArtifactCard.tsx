@@ -5,7 +5,7 @@ import { Link } from "@/lib/router";
 import { cn, formatDate } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useNearViewport } from "./v1/ArtifactPrint";
-import { withArtifactThumbnailSize } from "./thumbnail-url";
+import { withArtifactThumbnailSize, withVideoThumbnailFragment } from "./thumbnail-url";
 
 interface ArtifactCardProps {
   artifact: CompanyArtifact;
@@ -119,8 +119,8 @@ function VideoPreview({ artifact }: { artifact: PreviewArtifact }) {
   return (
     <PreviewFrame frameRef={frameRef} className="bg-black">
       <video
-        src={videoNear ? artifact.contentPath : undefined}
-        preload="none"
+        src={videoNear ? withVideoThumbnailFragment(artifact.contentPath) : undefined}
+        preload={videoNear ? "metadata" : "none"}
         muted
         playsInline
         data-frame-ready={frameReady ? "true" : "false"}

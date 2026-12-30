@@ -1,8 +1,9 @@
 import { Play } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type RefObject, type SyntheticEvent } from "react";
+import { cn } from "@/lib/utils";
 import { DEFAULT_ASPECT, MIN_PRINT_ASPECT, PRINT_PLAY, SINGLE_BOX, type FitBox } from "./geometry";
 import type { ArtifactSubject } from "./kinds";
-import { withArtifactThumbnailSize } from "../thumbnail-url";
+import { withArtifactThumbnailSize, withVideoThumbnailFragment } from "../thumbnail-url";
 
 /**
  * A photo print: the picture inside a white border with a 6px radius and a
@@ -101,6 +102,12 @@ export function ArtifactPrint({
   const print = size ?? fitPrint(ownAspect, SINGLE_BOX);
   const needsVideoPreview = subject.kind === "video" && !subject.thumbnailUrl;
   const [printRef, videoNear] = useNearViewport<HTMLDivElement>(needsVideoPreview);
+  const [readySource, setReadySource] = useState<string | null>(null);
+  const videoSrc = needsVideoPreview && videoNear ? withVideoThumbnailFragment(subject.videoUrl) : undefined;
+  const frameReady = Boolean(videoSrc) && readySource === videoSrc;
+  const markFrameReady = () => {
+    if (videoSrc) setReadySource(videoSrc);
+  };
   return (
     <div
       ref={printRef}
@@ -110,15 +117,34 @@ export function ArtifactPrint({
     >
       {needsVideoPreview ? (
         <video
-          src={videoNear ? (subject.videoUrl ?? undefined) : undefined}
-          className="absolute inset-0 h-full w-full object-cover object-top"
+          src={videoSrc}
+          className={cn(
+            "absolute inset-0 h-full w-full object-cover object-top transition-opacity duration-150 motion-reduce:transition-none",
+            frameReady ? "opacity-100" : "opacity-0",
+          )}
           muted
           playsInline
-          preload="none"
+          preload={videoNear ? "metadata" : "none"}
+          data-frame-ready={frameReady ? "true" : "false"}
           onLoadedMetadata={(event) => {
             onOwnLoad(event);
             onMediaLoad?.(event);
+            const video = event.currentTarget;
+            if (video.readyState >= 2) {
+              markFrameReady();
+            } else if (video.currentTime === 0 && Number.isFinite(video.duration) && video.duration > 0) {
+              const seekTarget = Math.min(0.1, video.duration / 4);
+              if (seekTarget > 0) {
+                try {
+                  video.currentTime = seekTarget;
+                } catch {
+                  // Wait for loadeddata if seeking is not yet permitted.
+                }
+              }
+            }
           }}
+          onLoadedData={videoNear ? markFrameReady : undefined}
+          onSeeked={videoNear ? markFrameReady : undefined}
           onError={onMediaError}
         />
       ) : (
