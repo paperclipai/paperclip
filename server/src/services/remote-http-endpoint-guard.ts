@@ -17,6 +17,12 @@ export type RemoteHttpEndpointGuardOptions = {
   allowPrivateNetwork?: boolean;
   dnsTimeoutMs?: number;
   lookup?: RemoteHttpEndpointLookup;
+  /**
+   * Cache default `dns.lookup` results by hostname for 60 s to avoid starving
+   * the libuv thread pool during heavy file I/O (callers that require a fresh
+   * DNS check on every request leave this unset / false).
+   */
+  useDnsCache?: boolean;
 };
 
 export type RemoteHttpEndpointErrorFactory = (message: string, code: string) => Error;
@@ -87,7 +93,9 @@ export async function resolveApprovedRemoteHttpAddresses(
     const timeoutMs = options.dnsTimeoutMs ?? DEFAULT_DNS_TIMEOUT_MS;
     results = options.lookup
       ? await lookupWithTimeout(hostname, options.lookup, timeoutMs)
-      : await cachedDefaultLookup(hostname, timeoutMs);
+      : options.useDnsCache
+        ? await cachedDefaultLookup(hostname, timeoutMs)
+        : await lookupWithTimeout(hostname, defaultLookup, timeoutMs);
   } catch (cause) {
     const failure = error("Remote MCP connection hostname could not be resolved", "remote_http_dns_failed");
     const reason = readRemoteConnectionFailure(cause) ?? classifyRemoteConnectionError(cause);

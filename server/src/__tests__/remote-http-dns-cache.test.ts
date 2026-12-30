@@ -34,17 +34,32 @@ describe("default DNS cache in resolveApprovedRemoteHttpAddresses (#28053)", () 
       .mockResolvedValueOnce([{ address: "93.184.216.35", family: 4 }]);
 
     const url = new URL("https://ttl-test.example.test/mcp");
-    const first = await resolveApprovedRemoteHttpAddresses(url, {}, guardError);
+    const first = await resolveApprovedRemoteHttpAddresses(url, { useDnsCache: true }, guardError);
     vi.advanceTimersByTime(59_999);
-    const second = await resolveApprovedRemoteHttpAddresses(url, {}, guardError);
+    const second = await resolveApprovedRemoteHttpAddresses(url, { useDnsCache: true }, guardError);
 
     expect(first).toEqual(["93.184.216.34"]);
     expect(second).toEqual(["93.184.216.34"]);
     expect(dnsLookupMock).toHaveBeenCalledTimes(1);
 
     vi.advanceTimersByTime(1);
-    const third = await resolveApprovedRemoteHttpAddresses(url, {}, guardError);
+    const third = await resolveApprovedRemoteHttpAddresses(url, { useDnsCache: true }, guardError);
     expect(third).toEqual(["93.184.216.35"]);
+    expect(dnsLookupMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not cache default lookups unless useDnsCache is enabled", async () => {
+    dnsLookupMock
+      .mockResolvedValueOnce([{ address: "93.184.216.34", family: 4 }])
+      .mockResolvedValueOnce([{ address: "93.184.216.35", family: 4 }]);
+
+    const url = new URL("https://uncached-default.example.test/mcp");
+    expect(await resolveApprovedRemoteHttpAddresses(url, {}, guardError)).toEqual([
+      "93.184.216.34",
+    ]);
+    expect(await resolveApprovedRemoteHttpAddresses(url, {}, guardError)).toEqual([
+      "93.184.216.35",
+    ]);
     expect(dnsLookupMock).toHaveBeenCalledTimes(2);
   });
 
@@ -57,16 +72,16 @@ describe("default DNS cache in resolveApprovedRemoteHttpAddresses (#28053)", () 
     const url = new URL("https://private-cache.example.test/mcp");
     const allowed = await resolveApprovedRemoteHttpAddresses(
       url,
-      { allowPrivateNetwork: true },
+      { allowPrivateNetwork: true, useDnsCache: true },
       guardError,
     );
     expect(allowed).toEqual(["93.184.216.34", "10.0.0.12"]);
 
     await expect(
-      resolveApprovedRemoteHttpAddresses(url, { allowPrivateNetwork: false }, guardError),
+      resolveApprovedRemoteHttpAddresses(url, { allowPrivateNetwork: false, useDnsCache: true }, guardError),
     ).rejects.toMatchObject({ code: "remote_http_private_endpoint" });
     await expect(
-      resolveApprovedRemoteHttpAddresses(url, { allowPrivateNetwork: false }, guardError),
+      resolveApprovedRemoteHttpAddresses(url, { allowPrivateNetwork: false, useDnsCache: true }, guardError),
     ).rejects.toMatchObject({ code: "remote_http_private_endpoint" });
 
     expect(dnsLookupMock).toHaveBeenCalledTimes(1);
@@ -80,13 +95,13 @@ describe("default DNS cache in resolveApprovedRemoteHttpAddresses (#28053)", () 
       .mockResolvedValueOnce([{ address: "93.184.216.34", family: 4 }]);
 
     const url = new URL("https://no-negative-cache.example.test/mcp");
-    await expect(resolveApprovedRemoteHttpAddresses(url, {}, guardError)).rejects.toMatchObject({
+    await expect(resolveApprovedRemoteHttpAddresses(url, { useDnsCache: true }, guardError)).rejects.toMatchObject({
       code: "remote_http_dns_failed",
     });
 
     const timeoutPromise = resolveApprovedRemoteHttpAddresses(
       url,
-      { dnsTimeoutMs: 50 },
+      { dnsTimeoutMs: 50, useDnsCache: true },
       guardError,
     );
     const timeoutAssertion = expect(timeoutPromise).rejects.toMatchObject({
@@ -95,11 +110,11 @@ describe("default DNS cache in resolveApprovedRemoteHttpAddresses (#28053)", () 
     await vi.advanceTimersByTimeAsync(50);
     await timeoutAssertion;
 
-    await expect(resolveApprovedRemoteHttpAddresses(url, {}, guardError)).rejects.toMatchObject({
+    await expect(resolveApprovedRemoteHttpAddresses(url, { useDnsCache: true }, guardError)).rejects.toMatchObject({
       code: "remote_http_dns_failed",
     });
 
-    await expect(resolveApprovedRemoteHttpAddresses(url, {}, guardError)).resolves.toEqual([
+    await expect(resolveApprovedRemoteHttpAddresses(url, { useDnsCache: true }, guardError)).resolves.toEqual([
       "93.184.216.34",
     ]);
     expect(dnsLookupMock).toHaveBeenCalledTimes(4);
@@ -111,7 +126,7 @@ describe("default DNS cache in resolveApprovedRemoteHttpAddresses (#28053)", () 
     for (let i = 0; i < 256; i += 1) {
       await resolveApprovedRemoteHttpAddresses(
         new URL(`https://cap-${i}.example.test/mcp`),
-        {},
+        { useDnsCache: true },
         guardError,
       );
     }
@@ -120,7 +135,7 @@ describe("default DNS cache in resolveApprovedRemoteHttpAddresses (#28053)", () 
     // Within capacity: hit without another lookup.
     await resolveApprovedRemoteHttpAddresses(
       new URL("https://cap-0.example.test/mcp"),
-      {},
+      { useDnsCache: true },
       guardError,
     );
     expect(dnsLookupMock).toHaveBeenCalledTimes(256);
@@ -128,14 +143,14 @@ describe("default DNS cache in resolveApprovedRemoteHttpAddresses (#28053)", () 
     // 257th distinct host clears the full map before storing the new entry.
     await resolveApprovedRemoteHttpAddresses(
       new URL("https://cap-256.example.test/mcp"),
-      {},
+      { useDnsCache: true },
       guardError,
     );
     expect(dnsLookupMock).toHaveBeenCalledTimes(257);
 
     await resolveApprovedRemoteHttpAddresses(
       new URL("https://cap-0.example.test/mcp"),
-      {},
+      { useDnsCache: true },
       guardError,
     );
     expect(dnsLookupMock).toHaveBeenCalledTimes(258);
@@ -149,10 +164,10 @@ describe("default DNS cache in resolveApprovedRemoteHttpAddresses (#28053)", () 
 
     const url = new URL("https://custom-lookup.example.test/mcp");
     expect(
-      await resolveApprovedRemoteHttpAddresses(url, { lookup: customLookup }, guardError),
+      await resolveApprovedRemoteHttpAddresses(url, { lookup: customLookup, useDnsCache: true }, guardError),
     ).toEqual(["93.184.216.34"]);
     expect(
-      await resolveApprovedRemoteHttpAddresses(url, { lookup: customLookup }, guardError),
+      await resolveApprovedRemoteHttpAddresses(url, { lookup: customLookup, useDnsCache: true }, guardError),
     ).toEqual(["93.184.216.35"]);
 
     expect(customLookup).toHaveBeenCalledTimes(2);
