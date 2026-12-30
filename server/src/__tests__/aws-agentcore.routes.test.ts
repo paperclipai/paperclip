@@ -9,6 +9,7 @@ import {
   connectionGrants,
   heartbeatRuns,
   instanceSettings,
+  teamMembers,
   toolConnectionInstalls,
   toolConnections,
   type Db,
@@ -635,7 +636,10 @@ describe("AWS Bedrock & AgentCore routes, experimental gates, ProviderApiPlaceme
     >("../services/aws-agentcore/connection-resolver.js");
     const makeResolverDb = (opts: {
       activeMember: boolean;
-      grantKind: "organization" | "user";
+      grantKind: "organization" | "user" | "team";
+      subjectTeamId?: string | null;
+      audience?: Array<{ grantId: string; subjectType: string; subjectId: string }>;
+      teamIds?: string[];
       installs: Array<{ targetType: string; targetId: string }>;
     }) => {
       const withChain = (rows: unknown[]) =>
@@ -647,56 +651,59 @@ describe("AWS Bedrock & AgentCore routes, experimental gates, ProviderApiPlaceme
           from: (table: unknown) => ({
             innerJoin: () => ({
               where: () =>
-                withChain([
-                  {
-                    connection: {
-                      id: CONN_ID,
-                      companyId: COMPANY_A,
-                      connectionPurpose: "ai",
-                      name: "AWS Account",
-                      enabled: true,
-                      status: "active",
-                      healthStatus: "ok",
-                      config: {
-                        ai: {
-                          provider: "openai",
-                          method: "api_key",
-                          routing: {
-                            kind: "aws-agentcore",
-                            protocol: "chat",
-                            models: [],
-                            awsAgentcore: {
-                              region: "us-east-1",
-                              authMode: "iam_role_oidc",
-                              roleArn: "arn:aws:iam::123456789012:role/test",
+                table === teamMembers
+                  ? withChain((opts.teamIds ?? []).map((teamId) => ({ teamId })))
+                  : withChain([
+                      {
+                        connection: {
+                          id: CONN_ID,
+                          companyId: COMPANY_A,
+                          connectionPurpose: "ai",
+                          name: "AWS Account",
+                          enabled: true,
+                          status: "active",
+                          healthStatus: "ok",
+                          config: {
+                            ai: {
+                              provider: "openai",
+                              method: "api_key",
+                              routing: {
+                                kind: "aws-agentcore",
+                                protocol: "chat",
+                                models: [],
+                                awsAgentcore: {
+                                  region: "us-east-1",
+                                  authMode: "iam_role_oidc",
+                                  roleArn: "arn:aws:iam::123456789012:role/test",
+                                },
+                              },
                             },
                           },
                         },
-                      },
-                    },
-                    grant: {
-                      id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
-                      companyId: COMPANY_A,
-                      connectionId: CONN_ID,
-                      kind: opts.grantKind,
-                      subjectUserId: opts.grantKind === "user" ? "user-1" : null,
-                      status: "active",
-                      credentialSecretRefs: [
-                        {
-                          configPath: "ai.credential",
-                          secretId: "77777777-7777-4777-8777-777777777777",
+                        grant: {
+                          id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+                          companyId: COMPANY_A,
+                          connectionId: CONN_ID,
+                          kind: opts.grantKind,
+                          subjectUserId: opts.grantKind === "user" ? "user-1" : null,
+                          subjectTeamId: opts.subjectTeamId ?? null,
+                          status: "active",
+                          credentialSecretRefs: [
+                            {
+                              configPath: "ai.credential",
+                              secretId: "77777777-7777-4777-8777-777777777777",
+                            },
+                          ],
                         },
-                      ],
-                    },
-                  },
-                ]),
+                      },
+                    ]),
             }),
             where: () => {
               if (table === companyMemberships) {
                 return withChain(opts.activeMember ? [{ id: "mem-1" }] : []);
               }
               if (table === connectionGrantMembers) {
-                return withChain([]);
+                return withChain(opts.audience ?? []);
               }
               if (table === toolConnectionInstalls) {
                 return withChain(opts.installs);
@@ -758,6 +765,43 @@ describe("AWS Bedrock & AgentCore routes, experimental gates, ProviderApiPlaceme
       },
     );
     expect(allowedDuringSetup.connectionId).toBe(CONN_ID);
+
+    // 4. Team-shared grant + team installation succeeds when both user and agent belong to the team, and fails when removed from the team
+    const teamId = "88888888-8888-4888-8888-888888888888";
+    const teamAllowed = await realAuthorizeCompanyAwsAgentCoreConnection(
+      makeResolverDb({
+        activeMember: true,
+        grantKind: "team",
+        subjectTeamId: teamId,
+        teamIds: [teamId],
+        installs: [{ targetType: "team", targetId: teamId }],
+      }),
+      {
+        companyId: COMPANY_A,
+        connectionId: CONN_ID,
+        userId: "user-1",
+        agentId: AGENT_ID,
+      },
+    );
+    expect(teamAllowed.connectionId).toBe(CONN_ID);
+
+    await expect(
+      realAuthorizeCompanyAwsAgentCoreConnection(
+        makeResolverDb({
+          activeMember: true,
+          grantKind: "team",
+          subjectTeamId: teamId,
+          teamIds: [],
+          installs: [{ targetType: "team", targetId: teamId }],
+        }),
+        {
+          companyId: COMPANY_A,
+          connectionId: CONN_ID,
+          userId: "user-1",
+          agentId: AGENT_ID,
+        },
+      ),
+    ).rejects.toThrow(/not shared with the acting user/);
   });
 
   it("stops existing remote AWS Bedrock proxy tokens with 401 when the run's user or agent connection access is removed", async () => {

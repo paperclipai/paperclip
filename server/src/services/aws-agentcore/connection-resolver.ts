@@ -19,6 +19,7 @@ import {
 } from "@paperclipai/shared";
 import { forbidden, notFound, unprocessable } from "../../errors.js";
 import { aiConnectionService } from "../ai-connections.js";
+import { getActorTeamIds } from "../authorization-read-scope.js";
 import { workloadIdentityService } from "../workload-identity.js";
 import {
   AwsAgentCoreClient,
@@ -90,9 +91,14 @@ export interface ResolveAwsAgentCoreConnectionInput
 }
 
 function canActorUseGrant(
-  grant: { kind: string; subjectUserId: string | null },
+  grant: {
+    kind: string;
+    subjectUserId: string | null;
+    subjectTeamId?: string | null;
+  },
   userId: string | null | undefined,
   audience: Array<{ subjectType: string; subjectId: string }>,
+  userTeamIds: readonly string[] = [],
   allowSystemSharedWithoutUser = false,
   persistedEnvironmentBinding?: {
     allowBoundOrganizationGrant: boolean;
@@ -101,7 +107,7 @@ function canActorUseGrant(
 ): boolean {
   if (!userId) {
     if (persistedEnvironmentBinding?.allowBoundOrganizationGrant) {
-      if (grant.kind === "organization") return true;
+      if (grant.kind === "organization" || grant.kind === "team") return true;
       if (
         grant.kind === "user" &&
         typeof persistedEnvironmentBinding.boundByUserId === "string" &&
@@ -120,13 +126,43 @@ function canActorUseGrant(
   if (grant.kind === "user") {
     return grant.subjectUserId === userId;
   }
+  if (grant.kind === "team") {
+    return Boolean(
+      grant.subjectTeamId && userTeamIds.includes(grant.subjectTeamId),
+    );
+  }
   return (
     grant.kind === "organization" &&
     (audience.length === 0 ||
       audience.some(
         (member) =>
-          member.subjectType === "user" && member.subjectId === userId,
+          (member.subjectType === "user" && member.subjectId === userId) ||
+          (member.subjectType === "team" &&
+            userTeamIds.includes(member.subjectId)),
       ))
+  );
+}
+
+function canAgentUseGrantAudience(
+  grant: { kind: string; subjectTeamId?: string | null },
+  agentId: string,
+  audience: Array<{ subjectType: string; subjectId: string }>,
+  agentTeamIds: readonly string[],
+): boolean {
+  if (grant.kind === "team") {
+    return Boolean(
+      grant.subjectTeamId && agentTeamIds.includes(grant.subjectTeamId),
+    );
+  }
+  const hasAgentOrTeamAudience = audience.some(
+    (member) => member.subjectType === "agent" || member.subjectType === "team",
+  );
+  if (!hasAgentOrTeamAudience) return true;
+  return audience.some(
+    (member) =>
+      (member.subjectType === "agent" && member.subjectId === agentId) ||
+      (member.subjectType === "team" &&
+        agentTeamIds.includes(member.subjectId)),
   );
 }
 
@@ -182,7 +218,7 @@ export async function listCompanyAwsAgentCoreConnections(
   ) {
     return [];
   }
-  const [rows, audienceRows] = await Promise.all([
+  const [rows, audienceRows, userTeamIds] = await Promise.all([
     db
       .select({ connection: toolConnections, grant: connectionGrants })
       .from(toolConnections)
@@ -207,6 +243,9 @@ export async function listCompanyAwsAgentCoreConnections(
       })
       .from(connectionGrantMembers)
       .where(eq(connectionGrantMembers.companyId, input.companyId)),
+    input.userId
+      ? getActorTeamIds(db, input.companyId, "user", input.userId)
+      : Promise.resolve([] as string[]),
   ]);
 
   const membersByGrantId = new Map<
@@ -238,6 +277,7 @@ export async function listCompanyAwsAgentCoreConnections(
         grant,
         input.userId,
         membersByGrantId.get(grant.id) ?? [],
+        userTeamIds,
         Boolean(input.allowSystemSharedWithoutUser),
       )
     ) {
@@ -345,20 +385,26 @@ export async function authorizeCompanyAwsAgentCoreConnection(
     throw notFound("AWS Bedrock & AgentCore connection grant not found");
   }
 
-  const audienceRows = await db
-    .select({
-      grantId: connectionGrantMembers.grantId,
-      subjectType: connectionGrantMembers.subjectType,
-      subjectId: connectionGrantMembers.subjectId,
-    })
-    .from(connectionGrantMembers)
-    .where(eq(connectionGrantMembers.companyId, input.companyId));
+  const [audienceRows, userTeamIds] = await Promise.all([
+    db
+      .select({
+        grantId: connectionGrantMembers.grantId,
+        subjectType: connectionGrantMembers.subjectType,
+        subjectId: connectionGrantMembers.subjectId,
+      })
+      .from(connectionGrantMembers)
+      .where(eq(connectionGrantMembers.companyId, input.companyId)),
+    input.userId
+      ? getActorTeamIds(db, input.companyId, "user", input.userId)
+      : Promise.resolve([] as string[]),
+  ]);
 
   const visibleRows = grantScopedRows.filter(({ grant }) =>
     canActorUseGrant(
       grant,
       input.userId,
       audienceRows.filter((member) => member.grantId === grant.id),
+      userTeamIds,
       Boolean(input.allowSystemSharedWithoutUser),
       input.persistedEnvironmentBinding,
     ),
@@ -420,23 +466,43 @@ export async function authorizeCompanyAwsAgentCoreConnection(
   }
 
   if (input.agentId) {
-    const allInstalls = await db
-      .select({
-        targetType: toolConnectionInstalls.targetType,
-        targetId: toolConnectionInstalls.targetId,
-      })
-      .from(toolConnectionInstalls)
-      .where(
-        and(
-          eq(toolConnectionInstalls.companyId, input.companyId),
-          eq(toolConnectionInstalls.connectionId, selected.connection.id),
+    const [allInstalls, agentTeamIds] = await Promise.all([
+      db
+        .select({
+          targetType: toolConnectionInstalls.targetType,
+          targetId: toolConnectionInstalls.targetId,
+        })
+        .from(toolConnectionInstalls)
+        .where(
+          and(
+            eq(toolConnectionInstalls.companyId, input.companyId),
+            eq(toolConnectionInstalls.connectionId, selected.connection.id),
+          ),
         ),
+      getActorTeamIds(db, input.companyId, "agent", input.agentId),
+    ]);
+    const selectedAudience = audienceRows.filter(
+      (member) => member.grantId === selected.grant.id,
+    );
+    if (
+      !canAgentUseGrantAudience(
+        selected.grant,
+        input.agentId,
+        selectedAudience,
+        agentTeamIds,
+      )
+    ) {
+      throw forbidden(
+        "This AWS Bedrock & AgentCore connection is not permitted for this agent.",
       );
+    }
     const matchingInstall = allInstalls.some(
       (install) =>
         (install.targetType === "company" &&
           install.targetId === input.companyId) ||
-        (install.targetType === "agent" && install.targetId === input.agentId),
+        (install.targetType === "agent" && install.targetId === input.agentId) ||
+        (install.targetType === "team" &&
+          agentTeamIds.includes(install.targetId)),
     );
     const permittedPersonalUninstalled =
       input.allowUninstalledPersonal === true &&
@@ -445,7 +511,8 @@ export async function authorizeCompanyAwsAgentCoreConnection(
       selected.grant.subjectUserId === input.userId;
     const permittedSharedUninstalled =
       input.allowUninstalledShared === true &&
-      selected.grant.kind === "organization";
+      (selected.grant.kind === "organization" ||
+        selected.grant.kind === "team");
 
     if (
       !matchingInstall &&
