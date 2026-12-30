@@ -2434,35 +2434,50 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                           : e.target.value === "plugin"
                             ? "plugin"
                             : "ssh";
+                      const firstSandbox = discoveredPluginSandboxProviders[0];
+                      const nextSandboxProvider =
+                        current.sandboxProvider.trim() || firstSandbox?.provider || "";
+                      const matchedSandbox =
+                        discoveredPluginSandboxProviders.find(
+                          (item) => item.provider === nextSandboxProvider,
+                        ) ?? firstSandbox;
                       const firstPlugin = discoveredPluginEnvironmentDrivers[0];
+                      const nextPluginDriverRef =
+                        current.pluginDriverRef.trim() || firstPlugin?.refKey || "";
+                      const matchedPlugin =
+                        discoveredPluginEnvironmentDrivers.find(
+                          (item) => item.refKey === nextPluginDriverRef,
+                        ) ?? firstPlugin;
                       return {
                         ...current,
                         sandboxProvider:
                           nextDriver === "sandbox"
-                            ? current.sandboxProvider.trim() || discoveredPluginSandboxProviders[0]?.provider || ""
+                            ? nextSandboxProvider
                             : current.sandboxProvider,
                         sandboxConfig:
                           nextDriver === "sandbox"
                             ? (
-                                current.sandboxProvider.trim().length > 0 && current.driver === "sandbox"
+                                current.sandboxProvider.trim().length > 0 &&
+                                Object.keys(current.sandboxConfig).length > 0
                                   ? current.sandboxConfig
-                                  : discoveredPluginSandboxProviders[0]?.configSchema
-                                    ? getDefaultValues(discoveredPluginSandboxProviders[0].configSchema as any)
+                                  : matchedSandbox?.configSchema
+                                    ? getDefaultValues(matchedSandbox.configSchema as any)
                                     : {}
                               )
                             : current.sandboxConfig,
                         pluginDriverRef:
                           nextDriver === "plugin"
-                            ? current.pluginDriverRef.trim() || firstPlugin?.refKey || ""
+                            ? nextPluginDriverRef
                             : current.pluginDriverRef,
                         pluginDriverConfig:
                           nextDriver === "plugin"
                             ? (
-                                current.pluginDriverRef.trim().length > 0 && current.driver === "plugin"
+                                current.pluginDriverRef.trim().length > 0 &&
+                                Object.keys(current.pluginDriverConfig).length > 0
                                   ? current.pluginDriverConfig
                                   : {
-                                      ...(firstPlugin?.configSchema
-                                        ? getDefaultValues(firstPlugin.configSchema as any)
+                                      ...(matchedPlugin?.configSchema
+                                        ? getDefaultValues(matchedPlugin.configSchema as any)
                                         : {}),
                                       ...(selectedCompanyId ? { companyId: selectedCompanyId } : {}),
                                     }
