@@ -268,7 +268,7 @@ async function runCoalescedChannelPostsBatch(
               companyId,
               candidate.entry.item.actor,
               { path: missingPath },
-              { publications },
+              { publications, requestApiKeyId: candidate.entry.item.actor.keyId ?? null },
             );
             channelByPath.set(missingPath, createdCh);
           } catch (err) {

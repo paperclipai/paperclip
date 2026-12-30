@@ -2323,9 +2323,9 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
     const keyB = randomUUID();
     const drainingKey = randomUUID();
     const actorFor = (keyId: string | null) => ({ ...sessionActor, keyId });
-    const makePostInput = (title: string, keyId: string | null) => ({
+    const makePostInput = (title: string, keyId: string | null, channelPath = "general") => ({
       actor: actorFor(keyId),
-      channelPath: "general",
+      channelPath,
       requestedStatus: "backlog" as const,
       resolvedTitle: title,
       resolvedDescription: null,
@@ -2346,6 +2346,8 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
         executeCoalescedChannelPost(db, companyId, makePostInput("Keyed post A", keyA)),
         executeCoalescedChannelPost(db, companyId, makePostInput("Keyed post B", keyB)),
         executeCoalescedChannelPost(db, companyId, makePostInput("Session post", null)),
+        executeCoalescedChannelPost(db, companyId, makePostInput("Keyed new channel post", keyA, "keyed-created")),
+        executeCoalescedChannelPost(db, companyId, makePostInput("Session new channel post", null, "session-created")),
       ]),
     );
 
@@ -2388,6 +2390,10 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
     expect(postKey(posts[2].issue.id)).toEqual([null]);
     expect(replyKey(replies[0].comment.id)).toEqual([keyB]);
     expect(replyKey(replies[1].comment.id)).toEqual([null]);
+    const channelKey = (path: string) =>
+      rows.filter((r) => r.action === "channel.created" && (r.details as { path?: string } | null)?.path === path).map((r) => r.apiKeyId);
+    expect(channelKey("keyed-created")).toEqual([keyA]);
+    expect(channelKey("session-created")).toEqual([null]);
     expect(rows.some((r) => r.apiKeyId === drainingKey)).toBe(false);
   });
 

@@ -409,7 +409,7 @@ export async function ensureChannel(
   companyId: string,
   actor: HeadlessActorContext,
   input: EnsureChannelInput | CreateChannelInput,
-  opts: { allowUpdateExisting?: boolean; publications?: ActivityPublication[] } = {},
+  opts: { allowUpdateExisting?: boolean; publications?: ActivityPublication[]; requestApiKeyId?: string | null } = {},
 ): Promise<typeof channels.$inferSelect> {
   const { normalizedPath, existingChannel, hasPrivateAncestor } =
     await assertChannelPathWritePreconditions(dbOrTx, companyId, actor, input.path);
@@ -581,6 +581,7 @@ export async function ensureChannel(
             },
           },
           opts.publications,
+          opts.requestApiKeyId === undefined ? undefined : { requestApiKeyId: opts.requestApiKeyId },
         );
       }
       return inserted;
