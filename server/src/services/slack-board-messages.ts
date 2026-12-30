@@ -1,5 +1,5 @@
 import { notifyChatPublicationWork, notifyChatActionWork } from "./chat-work-notifications.js";
-import { and, asc, eq, inArray, isNull, ne, notInArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import {
   assets,
   issueAttachments,
@@ -22,6 +22,7 @@ import { logActivity } from "./activity-log.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { slackBoardAuthor } from "./slack-board-authority.js";
 import { teamsBoardAuthor } from "./chat-channels/microsoft-teams/board-authority.js";
+import { telegramBoardAuthor } from "./chat-channels/telegram/board-authority.js";
 import { nonDirectDestinationAllowed } from "./chat-channels/inbound/surfaces.js";
 import { preparedStatement } from "./prepared-statements.js";
 import { forbidden } from "../errors.js";
@@ -135,7 +136,7 @@ export async function mirrorSlackBoardComment(
     comment.deletedAt
   )
     return;
-  const allowedProviders: Array<"slack" | "microsoft-teams"> = ["slack", "microsoft-teams"];
+  const allowedProviders: Array<"slack" | "microsoft-teams" | "telegram"> = ["slack", "microsoft-teams", "telegram"];
   if (!options.wakeAgent) {
     const experimental = await instanceSettingsService(db as Db).getExperimental();
     allowedProviders.length = 0;
@@ -144,6 +145,9 @@ export async function mirrorSlackBoardComment(
     }
     if (isChatProviderEnabled("microsoft-teams", experimental)) {
       allowedProviders.push("microsoft-teams");
+    }
+    if (isChatProviderEnabled("telegram", experimental)) {
+      allowedProviders.push("telegram");
     }
     if (!allowedProviders.length) return;
   }
@@ -194,20 +198,29 @@ export async function mirrorSlackBoardComment(
     .slice(0, 160);
   for (const { conversation, endpoint } of bindings) {
     const isTeams = endpoint.provider === "microsoft-teams";
+    const isTelegram = endpoint.provider === "telegram";
     // mirrorSlackBoardComment runs inside issueService.addComment after issues
     // is already locked FOR UPDATE. Use non-locking MVCC snapshot reads here
     // and perform locked FOR SHARE revalidation at wakeup/transport boundaries.
     const principal = isTeams
       ? await teamsBoardAuthor(db, endpoint, comment.authorUserId)
-      : await slackBoardAuthor(db, endpoint, comment.authorUserId);
+      : isTelegram
+        ? await telegramBoardAuthor(db, endpoint, comment.authorUserId)
+        : await slackBoardAuthor(db, endpoint, comment.authorUserId);
     if (!principal) {
       throw forbidden(
         isTeams
           ? "Link your Microsoft Teams account to this connection before sending a message to its Microsoft Teams conversation"
-          : "Link your Slack account to this connection before sending a message to its Slack thread",
+          : isTelegram
+            ? "Link your Telegram account to this connection before sending a message to its Telegram conversation"
+            : "Link your Slack account to this connection before sending a message to its Slack thread",
       );
     }
-    const actionKind = isTeams ? "teams_board_message" : "slack_board_message";
+    const actionKind = isTeams
+      ? "teams_board_message"
+      : isTelegram
+        ? "telegram_board_message"
+        : "slack_board_message";
     if (options.wakeAgent) await notifyChatActionWork(db, actionKind);
     const [receipt] = await db
       .insert(chatActions)
@@ -257,7 +270,9 @@ export async function mirrorSlackBoardComment(
       throw new Error(
         isTeams
           ? "Microsoft Teams User publication identity already exists"
-          : "Slack User publication identity already exists",
+          : isTelegram
+            ? "Telegram User publication identity already exists"
+            : "Slack User publication identity already exists",
       );
     }
     const files = await db
@@ -436,15 +451,15 @@ export async function slackBoardReplyBindings(
     if (principal && principal.id === principalId) authorized.push(binding);
   }
 
-  // Probe Teams Board receipts in a single set-based non-locking query through
-  // chat_actions_provider_action_uq (endpoint_id, provider_action_id), keeping
-  // issue_comments.id index-sargable and avoiding FOR SHARE under addComment.
+  // Probe Teams and Telegram Board receipts in a single set-based non-locking
+  // query through chat_actions_provider_action_uq (endpoint_id, provider_action_id),
+  // keeping issue_comments.id index-sargable and avoiding FOR SHARE under addComment.
   const validCommentIds = input.commentIds.filter((id) => isUuidLike(id));
   if (!validCommentIds.length) return authorized;
-  const teamsProviderActionIds = validCommentIds.map(
+  const boardProviderActionIds = validCommentIds.map(
     (commentId) => `board-comment:${commentId}`,
   );
-  const teamsBindings = await db
+  const directProviderBindings = await db
     .select({
       companyId: chatActions.companyId,
       endpointId: chatActions.endpointId,
@@ -460,7 +475,7 @@ export async function slackBoardReplyBindings(
       chatActions,
       and(
         eq(chatActions.endpointId, chatEndpoints.id),
-        inArray(chatActions.providerActionId, teamsProviderActionIds),
+        inArray(chatActions.providerActionId, boardProviderActionIds),
       ),
     )
     .innerJoin(
@@ -515,7 +530,7 @@ export async function slackBoardReplyBindings(
       and(
         eq(chatExternalPrincipals.id, chatIdentityLinks.principalId),
         eq(chatExternalPrincipals.companyId, input.companyId),
-        eq(chatExternalPrincipals.provider, "microsoft-teams"),
+        eq(chatExternalPrincipals.provider, chatEndpoints.provider),
         eq(chatExternalPrincipals.providerAccountId, chatEndpoints.providerAccountId),
         eq(chatExternalPrincipals.isBot, false),
       ),
@@ -523,11 +538,20 @@ export async function slackBoardReplyBindings(
     .where(
       and(
         eq(chatEndpoints.companyId, input.companyId),
-        eq(chatEndpoints.provider, "microsoft-teams"),
+        inArray(chatEndpoints.provider, ["microsoft-teams", "telegram"]),
         eq(chatEndpoints.assignedAgentId, input.agentId),
         inArray(chatEndpoints.status, ["active", "verifying"]),
         eq(chatActions.companyId, input.companyId),
-        eq(chatActions.kind, "teams_board_message"),
+        or(
+          and(
+            eq(chatEndpoints.provider, "microsoft-teams"),
+            eq(chatActions.kind, "teams_board_message"),
+          ),
+          and(
+            eq(chatEndpoints.provider, "telegram"),
+            eq(chatActions.kind, "telegram_board_message"),
+          ),
+        ),
         ne(chatActions.status, "cancelled"),
         inArray(
           sql<string>`${chatActions.payload}->>'commentId'`,
@@ -543,7 +567,7 @@ export async function slackBoardReplyBindings(
       ),
     );
   const linkedPrincipalsByEndpoint = new Map<string, Set<string>>();
-  for (const row of teamsBindings) {
+  for (const row of directProviderBindings) {
     let principals = linkedPrincipalsByEndpoint.get(row.endpointId);
     if (!principals) {
       principals = new Set<string>();
@@ -551,8 +575,8 @@ export async function slackBoardReplyBindings(
     }
     principals.add(row.linkedPrincipalId);
   }
-  const seenTeamsBindings = new Set<string>();
-  for (const candidate of teamsBindings) {
+  const seenDirectProviderBindings = new Set<string>();
+  for (const candidate of directProviderBindings) {
     if (linkedPrincipalsByEndpoint.get(candidate.endpointId)?.size !== 1) {
       continue;
     }
@@ -566,8 +590,8 @@ export async function slackBoardReplyBindings(
       continue;
     }
     const dedupKey = `${candidate.endpointId}:${candidate.conversationId}`;
-    if (seenTeamsBindings.has(dedupKey)) continue;
-    seenTeamsBindings.add(dedupKey);
+    if (seenDirectProviderBindings.has(dedupKey)) continue;
+    seenDirectProviderBindings.add(dedupKey);
     authorized.push({
       companyId: candidate.companyId,
       endpointId: candidate.endpointId,
