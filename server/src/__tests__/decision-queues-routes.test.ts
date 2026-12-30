@@ -9,17 +9,26 @@ import {
   agents,
   approvals,
   authUsers,
+  budgetIncidents,
+  budgetPolicies,
   companies,
   companyMemberships,
   createDb, applyPendingMigrations,
   decisionQueueItems,
   decisionQueues,
+  decisions,
   decisionTriage,
   decisionTriageEvents,
   heartbeatRuns,
+  invites,
+  issueApprovals,
+  issueRecoveryActions,
   issueThreadInteractions,
   issueWorkProducts,
   issues,
+  joinRequests,
+  projectAccessMembers,
+  projects,
 } from "@paperclipai/db";
 import type { AttentionItem } from "@paperclipai/shared";
 import { DEFAULT_DECISION_SHELF_DAYS } from "../services/decision-retention.js";
@@ -28,8 +37,14 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import {
+  assertDecisionQueueVisibilityScaleParityAndBudgets,
+  seedDecisionQueueVisibilityScaleFixture,
+  withProjectsResolvedBeforeIssues,
+} from "./helpers/decision-queue-visibility-scale-fixture.js";
 import { errorHandler } from "../middleware/index.js";
 import { decisionQueueRoutes } from "../routes/decision-queues.js";
+import { authorizationService } from "../services/authorization.js";
 import { decisionQueueService } from "../services/decision-queues.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_DECISION_QUEUES_TEST_DATABASE_URL");
@@ -58,11 +73,20 @@ describeEmbeddedPostgres("decision queue routes", () => {
     await db.delete(decisionTriage);
     await db.delete(decisionQueues);
     await db.delete(activityLog);
+    await db.delete(decisions);
+    await db.delete(issueRecoveryActions);
+    await db.delete(issueApprovals);
+    await db.delete(budgetIncidents);
+    await db.delete(budgetPolicies);
+    await db.delete(joinRequests);
+    await db.delete(invites);
     await db.delete(heartbeatRuns);
     await db.delete(issueThreadInteractions);
     await db.delete(issueWorkProducts);
     await db.delete(approvals);
     await db.delete(issues);
+    await db.delete(projectAccessMembers);
+    await db.delete(projects);
     await db.delete(companyMemberships);
     await db.delete(agents);
     await db.delete(companies);
@@ -136,8 +160,8 @@ describeEmbeddedPostgres("decision queue routes", () => {
 
   function boardActor(companyId: string, userId = "board-user") {
     return {
-      type: "board",
-      source: "local_implicit",
+      type: "board" as const,
+      source: "local_implicit" as const,
       userId,
       companyIds: [companyId],
       isInstanceAdmin: false,
@@ -146,12 +170,12 @@ describeEmbeddedPostgres("decision queue routes", () => {
 
   function agentActor(companyId: string, agentId: string) {
     return {
-      type: "agent",
-      source: "agent_key",
+      type: "agent" as const,
+      source: "agent_key" as const,
       companyId,
       agentId,
       keyId: null,
-      keyScope: { kind: "standard" },
+      keyScope: { kind: "standard" as const },
       runId: null,
     };
   }
@@ -822,6 +846,70 @@ describeEmbeddedPostgres("decision queue routes", () => {
     } finally {
       meter.uninstall();
       await meteredDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("resolves 2,800+ queue items across all 11 source kinds without TOAST wire bloat while preserving multi-actor parity", async () => {
+    const { companyId, agentId } = await seed();
+    const fx = await seedDecisionQueueVisibilityScaleFixture(db, companyId, agentId);
+    await assertDecisionQueueVisibilityScaleParityAndBudgets({
+      db,
+      connectionUrl: external ?? tempDb!.connectionString,
+      fx,
+      fetchQueues: async (actor, meteredDb) => {
+        const res = await request(app(actor, meteredDb)).get(`/api/companies/${companyId}/decision-queues`).expect(200);
+        return res.body as Array<{ itemCount: number }>;
+      },
+    });
+  }, 60_000);
+
+  it("preserves project executionWorkspacePolicy trust restrictions when eager project and issue reads run together", async () => {
+    const { companyId, agentId } = await seed();
+    const restrictedProjectId = randomUUID();
+    const restrictedIssueId = randomUUID();
+    const runIdA = randomUUID();
+    const runIdB = randomUUID();
+
+    await db.insert(projects).values({
+      id: restrictedProjectId,
+      companyId,
+      name: "Restricted Policy Project",
+      visibility: "open",
+      executionWorkspacePolicy: { enabled: true, authorizationPolicy: { trustPreset: "low_trust_review" } },
+    });
+    await db.insert(issues).values({
+      id: restrictedIssueId,
+      companyId,
+      projectId: restrictedProjectId,
+      identifier: "DQC-PROJ-RESTRICTED",
+      title: "Task inside low-trust project without boundary",
+      status: "in_review",
+      visibility: "open",
+    });
+    await db.insert(heartbeatRuns).values([
+      { id: runIdA, companyId, agentId, status: "running", contextSnapshot: {} },
+      { id: runIdB, companyId, agentId, status: "running", contextSnapshot: {} },
+    ]);
+
+    const authz = authorizationService(db);
+    const singleAgent = agentActor(companyId, agentId);
+    const resources = [
+      { type: "project" as const, companyId, projectId: restrictedProjectId },
+      { type: "issue" as const, companyId, issueId: restrictedIssueId, projectId: restrictedProjectId },
+    ];
+    const expectedDenied = [
+      { allowed: false, reason: "deny_policy_restricted" },
+      { allowed: false, reason: "deny_policy_restricted" },
+    ];
+
+    const singleAgentDecisions = await withProjectsResolvedBeforeIssues(db, () => authz.decideReads(singleAgent, resources));
+    expect(singleAgentDecisions.map((d) => ({ allowed: d.allowed, reason: d.reason }))).toEqual(expectedDenied);
+
+    const multiRunDecisions = await withProjectsResolvedBeforeIssues(db, () =>
+      authz.decideReadsForActors([{ ...singleAgent, runId: runIdA }, { ...singleAgent, runId: runIdB }], resources),
+    );
+    for (const actorDecisions of multiRunDecisions) {
+      expect(actorDecisions.map((d) => ({ allowed: d.allowed, reason: d.reason }))).toEqual(expectedDenied);
     }
   });
 });

@@ -1,6 +1,6 @@
 {
-  "id": "d2860ee6-fc1a-4604-ac35-a988b08afcff",
-  "prevId": "7e02b4f2-dde2-4a34-aa27-9e419ac39564",
+  "id": "f6127ed3-9825-4444-ad32-8e3fef6cc9a6",
+  "prevId": "7b553c43-69f0-48b1-b4f4-c17981b5da7b",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -15887,6 +15887,13 @@
           "primaryKey": false,
           "notNull": true
         },
+        "origin": {
+          "name": "origin",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'followed'"
+        },
         "source_comment_id": {
           "name": "source_comment_id",
           "type": "uuid",
@@ -17127,12 +17134,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "client_request_id": {
-          "name": "client_request_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -17142,34 +17143,6 @@
         }
       },
       "indexes": {
-        "chat_shares_creator_request_uq": {
-          "name": "chat_shares_creator_request_uq",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "created_by_user_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "client_request_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"chat_shares\".\"client_request_id\" is not null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
         "chat_shares_company_issue_idx": {
           "name": "chat_shares_company_issue_idx",
           "columns": [

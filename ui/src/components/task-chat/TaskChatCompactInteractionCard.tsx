@@ -77,6 +77,7 @@ import { QuestionAnswerValue } from "./QuestionAnswerValue";
 import { hasTextConstraints } from "@/lib/question-card";
 import { interactionQuestionDraftKey, retireQuestionDraft } from "@/lib/question-draft";
 import { InteractionQuestionForm } from "./InteractionQuestionForm";
+import { questionCardTitle } from "@/lib/question-card";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskCommitment } from "@/components/coordinator/CoordinatorTaskCommitment";
 import { CoordinatorInteractionReceipt } from "@/components/coordinator/CoordinatorInteractionReceipt";
@@ -234,7 +235,9 @@ function InteractionShell({
         className={cn("h-4 w-4 shrink-0 text-muted-foreground", interaction.kind === "ask_user_questions" && "tc-question-icon")}
       />
       <strong className={cn("min-w-0 text-sm font-medium text-foreground", mobile ? "line-clamp-2 break-words" : "truncate")}>
-        {interaction.title ?? kind.fallbackTitle}
+        {interaction.kind === "ask_user_questions"
+          ? questionCardTitle(interaction)
+          : (interaction.title ?? kind.fallbackTitle)}
       </strong>
       {interaction.kind === "request_confirmation" &&
       interaction.payload.target?.type === "issue_document" &&

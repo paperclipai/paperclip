@@ -14,6 +14,7 @@ import { createProjectChatFeedNode, useProjectChatLaneSlot } from "@/components/
 import { ProjectChatRecipientPicker } from "@/components/project-chat/ProjectChatRecipientPicker";
 import { PrimaryAgentPresentationProvider } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { projectChatDraftKey, useProjectChatRecipient, useProjectChatTimeline, type ProjectChatComposerHandle, type ProjectChatRecipientValue, type ProjectChatTimeline } from "@/components/project-chat/project-chat-room";
+import { buildMessageDeepLink } from "@/components/task-chat/MessageThreadControls";
 import { loadDraft, saveDraft } from "@/lib/composer-draft";
 import { activeProjectChatLane } from "@/lib/project-chat-active-lane";
 import {
@@ -474,9 +475,10 @@ describe("ProjectChatView", () => {
     expect(mockPanelState.panelVisible).toBe(false);
   });
 
-  it("keeps Project settings reachable from the header kebab menu", async () => {
+  it("shows Project settings and View project tasks (without agent-specific items) in the header kebab menu", async () => {
     renderProject(PROJECT_A, "agent-mayer");
     await vi.waitFor(() => {
+      expect(surfaceAgent()).toBe("agent-mayer");
       expect(container.querySelector('[data-testid="project-chat-actions-menu"]')).not.toBeNull();
     });
 
@@ -487,9 +489,41 @@ describe("ProjectChatView", () => {
       menuTrigger.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0 }));
     });
 
+    const items = [...document.body.querySelectorAll<HTMLAnchorElement>('[role="menu"] [role="menuitem"]')];
+    expect(items.map((item) => item.textContent?.trim())).toEqual([
+      "Project settings",
+      "View project tasks",
+    ]);
+
     const settingsLink = document.body.querySelector<HTMLAnchorElement>('[data-testid="project-settings-link"]');
     expect(settingsLink).not.toBeNull();
     expect(settingsLink?.getAttribute("href")).toBe("/projects/paperclip-core/configuration");
+
+    const tasksLink = document.body.querySelector<HTMLAnchorElement>('[data-testid="project-tasks-link"]');
+    expect(tasksLink).not.toBeNull();
+    expect(tasksLink?.getAttribute("href")).toBe("/projects/paperclip-core/issues/all");
+  });
+
+  it("still shows Project settings and View project tasks when no active agents are available", async () => {
+    vi.mocked(agentsApi.list).mockResolvedValue([]);
+    renderProject(PROJECT_A, null);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="mock-people-composer"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="project-chat-actions-menu"]')).not.toBeNull();
+    });
+
+    const menuTrigger = container.querySelector<HTMLButtonElement>('[data-testid="project-chat-actions-menu"]')!;
+    act(() => {
+      menuTrigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }));
+      menuTrigger.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0 }));
+    });
+
+    const items = [...document.body.querySelectorAll<HTMLAnchorElement>('[role="menu"] [role="menuitem"]')];
+    expect(items.map((item) => item.textContent?.trim())).toEqual([
+      "Project settings",
+      "View project tasks",
+    ]);
+    expect(items[1]?.getAttribute("href")).toBe("/projects/paperclip-core/issues/all");
   });
 
   it("passes schema-valid project pageContext into TaskDetailSurface and updates it when switching projects", async () => {
@@ -750,5 +784,28 @@ describe("ProjectChatView", () => {
 
       const after = surfaceSpy.mock.calls.at(-1)?.[0]?.conversation;
       expect(after).toBe(before);
+  });
+
+  it("gives page ownership to the linked conversation when reopening a copied message deep link from another agent", async () => {
+    const lanes = [lane("agent-mayer"), lane("agent-alpha")];
+    vi.mocked(projectsApi.listChatTimeline).mockResolvedValue({
+      lanes,
+      nextCursor: null,
+      entries: [entry("mayer-1", lanes[0]!.issueId, 1), entry("alpha-2", lanes[1]!.issueId, 2)],
+    });
+    const copiedLink = buildMessageDeepLink("6f1c1c52-0a5e-4c39-9f0e-0f4b8d1c2a77", {
+      currentHref: "https://app.paperclip.ing/PAP/projects/paperclip-core?chat=agent-mayer",
+      projectChatAgentId: "agent-alpha",
+    });
+    const target = new URL(copiedLink);
+    renderProject(PROJECT_A, "agent-mayer", `${target.pathname}${target.search}${target.hash}`);
+
+    await vi.waitFor(() => expect(laneMounts).toHaveBeenCalledTimes(2));
+    expect(picker()?.textContent).toContain("To Alpha");
+    expect(surfaceAgent()).toBe("agent-alpha");
+    const pageOwners = Array.from(new Map(surfaceSpy.mock.calls.map(([props]) => [props.conversation.agent.id, props.conversation.ownsPage])))
+      .filter(([, owns]) => owns)
+      .map(([id]) => id);
+    expect(pageOwners).toEqual(["agent-alpha"]);
   });
 });

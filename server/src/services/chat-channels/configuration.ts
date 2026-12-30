@@ -945,6 +945,8 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
                       telegramTransportMode === "long_polling"
                         ? ("long_polling" as const)
                         : ("webhook" as const),
+                    canReadAllGroupMessages:
+                      identity.canReadAllGroupMessages === true,
                   }
                 : {}),
               runtimeGeneration: nextGeneration,

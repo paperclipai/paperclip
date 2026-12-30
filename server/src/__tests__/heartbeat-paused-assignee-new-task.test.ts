@@ -12,7 +12,7 @@ import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recove
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
 if (!recoveryPostgresSupport.supported) console.warn(`Skipping paused assignee new task tests: ${recoveryPostgresSupport.reason}`);
 
-describePostgres("new task for a manually paused assignee", () => {
+describePostgres("new task for a paused assignee", () => {
   let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
   let db: ReturnType<typeof createDb>;
   let heartbeat: ReturnType<typeof heartbeatService>;
@@ -63,8 +63,8 @@ describePostgres("new task for a manually paused assignee", () => {
   const runs = (f: { companyId: string; agentId: string }) => db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.agentId)));
 
-  it("keeps the task waiting while the pause lasts and starts it once on resume", async () => {
-    const f = await seed(["manual"]);
+  it.each([[["manual"]], [["budget"]], [["budget_unpriced"]], [["manual", "budget"]]])("keeps the task waiting while the %j pause lasts and starts it once on resume", async (holds) => {
+    const f = await seed(holds);
     await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
     await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
     const [waiting] = await db.select().from(issues).where(eq(issues.id, f.issueId));
@@ -102,8 +102,8 @@ describePostgres("new task for a manually paused assignee", () => {
     ]);
   }, 180_000);
 
-  it("still escalates a new task whose assignee is paused by something other than a person", async () => {
-    const f = await seed(["budget"]);
+  it("still escalates a new task whose assignee is paused without a manual or budget hold", async () => {
+    const f = await seed([]);
     await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
     const [saved] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     expect(saved.status).not.toBe("todo");

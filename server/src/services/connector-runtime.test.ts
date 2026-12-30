@@ -11,13 +11,14 @@ import { removeRuntimeAssetTree } from "./native-runtime/runtime-asset-retention
 import { annotateConnectorSkills, applyConnectorSkills, resolveConnectorAssignments, withConnectorResources, type ConnectorAssignment } from "./connector-runtime.js";
 
 const resolvers = vi.hoisted(() => ({
-  browser: vi.fn(), speko: vi.fn(), slack: vi.fn(), teams: vi.fn(), inboxes: vi.fn(),
+  browser: vi.fn(), speko: vi.fn(), slack: vi.fn(), teams: vi.fn(), discord: vi.fn(), inboxes: vi.fn(),
 }));
 const mockMaterializeAsset = vi.hoisted(() => vi.fn());
 vi.mock("./native-runtime/assigned-mcp-tools.js", () => ({ getAssignedMcpGateway: () => ({ browserUseResources: resolvers.browser }) }));
 vi.mock("./voice/speko-agent-tools.js", () => ({ spekoAssignedResources: resolvers.speko }));
 vi.mock("./connectors/slack.js", () => ({ slackAssignedResource: resolvers.slack, executeGovernedSlackTool: vi.fn() }));
 vi.mock("./connectors/microsoft-teams.js", () => ({ microsoftTeamsAssignedResource: resolvers.teams, executeGovernedMicrosoftTeamsTool: vi.fn() }));
+vi.mock("./connectors/discord.js", () => ({ discordAssignedResource: resolvers.discord, executeGovernedDiscordTool: vi.fn() }));
 vi.mock("./email-channels.js", () => ({ emailChannelService: () => ({ assignedInboxes: resolvers.inboxes }) }));
 vi.mock("./native-runtime/runtime-context.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./native-runtime/runtime-context.js")>();
@@ -38,12 +39,12 @@ function deferred<T>() {
 
 describe("connector assignment preparation", () => {
   it("starts independent resolvers together and retains connector order", async () => {
-    const pending = Array.from({ length: 5 }, () => deferred<Array<{ id: string; label: string; connectionId: string; address: string }>>());
+    const pending = Array.from({ length: 6 }, () => deferred<Array<{ id: string; label: string; connectionId: string; address: string }>>());
     Object.values(resolvers).forEach((resolver, i) => resolver.mockReturnValue(pending[i].promise));
     const assignments = resolveConnectorAssignments({} as Db, { companyId: "company", agentId: "agent" });
     await vi.waitFor(() => Object.values(resolvers).forEach(resolver => expect(resolver).toHaveBeenCalledOnce()));
-    for (const i of [4, 3, 2, 1, 0]) pending[i].resolve([{ id: `resource-${i}`, connectionId: `connection-${i}`, label: "Resource", address: "inbox@example.com" }]);
-    expect((await assignments).map(assignment => assignment.key)).toEqual(["browser-use-cloud", "speko", "slack", "microsoft-teams", "agentmail"]);
+    for (const i of [5, 4, 3, 2, 1, 0]) pending[i].resolve([{ id: `resource-${i}`, connectionId: `connection-${i}`, label: "Resource", address: "inbox@example.com" }]);
+    expect((await assignments).map(assignment => assignment.key)).toEqual(["browser-use-cloud", "speko", "slack", "microsoft-teams", "discord", "agentmail"]);
   });
 
   it("settles outstanding resolution before propagating a failed connector", async () => {
@@ -52,6 +53,7 @@ describe("connector assignment preparation", () => {
     resolvers.speko.mockRejectedValue(new Error("Speko unavailable"));
     resolvers.slack.mockReturnValue(slack.promise);
     resolvers.teams.mockResolvedValue([]);
+    resolvers.discord.mockResolvedValue([]);
     resolvers.inboxes.mockResolvedValue([]);
     let settled = false;
     const assignments = resolveConnectorAssignments({} as Db, { companyId: "company", agentId: "agent" });
@@ -64,7 +66,7 @@ describe("connector assignment preparation", () => {
 
   it("coalesces concurrent calls for the same (db, companyId, agentId, issueId, runId) and cleans up after settle", async () => {
     const sharedDb = {} as Db;
-    const pending = Array.from({ length: 5 }, () => deferred<Array<{ id: string; label: string; connectionId: string; address: string }>>());
+    const pending = Array.from({ length: 6 }, () => deferred<Array<{ id: string; label: string; connectionId: string; address: string }>>());
     Object.values(resolvers).forEach((resolver, i) => resolver.mockReturnValueOnce(pending[i].promise));
 
     const first = resolveConnectorAssignments(sharedDb, { companyId: "company-1", agentId: "agent-1" });

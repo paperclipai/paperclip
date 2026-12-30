@@ -127,25 +127,19 @@ export type ReleaseIssueExecutionInput = {
 type PauseHoldFacts = Awaited<ReturnType<WakeQueueTransaction["getPauseHoldFacts"]>>;
 
 /**
- * Drains the deferred-wake queue for the issue a run just released, in
- * `requestedAt` order, promoting at most one wake. When the queue empties
- * without a promotion, decides the release-recovery outcome. Every read and
- * write happens through `ports`, already bound to the module's own
- * transaction by the caller.
+ * Drains the deferred-wake queue for one issue whose lock just cleared, in
+ * `requestedAt` order, promoting at most one wake. Returns the promotion
+ * result if a wake was promoted, or `null` when the queue emptied without a
+ * promotion.
  */
-async function runReleaseDrain(
-  locked: LockedIssueExecution,
+async function drainDeferredWakesForIssue(
+  issue: IssueSnapshot,
+  run: RunSnapshot | null,
   ports: { host: WakeQueueHost; transaction: WakeQueueTransaction },
   input: ReleaseIssueExecutionInput,
-): Promise<ReleaseTransactionResult> {
-  const { run } = locked;
-  const issue = locked.primaryIssue;
-  const postCommitEffects: PostCommitEffect[] = [];
-
-  if (locked.recoveryOnly) {
-    return runReleaseRecoveryTail(issue, run, ports.host, ports.transaction, input, postCommitEffects);
-  }
-
+  postCommitEffects: PostCommitEffect[],
+  options: { handoffAssigneeAgentId?: string; isSecondaryIssue?: boolean } = {},
+): Promise<ReleaseTransactionResult | null> {
   // Each `continue` path either excludes a pending handoff receipt from
   // this drain or leaves the wake row off the
   // `deferred_issue_execution` status, so the next queue read cannot
@@ -157,7 +151,7 @@ async function runReleaseDrain(
 
   while (true) {
     const candidate = await ports.transaction.findNextDeferredWake({
-      companyId: run.companyId, issueId: issue.id,
+      companyId: issue.companyId, issueId: issue.id,
       ...(preservedWakeIds.length ? { excludedWakeIds: preservedWakeIds } : {}),
     });
     if (!candidate) break;
@@ -165,19 +159,19 @@ async function runReleaseDrain(
       throw new WakeQueueApplicationError(
         "deferred_wake_not_advanced",
         "Deferred wake queue read the same wake id twice; the row did not leave the deferred status",
-        { companyId: run.companyId, issueId: issue.id, wakeId: candidate.id },
+        { companyId: issue.companyId, issueId: issue.id, wakeId: candidate.id },
       );
     }
     processedWakeIds.add(candidate.id);
 
-    if (locked.handoffAssigneeAgentId && candidate.agentId !== locked.handoffAssigneeAgentId) {
+    if (options.handoffAssigneeAgentId && candidate.agentId !== options.handoffAssigneeAgentId) {
       preservedWakeIds.push(candidate.id);
       continue;
     }
 
     // An earlier reply in this conversation already reported this wake's
     // outcome. Settle it here so a duplicate report never becomes a run.
-    if (await ports.transaction.skipAlreadyReportedChatWake({ companyId: run.companyId, issueId: issue.id, wake: candidate, now: input.now })) {
+    if (await ports.transaction.skipAlreadyReportedChatWake({ companyId: issue.companyId, issueId: issue.id, wake: candidate, now: input.now })) {
       continue;
     }
 
@@ -185,6 +179,7 @@ async function runReleaseDrain(
     // again when the source run releases its queue, using every original
     // comment ID so coalesced human or unrelated input is never hidden.
     if (
+      run !== null &&
       issue.status === "done" &&
       run.agentId === issue.assigneeAgentId &&
       run.contextSnapshot?.issueId === issue.id &&
@@ -193,7 +188,7 @@ async function runReleaseDrain(
       candidate.payload.mutation !== "interaction" &&
       (candidate.wakeReason ?? candidate.reason) === "issue_comment_mentioned" &&
       await ports.transaction.isCompletedDelegationMention({
-        companyId: run.companyId,
+        companyId: issue.companyId,
         issueId: issue.id,
         finishingRunId: run.id,
         wakeAgentId: candidate.agentId,
@@ -201,7 +196,7 @@ async function runReleaseDrain(
       })
     ) {
       await ports.transaction.cancelDeferredWake({
-        companyId: run.companyId,
+        companyId: issue.companyId,
         wakeId: candidate.id,
         agentId: candidate.agentId,
         reason: "Delegation closing note refers to completed child work",
@@ -214,7 +209,7 @@ async function runReleaseDrain(
       !candidate.preservesIndependentContinuation && candidate.queuedCommentIds.length > 0 &&
       ["issue_commented", "issue_reopened_via_comment"].includes(candidate.wakeReason ?? candidate.reason ?? "");
     if (ordinaryTaskComment && candidate.agentId !== issue.assigneeAgentId) {
-      if (input.resumeStrandedQueue || run.agentId !== issue.assigneeAgentId) {
+      if (options.isSecondaryIssue || input.resumeStrandedQueue || !run || run.agentId !== issue.assigneeAgentId) {
         // The old owner can release before assignment admission adopts these
         // exact IDs. Leave its receipt intact, skip it for this drain, and let
         // a current-assignee wake behind it proceed.
@@ -223,7 +218,7 @@ async function runReleaseDrain(
         // The current owner has finished. An obsolete assignment cannot
         // launch another former-owner run or reopen its completed task.
         await ports.transaction.cancelDeferredWake({
-          companyId: run.companyId,
+          companyId: issue.companyId,
           wakeId: candidate.id,
           agentId: candidate.agentId,
           reason: "Deferred task messages now belong to the current assignee",
@@ -237,10 +232,12 @@ async function runReleaseDrain(
       { liveNonSelfCommentIds: candidate.queuedCommentIds, containedSelfAuthoredComment: false };
     // The message is an authorization edge for this independent response,
     // even when an earlier turn already received the message itself.
-    const replyTargets = run.contextSnapshot.deferredReplyCommentIds;
-    const deferredReply = run.status === "succeeded" && run.agentId === candidate.agentId &&
+    const replyTargets = run?.contextSnapshot.deferredReplyCommentIds;
+    const deferredReply = Boolean(
+      run && run.status === "succeeded" && run.agentId === candidate.agentId &&
       run.contextSnapshot.skipIssueComment === true && run.contextSnapshot.deferredReplyWakeId === candidate.id &&
-      candidate.requestedByActorType === "user" && Array.isArray(replyTargets);
+      candidate.requestedByActorType === "user" && Array.isArray(replyTargets),
+    );
     const retainDeliveredCommentBindings = deferredReply || (candidate.payload.mutation === "interaction" &&
       Boolean(readNonEmptyString(candidate.deferredContextSeed.interactionId)) &&
       ["accepted", "answered", "rejected"].includes(String(candidate.deferredContextSeed.interactionStatus)) &&
@@ -250,11 +247,11 @@ async function runReleaseDrain(
       candidate.queuedCommentIds.length > 0
     ) {
       liveness = await ports.transaction.getQueuedCommentLiveness({
-        companyId: run.companyId,
+        companyId: issue.companyId,
         issueId: issue.id,
         wakeAgentId: candidate.agentId,
-        finishingRunId: run.id,
-        finishingRunAgentId: run.agentId,
+        finishingRunId: run?.id ?? null,
+        finishingRunAgentId: run?.agentId ?? null,
         queuedCommentIds: candidate.queuedCommentIds,
         ...(retainDeliveredCommentBindings ? { retainDeliveredCommentBindings: true } : {}),
       });
@@ -262,16 +259,16 @@ async function runReleaseDrain(
     // Retained messages a run already received only authorize the response.
     // They are not fresh input, so they must not reopen a finished task.
     const bindingOnlyCommentIds = new Set(retainDeliveredCommentBindings ? liveness.deliveredCommentIds ?? [] : []);
-    if (deferredReply && !liveness.liveNonSelfCommentIds.some(id => !bindingOnlyCommentIds.has(id)
+    if (deferredReply && Array.isArray(replyTargets) && !liveness.liveNonSelfCommentIds.some(id => !bindingOnlyCommentIds.has(id)
       && replyTargets.includes(id))) {
       liveness.liveNonSelfCommentIds = [];
     }
     // A length mismatch is the only way the lists can differ: the adapter derives `liveNonSelfCommentIds` with `.filter`, so it is always a subsequence of `queuedCommentIds`.
     const liveCommentIdsDiffer = liveness.liveNonSelfCommentIds.length !== candidate.queuedCommentIds.length;
 
-    const deferredAgent = await ports.transaction.findInvokableAgent({ companyId: run.companyId, agentId: candidate.agentId });
+    const deferredAgent = await ports.transaction.findInvokableAgent({ companyId: issue.companyId, agentId: candidate.agentId });
     const pauseHold = await ports.transaction.getPauseHoldFacts({
-      companyId: run.companyId,
+      companyId: issue.companyId,
       issueId: issue.id,
       wakeAgentId: candidate.agentId,
       deferredContextSeed: candidate.deferredContextSeed,
@@ -291,7 +288,7 @@ async function runReleaseDrain(
       // A `false` result means another writer already moved this row off
       // the deferred status, so the next queue read cannot return it again.
       await ports.transaction.cancelDeferredWake({
-        companyId: run.companyId,
+        companyId: issue.companyId,
         wakeId: candidate.id,
         agentId: candidate.agentId,
         reason: commentAction.selfAuthored
@@ -307,7 +304,7 @@ async function runReleaseDrain(
     let workingCandidate = candidate;
     if (commentAction.kind === "normalize") {
       const normalized = await ports.transaction.normalizeDeferredWakeCommentIds({
-        companyId: run.companyId,
+        companyId: issue.companyId,
         wakeId: candidate.id,
         payload: candidate.payload,
         liveCommentIds: liveness.liveNonSelfCommentIds,
@@ -324,7 +321,7 @@ async function runReleaseDrain(
     });
 
     if (wakeOutcome.kind === "fail_not_invokable") {
-      await ports.transaction.failDeferredWake({ companyId: run.companyId, wakeId: workingCandidate.id, agentId: workingCandidate.agentId, now: input.now });
+      await ports.transaction.failDeferredWake({ companyId: issue.companyId, wakeId: workingCandidate.id, agentId: workingCandidate.agentId, now: input.now });
       continue;
     }
 
@@ -335,7 +332,7 @@ async function runReleaseDrain(
 
     if (wakeOutcome.kind === "cancel_pause_hold") {
       await ports.transaction.cancelDeferredWake({
-        companyId: run.companyId,
+        companyId: issue.companyId,
         wakeId: workingCandidate.id, agentId: workingCandidate.agentId,
         reason: "Deferred wake suppressed by active subtree pause hold",
         now: input.now,
@@ -352,10 +349,62 @@ async function runReleaseDrain(
     return promoted;
   }
 
-  // A stopped run never plans recovery for itself, including after a handoff.
-  if (locked.handoffAssigneeAgentId) return { outcome: { kind: "released" }, postCommitEffects };
+  return null;
+}
 
-  return runReleaseRecoveryTail(issue, run, ports.host, ports.transaction, input, postCommitEffects);
+/**
+ * Drains the deferred-wake queue for the issue a run just released, in
+ * `requestedAt` order, promoting at most one wake. When the queue empties
+ * without a promotion, decides the release-recovery outcome. Also drains any
+ * released secondary issues' deferred queues without running recovery on them.
+ * Every read and write happens through `ports`, already bound to the module's
+ * own transaction by the caller.
+ */
+async function runReleaseDrain(
+  locked: LockedIssueExecution,
+  ports: { host: WakeQueueHost; transaction: WakeQueueTransaction },
+  input: ReleaseIssueExecutionInput,
+): Promise<ReleaseTransactionResult> {
+  const { run } = locked;
+  const issue = locked.primaryIssue;
+  const postCommitEffects: PostCommitEffect[] = [];
+
+  let primaryResult: ReleaseTransactionResult;
+  if (locked.primaryOutcome) {
+    primaryResult = { outcome: locked.primaryOutcome, postCommitEffects };
+  } else if (locked.recoveryOnly) {
+    primaryResult = await runReleaseRecoveryTail(issue, run, ports.host, ports.transaction, input, postCommitEffects);
+  } else {
+    const promoted = await drainDeferredWakesForIssue(
+      issue,
+      run,
+      ports,
+      input,
+      postCommitEffects,
+      { handoffAssigneeAgentId: locked.handoffAssigneeAgentId },
+    );
+    if (promoted) {
+      primaryResult = promoted;
+    } else if (locked.handoffAssigneeAgentId) {
+      // A stopped run never plans recovery for itself, including after a handoff.
+      primaryResult = { outcome: { kind: "released" }, postCommitEffects };
+    } else {
+      primaryResult = await runReleaseRecoveryTail(issue, run, ports.host, ports.transaction, input, postCommitEffects);
+    }
+  }
+
+  for (const secondaryIssue of locked.secondaryIssues ?? []) {
+    await drainDeferredWakesForIssue(
+      secondaryIssue,
+      run,
+      ports,
+      input,
+      postCommitEffects,
+      { isSecondaryIssue: true },
+    );
+  }
+
+  return primaryResult;
 }
 
 /**
@@ -365,7 +414,7 @@ async function runReleaseDrain(
  */
 async function promoteDeferredWake(
   ports: { host: WakeQueueHost; transaction: WakeQueueTransaction },
-  run: RunSnapshot,
+  run: RunSnapshot | null,
   issue: IssueSnapshot,
   workingCandidate: DeferredWakeCandidate,
   invokableAgent: InvokableAgentSnapshot,
@@ -384,9 +433,9 @@ async function promoteDeferredWake(
     (currentIssue.status === "done" || currentIssue.status === "cancelled")
   ) {
     const selfAuthorship = await ports.transaction.getCommentSelfAuthorship({
-      companyId: run.companyId,
+      companyId: currentIssue.companyId,
       issueId: currentIssue.id,
-      finishingRunId: run.id,
+      finishingRunId: run?.id ?? null,
       commentIds: freshDeferredCommentIds,
     });
     const agentFeedbackAfterCompletion =
@@ -404,9 +453,9 @@ async function promoteDeferredWake(
         // task was active. That agent receives the completed result and can
         // follow up from it; reopening would only repeat finished work. A
         // person's message (handled above) always reopens.
-        (agentFeedbackAfterCompletion && run.agentId === currentIssue.assigneeAgentId &&
+        (agentFeedbackAfterCompletion && run !== null && run.agentId === currentIssue.assigneeAgentId &&
           !await ports.transaction.isWatcherCommentDuringFinishingRun({
-            companyId: run.companyId, issueId: currentIssue.id, finishingRunId: run.id,
+            companyId: currentIssue.companyId, issueId: currentIssue.id, finishingRunId: run.id,
             commentIds: freshQueuedCommentIds,
           })));
   }
@@ -425,10 +474,10 @@ async function promoteDeferredWake(
     workingCandidate.requestedByActorType === "user" &&
     workingCandidate.agentId === currentIssue.assigneeAgentId
   ) {
-    const owed = await ports.transaction.owedInteractionAnswer({ companyId: run.companyId, issueId: currentIssue.id, payload: workingCandidate.payload });
+    const owed = await ports.transaction.owedInteractionAnswer({ companyId: currentIssue.companyId, issueId: currentIssue.id, payload: workingCandidate.payload });
     if (owed === "blocked") {
       await ports.transaction.cancelDeferredWake({
-        companyId: run.companyId, wakeId: workingCandidate.id, agentId: workingCandidate.agentId,
+        companyId: currentIssue.companyId, wakeId: workingCandidate.id, agentId: workingCandidate.agentId,
         reason: "Queued answer cannot continue a task with unresolved blockers", now: input.now,
       });
       return null;
@@ -442,13 +491,13 @@ async function promoteDeferredWake(
   // continuations cannot revive assignee execution. Cancel before claiming promotion so
   // the compare-and-set still sees the deferred wake.
   const onboardingResultReport = currentIssue.status === "done" && currentIssue.originKind === "onboarding_first_task" &&
-    await ports.transaction.isCompletedOnboardingHandoffWake({ companyId: run.companyId, issueId: currentIssue.id,
+    await ports.transaction.isCompletedOnboardingHandoffWake({ companyId: currentIssue.companyId, issueId: currentIssue.id,
       agentId: workingCandidate.agentId, reason: workingCandidate.wakeReason ?? workingCandidate.reason,
       contextSnapshot: workingCandidate.deferredContextSeed });
   const authorizedIssueTimerWake = currentIssue.status === "done" &&
     (workingCandidate.wakeReason ?? workingCandidate.reason) === "issue_timer_due" &&
     Boolean(await ports.transaction.isAuthorizedIssueTimerWake?.({
-      companyId: run.companyId,
+      companyId: currentIssue.companyId,
       issueId: currentIssue.id,
       agentId: workingCandidate.agentId,
       reason: workingCandidate.wakeReason ?? workingCandidate.reason,
@@ -462,7 +511,7 @@ async function promoteDeferredWake(
     workingCandidate.agentId === currentIssue.assigneeAgentId
   ) {
     await ports.transaction.cancelDeferredWake({
-      companyId: run.companyId,
+      companyId: currentIssue.companyId,
       wakeId: workingCandidate.id, agentId: workingCandidate.agentId,
       reason: "Deferred execution wake no longer applies to a terminal task",
       now: input.now,
@@ -473,7 +522,7 @@ async function promoteDeferredWake(
   // Claim before reopening. A reopen write and its post-commit effect must
   // never survive a lost race on this compare-and-set.
   const claimedForPromotion = await ports.transaction.claimDeferredWakeForPromotion({
-    companyId: run.companyId,
+    companyId: currentIssue.companyId,
     wakeId: workingCandidate.id,
     now: input.now,
   });
@@ -481,9 +530,9 @@ async function promoteDeferredWake(
 
   if (shouldReopen) {
     const reopened = await ports.transaction.reopenIssue({
-      companyId: run.companyId,
+      companyId: currentIssue.companyId,
       issueId: currentIssue.id,
-      runId: run.id,
+      runId: run?.id ?? null,
       ...(reopenForAnswer ? { status: "in_progress" as const } : {}),
     });
     if (reopened) {
@@ -491,7 +540,7 @@ async function promoteDeferredWake(
         kind: "issue_reopened",
         companyId: reopened.companyId,
         agentId: invokableAgent.id,
-        runId: run.id,
+        runId: run?.id ?? null,
         issueId: reopened.id,
         identifier: reopened.identifier,
         reopenedFrom: currentIssue.status,
@@ -531,7 +580,7 @@ async function promoteDeferredWake(
   const sessionBefore =
     readNonEmptyString(promotedContextSnapshot.resumeSessionDisplayId) ??
     (await ports.host.resolveSessionBeforeForWakeup({
-      companyId: run.companyId,
+      companyId: currentIssue.companyId,
       agentId: invokableAgent.id,
       taskKey: promotedTaskKey,
     }));
@@ -544,14 +593,14 @@ async function promoteDeferredWake(
     requestedByActorId: workingCandidate.requestedByActorId,
     source: promotedSource,
     triggerDetail: promotedTriggerDetail,
-    existingRunResponsibleUserId: run.responsibleUserId,
+    existingRunResponsibleUserId: run?.responsibleUserId ?? null,
   });
   if (!responsibleUserId) {
     throw new WakeQueueApplicationError(
       "responsible_user_unresolved",
       "Unable to resolve responsible user for promoted heartbeat run",
       {
-        runId: run.id,
+        runId: run?.id ?? null,
         agentId: invokableAgent.id,
         companyId: invokableAgent.companyId,
         issueId: currentIssue.id,
@@ -561,7 +610,7 @@ async function promoteDeferredWake(
   }
 
   const promotedRun = await ports.transaction.finalizePromotedWake({
-    companyId: run.companyId,
+    companyId: currentIssue.companyId,
     wakeId: workingCandidate.id,
     deferredAgent: invokableAgent,
     issue: currentIssue,
@@ -943,7 +992,18 @@ export function createAdmitWakeBehindIssueExecution(deps: {
     // A resolved card never merges with comments or another card.
     const interactionReceipt = Boolean(input.contextSnapshot.interactionId || input.payload?.interactionId);
     const decision = decideWakeAdmission({
-      allowRunCoalescing: wakeMustNotJoinActiveRun(input.activeExecutionRun.contextSnapshot, input.contextSnapshot, interactionReceipt)
+      allowRunCoalescing: wakeMustNotJoinActiveRun(
+        input.activeExecutionRun.contextSnapshot,
+        input.contextSnapshot,
+        interactionReceipt,
+        {
+          activeRunIssueId:
+            input.activeExecutionRun.nativeIssueId ??
+            input.activeExecutionRun.issueId ??
+            null,
+          wakeIssueId: input.issueId,
+        },
+      )
         ? false : input.allowRunCoalescing,
       sameDurableActor,
       isSameExecutionAgent,
@@ -1100,5 +1160,47 @@ export function createReleaseIssueExecution(deps: {
     }
 
     return { outcome: result.outcome, postCommitEffects: result.postCommitEffects };
+  };
+}
+
+export type ResumeStrandedDeferredWakesInput = {
+  companyId: string;
+  issueId: string;
+  now: Date;
+};
+
+/**
+ * Promotes a stranded deferred wake for an issue that has never had its own
+ * issue-scoped run (for example, a secondary issue checked out by another
+ * issue's run), reusing the release drain's atomic lock, receipt claim,
+ * owed-answer/reopen rules, and post-commit effects.
+ */
+export function createResumeStrandedDeferredWakes(deps: {
+  issueLock: IssueLockWriter;
+}) {
+  return async function resumeStrandedDeferredWakes(
+    input: ResumeStrandedDeferredWakesInput,
+  ): Promise<{ outcome: ReleaseOutcome; postCommitEffects: PostCommitEffect[] }> {
+    if (!deps.issueLock.withStrandedIssueLock) {
+      return { outcome: { kind: "released" }, postCommitEffects: [] };
+    }
+    return deps.issueLock.withStrandedIssueLock(input, async ({ issue }, ports) => {
+      const postCommitEffects: PostCommitEffect[] = [];
+      const promoted = await drainDeferredWakesForIssue(
+        issue,
+        null,
+        ports,
+        {
+          companyId: input.companyId,
+          runId: "",
+          now: input.now,
+          suppressImmediateRecovery: true,
+          resumeStrandedQueue: true,
+        },
+        postCommitEffects,
+        { isSecondaryIssue: true },
+      );
+      return promoted ?? { outcome: { kind: "released" }, postCommitEffects };
+    });
   };
 }

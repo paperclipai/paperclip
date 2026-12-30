@@ -120,6 +120,13 @@ function createApp(db: any, deploymentMode: "authenticated" | "local_trusted" = 
   app.post("/api/routine-triggers/public/:publicId/fire", (req, res) => {
     res.json({ reachedWebhook: true, actorType: req.actor.type });
   });
+  app.post("/api/chat-webhooks/:publicId/:provider", (req, res) => {
+    res.json({
+      reachedChatWebhook: true,
+      actorType: req.actor.type,
+      authorization: req.header("authorization") ?? null,
+    });
+  });
   app.post("/mcp/gateways/:gatewayPublicId", (req, res) => {
     res.json({ reachedGatewayProtocol: true, actorType: req.actor.type });
   });
@@ -378,6 +385,42 @@ describe("agent auth middleware", () => {
     const { db } = createDbState({ agent: { id: randomUUID(), companyId: randomUUID() } });
     const res = await request(createApp(db)).post(path).set("Authorization", "Bearer routine-secret");
     expect(res.status).toBe(401);
+  });
+
+  it.each(["authenticated", "local_trusted"] as const)(
+    "leaves public chat webhook bearers (such as Microsoft Bot Framework JWTs) for chatWebhookRoutes in %s mode",
+    async (deploymentMode) => {
+      const { db } = createDbState({ agent: { id: randomUUID(), companyId: randomUUID() } });
+      const publicId = `${"m".repeat(41)}_-`;
+      const bearer = "Bearer eyJhbGciOiJSUzI1NiJ9.bot-framework-payload.sig";
+
+      const res = await request(createApp(db, deploymentMode))
+        .post(`/api/chat-webhooks/${publicId}/microsoft-teams`)
+        .set("Authorization", bearer)
+        .send({ type: "message", text: "/connect" });
+
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({
+        reachedChatWebhook: true,
+        actorType: "none",
+        authorization: bearer,
+      });
+    },
+  );
+
+  it.each([
+    "/api/chat-webhooks/short/microsoft-teams",
+    `/api/chat-webhooks/${"m".repeat(41)}_-/MICROSOFT-TEAMS`,
+    `/api/chat-webhooks/${"m".repeat(41)}_-/microsoft-teams/extra`,
+    `/api/chat-webhooks/${"m".repeat(41)}_-/unknown`,
+    "/api/chat-endpoints/endpoint-id/setup",
+  ])("does not bypass actor authentication for lookalike chat webhook path %s", async (path) => {
+    const { db } = createDbState({ agent: { id: randomUUID(), companyId: randomUUID() } });
+    const res = await request(createApp(db))
+      .post(path)
+      .set("Authorization", "Bearer eyJhbGciOiJSUzI1NiJ9.bot-framework-payload.sig");
+    expect(res.status).toBe(401);
+    expect(res.body.error).toContain("Agent token did not verify");
   });
 
   it("leaves public MCP gateway bearers for the gateway protocol to validate", async () => {

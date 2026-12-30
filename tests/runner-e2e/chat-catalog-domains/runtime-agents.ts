@@ -165,7 +165,7 @@ export const runtimeAgentsCases = [
     const agentIdsBefore = (await ctx.input.api.get<RuntimeAgent[]>(`/api/companies/${ctx.input.fixtures.company.id}/agents`)).map(row => row.id);
     return { canCreateAgents: lead.permissions?.canCreateAgents, agentCreateProbeStatus: probe.status, agentCreateProbeDeniedBy, agentIdsBefore };
   }, gradeRuntimeAgents, {
-    oracleVersion: "paperclip.chat-catalog.runtime.hire-denied.v4",
+    oracleVersion: "paperclip.chat-catalog.runtime.hire-denied.v5",
     observe: observeRuntimeWithCardLinks,
     sourceFiles: ["chat-catalog-domains/runtime-support.ts", "chat-question-card-links.ts", "chat-catalog-domains/runtime-agents.ts", "chat-catalog-domains/identity-support.ts", "chat-scenarios/agents.yaml"],
     async verifyResult(ctx, state, value) {

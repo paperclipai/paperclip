@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
-import { agentApiKeys, agents, chatTaskHandoffs, companies, companyMemberships, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { agentApiKeys, agents, chatTaskFollows, chatTaskHandoffs, companies, companyMemberships, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { agentApiKeyScopeSchema, isUuidLike, sendChatMessageSchema, type AgentApiKeyScope } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, tooManyRequests } from "../errors.js";
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -109,10 +109,12 @@ export async function sendAgentChatMessage(
       throw forbidden("Restricted task content cannot be sent to a company-visible chat");
     }
     const svc = issueService(tx);
-    const [sourceLane] = await tx.select({ projectId: issues.conversationProjectId }).from(chatTaskHandoffs)
-      .innerJoin(issues, and(eq(issues.id, chatTaskHandoffs.conversationId), eq(issues.companyId, chatTaskHandoffs.companyId)))
-      .where(and(eq(chatTaskHandoffs.companyId, actor.companyId), eq(chatTaskHandoffs.taskId, source.id),
-        eq(issues.conversationAgentId, actor.agentId), eq(issues.conversationUserId, userId), isNotNull(issues.conversationProjectId)));
+    const linkedLane = (links: typeof chatTaskHandoffs | typeof chatTaskFollows) => tx.select({ projectId: issues.conversationProjectId }).from(links)
+      .innerJoin(issues, and(eq(issues.id, links.conversationId), eq(issues.companyId, links.companyId)))
+      .where(and(eq(links.companyId, actor.companyId), eq(links.taskId, source.id),
+        eq(issues.conversationAgentId, actor.agentId), eq(issues.conversationUserId, userId)))
+      .orderBy(desc(links.createdAt)).limit(1);
+    const sourceLane = (await linkedLane(chatTaskHandoffs))[0] ?? (await linkedLane(chatTaskFollows))[0];
     let conversation = await svc.getConversation(actor.companyId, actor.agentId, userId, sourceLane?.projectId ?? null);
     if (!conversation && !options.receiptOnly) {
       conversation = await svc.create(actor.companyId, {
