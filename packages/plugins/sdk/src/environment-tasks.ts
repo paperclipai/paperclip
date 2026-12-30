@@ -370,6 +370,7 @@ export const environmentTaskResultSchema = z.discriminatedUnion("kind", [
     preparationStopped: z.boolean().optional(),
     /** The provider retains this task's recoverable session state for a later launch. */
     sessionStateAvailable: z.boolean().optional(),
+    errorCode: identifier.optional(),
   }).strict(),
   z.object({
     kind: z.literal("connection"), taskId: providerId,
@@ -414,6 +415,7 @@ export interface PluginEnvironmentTaskParams extends Omit<PluginEnvironmentDrive
   fresh?: import("./workspace-provider.js").PluginFreshWorkspace;
   operation: PluginEnvironmentTaskOperation;
   executionContextSupported?: 1;
+  statusErrorCodeSupported?: 1;
   executionContext?: PluginEnvironmentTaskExecutionContext;
 }
 

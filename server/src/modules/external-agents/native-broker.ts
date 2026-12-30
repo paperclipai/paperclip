@@ -8,6 +8,7 @@ import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
 import { publishDatabaseWorkSettled, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { notifyExternalAgentSettlement } from "./muse-terminal-settlement.js";
+import { recordMuseOfferDelivery, type MuseOfferAction } from "./muse-offer-delivery.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -115,7 +116,9 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     if(provider==="openai_dot") {
       const [grant]=b.grantId?await database.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id,b.grantId),isNull(mcpOauthGrants.revokedAt))):[];
       if(!grant||grant.companyId!==b.companyId||grant.agentId!==b.agentId||grant.userId!==b.operatorId)throw forbidden("External agent grant authority is unavailable.");
-      if(actualProvider==="grok_bot"||actualProvider==="claude_duet")await authorizeExternalBotOperator(database as Db,b.companyId,b.operatorId);
+      if (actualProvider === "grok_bot" || actualProvider === "claude_duet") {
+        await authorizeExternalBotOperator(database as Db, b.companyId, b.operatorId, actualProvider === "claude_duet" ? b.agentId : undefined);
+      }
     }
     if(await budgetServiceInTransaction(database as Db).getInvocationBlock(b.companyId,b.agentId))throw forbidden("External execution budget is exhausted.");
   }
@@ -189,6 +192,28 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       const [r] = await db.select().from(museRunnerOperations).where(eq(museRunnerOperations.id, row.id));
       if (r) await consumeMuseHistoryReceipt(db, r);
     }
+  }
+  async function museOfferDelivery(subject: S, expected: Authority["assignment"], action: MuseOfferAction) {
+    if (provider !== "muse" || !identity.assertSubjectCredential) throw forbidden("Muse offer delivery is unavailable.");
+    const verifyCredential = identity.assertSubjectCredential;
+    return db.transaction(tx => withExecutionAdmission(tx, expected.companyId, expected.agentId, expected.runId, async () => {
+      const binding = await currentBinding(tx, expected.bindingId, expected.bindingGeneration);
+      if (binding.clientVersion !== MUSE_TASK_ACCESS_CLIENT_VERSION || binding.companyId !== expected.companyId ||
+          binding.agentId !== expected.agentId) throw forbidden("The current Muse client must be registered.");
+      await assertCurrentAuthority(tx, binding);
+      const [offer] = await tx.execute<Assignment>(sql`select ${assignmentColumns} from ${assignmentTable}
+        where id=${expected.id}::uuid and company_id=${binding.companyId}::uuid and agent_id=${binding.agentId}::uuid
+          and binding_id=${binding.id}::uuid and binding_generation=${binding.generation} for update`);
+      if (!offer || offer.runId !== expected.runId || offer.normalizedSessionId !== expected.normalizedSessionId ||
+          offer.turnId !== expected.turnId || offer.revision !== expected.revision ||
+          offer.controllerGeneration !== expected.controllerGeneration || offer.status !== "offered" || offer.claimedAt ||
+          !isFutureAssignmentTime(offer.expiresAt)) {
+        throw conflict("Muse offer changed before delivery.");
+      }
+      await authorizeController(tx, offer, offer.controllerGeneration, binding);
+      await verifyCredential(tx, subject);
+      return recordMuseOfferDelivery(tx, offer, action);
+    }));
   }
   async function feedbackConsume(subject: S, command: Extract<MuseCommand, { command: "feedback.consume" }>) {
     if (provider !== "muse" || !identity.assertSubjectCredential) throw forbidden("Muse correction acknowledgement is unavailable.");
@@ -303,9 +328,12 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
         and status <> 'rejected'
         and not (status = 'settled' and coalesce(outcome->'isError' = 'true'::jsonb, false))
       ), false)` : sql`false`;
-      const [count] = await tx.execute<{ count: number; hasBlockingFinish: boolean }>(sql`
-        select count(*)::int as count, ${blockingProposal} as "hasBlockingFinish"
+      const heldOffer = provider === "muse" && command.action === "accept"
+        ? sql`coalesce(bool_or(command->>'action' = 'offer.hold'), false)` : sql`false`;
+      const [count] = await tx.execute<{ count: number; hasBlockingFinish: boolean; offerHeld: boolean }>(sql`
+        select count(*)::int as count, ${blockingProposal} as "hasBlockingFinish", ${heldOffer} as "offerHeld"
         from ${operationTable} where assignment_id = ${id}::uuid`);
+      if (count?.offerHeld) throw conflict("This Muse offer is on hold. Use Stop in Paperclip.");
       if (count && count.count >= 4000) throw conflict("Assignment operation limit reached.");
       if (count?.hasBlockingFinish) throw conflict("A finish proposal is already unresolved or accepted for this assignment.");
       if(provider==="muse") {
@@ -531,10 +559,10 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
             const [run]=await tx.select({contextSnapshot:heartbeatRuns.contextSnapshot}).from(heartbeatRuns).where(eq(heartbeatRuns.id,runId));
             if(!isGrokProactiveRequest(run?.contextSnapshot,binding))await grokRoutineService(tx as unknown as Db).reserve({companyId:binding.companyId,agentId:binding.agentId,bindingId:binding.id,assignmentId:a.id,sourceEventId:event.sourceEventId,kind:"mailbox_updated"});
           }
-          return (provider === "muse" || binding.providerKind === "grok_bot") && !old;
+          return old ? undefined : { providerKind: binding.providerKind };
         }));
         if (offered) {
-          if (provider === "openai_dot") grokIntakeOfferSignals(db).committed(runId);
+          if (offered.providerKind === "grok_bot") grokIntakeOfferSignals(db).committed(runId);
           publishAssignmentProgress();
         }
       },
@@ -599,7 +627,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           // committed transition once, including when a receipt is replayed.
           const refresh = accepted && (provider === "muse"
             ? a.status === "claimed" && outcome.status === "accepted"
-            : binding.providerKind === "grok_bot" && a.status === "offered");
+            : a.status === "offered");
           const finished = action === "finish" && a.status === "accepted" && outcome.status === "completed";
           return { refresh, finished, offeredAt: a.offeredAt, receiptId: op.id };
           });
@@ -638,7 +666,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     return observedOutcome(row.outcome, row, current);
   }
   return {
-    operation, operationStatus, feedbackConsume, port,
+    operation, operationStatus, feedbackConsume, museOfferDelivery, port,
     submitInlineGrokReport: (subject:S, assignmentId:string, requestId:string, report:Record<string,unknown>, wait?:NativeOperationOptions) =>
       operation(subject, assignmentId, requestId, "tool", report, undefined, wait),
     revokeRun:async(runId:string)=>{await ports.get(runId)?.revoke?.().catch(()=>{});},

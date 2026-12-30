@@ -90,7 +90,7 @@ export const slackManagerAuthorizationSchema = slackInstallAuthorizationSchema.e
 });
 export type SlackManagerAuthorization = z.infer<typeof slackManagerAuthorizationSchema>;
 export type SlackInstallAuthorization = z.infer<typeof slackInstallAuthorizationSchema>;
-export const slackSetupActionSchema = z.object({}).strict();
+export const slackSetupActionSchema = z.object({}).strict().default({});
 
 export const slackTestMessageSchema = z.object({
   requestId: z.string().uuid(),

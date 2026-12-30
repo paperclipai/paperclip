@@ -7,6 +7,7 @@ import type { MuseConnection, MusePairing, MuseAttestStopInput, MuseDetectorClea
 import { agentsApi } from "@/api/agents";
 import { useMuseConnection, useMuseConnectionState } from "@/hooks/useMuseConnection";
 import { queryKeys } from "@/lib/queryKeys";
+import { Link } from "@/lib/router";
 import { formatDateTime } from "@/lib/utils";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
 import { MuseConnectionChecks } from "./new-agent/ExternalAgentInviteContent";
@@ -15,6 +16,7 @@ import { Button } from "./ui/button";
 
 export interface MuseConnectionDetailsProps {
   connection: MuseConnection;
+  agentId?: string;
   pairing?: MusePairing | null;
   busy?: boolean;
   error?: string;
@@ -29,7 +31,7 @@ export interface MuseConnectionDetailsProps {
 }
 
 /** The settings view uses the same connection evidence as the invitation. */
-export function MuseConnectionDetails({ connection, pairing, busy, error, offline = false, onTest, onRepair, onPause, onDisconnect, onRefresh, onAttest, onAttestDetectorCleanup }: MuseConnectionDetailsProps) {
+export function MuseConnectionDetails({ connection, agentId, pairing, busy, error, offline = false, onTest, onRepair, onPause, onDisconnect, onRefresh, onAttest, onAttestDetectorCleanup }: MuseConnectionDetailsProps) {
   const b = connection.binding;
   const [attestation, setAttestation] = useState<MuseAttestStopInput | null>(null);
   const [confirmed, setConfirmed] = useState(false);
@@ -65,7 +67,7 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
       <dl className="space-y-2 text-xs">
         {[
           ["Last persisted public receiver contact", timestamp(b.lastReceiverContactAt)],
-          ["Authenticated worker activity", timestamp(b.lastWorkerActivityAt)],
+          ["Last authorization or worker activity", timestamp(b.lastWorkerActivityAt)],
           ["Last verified reply", timestamp(b.lastVerifiedReplyAt)],
           ["Credential status", b.credentialState],
           ["Refresh credential expires", timestamp(b.refreshExpiresAt)],
@@ -92,11 +94,24 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
       </div>}
       {b.stop.status !== "none" && <div className="space-y-3 text-sm">
         <p className="text-muted-foreground">{b.stop.status === "operator_attested" ? "You attested that this assignment’s Muse worker stopped."
-          : b.stop.status === "worker_reported" ? "Muse reported that this assignment’s worker is quiescent. Independent private effects remain unconfirmed."
+          : b.stop.status === "worker_reported" ? "Muse reported that this assignment’s worker stopped."
           : "Paperclip fenced this assignment’s authority. Its external stop cannot be confirmed."}</p>
-        {b.stop.nativeEffectsUnknown && <p role="status" className="text-muted-foreground">Native effect outcomes remain unknown and block replacement work. Worker attestation does not resolve or replay those effects.</p>}
+        {b.stop.boundary && <dl className="space-y-2 text-xs">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <dt className="text-muted-foreground">Stopped assignment</dt>
+            <dd className="break-all font-mono">{b.stop.boundary.assignmentId}</dd>
+          </div>
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <dt className="text-muted-foreground">Original run</dt>
+            <dd className="break-all font-mono">{agentId
+              ? <Link className="underline underline-offset-4" to={`/agents/${encodeURIComponent(agentId)}/runs/${encodeURIComponent(b.stop.boundary.runId)}`}>{b.stop.boundary.runId}</Link>
+              : b.stop.boundary.runId}</dd>
+          </div>
+        </dl>}
+        {b.stop.status !== "operator_attested" && <p role="status" className="text-muted-foreground">New Muse assignments are blocked until an operator confirms the earlier worker stopped. Verify the assignment and run in Muse before confirming. A cancelled Paperclip run alone cannot confirm this.</p>}
+        {b.stop.nativeEffectsUnknown && <p role="status" className="text-muted-foreground">Review the earlier run and saved task changes to see what was applied. New Muse assignments stay blocked after worker confirmation until the effects are resolved. Use Stop in chat to cancel a queued request.</p>}
         {b.stop.boundary && stopBindingRevision == null && b.stop.status !== "operator_attested" && <p role="status" className="text-muted-foreground">Stop binding revision is unavailable. Refresh to inspect this assignment before attesting.</p>}
-        {b.stop.boundary && b.stop.status !== "operator_attested" && !attestation && <Button type="button" variant="outline" disabled={busy || stopBindingRevision == null} onClick={() => {
+        {b.stop.boundary && b.stop.status !== "operator_attested" && !attestation && <Button type="button" variant="outline" disabled={busy || offline || stopBindingRevision == null} onClick={() => {
           if (!b.stop.boundary || stopBindingRevision == null) return;
           setAttestation({ boundary: { ...b.stop.boundary }, expectedRevision: stopBindingRevision, workerStopped: true }); setConfirmed(false);
         }}>Attest this worker stopped</Button>}
@@ -136,10 +151,10 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
       <dl className="space-y-2 text-xs">
         {Object.entries(attestation.boundary).map(([key, value]) => <div key={key} className="flex flex-wrap items-baseline justify-between gap-2"><dt className="text-muted-foreground">{key}</dt><dd className="break-all font-mono">{value === null ? "None" : String(value)}</dd></div>)}
       </dl>
-      <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} className="mt-1 accent-primary" /><span>I have stopped this Muse worker for the named assignment and run. This does not certify independent private tools or unknown native effects.</span></label>
+      <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} className="mt-1 accent-primary" /><span>I independently verified that this Muse worker stopped for the assignment and run shown above. This confirmation covers the worker only.</span></label>
       <div className="flex items-center justify-between gap-3">
         <Button type="button" variant="ghost" onClick={() => setAttestation(null)}>Cancel</Button>
-        <Button type="button" disabled={!confirmed || busy} onClick={() => onAttest(attestation)}>Confirm worker stopped</Button>
+        <Button type="button" disabled={!confirmed || busy || offline} onClick={() => onAttest(attestation)}>Confirm worker stopped</Button>
       </div>
     </section>}
     {pairing && !b?.paired && <div className="space-y-2">
@@ -147,7 +162,7 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
       <p className="text-xs text-muted-foreground">One-use setup expires {formatDateTime(pairing.expiresAt)}. Muse keeps the connection credential in its secure vault. Hostname permission applies to future requests to this Paperclip hostname.</p>
     </div>}
     <div className="flex flex-wrap items-center gap-2">
-      {live && <Button type="button" variant="outline" disabled={!configure || b.credentialState !== "active" || !b.paired || busy || testing} onClick={onTest}>{testing ? "Testing background reply…" : "Test background reply"}</Button>}
+      {live && <Button type="button" variant="outline" disabled={!configure || b.credentialState !== "active" || !b.paired || !b.receiverDetected || busy || testing} onClick={onTest}>{testing ? "Testing background reply…" : "Test background reply"}</Button>}
       <Button type="button" variant="outline" disabled={!configure || busy} onClick={onRepair}>{b?.credentialState === "expired" ? "Reconnect Muse" : live ? "Repair connection" : "Connect Muse"}</Button>
       {connection.agentStatus !== "paused" && connection.agentStatus !== "terminated" && <Button type="button" variant="outline" disabled={busy} onClick={onPause}>Pause agent</Button>}
       {live && <Button type="button" variant="outline" disabled={busy} onClick={onDisconnect}>Disconnect</Button>}
@@ -169,7 +184,7 @@ export function MuseRunnerConnection({ companyId, agentId }: { companyId?: strin
   const error = muse.state.error ?? muse.pair.error ?? muse.verify.error ?? muse.revoke.error ?? muse.attest.error ?? muse.attestDetector.error ?? pause.error;
   if (muse.identity.failed) return <div className="space-y-3"><p role="alert" className="text-sm text-destructive">Unable to confirm your account. Refresh to inspect this Muse connection.</p><Button type="button" variant="outline" onClick={() => { void cache.invalidateQueries({ queryKey: queryKeys.auth.session }); }}>Refresh</Button></div>;
   if (!muse.state.data) return <div className="space-y-3"><p role="status" className="text-sm text-muted-foreground">{muse.state.error ? "Unable to load the Muse connection." : "Loading Muse connection…"}</p>{error && <p role="alert" className="text-sm text-destructive">{describeError(error).body}</p>}<Button type="button" variant="outline" onClick={() => { void muse.state.refetch(); }}>Refresh</Button></div>;
-  return <MuseConnectionDetails key={muse.identity.userId} connection={muse.state.data} pairing={muse.pairing} offline={muse.state.isError}
+  return <MuseConnectionDetails key={muse.identity.userId} agentId={agentId} connection={muse.state.data} pairing={muse.pairing} offline={muse.state.isError}
     busy={muse.pair.isPending || muse.verify.isPending || muse.revoke.isPending || muse.attest.isPending || muse.attestDetector.isPending || pause.isPending}
     error={error ? describeError(error).body : undefined} onTest={() => { if (muse.binding) muse.verify.mutate(muse.binding); }} onRepair={muse.repair}
     onPause={() => pause.mutate()} onDisconnect={() => { if (muse.binding) muse.revoke.mutate(muse.binding); }}

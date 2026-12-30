@@ -76,17 +76,21 @@ export async function agentReplyTarget(db: Connection, scope: { companyId: strin
   return findLiveComment(db, scope, turnMessageId(context));
 }
 
-export async function withReplyContext<Message extends { id: string; body: string }>(
+export async function withReplyContext<Message extends { id: string; body: string; replyToCommentId?: string | null }>(
   db: Connection, scope: { companyId: string }, messages: Message[],
 ): Promise<Message[]> {
   if (!messages.length) return messages;
+  const candidateIds = messages
+    .filter((message) => !("replyToCommentId" in message) || Boolean(message.replyToCommentId))
+    .map((message) => message.id);
+  if (!candidateIds.length) return messages;
   const rows = await db.select({
     id: issueComments.id,
     byAgent: sql<boolean>`target.author_agent_id is not null`,
     excerpt: sql<string>`left(regexp_replace(target.body, '\\s+', ' ', 'g'), ${EXCERPT_LENGTH + 1})`,
   }).from(issueComments)
     .innerJoin(sql`issue_comments target`, sql`target.id = ${issueComments.replyToCommentId} and target.deleted_at is null`)
-    .where(and(eq(issueComments.companyId, scope.companyId), inArray(issueComments.id, messages.map(message => message.id)),
+    .where(and(eq(issueComments.companyId, scope.companyId), inArray(issueComments.id, candidateIds),
       eq(issueComments.authorType, "user")));
   if (!rows.length) return messages;
   const targets = new Map(rows.map(row => [row.id, row]));

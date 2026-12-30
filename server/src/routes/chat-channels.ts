@@ -36,7 +36,7 @@ import {
   type ChatProvider,
   type ConnectionRequiredUserAction,
 } from "@paperclipai/shared";
-import { validate } from "../middleware/validate.js";
+import { noFieldsBodySchema, validate } from "../middleware/validate.js";
 import {
   chatChannelService,
   type ChatChannelService,
@@ -163,7 +163,11 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
 
   function assertIdentityProviderEnabled(
     provider: string,
-    experimental: { enableChatConnectors: boolean; enableMicrosoftTeamsBot?: boolean },
+    experimental: {
+      enableChatConnectors: boolean;
+      enableMicrosoftTeamsBot?: boolean;
+      enableTelegramBot?: boolean;
+    },
   ) {
     if (!isChatProviderEnabled(provider, experimental)) {
       throw forbidden("This connector is not enabled on this instance");
@@ -172,12 +176,20 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
 
   function assertChatProviderEnabledForCreate(
     provider: string,
-    experimental: { enableChatConnectors: boolean; enableMicrosoftTeamsBot?: boolean },
+    experimental: {
+      enableChatConnectors: boolean;
+      enableMicrosoftTeamsBot?: boolean;
+      enableTelegramBot?: boolean;
+    },
   ) {
     if (isChatProviderEnabled(provider, experimental)) return;
-    const settingLabel = chatProviderExperimentalFeatureKey(provider) === "enableMicrosoftTeamsBot"
-      ? "Microsoft Teams Bot"
-      : "Chat connectors";
+    const featureKey = chatProviderExperimentalFeatureKey(provider);
+    const settingLabel =
+      featureKey === "enableMicrosoftTeamsBot"
+        ? "Microsoft Teams Bot"
+        : featureKey === "enableTelegramBot"
+          ? "Telegram Bot"
+          : "Chat connectors";
     throw forbidden(`${settingLabel} is turned off on this instance, so this chat endpoint cannot be created. An instance admin turns it on in Experimental settings at /<prefix>/company/settings/instance/experimental. Agents cannot change instance settings.`);
   }
 
@@ -565,7 +577,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
       );
   });
 
-  router.post("/chat-endpoints/:endpointId/provider-work/:actionId/retry", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/provider-work/:actionId/retry"), validate(z.object({}).strict()), async (req, res) => {
+  router.post("/chat-endpoints/:endpointId/provider-work/:actionId/retry", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/provider-work/:actionId/retry"), validate(noFieldsBodySchema), async (req, res) => {
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.json(await service.retrySlackFormReceipt(endpointId(req), String(req.params.actionId), connectionRequestContext(req)));
   });

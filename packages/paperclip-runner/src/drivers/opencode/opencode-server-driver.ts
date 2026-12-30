@@ -22,6 +22,7 @@ import { constants as osConstants } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { parseOpenCodeReasoningMode, type OpenCodeReasoningMode } from "./reasoning-mode.js";
+import type { OpenCodeResponsePolicy } from "./response-watch.js";
 import { type UpstreamServed } from "./upstream-served.js";
 import { isOpenCodeContextOverflowError, openCodeProviderFailure } from "./provider-failure.js";
 import {
@@ -268,6 +269,7 @@ export interface OpenCodeServerDriverOptions {
   memoryKillProbe?: OpenCodeMemoryKillProbePaths | false;
   onDiagnostic?: (message: string) => void;
   livenessPolicy?: Partial<OpenCodeTurnLivenessPolicy>;
+  responsePolicy?: Partial<OpenCodeResponsePolicy>;
   fetch?: typeof globalThis.fetch;
   now?: () => Date;
 }
@@ -1843,7 +1845,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         return {
           accepted: true,
           feedback,
-          nextAction: "This turn’s first accepted report is final. Follow the feedback and send your final response without further tool calls.",
+          nextAction: "This turn’s first accepted report is final. Follow the feedback. If it tells you to withdraw an outdated request, do that first. Then send your final response without further tool calls.",
         };
       } catch (error) {
         // A rejected semantic call still completes its tool activity item.
@@ -3636,6 +3638,10 @@ async function startRuntime(input: {
                 providerEnvironment,
                 input.onUpstreamServed,
                 custody?.values ?? [],
+                {
+                  policy: input.options.responsePolicy,
+                  onDiagnostic: (diagnostic) => input.options.onDiagnostic?.(JSON.stringify(diagnostic)),
+                },
               )
               : null;
             cleanup.providerProxy = proxy;

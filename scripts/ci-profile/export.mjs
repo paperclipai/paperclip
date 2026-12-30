@@ -4,10 +4,19 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildTrace, normalizeChecks, pendingChecks, traceUrl } from "./trace.mjs";
-import { associatedOwnerPr, associatedProfilePr, authorizedActors, exportMode, sampleRate, trustedOwnerIds } from "./authorize.mjs";
+import {
+  associatedOwnerPr,
+  associatedProfilePr,
+  authorizedActors,
+  exportMode,
+  repository,
+  repositoryId,
+  sampleRate,
+  trustedOwnerIds,
+} from "./authorize.mjs";
 
-const repository = "paperclipai/paperclip";
 const repoPath = `/repos/${repository}`;
+const allowedPaginationPrefixes = [`${repoPath}/`, `/repositories/${repositoryId}/`];
 const maxBytes = 32 * 1024 * 1024;
 // Full-suite PR runs carry 85+ jobs with nested step payloads; 50- and 100-job
 // pages can exceed GitHub's ~10s REST gateway timeout (HTTP 502) on multi-attempt
@@ -63,7 +72,10 @@ function nextLink(header) {
   if (!match?.[1]) return undefined;
   try {
     const parsed = new URL(match[1]);
-    if (parsed.origin !== "https://api.github.com" || !parsed.pathname.startsWith(`${repoPath}/`)) {
+    if (
+      parsed.origin !== "https://api.github.com" ||
+      !allowedPaginationPrefixes.some((prefix) => parsed.pathname.startsWith(prefix))
+    ) {
       throw new Error(`Refusing unexpected pagination URL: ${parsed.origin}${parsed.pathname}`);
     }
     return parsed.toString();
@@ -95,6 +107,7 @@ export function createEtagPaginatedClient({
   pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now = Date.now,
   attempts = 4,
+  maxPages = 100,
   maxWaitMs = 5 * 60_000,
   deadlineAt = () => Infinity,
 } = {}) {
@@ -146,7 +159,8 @@ export function createEtagPaginatedClient({
   return async function fetchPages(endpoint, field) {
     const items = [];
     let url = `https://api.github.com${endpoint}`;
-    while (url) {
+    for (let pages = 0; url; pages += 1) {
+      if (pages >= maxPages) throw new Error(`Refusing excessive pagination (${maxPages} pages) for ${endpoint}`);
       const { body, next } = await fetchJson(url);
       const pageItems = field ? body[field] : body;
       if (Array.isArray(pageItems)) items.push(...pageItems);

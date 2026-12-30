@@ -72,7 +72,9 @@ import type {
   HeartbeatRun,
   Issue,
   IssueComment,
+  IssueRecentComments,
   LiveEvent,
+  ProjectChatTimelinePage,
 } from "@paperclipai/shared";
 import type { RunForIssue } from "../api/activity";
 import type { ActiveRunForIssue, LiveRunForIssue } from "../api/heartbeats";
@@ -93,6 +95,7 @@ import {
   removeLiveRunById,
 } from "../lib/optimistic-issue-runs";
 import { useConnectivityStore } from "../lib/connectivity";
+import { activeProjectChatLane, isVisibleProjectChatLane } from "../lib/project-chat-active-lane";
 import { queryKeys } from "../lib/queryKeys";
 import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
 import { useLocation } from "../lib/router";
@@ -571,9 +574,10 @@ function resolveVisibleIssueRouteContext(
 
   const relativePath = toCompanyRelativePath(pathname);
   const segments = relativePath.split("/").filter(Boolean);
-  if (!["issues", "chats"].includes(segments[0]) || !segments[1]) return null;
+  const projectChatLaneId = segments[0] === "projects" ? activeProjectChatLane() : null;
+  if ((!["issues", "chats"].includes(segments[0]) && !projectChatLaneId) || !segments[1]) return null;
 
-  let issueRef = decodeURIComponent(segments[1]);
+  let issueRef = projectChatLaneId ?? decodeURIComponent(segments[1]);
   if (segments[0] === "chats") {
     const session = queryClient.getQueryData<Awaited<ReturnType<typeof authApi.getSession>>>(queryKeys.auth.session);
     const userId = session?.user?.id ?? session?.session?.userId ?? null;
@@ -687,6 +691,13 @@ function overlaps(a: Set<string>, b: Set<string>): boolean {
   return false;
 }
 
+function isInVisibleProjectChat(pathname: string, issueId: string | null, options?: VisibleRouteOptions): boolean {
+  return issueId !== null
+    && isVisibleProjectChatLane(issueId)
+    && (options?.isForegrounded ?? isPageForegrounded())
+    && toCompanyRelativePath(pathname).startsWith("/projects/");
+}
+
 function shouldSuppressActivityToastForVisibleIssue(
   queryClient: QueryClient,
   pathname: string,
@@ -696,6 +707,7 @@ function shouldSuppressActivityToastForVisibleIssue(
   const entityType = readString(payload.entityType);
   const entityId = readString(payload.entityId);
   if (entityType !== "issue" || !entityId) return false;
+  if (isInVisibleProjectChat(pathname, entityId, options)) return true;
 
   const context = resolveVisibleIssueRouteContext(
     queryClient,
@@ -725,6 +737,8 @@ function shouldSuppressRunStatusToastForVisibleIssue(
     decodeURIComponent(visibleRunId) === readString(payload.runId)
   )
     return true;
+  const issueId = readString(payload.issueId);
+  if (isInVisibleProjectChat(pathname, issueId, options)) return true;
   const context = resolveVisibleIssueRouteContext(
     queryClient,
     pathname,
@@ -732,7 +746,6 @@ function shouldSuppressRunStatusToastForVisibleIssue(
   );
   if (!context) return false;
 
-  const issueId = readString(payload.issueId);
   if (issueId) return context.subtreeIssueRefs.has(issueId);
   const runId = readString(payload.runId);
   if (runId) return context.subtreeRunIds.has(runId);
@@ -1765,6 +1778,69 @@ function clearPendingChatDecisionPanelInvalidations(
   pendingScopedPanelSettles.delete(queryClient);
 }
 
+function isProjectChatTasksQueryKey(queryKey: readonly unknown[], companyId: string, projectId?: string | null): boolean {
+  return (
+    queryKey[0] === "issues" &&
+    queryKey[1] === companyId &&
+    queryKey[2] === "project" &&
+    queryKey[4] === "chat-tasks" &&
+    (!projectId || queryKey[3] === projectId)
+  );
+}
+
+function invalidateProjectChatTasks(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: string,
+  payload?: Record<string, unknown>,
+) {
+  const projectId = readString(payload?.projectId);
+  const filters = {
+    queryKey: ["issues", companyId, "project"] as const,
+    predicate: (query: { queryKey: readonly unknown[] }) =>
+      isProjectChatTasksQueryKey(query.queryKey, companyId, projectId),
+  };
+  const cache = typeof queryClient.getQueryCache === "function" ? queryClient.getQueryCache() : null;
+  const fetchingPromises: Array<Promise<unknown>> = [];
+  if (cache && typeof cache.findAll === "function") {
+    for (const query of cache.findAll(filters)) {
+      if (query.state.fetchStatus === "fetching" && query.promise) {
+        fetchingPromises.push(query.promise);
+      }
+    }
+  }
+  queryClient.invalidateQueries(filters, { cancelRefetch: false });
+  if (fetchingPromises.length > 0) {
+    void Promise.allSettled(fetchingPromises).then(() => {
+      queryClient.invalidateQueries(filters, { cancelRefetch: false });
+    });
+  }
+}
+
+function invalidateProjectChatTimelines(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: string,
+  payload: Record<string, unknown>,
+) {
+  if (typeof queryClient.getQueryCache !== "function") return;
+  const entityId = readString(payload.entityId);
+  const issueId = readString(payload.issueId) ?? (readString(payload.entityType) === "issue" ? entityId : null);
+  const projectId = readString(payload.entityType) === "project" ? entityId : readString(payload.conversationProjectId);
+  const queries = queryClient.getQueryCache().findAll({
+    queryKey: queryKeys.projectChat.all(companyId),
+    predicate: ({ queryKey, state }) => {
+      if (queryKey[3] !== "timeline") return false;
+      if (projectId && queryKey[2] === projectId) return true;
+      const pages = (state.data as InfiniteData<ProjectChatTimelinePage> | undefined)?.pages ?? [];
+      return Boolean(issueId) && pages.some((page) => page.lanes.some((lane) => lane.issueId === issueId));
+    },
+  });
+  for (const query of queries) {
+    const refresh = () => queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true }, { cancelRefetch: false });
+    if (query.state.fetchStatus === "fetching" && query.promise) void query.promise.then(refresh, refresh);
+    else void refresh();
+  }
+}
+
 function invalidateChatDecisionPanels(
   queryClient: ReturnType<typeof useQueryClient>,
   companyId: string,
@@ -2523,6 +2599,10 @@ function invalidateActivityQueries(
     for (const queryKey of [queryKeys.attention(companyId), ["decisions", companyId, "task-record"], ["issues", "decision-receipts"], ["issues", "chat-handoffs"], ["issues", "pending-questions"]]) {
       void queryClient.resetQueries({ queryKey });
     }
+    void queryClient.resetQueries({
+      queryKey: ["issues", companyId, "project"],
+      predicate: (query) => isProjectChatTasksQueryKey(query.queryKey, companyId),
+    });
   } else if (decisionActivity.decisionProjectionChanged) {
     if (action?.startsWith("issue.thread_interaction_")) {
       invalidateInteractionRecordViews(queryClient, companyId, undefined, {
@@ -2700,6 +2780,14 @@ function invalidateActivityQueries(
           const commentId = readString(details?.commentId) ?? readString(payload.commentInputId)
             ?? readString(readRecord(payload.notificationDetails)?.commentId);
           void invalidateCommentInputFacts(queryClient, ref, commentId);
+          if (selfCommentActivity && commentId && !visibleIssueCommentActivity) {
+            const recentKey = [...queryKeys.issues.comments(ref), "recent"];
+            const recent = queryClient.getQueryData<IssueRecentComments>(recentKey);
+            const acknowledged = queryClient.getQueryData<IssueComment[]>(queryKeys.issues.acknowledgedComments(ref));
+            if (recent && !acknowledged?.some(row => row.id === commentId) && !recent.comments.some(row => row.id === commentId)) {
+              void queryClient.invalidateQueries({ queryKey: recentKey, exact: true, type: "active" });
+            }
+          }
         }
         if (action === "issue.comment_added" || action?.startsWith("issue.queued_comment")) {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
@@ -2910,6 +2998,11 @@ function invalidateActivityQueries(
     return;
   }
 
+  if (entityType === "company_membership" || action === "join.approved") {
+    queryClient.invalidateQueries({ queryKey: queryKeys.access.companyUserDirectory(companyId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.access.companyMembers(companyId) });
+  }
+
   if (entityType === "join_request") {
     queryClient.invalidateQueries({
       queryKey: queryKeys.access.joinRequests(companyId),
@@ -3068,6 +3161,9 @@ function handleLiveEvent(
   // changes no cached run state and must not invalidate queries several times a second.
   if (event.type === "heartbeat.run.tool_progress") return;
   const payload = event.payload ?? {};
+  if (event.type === "activity.logged" || event.type === "heartbeat.run.queued" || event.type === "heartbeat.run.status") {
+    invalidateProjectChatTimelines(queryClient, expectedCompanyId, payload);
+  }
   // Resolve membership before terminal lifecycle patches remove live-run rows.
   const suppressRunToast =
     event.type === "heartbeat.run.status" &&
@@ -3110,6 +3206,7 @@ function handleLiveEvent(
         toastEligible,
         inboxMineUrgency: options?.inboxMineUrgency,
       });
+      invalidateProjectChatTasks(queryClient, expectedCompanyId, payload);
       if (!liveRunsPatched) {
         // A new run we couldn't reconstruct from the event — refetch once to add it.
         queryClient.invalidateQueries({

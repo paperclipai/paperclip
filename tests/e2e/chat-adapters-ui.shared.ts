@@ -354,6 +354,7 @@ export async function installChatControlPlaneMock(
   {
     enableChatConnectors,
     enableMicrosoftTeamsBot = provider.provider === "microsoft-teams" ? enableChatConnectors : false,
+    enableTelegramBot = provider.provider === "telegram" ? enableChatConnectors : false,
     resourceCount = 2,
     photonShared = false,
     automaticSlack = false,
@@ -361,6 +362,7 @@ export async function installChatControlPlaneMock(
   }: {
     enableChatConnectors: boolean;
     enableMicrosoftTeamsBot?: boolean;
+    enableTelegramBot?: boolean;
     resourceCount?: number;
     photonShared?: boolean;
     automaticSlack?: boolean;
@@ -571,6 +573,7 @@ export async function installChatControlPlaneMock(
       await fulfill(route, {
         enableChatConnectors,
         enableMicrosoftTeamsBot,
+        enableTelegramBot,
         enableIsolatedWorkspaces: false,
       });
       return;

@@ -3,6 +3,7 @@ import { AGENT_ROLES, AGENT_ROLE_LABELS } from "@paperclipai/shared";
 import type { MuseInvitationDraft } from "@/lib/muse-invitation-draft";
 import { Input } from "../ui/input";
 import { Link } from "@/lib/router";
+import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { ArrowLeft, Bot, Check, Circle, CircleAlert, Loader2 } from "lucide-react";
 import { AdapterMark } from "../AdapterMark";
 import { AgentSetupPrompt } from "../AgentSetupPrompt";
@@ -11,7 +12,7 @@ import { Button } from "../ui/button";
 import { DialogDescription, DialogTitle } from "../ui/dialog";
 import { cn } from "@/lib/utils";
 
-export type ExternalAgentPreset = "dot" | "grok_bot" | "muse" | "hermes" | "other";
+export type ExternalAgentPreset = "dot" | "grok_bot" | "muse" | "claude_duet" | "hermes" | "other";
 export type DotConnectionState = {
   phase: "waiting" | "connected" | "subscribed" | "testing" | "finishing" | "ready";
   problem?: "event_timeout" | "prompt_unavailable" | "offline" | "agent_unavailable";
@@ -20,14 +21,16 @@ export type DotConnectionState = {
 const presets = [
   { id: "dot", name: "Dot", adapter: "openai_dot", description: "Your Dot in ChatGPT" },
   { id: "grok_bot", name: "Grok Bot", adapter: "grok_bot", description: "An existing Bot in Grok" },
+  { id: "claude_duet", name: "Claude Duet", adapter: "claude_duet", description: "Your personal agent in Claude" },
   { id: "muse", name: "Muse — Personal agent", adapter: "muse", description: "Your personal Muse at muse.ai" },
   { id: "hermes", name: "Hermes", adapter: "hermes_gateway", description: "An existing Hermes agent" },
   { id: "other", name: "Other", adapter: "http", description: "Any agent that can connect to Paperclip" },
 ] as const;
 
-export function ExternalAgentPresetPicker({ onSelect, dotDisabledReason, grokDisabledReason, museEnabled = false }: { onSelect: (preset: ExternalAgentPreset) => void; dotDisabledReason?: string; grokDisabledReason?: string; museEnabled?: boolean }) {
-  return <div className={cn("grid grid-cols-2 gap-3", !museEnabled && "sm:grid-cols-4")}>
-    {presets.filter(preset => preset.id !== "muse" || museEnabled).map(preset => <button
+export function ExternalAgentPresetPicker({ onSelect, dotDisabledReason, grokDisabledReason, museEnabled = false, duetEnabled = false }: { onSelect: (preset: ExternalAgentPreset) => void; dotDisabledReason?: string; grokDisabledReason?: string; museEnabled?: boolean; duetEnabled?: boolean }) {
+  const available = presets.filter(preset => (preset.id !== "muse" || museEnabled) && (preset.id !== "claude_duet" || duetEnabled));
+  return <div className={cn("grid grid-cols-2 gap-3", available.length > 4 ? "sm:grid-cols-3" : "sm:grid-cols-4")}>
+    {available.map(preset => <button
       key={preset.id}
       type="button"
       onClick={() => onSelect(preset.id)}
@@ -86,13 +89,15 @@ export function DotConnectionChecks({ state }: { state: DotConnectionState }) {
 
 export type MuseConnectionState = {
   paired: boolean;
+  waitingFor?: "authorization" | "client";
   receiverDetected: boolean;
   backgroundReplyVerified: boolean;
   ready: boolean;
   receiverContactStale?: boolean;
   finishing?: boolean;
   testing?: boolean;
-  problem?: "no_recent_response" | "prompt_unavailable" | "offline" | "agent_unavailable" | "disconnected" | "disabled" | "connection_expired";
+  problem?: "no_recent_response" | "prompt_unavailable" | "offline" | "agent_unavailable" | "disconnected" | "disabled" | "connection_expired"
+    | "worker_stop_pending" | "effects_unresolved";
 };
 
 /** Receiver contact is separate from an authenticated, independent worker reply. */
@@ -104,6 +109,8 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
   ];
   const checksPassed = milestones.every(item => item.done);
   const message = state.problem === "offline" ? "Connection updates paused. Refresh to check the latest evidence."
+    : state.problem === "worker_stop_pending" ? "New assignments are blocked. Verify that the earlier Muse worker stopped before confirming it in Runtime settings. A worker report alone is insufficient."
+    : state.problem === "effects_unresolved" ? "New assignments are blocked. Review the previous run and check which changes were saved before continuing."
     : state.problem === "disconnected" ? "Disconnected. These are the last observed connection checks. Detector cleanup and worker stop evidence remain separate."
     : state.problem === "connection_expired" ? "This Muse connection expired. Reconnect Muse with a fresh setup prompt. Previous checks do not restore access."
     : state.problem === "disabled" ? "Muse is disabled. These are the last observed connection checks; new work cannot start."
@@ -115,7 +122,9 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
     : checksPassed && state.ready ? "Muse is connected. Check each task to see whether Muse has accepted it."
     : checksPassed ? "All connection checks passed. Paperclip is finishing agent setup."
     : !state.paired ? "Watching for Muse to pair. Copy the setup prompt into your current Muse conversation."
-    : !state.receiverDetected ? "Muse is paired. Waiting for the first persisted receiver contact."
+    : state.waitingFor === "authorization" ? "Waiting for Muse to finish authorization. Leave the Connect window open."
+    : state.waitingFor === "client" ? "Waiting for the Muse client to check in. If Muse reports a Secure Vault error, check Settings → Connectors → Connected in Muse. If this connection is missing, use Repair connection in the agent’s runtime settings for a fresh setup prompt."
+    : !state.receiverDetected ? "Waiting for the first detector check. If setup has stopped, check the detector in Muse."
     : "Receiver detected. Waiting for Muse to reply to the background test.";
   return <section aria-label="Muse connection checks" className="space-y-4">
     <ol className="space-y-4">
@@ -140,11 +149,13 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
 
 /** Shared presentation for the invitation flow. The caller owns invitations and watching. */
 export function ExternalAgentInviteContent({
-  preset, prompt, companyName, museAgentName, connection, onSelect, onBack, onClose, onCopied, onRetry, onNewPrompt,
-  dotDisabledReason, dotResourceUrl, grokDisabledReason, busy = false, error, approvalHref, museEnabled = false, museConnection, museDraft, onMuseDraftChange, onMuseContinue,
+  preset, prompt, companyName, museAgentName, museAgentId, connection, onSelect, onBack, onClose, onCopied, onRetry, onNewPrompt,
+  dotDisabledReason, dotResourceUrl, grokDisabledReason, busy = false, error, approvalHref, museEnabled = false, duetEnabled = false, museConnection, museDraft, onMuseDraftChange, onMuseContinue,
 }: {
   museEnabled?: boolean;
+  duetEnabled?: boolean;
   museAgentName?: string;
+  museAgentId?: string;
   museConnection?: MuseConnectionState;
   museDraft?: MuseInvitationDraft;
   onMuseDraftChange?: (draft: MuseInvitationDraft) => void;
@@ -171,6 +182,7 @@ export function ExternalAgentInviteContent({
   const museDetails = muse && !!museDraft;
   const museAwaitingInvitation = muse && !museDetails && !museConnection && !approvalHref;
   const museReceiverStale = muse && museConnection?.receiverContactStale;
+  const museStopPending = muse && (museConnection?.problem === "worker_stop_pending" || museConnection?.problem === "effects_unresolved");
   const museReady = muse && !!museConnection?.ready && museConnection.paired && museConnection.receiverDetected && museConnection.backgroundReplyVerified && !museConnection.problem && !museConnection.testing && !museReceiverStale;
   const provider = presets.find(item => item.id === preset);
   const dot = preset === "dot";
@@ -188,15 +200,17 @@ export function ExternalAgentInviteContent({
         {provider && <AdapterMark type={provider.adapter} className="size-10" />}
         <div className="space-y-2">
           <DialogTitle className="text-xl font-semibold tracking-tight">
-            {!provider ? "Invite an external agent" : muse ? ready ? "Muse is connected" : museDetails || museAwaitingInvitation ? "Invite your Muse" : museReceiverStale ? "Check your Muse connection" : "Connect your Muse" : dot ? ready ? "Your Dot is connected" : "Connect your Dot" : preset === "hermes" ? "Invite your Hermes agent" : "Invite your agent"}
+            {!provider ? "Invite an external agent" : muse ? ready ? "Muse is connected" : museDetails || museAwaitingInvitation ? "Invite your Muse" : museStopPending ? "Review previous Muse work" : museReceiverStale ? "Check your Muse connection" : "Connect your Muse" : dot ? ready ? "Your Dot is connected" : "Connect your Dot" : preset === "hermes" ? "Invite your Hermes agent" : "Invite your agent"}
           </DialogTitle>
           <DialogDescription className="text-sm leading-relaxed">
             {!provider ? `Bring an agent you already use into ${companyName}.`
               : muse ? museDetails ? `Give your personal Muse a name and role in ${companyName}.`
               : museAwaitingInvitation ? "Muse requires an authenticated Paperclip instance with a public HTTPS URL and a company operator account."
               : ready ? `Muse can receive assignments and work with ${companyName}.`
+              : museStopPending ? `Reconnecting ${museAgentName ?? "this agent"} in ${companyName} won’t clear the earlier Stop. Check the original run first.`
               : museReceiverStale ? `Muse is paired with ${companyName}. Paperclip is waiting for the background detector to check in again.`
-              : !prompt && !museConnection?.paired ? "We’re checking whether this instance can prepare Muse setup."
+              : museConnection?.paired ? `Check the connection between Muse and ${companyName}.`
+              : !prompt ? "We’re checking whether this instance can prepare Muse setup."
               : "Paste the setup prompt into your current Muse conversation. Complete Connect Paperclip if Muse asks, then approve this Paperclip hostname. Muse keeps the connection credential in its secure vault. The hostname permission applies to future requests."
               : ready ? `Your Dot can now receive assignments and work with ${companyName}.`
               : connection.problem === "agent_unavailable" ? "Your Dot is connected. This agent must be available in Paperclip before it can receive assignments."
@@ -208,7 +222,7 @@ export function ExternalAgentInviteContent({
         </div>
       </div>
       {error && <div role="alert" className="space-y-3 text-sm text-destructive"><p>{error}</p>{!museAwaitingInvitation && <Button variant="outline" disabled={busy} onClick={onRetry}>Try again</Button>}</div>}
-      {!provider ? <><ExternalAgentPresetPicker onSelect={onSelect} dotDisabledReason={dotDisabledReason} grokDisabledReason={grokDisabledReason} museEnabled={museEnabled} />
+      {!provider ? <><ExternalAgentPresetPicker onSelect={onSelect} dotDisabledReason={dotDisabledReason} grokDisabledReason={grokDisabledReason} museEnabled={museEnabled} duetEnabled={duetEnabled} />
         {dotDisabledReason && <p className="text-sm text-muted-foreground">{dotDisabledReason}</p>}{grokDisabledReason && grokDisabledReason !== dotDisabledReason && <p className="text-sm text-muted-foreground">{grokDisabledReason}</p>}</>
         : approvalHref ? <p className="text-sm text-muted-foreground">An organization admin needs to approve this agent before {muse ? "Muse" : "Dot"} can connect. This page will update after approval.</p>
         : museAwaitingInvitation ? busy ? <p role="status" className="text-sm text-muted-foreground">Loading Muse invitation…</p> : null
@@ -232,6 +246,8 @@ export function ExternalAgentInviteContent({
             Reconnect {museAgentName} in {companyName} to your personal Muse. This keeps the same Paperclip agent.
           </p>}
           <MuseConnectionChecks state={museConnection} />
+          {museAgentId && !museConnection.problem && museConnection.waitingFor === "client" &&
+            <Link className="text-sm underline underline-offset-2" to={agentDetailHref(museAgentId, "runtime")} onClick={onClose}>Runtime settings</Link>}
           {museConnection.problem === "no_recent_response" && <Button variant="outline" disabled={busy} onClick={onRetry}>Test background reply</Button>}
           {museConnection.problem === "offline" && <Button variant="outline" disabled={busy} onClick={onRetry}>Refresh connection</Button>}
           {!museConnection.paired && <a href="https://muse.ai" target="_blank" rel="noopener noreferrer" className="inline-flex text-sm text-foreground underline underline-offset-4">Open Muse</a>}
@@ -255,6 +271,7 @@ export function ExternalAgentInviteContent({
         : museDetails ? <Button type="submit" form={detailsId} disabled={busy || !museDraft.name.trim()}>{busy ? "Preparing…" : "Continue"}</Button>
         : ready ? <Button onClick={onClose}>Done</Button>
         : museAwaitingInvitation ? <Button disabled={busy} onClick={onRetry}>{busy ? "Loading setup…" : "Refresh setup"}</Button>
+        : museStopPending && museAgentId ? <Button asChild><Link to={agentDetailHref(museAgentId, "runtime")} onClick={onClose}>Review in Runtime settings</Link></Button>
         : muse ? museConnection?.problem === "disconnected" || museConnection?.problem === "connection_expired" ? <Button disabled={busy} onClick={onNewPrompt}>Reconnect Muse</Button>
           : museConnection?.problem === "prompt_unavailable" ? <Button disabled={busy} onClick={onNewPrompt}>Create a new prompt</Button>
           : !museConnection?.paired && prompt ? <AgentSetupPrompt key={prompt} prompt={prompt} label="Copy setup prompt" title="Connect your Muse" agent={{ name: "Muse", icon: <Bot className="size-5" /> }} description="Send this whole prompt to your current Muse conversation." align="end" className="min-w-0 shrink" onCopied={onCopied} />

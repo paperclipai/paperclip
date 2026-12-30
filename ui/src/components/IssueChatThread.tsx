@@ -8,6 +8,7 @@ import { WorkspaceBaseRefRecoveryNotice } from "./WorkspaceBaseRefRecoveryNotice
 import { DispositionRecoveryNotice, useDispositionRecoverySnapshot } from "./DispositionRecoveryNotice";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { TaskChatRunnerTurn } from "./task-chat/TaskChatRunnerTurn";
+import { DuetRunPickup } from "./DuetRunPickup";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
 import type { ComposerRunSettings } from "./task-chat/composer-run-settings";
 import { ComposerRunSettingsPicker } from "./task-chat/ComposerRunSettingsPicker";
@@ -614,10 +615,9 @@ interface IssueChatThreadProps {
   linkedRuns?: IssueChatLinkedRun[];
   timelineEvents?: IssueTimelineEvent[];
   /**
-   * Work-mode switch history from the activity feed. Only the chat-style
-   * TaskChatThread consumes this to tag each agent reply with the mode its
-   * request ran under; this thread — the classic task view behind
-   * enableClassicTaskInterface — ignores it.
+   * Work-mode switch history from the activity feed. Only TaskChatThread
+   * consumes this to tag each agent reply with the mode its request ran under;
+   * IssueChatThread ignores it.
    */
   workModeChanges?: IssueWorkModeChange[];
   liveRuns?: LiveRunForIssue[];
@@ -5992,6 +5992,7 @@ export function IssueChatThread({
     if (activeRun && isLiveIssueRun(activeRun, issueStatus)) {
       deduped.set(activeRun.id, {
         id: activeRun.id,
+        execution: activeRun.execution,
         status: activeRun.status,
         invocationSource: activeRun.invocationSource,
         triggerDetail: activeRun.triggerDetail,
@@ -6784,6 +6785,7 @@ export function IssueChatThread({
                     />
                   ))
                 )}
+                {isRunning && <DuetRunPickup liveRuns={displayLiveRuns} agentMap={agentMap} />}
                 {!isRunning && !startupBlocked && issueAssigneeAgentId && (runnerPreparing || retryPreparing) ? (
                   <TaskChatRunnerTurn items={[]} status="queued" startedAtMs={null}
                     agent={agentMap?.get(issueAssigneeAgentId)}

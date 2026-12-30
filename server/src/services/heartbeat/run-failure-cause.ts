@@ -3,6 +3,7 @@ import type { AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import { REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE } from "../repository-busy-error.js";
 import { safeErrorCauseCode } from "../../vendor/paperclip-runner/index.js";
 import { readPredecessorRetirementFallback } from "../native-runtime/predecessor-retirement.js";
+import { postgresErrorCode } from "../transient-lock-contention.js";
 
 /**
  * Bounded diagnosis for runs that settle with a generic failure code
@@ -29,7 +30,16 @@ export function failureCauseFromError(error: unknown, providerFailure?: Provider
     const cause = normalizeRunFailureCause(`provider_${category}`);
     if (cause) return cause;
   }
-  return normalizeRunFailureCause(safeErrorCauseCode(error)) ?? UNKNOWN_RUN_FAILURE_CAUSE;
+  const cause = normalizeRunFailureCause(safeErrorCauseCode(error));
+  if (cause && cause !== UNKNOWN_RUN_FAILURE_CAUSE && cause !== "Error") {
+    return cause;
+  }
+  const pgCode = postgresErrorCode(error);
+  if (pgCode) {
+    const normalizedPgCode = normalizeRunFailureCause(pgCode);
+    if (normalizedPgCode) return normalizedPgCode;
+  }
+  return cause ?? UNKNOWN_RUN_FAILURE_CAUSE;
 }
 
 /** An adapter that returned a failed result without a named code: its error family, signal or exit code. */
@@ -76,7 +86,7 @@ export function hasNativePreDispatchFailureRecord(resultJson: unknown): boolean 
  * fast-fails (SQLSTATEs, postgres.js codes, and Node socket codes). Storage
  * outages keep their own wait lane (`storage_unavailable`).
  */
-const TRANSIENT_PRE_DISPATCH_FAILURE_CAUSES: ReadonlySet<string> = new Set([
+export const TRANSIENT_PRE_DISPATCH_FAILURE_CAUSES: ReadonlySet<string> = new Set([
   "40001", "40P01", "55P03", "57P01", "57P02", "57P03", "53300", "08000", "08001", "08003", "08006", "08P01",
   "CONNECTION_CLOSED", "CONNECTION_ENDED", "CONNECTION_DESTROYED", "CONNECT_TIMEOUT",
   "EPIPE", "ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "EAI_AGAIN",

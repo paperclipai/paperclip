@@ -17,25 +17,6 @@ export function firstHistoryPagePublisher<T>(queryClient: QueryClient, queryKey:
   };
 }
 
-export interface IssueHistoryQuery {
-  data: readonly unknown[] | undefined;
-  dataUpdatedAt: number;
-  errorUpdateCount: number;
-  isPlaceholderData: boolean;
-}
-
-/**
- * A history is complete only after its query succeeds, which sets
- * `dataUpdatedAt`. `failed` stays true while a retry runs.
- */
-export function issueHistoryLoadState(query: IssueHistoryQuery) {
-  const neverCompleted = query.dataUpdatedAt === 0;
-  return {
-    partial: neverCompleted && query.data !== undefined && !query.isPlaceholderData,
-    failed: neverCompleted && query.errorUpdateCount > 0,
-  };
-}
-
 export function fetchIssueRuns(
   queryClient: QueryClient,
   issueRef: string,

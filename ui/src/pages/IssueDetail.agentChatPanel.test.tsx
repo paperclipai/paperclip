@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Agent, Issue } from "@paperclipai/shared";
+import type { Agent, Issue, MinichatPageContextPayload } from "@paperclipai/shared";
 import { BreadcrumbBar } from "../components/BreadcrumbBar";
 import { BreadcrumbProvider } from "../context/BreadcrumbContext";
 import { PanelProvider } from "../context/PanelContext";
@@ -158,10 +158,6 @@ vi.mock("../context/DesignSandboxContext", () => ({
 
 vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
   useStreamlinedUiEnabled: () => ({ enabled: true, loaded: true }),
-}));
-
-vi.mock("../hooks/useClassicTaskInterfaceEnabled", () => ({
-  useClassicTaskInterfaceEnabled: () => ({ enabled: false, loaded: true }),
 }));
 
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
@@ -454,7 +450,13 @@ describe("AgentChat desktop side panel toggle", () => {
 
   async function renderChat(
     issue: Issue | null,
-    options?: { agent?: Agent; userId?: string | null; reload?: boolean },
+    options?: {
+      agent?: Agent;
+      userId?: string | null;
+      reload?: boolean;
+      projectId?: string | null;
+      pageContext?: MinichatPageContextPayload | null;
+    },
   ) {
     const targetAgent = options?.agent ?? AGENT;
     const targetUserId = options?.userId ?? testState.userId;
@@ -475,6 +477,8 @@ describe("AgentChat desktop side panel toggle", () => {
               issue,
               userId: targetUserId,
               ensureIssue: async () => issue ?? CHAT_ISSUE,
+              ...(options?.projectId !== undefined ? { projectId: options.projectId } : {}),
+              ...(options?.pageContext !== undefined ? { pageContext: options.pageContext } : {}),
             }}
           />
           <PropertiesPanel taskDetailLayout />
@@ -810,5 +814,50 @@ describe("AgentChat desktop side panel toggle", () => {
     testState.isMobile = false;
     await renderChat(MAYER_CHAT, { agent: MAYER, userId: "user-1", reload: true });
     expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("forwards conversation.pageContext in POST /api/issues/:id/comments when sending from a project chat", async () => {
+    testState.issue = CHAT_ISSUE;
+    const commentPayloads: Array<Record<string, unknown>> = [];
+    const wrappedFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (init?.method === "POST" && url.includes(`/api/issues/${CHAT_ISSUE.id}/comments`) && typeof init.body === "string") {
+        commentPayloads.push(JSON.parse(init.body) as Record<string, unknown>);
+      }
+      return wrappedFetch(input, init);
+    }) as typeof fetch;
+
+    const projectContext: MinichatPageContextPayload = {
+      kind: "project",
+      kindLabel: "Project",
+      entityTitle: "Paperclip Core",
+      entityId: "project-core-1",
+      pageUrl: "/projects/paperclip-core",
+      params: [
+        { label: "Project", value: "Paperclip Core" },
+        { label: "Project ID", value: "project-core-1", mono: true },
+      ],
+    };
+
+    await renderChat(CHAT_ISSUE, { projectId: "project-core-1", pageContext: projectContext });
+    const editor = container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    await act(async () => {
+      setter.call(editor, "Audit this project's open tasks");
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click();
+    });
+    await flush();
+
+    expect(commentPayloads).toHaveLength(1);
+    expect(commentPayloads[0]).toEqual(
+      expect.objectContaining({
+        body: "Audit this project's open tasks",
+        pageContext: projectContext,
+      }),
+    );
   });
 });

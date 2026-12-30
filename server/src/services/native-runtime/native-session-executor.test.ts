@@ -198,7 +198,8 @@ const usageDelivery = vi.hoisted(() => ({
   continuationCapture: vi.fn(async (_event: unknown) => undefined),
   createContinuation: vi.fn(async (_db: unknown, _input: unknown) => ({ capture: usageDelivery.continuationCapture })),
 }));
-vi.mock("./native-usage-delivery.js", () => ({
+vi.mock("./native-usage-delivery.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./native-usage-delivery.js")>()),
   createNativeUsageDelivery: vi.fn(async () => ({ capture: async () => undefined })),
   createNativeUsageContinuationDelivery: usageDelivery.createContinuation,
 }));
@@ -16395,11 +16396,12 @@ describe("native warm session supervision", () => {
       },
     );
 
-    it.each(["reaped", "unproven", "unsettled-tool"] as const)(
+    it.each(["reaped", "reaped-on-recheck", "unproven", "unsettled-tool"] as const)(
       "continues a local session whose previous Runner did not suspend only once that Runner is proven stopped (%s)", async mode => {
         const { base } = fixture(`local-reaped-${mode}`);
+        const recheck = vi.fn(async () => false);
         const failure = new NativeSessionCloseUnrecoverableError({ runnerSuspended: false,
-          localRunnerReaped: mode !== "unproven" }, mode !== "unsettled-tool");
+          localRunnerReaped: mode === "reaped" || mode === "unsettled-tool" }, mode !== "unsettled-tool", recheck);
         const close = vi.fn(async (): Promise<void> => { throw failure; });
         const collectStopped = vi.fn(async () => {});
         const retirementFailed = vi.fn(async () => {});
@@ -16414,16 +16416,24 @@ describe("native warm session supervision", () => {
           await executePaperclipNativeSession({ db: leaseDb(base), execution: base, runnerInstanceId: "runner",
             instructionWorkingCopy: { hasChanges: async () => false, collectStopped, retirementFailed } });
           const followUp = { ...base, binding: { ...base.binding, runId: `${base.binding.runId}-follow-up` } };
-          const attempt = executePaperclipNativeSession({ db: leaseDb(followUp), execution: followUp,
+          const start = () => executePaperclipNativeSession({ db: leaseDb(followUp), execution: followUp,
             runnerInstanceId: "runner", refreshTools: true });
-          if (mode === "reaped") {
+          if (mode === "reaped-on-recheck") {
+            await expect(start()).rejects.toThrow(failure.message);
+            expect(collectStopped).not.toHaveBeenCalled();
+            recheck.mockResolvedValue(true);
+            retirementFailed.mockClear();
+          }
+          const attempt = start();
+          if (mode.startsWith("reaped")) {
             await attempt;
             expect(retirementFailed).not.toHaveBeenCalled();
           } else {
             await expect(attempt).rejects.toThrow(failure.message);
             expect(collectStopped).not.toHaveBeenCalled();
           }
-          expect(state.execute).toHaveBeenCalledTimes(mode === "reaped" ? 2 : 1);
+          expect(state.execute).toHaveBeenCalledTimes(mode.startsWith("reaped") ? 2 : 1);
+          expect(recheck).toHaveBeenCalledTimes({ reaped: 0, "reaped-on-recheck": 2, unproven: 1, "unsettled-tool": 0 }[mode]);
         } finally {
           close.mockResolvedValue(undefined);
           await closeIdleWarmNativeSessionsForRestart();
@@ -28716,7 +28726,7 @@ describe("runnerd provider runtime wiring", () => {
     },
   );
 
-  it.each(["runner-stopped", "runner-stopped-during-attach", "runner-stopped-during-turn-start", "runner-alive-during-attach", "runner-abandoned", "runner-abandoned-with-thread", "runner-abandoned-with-stuck-provider", "runner-abandoned-with-late-diagnostic", "runner-abandoned-with-unsent-output", "runner-of-other-start", "runner-alive"] as const)(
+  it.each(["runner-stopped", "runner-stopped-during-attach", "runner-stopped-during-snapshot", "runner-stopped-during-turn-start", "runner-alive-during-attach", "runner-abandoned", "runner-abandoned-with-thread", "runner-abandoned-with-stuck-provider", "runner-abandoned-with-late-diagnostic", "runner-abandoned-with-unsent-output", "runner-of-other-start", "runner-alive"] as const)(
     "starts the next local turn after a killed controller left a finished warm owner only once its Runner is stopped: %s",
     async mode => {
       const stuckProvider = mode === "runner-abandoned-with-stuck-provider";
@@ -28770,6 +28780,7 @@ describe("runnerd provider runtime wiring", () => {
         ...durableControlPlaneState(identity),
         commands: [{ type: "turn.start", status: "completed" },
           ...(mode.endsWith("-during-attach") ? [{ type: "run.attach", status: "pending" }, { type: "runner.drain", status: "pending" }] : []),
+          ...(mode === "runner-stopped-during-snapshot" ? [{ type: "session.snapshot", status: "pending" }, { type: "run.attach", status: "pending" }] : []),
           ...(mode === "runner-stopped-during-turn-start" ? [{ type: "turn.start", status: "pending" }] : [])],
         committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
       }));
@@ -28842,7 +28853,7 @@ describe("runnerd provider runtime wiring", () => {
         expect(existsSync(join(scoped, "continuity-breaks"))).toBe(false);
         expect(JSON.parse(await readFile(join(scoped, "runner/runner-state.json"), "utf8"))).toMatchObject({ lifecycle: "suspended", outbox: [] });
         expect(JSON.parse(await readFile(join(scoped, "runner/codex-provider-state.json"), "utf8"))).toMatchObject({ threadId: "warm-thread" });
-      } else if (mode === "runner-stopped" || mode === "runner-stopped-during-attach" || mode === "runner-abandoned" || unsentOutput) {
+      } else if (mode === "runner-stopped" || mode === "runner-stopped-during-attach" || mode === "runner-stopped-during-snapshot" || mode === "runner-abandoned" || unsentOutput) {
         await expect(launch).resolves.toBeDefined();
         if (abandoned) expect(abandoned.signalCode).toBe("SIGTERM");
         expect(state.createBackend).toHaveBeenCalledOnce();
@@ -30545,8 +30556,9 @@ describe("runnerd provider runtime wiring", () => {
     });
 
   it.each([
-    [1_800_000, undefined, 300_000], [60_000, undefined, 60_000], [1_800_000, "900000", 900_000], [60_000, "900000", 60_000],
-    [1_800_000, "0", 0], [1_800_000, "", 300_000], [1_800_000, "-1", 300_000], [1_800_000, "soon", 300_000],
+    [1_800_000, undefined, 900_000], [600_000, undefined, 600_000], [60_000, undefined, 60_000],
+    [1_800_000, "900000", 900_000], [1_800_000, "300000", 300_000], [60_000, "900000", 60_000],
+    [1_800_000, "0", 0], [1_800_000, "", 900_000], [1_800_000, "-1", 900_000], [1_800_000, "soon", 900_000],
   ])("parks a warm Runner with a %i ms idle window and a configured delay of %s after %i ms", (idleTimeoutMs, configured, expected) => {
     vi.stubEnv("PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS", configured);
     expect(warmRunnerParkDelayMs(idleTimeoutMs)).toBe(expected);
@@ -35934,6 +35946,42 @@ it("preserves acpx_stalled_tool from NativeProviderTerminalFailure as a permanen
   expect(
     nativeSessionFailureSourceCode(new NativeProviderTerminalFailure("provider_turn_failed", false, "boom")),
   ).toBe("native_provider_terminal_failed");
+});
+
+it("classifies stalled tool messages from non-acpx provider terminal codes or wrapped errors as acpx_stalled_tool", () => {
+  const message =
+    "A pending tool call (kind execute) had no update and the turn remained silent for 2000s; Paperclip ended the hung turn.";
+  expect(
+    nativeSessionFailureSourceCode(
+      new NativeProviderTerminalFailure("provider_turn_failed", false, message),
+    ),
+  ).toBe("acpx_stalled_tool");
+
+  expect(
+    nativeSessionFailureSourceCode(
+      new NativeFinalizationMissingError(
+        { terminalEventType: "turn.failed", dispositionRecoveryAttempted: true },
+        message,
+      ),
+    ),
+  ).toBe("acpx_stalled_tool");
+
+  expect(
+    nativeSessionFailureSourceCode(
+      new Error(message),
+    ),
+  ).toBe("acpx_stalled_tool");
+});
+
+it("classifies unsupported plugin runner provider routing as permanent configuration_incomplete", () => {
+  const routingError = new Error("Plugin Runner does not support the selected provider routing");
+  const code = nativeSessionFailureSourceCode(routingError);
+  expect(code).toBe("configuration_incomplete");
+  expect(nativeSessionFailureDisposition(1, new Date(), code)).toEqual({
+    phase: "terminal_failure",
+    failureCode: "configuration_incomplete",
+    nextAttemptAt: null,
+  });
 });
 
 it("saves a runner-marked model rejection from a provider terminal as a model choice", () => {

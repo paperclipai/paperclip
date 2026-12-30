@@ -256,6 +256,10 @@ describe("Budget guardrails UI components", () => {
     );
     expect(el.textContent).toContain("Subscription-only · No paid fallback");
     expect(el.textContent).toContain("Blocked by policy");
+    expect(el.textContent).toContain("Grok");
+    expect(el.textContent).toContain("Antigravity (paid credits off)");
+    expect(el.textContent).toContain("Cursor");
+    expect(el.textContent).toContain("External gateways");
 
     const allowPaidCard = Array.from(el.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Allow API keys & hosted credits"),

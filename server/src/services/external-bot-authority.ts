@@ -6,6 +6,7 @@ import {
 import { canConfigureAgentConnection } from "../modules/agent-lifecycle/index.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { conflict } from "../errors.js";
+import { agentVisibleToUserSql } from "./agent-privacy.js";
 import type { AgentConfigurationPatch, AgentConfigurationRecord } from "../lib/agent-records.js";
 import { authorizationServiceWithRetainedRows, type RetainedAuthorizationRows } from "./authorization.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -100,11 +101,18 @@ const duetGrantAuthority = and(
  * agent list only consider bindings with queued work. Retain all operator
  * evidence in this one query so the normal permission decision needs no reads. */
 export async function availableDuetBindings(db: Db, companyId?: string, agentIds?: readonly string[]) {
-  const available = new Map<string, string>();
+  const operators = await availableDuetOperators(db, companyId, agentIds);
+  return new Map([...operators].map(([agentId, { bindingId }]) => [agentId, bindingId]));
+}
+
+export async function availableDuetOperators(db: Db, companyId?: string, agentIds?: readonly string[]) {
+  const available = new Map<string, { bindingId: string; operatorId: string }>();
   if (agentIds?.length === 0 || !await externalBotEnabled(db, "claude_duet", db)) return available;
   const rows = await db.select({
     bindingId: dotAgentBindings.id, agentId: dotAgentBindings.agentId, ...operatorColumns,
   }).from(dotAgentBindings)
+    .innerJoin(agents, and(eq(agents.id, dotAgentBindings.agentId), eq(agents.companyId, dotAgentBindings.companyId),
+      agentVisibleToUserSql(dotAgentBindings.operatorId)))
     .innerJoin(mcpOauthGrants, and(
       eq(mcpOauthGrants.id, dotAgentBindings.grantId), eq(mcpOauthGrants.companyId, dotAgentBindings.companyId),
       eq(mcpOauthGrants.agentId, dotAgentBindings.agentId), isNull(mcpOauthGrants.revokedAt), duetGrantAuthority))
@@ -126,7 +134,7 @@ export async function availableDuetBindings(db: Db, companyId?: string, agentIds
     ));
   for (const row of rows) {
     if (row.membership.membershipRole !== "viewer" && (await operatorPermissionDecision(db, row)).allowed) {
-      available.set(row.agentId, row.bindingId);
+      available.set(row.agentId, { bindingId: row.bindingId, operatorId: row.membership.principalId });
     }
   }
   return available;
@@ -168,7 +176,8 @@ export async function authorizeExternalBotBinding(db: Db, principal: McpPrincipa
     ))
     .leftJoin(instanceUserRoles, operatorAdminJoin)
     .leftJoin(principalPermissionGrants, operatorGrantJoin)
-    .leftJoin(agents, and(eq(agents.id, dotAgentBindings.agentId), eq(agents.companyId, dotAgentBindings.companyId)))
+    .leftJoin(agents, and(eq(agents.id, dotAgentBindings.agentId), eq(agents.companyId, dotAgentBindings.companyId),
+      or(ne(dotAgentBindings.providerKind, "claude_duet"), agentVisibleToUserSql(dotAgentBindings.operatorId))))
     .where(and(eq(dotAgentBindings.grantId, principal.grant.id),
       eq(dotAgentBindings.companyId, principal.grant.companyId), isNull(dotAgentBindings.revokedAt)));
   if (!row || (options.provider && row.binding.providerKind !== options.provider)
@@ -200,7 +209,7 @@ export async function authorizeExternalBotBinding(db: Db, principal: McpPrincipa
   return binding;
 }
 
-export async function authorizeExternalBotOperator(db: Db, companyId: string, operatorId: string) {
+export async function authorizeExternalBotOperator(db: Db, companyId: string, operatorId: string, agentId?: string) {
   const [operator] = await db.select(operatorColumns).from(companyMemberships)
     .innerJoin(authUsers, eq(authUsers.id, companyMemberships.principalId))
     .leftJoin(instanceUserRoles, operatorAdminJoin)
@@ -209,6 +218,8 @@ export async function authorizeExternalBotOperator(db: Db, companyId: string, op
       eq(companyMemberships.companyId, companyId),
       eq(companyMemberships.principalType, "user"),
       eq(companyMemberships.principalId, operatorId),
+      agentId ? sql`exists (select 1 from ${agents} where ${agents.companyId} = ${companyId}
+        and ${agents.id} = ${agentId} and ${agentVisibleToUserSql(operatorId)})` : undefined,
       eq(companyMemberships.status, "active"),
     ));
   if (!operator || operator.membership.membershipRole === "viewer") throw new McpOAuthError("access_denied", "Sign in with permission to manage this agent.", 403);

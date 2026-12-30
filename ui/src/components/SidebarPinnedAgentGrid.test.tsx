@@ -251,10 +251,15 @@ describe("SidebarPinnedAgentGrid", () => {
     expect(codieUnreadDot?.textContent).toBe("");
     expect(container.querySelector('[data-slot="pinned-agent-unread"][aria-label="Unread messages from Mayer"]')).not.toBeNull();
 
-    // Working agent (Codie) displays subtle blue glow; idle/paused agents do not.
+    // Working agent (Codie) applies a shape-hugging blue glow to the character itself
+    // rather than an outline on the rectangular tile container; idle/paused agents do not.
     expect(links[0]?.getAttribute("data-working")).toBe("true");
-    expect(links[0]?.className).toContain("pinned-agent-tile-working");
-    expect(links[0]?.querySelector('[data-slot="pinned-agent-working-glow"]')).not.toBeNull();
+    expect(links[0]?.className).not.toContain("pinned-agent-tile-working");
+    const codieGlow = links[0]?.querySelector('[data-slot="pinned-agent-working-glow"]');
+    expect(codieGlow).not.toBeNull();
+    expect(codieGlow?.className).toContain("pinned-agent-working-character");
+    expect(codieGlow?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
+    expect(codieGlow?.querySelector('[data-slot="pinned-agent-unread"]')).toBeNull();
     expect(links[1]?.getAttribute("data-working")).toBeNull();
     expect(links[1]?.querySelector('[data-slot="pinned-agent-working-glow"]')).toBeNull();
     expect(container.querySelector('[aria-label="Codie is working"]')).toBeNull();
@@ -1312,5 +1317,155 @@ describe("SidebarPinnedAgentGrid", () => {
     });
     expect(document.body.querySelector('input[aria-label="Filter agents"]')).toBeNull();
     expect(container.querySelector('[data-slot="pin-agent-tile"]:not([data-exiting="true"])')).toBeNull();
+  });
+
+  it("does not render a redundant tooltip on hover or focus while preserving visible label, keyboard focus, and kebab menu", () => {
+    const pins = [
+      agentChatPinKey(COMPANY_ID, "agent-codie"),
+      agentChatPinKey(COMPANY_ID, "agent-mayer"),
+    ];
+    const items = buildPinnedAgentGridItems(pins, agents, chats);
+
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <MemoryRouter initialEntries={["/PAP/chats/agent-codie"]}>
+          <TooltipProvider delayDuration={0}>
+            <SidebarPinnedAgentGrid
+              items={items}
+              availableAgents={[agents[2]!]}
+              canPin={true}
+              onPin={vi.fn()}
+              onUnpin={vi.fn()}
+              onReorder={vi.fn()}
+            />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    const codieTile = container.querySelector<HTMLAnchorElement>('[data-slot="pinned-agent-tile"][data-agent-id="agent-codie"]');
+    expect(codieTile).not.toBeNull();
+    expect(codieTile?.textContent).toContain("Codie");
+    expect(codieTile?.getAttribute("title")).toBeNull();
+    expect(codieTile?.getAttribute("data-state")).toBeNull();
+
+    act(() => {
+      codieTile!.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerType: "mouse" }));
+      codieTile!.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      codieTile!.focus();
+    });
+
+    expect(document.activeElement).toBe(codieTile);
+    expect(document.body.querySelector('[data-slot="tooltip-content"]')).toBeNull();
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+    // Hover/focus kebab menu remains accessible and functional.
+    openTileMenu(container, "Codie");
+    expect(findMenuItemByText("Agent profile")?.getAttribute("href")).toBe("/PAP/agents/agent-codie");
+    expect(findMenuItemByText("Agent settings")?.getAttribute("href")).toBe("/PAP/agents/agent-codie/configuration");
+    expect(findMenuItemByText("Unpin")).not.toBeNull();
+  });
+
+  it("hides permanent kebab and pin overlays on touch/mobile, supports long-press action menu without navigating, and reveals controls in edit mode", () => {
+    vi.useFakeTimers();
+    try {
+      const onUnpin = vi.fn();
+      const pins = [agentChatPinKey(COMPANY_ID, "agent-codie")];
+      const unreadChats = [
+        { conversationAgentId: "agent-nova", isUnreadForMe: true, unreadMessageCount: 1 },
+      ] as unknown as Pick<Issue, "conversationAgentId" | "isUnreadForMe" | "unreadMessageCount">[];
+      const items = buildPinnedAgentGridItems(pins, agents, unreadChats);
+
+      function LocationTracker() {
+        const location = useLocation();
+        return <output data-testid="grid-location">{location.pathname}</output>;
+      }
+
+      function Harness({ editMode }: { editMode: boolean }) {
+        return (
+          <MemoryRouter initialEntries={["/PAP/issues"]}>
+            <TooltipProvider>
+              <SidebarPinnedAgentGrid
+                items={items}
+                availableAgents={[agents[1]!]}
+                canPin={true}
+                touchMode={true}
+                editMode={editMode}
+                onPin={vi.fn()}
+                onUnpin={onUnpin}
+                onReorder={vi.fn()}
+              />
+              <LocationTracker />
+            </TooltipProvider>
+          </MemoryRouter>
+        );
+      }
+
+      root = createRoot(container);
+      act(() => {
+        root!.render(<Harness editMode={false} />);
+      });
+
+      const codieTile = container.querySelector<HTMLAnchorElement>('[data-slot="pinned-agent-tile"][data-agent-id="agent-codie"]')!;
+      const codieMenuTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="Open actions for Codie"]')!;
+      expect(codieTile.className).toContain("touch-no-callout");
+      expect(codieMenuTrigger.className).not.toContain("pointer-coarse:opacity-100");
+      expect(codieMenuTrigger.className).toContain("opacity-0");
+      expect(codieMenuTrigger.className).toContain("pointer-events-none");
+      // Ephemeral Pin overlay pill is hidden outside edit mode on touch.
+      expect(container.querySelector('button[aria-label="Pin Nova"]')).toBeNull();
+
+      const createTouchPointerEvent = (type: string, pointerId: number, clientX: number, clientY: number) => {
+        const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY });
+        Object.defineProperties(event, {
+          pointerType: { value: "touch", configurable: true },
+          pointerId: { value: pointerId, configurable: true },
+          isPrimary: { value: true, configurable: true },
+        });
+        return event;
+      };
+
+      // Moving finger past tolerance cancels long-press (prevents triggering during scroll).
+      act(() => {
+        codieTile.dispatchEvent(createTouchPointerEvent("pointerdown", 1, 10, 10));
+        codieTile.dispatchEvent(createTouchPointerEvent("pointermove", 1, 10, 40));
+        vi.advanceTimersByTime(500);
+        codieTile.dispatchEvent(createTouchPointerEvent("pointerup", 1, 10, 40));
+      });
+      expect(findMenuItemByText("Agent settings")).toBeNull();
+
+      // Long-pressing past 850ms (holding after menu opens) still suppresses release click navigation.
+      act(() => {
+        codieTile.dispatchEvent(createTouchPointerEvent("pointerdown", 2, 20, 20));
+        vi.advanceTimersByTime(1000);
+        codieTile.dispatchEvent(createTouchPointerEvent("pointerup", 2, 20, 20));
+        codieTile.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      });
+      expect(container.querySelector('[data-testid="grid-location"]')?.textContent).toBe("/PAP/issues");
+      expect(findMenuItemByText("Agent profile")?.getAttribute("href")).toBe("/PAP/agents/agent-codie");
+      expect(findMenuItemByText("Agent settings")?.getAttribute("href")).toBe("/PAP/agents/agent-codie/configuration");
+      expect(findMenuItemByText("Unpin")).not.toBeNull();
+
+      // Normal tap navigates straight to the agent chat.
+      act(() => {
+        vi.advanceTimersByTime(500);
+        codieTile.click();
+      });
+      expect(container.querySelector('[data-testid="grid-location"]')?.textContent).toBe("/PAP/chats/agent-codie");
+
+      // In edit mode, kebab trigger and ephemeral Pin pill become visible and interactive.
+      act(() => {
+        root!.render(<Harness editMode={true} />);
+      });
+      const editMenuTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="Open actions for Codie"]')!;
+      expect(editMenuTrigger.className).toContain("opacity-100");
+      expect(editMenuTrigger.className).toContain("pointer-events-auto");
+      const editPinNova = container.querySelector<HTMLButtonElement>('button[aria-label="Pin Nova"]');
+      expect(editPinNova).not.toBeNull();
+      expect(editPinNova?.className).toContain("opacity-100");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

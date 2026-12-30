@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import multer from "multer";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { activityLog } from "@paperclipai/db";
 import type { StorageService } from "../storage/types.js";
 import {
@@ -64,21 +64,28 @@ import {
   matchWorkspaceRuntimeServiceToCommand,
   normalizeProjectUrlKey,
   updateProjectSchema,
+  projectChatTimelineQuerySchema,
+  createProjectChatMessageSchema,
   updateProjectWorkspaceSchema,
   workspaceRuntimeControlTargetSchema,
 } from "@paperclipai/shared";
-import type { WorkspaceRuntimeDesiredState, WorkspaceRuntimeServiceStateMap } from "@paperclipai/shared";
+import type { ProjectChatTask, ProjectChatTaskPage, WorkspaceRuntimeDesiredState, WorkspaceRuntimeServiceStateMap } from "@paperclipai/shared";
+import { issueReadSqlCondition } from "../services/authorization.js";
+import { loadTaskGroups } from "../services/task-groups.js";
+import { getConversationByAgentRefWithReadState, withConversationReadState } from "../services/agent-chat-read-state.js";
+import { issueService } from "../services/issues.js";
+import { listProjectChatTimeline, postProjectChatMessage, type ProjectChatCursor } from "../services/project-chat.js";
 import { trackProjectCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { accessService, projectService, logActivity, teamService, workspaceOperationService } from "../services/index.js";
 import { assetService } from "../services/assets.js";
-import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
+import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { assertManagedSandboxAllowsHostWorkspaceCommand, assertManagedSandboxAllowsHostWorkspaceFolder } from "../services/managed-sandbox-host-floor.js";
-import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
+import { assertBoard, assertBoardOrAgent, assertCompanyAccess, boardAccessRequired, getAccessibleResource, getActorInfo } from "./authz.js";
 import { assertStandardTrustAgent, isStandardTrustRequest } from "./agent-person-authz.js";
-import { isDirectSubordinateAgent } from "../services/agent-privacy.js";
+import { canActorReadPrivateAgent, isDirectSubordinateAgent } from "../services/agent-privacy.js";
 import { resolveActorResponsibleUserIds } from "../services/authorization-read-scope.js";
 import { ensureProjectAccessMember } from "../services/projects.js";
 import {
@@ -100,6 +107,18 @@ import { secretService } from "../services/secrets.js";
 
 const WORKSPACE_CONTROL_OUTPUT_MAX_CHARS = 256 * 1024;
 const SHARED_WORKSPACE_STOP_AND_RESTART_ACTIONS = new Set(["stop", "restart"]);
+
+function parseProjectChatCursor(raw: string): ProjectChatCursor {
+  try {
+    const value = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+    if (typeof value?.at !== "string" || !Number.isFinite(Date.parse(value.at)) || !z.uuid().safeParse(value?.id).success) {
+      throw new Error();
+    }
+    return { at: value.at, id: value.id };
+  } catch {
+    throw badRequest("Invalid project chat cursor");
+  }
+}
 
 export function projectRoutes(db: Db, storage?: StorageService) {
   const router = Router();
@@ -607,6 +626,161 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     res.json(summary);
   });
 
+  async function getProjectChatAccess(req: Request, res: Response) {
+    assertBoard(req);
+    const userId = req.actor.userId;
+    if (!userId) throw forbidden("User context required");
+    const project = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Project not found");
+    if (!project || !(await assertProjectReadAllowed(req, res, project))) return null;
+    return { project, userId };
+  }
+
+  async function resolveProjectChat(req: Request, res: Response) {
+    const chat = await getProjectChatAccess(req, res);
+    if (!chat) return null;
+    const resolved = await getConversationByAgentRefWithReadState(db, {
+      companyId: chat.project.companyId,
+      userId: chat.userId,
+      agentRef: req.params.agentRef as string,
+      readCondition: await issueReadSqlCondition(db, req.actor),
+      projectId: chat.project.id,
+    });
+    if (resolved.status === "ambiguous") throw conflict("Agent reference is ambiguous");
+    if (resolved.status === "not_found") throw notFound("Agent not found");
+    if (resolved.conversation && !resolved.readable) throw notFound("Agent not found");
+    return { ...chat, resolved };
+  }
+
+  router.get("/projects/:id/chats/:agentRef", async (req, res) => {
+    const chat = await resolveProjectChat(req, res);
+    if (chat) res.json(chat.resolved.conversation);
+  });
+
+  router.post("/projects/:id/chats/:agentRef", async (req, res) => {
+    const chat = await resolveProjectChat(req, res);
+    if (!chat) return;
+    const { project, userId, resolved } = chat;
+    const [agent] = await db.select({
+      id: agents.id, companyId: agents.companyId, visibility: agents.visibility,
+      privacyOwnerUserId: agents.privacyOwnerUserId, ownerTeamId: agents.ownerTeamId, createdByUserId: agents.createdByUserId,
+    }).from(agents).where(and(eq(agents.id, resolved.agent.id), eq(agents.companyId, project.companyId)));
+    if (!agent || !(await canActorReadPrivateAgent(db, req.actor, agent))) throw notFound("Agent not found");
+    if (resolved.conversation) {
+      res.json(resolved.conversation);
+      return;
+    }
+    if (project.archivedAt) throw conflict("This project is archived. Restore it to continue the chat.");
+    const issue = await issueService(db).create(project.companyId, {
+      title: `Chat with ${resolved.agent.name}`, generateConversationTitle: true, assigneeAgentId: agent.id,
+      conversationAgentId: agent.id, conversationUserId: userId, conversationProjectId: project.id, projectId: project.id,
+      conversationState: "waiting", status: "in_review", createdByUserId: userId,
+    });
+    await logActivity(db, { companyId: project.companyId, actorType: "user", actorId: userId,
+      action: "issue.conversation_opened", entityType: "issue", entityId: issue.id,
+      details: { agentId: agent.id, conversationProjectId: project.id } });
+    res.json((await withConversationReadState(db, project.companyId, userId, [issue]))[0]);
+  });
+
+  router.get("/projects/:id/chat-timeline", async (req, res) => {
+    const chat = await getProjectChatAccess(req, res);
+    if (!chat) return;
+    const query = projectChatTimelineQuerySchema.safeParse(req.query);
+    if (!query.success) throw badRequest("Invalid project chat timeline filters");
+    const cursor = query.data.cursor ? parseProjectChatCursor(query.data.cursor) : null;
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json(await listProjectChatTimeline(db, {
+      companyId: chat.project.companyId, projectId: chat.project.id, actor: req.actor, cursor, limit: query.data.limit,
+    }));
+  });
+
+  router.post("/projects/:id/chat-messages", validate(createProjectChatMessageSchema), async (req, res) => {
+    const chat = await getProjectChatAccess(req, res);
+    if (!chat) return;
+    res.status(201).json(await postProjectChatMessage(db, {
+      companyId: chat.project.companyId, projectId: chat.project.id, userId: chat.userId, ...req.body,
+    }));
+  });
+
+  router.get("/projects/:id/chat-tasks", async (req, res) => {
+    assertBoard(req);
+    if (!req.actor.userId) throw forbidden("User context required");
+    const id = req.params.id as string;
+    const project = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
+    if (!project) return;
+    if (!(await assertProjectReadAllowed(req, res, project))) return;
+    const query = z.object({
+      companyId: z.string().uuid().optional(),
+      cursor: z.string().max(1000).optional(),
+      limit: z.coerce.number().int().min(1).max(100).optional(),
+      q: z.string().max(200).optional(),
+    }).strict().safeParse(req.query);
+    if (!query.success) throw badRequest("Invalid project chat task filters");
+    if (query.data.companyId && query.data.companyId !== project.companyId) {
+      res.status(404).json({ error: "Project not found" });
+      return;
+    }
+    const cursor = query.data.cursor ? parseProjectChatCursor(query.data.cursor) : null;
+    const readable = await issueReadSqlCondition(db, req.actor);
+    const limit = query.data.limit ?? 50;
+    const trimmedSearch = query.data.q?.trim() ?? "";
+    const escapedSearch = trimmedSearch.replace(/[\\%_]/g, "\\$&");
+    const searchCondition = trimmedSearch
+      ? sql`(${issues.title} ILIKE ${`%${escapedSearch}%`} ESCAPE '\\' OR coalesce(${issues.identifier}, '') ILIKE ${`%${escapedSearch}%`} ESCAPE '\\')`
+      : undefined;
+    const rows = await db
+      .select({
+        issueId: issues.id,
+        identifier: issues.identifier,
+        title: issues.title,
+        status: issues.status,
+        assigneeAgentId: issues.assigneeAgentId,
+        createdAt: issues.createdAt,
+        updatedAt: issues.updatedAt,
+        updatedAtCursor: sql<string>`${issues.updatedAt}::text`,
+      })
+      .from(issues)
+      .where(and(
+        eq(issues.companyId, project.companyId),
+        eq(issues.projectId, project.id),
+        isNull(issues.conversationAgentId),
+        isNull(issues.hiddenAt),
+        readable,
+        searchCondition,
+        cursor
+          ? sql`(${issues.updatedAt}, ${issues.id}) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)`
+          : undefined,
+      ))
+      .orderBy(desc(issues.updatedAt), desc(issues.id))
+      .limit(limit + 1);
+    const page = rows.slice(0, limit);
+    const last = page.at(-1);
+    const taskIds = page.map((row) => row.issueId);
+    const groups = await loadTaskGroups(db, {
+      companyId: project.companyId,
+      taskIds,
+      viewerUserId: req.actor.userId,
+      readable,
+    });
+    const response: ProjectChatTaskPage = {
+      items: page.map(({ updatedAtCursor: _cursor, ...row }) => ({
+        id: row.issueId,
+        issueId: row.issueId,
+        identifier: row.identifier ?? null,
+        title: row.title,
+        status: row.status as ProjectChatTask["status"],
+        assigneeAgentId: row.assigneeAgentId ?? null,
+        group: groups.get(row.issueId)?.group,
+        groupReason: groups.get(row.issueId)?.reason,
+        createdAt: row.createdAt.toISOString(),
+        updatedAt: row.updatedAt.toISOString(),
+      })),
+      nextCursor: rows.length > limit && last
+        ? Buffer.from(JSON.stringify({ at: last.updatedAtCursor, id: last.issueId })).toString("base64url")
+        : null,
+    };
+    res.json(response);
+  });
+
   router.get("/companies/:companyId/project-environments", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
@@ -981,8 +1155,7 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     if (req.actor.type === "agent") {
       await assertAgentCanMutateProjects(req, project.companyId);
       if (subjectType !== "agent") {
-        res.status(403).json({ error: "Agents can only add subordinate agents to a private project" });
-        return;
+        throw boardAccessRequired(req);
       }
       if (!(await isDirectSubordinateAgent(db, project.companyId, req.actor.agentId, subjectId))) {
         res.status(403).json({ error: "Agents can only add subordinate agents they manage to a private project" });

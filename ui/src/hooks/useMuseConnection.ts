@@ -8,6 +8,12 @@ import type { MuseConnectionState } from "@/components/new-agent/ExternalAgentIn
 
 const RECEIVER_SILENCE_MS = 60_000;
 
+export function museStopProblem(binding: MuseBinding | null | undefined) {
+  const stop = binding?.stop;
+  if (stop?.status === "cannot_confirm" || stop?.status === "worker_reported") return "worker_stop_pending" as const;
+  return stop?.nativeEffectsUnknown ? "effects_unresolved" as const : undefined;
+}
+
 function receiverStaleAt(connection: MuseConnection | undefined) {
   const binding = connection?.binding;
   if (!connection?.enabled || !binding?.lastReceiverContactAt || !binding.paired
@@ -19,17 +25,22 @@ export function museConnectionState(connection: MuseConnection | undefined,
   { offline = false, promptUnavailable = false }: { offline?: boolean; promptUnavailable?: boolean } = {},
   now = Date.now()): MuseConnectionState {
   const b = connection?.binding;
+  const stopProblem = museStopProblem(b);
   const passed = !!b?.paired && b.receiverDetected && b.backgroundReplyVerified;
   const finishing = connection?.canConfigureConnection && ["preparing", "verifying"].includes(connection.agentLifecycleState);
-  const ready = passed && b.credentialState === "active" && b.status === "ready" && connection?.agentLifecycleState === "ready"
+  const ready = !stopProblem && passed && b.credentialState === "active" && b.status === "ready" && connection?.agentLifecycleState === "ready"
     && connection.canConfigureConnection && connection.enabled && connection.agentStatus !== "pending_approval";
   const testing = !!b?.challengeExpiresAt && Date.parse(b.challengeExpiresAt) > now;
   const expiredTest = !!b?.challengeExpiresAt && Date.parse(b.challengeExpiresAt) <= now;
   return {
     paired: b?.paired ?? false, receiverDetected: b?.receiverDetected ?? false,
     backgroundReplyVerified: b?.backgroundReplyVerified ?? false, ready, finishing, testing,
+    waitingFor: !b?.paired || b.receiverDetected ? undefined
+      : b.credentialState === "pending" ? "authorization"
+      : b.credentialState === "active" && !b.clientVersion ? "client" : undefined,
     receiverContactStale: !offline && now >= receiverStaleAt(connection),
-    problem: offline ? "offline" : b?.status === "revoked" ? "disconnected" : b?.credentialState === "expired" ? "connection_expired" : b?.credentialState === "revoked" ? "disconnected" : connection && !connection.enabled ? "disabled" : promptUnavailable && !b?.paired ? "prompt_unavailable"
+    problem: offline ? "offline" : stopProblem ? stopProblem
+      : b?.status === "revoked" ? "disconnected" : b?.credentialState === "expired" ? "connection_expired" : b?.credentialState === "revoked" ? "disconnected" : connection && !connection.enabled ? "disabled" : promptUnavailable && !b?.paired ? "prompt_unavailable"
       : passed && !ready && !finishing ? "agent_unavailable" : expiredTest ? "no_recent_response" : undefined,
   };
 }
@@ -102,8 +113,11 @@ export function useMuseConnection(companyId: string | undefined, agentId: string
     return () => window.clearTimeout(timer);
   }, [pairing]);
   const binding = state.data?.binding;
-  const currentPairing = pairing && pairing.bindingId === binding?.id && pairing.generation === binding.generation
-    && pairing.revision === binding.revision && !binding.paired ? pairing : null;
+  const currentPairing = pairing && enabled && identity.settled && !identity.failed && state.isSuccess
+    && state.data.enabled && state.data.canConfigureConnection && state.data.publicOrigin
+    && binding?.status === "pairing" && binding.credentialState === "pending" && !binding.paired
+    && pairing.bindingId === binding.id && pairing.generation === binding.generation
+    && pairing.revision === binding.revision && Date.parse(pairing.expiresAt) > Date.now() ? pairing : null;
   return { state, binding, pairing: currentPairing, pair, verify, revoke, attest, attestDetector,
     repair: () => pair.mutate(binding && binding.status !== "revoked" ? { replaceBindingId: binding.id, expectedRevision: binding.revision } : {}),
     key, identity, refresh };
