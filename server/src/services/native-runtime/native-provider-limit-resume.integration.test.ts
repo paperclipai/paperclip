@@ -56,7 +56,8 @@ describeEmbeddedPostgres("native provider limit resume reset evidence", () => {
     });
   };
 
-  const rateLimitNotice = (runId: string, sourceSeq: number, resetsAt: string, boundTurn: string | null = turnId) =>
+  const rateLimitNotice = (runId: string, sourceSeq: number, resetsAt: string, boundTurn: string | null = turnId,
+    observedAt: string = new Date().toISOString()) =>
     prp(runId, {
       eventType: "provider.notice.recorded",
       sourceEventId: `rate-${sourceSeq}`,
@@ -77,7 +78,7 @@ describeEmbeddedPostgres("native provider limit resume reset evidence", () => {
           windows: [{ id: "codex.primary", label: "5-hour window", shortLabel: "5h", windowMinutes: 300, usedPercent: 100, resetsAt, status: null }],
           credits: null,
           limitReached: { windowId: "codex.primary", reason: "rate_limit_reached", resetsAt },
-          observedAt: new Date().toISOString(),
+          observedAt,
         }) }],
       },
     });
@@ -130,6 +131,27 @@ describeEmbeddedPostgres("native provider limit resume reset evidence", () => {
     const reset = await readNativeUsageLimitReset(db, run);
     expect(reset?.resetAt.toISOString()).toBe(resetsAt);
     expect(reset?.estimated).toBeUndefined();
+  });
+
+  it("treats a reported reset that already elapsed at the failure as ready for retry", async () => {
+    const runId = await failedRun();
+    const noticedAt = new Date(Date.now() - 5 * 60_000).toISOString();
+    const resetsAt = new Date(Date.now() - 4 * 60_000).toISOString();
+    await insertEvent(runId, 1, rateLimitNotice(runId, 1, resetsAt, turnId, noticedAt));
+    await insertEvent(runId, 2, prp(runId, {
+      eventType: "turn.failed",
+      sourceEventId: "turn-failed-elapsed",
+      sourceSeq: 2,
+      turnId,
+      payload: { status: "failed", error: { providerFailure: {
+        schema: "paperclip.provider-failure.v1", provider: "codex", phase: "turn",
+        category: "rate_limit", message: "rate limit reached", retryability: "transient",
+      } } },
+    }));
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const reset = await readNativeUsageLimitReset(db, run);
+    expect(reset?.resetAt.getTime()).toBe(reset?.observedAt.getTime());
+    expect(reset?.withinAutomaticWait).toBe(true);
   });
 
   it("keeps the rate-limit report after later non-rate-limit notices fill the page", async () => {
