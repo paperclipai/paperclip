@@ -242,6 +242,18 @@ describe("runner API catalog", () => {
     expect(searchRunnerApi({ query: testCall }).results[0]?.description).toContain("agentId");
   });
 
+  it("finds the one read that lists every decision waiting on a person", () => {
+    const feed = "GET /api/companies/{companyId}/attention";
+    for (const query of [
+      "decisions waiting on a person",
+      "pending approvals and questions for the user",
+      "pending interactions approvals inbox",
+    ]) expect(searchRunnerApi({ query }).results.map(row => row.operationId), query).toContain(feed);
+    expect(searchRunnerApi({ query: "list pending interactions for issue" }).results[0]?.operationId)
+      .toBe("GET /api/issues/{id}/interactions");
+    expect(searchRunnerApi({ query: feed }).results[0]?.description).toContain("list_approvals");
+  });
+
   it("ranks natural language, explains dedicated alternatives, and supports exact lookup", () => {
     expect(
       searchRunnerApi({ query: "create project" }).results.map(
