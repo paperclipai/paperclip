@@ -2125,6 +2125,7 @@ export const requestConfirmationResultSchema = z.object({
     "addressee_deleted",
   ]),
   reason: z.string().trim().max(4000).nullable().optional(),
+  rejectedReviewStatusVersion: z.number().int().nonnegative().optional(),
   commentId: z.string().guid().nullable().optional(),
   supersededByInteractionId: z.string().guid().nullable().optional(),
   staleTarget: requestConfirmationTargetSchema.nullable().optional(),

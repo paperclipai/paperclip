@@ -3686,11 +3686,12 @@ export function issueThreadInteractionService(
         !activeResponseIsRevisingOlderProposal &&
         (lockedCurrent.continuationPolicy === "wake_assignee" ||
           rejectedPlanNeedsRevision);
+      let resolvedRow = resolved;
       if (
         isNativeCompletionReview(lockedCurrent) ||
         shouldResumeReviewedIssue
       ) {
-        await issueService(db).update(
+        const updatedIssue = await issueService(db).update(
           args.issue.id,
           {
             status: "todo",
@@ -3702,6 +3703,19 @@ export function issueThreadInteractionService(
           tx,
           rejectPostCommitActivityPublications,
         );
+        if (issueContext.status === "in_review" && updatedIssue) {
+          const [withVersion] = await tx
+            .update(issueThreadInteractions)
+            .set({
+              result: {
+                ...(resolved.result as Record<string, unknown>),
+                rejectedReviewStatusVersion: Number(updatedIssue.statusVersion),
+              },
+            })
+            .where(eq(issueThreadInteractions.id, resolved.id))
+            .returning();
+          if (withVersion) resolvedRow = withVersion;
+        }
       } else if (
         lockedCurrent.continuationPolicy === "requeue_on_resolve" &&
         issueContext.status === "blocked"
@@ -3723,9 +3737,9 @@ export function issueThreadInteractionService(
       }
       await enqueueTerminalIssueInteractionChatPublications(
         tx as unknown as Db,
-        rejectedInteraction,
+        hydrateInteraction(resolvedRow),
       );
-      return resolved;
+      return resolvedRow;
     });
 
     const rejected = hydrateInteraction(updated);

@@ -39,6 +39,7 @@ import {
 } from "../services/heartbeat.ts";
 import { runningProcesses, type AdapterExecutionContext, type AdapterExecutionResult } from "../adapters/index.ts";
 import { recoveryService } from "../services/recovery/service.ts";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.ts";
 import { withQueuedCommentIdsInWakePayload } from "../services/issue-queued-comment-queue.ts";
 
 const mockAdapterExecute = vi.hoisted(() =>
@@ -2142,6 +2143,76 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     expect(run).toMatchObject({ status: "cancelled", errorCode: "issue_not_in_progress" });
     expect(wakeup).toMatchObject({ status: "skipped", error: expect.stringContaining("no longer in_progress") });
     expect(issue?.status).toBe("todo");
+    expect(countExecuteCallsForRun(runId)).toBe(0);
+  });
+
+  async function seedRejectedReview(input: { companyId: string; agentId: string; issueId: string }) {
+    await db.insert(issues).values({ id: input.issueId, companyId: input.companyId, title: "Reviewed work",
+      status: "in_review", priority: "medium", assigneeAgentId: input.agentId,
+      startedAt: new Date("2026-01-01T00:00:00.000Z") });
+    const interactionId = randomUUID();
+    await db.insert(issueThreadInteractions).values({
+      id: interactionId, companyId: input.companyId, issueId: input.issueId,
+      kind: "request_confirmation", status: "pending", continuationPolicy: "wake_assignee",
+      createdByAgentId: input.agentId, title: "Approve the work",
+      payload: { version: 1, prompt: "Approve the work?" },
+    });
+    const rejected = await issueThreadInteractionService(db).rejectInteraction(
+      { id: input.issueId, companyId: input.companyId, status: "in_review" },
+      interactionId,
+      { reason: "Needs more work" },
+      { userId: "responsible-user" },
+    );
+    expect(rejected.status).toBe("rejected");
+    const [issue] = await db.select({ status: issues.status, statusVersion: issues.statusVersion })
+      .from(issues).where(eq(issues.id, input.issueId));
+    expect(issue?.status).toBe("todo");
+    return {
+      interactionId,
+      interactionKind: "request_confirmation",
+      interactionStatus: "rejected",
+      mutation: "interaction",
+      source: "issue.interaction.reject",
+    };
+  }
+
+  it("starts the assignee when a wake_assignee confirmation is rejected in review", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    const contextExtras = await seedRejectedReview({ companyId, agentId, issueId });
+    const { runId } = await seedQueuedRun({ companyId, agentId, issueId, wakeReason: "issue_commented",
+      invocationSource: "automation", contextExtras });
+
+    await heartbeat.resumeQueuedRuns();
+    await vi.waitFor(async () => {
+      const current = await heartbeat.getRun(runId);
+      expect(countExecuteCallsForRun(runId), JSON.stringify({
+        status: current?.status, errorCode: current?.errorCode,
+      })).toBe(1);
+    }, { timeout: 5_000 });
+    await heartbeat.waitForRunExecutionDrain(runId);
+
+    expect((await heartbeat.getRun(runId))?.status).toBe("succeeded");
+    const [issue] = await db.select({ status: issues.status, executionRunId: issues.executionRunId })
+      .from(issues).where(eq(issues.id, issueId));
+    expect(issue).toEqual({ status: "in_progress", executionRunId: runId });
+  });
+
+  it("still cancels a review-rejection continuation parked and returned to todo before it starts", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    const contextExtras = await seedRejectedReview({ companyId, agentId, issueId });
+    await db.update(issues).set({ status: "backlog" }).where(eq(issues.id, issueId));
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issueId));
+    const { runId } = await seedQueuedRun({ companyId, agentId, issueId, wakeReason: "issue_commented",
+      invocationSource: "automation", contextExtras });
+
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+
+    const [run] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(run).toMatchObject({ status: "cancelled", errorCode: "issue_not_in_progress" });
     expect(countExecuteCallsForRun(runId)).toBe(0);
   });
 });

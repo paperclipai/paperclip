@@ -153,6 +153,7 @@ export type QueuedRunFacts = {
   /** The stored human response was verified again for bounded dependency interaction. */
   isDependencyBlockedInteractionResponse?: boolean;
   isAgentBlockingQuestionAnswer?: boolean;
+  isRejectedReviewContinuation?: boolean;
   /** A connection resolution or tool refresh can resume an agent waiting in review. */
   isConnectionContinuation?: boolean;
   isInteractionWake: boolean;
@@ -524,9 +525,10 @@ export function decideQueuedRunStaleness(
     const startsUnstartedTask = facts.issueStatus === "todo" && facts.isUnstartedTaskQuestionAnswer === true;
     const answersBlockedTask = facts.issueStatus === "blocked" &&
       (facts.isDependencyBlockedInteractionResponse === true || facts.isAgentBlockingQuestionAnswer === true);
+    const startsRejectedReviewTask = facts.issueStatus === "todo" && facts.isRejectedReviewContinuation === true;
     const earlyStatus = decideIssueStatus({
       status: facts.issueStatus,
-      requiresInProgress: facts.issueStatus !== "in_review" && !startsUnstartedTask && !answersBlockedTask,
+      requiresInProgress: facts.issueStatus !== "in_review" && !startsUnstartedTask && !answersBlockedTask && !startsRejectedReviewTask,
       terminalBypass: true,
     });
     if (earlyStatus === "not_in_progress") {

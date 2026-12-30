@@ -68,6 +68,7 @@ import {
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isAuthorizedIssueTimerWake } from "../../../services/issue-timers.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
+import { rejectedReviewContinuationState } from "../../../services/rejected-review-continuation.js";
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
@@ -905,6 +906,8 @@ export function createPostgresRunDispatchAdapter(
           agentId: input.agentId, context })),
       isUnstartedTaskQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "todo" &&
         await isUnstartedTaskQuestionAnswer(dbOrTx, { companyId: input.companyId, issueId, interactionId: context.interactionId })),
+      isRejectedReviewContinuation: Boolean(isResolvedInteractionContinuation && issue?.status === "todo" &&
+        await rejectedReviewContinuationState(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId, context })),
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")
         || context.source === "connection_tools.refreshed",
       isInteractionWake,
