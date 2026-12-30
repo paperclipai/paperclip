@@ -680,7 +680,7 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
     & Partial<Pick<ReturnType<typeof budgetService>, "recordRunAttempt" | "markRunAttemptPreLeaseFailed">>;
   instanceSettings: Pick<ReturnType<typeof instanceSettingsService>, "getExperimental">;
   runDispatch: Pick<ReturnType<typeof createRunDispatch>, "cancelStaleQueuedRun">;
-  wakeQueue: Pick<ReturnType<typeof createWakeQueue>, "preflightIssueWake" | "admitIssueWake">;
+  wakeQueue: Pick<ReturnType<typeof createWakeQueue>, "preflightIssueWake" | "admitIssueWake" | "resumeStrandedDeferredWakes">;
   activeRunExecutions: Set<string>;
   activeRunExecutionPromises: Set<Promise<void>>;
   activeWakeupPromises: Set<Promise<unknown>>;
@@ -3300,6 +3300,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
             .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     const releasedNativeSources = new Set<string>();
+    const resumedStrandedIssues = new Set<string>();
     for (const { wake } of strandedQueues) {
       const ownerWake = isDependencyResolvedWakePayload(wake.payload) || isAssignmentWakePayload(wake.payload)
         || wake.payload?.mutation === "annotation_reaction";
@@ -3332,7 +3333,53 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ));
         }
       }
-      if (!latest || !latest.finishedAt || !isHeartbeatRunTerminalStatus(latest.status)) continue;
+      if (!latest) {
+        // A wake deferred behind another issue's run (e.g. secondary checkout)
+        // has no prior run scoped to this issue. Once its execution lock is
+        // cleared and no execution blocker or explicit wait holds it, drain
+        // the issue's deferred queue atomically through wake-queue so receipt
+        // claiming, owed-answer/reopen checks, and post-commit effects match
+        // normal release promotion.
+        if (wake.payload?.executionWait) continue;
+        if (wake.idempotencyKey?.startsWith("chat-inbound:")) {
+          if (await getExecutionBlocker(db, wake.companyId, issueIdStr)) continue;
+          const chatScope = { companyId: wake.companyId, issueId: issueIdStr, requestId: wake.id };
+          await resumeDeferredChatWake(db, { ...chatScope, agentId: wake.agentId, recoverySweep: true })
+            .then(decline => decline ?? null, err => err instanceof PersistedExecutionWaitRefusal ? null : deferredChatWakeDeclineForError(err))
+            .then(async decline => {
+              if (!decline) {
+                if (wake.payload?.[DEFERRED_CHAT_WAKE_RETRY_KEY]) await clearDeferredChatWakeRetry(db, chatScope);
+                return;
+              }
+              const recorded = await recordDeferredChatWakeDecline(db, chatScope, decline);
+              if (!recorded) return;
+              logger.warn({ requestId: wake.id, reason: recorded.reason, outcome: recorded.outcome, attempts: recorded.attempts,
+                silent: "silent" in recorded ? recorded.silent : undefined }, "saved chat source could not resume after recovery");
+              if (recorded.outcome === "retry") scope.onDeferredDeadline?.(recorded.nextAttemptAt);
+            }).catch(err => {
+              scope.onError?.(err);
+              logger.warn({ err, requestId: wake.id }, "saved chat source could not record its resume outcome");
+            });
+          continue;
+        }
+        const strandedIssueKey = `${wake.companyId}:${issueIdStr}`;
+        if (resumedStrandedIssues.has(strandedIssueKey)) continue;
+        resumedStrandedIssues.add(strandedIssueKey);
+        await wakeQueue.resumeStrandedDeferredWakes({
+          companyId: wake.companyId,
+          issueId: issueIdStr,
+          now: new Date(),
+        }).then(async (drained) => {
+          if (drained.postCommitEffects.length > 0) {
+            await applyWakeQueuePostCommitEffects(drained.postCommitEffects);
+          }
+        }).catch(err => {
+          scope.onError?.(err);
+          logger.warn({ err, requestId: wake.id, issueId: issueIdStr }, "failed to resume deferred wake with no prior issue run");
+        });
+        continue;
+      }
+      if (!latest.finishedAt || !isHeartbeatRunTerminalStatus(latest.status)) continue;
       if (latest.runtimeMode !== "legacy" && latest.runtimeMode !== "native") continue;
       if (wake.idempotencyKey?.startsWith("chat-inbound:")) {
         const chatScope = { companyId: wake.companyId, issueId: issueIdStr, requestId: wake.id };
@@ -6467,6 +6514,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 id: activeExecutionRun.id,
                 agentId: activeExecutionRun.agentId,
                 status: activeExecutionRun.status,
+                issueId: activeExecutionRun.issueId,
+                nativeIssueId: activeExecutionRun.nativeIssueId,
                 contextSnapshot: activeExecutionRun.contextSnapshot,
                 wakeupRequestId: activeExecutionRun.wakeupRequestId,
               },

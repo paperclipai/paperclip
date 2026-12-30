@@ -97,7 +97,7 @@ const PROVIDER_LIMIT_CAUSES = ["provider_quota", "native_provider_usage_limit"];
 
 type IssueRow = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "assigneeUserId" | "hiddenAt"
   | "blockedTransitionAt" | "updatedAt" | "unblockDescriptor" | "monitorNextCheckAt" | "conversationAgentId" | "originKind"
-  | "projectId" | "statusVersion" | "executionState" | "identifier" | "createdAt" | "blockedOwnerNotifiedAt">;
+  | "projectId" | "statusVersion" | "executionState" | "identifier" | "createdAt" | "blockedOwnerNotifiedAt" | "executionRunId">;
 
 /** TS twin of `latestRunFailedBeforeProviderWork` for the loaded facts. */
 function chatFailedBeforeProviderWork(latest: RunRow | null, issue: Pick<IssueRow, "assigneeAgentId">, at: Date): boolean {
@@ -314,6 +314,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       or(...HELD_RECOVERY_WAKE_KEYS.map(key => sql`${issueRecoveryActions.evidence} #>> array[${key}::text, 'wake'] = 'pending'`)),
       sql`exists (${queuedRecoveryRunsOf(sql`${issues.companyId}`, sql`${issues.assigneeAgentId}`)})`,
     )!;
+    const executionRunIds = [...new Set(issueRows.flatMap(issue => issue.executionRunId ? [issue.executionRunId] : []))];
     const [activeRuns, latestRuns, wakes, issueFlags, nativePending, goals, interactions, approvalRows,
       blockerSummaryRows, childRows, actionMap, agentRows, companyRows, blockActivity, interruptions,
       savedWorkRows, resolvedRecoveryWakes] = await Promise.all([
@@ -321,7 +322,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         replacesStalledRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'replacesStalledRunId'`,
         explicitUserContinuation: sql<boolean>`jsonb_typeof(${heartbeatRuns.contextSnapshot}->'explicitUserContinuation') = 'object'` })
         .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
-          inArray(heartbeatRuns.status, NON_TERMINAL_RUN_STATUSES), sql`${runIssue} = any(${idParam})`)),
+          inArray(heartbeatRuns.status, NON_TERMINAL_RUN_STATUSES),
+          executionRunIds.length
+            ? or(sql`${runIssue} = any(${idParam})`, inArray(heartbeatRuns.id, executionRunIds))
+            : sql`${runIssue} = any(${idParam})`)),
       // The newest run per task, read through the (company, issueId, created) index.
       database.execute<RunRow & { issue_id: string }>(sql`select requested.id as "issueId", latest.*
         from unnest(${idParam}) as requested(id)
@@ -550,10 +554,15 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const ownedRunsByIssue = new Map<string, AssignedWorkFacts["activeRuns"]>();
     for (const issue of issueRows) {
       const ownedRuns: AssignedWorkFacts["activeRuns"] = [];
-      for (const run of activeRuns.filter(row => row.issueId === issue.id)) {
+      const seenRunIds = new Set<string>();
+      for (const run of activeRuns) {
+        const directMatch = run.issueId === issue.id;
+        const executionLockMatch = !directMatch && issue.executionRunId !== null && run.id === issue.executionRunId;
+        if ((!directMatch && !executionLockMatch) || seenRunIds.has(run.id)) continue;
+        seenRunIds.add(run.id);
         ownedRuns.push({ id: run.id, status: run.status, scheduledRetryAt: run.scheduledRetryAt,
           owner: stalledRunIds.has(run.id) && run.status === "running" ? "stalled" : await runOwner(run as RunRow, at, proveOwners),
-          queuedStall: run.stalledQueued ? { personWork: personQueuedIds.has(run.id) || Boolean(run.explicitUserContinuation),
+          queuedStall: directMatch && run.stalledQueued ? { personWork: personQueuedIds.has(run.id) || Boolean(run.explicitUserContinuation),
             replacement: Boolean(run.replacesStalledRunId), queuedSince: new Date(run.createdAt) } : null });
       }
       ownedRunsByIssue.set(issue.id, ownedRuns);
@@ -641,7 +650,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     updatedAt: issues.updatedAt, unblockDescriptor: issues.unblockDescriptor, monitorNextCheckAt: issues.monitorNextCheckAt,
     conversationAgentId: issues.conversationAgentId, originKind: issues.originKind, projectId: issues.projectId,
     statusVersion: issues.statusVersion, executionState: issues.executionState, identifier: issues.identifier,
-    createdAt: issues.createdAt, blockedOwnerNotifiedAt: issues.blockedOwnerNotifiedAt,
+    createdAt: issues.createdAt, blockedOwnerNotifiedAt: issues.blockedOwnerNotifiedAt, executionRunId: issues.executionRunId,
   };
 
   async function loadIssues(companyId: string, issueId?: string, limit = ASSIGNED_WORK_REPORT_LIMIT,
@@ -690,12 +699,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     cursor: string | null, limit: number) {
     const at = now();
     const liveRun = sql`exists (select 1 from heartbeat_runs r where r.company_id = ${issues.companyId}
-        and (r.context_snapshot->>'issueId') = ${issues.id}::text
+        and ((r.context_snapshot->>'issueId') = ${issues.id}::text or r.id = ${issues.executionRunId})
         and r.status in ('queued', 'running', 'scheduled_retry')
         and not (r.status = 'running' and r.runtime_mode = 'legacy' and r.controller_lease_expires_at is not null
           and r.controller_lease_expires_at < ${at.toISOString()}::timestamptz))`;
     const liveUnstalledRun = sql`exists (select 1 from heartbeat_runs r where r.company_id = ${issues.companyId}
-        and (r.context_snapshot->>'issueId') = ${issues.id}::text
+        and ((r.context_snapshot->>'issueId') = ${issues.id}::text or r.id = ${issues.executionRunId})
         and r.status in ('queued', 'running', 'scheduled_retry')
         and not (r.status = 'running' and r.runtime_mode = 'legacy' and r.controller_lease_expires_at is not null
           and r.controller_lease_expires_at < ${at.toISOString()}::timestamptz)
