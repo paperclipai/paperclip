@@ -1,8 +1,9 @@
+import { runParent } from "../task-run-trace.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { withDatabaseOperation } from "@paperclipai/db";
 import { EXECUTION_PREPARATION_SPAN_ATTRS, getActiveStepContext, runWithRuntimeParent } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { createHash } from "node:crypto";
-import { isSpanContextValid, ROOT_CONTEXT, SpanStatusCode, trace, type Context, type Span } from "@opentelemetry/api";
+import { isSpanContextValid, SpanStatusCode, trace, type Context, type Span } from "@opentelemetry/api";
 import { noteRunStartupStep } from "./run-startup-stage.js";
 
 type PreparationPhase = "environment_selection" | "execution_configuration" | "session"
@@ -106,11 +107,11 @@ export type ExecutionPhase =
   | "workspace_sync.overlay_copy" | "workspace_sync.overlay_archive" | "workspace_sync.deleted_manifest"
   | "workspace_sync.seed_extract" | "workspace_sync.seed_snapshot" | "workspace_sync.seed_cleanup"
   | "workspace_sync.inbound_barrier" | "workspace_sync.transfer" | "workspace_sync.progress"
-  | "connectors.browser_use.resolve" | "connectors.speko.resolve" | "connectors.slack.resolve" | "connectors.agentmail.resolve"
+  | "connectors.browser_use.resolve" | "connectors.speko.resolve" | "connectors.slack.resolve" | "connectors.microsoft_teams.resolve" | "connectors.agentmail.resolve"
   | "connectors.browser_use.connection" | "connectors.browser_use.catalog" | "connectors.browser_use.grant"
   | "connectors.discovery.auth" | "connectors.discovery.audit"
   | "connectors.discovery.scheduled" | "connectors.discovery.queue" | "connectors.discovery.build" | "connectors.discovery.agent" | "connectors.discovery.candidates"
-  | "connectors.discovery.connections" | "connectors.discovery.github" | "connectors.discovery.slack" | "connectors.discovery.speko"
+  | "connectors.discovery.connections" | "connectors.discovery.github" | "connectors.discovery.slack" | "connectors.discovery.microsoft_teams" | "connectors.discovery.speko"
   | "connectors.discovery.connections.transaction" | "connectors.discovery.connections.transaction.catalog_entries"
   | "connectors.discovery.connections.transaction.matched_connections"
   | "connectors.discovery.connections.availability" | "connectors.discovery.connections.descriptors"
@@ -121,6 +122,11 @@ export type ExecutionPhase =
   | "connectors.slack.authority.transaction" | "connectors.slack.authority.transaction.entry" | "connectors.slack.authority.transaction.commit" | "connectors.slack.authority.transaction.rollback"
   | "connectors.slack.catalog.transaction" | "connectors.slack.catalog.transaction.entry" | "connectors.slack.catalog.transaction.commit" | "connectors.slack.catalog.transaction.rollback"
   | "connectors.slack.catalog.lock" | "connectors.slack.catalog.entries" | "connectors.slack.catalog.write" | "connectors.slack.catalog.profile"
+  | "connectors.microsoft_teams.candidates" | "connectors.microsoft_teams.authority" | "connectors.microsoft_teams.profile"
+  | "connectors.microsoft_teams.settings" | "connectors.microsoft_teams.identity" | "connectors.microsoft_teams.credentials" | "connectors.microsoft_teams.revision"
+  | "connectors.microsoft_teams.authority.transaction" | "connectors.microsoft_teams.authority.transaction.entry" | "connectors.microsoft_teams.authority.transaction.commit" | "connectors.microsoft_teams.authority.transaction.rollback"
+  | "connectors.microsoft_teams.catalog.transaction" | "connectors.microsoft_teams.catalog.transaction.entry" | "connectors.microsoft_teams.catalog.transaction.commit" | "connectors.microsoft_teams.catalog.transaction.rollback"
+  | "connectors.microsoft_teams.catalog.lock" | "connectors.microsoft_teams.catalog.entries" | "connectors.microsoft_teams.catalog.write" | "connectors.microsoft_teams.catalog.profile"
   | "storage.snapshot.prior_attempts" | "storage.snapshot.encrypt" | "storage.snapshot.digest" | "storage.snapshot.put"
   | "storage.snapshot.verify" | "storage.snapshot.download" | "storage.snapshot.decrypt" | "storage.snapshot.verify_plaintext"
   | "storage.snapshot.publish" | "workspace.snapshot.sandbox_restore"
@@ -199,7 +205,7 @@ export function isRunPhaseActive(phase: ExecutionPhase): boolean {
  * dispatch is visible without an OTLP endpoint. Bounded: phases under 50 ms are
  * left out, at most 200 per run, and at most 256 runs are held until drained.
  */
-export type RecordedPreparationPhase = { name: string; startedAtMs: number; endedAtMs: number; outcome: "ok" | "failed" };
+export type RecordedPreparationPhase = { dispatchBoundary?: "callback"; name: string; startedAtMs: number; endedAtMs: number; outcome: "ok" | "failed" };
 const recordedPreparationPhases = new Map<string, RecordedPreparationPhase[]>();
 const MIN_RECORDED_PHASE_MS = 50;
 const MAX_RECORDED_PHASES_PER_RUN = 200;
@@ -290,19 +296,22 @@ function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T
     }));
   }
   try {
-    const parent = independent ? undefined : activeParent ?? getRunExecutionTraceContext(runId);
-    const trigger = parent ? undefined : trace.getActiveSpan()?.spanContext();
+    const local = independent ? undefined : activeParent ?? getRunExecutionTraceContext(runId);
+    const parent = local ?? runParent(runId);
+    const ambient = local ? undefined : trace.getActiveSpan()?.spanContext();
+    const trigger = ambient && ambient.traceId !== trace.getSpanContext(parent)?.traceId ? ambient : undefined;
     const traced = trace.getTracer(name.startsWith("heartbeat.prepare.") ? "paperclip.heartbeat-preparation"
       : name.startsWith("native.controller.") ? "paperclip.native-controller" : "paperclip.execution").startActiveSpan(name, {
       attributes: { [EXECUTION_PREPARATION_SPAN_ATTRS.runId]: createHash("sha256").update(runId).digest("hex").slice(0, 12),
+        ...(name === "execution.dispatch_admission" ? { "paperclip.task.run.dispatch_boundary": "wrapper" } : {}),
         ...Object.fromEntries((["fileCount", "bytes"] as const).flatMap(key =>
           typeof counts[key] === "number" && Number.isSafeInteger(counts[key]) && counts[key]! >= 0
             ? [[EXECUTION_PREPARATION_SPAN_ATTRS[key], counts[key]!]] : [])),
       },
       ...(trigger && isSpanContextValid(trigger) ? { links: [{ context: trigger }] } : {}),
-    }, parent ?? ROOT_CONTEXT, span => {
+    }, parent, span => {
       let childContext: Context | undefined;
-      try { childContext = trace.setSpan(parent ?? ROOT_CONTEXT, span); } catch {}
+      try { childContext = trace.setSpan(parent, span); } catch {}
       return run(span, childContext);
     });
     void Promise.resolve(traced).catch(() => undefined);
@@ -310,8 +319,48 @@ function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T
   return operation ?? run();
 }
 
+type WorktreeState = "created" | "reused" | "none" | "recovery";
+type Attempt = { root: RunScope; state?: WorktreeState | "conflict" };
+const attempts = new AsyncLocalStorage<Attempt>();
+
+export function recordRunWorktree(runId: string, state: WorktreeState) {
+  const attempt = attempts.getStore();
+  if (!attempt || attempt.root.runId !== runId || attempt.root.ended ||
+      !["created", "reused", "none", "recovery"].includes(state)) return;
+  attempt.state = attempt.state && attempt.state !== state ? "conflict" : state;
+  try { attempt.root.span?.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.worktreeState, attempt.state); } catch {}
+}
+
+// A slow or failed diagnostic read must never delay execution or span completion.
+export function recordRunHistory(runId: string, attempt: "original" | "retry" | "recovery" | "unknown",
+  read: () => Promise<"first" | "follow_up" | "unknown">) {
+  const root = attempts.getStore()?.root;
+  if (!root || root.runId !== runId || root.ended) return;
+  try {
+    if (!root.span?.isRecording()) return;
+    root.span.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.attemptClass, attempt);
+  } catch { return; }
+  void Promise.resolve().then(read).then(value => {
+    if (!root.ended && ["first", "follow_up"].includes(value))
+      root.span?.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.inputClass, value);
+  }).catch(() => {});
+}
+
+export function attemptContext(runId: string): Context | undefined {
+  const root = attempts.getStore()?.root;
+  return endpointEnabled() && root?.runId === runId && !root.ended ? root.parent : undefined;
+}
+
 export function withRunExecutionTiming<T>(runId: string, work: () => T | Promise<T>): Promise<T> {
-  return measure(runId, "task.execution_attempt", work, true);
+  return measure(runId, "task.execution_attempt", () => {
+    const root = ownership.getStore()!;
+    try {
+      root.span?.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.attemptClass, "unknown");
+      root.span?.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.inputClass, "unknown");
+      root.span?.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.worktreeState, "unknown");
+    } catch {}
+    return attempts.run({ root }, work);
+  }, true);
 }
 
 export function withRunWorkspaceFinalizationTiming<T>(runId: string, work: () => T | Promise<T>): Promise<T> {
@@ -386,6 +435,10 @@ export function measureToolDiscovery<T>(schedule: (work: () => Promise<T>) => Pr
     catch (error) { failed = true; throw error; }
     finally { queued(failed); }
   });
+}
+
+export function withControllerOperation<T>(phase: PreparationPhase, work: () => T | Promise<T>): Promise<T> {
+  return withDatabaseOperation(`native.controller.${phase}`, async () => work());
 }
 
 export function createRunPreparationTiming(runId: string, scope: "heartbeat.prepare" | "native.controller" = "heartbeat.prepare") {

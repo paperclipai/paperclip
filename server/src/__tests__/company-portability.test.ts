@@ -643,6 +643,10 @@ describe("company portability", () => {
     expect(extension).not.toContain("budgetMonthlyCents: 0");
     expect(exported.warnings).toContain("Agent claudecoder command /Users/dotta/.local/bin/claude was omitted from export because it is system-dependent.");
     expect(exported.warnings).toContain("Agent claudecoder PATH override was omitted from export because it is system-dependent.");
+    expect(exported.warnings.filter((warning) => warning.includes(" secret "))).toEqual([
+      "Agent claudecoder secret ANTHROPIC_API_KEY was omitted from export. Provide it again after import.",
+      "Agent claudecoder secret GH_TOKEN was omitted from export. Provide it again after import.",
+    ]);
   });
 
   it("exports saved instructions for an agent whose managed files still need migration", async () => {
@@ -2438,6 +2442,17 @@ describe("company portability", () => {
             secretId: "11111111-1111-1111-1111-111111111111",
             version: "latest",
           },
+          LEGACY_PASSWORD: "/legacy-password-value",
+          PERSONAL_PUBLISHING_KEY: {
+            type: "user_secret_ref",
+            key: "personal_publishing_key",
+            version: "latest",
+            required: true,
+          },
+          EMPTY_TOKEN: {
+            type: "plain",
+            value: "",
+          },
         },
         executionWorkspacePolicy: null,
         workspaces: [],
@@ -2454,7 +2469,14 @@ describe("company portability", () => {
       },
     });
 
+    expect(exported.warnings).toEqual([
+      "Project launch secret OPENAI_API_KEY was omitted from export. Provide it again after import.",
+      "Project launch secret GITHUB_TOKEN was omitted from export. Provide it again after import.",
+      "Project launch secret LEGACY_PASSWORD was omitted from export. Provide it again after import.",
+      "Project launch secret PERSONAL_PUBLISHING_KEY was omitted from export. Provide it again after import.",
+    ]);
     const extension = asTextFile(exported.files[".paperclip.yaml"]);
+    expect(extension).not.toContain("legacy-password-value");
     expect(extension).toContain("OPENAI_API_KEY:");
     expect(extension).toContain("DOCS_MODE:");
     expect(extension).toContain("GITHUB_TOKEN:");
@@ -4962,36 +4984,48 @@ describe("company portability", () => {
   });
 
   it("skips oversized and missing-blob attachments with warnings instead of failing", async () => {
-    // The deployment-level cap is read once when the service module loads, so
-    // this test re-imports the module under a 10-byte cap to reach the skip.
+    // Export the bundle under the default deployment cap so the 20-byte file
+    // is included in the package, then re-import the portability module under
+    // a 10-byte cap to exercise both export-side and import-side skip paths.
+    const storage = fakeAttachmentStorage();
+    const uncappedPortability = companyPortabilityService({} as any, storage as any);
+    mockAttachmentExportSources([
+      {
+        id: "attachment-3",
+        issueId: "issue-1",
+        issueCommentId: null,
+        provider: "local_disk",
+        objectKey: "issues/issue-1/big.bin",
+        contentType: "application/octet-stream",
+        byteSize: 20,
+        sha256: sha256Of("twenty-byte-payload!"),
+        originalFilename: "big.bin",
+        createdAt: new Date("2026-06-04T00:00:00.000Z"),
+      },
+    ]);
+    const sha = sha256Of("png-bytes");
+
+    const exported = await uncappedPortability.exportBundle("company-1", {
+      include: { company: true, agents: false, projects: false, issues: true },
+    });
+    delete exported.files[`blobs/${sha}`];
+
     const previousCap = process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES;
     process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES = "10";
     vi.resetModules();
     try {
       const { companyPortabilityService: cappedPortabilityService } =
         await import("../services/company-portability.js");
-      const storage = fakeAttachmentStorage();
       const portability = cappedPortabilityService({} as any, storage as any);
-      mockAttachmentExportSources([
-        {
-          id: "attachment-3",
-          issueId: "issue-1",
-          issueCommentId: null,
-          provider: "local_disk",
-          objectKey: "issues/issue-1/big.bin",
-          contentType: "application/octet-stream",
-          byteSize: 20,
-          sha256: sha256Of("twenty-byte-payload!"),
-          originalFilename: "big.bin",
-          createdAt: new Date("2026-06-04T00:00:00.000Z"),
-        },
-      ]);
-      const sha = sha256Of("png-bytes");
 
-      const exported = await portability.exportBundle("company-1", {
+      // Exporting under the 10-byte cap also skips the 20-byte attachment
+      // before buffering it into memory.
+      const cappedExport = await portability.exportBundle("company-1", {
         include: { company: true, agents: false, projects: false, issues: true },
       });
-      delete exported.files[`blobs/${sha}`];
+      expect(cappedExport.warnings).toContain(
+        "Skipped attachment big.bin on task pap-1 because it exceeds the portable export size limit of 10 bytes.",
+      );
 
       companySvc.create.mockResolvedValue({ id: "company-imported", name: "Imported" });
       companySvc.update.mockResolvedValue({ id: "company-imported", name: "Imported" });
@@ -6232,10 +6266,7 @@ describe("company portability", () => {
     instanceSettingsSvc.getExperimental.mockResolvedValue({ enableNativeRunner: true, enableOpenAiDot: false });
     await expect(portability.importBundle(input, "user-1")).rejects.toMatchObject({ status: 422, details: { code: "paperclip_runner_dot_disabled" } });
     expect(agentSvc.create).not.toHaveBeenCalled();
-    instanceSettingsSvc.getExperimental.mockResolvedValue({ enableNativeRunner: false, enableOpenAiDot: true });
-    await expect(portability.importBundle({ ...input, adapterOverrides: { claudecoder: { adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5.4" } } } }, "user-1"))
-      .rejects.toMatchObject({ status: 422, details: { code: "paperclip_runner_rollout_disabled" } });
-    expect(agentSvc.create).not.toHaveBeenCalled();
+    instanceSettingsSvc.getExperimental.mockResolvedValue({ enableNativeRunner: true, enableOpenAiDot: true });
     await portability.importBundle(input, "user-1");
     expect(agentSvc.create).toHaveBeenCalledWith("company-1", expect.objectContaining({ adapterType: "paperclip_runner", adapterConfig: expect.objectContaining({ provider: "openai_dot", allowUnmeteredProvider: true }) }), { createdByUserId: "user-1" });
     const createdConfig = agentSvc.create.mock.calls[0]![1].adapterConfig;

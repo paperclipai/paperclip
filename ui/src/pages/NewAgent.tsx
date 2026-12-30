@@ -11,8 +11,8 @@ import {
 } from "@/components/new-agent/AgentBasicsDialog";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useAzureFoundryEnabled } from "@/hooks/useAzureFoundryEnabled";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { pendingAgentSetupChoice } from "@/lib/agent-setup-choice";
 import { queryKeys } from "@/lib/queryKeys";
 import { useNavigate, useSearchParams } from "@/lib/router";
@@ -43,8 +43,8 @@ export function NewAgent() {
   const { selectedCompanyId } = useCompany();
   const [params] = useSearchParams();
   const navigate = useNavigate();
-  const cloud = Boolean(useCloudInstance());
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
+  const { enabled: azureFoundryEnabled } = useAzureFoundryEnabled();
 
   useEffect(() => {
     setBreadcrumbs([
@@ -101,15 +101,15 @@ export function NewAgent() {
     );
   }
 
-  if (
-    (!cloud || harnessPolicy.isCloudRunnerProviderAllowed("muse")) &&
-    (paramAdapterType === "muse" || paramRunnerProvider === "muse")
-  ) {
+  const externalPreset = paramAdapterType === "claude_duet" || paramRunnerProvider === "claude_duet" ? "claude_duet"
+    : paramAdapterType === "muse" || paramRunnerProvider === "muse" ? "muse" : null;
+  if (externalPreset && harnessPolicy.isCloudRunnerProviderAllowed(externalPreset)) {
     return (
       <ExternalAgentInviteDialog
         companyId={selectedCompanyId}
-        initialPreset="muse"
+        initialPreset={externalPreset}
         initialMuseName={paramName}
+        initialDuetName={paramName}
         onClose={() => navigate("/agents/all")}
         onBack={() => navigate("/agents/all")}
       />
@@ -142,7 +142,7 @@ export function NewAgent() {
             ? "adapter"
             : "name";
 
-  if (hireFoundry) {
+  if (hireFoundry && azureFoundryEnabled) {
     return (
       <HireFromFoundryDialog
         open
@@ -162,7 +162,6 @@ export function NewAgent() {
       initialName={initialName}
       initialAdapter={initialAdapter}
       initialStep={initialStep}
-      onHireFoundry={() => setHireFoundry(true)}
       onClose={() => navigate("/agents/all")}
       onComplete={(agent) => navigate(`${agentUrl(agent)}/runtime`, { replace: true })}
     />

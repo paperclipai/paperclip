@@ -1,10 +1,9 @@
+import { personRequestKindCondition } from "./task-groups.js";
 import { and, asc, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
-  agentRuntimeState,
   agents,
   approvals,
-  budgetIncidents,
   invites,
   issueApprovals,
   issueRecoveryActions,
@@ -15,6 +14,12 @@ import {
 import { RESPONSIBILITY_DASHBOARD_ORIGIN_KIND } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
+import {
+  filterReadableAgentIdsForAttention,
+  loadBudgetIncidentLane,
+  loadErroredAgentLane,
+} from "./attention-agent-budget-lanes.js";
+import type { AuthorizationActor } from "./authorization.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { listAttentionExhaustedRuns } from "./attention-exhausted-runs.js";
 import { loadDecisionLane } from "./attention-decision-lane.js";
@@ -22,7 +27,7 @@ import {
   issueSummaryMap,
   loadBlockedAttentionRootsFast,
   loadIdleExternalChatIssueIds,
-  scopedApprovalExecutionIssueCondition,
+  scopedApprovalAttentionIssueCondition,
   scopedExecutionIssueCondition,
   type IssueSubjectRow,
   type IssueSummaryRow,
@@ -30,9 +35,8 @@ import {
 import { providerHoldRuns, scheduledProviderWaits } from "./attention-provider-limits.js";
 import type { AttentionReadTiming } from "./attention-read-timing.js";
 import {
-  ATTENTION_AGENT_ERROR_STATUS,
-  HUMAN_RECOVERY_OWNER_TYPES,
   collapsePendingConfirmationsToNewest,
+  HUMAN_RECOVERY_OWNER_TYPES,
   listFailedRunsWithNewerRun,
   loadNewestSettledConfirmationAt,
   readRunIssueId,
@@ -43,8 +47,11 @@ import {
   extractDismissedUuidIds,
   filterSuspectReviews,
 } from "./attention-summary-enrichment.js";
-import { budgetService } from "./budgets.js";
-import { activeIssueInteractionCondition, deferrableInteractionCondition } from "./issue-question-context.js";
+import {
+  activeIssueInteractionCondition,
+  deferrableInteractionCondition,
+  reviewCoverageInteractionCondition,
+} from "./issue-question-context.js";
 import { loadSharedAttentionLivenessFacts, type InteractionFact } from "./issue-review-attention-queries.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { listActiveChatEndpoints, listExternalReviewWaits, type ExternalWaitActiveEndpointRow } from "./native-runtime/external-review-wait.js";
@@ -52,6 +59,7 @@ import { BLOCKER_ATTENTION_MAX_NODES, issueService, preloadBlockerAttentionGraph
 
 const EXCLUDED_FEED_INTERACTION_KINDS: ReadonlySet<string> = new Set([
   "suggest_routine",
+  "recommend_routine_template",
   "propose_responsibility_bar",
   "propose_automation",
   "propose_dashboard_changes",
@@ -105,7 +113,9 @@ export type AttentionSourceLaneOptions = {
   readDb: Db;
   cacheDb?: Db;
   companyId: string;
+  actor?: AuthorizationActor;
   readCondition: SQL<boolean>;
+  approvalReadCondition?: SQL<boolean>;
   dismissals: ReadonlyMap<string, unknown>;
   timing: AttentionReadTiming;
   summaryOnly: boolean;
@@ -125,7 +135,7 @@ async function loadApprovalLane(
   options: AttentionSourceLaneOptions,
   idleExternalChatIssueIdsPromise: Promise<readonly string[]>,
 ) {
-  const { readDb, companyId, summaryOnly, dismissals, includeApprovals, timing } = options;
+  const { readDb, companyId, approvalReadCondition, summaryOnly, dismissals, includeApprovals, timing } = options;
   if (!includeApprovals) return [];
   const idleExternalChatIssueIds = await idleExternalChatIssueIdsPromise;
   return timing.time("lane_approvals", () =>
@@ -152,7 +162,8 @@ async function loadApprovalLane(
       .where(and(
         eq(approvals.companyId, companyId),
         eq(approvals.status, "pending"),
-        scopedApprovalExecutionIssueCondition(idleExternalChatIssueIds),
+        scopedApprovalAttentionIssueCondition(idleExternalChatIssueIds),
+        approvalReadCondition,
       ))
       .orderBy(desc(approvals.updatedAt), desc(approvals.id)),
   );
@@ -213,6 +224,7 @@ export async function loadInteractionLane(
         createdAt: issueThreadInteractions.createdAt,
         updatedAt: issueThreadInteractions.updatedAt,
         active: sql<boolean>`coalesce(${activeIssueInteractionCondition()}, false)`,
+        reviewCovering: sql<boolean>`coalesce(${reviewCoverageInteractionCondition()}, false)`,
         required: sql<boolean>`coalesce(not (${deferrableInteractionCondition()}), true)`,
         isDashboardIssue: sql<boolean>`exists (select 1 from ${issues} dashboard_issue where dashboard_issue.id = ${issueThreadInteractions.issueId} and dashboard_issue.origin_kind = ${RESPONSIBILITY_DASHBOARD_ORIGIN_KIND})`,
       })
@@ -221,7 +233,7 @@ export async function loadInteractionLane(
         eq(issueThreadInteractions.companyId, companyId),
         sql`${issueThreadInteractions.status} = 'pending'`,
         questionIssueIds ? inUuidArray(issueThreadInteractions.issueId, [...questionIssueIds]) : undefined,
-        questionIssueIds ? eq(issueThreadInteractions.kind, "ask_user_questions") : undefined,
+        questionIssueIds ? personRequestKindCondition() : undefined,
         questionIssueIds ? activeIssueInteractionCondition() : undefined,
       ))
       .orderBy(desc(issueThreadInteractions.updatedAt), desc(issueThreadInteractions.id)),
@@ -232,7 +244,9 @@ export async function loadInteractionLane(
       (row.kind === "request_confirmation" || row.active) &&
       !row.isDashboardIssue,
   );
-  const pendingInteractionFacts: InteractionFact[] = rows.map((row) => ({
+  const pendingInteractionFacts: InteractionFact[] = rows
+    .filter((row) => row.reviewCovering)
+    .map((row) => ({
     id: row.id,
     companyId,
     issueId: row.issueId,
@@ -459,9 +473,22 @@ async function loadFailedRunLane(options: AttentionSourceLaneOptions, recoveryPr
       recoveryPromise,
     ]);
     const holdRunIds = new Set(extractProviderHoldRunIds(recoveryRows));
-    const scheduledByRun = new Map(scheduled.map((run) => [run.id, run.limit]));
-    const failedRows = [...exhausted, ...scheduled];
+    let failedRows = [...exhausted, ...scheduled];
+    if (options.actor && failedRows.length > 0) {
+      const readableAgentIds = await filterReadableAgentIdsForAttention(
+        readDb,
+        companyId,
+        options.actor,
+        failedRows.map((row) => row.agentId),
+      );
+      failedRows = failedRows.filter((row) => readableAgentIds.has(row.agentId));
+    }
+    const survivingRunIds = new Set(failedRows.map((row) => row.id));
+    const scheduledByRun = new Map(
+      scheduled.filter((run) => survivingRunIds.has(run.id)).map((run) => [run.id, run.limit]),
+    );
     const newerRunProbes = exhausted.flatMap((row) => {
+      if (!survivingRunIds.has(row.id)) return [];
       if (scheduledByRun.has(row.id) || holdRunIds.has(row.id)) return [];
       if (row.providerLimited && row.providerResumed) return [];
       if (row.settledProviderHold) return [];
@@ -472,67 +499,6 @@ async function loadFailedRunLane(options: AttentionSourceLaneOptions, recoveryPr
       : new Set<string>();
     return { scheduledByRun, failedRows, failedRunsWithNewerRun };
   });
-}
-
-async function loadBudgetIncidentLane(options: AttentionSourceLaneOptions) {
-  const { readDb, companyId, summaryOnly, includeAllSources, timing } = options;
-  if (!includeAllSources) return [];
-  return timing.time("lane_budget_incidents", async () => {
-    // Check open incidents with one cheap indexed read first: summary reads and
-    // companies with zero open incidents avoid opening an accounting snapshot
-    // transaction; when open incidents exist on feed reads, use `openIncidents`
-    // instead of `overview` so we never compute spend for every budget policy.
-    const rows = await readDb
-      .select({
-        id: budgetIncidents.id,
-        policyId: budgetIncidents.policyId,
-        scopeType: budgetIncidents.scopeType,
-        scopeId: budgetIncidents.scopeId,
-        windowStart: budgetIncidents.windowStart,
-        thresholdType: budgetIncidents.thresholdType,
-        amountLimit: budgetIncidents.amountLimit,
-        amountObserved: budgetIncidents.amountObserved,
-        status: budgetIncidents.status,
-        approvalId: budgetIncidents.approvalId,
-        createdAt: budgetIncidents.createdAt,
-        updatedAt: budgetIncidents.updatedAt,
-      })
-      .from(budgetIncidents)
-      .where(and(eq(budgetIncidents.companyId, companyId), eq(budgetIncidents.status, "open")))
-      .orderBy(desc(budgetIncidents.createdAt));
-    if (rows.length === 0 || summaryOnly) {
-      return rows.map((row) => ({
-        ...row,
-        scopeName: "",
-        approvalStatus: null as string | null,
-      }));
-    }
-    return budgetService(readDb).openIncidents(companyId);
-  });
-}
-
-function loadErroredAgentLane(options: AttentionSourceLaneOptions) {
-  const { readDb, companyId, includeAllSources, timing } = options;
-  if (!includeAllSources) return Promise.resolve([]);
-  return timing.time("lane_errored_agents", () =>
-    readDb
-      .select({
-        id: agents.id,
-        companyId: agents.companyId,
-        name: agents.name,
-        role: agents.role,
-        status: agents.status,
-        errorReason: agents.errorReason,
-        lastRunId: agentRuntimeState.lastRunId,
-        lastError: agentRuntimeState.lastError,
-        createdAt: agents.createdAt,
-        updatedAt: agents.updatedAt,
-      })
-      .from(agents)
-      .leftJoin(agentRuntimeState, and(eq(agentRuntimeState.agentId, agents.id), eq(agentRuntimeState.companyId, companyId)))
-      .where(and(eq(agents.companyId, companyId), eq(agents.status, ATTENTION_AGENT_ERROR_STATUS)))
-      .orderBy(desc(agents.updatedAt), desc(agents.id)),
-  );
 }
 
 export async function loadCompanyAgents(readDb: Db, companyId: string) {
@@ -703,7 +669,10 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
     const recoveryPromise = loadRecoveryLane(options);
     const reviewsPromise = loadReviewLane(options, idleExternalChatIssueIdsPromise);
     const fastBlockedRootsPromise = loadFastBlockedRootsLane(options);
-    const decisionsLanePromise = loadDecisionLane(options);
+    const decisionsLanePromise = loadDecisionLane({
+      ...options,
+      readCondition: options.actor ? options.readCondition : undefined,
+    });
     const joinsPromise = loadJoinLane(options);
     const failedLanePromise = loadFailedRunLane(options, recoveryPromise);
     const budgetIncidentsPromise = loadBudgetIncidentLane(options);
@@ -775,11 +744,23 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       if (pre.suspectReviewRows.length === 0) return new Map<string, { state: string }>();
       return timing.time("lane_review_liveness", async (setAttrs) => {
         setAttrs({ "attention.read.review_liveness.input_count": pre.suspectReviewRows.length });
-        const externalWaitSuspectIds = pre.suspectReviewRows
-          .filter((row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null)
-          .map((row) => row.id);
-        const externalWaitsPromise = externalWaitSuspectIds.length > 0
-          ? getActiveChatEndpointsPromise().then((activeEndpoints) => activeEndpoints.length === 0 ? [] : listExternalReviewWaits(readDb, companyId, externalWaitSuspectIds, { traceSubPhase: timing.traceReviewLiveness, activeEndpoints }))
+        const externalWaitSuspectRows = pre.suspectReviewRows.filter(
+          (row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null,
+        );
+        const externalWaitsPromise = externalWaitSuspectRows.length > 0
+          ? getActiveChatEndpointsPromise().then((activeEndpoints) => {
+              if (activeEndpoints.length === 0) return [];
+              const activeEndpointAgentIds = new Set(activeEndpoints.map((endpoint) => endpoint.assignedAgentId));
+              const matchingSuspectIds = externalWaitSuspectRows
+                .filter((row) => activeEndpointAgentIds.has(row.assigneeAgentId!))
+                .map((row) => row.id);
+              return matchingSuspectIds.length === 0
+                ? []
+                : listExternalReviewWaits(readDb, companyId, matchingSuspectIds, {
+                    traceSubPhase: timing.traceReviewLiveness,
+                    activeEndpoints,
+                  });
+            })
           : null;
         void externalWaitsPromise?.catch(() => undefined);
         const [shared, externalWaits, activeChatEndpoints] = await Promise.all([
@@ -890,7 +871,11 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         .map((row) => row.issueId)
         .filter((id) => !alreadyLoaded(id));
       const allNeededIssueIds = [...neededExecutionIssueIds, ...neededInteractionIssueIds];
-      const hasInteractionIssueIds = neededInteractionIssueIds.length > 0;
+      // Chats are loaded for questions, and for approvals and decisions asked in
+      // a chat (PAP-15194). Other sources still skip them in `attention.ts`.
+      const hasInteractionIssueIds = neededInteractionIssueIds.length > 0
+        || (includeApprovals && pendingApprovals.some((row) => row.linkedIssueId))
+        || (includeAllSources && openDecisions.some((decision) => decision.originIssueId));
 
       // Project/workspace context is loaded only for the final visible page in
       // `attention.ts`; keep this lookup lean (`includeContext = false`) for

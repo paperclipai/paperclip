@@ -13,7 +13,7 @@ import { startMaintenanceServer, withMaintenanceProvider, type MaintenanceRuntim
 import { createMaintenanceS3Boundary } from './helpers/maintenance/s3-boundary.js';
 import { provisionManagedSleepCompany, managedTenantActor } from './helpers/maintenance/managed-profile.js';
 import { startDefaultCadenceBridge } from './helpers/maintenance/default-cadence-bridge.js';
-import { prepareStatusInterval, prepareGitHubObject, statusObjectGitHubBoundary } from './helpers/maintenance/status-object-producers.js';
+import { prepareGitHubObject, statusObjectGitHubBoundary } from './helpers/maintenance/status-object-producers.js';
 
 const enabled = process.env.PAPERCLIP_STATUS_OBJECT_SLEEP_ACCEPTANCE === '1';
 const owner = process.env.PAPERCLIP_STATUS_OBJECT_SLEEP_OWNER;
@@ -27,8 +27,8 @@ const cloudNode = process.env.PAPERCLIP_SKILL_DEFAULT_CADENCE_CLOUD_NODE;
 const evidence = process.env.PAPERCLIP_SKILL_DEFAULT_CADENCE_EVIDENCE;
 if (enabled) {
   installDefaultCadenceNetwork();
-  assert(owner === 'status' || owner === 'object'); assert(stage === 'bootstrap' || stage === 'cycle' || (stage === 'identity' && owner === 'status'));
-  if (diagnostic) assert((owner === 'object' && stage === 'bootstrap') || (owner === 'status' && stage === 'identity'));
+  assert(owner === 'object'); assert(stage === 'bootstrap' || stage === 'cycle');
+  if (diagnostic) assert(owner === 'object' && stage === 'bootstrap');
   assert(appUrl && cloudUrl && cloudCheckout && cloudNode && evidence && /^[a-f0-9]{40}$/.test(cloudSha ?? ''));
   assert.equal(process.env.PAPERCLIP_MAINTENANCE_KEEP_ARTIFACTS, '1');
 }
@@ -68,12 +68,7 @@ describe.skipIf(!enabled)('status and external-object actual signed cold-owner h
     let secretsDirectory: string | undefined;
     let primary: { error: unknown } | undefined;
     const failures: Array<{ stage: string; error: unknown }> = [];
-    let status: Awaited<ReturnType<typeof prepareStatusInterval>> | undefined;
-    const agentReceipts = async (): Promise<AgentReceipt[]> => {
-      if (owner !== 'status') return [];
-      try { return (await readFile(statePath + '.runs.jsonl', 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line)); }
-      catch (error) { if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return []; throw error; }
-    };
+    const agentReceipts = async (): Promise<AgentReceipt[]> => [];
     const record = async (name: string, value: unknown) => writeFile(path.join(evidence, name + '.json'), JSON.stringify(value, null, 2));
     const proxyEvidence = () => server ? { queries: [...server.proxy.queries], frames: server.proxy.frames, transport: server.proxy.transport,
       pending: server.proxy.pending, starting: server.proxy.starting, errors: server.proxy.errors.map(error => error.stack ?? String(error)) } : undefined;
@@ -108,13 +103,12 @@ describe.skipIf(!enabled)('status and external-object actual signed cold-owner h
             databasePoolMax: 2, runtimeSecrets: retainedSecrets, artifactRoot: evidence, githubOrigin, clock: false, controlJwks: jwks, captureIdleWork: diagnostic,
             cloud: { jwks, s3Origin, standby: false }, tenantActor: managedTenantActor,
             configuration: { managedInstance: true, deploymentMode: 'authenticated', storageProvider: 's3', announcements: false,
-              managedFeatures: owner === 'status' ? { enableStatusCards: true } : { enableExternalObjects: true } },
+              managedFeatures: { enableExternalObjects: true } },
           });
           assert(started.pid); childPids.push(started.pid);
           try {
             expect(started.childGuard).toMatchObject({ loaded: true, pid: started.pid, ppid: process.pid, sourceHash: defaultCadenceNetwork().sourceHash });
             allowDefaultCadenceOrigin(`http://127.0.0.1:${started.port}`);
-            if (status) await status.writeExpectedApiOrigin(started);
             return started;
           } catch (error) {
             try { await started.stop(); } catch (error) { failures.push({ stage: 'boot-origin-cleanup', error }); }
@@ -132,8 +126,7 @@ describe.skipIf(!enabled)('status and external-object actual signed cold-owner h
             catch (error) { if (primary) failures.push({ stage: 'setup-close', error }); else throw error; }
           }
           phase('normal-producer-entered');
-          if (owner === 'status') status = await prepareStatusInterval(server, company.id, statePath);
-          else {
+          {
             const object = await prepareGitHubObject(server, company.id);
             phase('object-plain-issue-created');
             const setupAgents = await server.api<unknown[]>('GET', `/companies/${company.id}/agents`);
@@ -155,16 +148,8 @@ describe.skipIf(!enabled)('status and external-object actual signed cold-owner h
             const db = createDb(url.href, { maxConnections: 1 });
             let readFailure: { error: unknown } | undefined;
             try {
-              const rows = await db.$client.begin('read only', tx => owner === 'status'
-                ? tx<ObservedRow[]>`select c.id,c.next_eval_at as next_at,c.last_generated_at as last_at,d.latest_body as value,d.latest_revision_number::text as version,
-                    c.generating_issue_id as claim,c.refresh_policy as policy,
-                    (select count(*)::int from status_card_updates u where u.card_id=c.id and u.status='running') as pending,
-                    u.run_id as last_run_id,u.generation_issue_id,r.started_at as run_started_at,r.status as run_status,gi.status as generation_status
-                    from status_cards c join documents d on d.id=c.document_id and d.company_id=c.company_id
-                    left join lateral (select run_id,generation_issue_id from status_card_updates u where u.card_id=c.id and u.kind!='compile' and u.status='ok' order by u.finished_at desc limit 1) u on true
-                    left join heartbeat_runs r on r.id=u.run_id and r.company_id=c.company_id
-                    left join issues gi on gi.id=u.generation_issue_id and gi.company_id=c.company_id where c.company_id=${company.id} and c.id=${status!.cardId}`
-                : tx<ObservedRow[]>`select o.id,o.next_refresh_at as next_at,o.last_resolved_at as last_at,o.display_title as value,o.xmin::text as version,
+              const rows = await db.$client.begin('read only', tx =>
+                tx<ObservedRow[]>`select o.id,o.next_refresh_at as next_at,o.last_resolved_at as last_at,o.display_title as value,o.xmin::text as version,
                     o.refresh_token::text as claim,(select count(*)::int from external_object_mentions m where m.object_id=o.id and m.company_id=o.company_id) as pending,
                     o.data as policy,null::text as last_run_id,null::text as generation_issue_id,null::timestamptz as run_started_at,null::text as run_status,null::text as generation_status
                     from external_objects o where o.company_id=${company.id} and o.provider_key='github' and o.external_id='acme/sleep-object#issues/7'`);
@@ -186,134 +171,30 @@ describe.skipIf(!enabled)('status and external-object actual signed cold-owner h
             }
           };
           const persisted = async () => { const row = await readProduced(); assert(row, 'No produced row'); return row; };
-          const marker = (revision: number) => owner === 'status' ? `Useful status revision ${revision}.` : `Useful GitHub object revision ${revision}`;
+          const marker = (revision: number) => `Useful GitHub object revision ${revision}`;
           const initialBy = Date.now() + 30_000;
           let produced = await readProduced();
           while (!produced && Date.now() < initialBy) { await delay(50); produced = await readProduced(); }
           assert(produced, 'No produced row within 30000ms');
           expect(produced.value).toContain(marker(1)); phase('useful-v1-observed');
-          if (stage === 'identity') {
-            assert(status);
-            const identityDb = createDb(appUrl, { maxConnections: 1 });
-            let controlPrimary: { error: unknown } | undefined;
-            try {
-              const identity = async () => {
-                const rows = await identityDb.$client.begin('read only', tx => tx<Array<{ agent_id: string; company_id: string; algorithm: string; key_id: string; ciphertext_hash: string }>>`
-                  select agent_id,company_id,algorithm,key_id,md5(private_key_material::text) as ciphertext_hash
-                  from agent_identity_keys where company_id=${company.id} and agent_id=${status!.agentId}`);
-                assert.equal(rows.length, 1); return rows[0]!;
-              };
-              const useful = async (revision: number) => {
-                const deadline = Date.now() + 30_000;
-                let row = await persisted();
-                while ((!row.value.includes(marker(revision)) || row.run_status !== 'succeeded' || row.generation_status !== 'done') && Date.now() < deadline) {
-                  await delay(50); row = await persisted();
-                }
-                expect(row.value).toContain(marker(revision)); expect(row.run_status).toBe('succeeded');
-                expect(row.generation_status).toBe('done'); expect(row.claim).toBeNull();
-                return row;
-              };
-              const first = await useful(1), before = await identity();
-              const restart = async (kind: string) => {
-                assert(server); const old = server;
-                await old.stop(); server = undefined; physical.push({ kind: `${kind}-stopped`, at: Date.now(), pid: old.pid });
-                server = await boot(); physical.push({ kind: `${kind}-started`, at: Date.now(), pid: server.pid });
-                expect(server.pid).not.toBe(old.pid);
-              };
-              await restart('identity-same-key');
-              await status.revision(2);
-              await server!.api('POST', `/status-cards/${status.cardId}/refresh`, { full: true });
-              const second = await useful(2);
-              phase('identity-useful-v2-observed');
-              if (diagnostic) await record('diagnostic-useful-v2', { second, phases: [...phases], proxy: proxyEvidence() });
-              const retained = await identity();
-              expect(second.last_run_id).not.toBe(first.last_run_id); expect(retained).toEqual(before);
-              const starts = (await agentReceipts()).filter(event => event.event === 'started');
-              expect(starts).toHaveLength(2); expect(starts[1]!.runId).toBe(second.last_run_id);
-              if (diagnostic) {
-                phase('identity-postgeneration-settle-entered');
-                await record('diagnostic-postgeneration-settle-entered', { phases: [...phases], proxy: proxyEvidence() });
-                const firstStartedAt = Date.now();
-                const settled = await server!.settled().catch(async firstError => {
-                  phase('identity-postgeneration-first-settle-failed');
-                  try { await record('diagnostic-first-settle-failure', { error: firstError instanceof Error ? firstError.stack : String(firstError),
-                    startedAt: firstStartedAt, endedAt: Date.now(), elapsedMs: Date.now() - firstStartedAt, phases: [...phases], proxy: proxyEvidence() }); }
-                  catch (error) { failures.push({ stage: 'diagnostic-first-failure-evidence', error }); }
-                  phase('identity-postgeneration-continuation-entered');
-                  const continuationStartedAt = Date.now();
-                  try {
-                    const continuation = await server!.settled();
-                    phase('identity-postgeneration-continuation-returned');
-                    try { await record('diagnostic-settle-continuation', { firstAssertionFailed: true, outcome: 'naturally_settled_after_failed_bound',
-                      startedAt: continuationStartedAt, endedAt: Date.now(), elapsedMs: Date.now() - continuationStartedAt,
-                      continuation, phases: [...phases], proxy: proxyEvidence() }); }
-                    catch (error) { failures.push({ stage: 'diagnostic-continuation-evidence', error }); }
-                  } catch (continuationError) {
-                    phase('identity-postgeneration-continuation-failed');
-                    try { await record('diagnostic-settle-continuation', { firstAssertionFailed: true, outcome: 'failed_again',
-                      error: continuationError instanceof Error ? continuationError.stack : String(continuationError),
-                      startedAt: continuationStartedAt, endedAt: Date.now(), elapsedMs: Date.now() - continuationStartedAt,
-                      phases: [...phases], proxy: proxyEvidence() }); }
-                    catch (error) { failures.push({ stage: 'diagnostic-continuation-evidence', error }); }
-                  }
-                  throw firstError;
-                });
-                phase('identity-postgeneration-settle-returned');
-                await record('diagnostic-postgeneration-settled', { settled, phases: [...phases], proxy: proxyEvidence() });
-              }
-              const alteredSecrets = { ...runtimeSecrets, PAPERCLIP_SECRETS_MASTER_KEY: randomBytes(32).toString('hex') };
-              expect(alteredSecrets.PAPERCLIP_SECRETS_MASTER_KEY).not.toBe(runtimeSecrets.PAPERCLIP_SECRETS_MASTER_KEY);
-              await retainRuntimeSecrets(alteredSecrets, 'runtime-secret-negative-profile');
-              await restart('identity-wrong-master');
-              await status.revision(3);
-              await server!.api('POST', `/status-cards/${status.cardId}/refresh`, { full: true });
-              const latestRun = async () => identityDb.$client.begin('read only', tx => tx<Array<{ id: string; status: string; error_code: string | null; error: string | null }>>`
-                select id,status,error_code,error from heartbeat_runs where company_id=${company.id} and agent_id=${status!.agentId}
-                order by created_at desc limit 1`).then(rows => rows[0]);
-              const failedBy = Date.now() + 30_000;
-              let rejected = await latestRun();
-              while ((!rejected || rejected.id === second.last_run_id || rejected.status !== 'failed') && Date.now() < failedBy) {
-                await delay(50); rejected = await latestRun();
-              }
-              assert(rejected); expect(rejected.id).not.toBe(second.last_run_id); expect(rejected.status).toBe('failed');
-              expect(rejected.error_code).toBe('setup_failed'); expect(rejected.error).toContain('Secret decryption failed');
-              expect((await agentReceipts()).filter(event => event.event === 'started')).toEqual(starts);
-              const afterRejected = await identity(); expect(afterRejected).toEqual(before);
-              await record('cold-identity-control', { first, second, before, retained, afterRejected, rejected, physical,
-                agentReceipts: await agentReceipts(), boundary: 'Actual normal manual refresh generations and cold process restarts; no scheduled-alarm/cadence claim; wrong master key must fail closed before agent entry' });
-              return;
-            } catch (error) { controlPrimary = { error }; throw error; }
-            finally {
-              try { await identityDb.$client.end({ timeout: 1 }); }
-              catch (error) { if (controlPrimary) failures.push({ stage: 'identity-observer-close', error }); else throw error; }
-            }
-          }
           phase('initial-settled-entered');
-          if (owner === 'status') await server.settled(500, 0, { managedSetupRecovery: true });
-          else await server.settled();
+          await server.settled();
           phase('initial-settled-returned');
           if (diagnostic) await record('diagnostic-initial-settled', { phases, proxy: { queries: [...server.proxy.queries],
             frames: server.proxy.frames, transport: server.proxy.transport, pending: server.proxy.pending, starting: server.proxy.starting } });
           const initial = await persisted();
           assert(initial.next_at && initial.last_at);
           const originalD = new Date(initial.next_at).getTime();
-          expect(originalD - new Date(initial.last_at).getTime()).toBe(owner === 'status' ? 900_000 : 300_000);
+          expect(originalD - new Date(initial.last_at).getTime()).toBe(300_000);
           expect(initial.claim).toBeNull();
-          if (owner === 'status') {
-            expect(initial.policy).toMatchObject({ mode: 'interval', intervalMinutes: 15 });
-            expect(initial.pending).toBe(0); expect(initial.run_status).toBe('succeeded'); expect(initial.generation_status).toBe('done');
-            await server.api('POST', `/companies/${company.id}/issues`, { title: 'A changed real persisted blocker', status: 'blocked', priority: 'medium' });
-            await server.settled(500, 0, { managedSetupRecovery: true });
-            expect((await persisted()).value).toBe(initial.value);
-            expect(new Date((await persisted()).next_at).getTime()).toBe(originalD);
-          } else expect(initial.pending).toBeGreaterThan(0);
+          expect(initial.pending).toBeGreaterThan(0);
           bridge = await startDefaultCadenceBridge({ checkout: cloudCheckout, node: cloudNode,
             physicalStop: async () => {
               assert(server); const old = server;
               physical.push({ kind: 'stop-entered', at: Date.now(), pid: old.pid });
               await old.stop(); server = undefined; physical.push({ kind: 'stopped', at: Date.now(), pid: old.pid });
               if (!boundaryAdvanced) {
-                if (status) await status.revision(2); else upstream.revision(2);
+                upstream.revision(2);
                 boundaryAdvanced = true;
               }
             },
@@ -346,7 +227,7 @@ describe.skipIf(!enabled)('status and external-object actual signed cold-owner h
           expect(physical.find(event => event.kind === 'cold-started')!.pid).not.toBe(physical.find(event => event.kind === 'stopped')!.pid);
           await server.settled();
           const feature = await server.api<Record<string, boolean>>('GET', '/instance/settings/experimental');
-          expect(feature[owner === 'status' ? 'enableStatusCards' : 'enableExternalObjects']).toBe(true);
+          expect(feature.enableExternalObjects).toBe(true);
           await server.settled();
           const quiet = async () => {
             assert(server); const before = await server.snapshot();
@@ -367,32 +248,15 @@ describe.skipIf(!enabled)('status and external-object actual signed cold-owner h
           let observed = await persisted();
           while (!observed.value.includes(marker(2)) && Date.now() < changedBy) { await delay(50); observed = await persisted(); }
           expect(observed.value).toContain(marker(2));
-          if (owner === 'status') {
-            const startedAt = Date.now(), queriesBefore = server.proxy.queries.length, pendingBefore = server.proxy.pending;
-            const settled = await server.settled(500, 0, { managedSetupRecovery: true });
-            const endedAt = Date.now();
-            await record('status-postgeneration-observation', { startedAt, endedAt, elapsedMs: endedAt - startedAt,
-              timeoutMs: 61_000, quietMs: 500, queriesBefore, queriesAfter: server.proxy.queries.length,
-              pendingBefore, pendingAfter: server.proxy.pending, settled,
-              boundary: 'Bounded recovery reconciliation observation; the subsequent real 10s SQL/network/producer quiet window is separate' });
-          } else await server.settled();
+          await server.settled();
           const changed = await persisted();
           expect(changed.version).not.toBe(initial.version); expect(new Date(changed.last_at).getTime()).toBeGreaterThanOrEqual(originalD);
           expect(new Date(changed.last_at).getTime()).toBeLessThan(originalD + 30_000);
           expect(changed.claim).toBeNull();
-          if (owner === 'status') {
-            expect(changed.value).toContain('A changed real persisted blocker');
-            expect(changed.policy).toEqual(initial.policy); expect(changed.pending).toBe(0); expect(changed.run_status).toBe('succeeded'); expect(changed.generation_status).toBe('done');
-            expect(new Date(changed.run_started_at!).getTime()).toBeGreaterThanOrEqual(originalD);
-            const starts = (await agentReceipts()).slice(agentStart).filter(event => event.event === 'started');
-            expect(starts).toHaveLength(1); expect(starts[0]!.at).toBeGreaterThanOrEqual(originalD);
-            expect(starts[0]!.runId).toBe(changed.last_run_id);
-          } else {
-            const requests = upstream.requests.slice(requestStart); expect(requests.length).toBeGreaterThan(0);
-            expect(Math.min(...requests.map(request => request.at))).toBeGreaterThanOrEqual(originalD);
-            expect(changed.pending).toBeGreaterThan(0);
-          }
-          expect(new Date(changed.next_at).getTime() - new Date(changed.last_at).getTime()).toBe(owner === 'status' ? 900_000 : 300_000);
+          const requests = upstream.requests.slice(requestStart); expect(requests.length).toBeGreaterThan(0);
+          expect(Math.min(...requests.map(request => request.at))).toBeGreaterThanOrEqual(originalD);
+          expect(changed.pending).toBeGreaterThan(0);
+          expect(new Date(changed.next_at).getTime() - new Date(changed.last_at).getTime()).toBe(300_000);
           const settledQuiet = await quiet();
           await record('cold-owner-cycle-receipt', { owner, originalD, wakeAt, initial, sleep, wake, changed, physical, earlyQuiet, settledQuiet,
             requests: upstream.requests, agents: await agentReceipts(), s3: s3.snapshot(), boundary: 'Actual signed app/Cloud/SQL alarm and owner; controlled localhost GitHub, deterministic process model, S3 and physical child only' });
@@ -453,18 +317,14 @@ describe.skipIf(!enabled)('status and external-object actual signed cold-owner h
     if (failures.length) throw new AggregateError(failures.map(failure => failure.error), 'Owner acceptance cleanup or guard failed');
   };
   const registrations = [
-    { owner: 'status', stage: 'bootstrap', diagnostic: false, name: 'status bootstrap: publishes a signed original-deadline alarm before physical stop' },
-    { owner: 'status', stage: 'cycle', diagnostic: false, name: 'status cycle: publishes useful work at the original interval after cold wake' },
-    { owner: 'status', stage: 'identity', diagnostic: false, name: 'status identity: retains encrypted identity across cold boots and rejects a changed master key' },
     { owner: 'object', stage: 'bootstrap', diagnostic: false, name: 'object bootstrap: publishes a signed built-in GitHub deadline before physical stop' },
     { owner: 'object', stage: 'cycle', diagnostic: false, name: 'object cycle: refreshes built-in GitHub data at the original deadline after cold wake' },
-    { owner: 'status', stage: 'identity', diagnostic: true, name: 'status identity diagnostic: observes post-generation recovery and preserves the first failed bound' },
     { owner: 'object', stage: 'bootstrap', diagnostic: true, name: 'object bootstrap diagnostic: retains passive setup SQL and work evidence' },
   ] as const;
   for (const registration of registrations) {
     it.skipIf(owner !== registration.owner || stage !== registration.stage || diagnostic !== registration.diagnostic)(
       registration.name, runAcceptance,
-      registration.stage === 'identity' ? 240_000 : registration.stage === 'bootstrap' ? 850_000 : 1_250_000,
+      registration.stage === 'bootstrap' ? 850_000 : 1_250_000,
     );
   }
 });

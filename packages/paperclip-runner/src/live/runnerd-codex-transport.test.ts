@@ -6177,6 +6177,168 @@ it("confirms runner exit and closes cleanly when pre-dispatch staging rejects be
   expect(bundle.transport.runnerExitConfirmed?.()).toBe(true);
 });
 
+it("recovers diagnostics from runnerd.stderr.log and runner-state.json when runnerd exits with code 1 and empty handle stderr", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runnerd-exit-diagnostic-fallback-"));
+  await mkdir(join(root, "diagnostics"), { recursive: true });
+  await mkdir(join(root, "runner"), { recursive: true });
+  await writeFile(
+    join(root, "diagnostics", "runnerd.stderr.log"),
+    "thread 'tokio-runtime-worker' panicked at core/src/main.rs:42: Authorization: Bearer top-secret-token\n",
+  );
+  await writeFile(
+    join(root, "runner", "runner-state.json"),
+    JSON.stringify({
+      lifecycle: "failed",
+      recoverableFailure: "runner_panic_exit",
+      diagnostics: ["last command failed closed"],
+    }),
+  );
+  const neverReady = new Promise<void>(() => undefined);
+  const bundle = createCapabilityRunnerdCodexTransport({
+    runnerBinary: resolve(import.meta.dirname, "../../package.json"),
+    stateDirectory: root,
+    environment: { TEST_SECRET: "top-secret-token" },
+    runnerProcessLauncher: () => ({
+      child: {
+        pid: undefined,
+        exitCode: null,
+        signalCode: null,
+        kill: () => true,
+      },
+      completion: Promise.resolve({ code: 1, signal: null, stdout: "", stderr: "" }),
+      isExitConfirmed: () => true,
+    }),
+    controlPlaneRegistration: async () => ({
+      connection: {
+        mode: "listen",
+        listenAddress: "0.0.0.0",
+        listenPort: 43_129,
+        listenPath: "/api/runner/v1/connect/run-exit-diag-fallback",
+      },
+      ready: () => neverReady,
+      startupFailureCode: "runner_ingress_unavailable",
+      release: () => undefined,
+    }),
+  });
+  bundle.transport.setServerRequestHandler(async () => ({
+    success: true,
+    contentItems: [],
+  }));
+  try {
+    const caught = await bundle.transport
+      .request("thread/start", { cwd: tmpdir(), dynamicTools: [] })
+      .catch((error: unknown) => error);
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    expect(message).toContain("runner_ingress_unavailable: runnerd exited unexpectedly with code 1:");
+    expect(message).toContain("panicked at core/src/main.rs:42");
+    expect(message).toContain("recoverableFailure=runner_panic_exit");
+    expect(message).toContain("lifecycle=failed");
+    expect(message).toContain("last command failed closed");
+    expect(message).not.toContain("top-secret-token");
+    expect(bundle.evidence().diagnostics.some((line) => line.includes("panicked at core/src/main.rs:42"))).toBe(true);
+    expect(bundle.evidence().diagnostics.some((line) => line.includes("recoverableFailure=runner_panic_exit"))).toBe(true);
+  } finally {
+    await bundle.transport.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("recovers diagnostics from runner-state.json alone, handles signal exits via readRunnerState, and skips oversized state files safely", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runnerd-state-fallback-"));
+  await mkdir(join(root, "diagnostics"), { recursive: true });
+  await mkdir(join(root, "runner"), { recursive: true });
+  await writeFile(
+    join(root, "runner", "runner-state.json"),
+    JSON.stringify({
+      lifecycle: "failed",
+      recoverableFailure: "state_only_failure",
+      diagnostics: ["Bearer another-secret-token detail"],
+    }),
+  );
+  const neverReady = new Promise<void>(() => undefined);
+  const bundle = createCapabilityRunnerdCodexTransport({
+    runnerBinary: resolve(import.meta.dirname, "../../package.json"),
+    stateDirectory: root,
+    runnerProcessLauncher: () => ({
+      child: { pid: undefined, exitCode: null, signalCode: null, kill: () => true },
+      completion: Promise.resolve({ code: 1, signal: null, stdout: "", stderr: "" }),
+      isExitConfirmed: () => true,
+    }),
+    controlPlaneRegistration: async () => ({
+      connection: {
+        mode: "listen",
+        listenAddress: "0.0.0.0",
+        listenPort: 43_130,
+        listenPath: "/api/runner/v1/connect/run-state-only-fallback",
+      },
+      ready: () => neverReady,
+      startupFailureCode: "runner_ingress_unavailable",
+      release: () => undefined,
+    }),
+  });
+  bundle.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+  try {
+    const caught = await bundle.transport
+      .request("thread/start", { cwd: tmpdir(), dynamicTools: [] })
+      .catch((error: unknown) => error);
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    expect(message).toContain("recoverableFailure=state_only_failure");
+    expect(message).toContain("lifecycle=failed");
+    expect(message).toContain("Bearer [REDACTED] detail");
+    expect(message).not.toContain("another-secret-token");
+  } finally {
+    await bundle.transport.close();
+  }
+
+  // Oversized local runner-state.json (> 1 MiB) is skipped without blocking; signal kills still call readRunnerState().
+  const signalRoot = await mkdtemp(join(tmpdir(), "runnerd-signal-fallback-"));
+  await mkdir(join(signalRoot, "runner"), { recursive: true });
+  await writeFile(join(signalRoot, "runner", "runner-state.json"), "x".repeat(1_100_000));
+  const signalBundle = createCapabilityRunnerdCodexTransport({
+    runnerBinary: resolve(import.meta.dirname, "../../package.json"),
+    stateDirectory: signalRoot,
+    readRunnerState: async () => ({
+      lifecycle: "provider_exited",
+      recoverableFailure: "killed_by_oom",
+      diagnostics: ["signal exit diagnostic"],
+    }),
+    runnerProcessLauncher: () => ({
+      child: { pid: undefined, exitCode: null, signalCode: "SIGKILL", kill: () => true },
+      completion: Promise.resolve({ code: null, signal: "SIGKILL", stdout: "", stderr: "" }),
+      isExitConfirmed: () => true,
+    }),
+    controlPlaneRegistration: async () => ({
+      connection: {
+        mode: "listen",
+        listenAddress: "0.0.0.0",
+        listenPort: 43_131,
+        listenPath: "/api/runner/v1/connect/run-signal-fallback",
+      },
+      ready: () => neverReady,
+      startupFailureCode: "runner_ingress_unavailable",
+      release: () => undefined,
+    }),
+  });
+  signalBundle.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+  try {
+    const caught = await signalBundle.transport
+      .request("thread/start", { cwd: tmpdir(), dynamicTools: [] })
+      .catch((error: unknown) => error);
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    expect(message).toContain("runnerd exited unexpectedly");
+    expect(message).toContain("recoverableFailure=killed_by_oom");
+    expect(message).toContain("lifecycle=provider_exited");
+    expect(message).toContain("signal exit diagnostic");
+  } finally {
+    await signalBundle.transport.close();
+    await rm(root, { recursive: true, force: true });
+    await rm(signalRoot, { recursive: true, force: true });
+  }
+});
+
 function processAlive(pid: number | null | undefined): boolean {
   if (!pid) return false;
   try {
@@ -6333,6 +6495,65 @@ it.each([
   }
 }, 30_000);
 
+it("stops the provider and tool job of a runner that it had to force-stop", async () => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "runnerd-forced-stop-"));
+  const jobPidFile = join(stateDirectory, "escaped-tool-job.pid");
+  const diagnostics: string[] = [];
+  const bundle = createCapabilityRunnerdCodexTransport({
+    runnerBinary: defaultCapabilityRunnerdBinary(),
+    codexCommand: fakeCodex,
+    codexArgs: fakeCodexArgs(stateDirectory, "--linger-after-turn-start", "--spawn-escaped-tool-job", jobPidFile),
+    stateDirectory,
+    closeGraceMs: 400,
+    onDiagnostic: (message) => diagnostics.push(message),
+  });
+  bundle.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+  let jobPid: number | null = null;
+  let providerPid: number | null = null;
+  let runnerPid: number | null = null;
+  try {
+    await bundle.transport.request("initialize", {});
+    await bundle.transport.request("thread/start", {
+      cwd: tmpdir(),
+      dynamicTools: [{
+        name: "get_task_context",
+        description: "Read the active task.",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      }],
+    });
+    await bundle.transport.request("turn/start", {
+      input: [{ type: "text", text: "Wait for another instruction." }],
+    });
+    await expectTurnStarted(bundle.transport.notifications()[Symbol.asyncIterator]());
+    await vi.waitFor(async () => {
+      jobPid = Number((await readFile(jobPidFile, "utf8")).trim());
+      expect(processAlive(jobPid)).toBe(true);
+    }, { timeout: 10_000, interval: 20 });
+    const lineage = join(stateDirectory, "runner", "process-lineage");
+    await vi.waitFor(async () => {
+      const [journal] = (await readdir(lineage)).filter((name) => name.startsWith("lineage-"));
+      const recorded = JSON.parse(await readFile(join(lineage, journal!), "utf8"));
+      providerPid = recorded.root[0];
+      expect(recorded.members.map((member: [number, number]) => member[0])).toContain(jobPid);
+    }, { timeout: 10_000, interval: 50 });
+    runnerPid = bundle.evidence().runnerPid;
+    process.kill(runnerPid!, "SIGSTOP");
+    await expect(bundle.transport.close()).rejects.toThrow("runner did not durably suspend before checkpoint");
+    expect(processAlive(runnerPid)).toBe(false);
+    expect(processAlive(providerPid)).toBe(false);
+    expect(processAlive(jobPid)).toBe(false);
+    const report = diagnostics.find((message) => message.startsWith("native_session_runner_loss_lineage "));
+    expect(JSON.parse(report!.slice("native_session_runner_loss_lineage ".length))).toMatchObject({
+      verified: true, remaining: [],
+    });
+  } finally {
+    for (const pid of [runnerPid, jobPid, providerPid]) {
+      if (pid && processAlive(pid)) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    }
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+}, 30_000);
+
 it.each([
   ["acpx", "claude"], ["acpx", "codex"], ["acpx", "pi"], ["acpx", "cursor"], ["acpx", "copilot"], ["acpx", "kimi"], ["opencode", undefined],
 ] as const)("drops a previous-release gateway binding from the %s %s runner environment", (provider, agent) => {
@@ -6371,14 +6592,18 @@ it("resolves explicit skills to the remote provider home and rejects unassigned 
   expect(() => resolveRunnerdCodexSkillInputs([skill], null, "/runner/codex-home")).toThrow("assigned runtime skill");
 });
 
-it("admits only exact live Pi turn controls", () => {
+it("admits only exact live turn controls of agents that declare them", () => {
   expect(parseAcpxTurnControlCapabilities(undefined, "pi")).toEqual({ steering: false, queuedFollowUp: false });
   expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: true }, "pi")).toEqual({ steering: true, queuedFollowUp: true });
   for (const value of [null, [], {}, { steering: 1, queuedFollowUp: false }, { steering: true, queuedFollowUp: "true" }, { steering: true, queuedFollowUp: true, arbitrary: true }]) {
     expect(() => parseAcpxTurnControlCapabilities(value, "pi")).toThrow("malformed");
   }
-  for (const agent of ["cursor", "copilot", "codex", "claude", undefined]) {
-    expect(() => parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: false }, agent)).toThrow("cannot advertise");
+  expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: false }, "claude")).toEqual({ steering: true, queuedFollowUp: false });
+  expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: true }, "claude")).toEqual({ steering: true, queuedFollowUp: false });
+  expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: true }, "grok")).toEqual({ steering: true, queuedFollowUp: false });
+  expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: false }, "grok")).toEqual({ steering: true, queuedFollowUp: false });
+  for (const agent of ["cursor", "copilot", "codex", undefined]) {
+    expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: true }, agent)).toEqual({ steering: false, queuedFollowUp: false });
   }
 });
 
@@ -6414,22 +6639,104 @@ describe("cold process admission budget", () => {
   });
   it("bounds a cold ACPX Claude session.open at 60 seconds", () => {
     expect(coldAdmissionTimeoutMs("acpx", "claude", true)).toBe(60_000);
-    expect(coldAdmissionTimeoutMs("acpx", "claude", false)).toBe(30_000);
+    expect(coldAdmissionTimeoutMs("acpx", "claude", false)).toBe(60_000);
   });
   it("bounds a cold ACPX Antigravity session.open at 60 seconds", () => {
     expect(coldAdmissionTimeoutMs("acpx", "antigravity", true)).toBe(60_000);
-    expect(coldAdmissionTimeoutMs("acpx", "antigravity", false)).toBe(30_000);
+    expect(coldAdmissionTimeoutMs("acpx", "antigravity", false)).toBe(60_000);
   });
   it("bounds a cold OpenCode restore at 60 seconds", () => {
     expect(coldAdmissionTimeoutMs("opencode", undefined, true)).toBe(60_000);
   });
-  it("preserves live adoption and every other provider at 30 seconds", () => {
-    expect(coldAdmissionTimeoutMs("acpx", "pi", false)).toBe(30_000);
-    expect(coldAdmissionTimeoutMs("opencode", undefined, false)).toBe(30_000);
+  it("bounds Codex startup and resume admission at 60 seconds", () => {
+    expect(coldAdmissionTimeoutMs("codex", undefined, true)).toBe(60_000);
+    expect(coldAdmissionTimeoutMs("codex", undefined, false)).toBe(60_000);
+  });
+  it("applies the 60s Codex admission budget when createCapabilityRunnerdCodexTransport omits provider", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "runnerd-default-codex-budget-"));
+    const realSetTimeout = globalThis.setTimeout;
+    let core: DurablePrpControlPlane | undefined;
+    let resolveStop!: () => void;
+    const stopPromise = new Promise<void>((resolveDone) => { resolveStop = resolveDone; });
+    const completion = stopPromise.then((): durableControlPlane.RunnerProcessResult => ({
+      code: 0,
+      signal: null,
+      stderr: "",
+      stdout: "",
+    }));
+    const { transport } = createCapabilityRunnerdCodexTransport({
+      runnerBinary: resolve(import.meta.dirname, "../../package.json"),
+      codexCommand: resolve(import.meta.dirname, "../../package.json"),
+      sourceCodexHome: "",
+      environment: { PATH: "", OPENAI_API_KEY: "inert-test-key" },
+      stateDirectory: directory,
+      controlPlaneRegistration: async (authority) => {
+        core = authority;
+        await authority.start();
+        return { release: () => undefined };
+      },
+      runnerProcessLauncher: () => ({
+        child: {
+          pid: 99999,
+          exitCode: null,
+          signalCode: null,
+          kill: () => {
+            resolveStop();
+            return true;
+          },
+        },
+        processGroupId: null,
+        completion,
+      }),
+    });
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-30T00:00:00.000Z"));
+    let settled = false;
+    let failure: unknown;
+    const started = transport.request("thread/start", { cwd: directory }).then(
+      () => { settled = true; },
+      (error: unknown) => { settled = true; failure = error; },
+    );
+    try {
+      for (let i = 0; i < 500 && !settled && !core?.store.state.commands.some((c) => c.type === "run.prepare"); i += 1) {
+        await new Promise<void>((resolveTick) => { realSetTimeout(resolveTick, 10); });
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(failure).toBeUndefined();
+      expect(core).toBeDefined();
+      const prepare = core!.store.state.commands.find((c) => c.type === "run.prepare");
+      expect(prepare).toBeDefined();
+      prepare!.status = "completed";
+      for (let i = 0; i < 200 && !settled && !core!.store.state.commands.some((c) => c.type === "session.open"); i += 1) {
+        await new Promise<void>((resolveTick) => { realSetTimeout(resolveTick, 10); });
+        await vi.advanceTimersByTimeAsync(25);
+      }
+      expect(core!.store.state.commands.some((c) => c.type === "session.open")).toBe(true);
+      for (let sec = 0; sec < 35; sec += 1) {
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      expect(settled).toBe(false);
+      for (let sec = 0; sec < 26; sec += 1) {
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      await started;
+      expect(settled).toBe(true);
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).message).toContain("session.open timed out");
+    } finally {
+      vi.useRealTimers();
+      resolveStop();
+      await transport.close().catch(() => undefined);
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+  it("preserves every other provider at 30 seconds", () => {
+    expect(coldAdmissionTimeoutMs("acpx", "pi", false)).toBe(60_000);
+    expect(coldAdmissionTimeoutMs("opencode", undefined, false)).toBe(60_000);
     for (const agent of ["codex", "cursor", "copilot", "grok", undefined]) {
       expect(coldAdmissionTimeoutMs("acpx", agent, true)).toBe(30_000);
     }
-    for (const provider of ["codex", "cursor_cloud", undefined]) {
+    for (const provider of ["cursor_cloud", undefined]) {
       expect(coldAdmissionTimeoutMs(provider, "pi", true)).toBe(30_000);
     }
   });
@@ -6754,12 +7061,14 @@ describe("a Runner command that gets no answer", () => {
 });
 
 describe("releasedResumeAdmissionTimeoutMs", () => {
-  it("combines bootstrap ticket TTL with cold provider admission while keeping live warm attach at 30s", () => {
-    expect(releasedResumeAdmissionTimeoutMs("codex", undefined)).toBe(90_000);
+  it("combines bootstrap ticket TTL with provider admission while keeping other providers at 30s", () => {
+    expect(releasedResumeAdmissionTimeoutMs("codex", undefined)).toBe(120_000);
     expect(releasedResumeAdmissionTimeoutMs("acpx", "claude")).toBe(120_000);
     expect(releasedResumeAdmissionTimeoutMs("acpx", "antigravity")).toBe(120_000);
     expect(releasedResumeAdmissionTimeoutMs("acpx", "pi")).toBe(120_000);
     expect(releasedResumeAdmissionTimeoutMs("opencode", undefined)).toBe(120_000);
-    expect(coldAdmissionTimeoutMs("codex", undefined, false)).toBe(30_000);
+    expect(releasedResumeAdmissionTimeoutMs("cursor_cloud", undefined)).toBe(90_000);
+    expect(coldAdmissionTimeoutMs("codex", undefined, false)).toBe(60_000);
+    expect(coldAdmissionTimeoutMs("cursor_cloud", undefined, false)).toBe(30_000);
   });
 });

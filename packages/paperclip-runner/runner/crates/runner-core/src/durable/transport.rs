@@ -771,6 +771,7 @@ pub(crate) struct Welcome {
     pub(crate) acked_source_seq: Option<u64>,
     pub(crate) pending_commands: Vec<Command>,
     pub(crate) warm_transition_version: Option<u64>,
+    pub(crate) warm_transition_in_place_version: Option<u64>,
     pub(crate) lease_renewal_version: Option<u64>,
     pub(crate) warm_transition: Option<Value>,
     pub(crate) warm_transition_phase: Option<String>,
@@ -1036,6 +1037,7 @@ impl AuthenticatedTransport {
                     "protocolMin": PROTOCOL_MIN_VERSION,
                     "protocolMax": PROTOCOL_VERSION,
                     "warmTransitionVersion": 1,
+                    "warmTransitionInPlaceVersion": 1,
                     "recoveryCursorVersion": 1,
                     "runnerInstanceId": state.runner_instance_id,
                     "environmentLeaseId": state.environment_lease_id,
@@ -1173,6 +1175,12 @@ impl AuthenticatedTransport {
     }
 
     pub(crate) fn send_json(&mut self, value: &Value) -> Result<(), DurableRunnerError> {
+        #[cfg(test)]
+        if let Some(failed_kind) = tests::take_injected_send_failure(value) {
+            return Err(DurableRunnerError::invalid(format!(
+                "WebSocket transport failed: injected {failed_kind} send failure"
+            )));
+        }
         let bytes = serde_json::to_vec(value)
             .map_err(|error| DurableRunnerError::invalid(error.to_string()))?;
         if bytes.len() > self.max_frame_bytes {
@@ -1520,6 +1528,9 @@ fn validate_welcome(
         acked_source_seq: payload.get("ackedSourceSeq").and_then(Value::as_u64),
         pending_commands,
         warm_transition_version: payload.get("warmTransitionVersion").and_then(Value::as_u64),
+        warm_transition_in_place_version: payload
+            .get("warmTransitionInPlaceVersion")
+            .and_then(Value::as_u64),
         lease_renewal_version: payload
             .get("connectionLeaseRenewalVersion")
             .and_then(Value::as_u64),
@@ -1820,6 +1831,7 @@ mod tests {
     include!("tests/indeterminate_terminal_ack.rs");
     include!("tests/listener_silent_controller.rs");
     include!("tests/loopback_nodelay.rs");
+    include!("tests/ping_transport_reconnect.rs");
 
     use std::net::{IpAddr, Ipv4Addr, TcpListener};
     use std::path::PathBuf;
@@ -1831,6 +1843,38 @@ mod tests {
     use tungstenite::{accept, client};
 
     use super::*;
+
+    thread_local! {
+        static FAIL_NEXT_SEND_KIND: std::cell::RefCell<Option<&'static str>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn take_injected_send_failure(value: &Value) -> Option<&'static str> {
+        let kind = value.get("kind").and_then(Value::as_str)?;
+        FAIL_NEXT_SEND_KIND.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if *guard == Some(kind) {
+                guard.take()
+            } else {
+                None
+            }
+        })
+    }
+
+    struct FailNextSendKindGuard;
+
+    impl FailNextSendKindGuard {
+        fn new(kind: &'static str) -> Self {
+            FAIL_NEXT_SEND_KIND.with(|slot| *slot.borrow_mut() = Some(kind));
+            Self
+        }
+    }
+
+    impl Drop for FailNextSendKindGuard {
+        fn drop(&mut self) {
+            FAIL_NEXT_SEND_KIND.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
 
     fn config(port: u16) -> DurableRunnerConfig {
         DurableRunnerConfig {

@@ -167,6 +167,12 @@
       "darkAsset": "/brands/apps/aws-dark.svg"
     },
     {
+      "slug": "aws-agentcore",
+      "provider": "AWS Bedrock & AgentCore",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/bedrock.svg"
+    },
+    {
       "slug": "axiom",
       "provider": "Axiom",
       "catalogVisible": true,
@@ -1291,11 +1297,17 @@
     {
       "slug": "microsoft-teams",
       "provider": "Microsoft Teams",
-      "catalogVisible": true,
+      "catalogVisible": false,
       "localAsset": "/brands/apps/microsoft-teams.svg",
       "aliases": [
         "teams"
       ]
+    },
+    {
+      "slug": "microsoft-teams-bot",
+      "provider": "Microsoft Teams Bot",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/microsoft-teams.svg"
     },
     {
       "slug": "mintlify",

@@ -276,6 +276,75 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect((await readIssue(issue.id)).executionWorkspaceId).toBe(workspace.id);
   });
 
+  // Staging PAPERCLIP-BACKEND-D6: a project task's agent-computer workspace was
+  // saved by another agent on its own computer, and a board user assigned the
+  // task to an agent on a different computer.
+  it("names a plugin workspace saved in another environment as an owner configuration gap", async () => {
+    const { input, issue, envOrchestrator } = await fixture();
+    const pluginKey = "agent-computers";
+    const savedEnvironmentId = randomUUID();
+    const savedByAgentId = randomUUID();
+    const owner = { agentId: savedByAgentId, environmentId: savedEnvironmentId, pluginKey, driverKey: "tasks" };
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId: issue.companyId,
+      sourceIssueId: issue.id, projectId: issue.projectId, projectWorkspaceId: issue.projectWorkspaceId,
+      name: "Saved computer workspace", cwd: `/workspaces/${issue.projectWorkspaceId}`, providerType: "adapter_managed",
+      strategyType: "project_primary", mode: "isolated_workspace", status: "active",
+      metadata: { runnerTaskWorkspaceOwner: owner } }).returning();
+    await db.update(issues).set({ executionWorkspaceId: workspace.id }).where(eq(issues.id, issue.id));
+    input.task.issueRef = { ...input.task.issueRef!, executionWorkspaceId: workspace.id };
+    input.reuse.existingExecutionWorkspace = toExecutionWorkspace(workspace);
+    input.reuse.reusableExistingExecutionWorkspace = toExecutionWorkspace(workspace);
+    input.reuse.requestedShouldReuseExisting = true;
+    input.agent.adapterType = "paperclip_runner";
+    const computer = { ...input.environment.localEnvironment, id: randomUUID(), name: "Second Computer",
+      driver: "plugin" as const, config: { pluginKey, driverKey: "tasks", driverConfig: {} } };
+    input.environment.selectedEnvironmentId = computer.id;
+    input.environment.selectedEnvironmentForConfig = computer;
+    const resolve = vi.spyOn(input.services, "resolveWorkspaceForRun");
+    const acquire = vi.spyOn(envOrchestrator, "acquireForRun");
+
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({
+      name: "ConfigurationIncompleteFailure",
+      code: "configuration_incomplete",
+      message: `This task's saved workspace is kept in another environment, which the environment "Second Computer" cannot use.`,
+      resultJson: {
+        configurationIncomplete: {
+          reason: "retained_workspace_environment_incompatible",
+          companyId: issue.companyId,
+          agentId: input.agent.id,
+          issueId: issue.id,
+          executionWorkspaceId: workspace.id,
+          environmentId: computer.id,
+          environmentDriver: "plugin",
+          adapterType: "paperclip_runner",
+          retainedEnvironmentId: savedEnvironmentId,
+          retainedByAnotherAgent: true,
+          fingerprint: `retained_workspace_environment:${workspace.id}:${computer.id}`,
+          actionUrl: `/agents/${input.agent.id}/runtime`,
+        },
+      },
+    });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(acquire).not.toHaveBeenCalled();
+    const [unchanged] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+    expect(unchanged).toMatchObject({ status: "active", metadata: { runnerTaskWorkspaceOwner: owner } });
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(workspace.id);
+
+    // An explicit workspace choice or a recovery bound to this workspace keeps
+    // the ownership refusal: those runs are not an ordinary owner repair.
+    input.task.workspaceSelection = { version: 1, source: "explicit", selection: { kind: "existing", workspaceId: workspace.id } };
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({
+      resultJson: { reason: "plugin_workspace_owner_mismatch" },
+    });
+    input.task.workspaceSelection = null;
+    input.reuse.nativeRecoveryExecutionWorkspaceId = workspace.id;
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({
+      resultJson: { reason: "plugin_workspace_owner_mismatch" },
+    });
+    input.reuse.nativeRecoveryExecutionWorkspaceId = null;
+    expect(acquire).not.toHaveBeenCalled();
+  });
+
   it.each([
     { status: "archived", storageEnabled: true },
     { status: "cleanup_failed", storageEnabled: true },
@@ -741,6 +810,30 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(await db.select().from(executionWorkspaces)).toHaveLength(0);
     expect(acquire).not.toHaveBeenCalled();
   });
+
+  it.each([false, true])("starts and continues a task whose project was saved with only a folder name (own worktree: %s)", async isolated => {
+    const { input, issue } = await fixture(isolated);
+    await db.update(projectWorkspaces).set({ cwd: "acorn-field-notes" }).where(eq(projectWorkspaces.id, issue.projectWorkspaceId!));
+    const first = await prepareHeartbeatWorkspace(db, input);
+    const { cwd } = first.executionWorkspace;
+    expect((await realpath(cwd)).startsWith(join(await realpath(home), "instances"))).toBe(true);
+    expect(first.resolvedWorkspace.unusedSavedFolder).toEqual({ savedOn: "project", folder: "acorn-field-notes" });
+    await writeFile(join(cwd, "index.html"), "site");
+    await reuse(input, first.persistedExecutionWorkspace!);
+    const next = await prepareHeartbeatWorkspace(db, input);
+    expect(next.executionWorkspace.cwd).toBe(cwd);
+    expect(await readFile(join(cwd, "index.html"), "utf8")).toBe("site");
+  }, 90_000);
+
+  it("uses the project's repository when the project was saved with only a folder name", async () => {
+    const { input, issue, source, run } = await fixture();
+    input.task.context.executionIdentityRunId = run.id;
+    await db.update(projectWorkspaces).set({ cwd: "acorn-field-notes", repoUrl: source }).where(eq(projectWorkspaces.id, issue.projectWorkspaceId!));
+    const { executionWorkspace, resolvedWorkspace } = await prepareHeartbeatWorkspace(db, input);
+    expect(executionWorkspace.cwd).not.toBe(source);
+    expect(await readFile(join(executionWorkspace.cwd, "README.md"), "utf8")).toBe("source content\n");
+    expect(resolvedWorkspace.repoUrl).toBe(source);
+  }, 90_000);
 
   it("names an incompatible project storage environment when a volume-free server rejects the run", async () => {
     const { input, envOrchestrator } = await fixture();
@@ -1512,6 +1605,80 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     });
     expect(selection.useIsolatedTaskDirectory).toBe(strategySource === "implicit");
     expect(selection.reusableExistingExecutionWorkspace?.id).toBe(task.executionWorkspaceId);
+  });
+
+  it("detaches and replaces a projectless fresh task directory when the same agent switches plugin environments", async () => {
+    const { input, issue, envOrchestrator } = await fixture();
+    await db.update(issues).set({ projectId: null, projectWorkspaceId: null }).where(eq(issues.id, issue.id));
+    input.task.issueRef = { ...issue, projectId: null, projectWorkspaceId: null };
+    input.task.context = { issueId: issue.id };
+    const pluginKey = "test.fresh-env-switch";
+    await db.insert(plugins).values({ pluginKey, packageName: "test-tasks", version: "1.0.0", apiVersion: 1,
+      status: "ready", categories: ["workspace"], manifestJson: { id: pluginKey, apiVersion: 1, version: "1.0.0",
+        displayName: "Tasks", description: "Tasks", author: "Test", categories: ["workspace"],
+        capabilities: ["environment.drivers.register"], entrypoints: { worker: "./worker.js" },
+        environmentDrivers: [
+          { driverKey: "first", displayName: "First VM", configSchema: { type: "object" }, supportsTasks: true, freshWorkspaceVersion: 1 },
+          { driverKey: "second", displayName: "Second VM", configSchema: { type: "object" }, supportsTasks: true, freshWorkspaceVersion: 1 },
+        ] } });
+    const firstEnv = await environmentService(db).create({ name: `First ${issue.id}`, driver: "plugin", status: "active", envVars: {}, config: { pluginKey, driverKey: "first" } });
+    const secondEnv = await environmentService(db).create({ name: `Second ${issue.id}`, driver: "plugin", status: "active", envVars: {}, config: { pluginKey, driverKey: "second" } });
+    input.agent = { ...input.agent, adapterType: "paperclip_runner", defaultEnvironmentId: firstEnv.id };
+    input.environment.selectedEnvironmentId = firstEnv.id;
+    input.environment.selectedEnvironmentForConfig = await environmentService(db).getById(firstEnv.id);
+    input.policy.requestedExecutionWorkspaceMode = input.policy.effectiveExecutionWorkspaceMode = "isolated_workspace";
+    input.task.freshWorkspace = { mode: "fresh_isolated_workspace", retryIntentId: input.run.id, sourceRunId: input.run.id, retainedSourceIds: [] };
+    const stopped = new Error("Reached plugin acquisition");
+    vi.spyOn(envOrchestrator, "acquireForRun").mockRejectedValue(stopped);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(stopped);
+
+    const readWorkspace = async () => (await input.services.executionWorkspacesSvc.getStoredById(
+      issue.companyId, (await readIssue(issue.id)).executionWorkspaceId!))!;
+    const firstWorkspace = await readWorkspace();
+    expect(firstWorkspace.cwd).toBe(`/workspaces/${firstWorkspace.id}`);
+    expect(firstWorkspace.metadata?.runnerTaskFreshWorkspace).toMatchObject({ attemptId: firstWorkspace.id });
+
+    await reuse(input, firstWorkspace);
+    input.task.freshWorkspace = null;
+    input.agent = { ...input.agent, defaultEnvironmentId: secondEnv.id };
+    input.environment.selectedEnvironmentId = secondEnv.id;
+    input.environment.selectedEnvironmentForConfig = await environmentService(db).getById(secondEnv.id);
+
+    const otherPluginEnv = await environmentService(db).create({ name: `Other ${issue.id}`, driver: "plugin", status: "active", envVars: {}, config: { pluginKey: `other.${issue.id}`, driverKey: "second" } });
+    const [otherAgent] = await db.insert(agents).values({
+      companyId: issue.companyId, name: "Other Agent", adapterType: "paperclip_runner", status: "active",
+      defaultEnvironmentId: otherPluginEnv.id,
+    }).returning();
+    // Another agent in another environment cannot take over the saved
+    // workspace; the owner must assign the task to that environment.
+    await expect(prepareHeartbeatWorkspace(db, {
+      ...input,
+      agent: otherAgent,
+      environment: {
+        ...input.environment,
+        selectedEnvironmentId: otherPluginEnv.id,
+        selectedEnvironmentForConfig: await environmentService(db).getById(otherPluginEnv.id),
+      },
+    })).rejects.toMatchObject({
+      code: "configuration_incomplete",
+      resultJson: { configurationIncomplete: { reason: "retained_workspace_environment_incompatible",
+        executionWorkspaceId: firstWorkspace.id, environmentId: otherPluginEnv.id,
+        retainedEnvironmentId: firstEnv.id, retainedByAnotherAgent: true } },
+    });
+
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(stopped);
+    const secondWorkspace = await readWorkspace();
+    expect(secondWorkspace.id).not.toBe(firstWorkspace.id);
+    expect(secondWorkspace.metadata?.runnerTaskWorkspaceOwner).toEqual({
+      agentId: input.agent.id, environmentId: secondEnv.id, pluginKey, driverKey: "second",
+    });
+    expect(await input.services.executionWorkspacesSvc.getStoredById(issue.companyId, firstWorkspace.id)).toMatchObject({
+      status: "idle",
+      metadata: {
+        runnerTaskFreshWorkspace: firstWorkspace.metadata?.runnerTaskFreshWorkspace,
+        runnerTaskWorkspaceOwner: firstWorkspace.metadata?.runnerTaskWorkspaceOwner,
+      },
+    });
   });
 
 });

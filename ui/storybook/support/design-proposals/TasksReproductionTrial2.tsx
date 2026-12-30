@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { ListTodo } from "lucide-react";
 import { CommandPalette } from "@/components/CommandPalette";
-import { DesignPageShell } from "@/components/DesignPageShell";
+import { DesignPageShell } from "../DesignPageShell";
 import { DesignSidebar } from "@/components/DesignSidebar";
 import { EmptyState } from "@/components/EmptyState";
 import { KanbanBoard } from "@/components/KanbanBoard";

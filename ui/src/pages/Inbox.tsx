@@ -1,7 +1,7 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { errorCodes, isTransientError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
-import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
+import { ToolbarSearch } from "@/components/ToolbarSearch";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
@@ -112,7 +112,6 @@ import {
 import { IssueFiltersPopover } from "../components/IssueFiltersPopover";
 import { InboxArchiveButton, IssueRow } from "../components/IssueRow";
 import { SwipeToArchive } from "../components/SwipeToArchive";
-import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { useInboxTouchedIssues } from "../hooks/useInboxTouchedIssues";
 import { useInboxMineIssues } from "../hooks/useInboxMineIssues";
 import { TaskListPagination } from "../components/TaskListPagination";
@@ -120,7 +119,6 @@ import { TaskListPagination } from "../components/TaskListPagination";
 const BlockedInboxView = lazy(() =>
   import("../components/BlockedInboxView").then((module) => ({ default: module.BlockedInboxView })),
 );
-const LegacyInbox = lazy(() => import("./LegacyInbox").then((module) => ({ default: module.Inbox })));
 
 import { StatusIcon } from "../components/StatusIcon";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
@@ -859,15 +857,7 @@ export interface InboxSurfaceProps {
 }
 
 export function Inbox(props: InboxSurfaceProps = {}) {
-  const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
-  const coordinator = useCoordinatorPresentation();
-  return streamlinedUiEnabled || coordinator ? (
-    <StreamlinedInbox {...props} />
-  ) : (
-    <Suspense fallback={<PageSkeleton variant="inbox" />}>
-      <LegacyInbox />
-    </Suspense>
-  );
+  return <StreamlinedInbox {...props} />;
 }
 
 function StreamlinedInbox({
@@ -892,6 +882,21 @@ function StreamlinedInbox({
   const experimentalSettingsLoaded = experimentalSettings !== undefined;
   const [searchQuery, setSearchQuery] = useState("");
   const normalizedSearchQuery = searchQuery.trim();
+  const [debouncedRemoteSearchQuery, setDebouncedRemoteSearchQuery] = useState("");
+  useEffect(() => {
+    if (normalizedSearchQuery.length === 0) {
+      setDebouncedRemoteSearchQuery("");
+      return;
+    }
+    if (normalizedSearchQuery === debouncedRemoteSearchQuery) return;
+    const timeoutId = window.setTimeout(() => {
+      setDebouncedRemoteSearchQuery(normalizedSearchQuery);
+    }, 120);
+    return () => window.clearTimeout(timeoutId);
+  }, [debouncedRemoteSearchQuery, normalizedSearchQuery]);
+  const flushRemoteSearchQuery = useCallback(() => {
+    setDebouncedRemoteSearchQuery(normalizedSearchQuery);
+  }, [normalizedSearchQuery]);
   const [filterPreferences, setFilterPreferences] = useState<StreamlinedInboxViewState>(
     () => loadInboxCollectionPreferences(selectedCompanyId).viewState,
   );
@@ -966,7 +971,6 @@ function StreamlinedInbox({
     enabled: !!selectedCompanyId,
   });
   const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
-  const externalObjectsEnabled = experimentalSettings?.enableExternalObjects === true;
 
   useEffect(() => {
     setBreadcrumbs([{ label: surfaceLabel }]);
@@ -1234,43 +1238,61 @@ function StreamlinedInbox({
   );
   const sourceSearchIds = useMemo(() => [...new Set([...mineIssuesRaw, ...touchedIssuesRaw].map((issue) => issue.id))].sort(), [mineIssuesRaw, touchedIssuesRaw]);
   const sourceSearchQuery = useQuery<Issue[]>({
-    queryKey: [...queryKeys.issues.list(selectedCompanyId!), "inbox-source-search", normalizedSearchQuery, sourceSearchIds],
+    queryKey: [...queryKeys.issues.list(selectedCompanyId!), "inbox-source-search", debouncedRemoteSearchQuery, sourceSearchIds],
     queryFn: async ({ signal }) => {
-      const matches: Issue[] = [];
+      const chunks: string[][] = [];
       for (let offset = 0; offset < sourceSearchIds.length; offset += 100) {
-        matches.push(...await issuesApi.listCompact(selectedCompanyId!, {
-          ids: sourceSearchIds.slice(offset, offset + 100), q: normalizedSearchQuery,
-          projection: "index", includeRoutineExecutions: true, limit: 100,
-        }, { signal }) as Issue[]);
+        chunks.push(sourceSearchIds.slice(offset, offset + 100));
       }
-      return matches;
+      const pages = await Promise.all(
+        chunks.map((ids) =>
+          issuesApi.listCompact(selectedCompanyId!, {
+            ids, q: debouncedRemoteSearchQuery,
+            projection: "index", includeRoutineExecutions: true, limit: 100,
+          }, { signal }) as Promise<Issue[]>,
+        ),
+      );
+      return pages.flat();
     },
-    enabled: !!selectedCompanyId && normalizedSearchQuery.length > 0 && sourceSearchIds.length > 0,
+    enabled: !!selectedCompanyId && debouncedRemoteSearchQuery.length > 0 && sourceSearchIds.length > 0,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[1] === selectedCompanyId && debouncedRemoteSearchQuery.length > 0
+        ? previousData
+        : undefined,
   });
   const { data: sourceSearchMatches = [], isLoading: isSourceSearchLoading, error: sourceSearchError } = sourceSearchQuery;
   const sourceSearchView = useQueryView(sourceSearchQuery);
   const sourceSearchMatchIds = useMemo(() => new Set(sourceSearchMatches.map((issue) => issue.id)), [sourceSearchMatches]);
   const shouldUseIssueSearchSupplement =
     !!selectedCompanyId
-    && normalizedSearchQuery.length > 0;
+    && debouncedRemoteSearchQuery.length > 0;
   const { data: remoteIssueSearchResults = NO_ISSUES } = useQuery({
     queryKey: [
-      ...queryKeys.issues.search(selectedCompanyId!, normalizedSearchQuery, undefined, 25),
+      ...queryKeys.issues.search(selectedCompanyId!, debouncedRemoteSearchQuery, undefined, 25),
       "compact",
       "inbox-supplement",
       issueFilters.showAgentCreatedTasks,
       "live-descendant-summary",
     ],
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       issuesApi.listCompact(selectedCompanyId!, {
-        q: normalizedSearchQuery,
+        projection: "index",
+        q: debouncedRemoteSearchQuery,
         limit: 25,
         includeAgentCreatedTasks: issueFilters.showAgentCreatedTasks,
         includeParticipatedTasks: true,
         includeRoutineExecutions: true,
         includeLiveDescendantSummary: true,
-      }).then((rows) => rows as Issue[]),
+      }, { signal }).then((rows) => rows as Issue[]),
     enabled: shouldUseIssueSearchSupplement,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[1] === selectedCompanyId && debouncedRemoteSearchQuery.length > 0
+        ? previousData
+        : undefined,
   });
   const liveIssueIds = useMemo(
     () => collectLiveIssueIds(liveRuns, [
@@ -1959,15 +1981,6 @@ function StreamlinedInbox({
       issueFilters: { ...previous.issueFilters, ...patch },
     }));
   }, [updateFilterPreferences]);
-  useEffect(() => {
-    if (!experimentalSettingsLoaded || externalObjectsEnabled || issueFilters.externalObjectStatuses.length === 0) return;
-    updateIssueFilters({ externalObjectStatuses: [] });
-  }, [
-    experimentalSettingsLoaded,
-    externalObjectsEnabled,
-    issueFilters.externalObjectStatuses.length,
-    updateIssueFilters,
-  ]);
   const updateAllCategoryFilter = useCallback((value: InboxCategoryFilter) => {
     updateFilterPreferences((previous) => ({ ...previous, allCategoryFilter: value }));
   }, [updateFilterPreferences]);
@@ -2813,38 +2826,18 @@ function StreamlinedInbox({
             />
           </Tabs>
         )}
-        search={(
-          <div className="relative ml-auto w-full sm:w-(--sz-220px)">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              type="search"
-              placeholder={`Search ${surfaceLabel.toLowerCase()}…`}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (shouldBlurPageSearchOnEnter({
-                  key: e.key,
-                  isComposing: e.nativeEvent.isComposing,
-                })) {
-                  e.currentTarget.blur();
-                  return;
-                }
-
-                if (shouldBlurPageSearchOnEscape({
-                  key: e.key,
-                  isComposing: e.nativeEvent.isComposing,
-                  currentValue: e.currentTarget.value,
-                })) {
-                  e.currentTarget.blur();
-                }
-              }}
-              className="h-8 w-full pl-8 text-xs"
-              data-page-search-target="true"
-            />
-          </div>
-        )}
         controls={(
           <>
+          <ToolbarSearch
+            expandable
+            query={searchQuery}
+            onQueryChange={setSearchQuery}
+            onSubmit={flushRemoteSearchQuery}
+            label={`Search ${surfaceLabel.toLowerCase()}`}
+            placeholder={`Search ${surfaceLabel.toLowerCase()}…`}
+            inputType="search"
+            pageSearchTarget
+          />
           {tab === "blocked" ? (
             <>
               <IssueFiltersPopover
@@ -2856,7 +2849,7 @@ function StreamlinedInbox({
                 projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
                 labels={labels}
                 currentUserId={currentUserId}
-                enableExternalObjectFilters={externalObjectsEnabled}
+                enableExternalObjectFilters={true}
                 enableAgentCreatedVisibilityFilter
                 buttonVariant="outline"
                 iconOnly
@@ -2961,7 +2954,7 @@ function StreamlinedInbox({
                 projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
                 labels={labels}
                 currentUserId={currentUserId}
-                enableExternalObjectFilters={externalObjectsEnabled}
+                enableExternalObjectFilters={true}
                 enableAgentCreatedVisibilityFilter
                 buttonVariant="outline"
                 iconOnly

@@ -1,3 +1,4 @@
+import { CHAT_UPDATE_LEVELS, commentReactionEmojiSchema } from "@paperclipai/shared";
 import { assertHostProcessAllowed } from "@paperclipai/adapter-utils/host-process-policy";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -17,13 +18,25 @@ const documentKey = z.string().min(1).max(100).regex(new RegExp(taskDocumentKeyS
 const explicitTaskId = (activeTool: string) => z.uuid().describe(
   `Required task UUID from get_task_context, search_tasks, or create_task. Pass the requested task ID explicitly. For the active task, use ${activeTool} instead.`,
 );
+const taskBatchExample = `return Promise.all(args.ids.map(async taskId => {
+  try {
+    const {ok, status, data, artifact, code, message, error} = await paperclip.get_task({taskId});
+    return ok && data ? {taskId, ok, status, identifier: data.identifier}
+      : {taskId, ok, status, artifactId: artifact?.artifactId, error: error ?? code ?? message};
+  } catch (e) {
+    return {taskId, error: String(e)};
+  }
+}))`;
 const specs = [
   ["get_identity", "Read your agent identity, responsible person, permissions and currently available tools.", z.object({}).strict(), "read"],
   ["list_people", "List active company people and their IDs for human assignment; roles identify the owner.", z.object({ after: z.string().optional(), limit: z.number().int().min(1).max(100).default(50) }).strict(), "read"],
-  ["get_task", "Read another task through normal task permissions. Requires an explicit taskId UUID; use get_task_context with {} for the active task.", z.object({ taskId: explicitTaskId("get_task_context with {}") }).strict(), "read"],
-  ["comment_on_task", "Post an attributed comment on an authorized task, without reopening or interrupting it. Use it to give an existing task's assignee a new or changed requirement, rather than creating a duplicate task or editing that task's workspace files, and set resume: true for such a requirement. If the assignee is running on that task now, the comment does not reach the run in progress: Paperclip saves it in the task's queue and delivers it at the start of the assignee's next turn on that task. With resume: true that delivery still happens if the assignee completes the task first; without it, a comment on finished work is only a note. Report a queued requirement as saved for the next turn, not as already applied. Requires an explicit taskId UUID; use report_progress with body and idempotencyKey for the active task.", z.object({ taskId: explicitTaskId("report_progress with body and idempotencyKey"), body: z.string().trim().min(1).max(20000), resume: z.boolean().optional() }).strict(), "mutation"],
+  ["get_task", `Read another task through normal task permissions. Requires an explicit taskId UUID; use get_task_context with {} for the active task. Check ok and data before reading fields. Large successes can return artifact and preview instead of data. Use call_api on the asset content with responseText for full details. Code Mode batch example with args.ids:
+${taskBatchExample}`, z.object({ taskId: explicitTaskId("get_task_context with {}") }).strict(), "read"],
+  ["comment_on_task", "Post an attributed comment on an authorized task, without reopening or interrupting it. Use it to give an existing task's assignee a new or changed requirement, rather than creating a duplicate task or editing that task's workspace files, and set resume: true for such a requirement. If the assignee is running on that task now, Paperclip saves the comment in the task's queue. A follow-up from the chat that handed the task off is passed into the running turn when its harness supports that; any other comment, and any that cannot be passed in, arrives at the start of the assignee's next turn. With resume: true that delivery still happens if the assignee completes the task first; without it, a comment on finished work is only a note. Report the requirement as passed on, not as already applied. Requires an explicit taskId UUID; use report_progress with body and idempotencyKey for the active task.", z.object({ taskId: explicitTaskId("report_progress with body and idempotencyKey"), body: z.string().trim().min(1).max(20000), resume: z.boolean().optional() }).strict(), "mutation"],
+  ["react_to_message", "Put one emoji reaction on a message in this conversation, such as 👍, 🎉 or ❤️. Without commentId it goes on the message this turn answers. Use it for a message that needs no real answer, such as thanks or a confirmation. A reaction does not replace an answer to a question or a request. Set remove: true to take your own reaction back.", z.object({ emoji: commentReactionEmojiSchema, commentId: z.uuid().optional(), remove: z.boolean().optional() }).strict(), "mutation"],
+  ["set_chat_updates", "Save how much the person wants to hear in this conversation about work you handed off, when they say so. Paperclip applies the level before it wakes you. level results: what finished, needs them or failed (the default). needs_me: only what needs them or failed; finished work stays visible in the task list. note: their wish in their own words, for example a preferred length or time; send null to clear it. Questions, approvals and failures always reach them. Confirm in one short sentence.", z.object({ level: z.enum(CHAT_UPDATE_LEVELS), note: z.string().trim().max(500).nullable().optional() }).strict(), "mutation"],
   ["list_task_documents", "List documents on an authorized task. Requires an explicit taskId UUID; use list_documents with {} for the active task.", z.object({ taskId: explicitTaskId("list_documents with {}") }).strict(), "read"],
-  ["read_task_document", "Read a document on an authorized task. Requires an explicit taskId UUID; use read_document with {key} for the active task.", z.object({ taskId: explicitTaskId("read_document with {key}"), key: documentKey }).strict(), "read"],
+  ["read_task_document", "Read a document on an authorized task, with its open review threads and their comments in annotations. Requires an explicit taskId UUID; use read_document with {key} for the active task.", z.object({ taskId: explicitTaskId("read_document with {key}"), key: documentKey }).strict(), "read"],
   ["write_task_document", "Write a document on an authorized task using its current revision. Permissions and document locks apply. Requires an explicit taskId UUID; use write_document with key, title, body, baseRevisionId, and idempotencyKey for the active task.", z.object({ taskId: explicitTaskId("write_document with key, title, body, baseRevisionId, and idempotencyKey"), key: documentKey, title: z.string().min(1).max(200), body: z.string().max(20000), baseRevisionId: z.uuid().nullable() }).strict(), "mutation"],
   ["save_api_response", "Save one authorized, non-sensitive GET response from search_api as an immutable artifact for lossless local helper input, even when it is small. Reads only: it has no request body and never changes data; use call_api for writes. Returns artifactId, byteSize and sha256 for download_artifact (up to 10 MiB; larger text artifacts need GET /api/assets/{assetId}/content with responseText). A zero-byte success returns empty:true and no artifact. Denied, sensitive and partial responses are not saved.", z.object({
     operationId: z.string().min(1).max(500).regex(/^GET /, "Use a GET operationId from search_api").describe("Exact GET operationId returned by search_api, for example GET /api/projects/{id}."),
@@ -43,9 +56,10 @@ export const RUNNER_BRIDGE_SCHEMAS = new Map<string, z.ZodType>(specs.map(([name
 // Advertise commands only with a PID namespace that survives neither the
 // initial command nor its controller. File tools remain available on macOS.
 export function workspaceCommandSandboxAvailable() { return process.platform === "linux" && existsSync("/usr/bin/bwrap"); }
-export function runnerBridgeDefinitions(options: { workspace: boolean; skills: boolean; api: boolean; mode: string }) {
+export function runnerBridgeDefinitions(options: { workspace: boolean; skills: boolean; api: boolean; mode: string; conversation?: boolean }) {
   return specs.filter(([name]) => (!name.startsWith("workspace_") || options.workspace) && (name !== "workspace_run" || workspaceCommandSandboxAvailable())
-    && (!["workspace_run", "workspace_write", "comment_on_task", "write_task_document"].includes(name) || options.mode === "standard")
+    && (!["workspace_run", "workspace_write", "comment_on_task", "write_task_document", "react_to_message", "set_chat_updates"].includes(name) || options.mode === "standard")
+    && (!["react_to_message", "set_chat_updates"].includes(name) || (options.conversation === true && options.api))
     && (!name.includes("assigned_skill") || options.skills) && (!["get_task", "comment_on_task", "list_task_documents", "read_task_document", "write_task_document", "save_api_response"].includes(name) || options.api))
     .map(([name, description, schema]) => ({ name, description, inputSchema: z.toJSONSchema(schema) }));
 }

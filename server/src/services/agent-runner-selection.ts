@@ -1,7 +1,7 @@
 import { managedSandboxRequired } from "./managed-sandbox-host-floor.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
 import type { Db } from "@paperclipai/db";
-import { agentHarnessName, agentHarnessType, paperclipRunnerProfileForHarness, isEnvironmentDriverSupportedForAdapter, paperclipRunnerSupportsPlatform, type AgentRunnerChoice, type AgentRunnerAvailability } from "@paperclipai/shared";
+import { agentHarnessName, agentHarnessType, isAwsAgentCoreRuntimeAgentConfig, paperclipRunnerProfileForHarness, isEnvironmentDriverSupportedForAdapter, paperclipRunnerSupportsPlatform, type AgentRunnerChoice, type AgentRunnerAvailability } from "@paperclipai/shared";
 import { normalizeLegacyRunnerProvider, PAPERCLIP_RUNNER_DEFAULT_MODELS } from "@paperclipai/adapter-utils";
 import { resolveClaudeModel } from "@paperclipai/adapter-claude-local";
 import { DEFAULT_GROK_LOCAL_MODEL } from "@paperclipai/adapter-grok-local";
@@ -394,7 +394,13 @@ export async function assertRunnerTaskEnvironmentSupportsHarness(db: Db, company
 }) {
   if (input.adapterType !== "paperclip_runner") return;
   const harness = agentHarnessName(input.adapterType, input.adapterConfig ?? {});
-  if (harness === "cursor_cloud") return;
+  if (
+    harness === "cursor_cloud" ||
+    harness === "azure_foundry" ||
+    (harness === "aws_agentcore" && isAwsAgentCoreRuntimeAgentConfig(input.adapterConfig ?? {}))
+  ) {
+    return;
+  }
   const { instanceSettingsService } = await import("./instance-settings.js");
   const { environmentService } = await import("./environments.js");
   const settings = await instanceSettingsService(db).get();
@@ -415,6 +421,44 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
   const disabledTypes = await adapterSettingsService(db).getDisabledTypes();
   input = { ...input, disabledTypes };
   const harnessType = agentHarnessType(input.adapterType ?? "process", input.adapterConfig);
+  const awsAgentCoreRuntime =
+    harnessType === "aws_agentcore" &&
+    isAwsAgentCoreRuntimeAgentConfig(input.adapterConfig) &&
+    input.runner !== "legacy" &&
+    (input.adapterType === "paperclip_runner" || input.runner === "paperclip");
+  if (awsAgentCoreRuntime) {
+    const { instanceSettingsService } = await import("./instance-settings.js");
+    const settings = await instanceSettingsService(db).get();
+    if (disabledTypes.includes("aws_agentcore") || disabledTypes.includes("paperclip_runner")) {
+      throw unprocessable("AWS AgentCore is disabled on this instance. Enable its adapter or choose another harness.", { code: "agent_runner_unavailable" });
+    }
+    assertProviderApiPlacementPolicy(settings.general ?? {}, "aws_agentcore");
+    const selected = resolveNewAgentRunner({ ...input, target: localAgentRunnerTarget() });
+    try { if (!input.setupOnly) resolveProviderApiPlacement({ agent: selected }); }
+    catch (error) {
+      if (error instanceof PaperclipRunnerProviderProfileError) throw unprocessable(error.message, { code: error.code });
+      throw error;
+    }
+    return { ...selected, defaultEnvironmentId: null };
+  }
+  const azureFoundry = harnessType === "azure_foundry"
+    && input.runner !== "legacy"
+    && (input.adapterType === "paperclip_runner" || input.runner === "paperclip");
+  if (azureFoundry) {
+    const { instanceSettingsService } = await import("./instance-settings.js");
+    const settings = await instanceSettingsService(db).get();
+    if (disabledTypes.includes("azure_foundry") || disabledTypes.includes("paperclip_runner")) {
+      throw unprocessable("Microsoft Foundry is disabled on this instance. Enable its adapter or choose another harness.", { code: "agent_runner_unavailable" });
+    }
+    assertProviderApiPlacementPolicy(settings.general ?? {}, "azure_foundry");
+    const selected = resolveNewAgentRunner({ ...input, target: localAgentRunnerTarget() });
+    try { if (!input.setupOnly) resolveProviderApiPlacement({ agent: selected }); }
+    catch (error) {
+      if (error instanceof PaperclipRunnerProviderProfileError) throw unprocessable(error.message, { code: error.code });
+      throw error;
+    }
+    return { ...selected, defaultEnvironmentId: null };
+  }
   const cursor = harnessType === "cursor_cloud";
   const nativeCursor = cursor && input.runner !== "legacy"
     && (input.adapterType === "paperclip_runner" || input.runner === "paperclip");
@@ -443,7 +487,7 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
   const runnerProfile = paperclipRunnerProfileForHarness(harnessType);
   let managedDefaultId: string | undefined;
   if (input.defaultEnvironmentId === undefined && input.runner !== "legacy") {
-    if (input.adapterType === "paperclip_runner" && (harnessType === "openai_dot" || harnessType === "grok_bot" || harnessType === "muse")) {
+    if (input.adapterType === "paperclip_runner" && (harnessType === "openai_dot" || harnessType === "grok_bot" || harnessType === "claude_duet" || harnessType === "muse")) {
       if (getManagedInstanceConfig()?.pluginEnvironments.length) {
         managedDefaultId = await resolveExternalRunnerEnvironmentId(db, companyId, harnessType, input.pluginWorkers);
       }
@@ -581,7 +625,7 @@ async function findQualifiedManagedPluginEnvironment(db: Db, companyId: string, 
 }
 
 export async function resolveExternalRunnerEnvironmentId(db: Db, companyId: string,
-  provider: "openai_dot" | "grok_bot" | "muse", workers?: PluginRunnerTaskWorkers) {
+  provider: "openai_dot" | "grok_bot" | "claude_duet" | "muse", workers?: PluginRunnerTaskWorkers) {
   const { instanceSettingsService } = await import("./instance-settings.js");
   const settings = await instanceSettingsService(db).get();
   if (settings.general.executionMode !== "kubernetes") {
@@ -609,7 +653,9 @@ async function resolveAgentEnvironmentForCompany(db: Db, companyId: string, defa
   const environmentId = defaultEnvironmentId ?? settings.defaultEnvironmentId;
   let environment = environmentId ? await envs.getById(environmentId) : null;
   if (managedSandboxRequired(settings.experimental) && (!environment || environment.driver === "local")) {
-    environment = await envs.findManagedSandboxEnvironment(companyId);
+    environment = typeof envs.findManagedExecutionEnvironment === "function"
+      ? await envs.findManagedExecutionEnvironment(companyId)
+      : await envs.findManagedSandboxEnvironment(companyId);
     if (!environment) throw unprocessable("The managed sandbox is unavailable. Restore Paperclip Sandbox and retry.", {
       code: "managed_sandbox_unavailable", ...(executionMode ? { executionMode } : {}),
     });

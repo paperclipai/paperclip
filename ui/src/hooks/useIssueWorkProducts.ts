@@ -54,6 +54,18 @@ export function useIssueWorkProducts(
     queryFn: ({ signal }) => issuesApi.listWorkProducts(canonicalIssueId!, { refreshPullRequests: true, signal, fresh: true }),
     enabled: providerEnabled,
     staleTime: WORK_PRODUCTS_STALE_TIME_MS,
+    placeholderData: (previousData, previousQuery) => {
+      const prevKey = previousQuery?.queryKey;
+      if (
+        Array.isArray(prevKey) &&
+        prevKey[0] === "issues" &&
+        prevKey[1] === "work-product-pr-refresh" &&
+        prevKey[2] === canonicalIssueId
+      ) {
+        return previousData;
+      }
+      return undefined;
+    },
   });
   const data = useMemo(() => {
     const refreshed = new Map(provider.data?.map((product) => [product.id, product]));

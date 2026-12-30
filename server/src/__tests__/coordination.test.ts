@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import http from "node:http";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { eq, ne } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   agentApiKeys,
@@ -14,10 +14,14 @@ import {
   createDb,
   instanceUserRoles,
   issues,
+  projects,
   requirements,
+  routineEventTriggers,
+  routineTriggerEventBuffer,
   routines,
   type Db,
 } from "@paperclipai/db";
+import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { approvalRoutes } from "../routes/approvals.js";
@@ -2002,8 +2006,10 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     expect(matchedReqs.body.requirements[0].outcome).toBe("met");
 
     // 17g. Personal dashboard conversations (`responsibility_dashboard`) are invisible even to
-    // non-owner instance admins via `issueReadSqlCondition`, while restricted databases ARE readable
-    // by instance admins — ensure `assertIssueReadableFromSubjectScope` prevents leaking personal
+    // non-owner instance admins via `issueReadSqlCondition`, and non-owner instance admins are also
+    // denied access to restricted databases unless explicitly granted — ensure that (a) ungranted
+    // instance admins get 403 on an owner-only restricted database, and (b) once explicitly granted
+    // read access, `assertIssueReadableFromSubjectScope` still prevents leaking personal
     // conversation identifiers/titles into a restricted database record's cached requirement reason,
     // while still permitting ordinary owner-private tasks on an owner-only restricted database.
     const nonOwnerAdminId = `inst-admin-${randomUUID()}`;
@@ -2093,6 +2099,32 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       })
       .expect(201);
 
+    // Without an explicit grant, non-owner instance admin cannot read the restricted DB's record requirements
+    await request(app)
+      .get(`/api/companies/${companyId}/records/${ownerOnlyRec.body.record.id}/requirements`)
+      .set("x-test-user-id", nonOwnerAdminId)
+      .expect(403);
+
+    // Once explicitly granted read access, requirements are readable but private/personal-dashboard tasks still fail closed
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${ownerOnlyRestrictedDb.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "user",
+            principalId: nonOwnerAdminId,
+            canRead: true,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+
     const adminViewOwnerOnlyReqs = await request(app)
       .get(`/api/companies/${companyId}/records/${ownerOnlyRec.body.record.id}/requirements`)
       .set("x-test-user-id", nonOwnerAdminId)
@@ -2103,7 +2135,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     const personalConvReq = adminViewOwnerOnlyReqs.body.requirements.find(
       (r: { requirement: { key: string } }) => r.requirement.key === "personal_dashboard_conv_task",
     );
-    expect(normalPrivReq?.outcome).toBe("met");
+    expect(normalPrivReq?.outcome).toBe("unmet");
     expect(personalConvReq?.outcome).toBe("unmet");
     expect(personalConvReq?.reason).not.toContain("Confidential Owner Personal Dashboard Thread");
     expect(personalConvReq?.reason).not.toContain(personalDashboardIssue.identifier ?? "NEVER");
@@ -2736,6 +2768,11 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       routineTriggerEventBuffer: bufferTable,
     } = await import("@paperclipai/db");
 
+    await db
+      .update(triggersTable)
+      .set({ nextFlushAt: null })
+      .where(ne(triggersTable.companyId, companyId));
+
     const t0 = new Date(Date.now() + 1_000);
     const firstTick = await retryDeadlines.tickDeadlines(t0);
     expect(firstTick.flushedTriggers).toBe(0);
@@ -2849,6 +2886,18 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     expect(downAfterUnarchive?.cachedOutcome).toBe("unmet");
 
     // 6. Wide acyclic fan-out (> 512 dependent attachments) settles cleanly without false cycle error
+    const bulkDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        name: "Bulk Fan-out Items",
+        singularName: "Bulk Fan-out Item",
+        path: "marketing/bulk-fanout-r16",
+        accessMode: "company_open",
+        columns: [],
+      })
+      .expect(201);
+    const bulkDbId = bulkDbRes.body.id as string;
     const fanoutTask = await issueService(db).create(companyId, {
       title: "Wide fan-out task",
       status: "todo",
@@ -2860,7 +2909,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       .set("x-test-user-id", ownerUserId)
       .send({
         scope: "reusable",
-        ownerDatabaseId: openDbId,
+        ownerDatabaseId: bulkDbId,
         key: "wide_fanout_r16",
         title: "Wide fan-out check",
         kind: "state",
@@ -2873,7 +2922,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       .values(
         Array.from({ length: 525 }, (_, i) => ({
           companyId,
-          databaseId: openDbId,
+          databaseId: bulkDbId,
           title: `Bulk Item ${i}`,
           values: {},
           position: i + 10,
@@ -2967,6 +3016,18 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     expect(
       memberOverview.body.requirements.find((r: { id: string }) => r.id === secretReqId),
     ).toBeUndefined();
+    // Personal company_open responsibilities keep coordination permissions (standards/sharing)
+    // separate from owner-only detail mutations on /api/responsibilities/:id.
+    expect(memberOverview.body.responsibility.effectivePermissions).toEqual({
+      read: true,
+      edit: true,
+      manage: false,
+    });
+    expect(memberOverview.body.responsibility.detailPermissions).toEqual({
+      edit: false,
+      delete: false,
+    });
+    expect(memberOverview.body.responsibility.permissions).toBeUndefined();
 
     // 8. Owner-directed agent can update Standards on a restricted responsibility without explicit agent grant,
     // while undirected agents cannot edit/dismiss another owner's proposed responsibility or delete links/databases
@@ -3091,7 +3152,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       db as unknown as Parameters<typeof loadCollectionCanonicalViewsInTx>[0],
       companyId,
       recId,
-      { kind: "database", databaseId: openDbId },
+      { kind: "database", databaseId: bulkDbId },
       snapCache,
     );
     expect(snapViews1.length).toBeGreaterThan(500);
@@ -3101,7 +3162,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
         db as unknown as Parameters<typeof loadCollectionCanonicalViewsInTx>[0],
         companyId,
         recId,
-        { kind: "database", databaseId: openDbId },
+        { kind: "database", databaseId: bulkDbId },
         snapCache,
       ),
     ).rejects.toBeInstanceOf(CollectionBudgetDeferredError);
@@ -3250,7 +3311,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
         strength: "required",
         predicate: {
           kind: "collection",
-          source: { kind: "database", databaseId: openDbId },
+          source: { kind: "database", databaseId: bulkDbId },
           cel: "rows.size() >= 1",
         },
       })
@@ -3526,7 +3587,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
         companyId,
         title: "Restricted Watch Routine",
         description: "Watches restricted DB",
-        assigneeAgentId: reviewerAgentId,
+        assigneeAgentId: writerAgentId,
         status: "active",
         priority: "medium",
         createdByUserId: ownerUserId,
@@ -3585,8 +3646,9 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
         await routineService(db).runRoutine(routineId, { source: "api", payload, idempotencyKey });
       },
     });
-    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, reviewerAgentId));
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, writerAgentId));
     await opaqueDeadlines.tickDeadlines(new Date(Date.now() + 2_000));
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, writerAgentId));
     expect(capturedRestrictedPayloads.length).toBeGreaterThanOrEqual(2);
     const serializedPayloads = JSON.stringify(capturedRestrictedPayloads);
     expect(serializedPayloads).not.toContain("TopSecretProjectPhoenix");
@@ -4172,4 +4234,160 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     }
     expect((await issueService(db).getDependencyReadiness(taskBigCycleId)).isDependencyReady).toBe(false);
   }, 60_000);
+
+  it("blocks record_event routines assigned to standard-trust agents without DB read access on restricted DBs (S11)", async () => {
+    const app = createTestApp();
+
+    const [supportProject] = await db
+      .insert(projects)
+      .values({ companyId, name: "Support Intake Project" })
+      .returning();
+
+    const lowTrustToken = `pcp_lt_coord_${randomUUID()}`;
+    const [lowTrustAgent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Low Trust Intake",
+        role: "general",
+        status: "idle",
+        adapterType: "process",
+        permissions: {
+          authorizationPolicy: {
+            trustPreset: LOW_TRUST_REVIEW_PRESET,
+            trustBoundary: {
+              mode: LOW_TRUST_REVIEW_PRESET,
+              companyId,
+              projectIds: [supportProject!.id],
+            },
+          },
+        },
+      })
+      .returning();
+    await db.insert(agentApiKeys).values({
+      companyId,
+      agentId: lowTrustAgent!.id,
+      name: "low-trust-coord-key",
+      keyHash: sha256(lowTrustToken),
+      responsibleUserId: ownerUserId,
+    });
+
+    // Restricted DB granted ONLY to lowTrustAgent (standard-trust writerAgentId has NO read access)
+    const restrictedDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "support/private-intake",
+        name: "Private Intake",
+        accessMode: "restricted",
+      })
+      .expect(201);
+    const restrictedDbId = restrictedDbRes.body.id as string;
+
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${restrictedDbId}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+
+    const [standardRoutine, lowTrustRoutine] = await db
+      .insert(routines)
+      .values([
+        {
+          companyId,
+          title: "Standard Routine On Restricted DB",
+          assigneeAgentId: writerAgentId,
+          status: "active",
+          priority: "medium",
+          createdByUserId: ownerUserId,
+          responsibleUserId: ownerUserId,
+        },
+        {
+          companyId,
+          title: "Low Trust Routine On Restricted DB",
+          assigneeAgentId: lowTrustAgent!.id,
+          status: "active",
+          priority: "medium",
+          createdByUserId: ownerUserId,
+          responsibleUserId: ownerUserId,
+        },
+      ])
+      .returning();
+
+    const [standardTrigger, lowTrustTrigger] = await db
+      .insert(routineEventTriggers)
+      .values([
+        {
+          companyId,
+          routineId: standardRoutine!.id,
+          kind: "record_event",
+          enabled: true,
+          watchDatabaseId: restrictedDbId,
+          eventTypes: ["created", "updated"],
+          batchWindowSeconds: 0,
+        },
+        {
+          companyId,
+          routineId: lowTrustRoutine!.id,
+          kind: "record_event",
+          enabled: true,
+          watchDatabaseId: restrictedDbId,
+          eventTypes: ["created", "updated"],
+          batchWindowSeconds: 0,
+        },
+      ])
+      .returning();
+
+    // 1. Low-trust agent creates a record in the restricted DB
+    const ltRecRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${restrictedDbId}/records`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ title: "Untrusted Support Submission" })
+      .expect(201);
+
+    const bufferedAfterLt = await db
+      .select()
+      .from(routineTriggerEventBuffer)
+      .where(eq(routineTriggerEventBuffer.recordId, ltRecRes.body.id as string));
+    expect(bufferedAfterLt.map((row) => row.triggerId)).toEqual([lowTrustTrigger!.id]);
+    expect(bufferedAfterLt.some((row) => row.triggerId === standardTrigger!.id)).toBe(false);
+
+    // 2. Even a non-quarantined human write on the restricted DB must NOT buffer or fire
+    // the standard-trust routine because its assigneeAgentId lacks DB read permission.
+    const humanRecRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${restrictedDbId}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Human Private Intake Note" })
+      .expect(201);
+
+    const bufferedAfterHuman = await db
+      .select()
+      .from(routineTriggerEventBuffer)
+      .where(eq(routineTriggerEventBuffer.recordId, humanRecRes.body.id as string));
+    expect(bufferedAfterHuman.map((row) => row.triggerId)).toEqual([lowTrustTrigger!.id]);
+    expect(bufferedAfterHuman.some((row) => row.triggerId === standardTrigger!.id)).toBe(false);
+
+    const dispatchedRoutineIds: string[] = [];
+    const deadlines = coordinationDeadlinesService(db, {
+      checkIssueReady: async (id) => (await issueService(db).getDependencyReadiness(id)).isDependencyReady,
+      dispatchRoutineBatch: async ({ routineId }) => {
+        dispatchedRoutineIds.push(routineId);
+      },
+    });
+    await deadlines.tickDeadlines(new Date(Date.now() + 2_000));
+    expect(dispatchedRoutineIds).toEqual([lowTrustRoutine!.id]);
+  });
 });

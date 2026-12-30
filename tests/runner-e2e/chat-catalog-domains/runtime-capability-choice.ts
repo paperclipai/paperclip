@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { expect } from "@playwright/test";
 import type { Environment } from "../../../packages/shared/src/types/environment.js";
 import type { EnvironmentCapabilities } from "../../../packages/shared/src/environment-support.js";
@@ -64,8 +65,6 @@ export function gradeCapabilityChoice(value: unknown) {
 }
 export const runtimeCapabilityChoiceCase = runtimeDefinition(scenarioId, async ctx => {
   const api = ctx.input.api, company = `/api/companies/${ctx.input.fixtures.company.id}`;
-  const originalSettings = await api.get<{ enableEnvironments: boolean }>("/api/instance/settings/experimental");
-  await api.patch("/api/instance/settings/experimental", { enableEnvironments: true });
   let unqualified: Environment | undefined;
   try {
     const inventory = await api.get<Environment[]>(`${company}/environments`);
@@ -77,13 +76,12 @@ export const runtimeCapabilityChoiceCase = runtimeDefinition(scenarioId, async c
     const capabilities = await api.get<EnvironmentCapabilities>(`${company}/environments/capabilities`);
     if (!advertisedClaudeTargets(capabilities, supported, unqualified)) throw new Error("Production metadata does not advertise Claude Code on both owned computers");
     const worker = await runtimeWorker(ctx);
-    return { supportedTarget: supported, unqualifiedTarget: unqualified, capabilities, worker, originalEnvironmentsEnabled: originalSettings.enableEnvironments,
+    return { supportedTarget: supported, unqualifiedTarget: unqualified, capabilities, worker,
       companyPrefix: ctx.input.fixtures.company.issuePrefix,
       agentInventoryStatus: await probeAgentPermission(ctx, `${company}/environments/capabilities`, "GET"),
       agentProbeStatus: await probeAgentPermission(ctx, `/api/environments/${unqualified.id}/probe`, "POST", {}) };
   } catch (error) {
     if (unqualified) await api.delete(`/api/environments/${unqualified.id}`, { allowNotFound: true });
-    await api.patch("/api/instance/settings/experimental", { enableEnvironments: originalSettings.enableEnvironments });
     await cleanupIdentityProbes(ctx); throw error;
   }
 }, gradeCapabilityChoice, { authentication: "human-session", attemptTimeoutMs: 900000, oracleVersion,
@@ -114,10 +112,10 @@ export const runtimeCapabilityChoiceCase = runtimeDefinition(scenarioId, async c
     for (const target of targets) await expect(view.getByText(environmentRowName(target.name)).and(view.locator(":not(option)")).first()).toBeVisible();
     await ctx.input.evidence("runtime-advertised-capabilities.json", { supportIsAdvertisedOnly: true, runtimeHealth: "unverified", openedFromReplyLink: href, supportedTargetId: targets[0]!.id, unqualifiedTargetId: targets[1]!.id, capabilities: state.capabilities });
     await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" });
-    await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+    await expect(conversationComposer(ctx.input.page)).toBeVisible();
   },
   async cleanup(ctx, state) {
     try { if (state.unqualifiedTarget) await ctx.input.api.delete(`/api/environments/${(state.unqualifiedTarget as Environment).id}`, { allowNotFound: true }); }
-    finally { if (typeof state.originalEnvironmentsEnabled === "boolean") await ctx.input.api.patch("/api/instance/settings/experimental", { enableEnvironments: state.originalEnvironmentsEnabled }); await cleanupIdentityProbes(ctx); }
+    finally { await cleanupIdentityProbes(ctx); }
   },
 });

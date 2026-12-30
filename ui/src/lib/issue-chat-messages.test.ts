@@ -604,34 +604,6 @@ describe("buildIssueChatMessages", () => {
     expect(JSON.stringify(messages[0])).not.toContain("Sensitive deleted body");
   });
 
-  it("preserves low-trust source metadata on comment messages", () => {
-    const messages = buildIssueChatMessages({
-      comments: [
-        createComment({
-          authorAgentId: "agent-1",
-          authorUserId: null,
-          sourceTrust: {
-            preset: "low_trust_review",
-            disposition: "quarantined",
-            sourceAgentId: "agent-1",
-          },
-        }),
-      ],
-      timelineEvents: [],
-      linkedRuns: [],
-      liveRuns: [],
-      agentMap: new Map([
-        ["agent-1", createAgent("agent-1", "Low Trust Reviewer")],
-      ]),
-    });
-
-    expect(messages[0]?.metadata.custom.sourceTrust).toMatchObject({
-      preset: "low_trust_review",
-      disposition: "quarantined",
-      sourceAgentId: "agent-1",
-    });
-  });
-
   it("prefers derived agent attribution when a board-authored comment is proven to come from a run", () => {
     const agentMap = new Map<string, Agent>([
       ["agent-1", createAgent("agent-1", "Claude")],

@@ -4,17 +4,36 @@ import { createWorkScheduler } from "./work-scheduler.js";
 import { type DeliveryQueue } from "./delivery-work-notifications.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
 
+export const DEFAULT_DELIVERY_WORK_MAX_CONCURRENT_RUNS = 4;
+
 export function createDeliveryWorkCoordinator(input: {
   owner: object;
   canRun: () => boolean;
   // Idle drain may reconcile admitted writes without dispatching new work.
   // Warm standby can disable both operations.
   canReconcile?: () => boolean;
+  // Caps concurrent sweeps across registered queues so standby exit or burst
+  // wakeups cannot stampede the shared database pool and event loop.
+  maxConcurrentRuns?: number;
   onError: (error: unknown, queue: DeliveryQueue) => void;
 }) {
   const scheduler = createWorkScheduler();
   const workers = new Map<DeliveryQueue, { wake: () => void; reschedule: () => void; stop: () => Promise<void> }>();
+  const maxConcurrentRuns = input.maxConcurrentRuns !== undefined
+    && Number.isFinite(input.maxConcurrentRuns)
+    && input.maxConcurrentRuns > 0
+    ? Math.max(1, Math.floor(input.maxConcurrentRuns))
+    : Number.POSITIVE_INFINITY;
+  let activeRuns = 0;
+  const queuedStarts: Array<() => void> = [];
   let stopped = false;
+
+  function drainQueuedStarts() {
+    while (activeRuns < maxConcurrentRuns && queuedStarts.length > 0) {
+      const next = queuedStarts.shift()!;
+      next();
+    }
+  }
 
   return {
     // Only these registered tasks are represented; not yet the whole instance.
@@ -43,6 +62,9 @@ export function createDeliveryWorkCoordinator(input: {
       // Accounting and stop delivery finish already-admitted obligations;
       // they must continue during admission drain, never warm standby.
       runDuringDrain?: boolean;
+      // Time-sensitive lease renewals and dedicated-connection control loops
+      // must not wait behind slow background sweeps on the shared pool.
+      bypassConcurrencyLimit?: boolean;
     }) {
       if (stopped) throw new Error("Delivery coordinator is stopped");
       if (workers.has(queue)) throw new Error(`Delivery worker already registered: ${queue}`);
@@ -50,10 +72,20 @@ export function createDeliveryWorkCoordinator(input: {
       let reschedulePending = false;
       let scheduledAt: number | null = null;
       let running: Promise<void> | null = null;
+      let queuedForSlot = false;
+      let pendingStart: Promise<void> | null = null;
+      let resolvePendingStart: ((run: Promise<void> | null) => void) | null = null;
       let workerStopped = false;
       let controller: AbortController | null = null;
       let finishIntent: (() => void) | undefined;
       let pendingWork = true;
+      function settlePendingStart(run: Promise<void> | null) {
+        const settle = resolvePendingStart;
+        if (!settle) return;
+        resolvePendingStart = null;
+        pendingStart = null;
+        settle(run);
+      }
       function schedule(delay: number, deadline?: number) {
         if (workerStopped) return;
         const at = deadline ?? Date.now() + delay;
@@ -66,17 +98,39 @@ export function createDeliveryWorkCoordinator(input: {
         catch (error) { try { input.onError(error, queue); } catch { /* diagnostics cannot break scheduling */ } }
       }
       function start() {
-        if (workerStopped || running) return;
+        if (workerStopped) { settlePendingStart(null); return; }
+        if (running || queuedForSlot) return;
         scheduler.cancel(queue);
         scheduledAt = null;
-        if (!input.canRun() && !(input.canReconcile?.() ?? false)) { dispatchBlocked(); schedule(task.retryMs); return; }
+        if (!input.canRun() && !(input.canReconcile?.() ?? false)) {
+          settlePendingStart(null);
+          dispatchBlocked();
+          schedule(task.retryMs);
+          return;
+        }
         if (!input.canRun() && task.pausePassiveMaintenance && !pendingWork && !dirty &&
             !finishIntent && !databaseWorkPending(input.owner, queue)) {
           // A timer alone must not change the idle generation during a slow
           // backup. Retry without querying or admitting work; a notification
           // still preempts this deadline and retains its normal intent hold.
+          settlePendingStart(null);
           dispatchBlocked();
           schedule(task.retryMs);
+          return;
+        }
+        const usesSharedSlot = task.bypassConcurrencyLimit !== true;
+        if (usesSharedSlot && activeRuns >= maxConcurrentRuns) {
+          queuedForSlot = true;
+          pendingStart ??= new Promise<void>((resolve) => {
+            resolvePendingStart = (run) => {
+              if (run) void run.finally(resolve);
+              else resolve();
+            };
+          });
+          queuedStarts.push(() => {
+            queuedForSlot = false;
+            start();
+          });
           return;
         }
         dirty = false;
@@ -85,6 +139,7 @@ export function createDeliveryWorkCoordinator(input: {
         const attempt = new AbortController();
         let runFailed = false;
         controller = attempt;
+        if (usesSharedSlot) activeRuns += 1;
         running = withDatabaseOperation(`delivery.${queue}`, () => Promise.resolve().then(() => reconcileDatabaseWork(input.owner, queue))
           .then(() => {
             if (workerStopped) return;
@@ -121,13 +176,16 @@ export function createDeliveryWorkCoordinator(input: {
         }).finally(() => {
           running = null;
           controller = null;
-          finish();
+          if (usesSharedSlot) activeRuns = Math.max(0, activeRuns - 1);
           if (dirty) schedule(task.coalesceMs ?? 0);
           else if (reschedulePending) {
             reschedulePending = false;
             scheduleNextRun();
           }
+          if (usesSharedSlot) drainQueuedStarts();
+          finish();
         }));
+        settlePendingStart(running);
       }
       function scheduleNextRun() {
         reschedulePending = false;
@@ -139,11 +197,11 @@ export function createDeliveryWorkCoordinator(input: {
       function wake() {
         if (workerStopped) return;
         dirty = true;
-        if (!running) schedule(task.coalesceMs ?? 0);
+        if (!running && !queuedForSlot) schedule(task.coalesceMs ?? 0);
       }
       function reschedule() {
         if (workerStopped) return;
-        if (running) {
+        if (running || queuedForSlot) {
           reschedulePending = true;
           return;
         }
@@ -161,7 +219,7 @@ export function createDeliveryWorkCoordinator(input: {
           finishIntent ??= beginIdleTrackedWork();
           // Give the transaction time to settle. Its settlement notification
           // replaces this deadline with an immediate wake on the normal path.
-          if (!running) schedule(task.retryMs);
+          if (!running && !queuedForSlot) schedule(task.retryMs);
         }
         if (event === "settled") { applySettled(hints); wake(); }
       });
@@ -171,6 +229,8 @@ export function createDeliveryWorkCoordinator(input: {
         reschedule,
         async stop() {
           workerStopped = true;
+          queuedForSlot = false;
+          settlePendingStart(null);
           task.onStop?.();
           controller?.abort(new Error("Delivery worker stopped"));
           unsubscribe();
@@ -180,7 +240,7 @@ export function createDeliveryWorkCoordinator(input: {
         },
       };
       workers.set(queue, worker);
-      worker.ready = Promise.resolve().then(() => { start(); return running; });
+      worker.ready = Promise.resolve().then(() => { start(); return running ?? pendingStart; });
       return worker;
     },
     // Stop dispatch queues first, keeping only already-admitted controller
@@ -188,7 +248,10 @@ export function createDeliveryWorkCoordinator(input: {
     // stop() closes the retained workers and the shared scheduler as well.
     async stop(keepQueues?: ReadonlySet<DeliveryQueue>) {
       stopped = true;
-      if (!keepQueues?.size) scheduler.stop();
+      if (!keepQueues?.size) {
+        scheduler.stop();
+        queuedStarts.length = 0;
+      }
       await Promise.all(Array.from(workers, async ([queue, worker]) => {
         if (keepQueues?.has(queue)) return;
         await worker.stop();

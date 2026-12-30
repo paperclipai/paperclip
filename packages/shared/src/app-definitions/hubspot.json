@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "slug": "hubspot",
   "name": "HubSpot",
-  "description": "Search and manage HubSpot CRM contacts, companies, deals, notes, target account lists, outbound email engagements, and email click/behavioral event tracking from your Paperclip agents.",
+  "description": "Search and manage HubSpot CRM contacts, companies, deals, notes, tasks, target account lists, outbound email engagements, and email click/behavioral event tracking from your Paperclip agents.",
   "categories": [
     "data",
     "communication"

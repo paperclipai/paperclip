@@ -24,6 +24,7 @@ import { drainRunPreparationPhases, measureRunPhase, recordPreDispatchPhase } fr
 import { parseNativeSessionGoalControl } from "./scheduling.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { boundRunIssueId } from "../run-task-binding.js";
+import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import {
   PAPERCLIP_WAKE_PAYLOAD_KEY,
   configuredPaperclipApiBaseUrl,
@@ -42,7 +43,9 @@ import {
 } from "./workspaces.js";
 import { recordLegacyWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
 import { configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
+import { isRemoteSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
+import { resolveConfiguredRunnerPublicUrl } from "@paperclipai/adapter-utils/runner-connectivity";
 import { buildAgentIdentityEnv } from "@paperclipai/adapter-utils/server-utils";
 import { externalObjectService } from "../external-objects.js";
 import { isAgentDirectoryCopy } from "../agent-directory-working-copies.js";
@@ -80,6 +83,7 @@ import {
 import {
   buildNativeHeartbeatPreparationSpans,
   buildNativeWakeIngressSpan,
+  type NativeRunHistoricalSpan,
 } from "../native-runtime/native-run-trace.js";
 import { PROVIDER_TRACE_MAX_BYTES } from "../provider-trace-store.js";
 import type { AdapterExecutionResult } from "../../adapters/index.js";
@@ -106,6 +110,8 @@ import type { createHeartbeatRunControl } from "./run-control.js";
 import type { createHeartbeatQueue } from "./queue.js";
 import { secretOutputForms, type createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { createRunOutputSecretStore } from "../run-secret-redaction.js";
+import { getSecretProvider } from "../../secrets/provider-registry.js";
+import { createHash } from "node:crypto";
 import type { createAdapterExecutionControl } from "../adapter-execution-control.js";
 import type { executionWorkspaceService } from "../execution-workspaces.js";
 import type { workspaceOperationService } from "../workspace-operations.js";
@@ -292,6 +298,7 @@ export async function dispatchWithAdmissionTiming<T>(
   const providerDispatch = AsyncLocalStorage.bind<typeof dispatch>((markDispatchStarted) => {
     recordPreDispatchPhase(runId, {
       name: "execution.dispatch_admission",
+      dispatchBoundary: "callback",
       startedAtMs: admissionStartedAtMs,
       endedAtMs: Date.now(),
       outcome: "ok",
@@ -299,6 +306,64 @@ export async function dispatchWithAdmissionTiming<T>(
     return dispatch(markDispatchStarted);
   });
   return measureRunPhase("execution.dispatch_admission", () => admit(providerDispatch));
+}
+
+export function shouldAttachProjectToolsMcpServer(
+  executionTarget: { kind?: string; transport?: string } | null | undefined,
+): boolean {
+  return !isRemoteSandboxExecutionTarget(executionTarget);
+}
+
+export async function preEncryptOutputSecretRedactionsForContext(
+  context: Record<string, unknown>,
+  secretSources: readonly string[],
+): Promise<boolean> {
+  if (Array.isArray(context.paperclipOutputSecretRedactions)) return false;
+  const filtered = secretSources.filter((value) => Boolean(value) && secretOutputForms([value]).length > 0);
+  if (filtered.length === 0) return false;
+  const fingerprints = new Map(
+    filtered.map((value) => [createHash("sha256").update(value).digest("hex"), value] as const),
+  );
+  const provider = getSecretProvider("local_encrypted");
+  const entries = await Promise.all(
+    [...fingerprints.entries()].map(async ([fingerprintSha256, value]) => {
+      const prepared = await provider.createSecret({ value });
+      return { fingerprintSha256, material: prepared.material };
+    }),
+  );
+  context.paperclipOutputSecretRedactions = entries;
+  return true;
+}
+
+function hasAllPreEncryptedOutputSecretsInContext(
+  context: Record<string, unknown>,
+  outputSecretSources: readonly string[],
+): boolean {
+  if (outputSecretSources.length === 0) {
+    return !Array.isArray(context.paperclipOutputSecretRedactions);
+  }
+  if (!Array.isArray(context.paperclipOutputSecretRedactions)) return false;
+  const existing = new Set<string>();
+  for (const item of context.paperclipOutputSecretRedactions) {
+    if (
+      item &&
+      typeof item === "object" &&
+      typeof (item as { fingerprintSha256?: unknown }).fingerprintSha256 === "string"
+    ) {
+      existing.add((item as { fingerprintSha256: string }).fingerprintSha256);
+    }
+  }
+  if (existing.size !== context.paperclipOutputSecretRedactions.length) return false;
+  const required = new Set(
+    outputSecretSources
+      .filter(Boolean)
+      .map((value) => createHash("sha256").update(value).digest("hex")),
+  );
+  if (existing.size !== required.size) return false;
+  for (const fp of required) {
+    if (!existing.has(fp)) return false;
+  }
+  return true;
 }
 
 export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExecutionInput): Promise<HeartbeatRuntimeExecutionResult> {
@@ -312,8 +377,18 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   const { nativeInstructionWorkingCopy, collectStoppedInstructions, nativeInstructionReservation, releaseInstructionCopy } = input.instructions;
   const { providerTraceCapture, nativeRunnerPreparationSpans, attestedQuestionResponseAtMs, attemptStartedAtMs, environmentAcquireStartedAtMs, environmentRealizeEndedAtMs } = input.trace;
   const { executionControl, executionPhaseContext, dispatchResolvedInteractionContinuationWithAtomicGate } = input.control;
+  let prestartedInteractionDeniedResult: PromiseSettledResult<boolean> | null = null;
   const dispatchWithTiming: HeartbeatRuntimeExecutionInput["control"]["dispatchResolvedInteractionContinuationWithAtomicGate"] = async dispatch => {
-    if (await preparedRunInteractionDeliveryDenied(db, run)) {
+    let denied: boolean;
+    if (prestartedInteractionDeniedResult) {
+      const settled = prestartedInteractionDeniedResult;
+      prestartedInteractionDeniedResult = null;
+      if (settled.status === "rejected") throw settled.reason;
+      denied = settled.value;
+    } else {
+      denied = await preparedRunInteractionDeliveryDenied(db, run);
+    }
+    if (denied) {
       await input.services.cancelRunInternal(run.id, "Queued agent input is no longer permitted.", {
         errorCode: INTERACTION_DELIVERY_DENIED, suppressImmediateRecovery: true,
       });
@@ -661,7 +736,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       }
       const outputSecretStore = createRunOutputSecretStore(db);
       const outputSecretSources = identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0);
-      const [usageRecorderResult, mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult] = await Promise.allSettled([
+      const canSkipPrePersistedOutputSecretStore =
+        !runOptions.nativeRestartRecovery &&
+        !runOptions.nativeLeaseOwner &&
+        hasAllPreEncryptedOutputSecretsInContext(context, outputSecretSources);
+      const [usageRecorderResult, mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult, interactionDeniedResult] = await Promise.allSettled([
         prepareUsageRecorder(),
         !needsLegacyGateway(nativeExecution)
           ? Promise.resolve([])
@@ -670,6 +749,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               agent,
               runId: run.id,
               expectedAssignmentDigest: expectedNativeMcpDigest,
+              lowTrust: resolveCoreTrustPreset({
+                companyId: agent.companyId,
+                agent,
+                run: { companyId: agent.companyId, executionPolicy: context.executionPolicy },
+              }).kind !== "standard",
               runIdentity: {
                 issueId: boundRunIssueId({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: context }) ?? issueId ?? null,
                 responsibleUserId: run.responsibleUserId ?? null,
@@ -687,15 +771,19 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               sessionGoalControl.requestId,
             )
           : Promise.resolve(false),
-        measureRunPhase("execution.secret_store", () => outputSecretStore.registerAndResolveAll(
-          run.companyId,
-          run.id,
-          outputSecretSources,
-        )),
+        canSkipPrePersistedOutputSecretStore
+          ? Promise.resolve(outputSecretSources)
+          : measureRunPhase("execution.secret_store", () => outputSecretStore.registerAndResolveAll(
+              run.companyId,
+              run.id,
+              outputSecretSources,
+            )),
         runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
           ? readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner)
           : Promise.resolve(false),
+        preparedRunInteractionDeliveryDenied(db, run),
       ]);
+      prestartedInteractionDeniedResult = interactionDeniedResult;
       if (usageRecorderResult.status === "rejected") throw usageRecorderResult.reason;
       const nativeUsageRecorder = usageRecorderResult.value;
       usageRecorder = nativeUsageRecorder;
@@ -769,7 +857,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         await dispatchWithTiming(
           (markDispatchStarted) => {
             const nativeDispatchAtMs = Date.now();
-            nativeRunnerPreparationSpans.push(...drainRunPreparationPhases(run.id).map(phase => ({
+            nativeRunnerPreparationSpans.push(...drainRunPreparationPhases(run.id).map<NativeRunHistoricalSpan>(phase => ({
+              preparationExport: phase.dispatchBoundary ?? "local",
               name: phase.name, startedAtMs: phase.startedAtMs, endedAtMs: phase.endedAtMs,
               ...(phase.outcome === "failed" ? { outcome: "failed" as const } : {}),
             })));
@@ -785,6 +874,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             );
             return executePaperclipNativeSession({
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
+              installableRoutinesEnabled: context.paperclipInstallableRoutinesEnabled === true,
               codeModeEnabled: context.paperclipCodeModeEnabled === true,
               interactiveDecisionViewsEnabled: context.paperclipInteractiveDecisionViewsEnabled === true,
               db,
@@ -798,6 +888,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               runnerInstanceId: nativeRunnerInstanceId,
               brandNewNativeSession: input.runtime.brandNewNativeSession,
               pluginTaskDescription: input.runtime.pluginTaskDescription,
+              runContextSnapshot: context,
               leaseOwner: runOptions.nativeLeaseOwner,
               restartRecovery: runOptions.nativeRestartRecovery,
               onExecutionLeaseAcquired: runOptions.onNativeExecutionLeaseAcquired,
@@ -893,8 +984,19 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               runnerIngressAuthorized: isRunnerIngressAuthorized(
                 nativeRuntimeResolution,
               ),
-              runnerPublicUrl:
-                runtimeEnv.PAPERCLIP_RUNNER_PUBLIC_URL?.trim() || null,
+              runnerPublicUrl: resolveConfiguredRunnerPublicUrl({
+                env: {
+                  PAPERCLIP_RUNNER_PUBLIC_URL:
+                    "PAPERCLIP_RUNNER_PUBLIC_URL" in runtimeEnv
+                      ? runtimeEnv.PAPERCLIP_RUNNER_PUBLIC_URL
+                      : process.env.PAPERCLIP_RUNNER_PUBLIC_URL,
+                  PAPERCLIP_PUBLIC_URL:
+                    "PAPERCLIP_PUBLIC_URL" in runtimeEnv
+                      ? runtimeEnv.PAPERCLIP_PUBLIC_URL
+                      : process.env.PAPERCLIP_PUBLIC_URL,
+                },
+                target: executionTarget,
+              }),
               runnerCaBundlePath:
                 runtimeEnv.PAPERCLIP_RUNNER_CA_BUNDLE_PATH?.trim() ||
                 null,
@@ -928,7 +1030,6 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               enqueueWakeup,
               syncIssueExternalObjects: externalObjectService(db, {
                 pluginWorkerManager: options.pluginWorkerManager,
-                enabled: async () => (await instanceSettings.getExperimental()).enableExternalObjects === true,
               }).syncIssueSafely,
               onSpawn: async (meta) => {
                 markDispatchStarted();
@@ -992,6 +1093,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         db,
         agent,
         runId: run.id,
+        lowTrust: resolveCoreTrustPreset({
+          companyId: agent.companyId,
+          agent,
+          run: { companyId: agent.companyId, executionPolicy: context.executionPolicy },
+        }).kind !== "standard",
         runIdentity: {
           issueId: boundRunIssueId({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: context }) ?? issueId ?? null,
           responsibleUserId: run.responsibleUserId ?? null,
@@ -1008,7 +1114,12 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           connectionId: "paperclip-runtime-tools",
         });
       }
-      if (authToken && configuredPaperclipApiBaseUrl() && issueRef) {
+      if (
+        authToken &&
+        configuredPaperclipApiBaseUrl() &&
+        issueRef &&
+        shouldAttachProjectToolsMcpServer(executionTarget)
+      ) {
         runtimeMcpServers.unshift({ name: "Paperclip projects", url: `${paperclipApiBaseUrl()}/api/mcp/project-tools`,
           token: authToken, connectionId: "paperclip-project-tools" });
       }

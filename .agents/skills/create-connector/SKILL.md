@@ -8,6 +8,10 @@ description: >-
 
 # Create a Paperclip Connector
 
+For an existing personal agent joining the company as a named participant,
+use [create-external-bot-integration](../create-external-bot-integration/SKILL.md).
+This workflow applies to an app supplying tools or channels to agents.
+
 Build a Paperclip connector so it works the way a user expects — not just by wrapping the first MCP URL you find.
 
 This skill is a thin dispatcher over the canonical contract in [CONNECTOR-PLAYBOOK.md](../../../doc/connections/CONNECTOR-PLAYBOOK.md). Read the playbook first; do not duplicate or bypass its rules.

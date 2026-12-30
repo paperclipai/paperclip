@@ -93,12 +93,11 @@ vi.mock("@/lib/connectivity", async (importOriginal) => {
     }),
   };
 });
-vi.mock("@/hooks/useCloudInstance", () => ({ useCloudInstance: () => null }));
+vi.mock("@/hooks/useDeploymentHealth", () => ({ useDeploymentHealth: () => null }));
 vi.mock("@/hooks/useChatConnectorsEnabled", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/hooks/useChatConnectorsEnabled")>();
   return { ...actual, useChatConnectorsEnabled: () => ({ enabled: true }) };
 });
-vi.mock("@/hooks/useMemoryConnectorsEnabled", () => ({ useMemoryConnectorsEnabled: () => ({ enabled: false }) }));
 vi.mock("@/hooks/useConnectorAvailability", () => ({ useConnectorAvailability: () => ({ enabled: () => true }) }));
 vi.mock("@/hooks/useTailscaleConnections", () => ({
   useTailscaleConnections: () => ({ canManage: false, data: [] }),

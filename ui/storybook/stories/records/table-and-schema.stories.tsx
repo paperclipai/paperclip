@@ -76,7 +76,7 @@ export const InlineCellAndSearchInteraction: Story = {
     await canvas.findByText("open source AI agent orchestration");
 
     await userEvent.click(
-      canvas.getByRole("button", { name: "Toggle search records" }),
+      canvas.getByRole("button", { name: "Search records" }),
     );
     const searchInput = await canvas.findByRole("textbox", {
       name: "Search records",

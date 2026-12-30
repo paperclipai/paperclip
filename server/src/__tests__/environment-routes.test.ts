@@ -47,6 +47,8 @@ const mockEnvironmentService = vi.hoisted(() => ({
   create: vi.fn(),
   update: vi.fn(),
   removeIfDeletable: vi.fn(),
+  filterAccessibleEnvironments: vi.fn(),
+  canActorAccessEnvironment: vi.fn(),
   getDeleteBlastRadius: vi.fn(),
   hasUnresolvedPendingCleanupLeases: vi.fn(),
   listLeases: vi.fn(),
@@ -369,6 +371,12 @@ describe("environment routes", () => {
     mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: false });
     mockEnvironmentService.list.mockReset();
     mockEnvironmentService.list.mockResolvedValue([]);
+    mockEnvironmentService.filterAccessibleEnvironments.mockReset();
+    mockEnvironmentService.filterAccessibleEnvironments.mockImplementation(
+      async (_companyId: string, rows: unknown[]) => rows,
+    );
+    mockEnvironmentService.canActorAccessEnvironment.mockReset();
+    mockEnvironmentService.canActorAccessEnvironment.mockResolvedValue(true);
     mockEnvironmentService.getById.mockReset();
     mockEnvironmentService.create.mockReset();
     mockEnvironmentService.update.mockReset();

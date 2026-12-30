@@ -2,7 +2,6 @@ import { notifyLiveRunRecovery, notifyLiveResourceRecovery } from "./live-run-re
 import { notifyAttentionRetentionWork, notifyIssueAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import type { Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork, type DeliveryQueue } from "./delivery-work-notifications.js";
@@ -18,17 +17,21 @@ export async function notifyExecutionRunWork(transaction: object, scope?: Execut
   if (scope) {
     await notifyExecutionAttentionRetention(transaction, scope);
     await notifyRunDispatch(transaction, scope);
-    await notifyStatusCardIssueChange(transaction, scope.companyId);
     await notifyDeferredExecutionEligibility(transaction, scope);
     await notifyLiveRunRecovery(transaction, scope);
     await notifyLiveResourceRecovery(transaction, scope);
     await notifyRoutineExecutionStatus(transaction, scope.issueId, scope.companyId);
   }
   for (const queue of [DELIVERY_QUEUES.executionStatus, DELIVERY_QUEUES.executionFinalization,
-    DELIVERY_QUEUES.executionReplacement, DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.issueMonitors,
-    DELIVERY_QUEUES.remoteWorkspaceSnapshots]) {
+    DELIVERY_QUEUES.executionReplacement, DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.issueMonitors]) {
     await notifyDeliveryWork(transaction, queue);
   }
+  const snapshotHint = scope?.issueId
+    ? `issue:${scope.companyId}:${scope.issueId}`
+    : scope?.runId
+      ? `run:${scope.companyId}:${scope.runId}`
+      : undefined;
+  await notifyDeliveryWork(transaction, DELIVERY_QUEUES.remoteWorkspaceSnapshots, snapshotHint);
 }
 
 export function writeExecutionControl<T>(
@@ -40,7 +43,6 @@ export function writeExecutionControl<T>(
   return db.transaction(async transaction => {
     await notifyRunDispatch(transaction, scope);
     if (scope) {
-      await notifyStatusCardIssueChange(transaction, scope.companyId);
       await notifyExecutionAttentionRetention(transaction, scope);
       await notifyRoutineExecutionStatus(transaction, scope.issueId, scope.companyId);
       await notifyDeferredExecutionEligibility(transaction, scope);

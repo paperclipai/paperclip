@@ -345,6 +345,7 @@ interface PendingChallenge {
   serverNonce: string;
   selectedVersion: number;
   warmTransitionVersion?: 1;
+  warmTransitionInPlaceVersion?: 1;
   warmTransitionId?: string;
   requestedIdentity?: DurableRecoveryIdentity;
   acknowledgedSourceSeq?: number;
@@ -490,10 +491,24 @@ function isStreamingEvent(event: Pick<DurableRecoveryCommittedEvent, "eventType"
   return event.priority !== 0 && (event.eventType === "item.delta" || event.eventType === "usage.reported");
 }
 
-export function evictionCandidate(state: Pick<StoredCoreState, "committedEvents" | "commands" | "identity">): number {
+export interface EvictionCandidateContext {
+  readonly activeSemanticCommandIds?: ReadonlySet<string>;
+  readonly activeSemanticCallKeys?: ReadonlySet<string>;
+}
+
+export function evictionCandidate(
+  state: Pick<StoredCoreState, "committedEvents" | "commands" | "identity">,
+  context?: EvictionCandidateContext,
+): number {
   const latest = new Map<string, DurableRecoveryCommittedEvent>();
   for (const event of state.committedEvents) if (evictionAnchorEventTypes.has(event.eventType)) latest.set(event.eventType, event);
-  return state.committedEvents.findIndex(event => latest.get(event.eventType) !== event && !unsettledSemanticInput(event, state));
+  const expired = expiredSemanticCallMap(state.committedEvents, state.identity);
+  return state.committedEvents.findIndex(
+    event =>
+      latest.get(event.eventType) !== event &&
+      !unsettledSemanticInput(event, state, expired) &&
+      !isActiveExpiredSemanticAnchor(event, state, expired, context),
+  );
 }
 
 function checkpointChanges(records: ReadonlyMap<string, string>, runId: string, previous?: DurablePrpCheckpoint) {
@@ -1614,9 +1629,133 @@ function commandEvictionPlan(
   };
 }
 
+function expiredSemanticCallKey(callId: string, operationId: string): string {
+  return `${callId}\0${operationId}`;
+}
+
+function expiredCallsFromDiagnostic(
+  event: DurableRecoveryCommittedEvent,
+  identity: DurableRecoveryIdentity,
+): Array<{ callId: string; operationId: string }> {
+  if (event.eventType !== "harness.diagnostic") return [];
+  const envelope = event.envelope;
+  const header = envelope.payload;
+  if (!isRecord(header) || !isRecord(header.payload)) return [];
+  if (
+    (header.runId !== undefined && header.runId !== identity.runId) ||
+    (header.normalizedSessionId !== undefined && header.normalizedSessionId !== identity.normalizedSessionId)
+  ) {
+    return [];
+  }
+  const body = header.payload;
+  if (body.code !== "semantic_tool_result_expired" || !Array.isArray(body.calls)) return [];
+  const calls: Array<{ callId: string; operationId: string }> = [];
+  for (const entry of body.calls) {
+    if (isRecord(entry) && typeof entry.callId === "string" && typeof entry.operationId === "string") {
+      calls.push({ callId: entry.callId, operationId: entry.operationId });
+    }
+  }
+  return calls;
+}
+
+function expiredSemanticCallMap(
+  committedEvents: readonly DurableRecoveryCommittedEvent[],
+  identity: DurableRecoveryIdentity,
+): Map<string, number> {
+  const expired = new Map<string, number>();
+  for (const event of committedEvents) {
+    for (const call of expiredCallsFromDiagnostic(event, identity)) {
+      const key = expiredSemanticCallKey(call.callId, call.operationId);
+      const previous = expired.get(key) ?? -1;
+      if (event.sourceSeq > previous) expired.set(key, event.sourceSeq);
+    }
+  }
+  return expired;
+}
+
+function isActiveExpiredSemanticAnchor(
+  event: DurableRecoveryCommittedEvent,
+  state: Pick<StoredCoreState, "identity" | "commands" | "committedEvents">,
+  expiredCalls: ReadonlyMap<string, number>,
+  context?: EvictionCandidateContext,
+): boolean {
+  const expiredEntries = expiredCallsFromDiagnostic(event, state.identity);
+  if (expiredEntries.length === 0) return false;
+  const expiredKeys = new Set(expiredEntries.map((entry) => expiredSemanticCallKey(entry.callId, entry.operationId)));
+  if (
+    context?.activeSemanticCallKeys &&
+    expiredEntries.some((entry) =>
+      context.activeSemanticCallKeys!.has(expiredSemanticCallKey(entry.callId, entry.operationId)),
+    )
+  ) {
+    return true;
+  }
+  if (
+    context?.activeSemanticCommandIds &&
+    expiredEntries.some((entry) =>
+      context.activeSemanticCommandIds!.has(semanticToolCommandId(state.identity.runId, entry.callId)),
+    )
+  ) {
+    return true;
+  }
+  for (const candidate of state.committedEvents) {
+    if (candidate.sourceSeq >= event.sourceSeq) continue;
+    if (candidate.eventType !== "semantic_tool.input" && candidate.eventType !== "mcp_app.tool_input") continue;
+    const body = isRecord(candidate.envelope.payload) && isRecord(candidate.envelope.payload.payload)
+      ? candidate.envelope.payload.payload
+      : {};
+    const semantic = isRecord(body.semantic_tool) ? body.semantic_tool : {};
+    if (typeof semantic.callId === "string" && typeof semantic.operationId === "string") {
+      if (expiredKeys.has(expiredSemanticCallKey(semantic.callId, semantic.operationId))) return true;
+    }
+  }
+  return state.commands.some(
+    (command) =>
+      command.type === "semantic_tool.result" &&
+      command.status !== "completed" &&
+      typeof command.payload.callId === "string" &&
+      typeof command.payload.operationId === "string" &&
+      expiredKeys.has(expiredSemanticCallKey(command.payload.callId, command.payload.operationId)) &&
+      isExpiredSemanticCommand(command, state, expiredCalls),
+  );
+}
+
+function isExpiredSemanticCommand(
+  command: DurableRecoveryCoreCommand,
+  state: Pick<StoredCoreState, "identity" | "committedEvents">,
+  expiredCalls: ReadonlyMap<string, number>,
+): boolean {
+  if (command.type !== "semantic_tool.result" || command.status === "completed") return false;
+  const callId = command.payload.callId;
+  const operationId = command.payload.operationId;
+  if (typeof callId !== "string" || typeof operationId !== "string") return false;
+  const expiredSeq = expiredCalls.get(expiredSemanticCallKey(callId, operationId));
+  if (expiredSeq === undefined) return false;
+  try {
+    const expectedCorrelation = {
+      runId: state.identity.runId,
+      normalizedSessionId: state.identity.normalizedSessionId,
+      turnId: state.identity.turnId,
+      itemId: state.identity.itemId,
+    };
+    if (canonicalJson(command.payload.correlation) !== canonicalJson(expectedCorrelation)) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  const sourceEventId = command.payload.sourceEventId;
+  if (typeof sourceEventId === "string") {
+    const inputEvent = state.committedEvents.find((candidate) => candidate.sourceEventId === sourceEventId);
+    if (inputEvent && inputEvent.sourceSeq >= expiredSeq) return false;
+  }
+  return true;
+}
+
 function unsettledSemanticInput(
   event: DurableRecoveryCommittedEvent,
-  state: Pick<StoredCoreState, "identity" | "commands">,
+  state: Pick<StoredCoreState, "identity" | "commands"> & { committedEvents?: readonly DurableRecoveryCommittedEvent[] },
+  expiredCalls?: ReadonlyMap<string, number>,
 ): boolean {
   if (
     event.eventType !== "semantic_tool.input" &&
@@ -1643,6 +1782,9 @@ function unsettledSemanticInput(
       canonicalJson(correlation) !== canonicalJson(expectedCorrelation)
     )
       return true;
+    const expired = expiredCalls ?? expiredSemanticCallMap(state.committedEvents ?? [], state.identity);
+    const expiredSeq = expired.get(expiredSemanticCallKey(semantic.callId, semantic.operationId));
+    if (expiredSeq !== undefined && expiredSeq > event.sourceSeq) return false;
     const commandId = semanticToolCommandId(state.identity.runId, semantic.callId);
     const command = state.commands.find(
       (candidate) => candidate.commandId === commandId,
@@ -2193,9 +2335,28 @@ function warmTransitionRecoveryProof(input: WarmTransitionInspectionInput): {
     }
     if (!transition && pending.phase === "prepared") {
       const receipt = pending.receipt;
-      const command = state.commands.find(
+      const persistedCommand = state.commands.find(
         (entry) => entry.commandId === receipt.commandId,
       );
+      const pipelinedRunnerCommand =
+        persistedCommand === undefined &&
+        !state.commands.some((entry) => entry.status === "pending") &&
+        isRecord(pending.command) &&
+        pending.command.commandId === receipt.commandId &&
+        pending.command.type === "run.attach" &&
+        typeof pending.command.controllerSeq === "number" &&
+        isRecord(pending.command.payload) &&
+        canonicalJson(receipt.newIdentity) ===
+          canonicalJson(input.expectedNewIdentity)
+          ? ({
+              ...(structuredClone(
+                pending.command,
+              ) as unknown as DurableRecoveryCoreCommand),
+              status: "pending",
+              result: null,
+            } satisfies DurableRecoveryCoreCommand)
+          : undefined;
+      const command = persistedCommand ?? pipelinedRunnerCommand;
       const participants = Object.values(state.leases).filter(
         (lease) =>
           lease.leaseId === receipt.leaseId &&
@@ -3044,12 +3205,17 @@ class AuthorityConnection {
   connectionId: string | null = null;
   terminalLifecycleCommandId: string | null = null;
   warmTransitionVersion: 1 | null = null;
+  warmTransitionInPlaceVersion: 1 | null = null;
   identity: DurableRecoveryIdentity | null = null;
   replayOnly = false;
   readonly deliveredAtAttach = new Set<string>();
   queuedInboundFrames = 0;
   unacknowledgedEvents = 0;
+  awaitingAttachBurstTerminal = false;
+  pendingAttachBurstAckTimer: ReturnType<typeof setTimeout> | null = null;
+  pendingInPlaceAttachCheckpoint: Promise<void> | null = null;
   activationReceipt: DurableWarmRunTransition | null = null;
+  completedOldReplayReceipt: DurableWarmRunTransition | null = null;
   readonly wire: PrpWireConnection;
   readonly whenAuthenticated: Promise<void>;
   #resolveAuthenticated!: () => void;
@@ -3088,9 +3254,19 @@ class AuthorityConnection {
     );
   }
 
+  clearAttachBurstTimer(): void {
+    this.awaitingAttachBurstTerminal = false;
+    if (this.pendingAttachBurstAckTimer !== null) {
+      clearTimeout(this.pendingAttachBurstAckTimer);
+      this.pendingAttachBurstAckTimer = null;
+    }
+  }
+
   close(code?: number): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.pendingInPlaceAttachCheckpoint = null;
+    this.clearAttachBurstTimer();
     this.wire.close(code);
     this.#onClose();
   }
@@ -3098,6 +3274,7 @@ class AuthorityConnection {
   #markClosed(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.clearAttachBurstTimer();
     this.#onClose();
   }
 }
@@ -3127,6 +3304,7 @@ export class DurablePrpControlPlane {
   #inboundFrameSettledAt = 0;
   #eventCommittedAt: number | null = null;
   #semanticResultPersistenceFailed = false;
+  #unresolvedSemanticFailures = new Map<string, { runId: string; callId: string; operationId: string; sourceSeq: number }>();
   #semanticResultFailures: Array<{
     callId: string;
     operationId: string;
@@ -3617,7 +3795,43 @@ export class DurablePrpControlPlane {
     if (cached?.working === working && cached.published === published && cached.revision === this.#store.revision) {
       return cached.state;
     }
-    if (canonicalJson(working.identity) !== canonicalJson(published.identity)) return published;
+    if (canonicalJson(working.identity) !== canonicalJson(published.identity)) {
+      if (
+        !this.#checkpointPersistenceFailed &&
+        working.warmTransition === undefined &&
+        working.completedWarmTransition !== undefined &&
+        canonicalJson(working.completedWarmTransition.receipt.oldIdentity) ===
+          canonicalJson(published.identity) &&
+        canonicalJson(working.completedWarmTransition.receipt.newIdentity) ===
+          canonicalJson(working.identity)
+      ) {
+        const barrier = working.committedEvents.findIndex(
+          (event) => !isStreamingEvent(event),
+        );
+        const state = {
+          ...working,
+          committedEvents:
+            barrier < 0
+              ? working.committedEvents
+              : working.committedEvents.slice(0, barrier),
+          ackedSourceSeq:
+            barrier < 0
+              ? working.ackedSourceSeq
+              : Math.min(
+                  working.ackedSourceSeq,
+                  working.committedEvents[barrier]!.sourceSeq - 1,
+                ),
+        };
+        this.#visibleStateCache = {
+          working,
+          published,
+          revision: this.#store.revision,
+          state,
+        };
+        return state;
+      }
+      return published;
+    }
     const barrier = this.#persistedRevision === this.#store.revision ? -1
       : working.committedEvents.findIndex(event => event.sourceSeq > published.ackedSourceSeq && !isStreamingEvent(event));
     const commands = barrier < 0 && this.#persistedRevision !== this.#store.revision && working.warmTransition === undefined
@@ -3694,6 +3908,30 @@ export class DurablePrpControlPlane {
     return pending;
   }
 
+  #isPipelinedInPlaceAttachCommandFrame(
+    connection: AuthorityConnection,
+    value: unknown,
+  ): boolean {
+    if (
+      connection.warmTransitionInPlaceVersion !== 1 ||
+      this.#store.state.stagedRunAttachment !== undefined ||
+      !isRecord(value) ||
+      value.kind !== "command"
+    ) {
+      return false;
+    }
+    const wireCommand = value.payload;
+    if (!isRecord(wireCommand) || wireCommand.type !== "run.attach" || !isRecord(wireCommand.payload)) {
+      return false;
+    }
+    const nextAuthority = wireCommand.payload.paperclipNextAuthority;
+    return (
+      isRecord(nextAuthority) &&
+      isRecord(nextAuthority.connection) &&
+      nextAuthority.connection.mode === "external"
+    );
+  }
+
   #sendJson(connection: AuthorityConnection, value: unknown): void {
     if (!this.#persistCheckpoint) {
       connection.sendJson(value);
@@ -3701,6 +3939,26 @@ export class DurablePrpControlPlane {
     }
     const checkpoint = this.flushCheckpoint();
     const frame = structuredClone(value);
+    if (this.#isPipelinedInPlaceAttachCommandFrame(connection, value)) {
+      const priorGate = connection.pendingInPlaceAttachCheckpoint ?? Promise.resolve();
+      const attachGate = priorGate.then(() => checkpoint);
+      connection.pendingInPlaceAttachCheckpoint = attachGate;
+      void attachGate.catch((error: unknown) => {
+        if (this.#protocolIntegrityError === null) {
+          this.#checkpointFlushFailed(connection, error ?? new Error("checkpoint_failed"));
+        } else {
+          connection.close();
+        }
+      });
+      const sending = (this.#sendQueues.get(connection) ?? Promise.resolve())
+        .then(() => connection.sendJson(frame))
+        .catch(() => connection.close());
+      this.#sendQueues.set(connection, sending);
+      void sending.finally(() => {
+        if (this.#sendQueues.get(connection) === sending) this.#sendQueues.delete(connection);
+      });
+      return;
+    }
     let checkpointFailure: unknown = null;
     const sending = (this.#sendQueues.get(connection) ?? Promise.resolve())
       .then(() => checkpoint.catch(error => { checkpointFailure = error ?? new Error("checkpoint_failed"); throw error; }))
@@ -3714,6 +3972,77 @@ export class DurablePrpControlPlane {
     void sending.finally(() => {
       if (this.#sendQueues.get(connection) === sending) this.#sendQueues.delete(connection);
     });
+  }
+
+  #hasPendingWarmRunAttachCommand(): boolean {
+    return this.#store.state.commands.some(
+      (command) =>
+        command.type === "run.attach" &&
+        command.status === "pending" &&
+        command.payload.paperclipNextAuthority !== undefined,
+    );
+  }
+
+  /**
+   * True when the live authenticated PRP stream has zero pending commands,
+   * zero queued/unacknowledged frames, no active warm transition, and all
+   * semantic tool calls settled — allowing warm attach after a completed turn
+   * to skip redundant remote `session.snapshot` probes.
+   */
+  isLiveConnectionVerifiedQuiescentForWarmAttach(): boolean {
+    if (
+      this.#protocolIntegrityError !== null ||
+      this.#checkpointPersistenceFailed ||
+      this.#store.state.warmTransition !== undefined ||
+      this.#queuedCommandResults.size > 0 ||
+      this.#store.state.commands.some((command) => command.status === "pending") ||
+      !this.semanticToolResultsSettled()
+    ) {
+      return false;
+    }
+    const authenticated = [...this.#connections].filter(
+      (connection) => connection.secureChannel !== null,
+    );
+    if (authenticated.length !== 1) return false;
+    const active = authenticated[0]!;
+    return (
+      !active.replayOnly &&
+      active.activationReceipt === null &&
+      active.completedOldReplayReceipt === null &&
+      active.terminalLifecycleCommandId === null &&
+      active.queuedInboundFrames === 0 &&
+      active.unacknowledgedEvents === 0 &&
+      !active.awaitingAttachBurstTerminal &&
+      active.warmTransitionVersion === 1
+    );
+  }
+
+  /**
+   * True when a single live authenticated runner connection negotiated v1
+   * in-place warm authority rotation over the existing encrypted WebSocket.
+   */
+  supportsInPlaceWarmRotation(): boolean {
+    if (
+      this.#protocolIntegrityError !== null ||
+      this.#checkpointPersistenceFailed ||
+      this.#store.state.warmTransition !== undefined ||
+      this.#store.state.stagedRunAttachment !== undefined
+    ) {
+      return false;
+    }
+    const authenticated = [...this.#connections].filter(
+      (connection) => connection.secureChannel !== null,
+    );
+    if (authenticated.length !== 1) return false;
+    const active = authenticated[0]!;
+    return (
+      !active.replayOnly &&
+      active.activationReceipt === null &&
+      active.completedOldReplayReceipt === null &&
+      active.terminalLifecycleCommandId === null &&
+      active.warmTransitionVersion === 1 &&
+      active.warmTransitionInPlaceVersion === 1
+    );
   }
 
   getCommand(commandId: string): DurableRecoveryCoreCommand | undefined {
@@ -3820,6 +4149,7 @@ export class DurablePrpControlPlane {
             turnId: identity.turnId, itemId: event.itemId ?? identity.itemId },
           inputDigest: canonicalDigest(semantic.input), result: outcome.result, isError: true,
         }, commandId, true);
+        this.#unresolvedSemanticFailures.delete(expiredSemanticCallKey(semantic.callId, semantic.operationId));
       } finally {
         this.#settlingOrphanedSourceInput = false;
       }
@@ -3853,9 +4183,21 @@ export class DurablePrpControlPlane {
         const outcome = await this.#recoverSemanticToolInput({ ...call, admission });
         if (this.#identity !== identity || this.#semanticCallbacksRetired || this.#retainsSourceInputs()) return;
         if (!outcome || this.#getCommand(commandId)) continue;
+        const expired = expiredSemanticCallMap(this.#store.state.committedEvents, identity);
+        const expiredSeq = expired.get(expiredSemanticCallKey(call.callId, call.operationId));
+        if (expiredSeq !== undefined && expiredSeq > saved.sourceSeq) continue;
         const { input, ...metadata } = call;
-        this.queueCommand("semantic_tool.result", { ...metadata, inputDigest: canonicalDigest(input),
-          result: outcome.result, isError: outcome.isError === true }, commandId, true);
+        try {
+          this.queueCommand("semantic_tool.result", { ...metadata, inputDigest: canonicalDigest(input),
+            result: outcome.result, isError: outcome.isError === true }, commandId, true);
+          this.#unresolvedSemanticFailures.delete(expiredSemanticCallKey(call.callId, call.operationId));
+        } catch (error) {
+          if (error instanceof CommandJournalLimitError) {
+            this.#recordSemanticFailure(identity.runId, call, "persist_result", error.code, saved.sourceSeq);
+            continue;
+          }
+          throw error;
+        }
         await this.flushCheckpoint();
       } finally {
         this.#pendingSemanticCalls.delete(commandId);
@@ -3944,6 +4286,28 @@ export class DurablePrpControlPlane {
     for (const connection of connections) connection.close();
   }
 
+  /** Plain snapshot replies can overtake queued events. Use the local latch
+   * only while the authenticated owner has no wire work already in flight. */
+  checkProtocolIntegrityIfIdle(): boolean {
+    if (this.#protocolIntegrityError !== null) throw this.#protocolIntegrityError;
+    const owner = this.#eventOwner;
+    return owner !== null &&
+      this.#connections.has(owner) &&
+      this.#hasAuthenticatedFrameAuthority(owner) &&
+      !owner.replayOnly &&
+      owner.terminalLifecycleCommandId === null &&
+      !this.#retainsSourceInputs() &&
+      this.#store.state.warmTransition === undefined &&
+      this.#connectionProcessing.size === 0 &&
+      this.#sendQueues.size === 0 &&
+      this.#queuedRevision === -1 &&
+      !this.#checkpointPersistenceFailed &&
+      (!this.#persistCheckpoint || this.#persistedRevision === this.#store.revision) &&
+      this.#nextPendingCommand().length === 0 &&
+      this.#pendingSemanticCalls.size === 0 &&
+      this.semanticToolResultsSettled();
+  }
+
   activeRunnerProtocolVersion(): number | null {
     return this.#eventOwner?.lease?.protocolVersion ?? null;
   }
@@ -3963,26 +4327,103 @@ export class DurablePrpControlPlane {
     return Math.max(0, now - this.#runnerDisconnectedAt);
   }
 
+  #recordSemanticFailure(
+    runId: string,
+    call: { callId: string; operationId: string },
+    stage: "persist_result" | "dispatch",
+    code: string,
+    sourceSeq: number,
+  ): void {
+    this.#semanticResultPersistenceFailed = true;
+    const key = expiredSemanticCallKey(call.callId, call.operationId);
+    const previous = this.#unresolvedSemanticFailures.get(key);
+    this.#unresolvedSemanticFailures.set(key, {
+      runId,
+      callId: call.callId,
+      operationId: call.operationId,
+      sourceSeq: previous?.runId === runId ? Math.max(previous.sourceSeq, sourceSeq) : sourceSeq,
+    });
+    this.#semanticResultFailures.push({
+      callId: call.callId,
+      operationId: call.operationId,
+      stage,
+      code,
+    });
+    this.#semanticResultFailures = this.#semanticResultFailures.slice(-20);
+  }
+
+  #resetRunScopedSemanticTracking(): void {
+    this.#unresolvedSemanticFailures.clear();
+    this.#semanticResultPersistenceFailed = false;
+    this.#semanticResultFailures = [];
+    this.#pendingSemanticCalls.clear();
+    this.#liveDispatchedSemanticCalls.clear();
+  }
+
+  #evictionContext(stateIdentity: DurableRecoveryIdentity): EvictionCandidateContext | undefined {
+    if (stateIdentity.runId !== this.#identity.runId) return undefined;
+    const activeFailureKeys = new Set<string>();
+    for (const [key, failure] of this.#unresolvedSemanticFailures.entries()) {
+      if (failure.runId === stateIdentity.runId) activeFailureKeys.add(key);
+    }
+    if (this.#pendingSemanticCalls.size === 0 && activeFailureKeys.size === 0) {
+      return undefined;
+    }
+    return {
+      activeSemanticCommandIds: this.#pendingSemanticCalls,
+      activeSemanticCallKeys: activeFailureKeys,
+    };
+  }
+
   /** A reusable close requires every admitted callback's exact durable result. */
   semanticToolResultsSettled(): boolean {
+    const expired = expiredSemanticCallMap(
+      this.#store.state.committedEvents,
+      this.#store.state.identity,
+    );
+    const currentRunId = this.#store.state.identity.runId;
+    const hasUnexpiredPersistenceFailure = [...this.#unresolvedSemanticFailures.entries()].some(
+      ([key, failure]) => {
+        if (failure.runId !== currentRunId) return false;
+        const expiredSeq = expired.get(key);
+        return expiredSeq === undefined || expiredSeq <= failure.sourceSeq;
+      },
+    );
+    let expiredCommandIds: Set<string> | null = null;
+    const isExpiredPendingCommandId = (commandId: string): boolean => {
+      if (expired.size === 0) return false;
+      if (expiredCommandIds === null) {
+        expiredCommandIds = new Set();
+        for (const key of expired.keys()) {
+          const callId = key.slice(0, key.indexOf("\0"));
+          expiredCommandIds.add(semanticToolCommandId(this.#store.state.identity.runId, callId));
+        }
+      }
+      return expiredCommandIds.has(commandId);
+    };
     return (
-      !this.#semanticResultPersistenceFailed &&
-      this.#pendingSemanticCalls.size === 0 &&
+      !hasUnexpiredPersistenceFailure &&
+      [...this.#pendingSemanticCalls].every(isExpiredPendingCommandId) &&
       !this.#store.state.commands.some(
         (command) =>
           command.type === "semantic_tool.result" &&
-          command.status !== "completed",
+          command.status !== "completed" &&
+          !isExpiredSemanticCommand(command, this.#store.state, expired),
       ) &&
       !this.#store.state.committedEvents.some((event) =>
-        unsettledSemanticInput(event, this.#store.state),
+        unsettledSemanticInput(event, this.#store.state, expired),
       )
     );
   }
 
   /** Safe run-log evidence: identities and delivery state, never tool contents. */
   semanticToolSettlementDiagnostics(): Record<string, unknown> {
+    const expired = expiredSemanticCallMap(
+      this.#store.state.committedEvents,
+      this.#store.state.identity,
+    );
     const pending = this.#store.state.committedEvents.filter((event) =>
-      unsettledSemanticInput(event, this.#store.state),
+      unsettledSemanticInput(event, this.#store.state, expired),
     );
     return {
       persistenceFailed: this.#semanticResultPersistenceFailed,
@@ -3999,7 +4440,12 @@ export class DurablePrpControlPlane {
         };
       }),
       deliveries: this.#store.state.commands
-        .filter((command) => command.type === "semantic_tool.result" && command.status !== "completed")
+        .filter(
+          (command) =>
+            command.type === "semantic_tool.result" &&
+            command.status !== "completed" &&
+            !isExpiredSemanticCommand(command, this.#store.state, expired),
+        )
         .map((command) => ({
           commandId: command.commandId,
           callId: command.payload.callId,
@@ -4111,6 +4557,7 @@ export class DurablePrpControlPlane {
     });
     delete this.#store.state.compactedThroughControllerSeq;
     this.#identity = structuredClone(identity);
+    this.#resetRunScopedSemanticTracking();
     this.#store.save();
   }
 
@@ -4276,7 +4723,12 @@ export class DurablePrpControlPlane {
   }
 
   /** Called only after the environment has validated a prepared launch. */
-  persistPreparedLaunchConfiguration(identity: DurableRecoveryIdentity, configurationId: string, launchPolicy?: PreparedLaunchPolicy): void {
+  persistPreparedLaunchConfiguration(
+    identity: DurableRecoveryIdentity,
+    configurationId: string,
+    launchPolicy?: PreparedLaunchPolicy,
+    options?: { allowReplaceMatchingPolicy?: boolean },
+  ): void {
     this.#store.assertWritable();
     if (!exactIdentity(identity) || typeof configurationId !== "string" || !configurationId.trim() || configurationId.length > 1024
       || (launchPolicy !== undefined && !isPreparedLaunchPolicy(launchPolicy))) {
@@ -4284,7 +4736,21 @@ export class DurablePrpControlPlane {
     }
     const existing = this.#preparedLaunchBinding(identity);
     if (existing !== undefined) {
-      if (existing.configurationId !== configurationId) throw new Error("runner_prepared_launch_configuration_changed");
+      if (existing.configurationId !== configurationId) {
+        if (
+          options?.allowReplaceMatchingPolicy === true &&
+          launchPolicy !== undefined &&
+          canonicalJson(existing.launchPolicy ?? null) === canonicalJson(launchPolicy)
+        ) {
+          this.#store.state.preparedLaunchConfigurations = this.#store.state.preparedLaunchConfigurations!.map(binding =>
+            binding === existing
+              ? { identity: structuredClone(identity), configurationId, launchPolicy: structuredClone(launchPolicy) }
+              : binding);
+          this.#store.save({ eventsUnchanged: true, commandsUnchanged: true });
+          return;
+        }
+        throw new Error("runner_prepared_launch_configuration_changed");
+      }
       if (launchPolicy === undefined || canonicalJson(existing.launchPolicy ?? null) === canonicalJson(launchPolicy)) return;
       // One configuration ID covers one policy, so only a binding saved before the policy was kept gains it.
       if (existing.launchPolicy !== undefined) throw new Error("runner_prepared_launch_configuration_changed");
@@ -4552,10 +5018,22 @@ export class DurablePrpControlPlane {
     if (staged && !retireStaged) {
       if (type === "run.attach") {
         const { paperclipNextAuthority, ...template } = payload;
+        const priorStagedCommand =
+          staged.commandId !== null
+            ? this.#store.state.commands.find((candidate) => candidate.commandId === staged.commandId)
+            : undefined;
+        const canRebindFailedStagedAttach =
+          staged.commandId !== null &&
+          staged.commandId !== commandId &&
+          this.#store.state.warmTransition === undefined &&
+          this.#store.state.completedWarmTransition?.receipt.commandId !== staged.commandId &&
+          priorStagedCommand?.status === "failed";
         if (!isRecord(paperclipNextAuthority)
           || canonicalJson(paperclipNextAuthority.identity) !== canonicalJson(staged.targetIdentity)
           || `sha256:${controllerDigest(template)}` !== staged.templateDigest
-          || (staged.commandId !== null && staged.commandId !== commandId)) throw new Error("Staged run attachment command conflicts.");
+          || (staged.commandId !== null && staged.commandId !== commandId && !canRebindFailedStagedAttach)) {
+          throw new Error("Staged run attachment command conflicts.");
+        }
       } else if (!stagedTargetActivated(this.#store.state) && !["runner.drain", "session.open", "session.snapshot", "turn.stop", "runner.suspend", "session.close", "semantic_tool.result"].includes(type)) {
         throw new Error("Staged run attachment permits recovery maintenance only.");
       }
@@ -4703,7 +5181,6 @@ export class DurablePrpControlPlane {
       mutatedHeader = true;
     }
     this.#store.save({ eventsUnchanged: !evictedEvents, headerUnchanged: !mutatedHeader });
-    void this.flushCheckpoint().catch(() => undefined);
     if (deliverImmediately) {
       for (const connection of this.#connections) {
         if (connection.secureChannel !== null) {
@@ -4711,6 +5188,7 @@ export class DurablePrpControlPlane {
         }
       }
     }
+    void this.flushCheckpoint().catch(() => undefined);
     return command;
   }
 
@@ -4826,7 +5304,9 @@ export class DurablePrpControlPlane {
           .then(() => "raw" in frame
             ? this.#handleJson(connection, frame.raw).finally(() => { undecryptedFrames -= 1; })
             : this.#handleDecryptedFrame(connection, frame.decrypted))
-          .then(() => connection.queuedInboundFrames === 1 ? this.#acknowledgeDeferredEvents(connection) : undefined)
+          .then(() => connection.queuedInboundFrames === 1 && !connection.awaitingAttachBurstTerminal
+            ? this.#acknowledgeDeferredEvents(connection)
+            : undefined)
           .catch(() => connection.close())
           .finally(() => {
             connection.queuedInboundFrames -= 1;
@@ -4959,6 +5439,15 @@ export class DurablePrpControlPlane {
     return true;
   }
 
+  #hasAuthenticatedFrameAuthority(connection: AuthorityConnection): boolean {
+    const lease = connection.lease;
+    return connection.secureChannel !== null &&
+      lease !== null &&
+      canonicalJson(this.#store.state.leases[lease.credentialId]) === canonicalJson(lease) &&
+      lease.revokedAt === null &&
+      lease.expiresAtUnixMs > Date.now();
+  }
+
   /**
    * Admit every post-handshake frame against persisted authority before
    * dispatch, including lease_renew. Renewal cannot revive a revoked or
@@ -4966,14 +5455,7 @@ export class DurablePrpControlPlane {
    * lease is recorded so the owner can report why the runner left.
    */
   #admitAuthenticatedFrame(connection: AuthorityConnection): boolean {
-    if (
-      connection.secureChannel === null ||
-      connection.lease === null ||
-      canonicalJson(this.#store.state.leases[connection.lease.credentialId]) !==
-        canonicalJson(connection.lease) ||
-      connection.lease.revokedAt !== null ||
-      connection.lease.expiresAtUnixMs <= Date.now()
-    ) {
+    if (!this.#hasAuthenticatedFrameAuthority(connection)) {
       this.#recordLeaseFailureIfLapsed(connection);
       connection.close();
       return false;
@@ -5028,6 +5510,28 @@ export class DurablePrpControlPlane {
       this.#renewLease(connection, envelope);
       return;
     }
+    if ((kind === "event" || kind === "command_result") && connection.pendingInPlaceAttachCheckpoint !== null) {
+      const attachGate = connection.pendingInPlaceAttachCheckpoint;
+      try {
+        await attachGate;
+      } catch (error) {
+        if (connection.pendingInPlaceAttachCheckpoint === attachGate) {
+          connection.pendingInPlaceAttachCheckpoint = null;
+        }
+        if (this.#protocolIntegrityError === null) {
+          this.#checkpointFlushFailed(connection, error);
+        } else {
+          connection.close();
+        }
+        return;
+      }
+      if (connection.pendingInPlaceAttachCheckpoint === attachGate) {
+        connection.pendingInPlaceAttachCheckpoint = null;
+      }
+      if (!this.#admitAuthenticatedFrame(connection) || connection.lease === null) {
+        return;
+      }
+    }
     if (kind === "event") {
       if (this.#store.state.warmTransition?.phase === "awaiting_result")
         connection.replayOnly = true;
@@ -5039,6 +5543,7 @@ export class DurablePrpControlPlane {
       return;
     }
     if (kind === "command_result") {
+      connection.clearAttachBurstTimer();
       if (
         this.#store.state.warmTransition &&
         this.#store.state.warmTransition.phase !== "activated"
@@ -5258,6 +5763,13 @@ export class DurablePrpControlPlane {
       const completed = this.#store.state.completedWarmTransition;
       if (completed) {
         const receipt = completed.receipt;
+        const requested = Object.fromEntries(
+          Object.keys(receipt.oldIdentity).map((key) => [key, payload[key]]),
+        );
+        const matchesNew =
+          canonicalJson(requested) === canonicalJson(receipt.newIdentity);
+        const matchesOld =
+          canonicalJson(requested) === canonicalJson(receipt.oldIdentity);
         if (
           payload.warmTransitionVersion !== 1 ||
           payload.warmTransitionId !== receipt.transitionId ||
@@ -5266,9 +5778,11 @@ export class DurablePrpControlPlane {
           authorization.expiresAtUnixMs !== receipt.leaseExpiresAtUnixMs ||
           authorization.revocationEpoch !== receipt.leaseRevocationEpoch ||
           canonicalJson(authorization.identity) !==
-            canonicalJson(receipt.newIdentity)
+            canonicalJson(receipt.newIdentity) ||
+          (!matchesNew && !matchesOld)
         )
           return null;
+        authorization.identity = requested as unknown as DurableRecoveryIdentity;
       } else if (
         !this.#store.state.commands.some(
           (command) =>
@@ -5453,6 +5967,9 @@ export class DurablePrpControlPlane {
       ...(payload.warmTransitionVersion === 1
         ? { warmTransitionVersion: 1 as const }
         : {}),
+      ...(payload.warmTransitionInPlaceVersion === 1
+        ? { warmTransitionInPlaceVersion: 1 as const }
+        : {}),
       ...(typeof payload.warmTransitionId === "string"
         ? { warmTransitionId: payload.warmTransitionId }
         : {}),
@@ -5626,6 +6143,7 @@ export class DurablePrpControlPlane {
         candidate.runAttachTemplate = structuredClone(runAttachTemplate);
         this.#store.commit(candidate);
         this.#identity = structuredClone(candidate.identity);
+        this.#resetRunScopedSemanticTracking();
         lease = this.#store.state.leases[lease.credentialId]!;
       }
     }
@@ -5644,17 +6162,31 @@ export class DurablePrpControlPlane {
     connection.lease = lease;
     connection.identity = structuredClone(requestedIdentity);
     connection.warmTransitionVersion = pending.warmTransitionVersion ?? null;
+    connection.warmTransitionInPlaceVersion =
+      pending.warmTransitionInPlaceVersion ?? null;
+    const completedTransition = this.#store.state.completedWarmTransition;
+    const replayingCompletedOld =
+      this.#store.state.warmTransition === undefined &&
+      completedTransition !== undefined &&
+      pending.warmTransitionId === completedTransition.receipt.transitionId &&
+      canonicalJson(requestedIdentity) ===
+        canonicalJson(completedTransition.receipt.oldIdentity);
+    connection.completedOldReplayReceipt = replayingCompletedOld
+      ? structuredClone(completedTransition!.receipt)
+      : null;
     connection.activationReceipt =
       this.#store.state.warmTransition?.phase === "activated"
         ? structuredClone(this.#store.state.warmTransition.receipt)
-        : pending.warmTransitionId !== undefined &&
+        : !replayingCompletedOld &&
+            pending.warmTransitionId !== undefined &&
             pending.warmTransitionId ===
-              this.#store.state.completedWarmTransition?.receipt.transitionId
-          ? structuredClone(this.#store.state.completedWarmTransition!.receipt)
+              completedTransition?.receipt.transitionId
+          ? structuredClone(completedTransition!.receipt)
           : null;
     connection.replayOnly =
-      this.#store.state.warmTransition !== undefined &&
-      this.#store.state.warmTransition.phase !== "activated";
+      replayingCompletedOld ||
+      (this.#store.state.warmTransition !== undefined &&
+        this.#store.state.warmTransition.phase !== "activated");
     if (connection.activationReceipt) connection.replayOnly = true;
     connection.connectionId = `connection_${this.#store.state.connectionCount + 1}`;
     connection.secureChannel = createSecureChannel(
@@ -5703,17 +6235,25 @@ export class DurablePrpControlPlane {
       this.#failEventCommit(connection, `journal_write_failed:${safeErrorCauseCode(error)}`);
       return;
     }
-    this.#sendJson(connection, {
+    const welcomeIdentity =
+      connection.completedOldReplayReceipt !== null && connection.identity !== null
+        ? connection.identity
+        : this.#identity;
+    const welcomeAckedSourceSeq =
+      connection.completedOldReplayReceipt !== null
+        ? connection.completedOldReplayReceipt.oldAckedSourceSeq
+        : this.#store.state.ackedSourceSeq;
+    const welcomeEnvelope = {
       protocol,
       version: lease.protocolVersion,
       envelopeId: `welcome_${this.#store.state.connectionCount}`,
       kind: "welcome",
-      runnerInstanceId: this.#identity.runnerInstanceId,
-      environmentLeaseId: this.#identity.environmentLeaseId,
-      runId: this.#identity.runId,
-      normalizedSessionId: this.#identity.normalizedSessionId,
-      turnId: this.#identity.turnId,
-      itemId: this.#identity.itemId,
+      runnerInstanceId: welcomeIdentity.runnerInstanceId,
+      environmentLeaseId: welcomeIdentity.environmentLeaseId,
+      runId: welcomeIdentity.runId,
+      normalizedSessionId: welcomeIdentity.normalizedSessionId,
+      turnId: welcomeIdentity.turnId,
+      itemId: welcomeIdentity.itemId,
       connectionId: connection.connectionId,
       connectionLeaseId: lease.leaseId,
       sentAt: new Date().toISOString(),
@@ -5727,32 +6267,41 @@ export class DurablePrpControlPlane {
         connectionLeaseExpiresAtUnixMs: lease.expiresAtUnixMs,
         connectionLeaseRevocationEpoch: lease.revocationEpoch,
         leaseBinding: {
-          runnerInstanceId: this.#identity.runnerInstanceId,
-          environmentLeaseId: this.#identity.environmentLeaseId,
-          runId: this.#identity.runId,
-          normalizedSessionId: this.#identity.normalizedSessionId,
+          runnerInstanceId: welcomeIdentity.runnerInstanceId,
+          environmentLeaseId: welcomeIdentity.environmentLeaseId,
+          runId: welcomeIdentity.runId,
+          normalizedSessionId: welcomeIdentity.normalizedSessionId,
           protocolVersion: lease.protocolVersion,
         },
         maxFrameBytes,
         maxBatchEvents: 100,
-        ackedSourceSeq: this.#store.state.ackedSourceSeq,
+        ackedSourceSeq: welcomeAckedSourceSeq,
         pendingCommands: pending.map(this.#wireCommand),
         ...(connection.warmTransitionVersion === 1
           ? { warmTransitionVersion: 1 }
           : {}),
-        ...(connection.activationReceipt
+        ...(connection.warmTransitionInPlaceVersion === 1
+          ? { warmTransitionInPlaceVersion: 1 }
+          : {}),
+        ...(connection.completedOldReplayReceipt
           ? {
-              warmTransition: connection.activationReceipt,
-              warmTransitionPhase: "activated",
+              warmTransition: connection.completedOldReplayReceipt,
+              warmTransitionPhase: "prepared",
             }
-          : this.#store.state.warmTransition
+          : connection.activationReceipt
             ? {
-                warmTransition: this.#store.state.warmTransition.receipt,
-                warmTransitionPhase: this.#store.state.warmTransition.phase,
+                warmTransition: connection.activationReceipt,
+                warmTransitionPhase: "activated",
               }
-            : {}),
+            : this.#store.state.warmTransition
+              ? {
+                  warmTransition: this.#store.state.warmTransition.receipt,
+                  warmTransitionPhase: this.#store.state.warmTransition.phase,
+                }
+              : {}),
       },
-    });
+    };
+    this.#sendJson(connection, welcomeEnvelope);
   }
 
   #wireCommand(
@@ -5855,6 +6404,64 @@ export class DurablePrpControlPlane {
     const transition = this.#store.state.warmTransition;
     if (connection.replayOnly) {
       if (
+        !transition &&
+        connection.completedOldReplayReceipt !== null &&
+        this.#store.state.completedWarmTransition !== undefined
+      ) {
+        const completed = this.#store.state.completedWarmTransition;
+        const receipt = connection.completedOldReplayReceipt;
+        if (
+          connection.lease?.leaseId !== receipt.leaseId ||
+          connection.lease.expiresAtUnixMs !== receipt.leaseExpiresAtUnixMs ||
+          connection.lease.revocationEpoch !== receipt.leaseRevocationEpoch ||
+          commandId !== completed.command.commandId ||
+          canonicalJson(result) !== canonicalJson(completed.command.result)
+        ) {
+          connection.close();
+          return { deferredCheckpoint: false };
+        }
+        const canActivateReplayInPlace =
+          connection.warmTransitionInPlaceVersion === 1 &&
+          this.#store.state.stagedRunAttachment === undefined &&
+          isRecord(receipt.connection) &&
+          receipt.connection.mode === "external";
+        const replayIdentity = receipt.oldIdentity;
+        const ackEnvelope = {
+          ...this.#controlEnvelope(
+            connection,
+            `command_result_ack_${receipt.controllerSeq}`,
+            "command_result_ack",
+            {
+              commandId: receipt.commandId,
+              commandType: "run.attach",
+              controllerSeq: receipt.controllerSeq,
+              status: "completed",
+              warmTransition: receipt,
+              ...(canActivateReplayInPlace
+                ? {
+                    warmTransitionPhase: "activated",
+                    inPlaceActivated: true,
+                  }
+                : {}),
+            },
+          ),
+          runnerInstanceId: replayIdentity.runnerInstanceId,
+          environmentLeaseId: replayIdentity.environmentLeaseId,
+          runId: replayIdentity.runId,
+          normalizedSessionId: replayIdentity.normalizedSessionId,
+          turnId: replayIdentity.turnId,
+          itemId: replayIdentity.itemId,
+        };
+        this.#sendJson(connection, ackEnvelope);
+        if (canActivateReplayInPlace) {
+          connection.completedOldReplayReceipt = null;
+          connection.identity = structuredClone(receipt.newIdentity);
+          connection.replayOnly = false;
+          this.#sendNextCommand(connection);
+        }
+        return { deferredCheckpoint: false };
+      }
+      if (
         !transition ||
         transition.phase === "activated" ||
         connection.lease?.credentialId !== transition.credentialId ||
@@ -5940,6 +6547,99 @@ export class DurablePrpControlPlane {
         this.#expectedRunnerVersion,
         this.#expectedRunnerDigest,
       );
+      const nextAuthority = isRecord(command.payload.paperclipNextAuthority)
+        ? command.payload.paperclipNextAuthority
+        : null;
+      const nextConnection =
+        nextAuthority && isRecord(nextAuthority.connection)
+          ? nextAuthority.connection
+          : null;
+      const canActivateInPlace =
+        connection.warmTransitionInPlaceVersion === 1 &&
+        this.#store.state.stagedRunAttachment === undefined &&
+        nextConnection?.mode === "external";
+      const deferredAckEnvelope =
+        canActivateInPlace &&
+        connection.unacknowledgedEvents > 0
+          ? this.#controlEnvelope(
+              connection,
+              `ack_${this.#store.state.ackedSourceSeq}`,
+              "ack",
+              { ackedSourceSeq: this.#store.state.ackedSourceSeq },
+            )
+          : null;
+      connection.unacknowledgedEvents = 0;
+      if (canActivateInPlace) {
+        const inPlaceAckEnvelope = this.#controlEnvelope(
+          connection,
+          `command_result_ack_${receipt.controllerSeq}`,
+          "command_result_ack",
+          {
+            commandId: receipt.commandId,
+            commandType: "run.attach",
+            controllerSeq: receipt.controllerSeq,
+            status: "completed",
+            warmTransition: receipt,
+            warmTransitionPhase: "activated",
+            inPlaceActivated: true,
+          },
+        );
+        const completedCommand: DurableRecoveryCoreCommand = {
+          ...structuredClone(command),
+          status: "completed",
+          result: structuredClone(result),
+        };
+        const candidate = initialCoreState(receipt.newIdentity);
+        candidate.bootstrapHistory = this.#store.state.bootstrapHistory
+          ? {
+              ...structuredClone(this.#store.state.bootstrapHistory),
+              adopted: true,
+            }
+          : undefined;
+        candidate.stagedRunAttachment = structuredClone(
+          this.#store.state.stagedRunAttachment,
+        );
+        candidate.preparedLaunchConfigurations = structuredClone(
+          this.#store.state.preparedLaunchConfigurations,
+        );
+        candidate.schema = candidate.stagedRunAttachment
+          ? stagedCoreStateSchema
+          : coreStateSchema;
+        const updatedLease: ConnectionLeaseRecord = {
+          ...structuredClone(connection.lease),
+          identity: structuredClone(receipt.newIdentity),
+        };
+        candidate.leases = {
+          [connection.lease.credentialId]: updatedLease,
+        };
+        const {
+          paperclipNextAuthority: _authority,
+          ...runAttachTemplate
+        } = command.payload;
+        candidate.runAttachTemplate = structuredClone(runAttachTemplate);
+        candidate.completedWarmTransition = {
+          receipt: structuredClone(receipt),
+          command: completedCommand,
+        };
+        candidate.connectionCount = this.#store.state.connectionCount;
+        candidate.lastLeaseId = updatedLease.leaseId;
+        candidate.lastLeaseExpiresAt = updatedLease.expiresAt;
+        this.#store.commit(candidate);
+        this.#identity = structuredClone(candidate.identity);
+        this.#resetRunScopedSemanticTracking();
+        connection.lease =
+          this.#store.state.leases[updatedLease.credentialId]!;
+        connection.identity = structuredClone(receipt.newIdentity);
+        connection.activationReceipt = null;
+        connection.completedOldReplayReceipt = null;
+        connection.replayOnly = false;
+        if (deferredAckEnvelope !== null) {
+          this.#sendJson(connection, deferredAckEnvelope);
+        }
+        this.#sendJson(connection, inPlaceAckEnvelope);
+        this.#sendNextCommand(connection);
+        return { deferredCheckpoint: true };
+      }
       const candidate = structuredClone(this.#store.state);
       const completed = candidate.commands.find(
         (entry) => entry.commandId === commandId,
@@ -5955,6 +6655,9 @@ export class DurablePrpControlPlane {
       };
       this.#store.commit(candidate);
       connection.replayOnly = true;
+      if (deferredAckEnvelope !== null) {
+        this.#sendJson(connection, deferredAckEnvelope);
+      }
       this.#ackWarmTransition(connection, receipt);
       return { deferredCheckpoint: false };
     }
@@ -5962,7 +6665,17 @@ export class DurablePrpControlPlane {
     if (turnStart) crashPoint("runner.turn_start.after_runner_accept_before_controller_checkpoint");
     command.status = status;
     command.result = structuredClone(result);
-    this.#store.save({ eventsUnchanged: true, headerUnchanged: true });
+    const refreshedSameAuthorityAttachTemplate =
+      command.type === "run.attach" &&
+      command.payload.paperclipNextAuthority === undefined &&
+      status === "completed";
+    if (refreshedSameAuthorityAttachTemplate) {
+      this.#store.state.runAttachTemplate = structuredClone(command.payload);
+    }
+    this.#store.save({
+      eventsUnchanged: true,
+      headerUnchanged: !refreshedSameAuthorityAttachTemplate,
+    });
     if (turnStart) crashPoint("runner.turn_start.after_controller_journal_before_db_checkpoint");
     if (this.#isTerminalLifecycleCommand(command) && status === "completed") {
       for (const listener of this.#runnerExitListeners) {
@@ -6060,6 +6773,7 @@ export class DurablePrpControlPlane {
   }
 
   async #acknowledgeDeferredEvents(connection: AuthorityConnection): Promise<void> {
+    connection.clearAttachBurstTimer();
     if (connection.unacknowledgedEvents === 0) return;
     connection.unacknowledgedEvents = 0;
     const identity = this.#identity;
@@ -6244,7 +6958,10 @@ export class DurablePrpControlPlane {
     const eventToEvict =
       existing === undefined &&
       this.#store.state.committedEvents.length >= maxCommittedEventWindow
-        ? evictionCandidate(this.#store.state)
+        ? evictionCandidate(
+            this.#store.state,
+            this.#evictionContext(this.#store.state.identity),
+          )
         : null;
     if (eventToEvict === -1) {
       connection.close();
@@ -6299,7 +7016,7 @@ export class DurablePrpControlPlane {
       const committedEvents = [...state.committedEvents];
       let evicted: DurableRecoveryCommittedEvent | undefined;
       if (committedEvents.length >= maxCommittedEventWindow) {
-        const currentEviction = evictionCandidate(state);
+        const currentEviction = evictionCandidate(state, this.#evictionContext(state.identity));
         if (currentEviction < 0) return null;
         evicted = committedEvents.splice(currentEviction, 1)[0];
       }
@@ -6346,6 +7063,38 @@ export class DurablePrpControlPlane {
     if (!isCurrentOwner()) return;
     this.#eventCommittedAt = Date.now();
     const canDeferAck = !critical || attachBurstCoalescibleEventTypes.has(eventType);
+    const deferAcrossWarmAttachPackets =
+      (eventType !== "run.attached" ||
+        (connection.warmTransitionInPlaceVersion === 1 &&
+          this.#store.state.stagedRunAttachment === undefined)) &&
+      attachBurstCoalescibleEventTypes.has(eventType) &&
+      this.#hasPendingWarmRunAttachCommand() &&
+      connection.unacknowledgedEvents + 1 < maxEventsPerAck;
+    if (deferAcrossWarmAttachPackets) {
+      connection.unacknowledgedEvents += 1;
+      connection.awaitingAttachBurstTerminal = true;
+      if (connection.pendingAttachBurstAckTimer === null) {
+        const timer = setTimeout(() => {
+          connection.pendingAttachBurstAckTimer = null;
+          connection.awaitingAttachBurstTerminal = false;
+          if (!this.#connections.has(connection) || connection.unacknowledgedEvents === 0) return;
+          const tail = (this.#connectionProcessing.get(connection) ?? Promise.resolve())
+            .then(() => this.#acknowledgeDeferredEvents(connection))
+            .catch(() => connection.close());
+          this.#connectionProcessing.set(connection, tail);
+          const release = () => {
+            if (this.#connectionProcessing.get(connection) === tail) {
+              this.#connectionProcessing.delete(connection);
+            }
+          };
+          void tail.then(release, release);
+        }, 25);
+        timer.unref?.();
+        connection.pendingAttachBurstAckTimer = timer;
+      }
+      return;
+    }
+    connection.clearAttachBurstTimer();
     if (canDeferAck && connection.queuedInboundFrames > 1 && connection.unacknowledgedEvents + 1 < maxEventsPerAck) {
       connection.unacknowledgedEvents += 1;
       return;
@@ -6383,19 +7132,18 @@ export class DurablePrpControlPlane {
         const call = liveCall;
         const commandId = liveCommandId;
         const recordFailure = (stage: "persist_result" | "dispatch", error: unknown) => {
-          this.#semanticResultPersistenceFailed = true;
+          if (this.#semanticCallbacksRetired || this.#identity !== identity) return;
           // Keep diagnostics bounded and content-free. Exception messages can
           // contain tool bodies or credentials; retain only known error codes.
           const storageCode = error && typeof error === "object" && "code" in error ? error.code : null;
           const code = error instanceof CommandJournalLimitError ? error.code
             : typeof storageCode === "string" && ["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EIO", "EROFS"].includes(storageCode)
               ? storageCode : stage === "dispatch" ? "dispatcher_rejected" : "result_persistence_failed";
-          this.#semanticResultFailures.push({ callId: call.callId, operationId: call.operationId, stage, code });
-          this.#semanticResultFailures = this.#semanticResultFailures.slice(-20);
+          this.#recordSemanticFailure(identity.runId, call, stage, code, sourceSeq);
           this.disconnectActiveRunner();
         };
         const queueResult = (result: unknown, isError: boolean): void => {
-          if (this.#semanticCallbacksRetired) return;
+          if (this.#semanticCallbacksRetired || this.#identity !== identity) return;
           try {
             // Retain the full input once in its canonical event. Copying a
             // large write into its result command can exceed the wire bound
@@ -6409,6 +7157,7 @@ export class DurablePrpControlPlane {
             );
             // Its journaled result settles it; recovery never asks again.
             this.#liveDispatchedSemanticCalls.delete(commandId);
+            this.#unresolvedSemanticFailures.delete(expiredSemanticCallKey(call.callId, call.operationId));
           } catch (error) {
             // A result that cannot fit the bounded durable journal cannot be
             // acknowledged as a usable tool response. Force a reconnect so
@@ -6437,7 +7186,9 @@ export class DurablePrpControlPlane {
             // rolled back. Do not fabricate a final failure or retry the write.
             recordFailure("dispatch", error);
           })
-          .finally(() => this.#pendingSemanticCalls.delete(commandId));
+          .finally(() => {
+            if (this.#identity === identity) this.#pendingSemanticCalls.delete(commandId);
+          });
       }
       this.#sendJson(connection,
         this.#controlEnvelope(
@@ -6479,6 +7230,10 @@ const runnerExplicitProviderEnvironmentKeys = [
   ...CLAUDE_ROUTING_ENV_KEYS,
   "PAPERCLIP_AI_PROVIDER_KEY",
   "PAPERCLIP_AI_PROVIDER_URL",
+  "PAPERCLIP_AI_PROVIDER_AUTH",
+  "PAPERCLIP_AI_PROVIDER_OPENROUTER",
+  "PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW",
+  "PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT",
   "PAPERCLIP_AGENT_KEY_ID",
   "PAPERCLIP_AGENT_PUBLIC_KEY",
   "PAPERCLIP_AGENT_PRIVATE_KEY",
@@ -6507,6 +7262,16 @@ const runnerExplicitProviderEnvironmentKeys = [
   "AWS_CONTAINER_CREDENTIALS_FULL_URI",
   "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
   "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+  "AWS_AGENTCORE_ACCESS_KEY_ID",
+  "AWS_AGENTCORE_SECRET_ACCESS_KEY",
+  "AWS_AGENTCORE_SESSION_TOKEN",
+  "AWS_AGENTCORE_CREDENTIALS_EXPIRES_AT_UNIX",
+  "AWS_AGENTCORE_CREDENTIALS_REFRESH_URL",
+  "AWS_AGENTCORE_CREDENTIALS_REFRESH_BEARER",
+  "AWS_AGENTCORE_ENDPOINT_OVERRIDE",
+  "PAPERCLIP_AGENTCORE_MCP_URL",
+  "PAPERCLIP_AGENTCORE_MCP_BEARER_TOKEN",
+  "PAPERCLIP_ALLOW_LOOPBACK_AGENTCORE_ENDPOINT",
   "AZURE_FOUNDRY_BEARER_TOKEN",
   "AZURE_FOUNDRY_AUTH_MODE",
   "AZURE_FOUNDRY_TOKEN_REFRESH_URL",
@@ -6519,8 +7284,11 @@ const runnerExplicitProviderEnvironmentKeys = [
   "PAPERCLIP_OPENCODE_RUNTIME_DIR",
   "PAPERCLIP_RUNNER_HARNESS_STATE_DIR",
   "PAPERCLIP_OPENCODE_PERFORMANCE_DIAGNOSTICS",
+  "PAPERCLIP_AI_PROXY_BASE_URL",
+  "PAPERCLIP_AI_PROXY_TOKEN",
   "PAPERCLIP_OPENROUTER_PROXY_URL",
   "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
+  "PAPERCLIP_RUNNER_OPENROUTER_IGNORED_HOSTS",
   "PAPERCLIP_CURSOR_CLOUD_CONFIG_PATH",
   "PAPERCLIP_CURSOR_CLOUD_ARTIFACT_ROOT",
   "PAPERCLIP_CURSOR_CLOUD_RELAY_SOCKET_PATH",

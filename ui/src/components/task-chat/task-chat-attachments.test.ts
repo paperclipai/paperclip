@@ -8,6 +8,7 @@ import {
   hydrateAttachmentRefs,
   isImageAttachment,
   isImageFilename,
+  partitionMessageImageEmbeds,
   stripStandaloneImageEmbeds,
 } from "./task-chat-attachments";
 
@@ -147,6 +148,20 @@ describe("extractAttachmentRefs", () => {
       { name: "weird [name].txt", url: "/api/assets/a1/content?download=1" },
     ]);
   });
+
+  it("strips inline markdown formatting like backticks from extracted link labels while keeping underscores in filenames", () => {
+    const body = [
+      "[`/issues` (`CoordinatorTasks`) — Light mode](/api/attachments/a1/content)",
+      "[**Summary** (`my_report_v2.pdf`)](/api/attachments/a2/content)",
+      "[my_file_name.png](/api/attachments/a3/content)",
+    ].join("\n");
+    const { refs } = extractAttachmentRefs(body);
+    expect(refs).toEqual([
+      { name: "/issues (CoordinatorTasks) — Light mode", url: "/api/attachments/a1/content" },
+      { name: "Summary (my_report_v2.pdf)", url: "/api/attachments/a2/content" },
+      { name: "my_file_name.png", url: "/api/attachments/a3/content" },
+    ]);
+  });
 });
 
 describe("extractImageRefs", () => {
@@ -202,5 +217,37 @@ describe("stripStandaloneImageEmbeds", () => {
     expect(
       stripStandaloneImageEmbeds("Done.\n\n![desktop Default](/api/attachments/a/content)"),
     ).toBe("Done.");
+  });
+});
+
+describe("partitionMessageImageEmbeds", () => {
+  it("keeps interleaved images inline in bodyText without promoting them to the footer", () => {
+    const body = [
+      "Before:",
+      "",
+      "![before.png](/api/attachments/a/content)",
+      "",
+      "After:",
+      "",
+      "![after.png](/api/attachments/b/content)",
+    ].join("\n");
+
+    const partitioned = partitionMessageImageEmbeds(body);
+    expect(partitioned.bodyText).toBe(body);
+    expect(partitioned.promotedImageRefs).toEqual([]);
+    expect(partitioned.inlineImageRefs).toEqual([
+      { name: "before.png", url: "/api/attachments/a/content" },
+      { name: "after.png", url: "/api/attachments/b/content" },
+    ]);
+  });
+
+  it("promotes trailing-only standalone embeds to the footer strip", () => {
+    const body = "Check this out\n\n![shot.png](/api/attachments/a/content)";
+    const partitioned = partitionMessageImageEmbeds(body);
+    expect(partitioned.bodyText).toBe("Check this out");
+    expect(partitioned.inlineImageRefs).toEqual([]);
+    expect(partitioned.promotedImageRefs).toEqual([
+      { name: "shot.png", url: "/api/attachments/a/content" },
+    ]);
   });
 });

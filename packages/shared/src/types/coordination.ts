@@ -53,7 +53,7 @@ export type ReviewEventType = (typeof REVIEW_EVENT_TYPES)[number];
 export const RESPONSIBILITY_ACCESS_MODES = ["company_open", "restricted"] as const;
 export type ResponsibilityAccessMode = (typeof RESPONSIBILITY_ACCESS_MODES)[number];
 
-export const RESPONSIBILITY_PERMISSION_PRINCIPAL_TYPES = ["user", "agent", "member_role"] as const;
+export const RESPONSIBILITY_PERMISSION_PRINCIPAL_TYPES = ["user", "agent", "member_role", "team"] as const;
 export type ResponsibilityPermissionPrincipalType =
   (typeof RESPONSIBILITY_PERMISSION_PRINCIPAL_TYPES)[number];
 
@@ -484,12 +484,17 @@ export interface ResponsibilityCoordinationOverview {
       health: "on_track" | "at_risk" | "behind" | "not_measured";
       updatedAt: string | null;
       metricSummary?: ResponsibilityMetricSummary | null;
+      source?: "bar" | "metric";
     } | null;
     permissions?: ResponsibilityPermissionDto[];
     effectivePermissions: {
       read: boolean;
       edit: boolean;
       manage: boolean;
+    };
+    detailPermissions?: {
+      edit: boolean;
+      delete: boolean;
     };
   };
   routines: ResponsibilityCoordinationRoutineSummary[];

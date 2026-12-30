@@ -27,18 +27,31 @@ const oauthErrors: ErrorRequestHandler = (error, _req, res, next) => {
 };
 
 /** Bounded in-process abuse guard; public deployments must also rate limit at their edge. */
-function authRateLimit(): RequestHandler {
+export function authRateLimit(options?: { maxRequests?: number; windowMs?: number; maxEntries?: number; now?: () => number }): RequestHandler {
+  const maxRequests = options?.maxRequests ?? 60;
+  const windowMs = options?.windowMs ?? 60_000;
+  const maxEntries = options?.maxEntries ?? 10_000;
+  const clock = options?.now ?? Date.now;
+  const retryAfter = String(Math.ceil(windowMs / 1000));
   const windows = new Map<string, { count: number; until: number }>();
   return (req, res, next) => {
-    const now = Date.now();
+    const now = clock();
     for (const [key, value] of windows) if (value.until <= now) windows.delete(key);
     const key = req.ip ?? req.socket.remoteAddress ?? "unknown";
     let entry = windows.get(key);
-    if (!entry) {
-      if (windows.size >= 10000) { res.status(429).json({ error: "temporarily_unavailable" }); return; }
-      entry = { count: 0, until: now + 60_000 }; windows.set(key, entry);
+    if (entry) {
+      windows.delete(key);
+      windows.set(key, entry);
+    } else {
+      while (windows.size >= maxEntries) {
+        const oldest = windows.keys().next().value;
+        if (oldest === undefined) break;
+        windows.delete(oldest);
+      }
+      entry = { count: 0, until: now + windowMs };
+      windows.set(key, entry);
     }
-    if (++entry.count > 60) { res.setHeader("Retry-After", "60"); res.status(429).json({ error: "temporarily_unavailable" }); return; }
+    if (++entry.count > maxRequests) { res.setHeader("Retry-After", retryAfter); res.status(429).json({ error: "temporarily_unavailable" }); return; }
     next();
   };
 }
@@ -91,10 +104,18 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
     });
   }
   router.use(oauthPath, authRateLimit(), express.urlencoded({ extended: false, limit: "16kb" }));
-  router.post(oauthPath + "/register", async (req, res) => res.status(201).json(await oauth.register(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown")));
+  router.post(oauthPath + "/register", authRateLimit({ maxRequests: 10 }), async (req, res) => res.status(201).json(await oauth.register(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown")));
   router.post(oauthPath + "/device_authorization", async (req, res) => {
     try {
-      const mint = verifyMcpDeviceMintContext(req, oauth.config.resource, req.body);
+      const brokerInstanceId = agentConnection && typeof oauth.resolveBrokerInstanceId === "function"
+        ? await oauth.resolveBrokerInstanceId()
+        : undefined;
+      const mint = verifyMcpDeviceMintContext(
+        req,
+        oauth.config.resource,
+        req.body,
+        brokerInstanceId !== undefined ? { instanceId: brokerInstanceId } : undefined,
+      );
       res.json(await oauth.deviceAuthorize(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown", mint));
     } catch (error) {
       if (error instanceof HttpError && error.status === 401) {
@@ -103,7 +124,7 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
       throw error;
     }
   });
-  router.get(oauthPath + "/authorize", async (req, res) => res.redirect(303, await oauth.authorize(req.query, req.ip ?? req.socket.remoteAddress ?? "unknown")));
+  router.get(oauthPath + "/authorize", authRateLimit({ maxRequests: 20 }), async (req, res) => res.redirect(303, await oauth.authorize(req.query, req.ip ?? req.socket.remoteAddress ?? "unknown")));
   router.post(oauthPath + "/token", async (req, res) => res.json(await oauth.token(req.body ?? {})));
   router.post(oauthPath + "/revoke", async (req, res) => {
     if (typeof req.body?.token !== "string" || typeof req.body?.client_id !== "string") throw new McpOAuthError("invalid_request", "A token and client_id are required.");
@@ -185,25 +206,27 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
       if (!req.is("application/json")) { fail(-32600, "Use application/json."); return; }
       try {
         let result: Record<string, unknown>;
+        const eventMethod = method === "server/discover" || method.startsWith("events/");
+        const availableEvents = eventMethod && events && await events.availableTo(principal) ? events : undefined;
         switch (method) {
-          case "server/discover": result = { supportedVersions: ["2026-07-28"], capabilities: { tools: {}, ...(events ? { events: {} } : {}) } }; break;
+          case "server/discover": result = { supportedVersions: ["2026-07-28"], capabilities: { tools: {}, ...(availableEvents ? { events: {} } : {}) } }; break;
           case "tools/list": result = await listTools(); break;
           case "tools/call": result = await callTool(CallToolRequestSchema.parse(envelope.data)); break;
           case "events/list":
-            if (!events) { fail(-32601, "Events are unavailable."); return; }
+            if (!availableEvents) { fail(-32601, "Events are unavailable."); return; }
             if (params.cursor != null) { fail(-32602, "Invalid event catalog cursor."); return; }
-            result = { events: events.definitions }; break;
+            result = { events: availableEvents.definitions }; break;
           case "events/subscribe": {
-            if (!events) { fail(-32601, "Events are unavailable."); return; }
+            if (!availableEvents) { fail(-32601, "Events are unavailable."); return; }
             // The broker supplies its original access proof only for hosted subscriptions.
             // It is validated against the selected verified issuer before being retained encrypted.
             const rawAuthority=meta["ai.paperclip/cloudAuthority"],authority = cloudEventAuthoritySchema.safeParse(rawAuthority);
             if(rawAuthority!==undefined&&!authority.success)throw new McpEventError(-32602,"Invalid hosted subscription authority.");
-            result = await events.subscribe(principal!, params, authority.success ? authority.data : undefined); break;
+            result = await availableEvents.subscribe(principal!, params, authority.success ? authority.data : undefined); break;
           }
           case "events/unsubscribe":
-            if (!events) { fail(-32601, "Events are unavailable."); return; }
-            result = await events.unsubscribe(principal!, params); break;
+            if (!availableEvents) { fail(-32601, "Events are unavailable."); return; }
+            result = await availableEvents.unsubscribe(principal!, params); break;
           default: fail(-32601, "Method not found."); return;
         }
         res.json({ jsonrpc: "2.0", id: envelope.data.id, result: { ...result, resultType: "complete", _meta: { "io.modelcontextprotocol/serverInfo": { name: "paperclip", version: "0.1.0" } } } });
@@ -271,14 +294,14 @@ export function publicMcpManagementRoutes(oauth: PublicMcpOAuth, agentOAuth?: Pu
   });
   router.post(["/mcp/requests/:id/dot-pairing/preview", "/dot-mcp/requests/:id/dot-pairing/preview"], sameOrigin, authRateLimit(), async (req, res) => {
     const parsed = z.object({ pairingCode: z.string().regex(/^[A-Za-z0-9_-]{32}$/) }).strict().safeParse(req.body);
-    if (!parsed.success) throw new McpOAuthError("invalid_request", "Enter the one-use code from the Dot setup prompt.");
+    if (!parsed.success) throw new McpOAuthError("invalid_request", "Enter the one-use code from the agent setup page.");
     res.json(await (await requestOAuth(String(req.params.id), req.path.startsWith("/dot-mcp/"))).describeDotPairing(String(req.params.id), parsed.data.pairingCode));
   });
   router.post(["/mcp/requests/:id/dot-pairing", "/dot-mcp/requests/:id/dot-pairing"], sameOrigin, authRateLimit(), async (req, res) => {
     // The code itself approves the connection, so the service never sees who opened the page.
     if (isCloudSupportSession(req.actor)) throw new McpOAuthError("access_denied", SUPPORT_SESSION_CREDENTIALS_MESSAGE, 403);
     const parsed = z.object({ pairingCode: z.string().regex(/^[A-Za-z0-9_-]{32}$/) }).strict().safeParse(req.body);
-    if (!parsed.success) throw new McpOAuthError("invalid_request", "Enter the one-use code from the Dot setup prompt.");
+    if (!parsed.success) throw new McpOAuthError("invalid_request", "Enter the one-use code from the agent setup page.");
     res.json(await (await requestOAuth(String(req.params.id), req.path.startsWith("/dot-mcp/"))).consentDotPairing(String(req.params.id), parsed.data.pairingCode));
   });
   router.post("/mcp/requests/:id/consent", realUser, sameOrigin, async (req, res) => {

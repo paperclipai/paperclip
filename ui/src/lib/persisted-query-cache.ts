@@ -5,6 +5,7 @@ import { markCachedSession, verifyCachedSession, hasUnverifiedSession } from "./
 import { isLiveReconciledQuery, LIVE_EVENT_FREE_STALE_TIME_MS } from "./live-reconcile";
 import { queryKeys } from "./queryKeys";
 import { createUuid } from "./uuid";
+import { subscribeToQueryState } from "./query-cache-events";
 
 export const QUERY_CACHE_PREFIX = "paperclip:query-cache:v1:";
 export const QUERY_CACHE_ACTIVE = `${QUERY_CACHE_PREFIX}active`;
@@ -69,8 +70,8 @@ function queryDisplayData(key: readonly unknown[], data: unknown, denied: Readon
 
 /** Saved recent comments per task: the latest ones, enough for the first frame. */
 export const SAVED_TASK_CHAT_MAX_COMMENTS = 50;
-/** Saved chat bytes per task; a larger task opens through the bootstrap as before. */
-export const SAVED_TASK_CHAT_MAX_TASK_BYTES = 192 * 1024;
+/** Saved chat bytes per task. A larger chat keeps fewer comments; one that still does not fit opens through the bootstrap. */
+export const SAVED_TASK_CHAT_MAX_TASK_BYTES = 384 * 1024;
 /** Byte budget for the persisted comments slice within a task's saved chat budget. */
 export const SAVED_TASK_CHAT_MAX_COMMENTS_BYTES = 144 * 1024;
 /** Saved chat bytes per user across companies, newest tasks first. Keeps room for the rest of the cache. */
@@ -98,7 +99,7 @@ export function taskChatFirstFrameRef(key: readonly unknown[]): string | null {
   }
 }
 
-function boundedChatData(key: readonly unknown[], data: unknown): unknown {
+function boundedChatData(key: readonly unknown[], data: unknown, maxCommentsBytes = SAVED_TASK_CHAT_MAX_COMMENTS_BYTES): unknown {
   const recent = object(data);
   if (key[1] !== "comments" || !Array.isArray(recent?.comments) || recent.comments.length === 0) return data;
   // The window is chronological; keep its newest comments within both the
@@ -111,13 +112,41 @@ function boundedChatData(key: readonly unknown[], data: unknown): unknown {
   let usedBytes = JSON.stringify(capped[start]).length;
   for (let i = capped.length - 2; i >= 0; i -= 1) {
     const nextBytes = JSON.stringify(capped[i]).length + 1;
-    if (usedBytes + nextBytes > SAVED_TASK_CHAT_MAX_COMMENTS_BYTES) break;
+    if (usedBytes + nextBytes > maxCommentsBytes) break;
     usedBytes += nextBytes;
     start = i;
   }
   if (start === 0 && capped.length === recent.comments.length) return data;
   const comments = capped.slice(start);
   return { ...recent, comments, hasMore: true, oldestCommentId: object(comments[0])?.id ?? null };
+}
+
+type SavedChatRead = DehydratedState["queries"][number];
+const savedBytes = (query: SavedChatRead) => JSON.stringify(query).length;
+
+function fitTaskChat(reads: readonly SavedChatRead[], maxBytes: number): { reads: SavedChatRead[]; bytes: number } | null {
+  const total = (queries: readonly SavedChatRead[]) => queries.reduce((sum, query) => sum + savedBytes(query), 0);
+  const replaceData = (query: SavedChatRead, data: unknown): SavedChatRead => ({ ...query, state: { ...query.state, data } });
+  let fitted = [...reads];
+  let bytes = total(fitted);
+  if (bytes <= maxBytes) return { reads: fitted, bytes };
+  fitted = fitted.map(query => {
+    const window = query.queryKey[1] === "runs" ? object(query.state.data) : null;
+    if (!window?.omittedRecentRuns) return query;
+    const { omittedRecentRuns: _omitted, ...kept } = window;
+    return replaceData(query, kept);
+  });
+  bytes = total(fitted);
+  if (bytes <= maxBytes) return { reads: fitted, bytes };
+  const isComments = (query: SavedChatRead) => query.queryKey[1] === "comments";
+  const windows = fitted.filter(isComments);
+  if (windows.length === 0) return null;
+  const commentBytes = windows.reduce((sum, query) => sum + JSON.stringify(object(query.state.data)?.comments ?? []).length, 0);
+  const share = Math.floor((maxBytes - (bytes - commentBytes)) / windows.length) - 256;
+  if (share <= 0) return null;
+  fitted = fitted.map(query => isComments(query) ? replaceData(query, boundedChatData(query.queryKey, query.state.data, share)) : query);
+  bytes = total(fitted);
+  return bytes <= maxBytes ? { reads: fitted, bytes } : null;
 }
 
 /** Task ref (lowercase) → company, from saved or cached task records. */
@@ -255,10 +284,17 @@ export function persistedQueryScope(key: readonly unknown[], data: unknown, user
   if (key.length === 1 && root === "health") return null;
   if (root === "companies" && second === "list" && third === userId && key.length === 3) return null;
   if (root === "access" && second === "current-board-access" && third === userId && key.length === 3 && object(data)?.userId === userId) return null;
-  if (root === "instance" && key.length === 2 && ["experimental-settings", "general-settings"].includes(String(second))) return null;
+  if (root === "instance" && key.length === 2 && second === "experimental-settings") {
+    const settings = object(data);
+    return settings?.canUseThreeColumnDecisionInbox || settings?.enableThreeColumnDecisionInbox ? undefined : null;
+  }
+  if (root === "instance" && key.length === 2 && second === "general-settings") return null;
   if (root === "workspace-preferences" && second === userId && key.length === 2 && object(data)?.userId === userId) return null;
   if (root === "sidebar-preferences" && second === "company-order" && third === userId && key.length === 3) return null;
   if (root === "plugins" && second === "ui-contributions" && key.length === 2) return null;
+  if (root === "sidebar-preferences" && second === "pinned-navigation" && key.length === 4 && key[3] === userId) {
+    return typeof third === "string" && companyIds.includes(third) ? third : undefined;
+  }
   if (root === "issues" && second === "detail" && (key.length === 3 || (key.length === 4 && key[3] === "core"))) {
     const companyId = object(data)?.companyId;
     return typeof companyId === "string" && companyIds.includes(companyId) ? companyId : undefined;
@@ -469,7 +505,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     let data = queryDisplayData(query.queryKey, query.state.data, deniedIssues);
     if (hashKey(query.queryKey) === hashKey(queryKeys.auth.session)) {
       const user = object(object(data)?.user)!;
-      data = { session: { userId }, user: { id: userId, name: user.name, email: user.email, image: user.image }, sentryDsn: null };
+      data = { session: { userId }, user: { id: userId, name: user.name, email: user.email, image: user.image } };
     } else if (Array.isArray(object(data)?.pages)) {
       const value = object(data)!;
       data = { ...value, pages: (value.pages as unknown[]).slice(0, 1), pageParams: (value.pageParams as unknown[] | undefined)?.slice(0, 1) };
@@ -501,6 +537,8 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     }
   };
   const isFreshLiveEventFree = (query: SavedQuery) => {
+    if (query.queryKey[0] === "instance" && query.queryKey[1] === "experimental-settings"
+      && object(query.state.data)?.enableThreeColumnDecisionInbox === false) return false;
     const ageMs = now() - query.state.dataUpdatedAt;
     return !isLiveReconciledQuery(query) && !query.state.isInvalidated && ageMs >= 0 && ageMs < LIVE_EVENT_FREE_STALE_TIME_MS;
   };
@@ -605,22 +643,24 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       const ref = taskChatFirstFrameRef(query.queryKey);
       return ref === null ? null : taskIdentity.get(ref.toLowerCase()) ?? "";
     };
-    const chatBytes = new Map<string, number>();
+    const chatReads = new Map<string, SavedQuery[]>();
     for (const query of projected) {
       const task = chatTaskOf(query);
-      if (task) chatBytes.set(task, (chatBytes.get(task) ?? 0) + JSON.stringify(query).length);
+      if (task) chatReads.set(task, [...(chatReads.get(task) ?? []), query]);
     }
-    const savedChatTasks = new Set<string>();
+    const savedChat = new Map<string, SavedQuery>();
     let chatTotal = 0;
     for (const task of issueIds) {
-      const bytes = chatBytes.get(task);
-      if (bytes === undefined || bytes > SAVED_TASK_CHAT_MAX_TASK_BYTES || chatTotal + bytes > SAVED_TASK_CHAT_MAX_BYTES) continue;
-      chatTotal += bytes;
-      savedChatTasks.add(task);
+      const reads = chatReads.get(task);
+      const fitted = reads && fitTaskChat(reads, Math.min(SAVED_TASK_CHAT_MAX_TASK_BYTES, SAVED_TASK_CHAT_MAX_BYTES - chatTotal));
+      if (!fitted) continue;
+      chatTotal += fitted.bytes;
+      for (const query of fitted.reads) savedChat.set(query.queryHash, query);
     }
-    const queries = projected.filter(query => {
-      const task = chatTaskOf(query);
-      return task === null || savedChatTasks.has(task);
+    const queries = projected.flatMap(query => {
+      if (chatTaskOf(query) === null) return [query];
+      const saved = savedChat.get(query.queryHash);
+      return saved ? [saved] : [];
     });
     let written = 0;
     try {
@@ -680,7 +720,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       return storageKeys(storage).some(key => key.startsWith(prefix) && key !== recordKey(owner!, null) && !kept.has(key));
     } catch { return true; }
   };
-  const unsubscribe = client.getQueryCache().subscribe(event => {
+  const unsubscribe = subscribeToQueryState(client, event => {
     if (disposed) return;
     // Any answer or local write replaces what was restored.
     if (event.type === "updated" && event.action.type === "success") restoredReads.get(client)?.delete(event.query.queryHash);

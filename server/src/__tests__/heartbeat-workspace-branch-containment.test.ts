@@ -107,9 +107,9 @@ const adapterExecute = vi.hoisted(() =>
 
 const mockCaptureRunFailure = vi.hoisted(() => vi.fn());
 
-vi.mock("../sentry.ts", async () => {
-  const actual = await vi.importActual<typeof import("../sentry.ts")>("../sentry.ts");
-  return { ...actual, captureRunFailure: mockCaptureRunFailure };
+vi.mock("../error-reporter.js", async () => {
+  const actual = await vi.importActual<typeof import("../error-reporter.js")>("../error-reporter.js");
+  return { ...actual, reportServerRunFailure: mockCaptureRunFailure };
 });
 
 vi.mock("../adapters/index.js", () => ({
