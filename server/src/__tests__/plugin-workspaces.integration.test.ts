@@ -2898,5 +2898,76 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(settled.metadata?.workspaceProviderRemoved).toBe(true);
       expect(settled.metadata).not.toHaveProperty("terminalCleanupRetry");
     });
+
+    it("honors a saved 24h inspection hold on closed idle-expired retries before recheckAt", async () => {
+      const f = await fixture();
+      const workspace = (await preparePluginWorkspace(db, f.workers, f.input))!;
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+      await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, f.issueId));
+      let clock = Date.now();
+      const tenDaysAgo = new Date(clock - 10 * 24 * 60 * 60 * 1000);
+      await db
+        .update(executionWorkspaces)
+        .set({
+          status: "cleanup_failed",
+          closedAt: tenDaysAgo,
+          cleanupReason: "idle_expired | transient error",
+          lastUsedAt: tenDaysAgo,
+          updatedAt: tenDaysAgo,
+        })
+        .where(eq(executionWorkspaces.id, workspace.id));
+
+      let inspectCalls = 0;
+      const dirtyWorkers = {
+        getWorker: f.workers.getWorker,
+        call: async (...args: Parameters<WorkspaceWorkers["call"]>) => {
+          if ((args[2] as any).operation.kind === "inspect") {
+            inspectCalls += 1;
+            const base = await f.workers.call(...args);
+            return {
+              ...(base as Record<string, unknown>),
+              hasDirtyTrackedFiles: true,
+              hasLocalOnlyData: true,
+            };
+          }
+          return f.workers.call(...args);
+        },
+      } as unknown as WorkspaceWorkers;
+
+      const svc = executionWorkspaceService(db, {
+        pluginWorkerManager: dirtyWorkers,
+        now: () => new Date(clock),
+      });
+      const sweep = () =>
+        svc.sweepTerminalWorkspaces(100, undefined, {
+          targets: { workspaceIds: [workspace.id], issueIds: [] },
+        });
+
+      expect(await sweep()).toMatchObject({ skippedUndelivered: 1, archived: 0 });
+      expect(inspectCalls).toBe(1);
+
+      // A subsequent sweep (even from a fresh service instance) before recheckAt
+      // must honor the saved hold without calling inspect again.
+      clock += 60 * 60 * 1000;
+      const restartedSvc = executionWorkspaceService(db, {
+        pluginWorkerManager: dirtyWorkers,
+        now: () => new Date(clock),
+      });
+      expect(
+        await restartedSvc.sweepTerminalWorkspaces(100, undefined, {
+          targets: { workspaceIds: [workspace.id], issueIds: [] },
+        }),
+      ).toMatchObject({ skippedBackoff: 1, archived: 0 });
+      expect(inspectCalls).toBe(1);
+
+      // After 24h, it re-inspects.
+      clock += 24 * 60 * 60 * 1000;
+      expect(
+        await restartedSvc.sweepTerminalWorkspaces(100, undefined, {
+          targets: { workspaceIds: [workspace.id], issueIds: [] },
+        }),
+      ).toMatchObject({ skippedUndelivered: 1, archived: 0 });
+      expect(inspectCalls).toBe(2);
+    });
   },
 );

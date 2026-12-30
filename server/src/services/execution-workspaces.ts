@@ -2786,56 +2786,99 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     return active.length > 0;
   }
 
-  async function pluginWorkspaceHasActiveHolders(
-    workspace: Pick<ExecutionWorkspaceRow, "id" | "companyId" | "sourceIssueId">,
-  ): Promise<boolean> {
-    if (await workspaceHasActiveRun(workspace)) return true;
-    const [issueOrContextRun, lease, operation, runtimeService] = await Promise.all([
-      db
-        .select({ id: heartbeatRuns.id })
-        .from(heartbeatRuns)
-        .where(and(
-          eq(heartbeatRuns.companyId, workspace.companyId),
-          inArray(heartbeatRuns.status, ["queued", "running"]),
-          or(
-            ...(workspace.sourceIssueId
-              ? [eq(heartbeatRuns.issueId, workspace.sourceIssueId), eq(heartbeatRuns.nativeIssueId, workspace.sourceIssueId)]
-              : []),
-            sql`${heartbeatRuns.issueId} IN (SELECT id FROM ${issues} WHERE company_id = ${workspace.companyId} AND execution_workspace_id = ${workspace.id})`,
-            sql`${heartbeatRuns.nativeIssueId} IN (SELECT id FROM ${issues} WHERE company_id = ${workspace.companyId} AND execution_workspace_id = ${workspace.id})`,
-            sql`${heartbeatRuns.contextSnapshot} ? 'executionWorkspaceId' AND ${heartbeatRuns.contextSnapshot}->>'executionWorkspaceId' = ${workspace.id}`,
-          ),
-        ))
-        .limit(1),
-      db
-        .select({ id: environmentLeases.id })
-        .from(environmentLeases)
-        .where(and(
-          eq(environmentLeases.companyId, workspace.companyId),
-          eq(environmentLeases.executionWorkspaceId, workspace.id),
-          sql`(${environmentLeases.releasedAt} IS NULL OR ${environmentLeases.status} IN ('active', 'pending_cleanup') OR ${environmentLeases.cleanupStatus} = 'failed')`,
-        ))
-        .limit(1),
-      db
-        .select({ id: workspaceOperations.id })
-        .from(workspaceOperations)
-        .where(and(
-          eq(workspaceOperations.companyId, workspace.companyId),
-          eq(workspaceOperations.executionWorkspaceId, workspace.id),
-          inArray(workspaceOperations.status, ["pending", "running"]),
-        ))
-        .limit(1),
-      db
-        .select({ id: workspaceRuntimeServices.id })
-        .from(workspaceRuntimeServices)
-        .where(and(
-          eq(workspaceRuntimeServices.companyId, workspace.companyId),
-          eq(workspaceRuntimeServices.executionWorkspaceId, workspace.id),
-          ne(workspaceRuntimeServices.status, "stopped"),
-        ))
-        .limit(1),
+  async function readPagePluginWorkspaceActiveHolders(
+    workspaces: Array<Pick<ExecutionWorkspaceRow, "id" | "companyId" | "sourceIssueId">>,
+  ): Promise<Set<string>> {
+    if (workspaces.length === 0) return new Set<string>();
+    const pairs = workspaces.map((workspace) => ({
+      id: workspace.id,
+      companyId: workspace.companyId,
+      sourceIssueId: workspace.sourceIssueId,
+    }));
+    const pairsJson = JSON.stringify(pairs);
+    const [runRows, leaseRows, operationRows, runtimeServiceRows] = await Promise.all([
+      db.execute<{ id: string }>(sql`
+        WITH candidate AS (
+          SELECT id, "companyId" AS company_id, "sourceIssueId" AS source_issue_id
+          FROM jsonb_to_recordset(${pairsJson}::jsonb) AS w(id uuid, "companyId" uuid, "sourceIssueId" uuid)
+        )
+        SELECT c.id::text AS id
+        FROM candidate c
+        JOIN ${heartbeatRuns} live_run
+          ON live_run.company_id = c.company_id
+          AND live_run.status IN ('queued', 'running')
+          AND live_run.issue_id = c.source_issue_id
+        UNION
+        SELECT c.id::text AS id
+        FROM candidate c
+        JOIN ${heartbeatRuns} live_run
+          ON live_run.company_id = c.company_id
+          AND live_run.status IN ('queued', 'running')
+          AND live_run.native_issue_id = c.source_issue_id
+        UNION
+        SELECT c.id::text AS id
+        FROM candidate c
+        JOIN ${issues} linked
+          ON linked.company_id = c.company_id
+          AND linked.execution_workspace_id = c.id
+        JOIN ${heartbeatRuns} live_run
+          ON live_run.company_id = c.company_id
+          AND live_run.status IN ('queued', 'running')
+          AND live_run.issue_id = linked.id
+        UNION
+        SELECT c.id::text AS id
+        FROM candidate c
+        JOIN ${issues} linked
+          ON linked.company_id = c.company_id
+          AND linked.execution_workspace_id = c.id
+        JOIN ${heartbeatRuns} live_run
+          ON live_run.company_id = c.company_id
+          AND live_run.status IN ('queued', 'running')
+          AND live_run.native_issue_id = linked.id
+        UNION
+        SELECT c.id::text AS id
+        FROM candidate c
+        JOIN ${heartbeatRuns} live_run
+          ON live_run.company_id = c.company_id
+          AND live_run.status IN ('queued', 'running')
+          AND live_run.context_snapshot ? 'executionWorkspaceId'
+          AND live_run.context_snapshot ->> 'executionWorkspaceId' = c.id::text
+      `),
+      db.execute<{ id: string }>(sql`
+        SELECT DISTINCT w.id::text AS id
+        FROM jsonb_to_recordset(${pairsJson}::jsonb) AS w(id uuid, "companyId" uuid, "sourceIssueId" uuid)
+        JOIN ${environmentLeases} lease
+          ON lease.company_id = w."companyId"
+          AND lease.execution_workspace_id = w.id
+          AND (
+            lease.released_at IS NULL
+            OR lease.status IN ('active', 'pending_cleanup')
+            OR lease.cleanup_status = 'failed'
+          )
+      `),
+      db.execute<{ id: string }>(sql`
+        SELECT DISTINCT w.id::text AS id
+        FROM jsonb_to_recordset(${pairsJson}::jsonb) AS w(id uuid, "companyId" uuid, "sourceIssueId" uuid)
+        JOIN ${workspaceOperations} op
+          ON op.company_id = w."companyId"
+          AND op.execution_workspace_id = w.id
+          AND op.status IN ('pending', 'running')
+      `),
+      db.execute<{ id: string }>(sql`
+        SELECT DISTINCT w.id::text AS id
+        FROM jsonb_to_recordset(${pairsJson}::jsonb) AS w(id uuid, "companyId" uuid, "sourceIssueId" uuid)
+        JOIN ${workspaceRuntimeServices} svc
+          ON svc.company_id = w."companyId"
+          AND svc.execution_workspace_id = w.id
+          AND svc.status <> 'stopped'
+      `),
     ]);
-    return issueOrContextRun.length > 0 || lease.length > 0 || operation.length > 0 || runtimeService.length > 0;
+    return new Set([
+      ...runRows.map((row) => row.id),
+      ...leaseRows.map((row) => row.id),
+      ...operationRows.map((row) => row.id),
+      ...runtimeServiceRows.map((row) => row.id),
+    ]);
   }
 
   type FenceableWorkspaceRow = {
@@ -4264,8 +4307,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       if (targets) for (const id of [...targets.workspaceIds, ...candidates.map(candidate => candidate.workspace.id)]) terminalWorkspaceDeadlines.delete(id);
       const readinessByWorkingTree = new Map<string, ReturnType<typeof inspectWorkspace>>();
       const pageWorkspaces = candidates.map(candidate => candidate.workspace);
-      const [pageIssueTrees, pageActiveRunWorkspaces, pageLinkedIssueIds] = await Promise.all([
-        readPageIssueTrees(pageWorkspaces), readPageActiveRunWorkspaces(pageWorkspaces),
+      const pagePluginWorkspaces = pageWorkspaces.filter(workspace => workspace.providerType === "plugin");
+      const [pageIssueTrees, pageActiveRunWorkspaces, pagePluginActiveHolderWorkspaces, pageLinkedIssueIds] = await Promise.all([
+        readPageIssueTrees(pageWorkspaces),
+        readPageActiveRunWorkspaces(pageWorkspaces),
+        readPagePluginWorkspaceActiveHolders(pagePluginWorkspaces),
         readPageLinkedIssueIds(pageWorkspaces.filter(workspace => workspace.metadata?.[TERMINAL_WORKSPACE_HOLD_KEY] !== undefined))]);
       // Clear a persisted hold that a hint or a malformed record has ended, so
       // the reset survives this process and the hint entry can be pruned.
@@ -4322,7 +4368,18 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             result.skippedBackoff += 1;
             return true;
           }
-          if (pageActiveRunWorkspaces.has(workspace.id) || await pluginWorkspaceHasActiveHolders(workspace)) {
+          workspace = await releaseEndedTerminalHold(workspace);
+          const holdFingerprint = idlePluginHoldFingerprint(workspace);
+          const priorHold = !workspace.metadata?.workspaceProviderRemoval
+            ? readTerminalWorkspaceHold(workspace.metadata, generation)
+            : null;
+          if (priorHold && priorHold.fingerprint === holdFingerprint
+            && priorHold.recheckAt !== null && Date.parse(priorHold.recheckAt) > now().getTime()) {
+            terminalWorkspaceDeadlines.set(workspace.id, Date.parse(priorHold.recheckAt));
+            result.skippedBackoff += 1;
+            return true;
+          }
+          if (pageActiveRunWorkspaces.has(workspace.id) || pagePluginActiveHolderWorkspaces.has(workspace.id)) {
             result.skippedActiveRun += 1;
             terminalWorkspaceDeadlines.delete(workspace.id);
             return true;
@@ -4348,13 +4405,16 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
                 inspection.isMergedIntoBase === true;
               if (hasLocalData || !remotelyRecoverable) {
                 const inspectionStartedAt = now().getTime();
+                const keepReason = hasLocalData ? "local_data" as const : "unmerged" as const;
+                const checks = priorHold?.reason === keepReason && priorHold.fingerprint === holdFingerprint
+                  && priorHold.headSha === inspection.headSha ? priorHold.checks + 1 : 1;
                 const recheckAt = inspectionStartedAt + PLUGIN_WORKSPACE_IDLE_HOLD_RECHECK_MS;
                 const hold: TerminalWorkspaceHold = {
                   generation,
-                  fingerprint: idlePluginHoldFingerprint(workspace),
-                  reason: hasLocalData ? "local_data" : "unmerged",
+                  fingerprint: holdFingerprint,
+                  reason: keepReason,
                   headSha: inspection.headSha,
-                  checks: 1,
+                  checks,
                   checkedAt: new Date(inspectionStartedAt).toISOString(),
                   recheckAt: new Date(recheckAt).toISOString(),
                 };
@@ -4363,6 +4423,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
                 terminalWorkspaceDeadlines.set(workspace.id, recheckAt);
                 result.skippedUndelivered += 1;
                 return true;
+              }
+              if (workspace.metadata?.[TERMINAL_WORKSPACE_HOLD_KEY] !== undefined) {
+                await clearTerminalWorkspaceHold(db, workspace.id);
+                const metadata = { ...workspace.metadata };
+                delete metadata[TERMINAL_WORKSPACE_HOLD_KEY];
+                workspace = { ...workspace, metadata };
               }
               expectedHeadSha = inspection.headSha;
             }
@@ -4408,6 +4474,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedBackoff += 1;
           return true;
         }
+        workspace = await releaseEndedTerminalHold(workspace);
         const holdFingerprint = idlePluginHoldFingerprint(workspace);
         const priorHold = readTerminalWorkspaceHold(workspace.metadata, generation);
         if (priorHold && priorHold.fingerprint === holdFingerprint
@@ -4416,7 +4483,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedBackoff += 1;
           return true;
         }
-        if (pageActiveRunWorkspaces.has(workspace.id) || await pluginWorkspaceHasActiveHolders(workspace)) {
+        if (pageActiveRunWorkspaces.has(workspace.id) || pagePluginActiveHolderWorkspaces.has(workspace.id)) {
           result.skippedActiveRun += 1;
           terminalWorkspaceDeadlines.delete(workspace.id);
           return true;
