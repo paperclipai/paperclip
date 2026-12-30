@@ -20,6 +20,14 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { GITHUB_BOT_TOOLS, githubGuestBotConnectionForSession } from "./chat-github-tools.js";
 
 describe("GitHub review tool contract", () => {
+  it("accepts a comparison list ID and can address every comparison file", () => {
+    const read = GITHUB_BOT_TOOLS.find(tool => tool.name === "read_pull_request")!;
+    expect(read.schema.properties).toMatchObject({
+      page: { type: "integer", minimum: 1, maximum: 300 },
+      listId: { type: "string" },
+    });
+  });
+
   it("discovers the repository-specific finding category constraint", () => {
     const submit = GITHUB_BOT_TOOLS.find(tool => tool.name === "submit_review")!;
     expect(submit.schema).toMatchObject({

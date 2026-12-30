@@ -5366,6 +5366,7 @@ export function createToolGatewayService(
       try {
         const data = await githubChatReviewService(db, fetch, options.stopSupersededGitHubReviewRun)
           .execute(session, tool.upstreamToolName ?? "", parameters, invocationId);
+        if (tool.upstreamToolName === "read_pull_request" && params.section === "changes_since_review") return { data };
         return { content: JSON.stringify(data), data };
       } catch (error) {
         if (error instanceof HttpError) {

@@ -14,6 +14,7 @@ import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import { projectSafeChatPublicationText } from "./chat-publication-projection.js";
 import { githubReviewCheckService } from "./chat-github-checks.js";
 import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
+import { GITHUB_COMPARE_FILE_LIMIT, pageGitHubReviewChanges } from "./chat-channels/github/review-changes.js";
 import { githubReviewSummary } from "./chat-channels/github/review-heading.js";
 import {
   parsePublishGitHubArtifactInput,
@@ -51,7 +52,7 @@ import {
   type GitHubReviewEventContext,
   type GitHubReviewPolicy,
 } from "@paperclipai/shared";
-import { HttpError, conflict, forbidden, notFound } from "../errors.js";
+import { HttpError, badRequest, conflict, forbidden, notFound } from "../errors.js";
 import {
   githubBotRepositoryClient,
   githubBotRequest,
@@ -133,18 +134,17 @@ const hash = (value: unknown) =>
     .digest("hex");
 const marker = (kind: string, key: string) =>
   `<!-- paperclip-${kind}:${hash(key)} -->`;
-const readSchema = z
-  .object({
-    section: z.enum([
-      "metadata",
-      "files",
-      "comments",
-      "reviews",
-      "changes_since_review",
-    ]),
+const readSchema = z.discriminatedUnion("section", [
+  z.object({
+    section: z.enum(["metadata", "files", "comments", "reviews"]),
     page: z.number().int().min(1).max(100).default(1),
-  })
-  .strict();
+  }).strict(),
+  z.object({
+    section: z.literal("changes_since_review"),
+    page: z.number().int().min(1).max(GITHUB_COMPARE_FILE_LIMIT).default(1),
+    listId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  }).strict(),
+]);
 const commentSchema = z
   .object({
     body: z.string().trim().min(1).max(24000),
@@ -834,6 +834,9 @@ export function githubChatReviewService(
         };
       }
       if (parsed.section === "changes_since_review") {
+        if (parsed.page > 1 && !parsed.listId) {
+          throw badRequest("Pass the listId from the first changes_since_review page.");
+        }
         const previous = await githubPreviousAssessment(
           db,
           source.endpoint,
@@ -844,6 +847,10 @@ export function githubChatReviewService(
           return {
             untrusted: true,
             items: [],
+            page: 1,
+            totalItems: 0,
+            hasMore: false,
+            ...(parsed.listId ? { restarted: true } : {}),
             priorReviewedCommit: null,
             reviewedCommit: pull.head.sha,
             guidance:
@@ -854,25 +861,16 @@ export function githubChatReviewService(
           status: string;
           total_commits: number;
         }>(`/compare/${previous.headSha}...${pull.head.sha}?per_page=1&page=1`);
-        const files = comparison.files ?? [];
-        return {
-          untrusted: true,
+        return pageGitHubReviewChanges({
+          files: comparison.files ?? [],
+          policy: source.policy,
           priorReviewedCommit: previous.headSha,
           reviewedCommit: pull.head.sha,
           status: comparison.status,
           totalCommits: comparison.total_commits,
-          items: files.filter(
-            (file) =>
-              !githubReviewPathIsExcluded(file.filename, source.policy) &&
-              !githubReviewPathIsExcluded(
-                file.previous_filename ?? file.filename,
-                source.policy,
-              ),
-          ),
-          potentiallyTruncated: files.length >= 300,
-          guidance:
-            "GitHub limits comparison files to 300. This delta is supporting context; read all current PR files before claiming complete coverage. Force pushes can change ancestry.",
-        };
+          page: parsed.page,
+          listId: parsed.listId,
+        });
       }
       const route =
         parsed.section === "comments"
