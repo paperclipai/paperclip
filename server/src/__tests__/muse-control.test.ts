@@ -1792,6 +1792,19 @@ describe("personal Muse control plane",()=>{
       expect(await read()).not.toHaveProperty("directChatReply");
       const [saved] = await db.select().from(assignments).where(eq(assignments.id, f.assignment.id));
       expect(saved.projection).toEqual(original);
+
+      await db.update(heartbeatRuns).set({ contextSnapshot: context }).where(eq(heartbeatRuns.id, f.runId));
+      const offer = offerControls(f);
+      await offer.identify();
+      expect((await offer.read()).instructions).toContain("accept this offer");
+      expect(await offer.read()).toMatchObject({ status: "already_presented", assignmentId: f.assignment.id,
+        revision: f.assignment.revision, instructions: expect.stringContaining("recoverRevision") });
+      const recovered = await offer.recover();
+      expect(recovered).toMatchObject({ status: "already_presented", original: { text, instructions: original.instructions } });
+      for (const key of ["directChatReply", "chatGuideSha256", "chatGuideReferenceBytes"]) {
+        expect(recovered.original).not.toHaveProperty(key);
+      }
+      expect(f.sent).toHaveLength(0);
     } finally { await f.detach(); }
   });
   it("uses only the current server-derived human-directed run context for native assignment reads",async()=>{
@@ -3686,6 +3699,33 @@ describe("personal Muse control plane",()=>{
       expect(await offer.pickup()).toMatchObject({ items: [{ kind: "assignment" }, { kind: "authority_revoked" }] });
       await expect(offer.accept()).rejects.toThrow();
       await expect(offer.recover()).rejects.toThrow();
+      expect(f.sent).toHaveLength(0);
+    } finally { await f.detach(); }
+  });
+
+  it("keeps an oversized v11 assignment unread after the explicit fallback and still delivers Stop", async () => {
+    const f = await active();
+    const offer = offerControls(f);
+    try {
+      await offer.identify();
+      await db.update(assignments).set({ projection: { ...f.assignment.projection, text: "界".repeat(667_000) } })
+        .where(eq(assignments.id, f.assignment.id));
+      const first = await offer.signal();
+      expect(first.signal).not.toBeNull();
+      const page = await offer.pickup();
+      expect(page).toMatchObject({ items: [{ kind: "assignment", assignmentId: f.assignment.id }] });
+      expect(page).not.toHaveProperty("offer");
+      expect(await offer.read()).toEqual({ status: "offer_too_large", instructions: expect.stringContaining("Stop") });
+      await expect(offer.recover()).rejects.toThrow();
+      await expect(offer.hold()).rejects.toThrow();
+      await offer.rewindSignal();
+      const retry = await offer.signal();
+      expect(retry.signal).not.toBeNull();
+      expect(retry).not.toEqual(first);
+      const stopEventId = randomUUID();
+      await f.port.dispatch({ sourceEventId: stopEventId, payload: { kind: "authority_revoked", binding: f.ref } });
+      expect(await offer.signal()).toEqual(offer.expectedSignal(stopEventId));
+      await expect(offer.read()).rejects.toThrow();
       expect(f.sent).toHaveLength(0);
     } finally { await f.detach(); }
   });
