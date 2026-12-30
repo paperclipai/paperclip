@@ -730,7 +730,6 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
                     version: fastDriver.runtimeSkillPackagesVersion,
                     deadline,
                     cancellation: context?.signal,
-                    workerProcessToken: preparingProcess,
                   },
                   (request, remaining) => {
                     context?.assertOpen();
@@ -1675,7 +1674,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
         const deadline = Date.now() + timeout;
         const { preparePluginAssets } = await import("./native-runtime/plugin-skill-delivery.js");
         return preparePluginAssets(db, { companyId: input.companyId, runId: run.id, agentId: run.agentId },
-          taskId, operation, { version: driver.runtimeSkillPackagesVersion, deadline, cancellation: context?.signal, workerProcessToken: preparingProcess },
+          taskId, operation, { version: driver.runtimeSkillPackagesVersion, deadline, cancellation: context?.signal },
           (request, remaining) => {
             context?.assertOpen();
             if (!preparingProcess || workers.getWorker(plugin.id)?.processToken !== preparingProcess)

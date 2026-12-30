@@ -6,7 +6,6 @@ import {
 } from "@paperclipai/plugin-sdk";
 import { mapWithConcurrency } from "../../lib/map-with-concurrency.js";
 import {
-  canonicalNativeRuntimeContextDigest,
   parseNativeRuntimeContext,
   type NativeRuntimeAssetReference,
 } from "../../vendor/paperclip-runner/index.js";
@@ -16,26 +15,50 @@ import { readLocalManifest } from "./runtime-skill-preservation.js";
 import { stageMissingSkillPackages, type AuthorizedSkillPackage } from "./remote-skill-delivery.js";
 
 type Prepare = Extract<PluginEnvironmentTaskOperation, { kind: "prepare" }>;
+type DirectoryDescription = Awaited<ReturnType<typeof loadDirectory>>;
+type SkillManifestFiles = Awaited<ReturnType<NonNullable<AuthorizedSkillPackage["files"]>>>;
 
-const MAX_STAGED_ASSET_CACHE_ENTRIES = 128;
-const stagedPluginAssetOffers = new Map<string, PluginEnvironmentTaskAssets>();
+const MAX_CACHED_FILE_DESCRIPTIONS = 256;
+const directoryDescriptions = new Map<string, DirectoryDescription>();
+const packageFileDescriptions = new Map<string, SkillManifestFiles>();
 
-function stagedPluginAssetCacheKey(
-  workerProcessToken: unknown,
-  taskId: string,
-  version: 1 | 2,
-  contextDigest: string,
-): string | null {
-  if (typeof workerProcessToken !== "symbol" && typeof workerProcessToken !== "string" && typeof workerProcessToken !== "object") {
-    return null;
+function rememberBounded<T>(cache: Map<string, T>, key: string, value: T): T {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= MAX_CACHED_FILE_DESCRIPTIONS) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
   }
-  return `${taskId}:${version}:${contextDigest}`;
+  cache.set(key, value);
+  return value;
 }
-const stagedPluginAssetProcessTokens = new Map<string, unknown>();
 
-async function directory(bundle: NativeRuntimeAssetReference) {
+async function loadDirectory(bundle: NativeRuntimeAssetReference) {
   const { entries, expected } = await readLocalManifest(bundle);
   return { files: entries, rootPath: expected };
+}
+
+async function directory(bundle: NativeRuntimeAssetReference): Promise<DirectoryDescription> {
+  const key = `${bundle.rootPath}:${bundle.digest}:${bundle.manifestDigest}:${bundle.fileCount}:${bundle.totalBytes}`;
+  const cached = directoryDescriptions.get(key);
+  if (cached) {
+    // Re- verify local root still matches when bundle is local-only without digest drift;
+    // content-addressed digests uniquely identify the immutable file inventory.
+    return rememberBounded(directoryDescriptions, key, cached);
+  }
+  const loaded = await loadDirectory(bundle);
+  return rememberBounded(directoryDescriptions, key, loaded);
+}
+
+async function describePackageFiles(item: AuthorizedSkillPackage): Promise<SkillManifestFiles> {
+  if (!item.files) throw new Error("Missing authorized skill manifest");
+  const key = item.reference.archiveSha256;
+  const cached = packageFileDescriptions.get(key);
+  if (cached) {
+    return rememberBounded(packageFileDescriptions, key, cached);
+  }
+  const loaded = await item.files();
+  return rememberBounded(packageFileDescriptions, key, loaded);
 }
 
 /** Called only after the host has bound the worker, lease, run and project scope.
@@ -45,11 +68,10 @@ export async function preparePluginAssets(
   binding: { companyId: string; runId: string; agentId: string },
   taskId: string,
   operation: Prepare,
-  { version, deadline, cancellation, workerProcessToken }: {
+  { version, deadline, cancellation }: {
     version?: 1 | 2;
     deadline: number;
     cancellation?: AbortSignal;
-    workerProcessToken?: unknown;
   },
   dispatch: (request: Prepare, remainingMs: number) => Promise<unknown>,
 ) {
@@ -67,27 +89,11 @@ export async function preparePluginAssets(
     return parseEnvironmentTaskResult(request, taskId, await dispatch(request, remaining()));
   }
 
-  const cacheKey =
-    (version === 1 || version === 2) && workerProcessToken !== undefined && workerProcessToken !== null
-      ? stagedPluginAssetCacheKey(workerProcessToken, taskId, version, canonicalNativeRuntimeContextDigest(context))
-      : null;
-  if (cacheKey !== null && stagedPluginAssetProcessTokens.get(cacheKey) === workerProcessToken) {
-    const cachedAssets = stagedPluginAssetOffers.get(cacheKey);
-    if (cachedAssets) {
-      const fastResult = await send({ ...operation, assets: cachedAssets });
-      if (fastResult.kind !== "missing_skill_packages") {
-        return fastResult;
-      }
-      stagedPluginAssetOffers.delete(cacheKey);
-      stagedPluginAssetProcessTokens.delete(cacheKey);
-    }
-  }
-
   // The read scope holds a lease on each temporary archive through the final
   // worker reply, without holding a storage I/O slot while the worker runs.
   return withSkillPackageReadScope(db, async () => {
-    // A rollback between selection and dispatch leaves the pinned paths empty.
-    // Use the same authorized installer as a directory-only Runner before RPC.
+    // Always check the current run's saved skill versions and team/source access
+    // before reusing any cached content-addressed file descriptions.
     const packages = version === 1 || version === 2 ? new Map<number, AuthorizedSkillPackage>() : undefined;
     const source = await prepareRuntimeContextSource(db, binding, context, { deferUntilStaged: false, remoteLaunch: true });
     const staged = await source.forStaging(packages);
@@ -106,25 +112,12 @@ export async function preparePluginAssets(
       });
     const assets: PluginEnvironmentTaskAssets = version === 2
       ? { version, instructions, skills: await offer(async item => ({ package: item.reference })) }
-      : { version: 1, instructions, skills: await offer(async item => {
-        if (!item.files) throw new Error("Missing authorized skill manifest");
-        return { files: await item.files(), package: item.reference };
-      }) };
-    const cacheStagedAssets = () => {
-      if (cacheKey === null) return;
-      if (stagedPluginAssetOffers.size >= MAX_STAGED_ASSET_CACHE_ENTRIES) {
-        const oldest = stagedPluginAssetOffers.keys().next().value;
-        if (oldest !== undefined) {
-          stagedPluginAssetOffers.delete(oldest);
-          stagedPluginAssetProcessTokens.delete(oldest);
-        }
-      }
-      stagedPluginAssetOffers.set(cacheKey, assets);
-      stagedPluginAssetProcessTokens.set(cacheKey, workerProcessToken);
-    };
+      : { version: 1, instructions, skills: await offer(async item => ({
+        files: await describePackageFiles(item),
+        package: item.reference,
+      })) };
     const result = await send({ ...operation, assets });
     if (result.kind !== "missing_skill_packages") {
-      cacheStagedAssets();
       return result;
     }
 
@@ -138,12 +131,10 @@ export async function preparePluginAssets(
     for (const index of result.missing) {
       const item = packages.get(index);
       if (item) requested.set(item.reference.archiveSha256, item);
-      else assets.skills[index] = await directory(staged.skills[index]!.bundle);
+      else assets.skills[index] = await loadDirectory(staged.skills[index]!.bundle);
     }
     if (assets.version === 1) {
-      const delivered = await send({ ...operation, assets: { ...assets, archives } });
-      if (delivered.kind !== "missing_skill_packages") cacheStagedAssets();
-      return delivered;
+      return send({ ...operation, assets: { ...assets, archives } });
     }
     // Read manifests after releasing the archive I/O slots. The read scope
     // still owns the temporary files until the worker's final reply.
@@ -152,8 +143,6 @@ export async function preparePluginAssets(
       if (!load) throw new Error("Missing authorized archive manifest");
       return { ...archive, files: await load() };
     });
-    const delivered = await send({ ...operation, assets: { ...assets, archives: deliveries } });
-    if (delivered.kind !== "missing_skill_packages") cacheStagedAssets();
-    return delivered;
+    return send({ ...operation, assets: { ...assets, archives: deliveries } });
   }, signal);
 }
