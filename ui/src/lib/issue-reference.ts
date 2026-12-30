@@ -10,7 +10,7 @@ type MarkdownNode = {
 const BARE_ISSUE_IDENTIFIER_RE = /^[A-Z][A-Z0-9]*-\d+$/i;
 const ISSUE_SCHEME_RE = /^issue:\/\/:?([^?#\s]+)([?#].*)?$/i;
 const ISSUE_REFERENCE_TOKEN_RE = /issue:\/\/:?[^\s<>()]+|https?:\/\/[^\s<>()]+|\/(?:[^\s<>()/]+\/)*issues\/[A-Z][A-Z0-9]*-\d+(?=$|[\s<>)\],.;!?:])|\b[A-Z][A-Z0-9]*-\d+\b/gi;
-const BARE_BOARD_PATH_RE = /(^|[\s(["'“‘—–,;])(\/([A-Z][A-Z0-9]*)(\/[a-z][^\s<>()"'“”‘’`|]*))/g;
+const BARE_BOARD_PATH_RE = /(^|[\s(["'“‘—–,;])(\/([A-Za-z][A-Za-z0-9]*)(\/[a-z][^\s<>()"'“”‘’`|]*))/g;
 
 function safeDecodeURIComponent(value: string): string | null {
   try {
@@ -162,12 +162,17 @@ function linkifyIssueReferencesInText(value: string, knownPrefixes?: Set<string>
   return nodes;
 }
 
+export function isCompanyBoardPath(href: string | null | undefined, knownPrefixes?: readonly string[]): boolean {
+  const match = href?.match(/^\/([A-Za-z][A-Za-z0-9]*)(\/[^?#]+)/);
+  return !!match && !!knownPrefixes?.includes(match[1]!.toUpperCase()) && isBoardPathWithoutPrefix(match[2]!);
+}
+
 function linkifyBoardPathsInText(value: string, knownPrefixes?: Set<string>): MarkdownNode[] {
   const nodes: MarkdownNode[] = [];
   let cursor = 0;
   if (knownPrefixes) {
     for (const match of value.matchAll(BARE_BOARD_PATH_RE)) {
-      if (!knownPrefixes.has(match[3]!)) continue;
+      if (!knownPrefixes.has(match[3]!.toUpperCase())) continue;
       const { core } = splitTrailingPunctuation(match[2]!);
       if (/[{}*\\]|\/:/.test(core) || !isBoardPathWithoutPrefix(core.slice(match[3]!.length + 1).split(/[?#]/, 1)[0]!)) continue;
       const start = match.index + match[1]!.length;

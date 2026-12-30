@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "@/context/ThemeContext";
@@ -42,6 +42,10 @@ vi.mock("@/context/CompanyContext", () => ({
   useOptionalCompany: () => mockCompanyContext,
   useCompany: () => mockCompanyContext,
 }));
+
+function CurrentPath() {
+  return <output data-current-path>{useLocation().pathname}</output>;
+}
 
 describe("QuestionForm rich Markdown, Record links, and interactive option targets", () => {
   afterEach(() => {
@@ -173,6 +177,7 @@ describe("QuestionForm rich Markdown, Record links, and interactive option targe
                   }}
                   onSubmit={vi.fn()}
                 />
+                <CurrentPath />
               </MemoryRouter>
             </ThemeProvider>
           </QueryClientProvider>,
@@ -180,6 +185,10 @@ describe("QuestionForm rich Markdown, Record links, and interactive option targe
       });
       const link = host.querySelector('a[href="/PAP/company/settings/secrets"]');
       expect(link?.textContent).toBe("/PAP/company/settings/secrets");
+      const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+      await act(async () => { link?.dispatchEvent(click); });
+      expect(click.defaultPrevented).toBe(true);
+      expect(host.querySelector("[data-current-path]")?.textContent).toBe("/PAP/company/settings/secrets");
     } finally {
       await act(async () => root.unmount());
     }

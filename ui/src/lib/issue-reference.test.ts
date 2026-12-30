@@ -204,6 +204,13 @@ describe("issue-reference", () => {
       ]);
     });
 
+    it.each(["/com/agents/new", "/Com/agents/new"])("links %s, whose company prefix is not in capitals", (path) => {
+      const tree = paragraph(`Open ${path} now`);
+      remarkLinkIssueReferences({ knownPrefixes: ["COM"] })(tree);
+
+      expect(paragraphChildren(tree).filter((node) => node.type === "link").map((node) => node.url)).toEqual([path]);
+    });
+
     it("keeps linking task identifiers beside a board path", () => {
       const tree = paragraph("Open /COM/agents/new for COM-1");
       remarkLinkIssueReferences({ knownPrefixes: ["COM"] })(tree);
