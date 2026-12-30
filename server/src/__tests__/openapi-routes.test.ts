@@ -850,6 +850,13 @@ describe("openapi routes", () => {
     }
   });
 
+  it("names the hosting operator instead of plugin install controls that are hidden", () => {
+    const { description } = applyPluginSettingsVisibility(buildOpenApiDocument(), new Set(["instance.plugins"])).paths["/api/plugins/install"].post;
+    expect(description).toContain("controlled by the hosting operator");
+    expect(description).not.toContain("/instance/plugins");
+    expect(description).not.toContain("paperclipai plugin install");
+  });
+
   it("names the hosting operator instead of a hidden Experimental settings page", () => {
     const hidden = applyPluginSettingsVisibility(buildOpenApiDocument(), new Set(["instance.experimental"]));
     const experimental = hidden.paths["/api/instance/settings/experimental"];
