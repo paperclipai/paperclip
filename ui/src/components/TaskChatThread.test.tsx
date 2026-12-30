@@ -2422,6 +2422,28 @@ describe("TaskChatThread runtime transcript selection", () => {
     renderThread({ ...props, activeRun: { ...run, execution: { ...execution, phase: "working", label: "Working" } } });
     expect(copy()).toBeNull();
     expect(write).toHaveBeenCalledTimes(2);
+
+    queryClient.setQueryDefaults(["dot-chat-pickup"], { retry: 1, retryDelay: 30_000 });
+    renderThread({ ...props, activeRun });
+    await vi.waitFor(() => expect(copy()).not.toBeNull());
+    readConnection.mockClear().mockRejectedValueOnce(new ApiError("rate limited", 429, null));
+    write.mockClear();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await act(async () => { copy()!.click(); await vi.advanceTimersByTimeAsync(100); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(29_000); });
+      expect(container.textContent).toContain("Checking Dot pickup…");
+      expect(copy()?.getAttribute("aria-disabled")).toBe("true");
+      expect(document.body.querySelector('[aria-label="Setup prompt"]')).toBeNull();
+      expect(readConnection).toHaveBeenCalledTimes(1);
+      expect(write).not.toHaveBeenCalled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(container.textContent).not.toContain("Checking Dot pickup…");
+      expect(readConnection).toHaveBeenCalledTimes(2);
+      expect(write).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("copies only the current Duet run for queued and offered work and removes the link on acceptance", async () => {

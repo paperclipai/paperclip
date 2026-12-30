@@ -37,6 +37,7 @@ export function DotRunPickup({ companyId, issueId, agentId, runId, userId }: {
     },
   });
   const view = useQueryView(offer);
+  const retrying = view.isFetching && offer.failureCount > 0;
   const deadline = offer.data?.deadline;
   const [expiredDeadline, setExpiredDeadline] = useState<number>();
   useEffect(() => {
@@ -49,8 +50,9 @@ export function DotRunPickup({ companyId, issueId, agentId, runId, userId }: {
     return <QueryErrorState error={view.error} action="check Dot pickup" size="inline"
       onRetry={view.retry} retrying={view.isFetching} />;
   }
-  if (view.kind !== "ready" || !offer.isFetchedAfterMount
-    || !offer.data || deadline === expiredDeadline || offer.data.deadline <= performance.now()) return null;
+  const retryStatus = retrying ? <span role="status" className="text-xs text-muted-foreground">Checking Dot pickup…</span> : null;
+  if ((view.kind !== "ready" && !retrying) || !offer.isFetchedAfterMount
+    || !offer.data || deadline === expiredDeadline || offer.data.deadline <= performance.now()) return retryStatus;
 
   const { bindingId, generation, assignmentId } = offer.data;
   const validatePrompt = async () => {
@@ -59,11 +61,14 @@ export function DotRunPickup({ companyId, issueId, agentId, runId, userId }: {
       && current.data.bindingId === bindingId && current.data.generation === generation
       && current.data.assignmentId === assignmentId;
   };
-  return <AgentSetupPrompt key={assignmentId}
-    prompt={dotPickupPrompt({ companyId, agentId, runId, userId, bindingId, generation, assignmentId })}
-    label="Copy Dot pickup prompt" title="Resume this chat in Dot"
-    description="Paste this into your already connected Dot. If the offer is still available, Dot can continue this run and reply here."
-    validatePrompt={validatePrompt}
-    promptPending={offer.isFetching}
-    agent={{ name: "Dot", src: "/brands/adapters/openai-dot.svg" }} />;
+  return <>
+    {retryStatus}
+    <AgentSetupPrompt key={assignmentId}
+      prompt={dotPickupPrompt({ companyId, agentId, runId, userId, bindingId, generation, assignmentId })}
+      label="Copy Dot pickup prompt" title="Resume this chat in Dot"
+      description="Paste this into your already connected Dot. If the offer is still available, Dot can continue this run and reply here."
+      validatePrompt={validatePrompt}
+      promptPending={offer.isFetching}
+      agent={{ name: "Dot", src: "/brands/adapters/openai-dot.svg" }} />
+  </>;
 }
