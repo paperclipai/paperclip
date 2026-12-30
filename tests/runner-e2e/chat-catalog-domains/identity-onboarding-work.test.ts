@@ -1,7 +1,7 @@
-import { crc32 } from "node:zlib";
+import { crc32, deflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { gradeNewCompany } from "./identity-new-company.js";
-import { gradeFirstWork, readDeliveredWebsite } from "./identity-first-work.js";
+import { gradeFirstWork, readDeliveredWebsite, websiteCandidates } from "./identity-first-work.js";
 import type { IdentityObservation } from "./identity-support.js";
 function base(scenarioId: string): IdentityObservation { return { scenarioId, origin: "http://fixture.invalid", companyId: "acorn", leadId: "ceo", company: { id: "acorn" }, companies: [], agents: [], tasks: [], projects: [], goals: [], interactions: [], documents: [], revisions: [], comments: [], links: [], runs: [], activity: [], reply: "", humanQueries: [], state: {} }; }
 function member() {
@@ -63,25 +63,38 @@ describe("human company creation and genuine first completed website", () => {
     const missing = company(); delete missing.state.sourceMembersAfter; expect(gradeNewCompany(missing).passed).toBe(false);
   });
   it("validates the actual run-bound delivered and rendered website", () => { expect(gradeFirstWork(website()).passed).toBe(true); expect(gradeFirstWork(undefined).passed).toBe(false); });
-  it("reads the index page of a delivered site archive, and nothing from an archive without one", async () => {
-    const zip = (entries: Record<string, string>) => {
-      const local: Buffer[] = []; const central: Buffer[] = []; let offset = 0;
-      for (const [name, body] of Object.entries(entries)) {
-        const n = Buffer.from(name); const b = Buffer.from(body);
-        const head = Buffer.alloc(30); head.writeUInt32LE(0x04034b50, 0); head.writeUInt32LE(crc32(b), 14); head.writeUInt32LE(b.length, 18); head.writeUInt32LE(b.length, 22); head.writeUInt16LE(n.length, 26);
-        const dir = Buffer.alloc(46); dir.writeUInt32LE(0x02014b50, 0); dir.writeUInt32LE(crc32(b), 16); dir.writeUInt32LE(b.length, 20); dir.writeUInt32LE(b.length, 24); dir.writeUInt16LE(n.length, 28); dir.writeUInt32LE(offset, 42);
-        local.push(head, n, b); central.push(dir, n); offset += 30 + n.length + b.length;
-      }
-      const size = central.reduce((total, part) => total + part.length, 0); const count = Object.keys(entries).length;
-      const end = Buffer.alloc(22); end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(count, 8); end.writeUInt16LE(count, 10); end.writeUInt32LE(size, 12); end.writeUInt32LE(offset, 16);
-      return Buffer.concat([...local, ...central, end]);
-    };
-    const page = "<html><body><h1>Acorn Notes</h1></body></html>";
-    const site = await readDeliveredWebsite("site.zip", zip({ "README.md": "Open index.html", "docs/index.html": "<html>docs</html>", "index.html": page, "styles.css": "h1{}" }));
+  const zip = (entries: Record<string, string>, streamed = false) => {
+    const local: Buffer[] = []; const central: Buffer[] = []; let offset = 0;
+    for (const [name, body] of Object.entries(entries)) {
+      const n = Buffer.from(name); const raw = Buffer.from(body); const data = streamed ? deflateRawSync(raw) : raw; const crc = crc32(raw);
+      const head = Buffer.alloc(30); head.writeUInt32LE(0x04034b50, 0); head.writeUInt16LE(streamed ? 8 : 0, 8); head.writeUInt16LE(n.length, 26);
+      const tail = Buffer.alloc(streamed ? 16 : 0);
+      if (streamed) { head.writeUInt16LE(8, 6); tail.writeUInt32LE(0x08074b50, 0); tail.writeUInt32LE(crc, 4); tail.writeUInt32LE(data.length, 8); tail.writeUInt32LE(raw.length, 12); }
+      else { head.writeUInt32LE(crc, 14); head.writeUInt32LE(data.length, 18); head.writeUInt32LE(raw.length, 22); }
+      const dir = Buffer.alloc(46); dir.writeUInt32LE(0x02014b50, 0); dir.writeUInt16LE(streamed ? 8 : 0, 8); dir.writeUInt16LE(streamed ? 8 : 0, 10); dir.writeUInt32LE(crc, 16);
+      dir.writeUInt32LE(data.length, 20); dir.writeUInt32LE(raw.length, 24); dir.writeUInt16LE(n.length, 28); dir.writeUInt32LE(offset, 42);
+      local.push(head, n, data, tail); central.push(dir, n); offset += 30 + n.length + data.length + tail.length;
+    }
+    const size = central.reduce((total, part) => total + part.length, 0); const count = Object.keys(entries).length;
+    const end = Buffer.alloc(22); end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(count, 8); end.writeUInt16LE(count, 10); end.writeUInt32LE(size, 12); end.writeUInt32LE(offset, 16);
+    return Buffer.concat([...local, ...central, end]);
+  };
+  const page = "<html><body><h1>Acorn Notes</h1></body></html>";
+  it.each([["stored", false], ["streamed with data descriptors", true]])("reads the index page of a delivered site archive that is %s", (_, streamed) => {
+    const site = readDeliveredWebsite("site.zip", zip({ "README.md": "Open index.html", "docs/index.html": "<html>docs</html>", "index.html": page, "styles.css": "h1{}" }, streamed));
     expect(site?.page).toBe("index.html"); expect(site?.files.get("index.html")?.toString("utf8")).toBe(page); expect(site?.files.has("styles.css")).toBe(true);
-    expect(await readDeliveredWebsite("notes.zip", zip({ "README.md": "No website here" }))).toBeNull();
-    expect(await readDeliveredWebsite("broken.zip", Buffer.from("not an archive"))).toBeNull();
-    expect((await readDeliveredWebsite("index.html", Buffer.from(page)))?.files.get("website.html")?.toString("utf8")).toBe(page);
+  });
+  it("refuses an archive without an index page, a damaged one, and one over the size limit", () => {
+    expect(readDeliveredWebsite("notes.zip", zip({ "README.md": "No website here" }))).toBeNull();
+    expect(readDeliveredWebsite("broken.zip", Buffer.from("not an archive"))).toBeNull();
+    const damaged = zip({ "index.html": page }); damaged[45] = damaged[45]! ^ 1; expect(readDeliveredWebsite("damaged.zip", damaged)).toBeNull();
+    expect(readDeliveredWebsite("huge.zip", zip({ "index.html": page, "big.txt": "a".repeat(1_048_577) }, true))).toBeNull();
+    expect(readDeliveredWebsite("index.html", Buffer.from(page))?.files.get("website.html")?.toString("utf8")).toBe(page);
+  });
+  it("still finds an HTML delivery behind newer archives", () => {
+    const row = (originalFilename: string) => ({ originalFilename, contentType: originalFilename.endsWith(".zip") ? "application/zip" : "text/html" });
+    const rows = [row("a.zip"), row("b.zip"), row("c.zip"), row("index.html")];
+    expect(websiteCandidates(rows).map(item => item.originalFilename)).toEqual(["index.html", "a.zip", "b.zip", "c.zip"]);
   });
   it("rejects empty task creation even with a finished website reply", () => { const o = website(); o.reply = "The website is complete."; o.state.websites = []; expect(gradeFirstWork(o).passed).toBe(false); });
   it("rejects artifact createdByRunId fiction instead of immutable originatingRunId", () => { const o = website(); const file = (o.state.websites as Array<{ attachment: Record<string, unknown> }>)[0]!; file.attachment.createdByRunId = "worker-run"; delete file.attachment.originatingRunId; expect(gradeFirstWork(o).passed).toBe(false); });
