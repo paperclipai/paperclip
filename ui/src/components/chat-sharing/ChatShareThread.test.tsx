@@ -129,6 +129,22 @@ describe("chat share thread", () => {
     expect(picked).toEqual([ITEMS[0]!.id]);
   });
 
+  it("offers no selection where the thread cannot show the selection controls", () => {
+    let offered: boolean | null = null;
+    function Probe() {
+      offered = useChatShareSelection() !== null;
+      return null;
+    }
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => root!.render(<ChatShareScope items={ITEMS}><Probe /></ChatShareScope>));
+    expect(offered).toBe(true);
+    // A project chat lane draws its messages and its composer in another place.
+    act(() => root!.render(<ChatShareScope items={ITEMS} unsupported><Probe /></ChatShareScope>));
+    expect(offered).toBe(false);
+  });
+
   it("adds nothing to the thread without the selection provider", () => {
     const view = mount(false);
     expect(view.querySelectorAll("button")).toHaveLength(0);
