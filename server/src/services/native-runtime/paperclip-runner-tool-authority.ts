@@ -551,7 +551,7 @@ type ContextAccessSource = {
   run: { responsibleUserId: string | null; contextSnapshot?: unknown };
 };
 
-const REQUEST_WORDING = "The person sees only the card, often in another conversation, and not your progress messages. When work cannot go on, the first sentence says what is missing and that the work waits for it. When you ask which one they mean, offer the ones you found as options.";
+const REQUEST_WORDING = "The person sees only the card, often in another conversation, and not your progress messages. When work cannot go on, the first sentence says what is missing and that the work waits for it. When you ask which one they mean, offer the ones you found as options. When an option or next step happens on another Paperclip page, put a Markdown link to that page in the card's description.";
 const MUSE_HISTORY_BATCH_LIMIT = 50;
 
 export class PaperclipRunnerToolAuthority {
@@ -1403,7 +1403,7 @@ export class PaperclipRunnerToolAuthority {
       case "file_under_responsibility":
       case "remove_from_responsibility": {
         // Hidden tools stay refused when called by name; the routes also re-check the live setting.
-        if (this.binding.responsibilitiesEnabled !== true) throw responsibilityToolsDisabledError();
+        if (this.binding.responsibilitiesEnabled !== true) throw responsibilityToolsDisabledError(context.companyPrefix);
         const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
         const token = this.#apiToken(context);
         if (!apiUrl || !token) throw new Error("Responsibility tool authentication is unavailable");

@@ -2524,6 +2524,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/archive",
   tags: ["companies"],
   summary: "Archive a company",
+  description: "User-only. A person archives a company on its settings page at /<prefix>/company/settings. Archiving keeps its data. An archived company is hidden from the company switcher; a person restores it with Unarchive on the Organizations page at /<prefix>/companies. Link both pages when the person wants to restore it later.",
   request: { params: z.object({ companyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
@@ -2635,7 +2636,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/imports/apply",
   tags: ["companies"],
   summary: "Apply company import",
-  description: "Safe import into this company only: target must be { mode: \"existing_company\", companyId } for the route company or a new company, and collisionStrategy may be \"rename\" or \"skip\" (\"replace\" is rejected, so an existing agent is never overwritten). nameOverrides maps an incoming agent, project or issue slug to the name it should get. Preview never changes the company; apply creates or reuses resources and returns them.",
+  description: "Safe import into this company only: target must be { mode: \"existing_company\", companyId } for the route company or a new company, and collisionStrategy may be \"rename\" or \"skip\" (\"replace\" is rejected, so an existing agent is never overwritten). nameOverrides maps an incoming agent, project or issue slug to the name it should get. Preview never changes the company; apply creates or reuses resources and returns them. When you report the import, link each new agent at /<prefix>/agents/<agentId> and each new project at /<prefix>/projects/<projectId>.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(companyPortabilityImportSchema),
@@ -4065,6 +4066,7 @@ registry.registerPath({
   path: "/api/agents/me/secrets",
   tags: ["secrets"],
   summary: "List secrets accessible to the current agent run",
+  description: "Metadata only. Never post a secret value in a chat, task or document. When a person asks for a stored value or wants to replace it, explain that saved values cannot be shown and link the Secrets page at /<prefix>/company/settings/secrets, where they manage it.",
   responses: {
     200: {
       description: "Accessible secret metadata",
@@ -5997,11 +5999,13 @@ registry.registerPath({
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
+const PROJECT_ACCESS_PAGE = "The project's owner or an administrator changes who can see a private project on its Configuration page at /<prefix>/projects/<projectId>/configuration. When you cannot make the change, give the person that page as a Markdown link, in your reply or in the card you post.";
 registry.registerPath({
   method: "get",
   path: "/api/projects/{id}/access-members",
   tags: ["projects"],
   summary: "List project access members",
+  description: PROJECT_ACCESS_PAGE,
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
@@ -6011,6 +6015,7 @@ registry.registerPath({
   path: "/api/projects/{id}/access-members",
   tags: ["projects"],
   summary: "Add a project access member",
+  description: PROJECT_ACCESS_PAGE,
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(addProjectAccessMemberSchema),
@@ -6030,6 +6035,7 @@ registry.registerPath({
   path: "/api/projects/{id}/access-members/{memberId}",
   tags: ["projects"],
   summary: "Remove a project access member",
+  description: PROJECT_ACCESS_PAGE,
   request: { params: z.object({ id: z.string(), memberId: z.string() }) },
   responses: {
     200: r.ok(),
@@ -6307,7 +6313,7 @@ registry.registerPath({
   path: "/api/routines/{id}",
   tags: ["routines"],
   summary: "Update a routine",
-  description: `Agents can update only routines assigned to them and cannot reassign them. ${PLUGIN_MANAGED_ROUTINE_GUIDANCE}`,
+  description: `Agents can update routines assigned to them, routines the person they work for is responsible for, routines their shared team owns, and routines of agents that report directly to them when that person may assign tasks. Changing who runs a routine always needs that person to be allowed to assign tasks, also when you run it yourself. Turning on a routine that another agent runs, or changing its schedule, needs the same. After a change, link the routine at /<prefix>/routines/<routineId>. ${PLUGIN_MANAGED_ROUTINE_GUIDANCE}`,
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(updateRoutineSchema),
@@ -6363,6 +6369,7 @@ registry.registerPath({
   path: "/api/routines/{id}/runs",
   tags: ["routines"],
   summary: "List runs for a routine",
+  description: "Each entry is one time the routine fired. Its id is not an agent run id, so never put it in an /agents/<agentId>/runs/<runId> link. To show what a firing did, link the task it created at /<prefix>/issues/<identifier>.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
@@ -7389,9 +7396,9 @@ registry.registerPath({
   method: "get",
   path: "/api/companies/{companyId}/attention",
   tags: ["inbox"],
-  summary: "List decision-only attention feed items",
+  summary: "List pending decisions waiting on a person: approvals, questions, confirmations and reviews",
   description:
-    "Reads the decision inbox (/decisions) feed for a user, including personalized priority scores when sort=priority or view=mine. Board users read their own feed; company agents may read their responsible user's feed (or another user via userId when authorized by that user's inbox agent policy or an inbox:manage grant), with every task, approval, decision, and join-request item strictly filtered by the agent's own read permissions. Grants no resolution authority.",
+    "Use this to answer what is waiting on someone across all tasks; list_approvals covers approvals only. Reads the decision inbox (/decisions) feed for a user, including personalized priority scores when sort=priority or view=mine. Board users read their own feed; company agents may read their responsible user's feed (or another user via userId when authorized by that user's inbox agent policy or an inbox:manage grant), with every task, approval, decision, and join-request item strictly filtered by the agent's own read permissions. Grants no resolution authority.",
   request: {
     params: z.object({ companyId: z.string() }),
     query: z.object({
@@ -9230,6 +9237,7 @@ registry.registerPath({
   path: "/api/issues/{id}/queued-comments",
   tags: ["issues"],
   summary: "List queued comments for an issue",
+  description: "Messages people sent to a task that wait for its running agent and are not delivered yet. Read this when a person refers to a message or request they just queued: the task's comments already list it, but only this queue shows that it still waits for delivery. It is not a separate task. Only its author can change or discard it, on the task page at /<prefix>/issues/<identifier>; give them that link.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
@@ -9287,6 +9295,7 @@ registry.registerPath({
   path: "/api/issues/{id}/queued-comments/{commentId}",
   tags: ["issues"],
   summary: "Delete a queued issue comment",
+  description: "User-only: a person discards their own queued message with Discard on the task page at /<prefix>/issues/<identifier>. Link that page and leave the task running. Do not cancel the task instead.",
   request: {
     params: z.object({ id: z.string(), commentId: z.string().uuid() }),
     body: jsonBody(
@@ -14381,6 +14390,7 @@ registerCurrentRoute({
   path: "/api/tool-connections/{connectionId}/test-agents/{agentId}/access",
   tags: ["tool-access"],
   summary: "Summarize one agent's effective access to a tool connection",
+  description: "Reports what the agent is permitted to do; it does not call the connected service. To check that the agent can actually run an action, use POST /api/tool-connections/{connectionId}/test-calls with that agentId.",
 });
 
 registerCurrentRoute({
@@ -14389,7 +14399,8 @@ registerCurrentRoute({
   method: "post",
   path: "/api/tool-connections/{connectionId}/test-calls",
   tags: ["tool-access"],
-  summary: "Run a tool connection test call",
+  summary: "Run a tool connection test call as a chosen agent",
+  description: "Runs one real action through the connection as the agent in agentId, with that agent's permissions and without starting it. A call you make with your own tools shows only your own access, never another agent's.",
   body: toolConnectionTestCallSchema,
   responses: {
     200: r.ok(),
@@ -15884,6 +15895,7 @@ for (const route of [
     method: "post",
     path: "/api/issues/{id}/cancel",
     summary: "Cancel a task and release any active lease",
+    description: "Cancels the whole task. A person who cancels a message they queued on a task does not mean the task: see GET /api/issues/{id}/queued-comments.",
     status: 200,
   },
   {
@@ -15910,6 +15922,7 @@ for (const route of [
     path: route.path,
     tags: ["headless"],
     summary: route.summary,
+    ...("description" in route ? { description: route.description } : {}),
     ...("query" in route ? { query: route.query } : {}),
     ...("body" in route ? { body: route.body } : {}),
     responses: {

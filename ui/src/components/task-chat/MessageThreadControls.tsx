@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import type { CommentReaction } from "@paperclipai/shared";
 import { CornerUpLeft, MessageCircle, SmilePlus, X } from "lucide-react";
 import { issuesApi } from "@/api/issues";
+import { useProjectChatRecipient } from "@/components/project-chat/project-chat-room";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useToastActions } from "@/context/ToastContext";
@@ -136,10 +137,15 @@ function focusComposer(composer: MessageThreadControl["composerRef"]) {
 
 export function MessageReplyButton({ target }: { target: TaskChatReplyTarget }) {
   const control = useContext(MessageThreadContext);
+  const recipient = useProjectChatRecipient();
   if (!control) return null;
+  const reply = () => {
+    if (recipient && !recipient.select(recipient.value)) return;
+    control.draft.set(target);
+    focusComposer(control.composerRef);
+  };
   return (
-    <button type="button" className={ACTION_BUTTON} title="Reply" aria-label="Reply" data-testid="task-chat-reply"
-      onClick={() => { control.draft.set(target); focusComposer(control.composerRef); }}>
+    <button type="button" className={ACTION_BUTTON} title="Reply" aria-label="Reply" data-testid="task-chat-reply" onClick={reply}>
       <CornerUpLeft className="h-3.5 w-3.5" />
     </button>
   );

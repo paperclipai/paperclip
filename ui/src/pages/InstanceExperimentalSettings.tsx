@@ -26,7 +26,6 @@ import { Button } from "@/components/ui/button";
 import { ExperimentalSettingCard } from "@/components/ExperimentalSettingCard";
 import { LegacyUiSetting } from "@/components/LegacyUiSetting";
 import { ClassicWorkspaceSetting } from "@/components/ClassicWorkspaceSetting";
-import { ExperimentalDecChatLayoutSetting } from "@/components/ExperimentalDecChatLayoutSetting";
 import { ExperimentalMinichatSetting } from "@/components/ExperimentalMinichatSetting";
 import { ExperimentalProjectBasedChatsSetting } from "@/components/ExperimentalProjectBasedChatsSetting";
 import { describeError } from "@/api/errors";
@@ -223,7 +222,6 @@ export function InstanceExperimentalSettings() {
     <>
       <LegacyUiSetting />
       <ClassicWorkspaceSetting />
-      <ExperimentalDecChatLayoutSetting />
       <ExperimentalMinichatSetting />
       <ExperimentalProjectBasedChatsSetting />
     </>

@@ -31,7 +31,6 @@ import type {
   DecisionHistoryItem,
   ConversationTaskHandoff,
   AttentionItem,
-  ProjectChatTimelineEntry,
 } from "@paperclipai/shared";
 import type {
   PaperclipQuestionResponse,
@@ -754,7 +753,6 @@ export interface TaskChatTimerItem {
 }
 
 export type TaskChatItem =
-  | { id: string; kind: "project_chat_entry"; entry: ProjectChatTimelineEntry }
   | { id: string; kind: "pending_question"; question: AttentionItem }
   | { id: string; kind: "decision_receipt"; receipt: DecisionHistoryItem }
   | { id: string; kind: "task_handoff"; handoff: ConversationTaskHandoff; animateEntry?: boolean }

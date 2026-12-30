@@ -2,6 +2,15 @@ import { RetainedSandboxAbsentError } from "./retained-sandbox-absent-error.js";
 import { freshWorkspaceSchema } from "@paperclipai/plugin-sdk";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRepositoryPath, supportsSshRemoteWorkspace } from "./remote-workspaces.js";
+export interface VerifiedEnvironmentAccessProof {
+  readonly companyId: string;
+  readonly environmentId: string;
+  readonly agentId: string | null | undefined;
+  readonly actingUserId: string | null;
+}
+
+const verifiedEnvironmentAccessProofs = new WeakSet<VerifiedEnvironmentAccessProof>();
+
 /**
  * Centralized environment run orchestrator.
  *
@@ -75,6 +84,8 @@ import {
 import type { DuplexObservabilityRecorder } from "@paperclipai/adapter-utils/duplex-observability";
 import { buildWorkspaceRealizationRequest } from "./workspace-realization.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
+import { redactCurrentUserValue } from "../log-redaction.js";
+import { sanitizeRecord } from "../redaction.js";
 import { logActivity } from "./activity-log.js";
 import { logger } from "../middleware/logger.js";
 import { parseObject } from "../adapters/utils.js";
@@ -441,15 +452,52 @@ export function environmentRunOrchestrator(
     replacementWorkspaceCreation?: string;
     /** Return `activityLogPromise` instead of awaiting it so callers can overlap it with `realizeForRun`. */
     deferActivityLog?: boolean;
+    /** Preloaded active non-local environment from Wave 1/2 to skip redundant DB re-fetch. */
+    preloadedEnvironment?: Environment | null;
+    /** Unforgeable proof from `preverifyEnvironmentAccess` that company binding and actor access already succeeded. */
+    verifiedAccessProof?: VerifiedEnvironmentAccessProof | null;
+    /** Preloaded `resolvedInstanceSettings.general.censorUsernameInLogs` so `logActivity` skips re-querying `instance_settings`. */
+    censorUsernameInLogs?: boolean;
   }): Promise<EnvironmentAcquisitionResult> {
     // Step 1: Resolve environment and overlap actor access check when a concrete
     // non-local environment ID is already specified. Check resolveEnvironment's
     // outcome first so not-found/inactive/company-mismatch error precedence is preserved.
+    const verifiedPreloadedEnv =
+      input.preloadedEnvironment &&
+      input.selectedEnvironmentId &&
+      input.selectedEnvironmentId !== input.localEnvironmentId &&
+      input.preloadedEnvironment.id === input.selectedEnvironmentId &&
+      input.preloadedEnvironment.status === "active"
+        ? input.preloadedEnvironment
+        : null;
     const canOverlapActorAccess = Boolean(
-      input.selectedEnvironmentId && input.selectedEnvironmentId !== input.localEnvironmentId,
+      !verifiedPreloadedEnv &&
+        input.selectedEnvironmentId &&
+        input.selectedEnvironmentId !== input.localEnvironmentId,
     );
     let selectedEnvironment: Environment;
-    if (canOverlapActorAccess) {
+    if (verifiedPreloadedEnv) {
+      selectedEnvironment = verifiedPreloadedEnv;
+      const hasMatchingAccessProof = Boolean(
+        input.verifiedAccessProof &&
+          verifiedEnvironmentAccessProofs.has(input.verifiedAccessProof) &&
+          input.verifiedAccessProof.companyId === input.companyId &&
+          input.verifiedAccessProof.environmentId === selectedEnvironment.id &&
+          input.verifiedAccessProof.agentId === input.agentId &&
+          input.verifiedAccessProof.actingUserId === (input.actingUserId ?? null),
+      );
+      if (!hasMatchingAccessProof) {
+        const [bindingResult, accessResult] = await Promise.allSettled([
+          assertEnvironmentCompanyBinding(db, selectedEnvironment.id, input.companyId),
+          environmentsSvc.assertActorAccess(input.companyId, selectedEnvironment.id, {
+            agentId: input.agentId,
+            responsibleUserId: input.actingUserId ?? null,
+          }),
+        ]);
+        if (bindingResult.status === "rejected") throw bindingResult.reason;
+        if (accessResult.status === "rejected") throw accessResult.reason;
+      }
+    } else if (canOverlapActorAccess) {
       const [resolvedResult, accessResult] = await Promise.allSettled([
         measureRunPhase("environment.acquire.resolve_environment", () => resolveEnvironment({
           companyId: input.companyId,
@@ -648,17 +696,32 @@ export function environmentRunOrchestrator(
     }
 
     // Step 3 & 4: Log lease acquisition activity and resolve execution transport in parallel
+    const prebuiltRedactor =
+      input.censorUsernameInLogs !== undefined
+        ? (details: Record<string, unknown> | null) =>
+            details
+              ? redactCurrentUserValue(sanitizeRecord(details), {
+                  enabled: input.censorUsernameInLogs!,
+                })
+              : null
+        : undefined;
     const activityLogPromise = measureRunPhase("environment.acquire.activity_log", async () => {
-      await logActivity(db, {
-        companyId: input.companyId, actorType: "agent", actorId: input.agentId, agentId: input.agentId,
-        runId: input.heartbeatRunId, action: "environment.lease_acquired", entityType: "environment_lease",
-        entityId: leaseRecord.lease.id, issueId: input.issueId,
-        details: {
-          environmentId: environment.id, driver: environment.driver, leasePolicy: leaseRecord.lease.leasePolicy,
-          provider: leaseRecord.lease.provider, executionWorkspaceId: leaseRecord.leaseContext.executionWorkspaceId,
-          issueId: input.issueId, networkEgress: input.executionWorkspaceSettings?.networkEgress ?? null,
+      await logActivity(
+        db,
+        {
+          companyId: input.companyId, actorType: "agent", actorId: input.agentId, agentId: input.agentId,
+          runId: input.heartbeatRunId, action: "environment.lease_acquired", entityType: "environment_lease",
+          entityId: leaseRecord.lease.id, issueId: input.issueId,
+          responsibleUserIdOverride: input.actingUserId ?? null,
+          details: {
+            environmentId: environment.id, driver: environment.driver, leasePolicy: leaseRecord.lease.leasePolicy,
+            provider: leaseRecord.lease.provider, executionWorkspaceId: leaseRecord.leaseContext.executionWorkspaceId,
+            issueId: input.issueId, networkEgress: input.executionWorkspaceSettings?.networkEgress ?? null,
+          },
         },
-      });
+        undefined,
+        prebuiltRedactor ? { redactor: prebuiltRedactor } : undefined,
+      );
     });
     const resolveTransportPromise = environment.driver === "plugin" && input.adapterType === "paperclip_runner"
       ? Promise.resolve(null)
@@ -1157,8 +1220,34 @@ export function environmentRunOrchestrator(
     return result;
   }
 
+  async function preverifyEnvironmentAccess(input: {
+    companyId: string;
+    environmentId: string;
+    agentId?: string | null;
+    actingUserId?: string | null;
+  }): Promise<VerifiedEnvironmentAccessProof> {
+    const [bindingResult, accessResult] = await Promise.allSettled([
+      assertEnvironmentCompanyBinding(db, input.environmentId, input.companyId),
+      environmentsSvc.assertActorAccess(input.companyId, input.environmentId, {
+        agentId: input.agentId,
+        responsibleUserId: input.actingUserId ?? null,
+      }),
+    ]);
+    if (bindingResult.status === "rejected") throw bindingResult.reason;
+    if (accessResult.status === "rejected") throw accessResult.reason;
+    const proof: VerifiedEnvironmentAccessProof = Object.freeze({
+      companyId: input.companyId,
+      environmentId: input.environmentId,
+      agentId: input.agentId,
+      actingUserId: input.actingUserId ?? null,
+    });
+    verifiedEnvironmentAccessProofs.add(proof);
+    return proof;
+  }
+
   return {
     resolveEnvironment,
+    preverifyEnvironmentAccess,
     acquireLease,
     resolveTransport,
     acquireForRun,

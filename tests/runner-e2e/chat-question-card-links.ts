@@ -5,10 +5,11 @@ export interface QuestionCardInteraction {
   id?: string; companyId?: string; issueId?: string; kind?: string; status?: string; createdByAgentId?: string | null;
   createdByUserId?: string | null; sourceRunId?: string | null; dismissedAt?: unknown; resolvedAt?: unknown;
 }
+const LINKING_CARD_KINDS = new Set(["ask_user_questions", "request_confirmation", "request_checkbox_confirmation"]);
 export function pendingLeadQuestionCards(input: { companyId: string; sourceId: string; leadId: string; runs: readonly ChatRun[]; interactions: readonly QuestionCardInteraction[] }): string[] {
   const runs = new Set(input.runs.filter(run => run.agentId === input.leadId && run.companyId === input.companyId
     && ((run as ChatRun & { nativeIssueId?: string }).nativeIssueId ?? run.contextSnapshot?.issueId) === input.sourceId).map(run => run.id));
-  return input.interactions.filter(card => typeof card.id === "string" && card.kind === "ask_user_questions" && card.status === "pending"
+  return input.interactions.filter(card => typeof card.id === "string" && LINKING_CARD_KINDS.has(card.kind ?? "") && card.status === "pending"
     && !card.dismissedAt && !card.resolvedAt && card.companyId === input.companyId && card.issueId === input.sourceId
     && card.createdByAgentId === input.leadId && !card.createdByUserId && !!card.sourceRunId && runs.has(card.sourceRunId)).map(card => card.id!);
 }
@@ -23,7 +24,8 @@ export function readQuestionCardDomLinks(input: { cardIds: string[]; takeover: s
     return element.getClientRects().length > 0;
   };
   const shown = Array.from(document.querySelectorAll(`[data-testid="${input.takeover}"]`)).filter(node => visible(node)
-    && Array.from(node.querySelectorAll("[id]")).some(child => child.id.endsWith("-prompt") && input.cardIds.some(id => child.id.startsWith(`${id}-`))));
+    && (Array.from(node.querySelectorAll("[data-interaction-id]")).some(child => input.cardIds.includes(child.getAttribute("data-interaction-id")!))
+      || Array.from(node.querySelectorAll("[id]")).some(child => child.id.endsWith("-prompt") && input.cardIds.some(id => child.id.startsWith(`${id}-`)))));
   if (!shown.length) return undefined;
   return [...new Set(shown.flatMap(node => Array.from(node.querySelectorAll("a[href]")).filter(visible).map(link => link.getAttribute("href")!)))];
 }

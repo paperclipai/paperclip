@@ -1,18 +1,17 @@
 import { expect, userEvent, within } from "storybook/test";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { ExperimentalDecChatLayoutSetting } from "@/components/ExperimentalDecChatLayoutSetting";
 import { AgentChatPrototype } from "../../prototypes/agent-chat/AgentChatPrototype";
 
 const meta = {
-  id: "agent-chat-experimental-dec-chat-layout",
-  title: "Tasks and conversations/Agent conversations and project handoff/Experimental Dec chat layout",
+  id: "agent-chat-dec-chat-layout",
+  title: "Tasks and conversations/Agent conversations and project handoff/Chat top-nav layout",
   component: AgentChatPrototype,
   parameters: {
     layout: "fullscreen",
     docs: {
       description: {
         component:
-          "Experimental Dec chat layout inside the real Paperclip Layout and AgentChat pages. Shows the pinned agent avatar grid at the top of the sidebar, hides the desktop secondary agent chat sidebar list, and moves agent selection to the top navigation bar while keeping the 3D agent character watching the cursor for the active conversation.",
+          "Default desktop chat layout inside the real Paperclip Layout and AgentChat pages. Shows the pinned agent avatar grid at the top of the sidebar, uses a top-navigation agent picker instead of a secondary desktop agent list, and keeps the 3D agent character watching the cursor for the active conversation.",
       },
     },
     paperclip: {
@@ -21,7 +20,7 @@ const meta = {
       implementation: "production",
       boundary: "fixtures",
       notes:
-        "Mounts production Layout, CoordinatorSidebar, BreadcrumbBar, AgentConversationsSidebar (topNavSwitcher), AgentChat, and ExperimentalDecChatLayoutSetting backed by in-memory Storybook fixtures.",
+        "Mounts production Layout, CoordinatorSidebar, BreadcrumbBar, AgentConversationsSidebar (topNavSwitcher), and AgentChat backed by in-memory Storybook fixtures.",
     },
   },
   args: {
@@ -29,7 +28,6 @@ const meta = {
     scenario: "returning",
     contextInitiallyOpen: false,
     coordinator: true,
-    experimentalDecChatLayout: true,
   },
   render: (args) => <AgentChatPrototype key={JSON.stringify(args)} {...args} />,
 } satisfies Meta<typeof AgentChatPrototype>;
@@ -102,23 +100,5 @@ export const UnreadOtherChats: Story = {
     await expect(
       await canvas.findByLabelText("15 unread messages in other chats"),
     ).toHaveTextContent("15");
-  },
-};
-
-export const ExperimentalSettingToggle: Story = {
-  name: "06 · Settings · Experimental toggle",
-  render: () => (
-    <div className="min-h-dvh bg-background p-6 text-foreground">
-      <div className="mx-auto max-w-3xl">
-        <ExperimentalDecChatLayoutSetting />
-      </div>
-    </div>
-  ),
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const toggle = await canvas.findByRole("switch", {
-      name: "Experimental Dec chat layout",
-    });
-    await expect(toggle).toBeVisible();
   },
 };

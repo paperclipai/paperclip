@@ -380,7 +380,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     expect(off.definitions().map(tool => tool.name)).not.toEqual(expect.arrayContaining([tools[0]]));
     // A hidden tool called by name says the feature is off, so the agent does not report an empty list.
     await expect(off.execute({ tool: "list_responsibilities", callId: randomUUID(), arguments: {} }))
-      .rejects.toThrow("Areas and responsibilities are turned off");
+      .rejects.toThrow(/Areas and responsibilities are turned off(?!.*<prefix>).*\/company\/settings\/instance\/experimental/);
 
     const on = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, responsibilitiesEnabled: true });
     expect(on.definitions()).toHaveLength(off.definitions().length + tools.length);
@@ -482,6 +482,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     expect(questions.description).toContain("resolve-from-comment");
     expect(questions.description).toContain("Existing resolver permissions still apply");
     expect(questions.description).toContain("Do not fabricate answer links");
+    expect(questions.description).toContain("put a Markdown link to that page in the card's description");
     expect(JSON.stringify(questions.inputSchema)).toContain("at least two meaningful options");
     expect(questions.inputSchema).toMatchObject({ properties: { payload: { properties: { questionSet: {
       properties: { questions: { items: { properties: { answerMode: { enum: ["single_select", "multi_select", "text"] } } } } },
