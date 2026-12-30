@@ -1,3 +1,4 @@
+import { hidesExperimentalSetting } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
 import { getHiddenSettings } from "./settings-visibility.js";
 
@@ -9,7 +10,7 @@ export const RESPONSIBILITIES_DISABLED_CODE = "responsibilities_disabled";
  */
 export function responsibilitiesOffGuidance(companyPrefix?: string | null) {
   const page = `/${companyPrefix ? encodeURIComponent(companyPrefix) : "<prefix>"}/company/settings/instance/experimental`;
-  const control = getHiddenSettings().has("instance.experimental")
+  const control = hidesExperimentalSetting(getHiddenSettings(), "enableResponsibilities")
     ? "the hosting operator controls them"
     : `an instance admin turns them on with Responsibilities on [Experimental settings](${page}); give the person that link`;
   return `Areas and responsibilities are turned off on this instance; ${control}. Agent credentials cannot change that setting. This is not an empty list: `

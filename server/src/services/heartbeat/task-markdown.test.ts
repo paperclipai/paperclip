@@ -211,12 +211,17 @@ describe("heartbeat task markdown rendering", () => {
     const off = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, responsibilitiesEnabled: false })!;
     expect(off).toContain("Areas and responsibilities are turned off on this instance");
     expect(off).toContain("[Experimental settings](/RUN/company/settings/instance/experimental)");
-    vi.stubEnv(HIDDEN_SETTINGS_ENV_KEY, "instance.experimental");
-    try {
-      const hidden = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, responsibilitiesEnabled: false })!;
-      expect(hidden).toContain("the hosting operator controls them");
-      expect(hidden).not.toContain("/company/settings/instance/experimental)");
-    } finally { vi.unstubAllEnvs(); }
+    for (const setting of ["instance.experimental", "instance.experimental.enableResponsibilities", "company.secrets"]) {
+      vi.stubEnv(HIDDEN_SETTINGS_ENV_KEY, setting);
+      try {
+        const hidden = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, responsibilitiesEnabled: false })!;
+        const secretsHidden = setting === "company.secrets";
+        expect(hidden.includes("the hosting operator controls them"), setting).toBe(!secretsHidden);
+        expect(hidden.includes("/company/settings/instance/experimental)"), setting).toBe(secretsHidden);
+        expect(hidden.includes("the hosting operator controls saved secrets here"), setting).toBe(secretsHidden);
+        expect(hidden.includes("link the company's secrets at /RUN/company/settings/secrets"), setting).toBe(!secretsHidden);
+      } finally { vi.unstubAllEnvs(); }
+    }
     expect(off).toContain("A saved secret value is never shown again");
     expect(off).toContain("/RUN/company/settings/secrets");
     expect(off).not.toContain("list_responsibilities");
