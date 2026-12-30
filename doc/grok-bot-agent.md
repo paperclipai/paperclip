@@ -83,6 +83,11 @@ queued without a specific reason. A queue behind other work shows a place in lin
 In task or personal chat, **Waiting for Grok Bot** without a place in line means
 Paperclip offered the assignment and Grok has yet to accept it. A prolonged
 pickup wait adds **View Grok Bot connection**, which also opens Runtime.
+Runtime shows the last connection check, mailbox update or revocation notice
+separately from the current assignment. Acknowledging a mailbox update confirms
+that the bot checked in. It can still be waiting to accept the assignment.
+Check the chat for the saved answer.
+
 Refreshing the chat restores the wait from the saved offer. Acceptance clears
 the pickup status. If the run is still **Working** a minute after it started,
 Paperclip shows the connection link. Personal chats and turns with a queued
