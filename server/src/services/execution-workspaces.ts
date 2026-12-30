@@ -3756,15 +3756,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           mode: executionWorkspaces.mode,
           status: executionWorkspaces.status,
           cwd: executionWorkspaces.cwd,
-          baseRef: executionWorkspaces.baseRef,
           branchName: executionWorkspaces.branchName,
           projectWorkspaceId: executionWorkspaces.projectWorkspaceId,
           lastUsedAt: executionWorkspaces.lastUsedAt,
-          updatedAt: executionWorkspaces.updatedAt,
-          hasRuntimeConfig: sql<boolean>`coalesce(jsonb_typeof(${executionWorkspaces.metadata}->'config'->'workspaceRuntime') = 'object' and (${executionWorkspaces.metadata}->'config'->'workspaceRuntime') <> '{}'::jsonb, false)`,
           ...(includeRuntimeServices
             ? {
-                workspaceRuntime: sql<Record<string, unknown> | null>`case when jsonb_typeof(${executionWorkspaces.metadata}->'config'->'workspaceRuntime') = 'object' and (${executionWorkspaces.metadata}->'config'->'workspaceRuntime') <> '{}'::jsonb then ${executionWorkspaces.metadata}->'config'->'workspaceRuntime' else null end`,
+                baseRef: executionWorkspaces.baseRef,
+                updatedAt: executionWorkspaces.updatedAt,
+                rawConfig: sql<Record<string, unknown> | null>`${executionWorkspaces.metadata}->'config'`,
               }
             : {}),
         })
@@ -3773,15 +3772,27 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       const rows = await (pagination
         ? query.orderBy(asc(executionWorkspaces.id)).limit(pagination.limit)
         : query.orderBy(desc(executionWorkspaces.lastUsedAt), desc(executionWorkspaces.createdAt)));
-      if (!includeRuntimeServices || rows.length === 0) {
-        return rows.map((row) => toExecutionWorkspaceSummary(row, includeRuntimeServices ? [] : undefined));
+      if (!includeRuntimeServices) {
+        return rows.map((row) => toExecutionWorkspaceSummary(row));
       }
+      if (rows.length === 0) {
+        return [];
+      }
+      const runtimeRows = rows.map((row) => {
+        const parsedConfig = row.rawConfig ? readExecutionWorkspaceConfig({ config: row.rawConfig }) : null;
+        const workspaceRuntime = parsedConfig?.workspaceRuntime ?? null;
+        return {
+          ...row,
+          hasRuntimeConfig: workspaceRuntime !== null,
+          workspaceRuntime,
+        };
+      });
       const runtimeServicesByWorkspaceId = await loadEffectiveRuntimeServicesByExecutionWorkspace(
         db,
         companyId,
-        rows,
+        runtimeRows,
       );
-      return rows.map((row) =>
+      return runtimeRows.map((row) =>
         toExecutionWorkspaceSummary(
           row,
           (runtimeServicesByWorkspaceId.get(row.id) ?? []).map(toRuntimeService),
