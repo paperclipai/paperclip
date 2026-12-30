@@ -5,6 +5,7 @@ import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ProjectChatRecipientContext } from "@/components/project-chat/project-chat-room";
 import { saveDraft } from "@/lib/composer-draft";
 import { buildMessageDeepLink, ComposerReplyTarget, createReplyDraft, MessageReactions, MessageReplyButton, MessageReplyLine, MessageThreadProvider, useMessageThreadControl, useThreadComposerRef } from "./MessageThreadControls";
 import { TaskChatBubble } from "./TaskChatBubble";
@@ -228,20 +229,36 @@ it.each([
   }
 });
 
-it("builds chat and embedded-panel message deep links without duplicating prefixes or hashes", () => {
+function stubClipboard(writeText: ReturnType<typeof vi.fn>) {
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  return () => {
+    if (original) {
+      Object.defineProperty(navigator, "clipboard", original);
+    } else {
+      delete (navigator as { clipboard?: unknown }).clipboard;
+    }
+  };
+}
+
+it("builds chat, project-chat, and embedded-panel message deep links without duplicating prefixes or hashes", () => {
   const id = "6f1c1c52-0a5e-4c39-9f0e-0f4b8d1c2a77";
   expect(buildMessageDeepLink(id, { currentHref: "https://app.paperclip.ing/PAP/chats/mayer" }))
     .toBe(`https://app.paperclip.ing/PAP/chats/mayer#comment-${id}`);
   expect(buildMessageDeepLink(id, { currentHref: "https://app.paperclip.ing/PAP/chats/mayer#comment-old" }))
     .toBe(`https://app.paperclip.ing/PAP/chats/mayer#comment-${id}`);
-  expect(buildMessageDeepLink(id, { currentHref: "https://app.paperclip.ing/PAP/chats/mayer", threadHref: "/issues/PAP-42" }))
+  expect(buildMessageDeepLink(id, { currentHref: "https://app.paperclip.ing/PAP/projects/alpha", projectChatAgentId: "agent-2" }))
+    .toBe(`https://app.paperclip.ing/PAP/projects/alpha?chat=agent-2#comment-${id}`);
+  expect(buildMessageDeepLink(id, { currentHref: "https://app.paperclip.ing/PAP/projects/alpha?chat=agent-1", projectChatAgentId: "agent-2" }))
+    .toBe(`https://app.paperclip.ing/PAP/projects/alpha?chat=agent-2#comment-${id}`);
+  expect(buildMessageDeepLink(id, { currentHref: "https://app.paperclip.ing/PAP/chats/mayer", threadHref: "/issues/PAP-42", projectChatAgentId: "agent-2" }))
     .toBe(`https://app.paperclip.ing/PAP/issues/PAP-42#comment-${id}`);
 });
 
 it("copies the message deep link with inline feedback and resets after the timeout", async () => {
   vi.useFakeTimers();
   const writeText = vi.fn().mockResolvedValue(undefined);
-  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  const restoreClipboard = stubClipboard(writeText);
   window.history.replaceState(null, "", "/PAP/chats/mayer");
   try {
     const id = "6f1c1c52-0a5e-4c39-9f0e-0f4b8d1c2a77";
@@ -270,27 +287,70 @@ it("copies the message deep link with inline feedback and resets after the timeo
     });
     expect(button.getAttribute("aria-label")).toBe("Copy link");
   } finally {
+    restoreClipboard();
     window.history.replaceState(null, "", "/");
     vi.useRealTimers();
   }
 });
 
+it("includes the owning agent chat parameter when copying a link from a project chat lane", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  const restoreClipboard = stubClipboard(writeText);
+  window.history.replaceState(null, "", "/PAP/projects/alpha?chat=agent-1");
+  try {
+    const id = "6f1c1c52-0a5e-4c39-9f0e-0f4b8d1c2a77";
+    const control = createThreadControl();
+    act(() => root.render(
+      <ProjectChatRecipientContext.Provider
+        value={{
+          value: "agent:agent-2",
+          label: "Agent Two",
+          agents: [],
+          draftKey: "draft",
+          select: () => true,
+          registerComposer: () => () => {},
+          flush: () => {},
+        }}
+      >
+        <MessageThreadProvider control={control}>
+          <TaskChatBubbleActions copyText="Hello" message={{ id, text: "Hello" }} />
+        </MessageThreadProvider>
+      </ProjectChatRecipientContext.Provider>,
+    ));
+
+    const button = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-copy-link"]')!;
+    await act(async () => {
+      button.click();
+      await Promise.resolve();
+    });
+
+    expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/PAP/projects/alpha?chat=agent-2#comment-${id}`);
+  } finally {
+    restoreClipboard();
+    window.history.replaceState(null, "", "/");
+  }
+});
+
 it("shows error feedback when copying a message deep link fails", async () => {
   const writeText = vi.fn().mockRejectedValue(new Error("denied"));
-  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
-  const id = "6f1c1c52-0a5e-4c39-9f0e-0f4b8d1c2a77";
-  const control = createThreadControl();
-  act(() => root.render(
-    <MessageThreadProvider control={control}>
-      <TaskChatBubbleActions copyText="Hello" message={{ id, text: "Hello" }} />
-    </MessageThreadProvider>,
-  ));
+  const restoreClipboard = stubClipboard(writeText);
+  try {
+    const id = "6f1c1c52-0a5e-4c39-9f0e-0f4b8d1c2a77";
+    const control = createThreadControl();
+    act(() => root.render(
+      <MessageThreadProvider control={control}>
+        <TaskChatBubbleActions copyText="Hello" message={{ id, text: "Hello" }} />
+      </MessageThreadProvider>,
+    ));
 
-  const button = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-copy-link"]')!;
-  await act(async () => {
-    button.click();
-    await Promise.resolve();
-  });
+    const button = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-copy-link"]')!;
+    await act(async () => {
+      button.click();
+      await Promise.resolve();
+    });
 
-  expect(button.getAttribute("aria-label")).toBe("Couldn’t copy link");
+    expect(button.getAttribute("aria-label")).toBe("Couldn’t copy link");
+  } finally {
+    restoreClipboard();
+  }
 });

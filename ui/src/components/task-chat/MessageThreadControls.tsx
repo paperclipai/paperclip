@@ -156,7 +156,7 @@ export function MessageReplyButton({ target }: { target: TaskChatReplyTarget }) 
 
 export function buildMessageDeepLink(
   messageId: string,
-  options?: { threadHref?: string; currentHref?: string },
+  options?: { threadHref?: string; currentHref?: string; projectChatAgentId?: string },
 ): string {
   const hash = `#comment-${encodeURIComponent(messageId)}`;
   const fallbackHref =
@@ -172,12 +172,19 @@ export function buildMessageDeepLink(
     target.hash = hash;
     return target.toString();
   }
+  if (options?.projectChatAgentId) {
+    current.searchParams.set("chat", options.projectChatAgentId);
+  }
   current.hash = hash;
   return current.toString();
 }
 
 export function MessageCopyLinkButton({ messageId }: { messageId: string }) {
   const threadHref = useContext(MessageThreadContext)?.threadHref;
+  const projectRecipient = useProjectChatRecipient();
+  const projectChatAgentId = projectRecipient?.value.startsWith("agent:")
+    ? projectRecipient.value.slice("agent:".length)
+    : undefined;
   const { copied, failed, copy } = useCopyAction(2000);
   const label = copied ? "Copied link" : failed ? "Couldn’t copy link" : "Copy link";
   return (
@@ -188,7 +195,7 @@ export function MessageCopyLinkButton({ messageId }: { messageId: string }) {
       aria-label={label}
       data-testid="task-chat-copy-link"
       onClick={() => {
-        void copy(buildMessageDeepLink(messageId, { threadHref }));
+        void copy(buildMessageDeepLink(messageId, { threadHref, projectChatAgentId }));
       }}
     >
       {copied ? (

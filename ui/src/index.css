@@ -2025,6 +2025,8 @@ html[data-fixed-task-viewport] #root {
        faster under reduced motion. Swaps themselves snap (line-scroll: 0). */
     /* --motion-scrollbar-idle-delay is also a visibility hold, not movement;
        keeping it lets reduced-motion users see the thumb while scrolling. */
+    /* --motion-deep-link-highlight is also a visibility hold for the static
+       deep-link highlight under reduced motion (where animation is disabled). */
     --motion-scroll-pill-enter: 0ms;
     --motion-scroll-pill-exit: 0ms;
     --motion-pane-glide: 0ms;
@@ -2527,7 +2529,7 @@ html[data-fixed-task-viewport] #root {
 
 [data-deep-link-highlighted="true"] {
   border-radius: var(--radius-lg);
-  animation: task-chat-deep-link-highlight 2.2s cubic-bezier(0.16, 1, 0.3, 1);
+  animation: task-chat-deep-link-highlight var(--motion-deep-link-highlight) var(--motion-ease-out-expo);
 }
 
 @media (prefers-reduced-motion: reduce) {
