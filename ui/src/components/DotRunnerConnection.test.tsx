@@ -22,6 +22,10 @@ vi.mock("../api/client", () => ({
   api: apiMock,
 }));
 
+vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ current: true, userId: "operator" }) }));
+const copy = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/clipboard", () => ({ copyTextToClipboard: copy }));
+
 describe("DotRunnerConnection", () => {
   let container: HTMLDivElement | null = null;
   let root: Root | null = null;
@@ -38,6 +42,7 @@ describe("DotRunnerConnection", () => {
     apiMock.get.mockReset();
     apiMock.post.mockReset();
     apiMock.delete.mockReset();
+    copy.mockReset();
   });
 
   function runtimeQueryClient() {
@@ -158,6 +163,74 @@ describe("DotRunnerConnection", () => {
     expect(el.textContent).toContain("Ask the Dot to subscribe again");
     expect(el.textContent).toContain("You do not need to pair it again");
     expect(el.textContent).not.toContain("Create a new prompt");
+  });
+
+  const idle = {
+    enabled: true, canConfigureConnection: true, agentLifecycleState: "ready", agentStatus: "idle",
+    resourceUrl: "https://paperclip.example/mcp/runner",
+    binding: { id: "33333333-3333-4333-8333-333333333333", generation: 7, chatOperatorId: "operator",
+      status: "ready", connected: true, subscriptionVerified: true, hasPendingChallenge: false },
+  };
+
+  it("lets the operator copy just the chat instructions for an existing Dot without pairing again", async () => {
+    apiMock.get.mockResolvedValue(idle);
+    const el = await renderConnection();
+    const button = el.querySelector<HTMLButtonElement>('button[aria-label="Copy chat instructions"]');
+    expect(button).toBeTruthy();
+    expect(copy).not.toHaveBeenCalled();
+    await act(async () => button!.click());
+    await vi.waitFor(() => expect(copy).toHaveBeenCalledOnce());
+    expect(apiMock.get).toHaveBeenLastCalledWith(expect.stringContaining("/dot-binding"), expect.objectContaining({
+      fresh: true, cache: "no-store",
+    }));
+    const text = copy.mock.calls[0]![0] as string;
+    const setup = buildDotSetupPrompt({ companyId: "company", agentId: "agent", resourceUrl: idle.resourceUrl,
+      pairingCode: "unused", expiresAt: "2030-01-01" });
+    expect(text).toContain(setup.split("\n\n").find(part => part.includes("directChatReply"))!);
+    expect(text).toContain(idle.binding.id);
+    expect(text).toContain("generation=7");
+    expect(text).not.toMatch(/OAuth|pairing code|subscribe|set_avatar|https:/i);
+    expect(apiMock.post).not.toHaveBeenCalled();
+    expect(apiMock.delete).not.toHaveBeenCalled();
+  });
+
+  it.each([{ generation: 8 }, { chatOperatorId: "other" }, { assignment: { status: "offered" } },
+    { subscriptionVerified: false }, { connected: false }])("withholds the clipboard when the connection changes to %j", async change => {
+    apiMock.get.mockResolvedValueOnce(idle).mockResolvedValue({ ...idle, binding: { ...idle.binding, ...change } });
+    const el = await renderConnection();
+    const button = el.querySelector<HTMLButtonElement>('button[aria-label="Copy chat instructions"]');
+    expect(button).toBeTruthy();
+    await act(async () => button!.click());
+    await vi.waitFor(() => expect(apiMock.get).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(el.textContent).toContain("Chat instructions weren’t copied"));
+    expect(copy).not.toHaveBeenCalled();
+  });
+
+  it("blocks copying if the agent started running before the click", async () => {
+    apiMock.get.mockResolvedValueOnce(idle).mockResolvedValue({ ...idle, agentStatus: "running" });
+    const el = await renderConnection();
+    await act(async () => el.querySelector<HTMLButtonElement>('button[aria-label="Copy chat instructions"]')!.click());
+    await vi.waitFor(() => expect(el.textContent).toContain("Chat instructions weren’t copied"));
+    expect(copy).not.toHaveBeenCalled();
+  });
+
+  it("leaves the clipboard alone during a failed check and can retry on the same pairing", async () => {
+    apiMock.get.mockResolvedValueOnce(idle).mockRejectedValueOnce(new Error("Offline")).mockResolvedValue(idle);
+    const el = await renderConnection();
+    const button = el.querySelector<HTMLButtonElement>('button[aria-label="Copy chat instructions"]')!;
+    await act(async () => button.click());
+    await vi.waitFor(() => expect(el.textContent).toContain("Chat instructions weren’t copied"));
+    expect(copy).not.toHaveBeenCalled();
+    await act(async () => button.click());
+    await vi.waitFor(() => expect(copy).toHaveBeenCalledOnce());
+    expect(el.textContent).not.toContain("Chat instructions weren’t copied");
+  });
+
+  it("does not offer chat instructions from a different account's cached binding", async () => {
+    apiMock.get.mockResolvedValue({ ...idle, binding: { ...idle.binding, chatOperatorId: "other" } });
+    const el = await renderConnection();
+    expect(el.textContent).toContain("Event subscription: verified");
+    expect(el.querySelector('button[aria-label="Copy chat instructions"]')).toBeNull();
   });
 
   it("renews the pending prompt on the same agent after returning to its runtime page", async () => {
