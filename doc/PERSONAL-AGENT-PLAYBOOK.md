@@ -142,6 +142,14 @@ seconds and repeat only that check with the same IDs. Never accept again
 or repeat a write in response to this signal. Stop, loss of access or an
 expired assignment ends the retry.
 
+If a local Paperclip server restarts during Stop, the original Duet
+assignment loses write access immediately. Paperclip checks that the
+previous controller, Runner and its process group have exited before it
+finishes the interrupted Stop. While Paperclip checks, leave the assignment
+stopped. A repeated Stop uses the same cancellation decision. An
+`authority_revoked` receipt confirms that Paperclip closed access to this
+assignment. Check Claude separately for work that may still be running.
+
 When a decision blocks a task, Duet can save a question or human review
 using `request_human_input` with `continuationPolicy: wake_assignee`.
 Omit `resolverPolicy` for questions and set it to `human_only` for reviews.

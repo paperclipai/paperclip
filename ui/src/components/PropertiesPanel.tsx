@@ -364,8 +364,22 @@ function ResizablePropertiesPanel({
   // handleMaximize measures live geometry, which needs a committed DOM.
   useEffect(() => {
     if (!maximizeRequested || !panelVisible) return;
-    clearMaximizeRequest();
-    if (!maximized) handleMaximize();
+    const consumeRequest = () => {
+      clearMaximizeRequest();
+      if (!maximized) handleMaximize();
+    };
+    const row = asideRef.current?.parentElement;
+    if (row?.checkVisibility?.() !== false) {
+      consumeRequest();
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      if (!row.checkVisibility()) return;
+      observer.disconnect();
+      consumeRequest();
+    });
+    observer.observe(row);
+    return () => observer.disconnect();
   }, [maximizeRequested, panelVisible, maximized, handleMaximize, clearMaximizeRequest]);
 
   const handleTransitionEnd = useCallback(

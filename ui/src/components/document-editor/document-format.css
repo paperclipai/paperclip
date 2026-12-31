@@ -1,0 +1,98 @@
+:where(.document-content, .paperclip-markdown) [data-color="red"],
+.document-color-swatch[data-color="red"] { --doc-hue: 25; }
+:where(.document-content, .paperclip-markdown) [data-color="orange"],
+.document-color-swatch[data-color="orange"] { --doc-hue: 55; }
+:where(.document-content, .paperclip-markdown) [data-color="yellow"],
+.document-color-swatch[data-color="yellow"] { --doc-hue: 95; }
+:where(.document-content, .paperclip-markdown) [data-color="green"],
+.document-color-swatch[data-color="green"] { --doc-hue: 150; }
+:where(.document-content, .paperclip-markdown) [data-color="teal"],
+.document-color-swatch[data-color="teal"] { --doc-hue: 195; }
+:where(.document-content, .paperclip-markdown) [data-color="blue"],
+.document-color-swatch[data-color="blue"] { --doc-hue: 255; }
+:where(.document-content, .paperclip-markdown) [data-color="purple"],
+.document-color-swatch[data-color="purple"] { --doc-hue: 305; }
+:where(.document-content, .paperclip-markdown) [data-color="pink"],
+.document-color-swatch[data-color="pink"] { --doc-hue: 355; }
+:where(.document-content, .paperclip-markdown) [data-color="gray"],
+.document-color-swatch[data-color="gray"] { --doc-hue: 90; --doc-saturation: 0.12; }
+
+:where(.document-content, .paperclip-markdown) span[data-color],
+.document-color-swatch[data-color]:not(.is-highlight) {
+  color: oklch(var(--doc-text-lightness) calc(var(--doc-text-chroma) * var(--doc-saturation, 1)) var(--doc-hue, 90));
+}
+
+:where(.document-content, .paperclip-markdown) mark {
+  --doc-mark-hue: var(--doc-hue, 95);
+  border-radius: var(--radius-sm);
+  padding-inline: var(--doc-inset-mark);
+  color: inherit;
+  background: oklch(var(--doc-highlight-lightness) calc(var(--doc-highlight-chroma) * var(--doc-saturation, 1)) var(--doc-mark-hue));
+}
+
+:where(.document-content, .paperclip-markdown) :is(td, th)[data-color],
+.document-color-swatch.is-highlight[data-color] {
+  background: oklch(var(--doc-highlight-lightness) calc(var(--doc-highlight-chroma) * var(--doc-saturation, 1)) var(--doc-hue, 95));
+}
+
+:where(.document-content, .paperclip-markdown) [data-align="center"] { text-align: center; }
+:where(.document-content, .paperclip-markdown) [data-align="right"] { text-align: right; }
+:where(.document-content, .paperclip-markdown) [data-align="justify"] { text-align: justify; }
+:where(.document-content, .paperclip-markdown) [data-line-spacing="1"] { line-height: var(--doc-leading-1); }
+:where(.document-content, .paperclip-markdown) [data-line-spacing="1.15"] { line-height: var(--doc-leading-1-15); }
+:where(.document-content, .paperclip-markdown) [data-line-spacing="1.5"] { line-height: var(--doc-leading-1-5); }
+:where(.document-content, .paperclip-markdown) [data-line-spacing="2"] { line-height: var(--doc-leading-2); }
+:where(.document-content, .paperclip-markdown) [data-space-before] { margin-top: var(--doc-gap-extra); }
+:where(.document-content, .paperclip-markdown) [data-space-after] { margin-bottom: var(--doc-gap-extra); }
+:where(.document-content, .paperclip-markdown) [data-indent="1"] { margin-inline-start: calc(var(--spacing) * 8); }
+:where(.document-content, .paperclip-markdown) [data-indent="2"] { margin-inline-start: calc(var(--spacing) * 16); }
+:where(.document-content, .paperclip-markdown) [data-indent="3"] { margin-inline-start: calc(var(--spacing) * 24); }
+:where(.document-content, .paperclip-markdown) [data-indent="4"] { margin-inline-start: calc(var(--spacing) * 32); }
+:where(.document-content, .paperclip-markdown) [data-indent="5"] { margin-inline-start: calc(var(--spacing) * 40); }
+:where(.document-content, .paperclip-markdown) [data-indent="6"] { margin-inline-start: calc(var(--spacing) * 48); }
+:where(.document-content, .paperclip-markdown) [data-indent="7"] { margin-inline-start: calc(var(--spacing) * 56); }
+:where(.document-content, .paperclip-markdown) [data-indent="8"] { margin-inline-start: calc(var(--spacing) * 64); }
+
+:where(.document-content, .paperclip-markdown) blockquote[data-callout] {
+  --doc-callout: var(--info);
+  margin-block: var(--doc-gap-block);
+  border: 1px solid color-mix(in oklab, var(--doc-callout) 28%, transparent);
+  border-radius: var(--radius-lg);
+  padding: calc(var(--spacing) * 3) calc(var(--spacing) * 4);
+  background: color-mix(in oklab, var(--doc-callout) 8%, transparent);
+  color: var(--foreground);
+  font-style: normal;
+}
+:where(.document-content, .paperclip-markdown) blockquote[data-callout="tip"] { --doc-callout: var(--success); }
+:where(.document-content, .paperclip-markdown) blockquote[data-callout="important"] { --doc-callout: var(--review, var(--info)); }
+:where(.document-content, .paperclip-markdown) blockquote[data-callout="warning"] { --doc-callout: var(--warning); }
+:where(.document-content, .paperclip-markdown) blockquote[data-callout="caution"] { --doc-callout: var(--destructive); }
+:where(.document-content, .paperclip-markdown) blockquote[data-callout]::before {
+  content: "Note";
+  display: block;
+  margin-bottom: var(--spacing);
+  color: var(--doc-callout);
+  font-size: var(--doc-text-sm);
+  font-weight: var(--font-weight-semibold);
+}
+:where(.document-content, .paperclip-markdown) blockquote[data-callout="tip"]::before { content: "Tip"; }
+:where(.document-content, .paperclip-markdown) blockquote[data-callout="important"]::before { content: "Important"; }
+:where(.document-content, .paperclip-markdown) blockquote[data-callout="warning"]::before { content: "Warning"; }
+:where(.document-content, .paperclip-markdown) blockquote[data-callout="caution"]::before { content: "Caution"; }
+
+:where(.document-content, .document-page) .document-chip,
+.paperclip-markdown .document-chip {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  gap: var(--spacing);
+  border-radius: var(--doc-radius-round);
+  padding: 0 calc(var(--spacing) * 2);
+  background: var(--muted);
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--doc-text-chip);
+  line-height: var(--doc-leading-chip);
+  text-decoration: none;
+  vertical-align: baseline;
+}

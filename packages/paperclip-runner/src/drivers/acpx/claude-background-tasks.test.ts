@@ -82,11 +82,21 @@ describe("ClaudeBackgroundTaskTracker", () => {
   });
 
   it("cannot classify a live monitor or other non-shell task, which covers ambient watchers", () => {
-    for (const taskType of ["monitor", "workflow", "task"]) {
+    for (const taskType of ["monitor", "task"]) {
       const tracker = negotiated();
       prompt(tracker, 1, [spawned(taskType)]);
       expect(tracker.state(), taskType).toBeNull();
     }
+  });
+
+  it("reports a live workflow, alone and beside a background shell, so its turn is awaited", () => {
+    const tracker = negotiated();
+    prompt(tracker, 1, [spawned("workflow")]);
+    expect(tracker.state()).toEqual({ live: 1 });
+    tracker.observe("inbound", update({ ...spawned("shell"), asyncTaskId: "task-2" }));
+    expect(tracker.state()).toEqual({ live: 2 });
+    tracker.observe("inbound", update(settled("completed")));
+    expect(tracker.state()).toEqual({ live: 1 });
   });
 
   it("ignores subagents, which the adapter holds inside their spawning turn", () => {

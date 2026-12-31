@@ -128,6 +128,27 @@ describe("PropertiesPanel layout row fitting", () => {
     document.documentElement.style.removeProperty("--sz-420px");
   });
 
+  it("waits to maximize until the hidden page is shown", async () => {
+    const resized: Array<() => void> = [];
+    globalThis.ResizeObserver = class {
+      constructor(callback: () => void) { resized.push(callback); }
+      observe() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    let isShown = false;
+    Element.prototype.checkVisibility = () => isShown;
+    try {
+      mockPanelState.panelMaximizeRequested = true;
+      await renderPanel();
+      expect(mockClearPanelMaximizeRequest).not.toHaveBeenCalled();
+      isShown = true;
+      await act(async () => resized.forEach((notify) => notify()));
+      expect(mockClearPanelMaximizeRequest).toHaveBeenCalled();
+    } finally {
+      delete (Element.prototype as Partial<Element>).checkVisibility;
+    }
+  });
+
   it("fits the pane to its layout row so it is never clipped at the right edge", async () => {
     window.localStorage.setItem("taskChatRedesign.taskDetailPropertiesPaneWidth", "624");
     const geometry = { rowRight: 1280, centerLeft: 700 };

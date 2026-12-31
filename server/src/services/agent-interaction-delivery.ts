@@ -220,7 +220,8 @@ function requiresWakeOriginCheck(wake: Wake): boolean {
   return commentIds(payload).length === 0 && commentIds(context).length === 0;
 }
 
-async function recheckAssignmentWakes(db: Executor, run: Run, wakes: Wake[], issueId: string | null, hasComments: boolean, lock: boolean) {
+async function recheckAssignmentWakes(db: Executor, run: Run, wakes: Wake[], issueId: string | null, hasComments: boolean,
+  lock: boolean, persistDenials = true) {
   const reason = string(record(run.contextSnapshot).wakeReason);
   const runHasIndependentOrigin = Boolean(run.retryOfRunId || reason &&
     !["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned", "issue_execution_same_name"].includes(reason));
@@ -232,7 +233,7 @@ async function recheckAssignmentWakes(db: Executor, run: Run, wakes: Wake[], iss
       ?? await assignmentDenial(db, run, wake, issueId, lock);
     if (!current) continue;
     denial ??= current;
-    if (wake) await db.update(agentWakeupRequests).set({ status: "skipped", finishedAt: new Date(),
+    if (wake && persistDenials) await db.update(agentWakeupRequests).set({ status: "skipped", finishedAt: new Date(),
       error: INTERACTION_DELIVERY_DENIED, updatedAt: new Date(),
       payload: sql`jsonb_set(coalesce(${agentWakeupRequests.payload}, '{}'::jsonb), '{interactionPermissionDenials}',
         coalesce(${agentWakeupRequests.payload}->'interactionPermissionDenials', '{}'::jsonb) || ${JSON.stringify({ assignment: current })}::jsonb)`,
@@ -425,7 +426,7 @@ async function assignmentDenial(db: Executor, run: AssignmentDenialRun, wake: Wa
   return unknownOriginDenial(db, run.companyId, run.agentId, "assign", issueId);
 }
 
-export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
+export async function recheckQueuedRunInteractions(db: Db, run: Run, mode: "settle" | "preserve_assignment" = "settle"): Promise<{
   run: Run; denied: boolean; denials: Record<string, unknown>;
 }> {
   if (run.status !== "queued") return { run, denied: false, denials: {} };
@@ -449,6 +450,10 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
     const allIds = [...new Set([...commentIds(current.contextSnapshot), ...wakes.flatMap(wake =>
       [...commentIds(wake.payload), ...commentIds(record(wake.payload)._paperclipWakeContext)])])];
     const denials: Record<string, unknown> = {};
+    if (mode === "preserve_assignment" && (
+      allIds.length || wakes.length !== 1 || wakes[0].id !== run.wakeupRequestId ||
+      current.wakeupRequestId !== run.wakeupRequestId || current.updatedAt.getTime() !== run.updatedAt.getTime()
+    )) return { run: current, denied: true, denials };
     const allowed = new Set(allIds);
     if (issueId && allIds.length) {
       const checkedIds = new Set<string>();
@@ -472,8 +477,9 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
         for (const id of uncheckedAllowed) if (!remaining.allowedIds.includes(id)) allowed.delete(id);
       }
     }
-    const assignment = await recheckAssignmentWakes(tx, current, wakes, issueId, allIds.length > 0, true);
+    const assignment = await recheckAssignmentWakes(tx, current, wakes, issueId, allIds.length > 0, true, mode === "settle");
     if (assignment) denials.assignment = assignment;
+    if (mode === "preserve_assignment") return { run: current, denied: Boolean(assignment), denials };
     if (!Object.keys(denials).length) return { run: current, denied: false, denials };
     if (!denials.assignment && allowed.size === allIds.length) return { run: current, denied: false, denials };
     const denied = Boolean(denials.assignment) || (allIds.length > 0 && allowed.size === 0);

@@ -74,6 +74,7 @@ export interface ExecutionProjection {
   /** The operator must ask the provider to collect this specific queued run or open offer. */
   manualPickup?: "claude_duet";
   manualPickupExpiresAt?: string;
+  museDetectorOverdue?: true;
   /** A terminal assignment expired before this provider accepted it. No action is authorized by this fact. */
   pickupExpiredFor?: "openai_dot" | "grok_bot" | "claude_duet" | "muse";
   /** Set when phase is "queued" because the agent's concurrency limit is full (cause "agent_at_capacity"). */

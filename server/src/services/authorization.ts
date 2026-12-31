@@ -1002,6 +1002,18 @@ export async function canActorReadIssuePrivacy(db: Db | DbTransaction, actor: Au
     .limit(1).then(rows => rows.length > 0);
 }
 
+export async function listActorReadableIssueIds(
+  db: Db | DbTransaction,
+  actor: AuthorizationActor,
+  companyId: string,
+  issueIds: string[],
+): Promise<Set<string>> {
+  if (issueIds.length === 0) return new Set();
+  const rows = await db.select({ id: issues.id }).from(issues)
+    .where(and(inArray(issues.id, issueIds), eq(issues.companyId, companyId), issuePrivacyCondition(actor)));
+  return new Set(rows.map(({ id }) => id));
+}
+
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type AuthorizationDb = Db | DbTransaction;
 
