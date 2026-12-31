@@ -82,6 +82,8 @@ For an agent assigned directly to Muse, Paperclip keeps new tasks and chats queu
 
 If checks stop while a task or chat is queued or the offer is still open, the next run status refresh shows **No recent Muse detector check**. For a queued request, Paperclip shows this warning even when the agent is busy. Freeing a slot alone cannot start the request. A fresh check clears the warning on refresh. It cannot confirm that Muse picked up the assignment. A review hold still takes priority.
 
+Check **Client version** in Runtime. Invitations install v10 by default. On v10, restore detector checks or consider reassignment. There is no in-app upgrade. The [v11 test guide](#testing-the-v11-candidate) covers a dedicated test installation and a supervised upgrade of an idle connection. Review the additional task operations before opting in. Do not upgrade while work is pending.
+
 For a verified v11 connection, the company owner who connected Muse can choose **Offer task in Muse** on an eligible queued Todo. The owner must have created the task, be responsible for it and still have permission to configure and wake the agent. The agent must be idle. This option applies only to the original assignment with a single queued wake. Chats, combined requests and work awaiting review are excluded.
 
 1. Check the task and agent in the dialog. **Offer task** starts the selected run through Runner, subject to normal admission and budget limits. Other work stays queued.
