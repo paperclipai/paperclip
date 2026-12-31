@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
+import * as handoffModule from "../native-runtime/native-session-handoff.js";
 import * as agentInstructionsModule from "../agent-instructions.js";
 import * as runSessionResetModule from "../tool-access/connections/run-session-reset.js";
 import * as workspacesModule from "./workspaces.js";
@@ -120,6 +121,34 @@ afterEach(() => {
 });
 
 describe("prepareHeartbeatSession", () => {
+  it("omits only a complete prompt-owned Grok question from fresh handoff history", async () => {
+    const spy = vi.spyOn(handoffModule, "createNativeSessionHandoffLoader").mockReturnValue(async () => null);
+    const comment = { id: "wake", body: "Current question", authorType: "user", bodyTruncated: false, deletedAt: null };
+    const wake = { comments: [comment], latestCommentId: comment.id, truncated: false, fallbackFetchNeeded: false };
+    const events = { owner: "wake_prompt", comments: [{ id: comment.id }] };
+    async function prepare(changes: Record<string, unknown>) {
+      const input = createInput({ lastRunId: null, context: {
+        paperclipGrokChatOfferMarkdown: "Compact", paperclipWake: wake, paperclipTurnContext: { version: 1, events }, ...changes,
+      } });
+      input.task.issueRef = { id: "issue" };
+      input.task.wakeCommentId = comment.id;
+      input.preloaded = { managedInstructionsPromise: Promise.resolve(null) };
+      await prepareHeartbeatSession(fakeDb, input);
+      return spy.mock.calls.at(-1)![0];
+    }
+    expect(await prepare({})).toMatchObject({
+      before: { runId: "run-current-1" }, throughCommentId: comment.id, currentWake: { id: comment.id, body: comment.body },
+    });
+    expect(await prepare({ conversationReplayThroughCommentId: "replay" }))
+      .toMatchObject({ throughCommentId: "replay", currentWake: undefined });
+    for (const changes of [
+      { paperclipTurnContext: null }, { paperclipGrokChatOfferMarkdown: null }, { interactionKind: "questions" },
+      { paperclipWake: { ...wake, truncated: true } }, { paperclipWake: { ...wake, fallbackFetchNeeded: true } },
+      { paperclipWake: { ...wake, comments: [{ ...comment, bodyTruncated: true }] } },
+      { paperclipWake: { ...wake, comments: [{ ...comment, id: "earlier" }, comment] } },
+    ]) expect((await prepare(changes)).currentWake).toBeUndefined();
+  });
+
   it("runs getLatestAgentConfigRevision, getManagedEntryFingerprint, and runContentDeleted concurrently", async () => {
     const revGate = deferred<{ id: string; changedKeys: string[]; createdAt: Date }>();
     const instructionsGate = deferred<{ entryPath: string; contentHash: string } | null>();

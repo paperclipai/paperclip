@@ -52,18 +52,25 @@ export function renderNativeSessionHandoff(input: {
 
 /** All reads are company/task scoped, row bounded and text bounded in SQL. */
 export async function buildNativeSessionHandoff(input: {
-  db: Db; companyId: string; issueId: string; agentId: string; before: Date;
+  db: Db; companyId: string; issueId: string; agentId: string; before: Date | { runId: string };
   throughCommentId?: string | null;
+  currentWake?: { id: string; body: string };
 }): Promise<string | null> {
   const { db, companyId, issueId, agentId } = input;
+  const runIssueScope = or(eq(heartbeatRuns.nativeIssueId, issueId), and(isNull(heartbeatRuns.nativeIssueId),
+    or(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${issueId}`)));
+  const runId = input.before instanceof Date ? null : input.before.runId;
   const reset = alias(issueComments, "handoff_reset");
   const through = alias(issueComments, "handoff_through");
   const [issue] = await db.select({
     conversationAgentId: issues.conversationAgentId, generation: issues.conversationSessionGeneration,
     boundaryId: issues.conversationBoundaryCommentId,
+    runTime: sql<string | null>`${heartbeatRuns.createdAt}::text`,
     boundaryTime: sql<string | null>`${reset.createdAt}::text`,
     cutoffTime: sql<string | null>`${through.createdAt}::text`,
   }).from(issues)
+    .leftJoin(heartbeatRuns, runId ? and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, agentId), runIssueScope) : sql`false`)
     .leftJoin(reset, and(eq(reset.id, issues.conversationBoundaryCommentId),
       eq(reset.companyId, issues.companyId), eq(reset.issueId, issues.id)))
     .leftJoin(through, input.throughCommentId ? and(eq(through.id, input.throughCommentId),
@@ -71,6 +78,8 @@ export async function buildNativeSessionHandoff(input: {
     .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agentId))).limit(1);
   if (!issue || (issue.conversationAgentId && issue.conversationAgentId !== agentId)) return null;
   if ((issue.boundaryId && !issue.boundaryTime) || (input.throughCommentId && !issue.cutoffTime)) return null;
+  const before = input.before instanceof Date ? input.before : issue.runTime ? sql`${issue.runTime}::timestamptz` : null;
+  if (!before) return null;
   const boundaryAt = issue.boundaryTime ? sql`${issue.boundaryTime}::timestamptz` : undefined;
   const cutoffAt = issue.cutoffTime ? sql`${issue.cutoffTime}::timestamptz` : undefined;
   const afterBoundary = (date: typeof issueComments.createdAt | typeof issueThreadInteractions.createdAt | typeof heartbeatRuns.createdAt | typeof issueDocuments.createdAt) =>
@@ -84,11 +93,9 @@ export async function buildNativeSessionHandoff(input: {
     createdAt: issueComments.createdAt, origin: issueComments.origin,
   };
   const commentScope = and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt),
-    lte(issueComments.createdAt, input.before),
+    lte(issueComments.createdAt, before),
     boundaryAt ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (${boundaryAt}, ${issue.boundaryId}::uuid)` : undefined,
     cutoffAt ? sql`(${issueComments.createdAt}, ${issueComments.id}) <= (${cutoffAt}, ${input.throughCommentId}::uuid)` : undefined);
-  const runIssueScope = or(eq(heartbeatRuns.nativeIssueId, issueId), and(isNull(heartbeatRuns.nativeIssueId),
-    or(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${issueId}`)));
   const runSummaryBody = sql`coalesce(${heartbeatRuns.runnerProfileJson} #>> '{sessionCheckpoint,semanticResult,summary}',
     case when ${heartbeatRuns.runtimeMode} = 'legacy' then coalesce(${heartbeatRuns.resultJson}->>'summary', ${heartbeatRuns.resultJson}->>'result') end,
     ${heartbeatRuns.nextAction}, '')`;
@@ -107,7 +114,7 @@ export async function buildNativeSessionHandoff(input: {
       eq(issueThreadInteractions.createdByAgentId, agentId), sql`${issueThreadInteractions.status} <> 'pending'`,
       sql`${issueThreadInteractions.kind} in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation', 'connection_intent')`,
       sql`not (${issueThreadInteractions.payload} ?| array['toolAction', 'secretProposal', 'connectionAuthorization'])`,
-      lte(issueThreadInteractions.resolvedAt, input.before), afterBoundary(issueThreadInteractions.createdAt),
+      lte(issueThreadInteractions.resolvedAt, before), afterBoundary(issueThreadInteractions.createdAt),
       sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issueThreadInteractions.sourceRunId}
         and ${undoneRunContentCondition(issueThreadInteractions.createdAt)})`,
       cutoffAt ? and(lte(issueThreadInteractions.createdAt, cutoffAt), lte(issueThreadInteractions.resolvedAt, cutoffAt)) : undefined,
@@ -120,7 +127,7 @@ export async function buildNativeSessionHandoff(input: {
         runIssueScope, eq(heartbeatRunEvents.eventType, "item.completed"),
         sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'agentMessage'`, sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}' = 'final'`,
         sql`nullif(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}', '') is not null`,
-        lte(heartbeatRunEvents.createdAt, input.before), afterBoundary(heartbeatRuns.createdAt),
+        lte(heartbeatRunEvents.createdAt, before), afterBoundary(heartbeatRuns.createdAt),
         sql`not ${undoneRunContentCondition(heartbeatRunEvents.createdAt)}`,
         issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${String(issue.generation)}` : undefined,
         cutoffAt ? and(lte(heartbeatRuns.createdAt, cutoffAt), lte(heartbeatRunEvents.createdAt, cutoffAt)) : undefined,
@@ -134,14 +141,14 @@ export async function buildNativeSessionHandoff(input: {
       truncated: sql<boolean>`case when ${issueDocuments.key} = 'workflow' then false
         else length(${documents.latestBody}) > ${ENTRY_MAX_CHARS} end`,
     }).from(issueDocuments).innerJoin(documents, and(eq(documents.id, issueDocuments.documentId), eq(documents.companyId, companyId)))
-      .where(and(eq(issueDocuments.companyId, companyId), eq(issueDocuments.issueId, issueId), lte(documents.updatedAt, input.before), afterBoundary(issueDocuments.createdAt),
+      .where(and(eq(issueDocuments.companyId, companyId), eq(issueDocuments.issueId, issueId), lte(documents.updatedAt, before), afterBoundary(issueDocuments.createdAt),
         cutoffAt ? lte(documents.updatedAt, cutoffAt) : undefined))
       .orderBy(sql`case when ${issueDocuments.key} = 'plan' then 0 else 1 end`, desc(documents.updatedAt)).limit(4),
     db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status,
       body: excerpt(runSummaryBody),
       truncated: sql<boolean>`length(${runSummaryBody}) > ${ENTRY_MAX_CHARS}`,
     }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), runIssueScope,
-      lte(heartbeatRuns.finishedAt, input.before), afterBoundary(heartbeatRuns.createdAt),
+      lte(heartbeatRuns.finishedAt, before), afterBoundary(heartbeatRuns.createdAt),
       sql`not ${undoneRunContentCondition(heartbeatRuns.finishedAt)}`,
       issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${String(issue.generation)}` : undefined,
       cutoffAt ? and(lte(heartbeatRuns.createdAt, cutoffAt), lte(heartbeatRuns.finishedAt, cutoffAt)) : undefined,
@@ -150,6 +157,8 @@ export async function buildNativeSessionHandoff(input: {
   const entries: HandoffEntry[] = [];
   const addComment = (row: typeof recent[number], kind: string) => {
     if (entries.some(entry => entry.id === row.id)) return;
+    if (issue.conversationAgentId && row.id === input.throughCommentId && input.currentWake?.id === row.id &&
+      !row.authorAgentId && !row.truncated && row.body === input.currentWake.body) return;
     entries.push({ ...row, body: fastResponseHistoryBody(row), kind,
       author: row.origin === "fast_response" ? "paperclip_receipt" : row.authorAgentId === agentId ? "agent" : row.authorAgentId ? "other_agent" : "user" });
   };
