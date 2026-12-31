@@ -2604,22 +2604,27 @@ function readSecretProposalContinuationContext(interaction: {
   const payload = readObject(interaction.payload);
   const proposal = readObject(payload.secretProposal);
   const proposalId = readNonEmptyString(proposal.proposalId);
+  const proposalKind = proposal.proposalKind === "secret" ? "secret" : "binding";
   const configPath = readNonEmptyString(proposal.configPath);
-  if (!proposalId || !configPath) return null;
+  const sourceSecretLabel = readNonEmptyString(proposal.sourceSecretLabel);
+  if (!proposalId || (proposalKind === "binding" && !configPath)) return null;
   const result = readObject(interaction.result);
   const execution = readObject(result.secretProposal);
   const executionStatus = readNonEmptyString(execution.status);
   const errorCode = readNonEmptyString(execution.errorCode);
-  const sourceSecretLabel = readNonEmptyString(proposal.sourceSecretLabel);
 
   if (interaction.status === "rejected") {
     return {
       proposalId,
-      configPath,
+      proposalKind,
+      ...(configPath ? { configPath } : {}),
+      ...(sourceSecretLabel ? { sourceSecretLabel } : {}),
       decision: "rejected",
       executionStatus: "rejected",
       instructions:
-        "the secret binding proposal was rejected; do not assume the alias exists.",
+        proposalKind === "secret"
+          ? "the company secret proposal was rejected; do not assume the secret was saved."
+          : "the secret binding proposal was rejected; do not assume the alias exists.",
     };
   }
   if (
@@ -2631,21 +2636,28 @@ function readSecretProposalContinuationContext(interaction: {
   if (executionStatus === "executed") {
     return {
       proposalId,
-      configPath,
+      proposalKind,
+      ...(configPath ? { configPath } : {}),
       decision: "accepted",
       executionStatus,
       ...(sourceSecretLabel ? { sourceSecretLabel } : {}),
-      instructions: `the binding was created at ${configPath}; verify it with GET /api/agents/me/secrets before using it.`,
+      instructions:
+        proposalKind === "secret"
+          ? `the company secret ${sourceSecretLabel ?? "proposal"} was approved and saved.`
+          : `the binding was created at ${configPath}; verify it with GET /api/agents/me/secrets before using it.`,
     };
   }
   return {
     proposalId,
-    configPath,
+    proposalKind,
+    ...(configPath ? { configPath } : {}),
     decision: "accepted",
     executionStatus,
     ...(errorCode ? { errorCode } : {}),
     instructions:
-      "the binding was not created; inspect the failure comment and submit a fresh proposal after fixing the cause.",
+      proposalKind === "secret"
+        ? "the company secret was not saved; inspect the failure comment and submit a fresh proposal after fixing the cause."
+        : "the binding was not created; inspect the failure comment and submit a fresh proposal after fixing the cause.",
   };
 }
 
@@ -21087,7 +21099,12 @@ export function issueRoutes(
         interaction.payload && typeof interaction.payload === "object"
           ? (
               interaction.payload as {
-                secretProposal?: { proposalId?: unknown; configPath?: unknown };
+                secretProposal?: {
+                  proposalId?: unknown;
+                  proposalKind?: unknown;
+                  sourceSecretLabel?: unknown;
+                  configPath?: unknown;
+                };
               }
             ).secretProposal
           : null;
@@ -21161,7 +21178,7 @@ export function issueRoutes(
             );
             if (
               !proposal ||
-              proposal.kind !== "binding" ||
+              (proposal.kind !== "binding" && proposal.kind !== "secret") ||
               proposal.originIssueId !== issue.id ||
               proposal.interactionId !== interaction.id
             ) {
@@ -21199,14 +21216,17 @@ export function issueRoutes(
             recordedResult.secretProposal,
           );
           if (recordedSecretProposal.status !== "executed") {
-            const configPath =
-              typeof secretProposal.configPath === "string"
-                ? secretProposal.configPath
-                : "unknown";
+            const isSecretProposalKind = secretProposal.proposalKind === "secret";
+            const subjectLine = isSecretProposalKind
+              ? `- Secret: \`${typeof secretProposal.sourceSecretLabel === "string" ? secretProposal.sourceSecretLabel : "unknown"}\``
+              : `- Config path: \`${typeof secretProposal.configPath === "string" ? secretProposal.configPath : "unknown"}\``;
+            const failureBody = isSecretProposalKind
+              ? `Secret proposal execution failed\n\n${subjectLine}\n- Error code: \`${errorCode}\`\n- Secret saved: **no**`
+              : `Secret binding execution failed\n\n${subjectLine}\n- Error code: \`${errorCode}\`\n- Binding created: **no**`;
             try {
               await svc.addComment(
                 issue.id,
-                `Secret binding execution failed\n\n- Config path: \`${configPath}\`\n- Error code: \`${errorCode}\`\n- Binding created: **no**`,
+                failureBody,
                 { userId: resolvedByUserId },
               );
             } catch (commentError) {

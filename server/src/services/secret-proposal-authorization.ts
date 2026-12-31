@@ -8,6 +8,29 @@ type ResolvableSecretProposal = {
   targetId: string | null;
 };
 
+type BoardAdminActor = AuthorizationActor & {
+  source?: string | null;
+  isInstanceAdmin?: boolean;
+  memberships?: Array<{
+    companyId: string;
+    status?: string | null;
+    membershipRole?: string | null;
+  }>;
+};
+
+export function hasSecretDefinitionAdminForActor(
+  actor: BoardAdminActor,
+  companyId: string,
+): boolean {
+  if (actor.type !== "board") return false;
+  if (actor.source === "local_implicit" || actor.isInstanceAdmin) return true;
+  const membership = actor.memberships?.find((item) => item.companyId === companyId);
+  return (
+    membership?.status === "active" &&
+    ["owner", "admin"].includes(String(membership.membershipRole))
+  );
+}
+
 export async function assertCanResolveProposal(input: {
   db: Db;
   actor: AuthorizationActor;
@@ -16,10 +39,13 @@ export async function assertCanResolveProposal(input: {
   assertSecretDefinitionAdmin?: () => void;
 }) {
   if (input.proposal.kind === "secret") {
-    if (!input.assertSecretDefinitionAdmin) {
+    if (input.assertSecretDefinitionAdmin) {
+      input.assertSecretDefinitionAdmin();
+      return;
+    }
+    if (!hasSecretDefinitionAdminForActor(input.actor as BoardAdminActor, input.companyId)) {
       throw forbidden("Company admin access required");
     }
-    input.assertSecretDefinitionAdmin();
     return;
   }
   if (input.proposal.kind !== "binding" || !input.proposal.targetId) {

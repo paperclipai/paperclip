@@ -6,6 +6,7 @@ import { and, count, desc, eq, gte, inArray, lte, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
+  authUsers,
   companySecretBindings,
   companySecretProposals,
   companySecrets,
@@ -41,6 +42,8 @@ export type ProposalRunContext = {
 
 type Proposal = typeof companySecretProposals.$inferSelect;
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 async function loadRunContext(db: Db, context: Pick<ProposalRunContext, "companyId" | "heartbeatRunId">) {
   const run = await db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.id, context.heartbeatRunId),
@@ -51,7 +54,17 @@ async function loadRunContext(db: Db, context: Pick<ProposalRunContext, "company
     eq(issues.companyId, context.companyId),
     or(eq(issues.executionRunId, run.id), eq(issues.checkoutRunId, run.id)),
   )).then((rows) => rows[0] ?? null);
-  return { run, originIssueId: issue?.id ?? null };
+  if (issue) return { run, originIssueId: issue.id };
+  const snapshot = asRecord(run.contextSnapshot);
+  const snapshotIssueId = typeof snapshot.issueId === "string" && UUID_RE.test(snapshot.issueId)
+    ? snapshot.issueId
+    : null;
+  if (!snapshotIssueId) return { run, originIssueId: null };
+  const fallbackIssue = await db.select({ id: issues.id }).from(issues).where(and(
+    eq(issues.id, snapshotIssueId),
+    eq(issues.companyId, context.companyId),
+  )).then((rows) => rows[0] ?? null);
+  return { run, originIssueId: fallbackIssue?.id ?? null };
 }
 
 async function ancestorIds(db: Db, companyId: string, agentId: string, lockForUpdate = false) {
@@ -179,11 +192,18 @@ export function createSecretProposalsService(db: Db) {
     sourceSecretLabel: string,
   ) {
     if (!proposal.originIssueId || !proposal.targetId || !proposal.configPath) return proposal;
-    const target = await txDb
-      .select({ name: agents.name })
-      .from(agents)
-      .where(and(eq(agents.id, proposal.targetId), eq(agents.companyId, proposal.companyId)))
-      .then((rows) => rows[0] ?? null);
+    const [target, proposer] = await Promise.all([
+      txDb
+        .select({ name: agents.name })
+        .from(agents)
+        .where(and(eq(agents.id, proposal.targetId), eq(agents.companyId, proposal.companyId)))
+        .then((rows) => rows[0] ?? null),
+      txDb
+        .select({ name: agents.name })
+        .from(agents)
+        .where(and(eq(agents.id, proposal.proposedByAgentId), eq(agents.companyId, proposal.companyId)))
+        .then((rows) => rows[0] ?? null),
+    ]);
     if (!target) throw notFound("Target agent not found");
 
     const [interaction] = await txDb
@@ -216,10 +236,96 @@ export function createSecretProposalsService(db: Db) {
           secretProposal: {
             version: 1,
             proposalId: proposal.id,
+            proposalKind: "binding",
             sourceSecretLabel,
             configPath: proposal.configPath,
             targetAgentId: proposal.targetId,
             targetAgentName: target.name,
+            proposedByAgentId: proposal.proposedByAgentId,
+            proposedByAgentName: proposer?.name ?? null,
+            justification: proposal.justification,
+            expiresAt: proposal.expiresAt.toISOString(),
+          },
+        },
+      })
+      .returning();
+
+    const [linked] = await txDb
+      .update(companySecretProposals)
+      .set({ interactionId: interaction.id, updatedAt: new Date() })
+      .where(eq(companySecretProposals.id, proposal.id))
+      .returning();
+    await txDb.update(issues).set({ updatedAt: new Date() }).where(eq(issues.id, proposal.originIssueId));
+    await logActivity(txDb, {
+      companyId: proposal.companyId,
+      actorType: "agent",
+      actorId: proposal.proposedByAgentId,
+      action: "issue.thread_interaction_created",
+      entityType: "issue",
+      entityId: proposal.originIssueId,
+      agentId: proposal.proposedByAgentId,
+      runId: proposal.originRunId,
+      details: {
+        interactionId: interaction.id,
+        interactionKind: "request_confirmation",
+        interactionStatus: "pending",
+        continuationPolicy: "wake_assignee",
+        addresseeAgentId: null,
+        requestedResolverPolicy: "board_only",
+        effectiveResolverPolicy: "board_only",
+        serverOwnedPayload: "secretProposal",
+      },
+    });
+    return linked;
+  }
+
+  async function createSecretInteraction(
+    txDb: Db,
+    proposal: Proposal,
+  ) {
+    if (!proposal.originIssueId || !proposal.proposedName) return proposal;
+    const proposer = await txDb
+      .select({ name: agents.name })
+      .from(agents)
+      .where(and(eq(agents.id, proposal.proposedByAgentId), eq(agents.companyId, proposal.companyId)))
+      .then((rows) => rows[0] ?? null);
+
+    const [interaction] = await txDb
+      .insert(issueThreadInteractions)
+      .values({
+        companyId: proposal.companyId,
+        issueId: proposal.originIssueId,
+        kind: "request_confirmation",
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        requestedResolverPolicy: "human_only",
+        effectiveResolverPolicy: "human_only",
+        resolverPolicyProvenance: "explicit",
+        effectiveResolverPolicySource: "governed_action",
+        idempotencyKey: `secret-proposal:${proposal.id}`,
+        sourceRunId: proposal.originRunId,
+        title: "Approve suggested secret",
+        summary: `Save company secret ${proposal.proposedName}`,
+        createdByAgentId: proposal.proposedByAgentId,
+        addresseeAgentId: null,
+        payload: {
+          version: 1,
+          prompt: `Save company secret ${proposal.proposedName}?`,
+          acceptLabel: "Approve secret",
+          rejectLabel: "Reject",
+          rejectRequiresReason: true,
+          rejectReasonLabel: "Why should this secret not be saved?",
+          allowDeclineReason: true,
+          supersedeOnUserComment: false,
+          secretProposal: {
+            version: 1,
+            proposalId: proposal.id,
+            proposalKind: "secret",
+            sourceSecretLabel: proposal.proposedName,
+            proposedKey: proposal.proposedKey,
+            proposedDescription: proposal.proposedDescription,
+            proposedByAgentId: proposal.proposedByAgentId,
+            proposedByAgentName: proposer?.name ?? null,
             justification: proposal.justification,
             expiresAt: proposal.expiresAt.toISOString(),
           },
@@ -358,7 +464,7 @@ export function createSecretProposalsService(db: Db) {
           expiresAt: new Date(Date.now() + PENDING_EXPIRY_MS),
         }).returning().then((rows) => rows[0]);
         await recordCreated(proposal, txDb);
-        return proposal;
+        return createSecretInteraction(txDb, proposal);
       },
     );
   }
@@ -495,7 +601,7 @@ export function createSecretProposalsService(db: Db) {
   }
 
   async function enrich(proposal: Proposal) {
-    const [proposer, target, originIssue, secret, secretProposal] = await Promise.all([
+    const [proposer, target, originIssueRow, originRun, secret, secretProposal] = await Promise.all([
       db.select({ id: agents.id, name: agents.name, icon: agents.icon, appearance: agents.appearance }).from(agents)
         .where(eq(agents.id, proposal.proposedByAgentId)).then((rows) => rows[0] ?? null),
       proposal.targetId
@@ -503,8 +609,18 @@ export function createSecretProposalsService(db: Db) {
             .where(eq(agents.id, proposal.targetId)).then((rows) => rows[0] ?? null)
         : Promise.resolve(null),
       proposal.originIssueId
-        ? db.select({ id: issues.id, key: issues.identifier, title: issues.title }).from(issues)
+        ? db.select({
+            id: issues.id,
+            key: issues.identifier,
+            title: issues.title,
+            responsibleUserId: issues.responsibleUserId,
+            createdByUserId: issues.createdByUserId,
+          }).from(issues)
             .where(eq(issues.id, proposal.originIssueId)).then((rows) => rows[0] ?? null)
+        : Promise.resolve(null),
+      proposal.originRunId
+        ? db.select({ responsibleUserId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+            .where(eq(heartbeatRuns.id, proposal.originRunId)).then((rows) => rows[0] ?? null)
         : Promise.resolve(null),
       proposal.secretId
         ? db.select({ name: companySecrets.name }).from(companySecrets)
@@ -516,6 +632,20 @@ export function createSecretProposalsService(db: Db) {
         : Promise.resolve(null),
     ]);
     if (!proposer) throw notFound("Proposal agent not found");
+    const responsibleUserId =
+      originRun?.responsibleUserId
+      ?? originIssueRow?.responsibleUserId
+      ?? originIssueRow?.createdByUserId
+      ?? null;
+    const responsibleUser = responsibleUserId
+      ? await db.select({ id: authUsers.id, name: authUsers.name, image: authUsers.image })
+          .from(authUsers)
+          .where(eq(authUsers.id, responsibleUserId))
+          .then((rows) => rows[0] ?? null)
+      : null;
+    const originIssue = originIssueRow
+      ? { id: originIssueRow.id, key: originIssueRow.key, title: originIssueRow.title }
+      : null;
     const {
       valueCiphertext: _ciphertext,
       bindingTargetPolicySnapshot: _policy,
@@ -528,6 +658,7 @@ export function createSecretProposalsService(db: Db) {
       secretName: secret?.name ?? null,
       secretProposalName: secretProposal?.proposedName ?? null,
       proposedBy: withAgentAppearance(proposer),
+      responsibleUser,
       target: target ? withAgentAppearance(target) : null,
       originIssue,
     };
@@ -553,11 +684,12 @@ export function createSecretProposalsService(db: Db) {
   async function listForBoard(
     companyId: string,
     status?: string | null,
-    options: { limit?: number; offset?: number; order?: "created" | "resolved" } = {},
+    options: { limit?: number; offset?: number; order?: "created" | "resolved"; originIssueId?: string | null } = {},
   ) {
     const rows = await db.select().from(companySecretProposals).where(and(
       eq(companySecretProposals.companyId, companyId),
       status ? eq(companySecretProposals.status, status) : undefined,
+      options.originIssueId ? eq(companySecretProposals.originIssueId, options.originIssueId) : undefined,
     )).orderBy(
       // "resolved" puts the most recent decisions first; undecided rows follow by age.
       ...(options.order === "resolved"

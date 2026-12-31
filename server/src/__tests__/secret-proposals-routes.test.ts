@@ -706,7 +706,11 @@ describeEmbeddedPostgres("secret proposal routes", () => {
         justification: "Inject for the task",
       });
     expect(bindingResponse.status).toBe(201);
-    const [confirmation] = await db.select().from(issueThreadInteractions);
+    const interactions = await db.select().from(issueThreadInteractions);
+    const confirmation = interactions.find(
+      (row) => (row.payload as { secretProposal?: { proposalId?: string } }).secretProposal?.proposalId === bindingResponse.body.id,
+    );
+    expect(confirmation).toBeDefined();
     expect(confirmation).toMatchObject({
       issueId: fixture.issueId,
       kind: "request_confirmation",
@@ -782,16 +786,24 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       "agent.updated",
       "secret.binding.created",
     ]));
-    expect(await db.select().from(issueThreadInteractions)).toEqual([
+    expect(await db.select().from(issueThreadInteractions)).toEqual(expect.arrayContaining([
       expect.objectContaining({
-        id: confirmation.id,
+        id: confirmation!.id,
         status: "accepted",
         result: expect.objectContaining({
           outcome: "accepted",
           secretProposal: expect.objectContaining({ status: "executed" }),
         }),
       }),
-    ]);
+      expect.objectContaining({
+        id: secretResponse.body.interactionId,
+        status: "accepted",
+        result: expect.objectContaining({
+          outcome: "accepted",
+          secretProposal: expect.objectContaining({ status: "executed" }),
+        }),
+      }),
+    ]));
     expect(await db.select().from(issueComments)).toEqual([
       expect.objectContaining({
         issueId: fixture.issueId,
@@ -827,7 +839,8 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     ]));
     expect(await db.select().from(companySecretBindings)).toHaveLength(0);
     expect((await db.select().from(agents))[0].adapterConfig).toEqual({ env: { RETRY_TOKEN: "existing-value" } });
-    expect((await db.select().from(issueThreadInteractions))[0].status).toBe("pending");
+    expect((await db.select().from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, binding.body.interactionId)))[0]?.status).toBe("pending");
 
     await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, fixture.agentId));
     expect((await approve()).status).toBe(200);
@@ -1921,9 +1934,10 @@ describeEmbeddedPostgres("secret proposal routes", () => {
         resolutionReason: `Dependent secret proposal ${secretProposal.body.id} was rejected`,
       }),
     ]));
-    expect(await db.select().from(issueThreadInteractions)).toEqual([
+    expect(await db.select().from(issueThreadInteractions)).toEqual(expect.arrayContaining([
       expect.objectContaining({ status: "rejected" }),
-    ]);
+      expect.objectContaining({ id: secretProposal.body.interactionId, status: "rejected" }),
+    ]));
   });
 
   it("cascade-rejects pending binding proposals when their secret proposal is withdrawn", async () => {
@@ -2064,5 +2078,67 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     ]));
     expect(await db.select({ reportsTo: agents.reportsTo }).from(agents).where(eq(agents.id, targetAgentId)))
       .toEqual([{ reportsTo: null }]);
+  });
+
+  it("creates an inline interaction for secret proposals and filters board proposals by originIssueId", async () => {
+    const fixture = await seedRun();
+    const [otherIssue] = await db.insert(issues).values({
+      companyId: fixture.companyId,
+      title: "Other task",
+      identifier: "PAP-99999",
+    }).returning();
+
+    const secretResponse = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "XAI_API_KEY",
+        description: "xAI key for research",
+        value: "xai-super-secret-value",
+        justification: "Needed for Grok search in this chat",
+      });
+    expect(secretResponse.status).toBe(201);
+    expect(secretResponse.body.interactionId).toEqual(expect.any(String));
+
+    const [interaction] = await db.select().from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, secretResponse.body.interactionId));
+    expect(interaction).toMatchObject({
+      issueId: fixture.issueId,
+      kind: "request_confirmation",
+      status: "pending",
+      title: "Approve suggested secret",
+      payload: expect.objectContaining({
+        secretProposal: expect.objectContaining({
+          proposalId: secretResponse.body.id,
+          proposalKind: "secret",
+          sourceSecretLabel: "XAI_API_KEY",
+          proposedKey: "xai_api_key",
+          proposedDescription: "xAI key for research",
+          justification: "Needed for Grok search in this chat",
+        }),
+      }),
+    });
+    expect(JSON.stringify(interaction.payload)).not.toContain("xai-super-secret-value");
+    expect(JSON.stringify(interaction.payload)).not.toContain("fingerprint");
+
+    const matchingList = await request(createBoardApp(fixture))
+      .get(`/api/companies/${fixture.companyId}/secret-proposals?status=pending&originIssueId=${fixture.issueId}`);
+    expect(matchingList.status).toBe(200);
+    expect(matchingList.body).toHaveLength(1);
+    expect(matchingList.body[0]).toMatchObject({
+      id: secretResponse.body.id,
+      kind: "secret",
+      proposedName: "XAI_API_KEY",
+      viewerCanApprove: true,
+    });
+
+    const otherList = await request(createBoardApp(fixture))
+      .get(`/api/companies/${fixture.companyId}/secret-proposals?status=pending&originIssueId=${otherIssue.id}`);
+    expect(otherList.status).toBe(200);
+    expect(otherList.body).toEqual([]);
+
+    const badFilter = await request(createBoardApp(fixture))
+      .get(`/api/companies/${fixture.companyId}/secret-proposals?originIssueId=not-a-uuid`);
+    expect(badFilter.status).toBe(422);
   });
 });

@@ -1709,6 +1709,56 @@ async function resolveLinkedSecretProposal(
     )
     .returning();
   if (!proposal) throw conflict("Linked secret proposal is no longer pending");
+  if (proposal.kind === "secret") {
+    const dependents = await db
+      .update(companySecretProposals)
+      .set({
+        status: "rejected",
+        resolvedByUserId: outcome.actor.userId ?? null,
+        resolvedAt: outcome.now,
+        resolutionReason: `Dependent secret proposal ${proposal.id} was ${outcome.status}`,
+        valueCiphertext: null,
+        ciphertextScrubbedAt: outcome.now,
+        updatedAt: outcome.now,
+      })
+      .where(
+        and(
+          eq(companySecretProposals.companyId, interaction.companyId),
+          eq(companySecretProposals.status, "pending"),
+          eq(companySecretProposals.secretProposalId, proposal.id),
+        ),
+      )
+      .returning();
+    for (const dependent of dependents) {
+      if (dependent.interactionId) {
+        await db
+          .update(issueThreadInteractions)
+          .set({
+            status: "rejected",
+            result: {
+              version: 1,
+              outcome: "rejected",
+              reason: dependent.resolutionReason ?? undefined,
+              secretProposal: {
+                version: 1,
+                status: "rejected",
+                updatedAt: outcome.now.toISOString(),
+              },
+            },
+            resolvedByUserId: outcome.actor.userId ?? null,
+            resolvedAt: outcome.now,
+            updatedAt: outcome.now,
+          })
+          .where(
+            and(
+              eq(issueThreadInteractions.id, dependent.interactionId),
+              eq(issueThreadInteractions.companyId, interaction.companyId),
+              eq(issueThreadInteractions.status, "pending"),
+            ),
+          );
+      }
+    }
+  }
   const actorType = outcome.actor.userId
     ? ("user" as const)
     : outcome.actor.agentId
@@ -5737,8 +5787,10 @@ export function issueThreadInteractionService(
             : {};
         const proposalAlreadyExecuted =
           proposal.status === "approved" &&
-          proposal.appliedBindingConfigPath ===
-            secretProposalPayload.configPath;
+          (proposal.kind === "secret"
+            ? Boolean(proposal.createdSecretId)
+            : proposal.appliedBindingConfigPath ===
+              secretProposalPayload.configPath);
         const executionStatus = proposalAlreadyExecuted
           ? "executed"
           : execution.status;

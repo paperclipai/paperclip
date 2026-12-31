@@ -119,10 +119,10 @@ import {
 } from "@/components/task-chat/transcript-adapter";
 import { withNewestRuntime } from "@/components/task-chat/newest-runtime";
 import { TaskChatDescriptionBubble } from "@/components/task-chat/TaskChatDescriptionBubble";
-import {
-  TaskChatLiveRunPill,
+import { TaskChatLiveRunPill,
   toolCountSummaryFromEntries,
 } from "@/components/task-chat/TaskChatLiveRunPill";
+import { TaskSuggestedSecretsCard } from "@/components/task-chat/SuggestedSecretsApprovalCard";
 import type {
   TaskChatInteractionItem,
   TaskChatItem,
@@ -3398,6 +3398,15 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     },
     [interactions, onSubmitInteractionAnswers, onCancelInteraction],
   );
+  const [inlineSecretProposalIds, setInlineSecretProposalIds] = useState<Set<string>>(() => new Set());
+  const handleInlineSecretProposalIdsChange = useCallback((ids: string[]) => {
+    setInlineSecretProposalIds((prev) => {
+      if (prev.size === ids.length && ids.every((id) => prev.has(id))) {
+        return prev;
+      }
+      return new Set(ids);
+    });
+  }, []);
   const pendingComposerInputs = useMemo<PendingComposerInput[]>(() => {
     const result: PendingComposerInput[] = [];
     const runtimeKey = pendingRuntimeRequest
@@ -3434,6 +3443,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           interaction.kind !== "propose_automation" &&
           // Nor do proposed dashboard changes.
           interaction.kind !== "propose_dashboard_changes" &&
+          !(
+            interaction.kind === "request_confirmation" &&
+            interaction.payload.secretProposal &&
+            inlineSecretProposalIds.has(interaction.payload.secretProposal.proposalId)
+          ) &&
           !(coordinatorEnabled && interaction.kind === "suggest_tasks") &&
           !shouldHideInteractionCard(interaction),
       )
@@ -3455,7 +3469,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
       });
     }
     return result;
-  }, [interactions, pendingRuntimeRequest, coordinatorEnabled]);
+  }, [interactions, pendingRuntimeRequest, coordinatorEnabled, inlineSecretProposalIds]);
   const { dismissedQuestionIds: dismissedInputIds, dismissQuestion: dismissInput } = useDismissedTaskQuestions(issueId, currentUserId);
   const isInputDismissed = useCallback((input: PendingComposerInput) =>
     input.kind === "durable"
@@ -4688,6 +4702,12 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                   {renderInteraction(item)}
                                 </div>
                               ) : null)}
+                              <TaskSuggestedSecretsCard
+                                companyId={companyId}
+                                issueId={issueId}
+                                onPendingProposalIdsChange={handleInlineSecretProposalIdsChange}
+                                className="mt-4"
+                              />
                               {bottomBlockerLinks}
                               {conversationMode ? queuedMessages : null}
                             </>
