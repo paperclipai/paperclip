@@ -1679,7 +1679,7 @@ export function routineService(
                 (${activityLog.entityType} = 'issue'
                   and own_routine_run.linked_issue_id::text = ${activityLog.entityId})
                 or (${activityLog.actorType} = 'system'
-                  and own_routine_run.linked_issue_id::text = ${activityLog.details} ->> 'sourceIssueId')
+                  and own_routine_run.linked_issue_id::text = (${activityLog.details} ->> 'sourceIssueId'))
               )
           )`,
           sql`not (
