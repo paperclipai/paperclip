@@ -6,7 +6,7 @@ import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext } from "../li
 import { attentionNeutralWakeupUpdate } from "./attention-live-invalidation.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { isConversationReset } from "./agent-conversations.js";
-import { currentChatMessageCondition } from "./current-chat-message.js";
+import { beforePendingChatResetCondition, currentChatMessageCondition } from "./current-chat-message.js";
 import { directHumanCommentCondition } from "./issue-participation.js";
 
 // Keep the persisted Grok key for queued wakes created before Dot shared this path.
@@ -31,10 +31,15 @@ export async function unreadExternalChatFeedback(db: Pick<Db, "select">, binding
     updatedAt: issueComments.updatedAt,
     plainText: plainTextChatComment(),
   }).from(dotMailboxItems)
+    .innerJoin(dotRunnerAssignments, and(eq(dotRunnerAssignments.id, dotMailboxItems.assignmentId),
+      eq(dotRunnerAssignments.companyId, binding.companyId), eq(dotRunnerAssignments.bindingId, binding.id)))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, dotRunnerAssignments.runId),
+      eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.nativeIssueId, issue.id)))
     .innerJoin(issueComments, and(
       sql`${issueComments.id} = case when ${commentId} ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
         then ${commentId}::uuid end`,
-      directChatCommentCondition(binding, issue.id, issue.conversationSessionGeneration)))
+      directChatCommentCondition(binding, issue.id, issue.conversationSessionGeneration),
+      beforePendingChatResetCondition(heartbeatRuns.createdAt, heartbeatRuns.id)))
     .where(and(eq(dotMailboxItems.companyId, binding.companyId), eq(dotMailboxItems.bindingId, binding.id),
       eq(dotMailboxItems.bindingGeneration, binding.generation), eq(dotMailboxItems.assignmentId, assignmentId),
       eq(dotMailboxItems.kind, "follow_up"), sql`${dotMailboxItems.references}->>'consumed' is distinct from 'true'`,
@@ -54,6 +59,7 @@ export async function unqueuedExternalChatFeedbackIds(db: Pick<Db, "select">, bi
   issue: Pick<typeof issues.$inferSelect, "id" | "conversationSessionGeneration">, runCreatedAt: Date) {
   const comments = await db.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
     directChatCommentCondition(binding, issue.id, issue.conversationSessionGeneration),
+    beforePendingChatResetCondition(runCreatedAt),
     gte(issueComments.createdAt, runCreatedAt), isNotNull(issueComments.clientRequestId),
     sql`not exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${binding.companyId}
       and ${agentWakeupRequests.idempotencyKey} = 'conversation-comment:' || ${issueComments.id}::text)`,
@@ -156,7 +162,7 @@ export async function publishDeferredChatFeedback(db: Db, binding: ExternalChatB
         sql`(${savedRunId}) = ${target.runId}`))
       .orderBy(agentWakeupRequests.createdAt, agentWakeupRequests.id).for("update");
     if (!wakes.length) return;
-    const [run] = await tx.select({ snapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
+    const [run] = await tx.select({ snapshot: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, target.runId), eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
       eq(heartbeatRuns.nativeIssueId, target.issueId), eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native"),
       eq(heartbeatRuns.driverKind, `${provider}_mcp`))).for("update");
@@ -183,7 +189,8 @@ export async function publishDeferredChatFeedback(db: Db, binding: ExternalChatB
         or(eq(dotRunnerAssignments.status, "accepted"), gt(dotRunnerAssignments.acceptBy, new Date())))) : [];
       if (!assignment || !await authorize(tx as unknown as Db, assignment.id)) return;
       const comments = await tx.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
-        inArray(issueComments.id, items.map(item => item.commentId)), directChatCommentCondition(binding, target.issueId, issue.generation)));
+        inArray(issueComments.id, items.map(item => item.commentId)), directChatCommentCondition(binding, target.issueId, issue.generation),
+        beforePendingChatResetCondition(run.createdAt)));
       const eligible = new Set(comments.filter(comment => !isConversationReset(comment.body)).map(comment => comment.id));
       const linked = items.filter(item => eligible.has(item.commentId));
       if (!linked.length) return;
@@ -228,6 +235,7 @@ export async function publishActiveDotComment(db: Db, input: {
     .innerJoin(issueComments, and(eq(issueComments.id, input.commentId),
       eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), isNull(issueComments.deletedAt),
       gte(issueComments.createdAt, dotRunnerAssignments.createdAt),
+      beforePendingChatResetCondition(heartbeatRuns.createdAt, heartbeatRuns.id),
       sql`(${issueComments.authorAgentId} is null or ${issueComments.authorAgentId} <> ${input.agentId})`))
     .where(and(eq(dotRunnerAssignments.companyId, input.companyId), eq(dotRunnerAssignments.agentId, input.agentId),
       eq(dotRunnerAssignments.bindingId, binding.id), eq(dotRunnerAssignments.bindingGeneration, binding.generation),
@@ -308,7 +316,8 @@ export async function consumeDotHistoryReceipt(db: Db, operation: typeof dotRunn
     const [source] = await tx.select().from(dotRunnerAssignments).where(and(
       eq(dotRunnerAssignments.id, operation.assignmentId), eq(dotRunnerAssignments.companyId, operation.companyId)));
     if (!source) return;
-    const [run] = await tx.select({issueId:heartbeatRuns.nativeIssueId}).from(heartbeatRuns).where(eq(heartbeatRuns.id,source.runId));
+    const [run] = await tx.select({ issueId: heartbeatRuns.nativeIssueId, createdAt: heartbeatRuns.createdAt })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, source.runId));
     if (!run?.issueId) return;
     // Match queue ownership order before touching any binding or deferred wake.
     const [issue] = await tx.select({ generation: issues.conversationSessionGeneration,
@@ -348,6 +357,7 @@ export async function consumeDotHistoryReceipt(db: Db, operation: typeof dotRunn
     }).from(issueComments).where(and(
       eq(issueComments.companyId, source.companyId), eq(issueComments.issueId, current.issueId),
       inArray(issueComments.id, ids), isNull(issueComments.deletedAt), feedback,
+      beforePendingChatResetCondition(run.createdAt),
       sql`(${issueComments.authorAgentId} is null or ${issueComments.authorAgentId} <> ${source.agentId})`));
     const delivered = new Map(receiptComments.map(comment => [comment?.id, comment]));
     const comments = candidates.filter(comment => {

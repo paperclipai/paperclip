@@ -7,6 +7,7 @@ import { executionProjectionsForRuns } from "../services/execution-projection.js
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { createGrokRoutineDispatcher } from "../services/grok-bot/dispatcher.js";
 import { grokRoutineService } from "../services/grok-bot/routine.js";
+import { readGrokOutboxCarryover } from "../services/grok-bot/outbox.js";
 import { assertNoExternalOverlap, withExternalAdmissionGuard } from "../modules/external-agents/admission.js";
 import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
@@ -2915,6 +2916,93 @@ describe("durable Dot Runner integration", () => {
       }
     }, 70_000,
   );
+
+  it("filters Grok carryover when a pending /new predates run creation", async () => {
+    const f = await fixture({ provider: "grok_bot" });
+    try {
+      const [chat] = await db.insert(issues).values({
+        companyId: f.company.id, title: "Personal chat", status: "in_progress",
+        assigneeAgentId: f.agent.id, conversationAgentId: f.agent.id, conversationUserId: f.userId,
+        conversationState: "active",
+      }).returning();
+      const service = issueService(db);
+      const send = (body: string) => service.addComment(chat!.id, body, { userId: f.userId }, { clientRequestId: randomUUID() });
+      const opening = await send("What is 1 + 2?");
+      const before = await send("Reply in words");
+      await send("\u00a0/new\n");
+      const after = await send("Different conversation");
+      const outboxCommentIds = [before.id, after.id];
+      const [run] = await db.insert(heartbeatRuns).values({
+        companyId: f.company.id, agentId: f.agent.id, invocationSource: "on_demand",
+        status: "succeeded", runtimeMode: "native", nativeIssueId: chat!.id, driverKind: "grok_bot_mcp",
+        contextSnapshot: { conversationSessionGeneration: 0, wakeCommentId: opening.id, grokOutboxCarryover: {
+          bindingId: f.snapshot.bindingId, bindingGeneration: f.snapshot.bindingGeneration,
+          outboxCommentIds, wakeCommentIds: [opening.id],
+        } },
+      }).returning();
+      expect(run!.createdAt.getTime()).toBeGreaterThanOrEqual(after.createdAt.getTime());
+      expect(await readGrokOutboxCarryover(db, chat!, f.agent.id, outboxCommentIds))
+        .toEqual(new Map([[before.id, [opening.id]]]));
+    } finally {
+      await f.events.stop();
+    }
+  });
+
+  it.each([false, true])("keeps messages sent after a pending /new out of Dot feedback (accepted %s)", async accepted => {
+    const { f, heartbeat, issueId, assignmentId, call, work, close, status } =
+      await startExternalChatAssignment("openai_dot", "What is 1 + 2?", "paperclip", undefined, false, accepted, 25_000);
+    try {
+      const service = issueService(f.db);
+      const send = (body: string) => service.addComment(issueId, body, { userId: f.userId }, { clientRequestId: randomUUID() });
+      const before = await send("Reply in words");
+      const reset = await send("/new");
+      const after = await send("Different conversation");
+      const references = async () => (await f.broker.mailbox(f.principal)).items
+        .filter(item => item.assignmentId === assignmentId && item.kind === "follow_up")
+        .map(item => item.references.commentId);
+      if (accepted) {
+        await f.tickDotEvents();
+        expect(await references()).toEqual([before.id]);
+      }
+      await deliverConversationComments(f.db, (await service.getById(issueId))!, heartbeat.wakeup);
+      const outcome = accepted
+        ? await call("paperclip_dot_tool", {
+          assignmentId, requestId: randomUUID(), name: "paperclip_finish",
+          arguments: { reportedWorkDisposition: "completed", summary: "Three.",
+            completionClaim: { contractRevision: work.completionContract.revision, objectiveSatisfied: true,
+              criteria: work.completionContract.criterionIds.map((criterionId: string) => ({ criterionId, status: "passed", evidenceRefs: [] })),
+              remainingWork: [] }, evidence: [], verification: [] },
+        })
+        : await call("paperclip_dot_accept", { assignmentId, requestId: randomUUID() });
+      expect(accepted ? outcome : outcome.feedback).toMatchObject({
+        status: "feedback_required", comments: [{ id: before.id, body: before.body }],
+      });
+      expect(await references()).toEqual([before.id]);
+      if (accepted) {
+        const requestId = randomUUID();
+        const read = await call("paperclip_dot_tool", { assignmentId, requestId, name: "get_task_history", arguments: {} });
+        const receipt = read.status === "pending" ? await vi.waitFor(async () => {
+          const result = await status(requestId);
+          expect(result.status).toBe("completed");
+          return result;
+        }, { timeout: 10_000 }) : read;
+        expect(receipt).toMatchObject({ isError: false, result: {
+          comments: expect.arrayContaining([expect.objectContaining({ id: before.id })]),
+        } });
+      }
+      const queued = await f.db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, f.company.id),
+        inArray(agentWakeupRequests.idempotencyKey, [reset, after].map(row => `conversation-comment:${row.id}`)),
+      ));
+      expect(queued).toHaveLength(2);
+      for (const wake of queued) {
+        expect(wake).toMatchObject({ status: "deferred_issue_execution", runId: null });
+        expect(wake.payload).not.toHaveProperty("dotAssignmentFollowUp");
+      }
+    } finally {
+      await close();
+    }
+  }, 70_000);
 
   it.each(["structured correction", "mailbox before wake"] as const)("withholds a stale Dot reply (%s)", async (scenario) => {
     const { f, heartbeat, issueId, assignment, assignmentId, call, work, close, status } =
