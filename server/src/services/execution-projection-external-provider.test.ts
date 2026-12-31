@@ -242,6 +242,56 @@ const now = new Date("2026-10-13T18:36:00Z");
     expect(await read(accepted)).toMatchObject({ phase: "working", cause: null });
   });
 
+  it.each(["acceptBy", "expiresAt"] as const)("waits for Runner at the Muse %s deadline even if contact returns", async deadline => {
+    const stale = await fixture("muse");
+    const { companyId } = stale;
+    const fresh = await fixture("muse", { companyId });
+    const at = (ms: number) => new Date(now.getTime() + ms);
+    await db.update(nativeRunFinalizations).set({ leaseExpiresAt: at(720_000) }).where(eq(nativeRunFinalizations.companyId, companyId));
+    await db.update(museRunnerAssignments).set({
+      acceptBy: at(deadline === "acceptBy" ? 600_000 : 700_000),
+      expiresAt: at(deadline === "expiresAt" ? 600_000 : 700_000),
+    }).where(eq(museRunnerAssignments.companyId, companyId));
+    await db.update(museAgentBindings).set({ receiverContactAt: now }).where(eq(museAgentBindings.companyId, companyId));
+    const waiting = { phase: "waiting_for_provider", canStop: true, lastConfirmedActivityAt: now.toISOString() };
+    const open = { ...waiting, cause: null, label: "Waiting for Muse" };
+    const silent = { ...waiting, cause: "muse_receiver_wait", label: "No recent Muse detector check" };
+    const closing = { ...waiting, cause: "muse_offer_expiring", label: "Waiting for Runner to confirm Muse offer expiry",
+      nextAction: "Muse can no longer accept this offer. Wait for Runner to record the expiry or use Stop." };
+    for (const ms of [341_000, 599_999, 600_000, 686_000]) {
+      await db.update(museAgentBindings).set({ receiverContactAt: at(ms) }).where(eq(museAgentBindings.id, fresh.bindingId));
+      const views = await executionProjectionsForRuns(db, companyId, [stale.runId, fresh.runId], at(ms));
+      expect(views.get(stale.runId)).toMatchObject(ms < 600_000 ? silent : closing);
+      expect(views.get(fresh.runId)).toMatchObject(ms < 600_000 ? open : closing);
+    }
+    await db.update(museAgentBindings).set({ receiverContactAt: at(686_000) }).where(eq(museAgentBindings.id, stale.bindingId));
+    expect((await executionProjectionsForRuns(db, companyId, [stale.runId], at(686_000))).get(stale.runId)).toMatchObject(closing);
+  });
+
+  it("keeps Muse review, claims, acceptance and recovery authoritative past the offer deadline", async () => {
+    const held = await fixture("muse", { coordinator: false });
+    const { companyId } = held;
+    const claimed = await fixture("muse", { companyId, claimed: true });
+    const accepted = await fixture("muse", { companyId, claimed: true, nativeAccepted: true });
+    const recovering = await fixture("muse", { companyId });
+    const offers = [held, claimed, accepted, recovering];
+    const deadline = new Date(now.getTime() + 1_000);
+    await db.update(museRunnerAssignments).set({ acceptBy: deadline }).where(eq(museRunnerAssignments.companyId, companyId));
+    await db.insert(museRunnerOperations).values([
+      { companyId, assignmentId: held.assignmentId, requestId: randomUUID(), digest: "hold", command: { action: "offer.hold" }, status: "settled" },
+      { companyId, assignmentId: claimed.assignmentId, requestId: randomUUID(), digest: "claim", command: { action: "accept" }, status: "reserved" },
+    ]);
+    await db.update(nativeRunFinalizations).set({ leaseExpiresAt: deadline }).where(eq(nativeRunFinalizations.runId, recovering.runId));
+    const project = () => executionProjectionsForRuns(db, companyId, offers.map(f => f.runId), deadline);
+    const views = await project();
+    expect(views.get(held.runId)).toMatchObject({ cause: "muse_offer_held", canStop: true });
+    expect(views.get(claimed.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", cause: null });
+    expect(views.get(accepted.runId)?.phase).toBe("working");
+    expect(views.get(recovering.runId)?.phase).toBe("reconnecting");
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: deadline }).where(eq(heartbeatRuns.id, held.runId));
+    expect((await project()).get(held.runId)).toMatchObject({ label: "Cancelled", canStop: false });
+  });
+
   it("batches direct Muse receiver waits only for exact queued agents and bindings", async () => {
     const companyId = randomUUID(), foreignCompanyId = randomUUID();
     await db.insert(companies).values([companyId, foreignCompanyId].map(id => ({
