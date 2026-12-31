@@ -1,3 +1,4 @@
+import { runnerDialsServerListener } from "./native-runner-execution-driver.js";
 import { localProcessFamily, runningLocalProcessFamily } from "./native-workspace-owner-stop-proof.js";
 import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
@@ -7182,6 +7183,16 @@ describe("remote runner transport authorization", () => {
         runnerPublicUrl: "wss://core.example",
       }),
     ).toBe("dial_wss");
+  });
+
+  it("knows which runners connect to this server's listener", () => {
+    const localTarget = { kind: "local" } as never;
+    const plainSandbox = { ...ingressTarget, effectiveCapabilities: undefined } as never;
+    expect(runnerDialsServerListener({ target: localTarget })).toBe(true);
+    expect(runnerDialsServerListener({ target: plainSandbox, runnerPublicUrl: "wss://core.example" })).toBe(true);
+    expect(runnerDialsServerListener({ target: sshTarget as never, runnerPublicUrl: "wss://core.example" })).toBe(true);
+    expect(runnerDialsServerListener({ target: sshTarget as never })).toBe(false);
+    expect(runnerDialsServerListener({ target: ingressTarget as never })).toBe(false);
   });
 });
 

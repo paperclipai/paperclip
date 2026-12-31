@@ -41,7 +41,7 @@ describe("warm run attachments at shutdown", () => {
     expect(await settleNativeRunAttachments(5, "run-1")).toBe(true);
   });
 
-  it("does not keep the listener open for a remote attachment", async () => {
+  it("does not keep the listener open for an attachment that does not use it", async () => {
     const remote = warmSession(false);
     const attached = remote.attach("run-1");
     expect(await closeNativeRunAttachmentsForShutdown(10_000)).toBe(true);
@@ -68,7 +68,7 @@ describe("warm run attachments at shutdown", () => {
     await closing;
   });
 
-  it("starts no attachment that needs the closed listener, but still starts a remote one", async () => {
+  it("starts no attachment that needs the closed listener, but still starts another one", async () => {
     await closeNativeRunAttachmentsForShutdown(10_000);
     const local = warmSession(true), remote = warmSession(false);
     await expect(local.attach("run-1")).rejects.toThrow("server is stopping");
