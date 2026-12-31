@@ -640,7 +640,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       // Refresh after resolveRequestRunIdentity so the log line carries the
       // final responsible user, not the pre-resolution claim.
       recordVerifiedHttpCaller(req, {
-        actorType: "agent",
+        type: "agent",
         source: "agent_jwt",
         agentId: claims.sub,
         companyId: claims.company_id,
@@ -730,7 +730,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       source: "agent_key",
       };
       recordVerifiedHttpCaller(req, {
-        actorType: "agent",
+        type: "agent",
         source: "agent_key",
         agentId: key.agentId,
         companyId: key.companyId,
