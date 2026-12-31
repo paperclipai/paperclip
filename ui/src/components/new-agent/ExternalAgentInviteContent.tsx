@@ -16,7 +16,7 @@ import { cn } from "@/lib/utils";
 export type ExternalAgentPreset = "dot" | "grok_bot" | "muse" | "claude_duet" | "hermes" | "other";
 export type DotConnectionState = {
   phase: "waiting" | "connected" | "subscribed" | "testing" | "finishing" | "ready";
-  problem?: "event_timeout" | "subscription_expired" | "prompt_unavailable" | "prompt_expiry_invalid" | "offline" | "agent_unavailable" | "connection_unavailable";
+  problem?: "event_timeout" | "subscription_expired" | "prompt_unavailable" | "prompt_missing" | "prompt_expiry_invalid" | "offline" | "agent_unavailable" | "connection_unavailable";
 };
 
 const presets = [
@@ -58,6 +58,7 @@ export function DotConnectionChecks({ state }: { state: DotConnectionState }) {
   const message = state.problem === "agent_unavailable" ? "Connection checks passed, but this agent cannot receive tasks. Resolve the agent’s setup blocker in Paperclip."
     : state.problem === "offline" ? "Connection updates paused. Reconnect to check the latest status."
     : state.problem === "connection_unavailable" ? "Check that OpenAI Dot is enabled and the plugin is connected in ChatGPT, then refresh."
+    : state.problem === "prompt_missing" ? "Create a prompt to continue this invitation."
     : state.problem === "prompt_unavailable" ? "Use your existing setup prompt if it’s still valid. Creating a new prompt replaces any previous code."
     : state.problem === "prompt_expiry_invalid" ? "The new setup code is expired or has an invalid expiry. Check your device’s date and time, then create a new prompt."
     : state.problem === "subscription_expired" ? dotSubscriptionRenewal
@@ -207,7 +208,7 @@ export function ExternalAgentInviteContent({
   const expired = dot && connection.problem === "subscription_expired";
   const dotUnavailable = dot && connection.problem === "connection_unavailable";
   const connecting = dot && connection.phase !== "waiting";
-  const dotNeedsPrompt = dot && (connection.problem === "prompt_unavailable" || connection.problem === "prompt_expiry_invalid");
+  const dotNeedsPrompt = dot && (connection.problem === "prompt_unavailable" || connection.problem === "prompt_missing" || connection.problem === "prompt_expiry_invalid");
   const progressLabel = connection.problem === "agent_unavailable" ? "Agent unavailable"
     : connection.problem === "offline" ? "Updates paused"
     : connection.problem === "event_timeout" || expired ? "Needs attention"

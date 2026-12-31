@@ -179,7 +179,8 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(copied).toContain("MCP server: https://paperclip.example/mcp/runner");
     expect(copied).toContain("One-use pairing code: " + pairing.first.pairingCode);
     expect(copied).toContain("Expires: " + pairing.first.expiresAt);
-    expect(copied).toContain("Use OAuth with CIMD for a private plugin");
+    expect(copied).toContain("Use a separate private OAuth plugin with CIMD for this agent.");
+    expect(copied).toContain("Check the company, agent, and permissions before connecting.");
     expect(copied.indexOf("paperclip_dot_inbox")).toBeLessThan(copied.indexOf("paperclip_dot_confirm_event"));
     expect(copied).toContain("I also authorize checking task status, assignees, or comment counts in that chat when I ask.");
     expect(copied).toContain("get any approval required by Paperclip, Dot, or the tool through its normal approval flow");
@@ -286,6 +287,67 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(mocks.resumeDotInvite).toHaveBeenCalledWith("company-1");
     expect(dotCopyPrompt()).toBeNull();
     expect(mocks.pairDot).not.toHaveBeenCalled();
+  });
+
+  it("asks before issuing another code if a saved invitation loses its binding", async () => {
+    const pairing = mockDotPairing();
+    const openDot = async () => {
+      await renderDialog({ experimental: { enableOpenAiDot: true } });
+      dotButton()!.click();
+      await flushReact();
+    };
+    await openDot();
+    expect(dotCopyPrompt()).not.toBeNull();
+    flushSync(() => root?.unmount());
+    root = null;
+    pairing.setActive(null);
+
+    await openDot();
+    expect(mocks.createDotInvite).toHaveBeenCalledOnce();
+    expect(mocks.pairDot).toHaveBeenCalledOnce();
+    expect(dotCopyPrompt()).toBeNull();
+    expect(document.body.textContent).toContain("Create a prompt to continue this invitation.");
+    replaceDotPrompt()!.click();
+    await vi.waitFor(() => expect(dotCopyPrompt()).not.toBeNull());
+    expect(mocks.pairDot).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves a saved rejected invitation and uses the current invitation", async () => {
+    mockDotPairing();
+    const openDot = async () => {
+      await renderDialog({ experimental: { enableOpenAiDot: true } });
+      dotButton()!.click();
+      await flushReact();
+    };
+    await openDot();
+    flushSync(() => root?.unmount());
+    root = null;
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "another-agent" } });
+    mocks.getDotConnection.mockImplementation(async (_companyId, agentId) => ({
+      enabled: true, resourceUrl: "https://paperclip.example/mcp/runner",
+      agentStatus: agentId === "agent-1" ? "terminated" : "idle",
+      agentLifecycleState: agentId === "agent-1" ? "rejected" : "preparing",
+      canConfigureConnection: false, binding: null,
+    }));
+
+    await openDot();
+    expect(mocks.createDotInvite).toHaveBeenCalledTimes(2);
+    expect(mocks.getDotConnection).toHaveBeenLastCalledWith("company-1", "another-agent", expect.anything(), true);
+    expect(Object.values(sessionStorage)).toEqual(["another-agent"]);
+    expect(copyTextToClipboard).not.toHaveBeenCalled();
+  });
+
+  it("clears the tab handoff on Back from Dot setup without rotating the pending code", async () => {
+    const pairing = mockDotPairing();
+    await renderDialog({ experimental: { enableOpenAiDot: true } });
+    dotButton()!.click();
+    await vi.waitFor(() => expect(dotCopyPrompt()).not.toBeNull());
+    const back = [...document.querySelectorAll("button")].find(button => button.textContent === "Back");
+    back!.click();
+    await vi.waitFor(() => expect(dotButton()).toBeDefined());
+    expect(sessionStorage.length).toBe(0);
+    expect(mocks.pairDot).toHaveBeenCalledOnce();
+    expect(pairing.active()).toEqual(pairing.first);
   });
 
   it("preserves a live Dot prompt across a remount until replacement is requested", async () => {
