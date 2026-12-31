@@ -29,6 +29,7 @@ import type {
   TaskChatMarkerItem,
   TaskChatSubagent,
   TaskChatSubagentGroupItem,
+  TaskChatWorkflowItem,
 } from "./task-chat-model";
 import {
   humanizeToolName,
@@ -113,7 +114,7 @@ export function splitTranscriptAtAnchors(
       },
     ];
   }
-  return [startMs, ...anchors].map((segmentStartMs, index) => {
+  const segments = [startMs, ...anchors].map((segmentStartMs, index) => {
     const segmentEndMs = anchors[index] ?? Number.POSITIVE_INFINITY;
     return {
       startMs: segmentStartMs,
@@ -125,6 +126,26 @@ export function splitTranscriptAtAnchors(
       }),
     };
   });
+  // A background workflow can outlast a segment. Each report is a full
+  // snapshot, so only the latest segment that has one keeps the card.
+  const claimed = new Set<string>();
+  for (const segment of [...segments].reverse()) {
+    const own = new Set<string>();
+    segment.entries = segment.entries.filter((entry) => {
+      const id = workflowEntryId(entry);
+      if (!id) return true;
+      own.add(id);
+      return !claimed.has(id);
+    });
+    own.forEach((id) => claimed.add(id));
+  }
+  return segments;
+}
+
+function workflowEntryId(entry: TranscriptEntry): string | undefined {
+  return entry.kind === "provider_activity" && entry.family === "delegation" && entry.payload.workflow !== undefined
+    ? stringValue(entry.payload.delegationId)
+    : undefined;
 }
 
 /**
@@ -568,6 +589,7 @@ function providerActivityItem(
             progress: stringValue(child.activitySummary),
             prompt: stringValue(child.prompt),
             result: stringValue(child.result),
+            ...workflowAgentFacts(child.workflowAgent),
           }))
       : [];
 
@@ -619,10 +641,56 @@ function providerActivityItem(
           const atMs = Date.parse(entry.ts);
           return {
             activityId: stringValue(entry.payload.delegationId),
+            ...workflowFacts(entry.payload.workflow),
             ...(Number.isFinite(atMs) ? { startedAtMs: atMs, updatedAtMs: atMs } : {}),
           };
         })()
       : {}),
+  };
+}
+
+function countValue(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function workflowAgentFacts(value: unknown): Pick<TaskChatProtocolChild, "workflowAgent"> {
+  if (value === undefined) return {};
+  const agent = objectRecord(value);
+  const totalTokens = countValue(agent.totalTokens);
+  return {
+    workflowAgent: {
+      phase: countValue(agent.phase),
+      startedAtMs: countValue(agent.startedAtMs),
+      durationMs: countValue(agent.durationMs),
+      toolCalls: countValue(agent.toolCalls),
+      ...(totalTokens === null ? {} : { totalTokens }),
+    },
+  };
+}
+
+function workflowFacts(value: unknown): Pick<TaskChatProviderActivityItem, "workflow"> {
+  if (value === undefined) return {};
+  const workflow = objectRecord(value);
+  const agents = objectRecord(workflow.agents);
+  return {
+    workflow: {
+      name: stringValue(workflow.name) ?? "Workflow",
+      description: stringValue(workflow.description),
+      startedAtMs: countValue(workflow.startedAtMs),
+      phases: (Array.isArray(workflow.phases) ? workflow.phases : []).slice(0, 64).map(objectRecord).map((phase, index) => ({
+        index: countValue(phase.index) ?? index,
+        title: stringValue(phase.title) ?? `Phase ${index + 1}`,
+        total: countValue(phase.total) ?? 0,
+        done: countValue(phase.done) ?? 0,
+      })),
+      counts: {
+        total: countValue(agents.total) ?? 0,
+        running: countValue(agents.running) ?? 0,
+        completed: countValue(agents.completed) ?? 0,
+        failed: countValue(agents.failed) ?? 0,
+      },
+      totalTokens: countValue(workflow.totalTokens) ?? 0,
+    },
   };
 }
 
@@ -1344,7 +1412,9 @@ export function transcriptToTaskChatItems(
       } else if (
         item.kind === "protocol" &&
         item.surface === "provider_activity" &&
-        item.status === "running"
+        item.status === "running" &&
+        // A workflow can outlast this part of the turn; workflowRow settles it.
+        !item.workflow
       ) {
         item.status = "interrupted";
         item.summary = item.summary
@@ -1388,10 +1458,11 @@ export function transcriptToTaskChatItems(
  */
 export function settledRunChildren(
   parsed: readonly TaskChatItem[],
+  runLive = false,
 ): TaskChatTurnChildItem[] {
   // A finished run's compactions render as thread dividers (see
   // settledCompactionMarkers), not inside its collapsed turn.
-  return buildTurnTimelineRows(parsed, false).filter((item) => !isCompactionDivider(item));
+  return buildTurnTimelineRows(parsed, false, runLive).filter((item) => !isCompactionDivider(item));
 }
 
 /**
@@ -2200,7 +2271,7 @@ function delegationItem(
     item.kind === "protocol" &&
     item.surface === "provider_activity" &&
     item.family === "delegation" &&
-    item.children.length > 0
+    (item.children.length > 0 || item.workflow !== undefined)
   ) ? item : null;
 }
 
@@ -2213,6 +2284,34 @@ function subagentStatus(
   if (raw === "interrupted" || raw === "cancelled") return "cancelled";
   // A child still running after its run settled was cut off.
   return running ? "running" : "cancelled";
+}
+
+/** One card per workflow, with a row for each of its agents. */
+function workflowRow(
+  item: TaskChatProviderActivityItem,
+  workflow: NonNullable<TaskChatProviderActivityItem["workflow"]>,
+  running: boolean,
+): TaskChatWorkflowItem {
+  const status = subagentStatus(item.status, running);
+  return {
+    ...workflow,
+    id: `${item.id}:workflow`,
+    kind: "workflow",
+    status,
+    finishedAtMs: status === "running" ? null : (item.updatedAtMs ?? null),
+    agents: item.children.map((child) => ({
+      phase: null,
+      startedAtMs: null,
+      durationMs: null,
+      toolCalls: null,
+      ...child.workflowAgent,
+      id: child.id,
+      label: child.summary ?? "Agent",
+      status: child.status === "waiting" && running ? "queued" : subagentStatus(child.status, running),
+      model: child.model,
+      activity: child.progress,
+    })),
+  };
 }
 
 /** One subagent per delegation child; the first child owns nested tools. */
@@ -2243,6 +2342,8 @@ function subagentsFromDelegation(
 export function buildTurnTimelineRows(
   parsed: readonly TaskChatItem[],
   running: boolean,
+  /** A background workflow outlives the reply, so its state follows the run. */
+  runLive = running,
 ): TaskChatTurnChildItem[] {
   const rows: TaskChatTurnChildItem[] = [];
   let current: TaskChatActivityPhaseItem | null = null;
@@ -2291,6 +2392,11 @@ export function buildTurnTimelineRows(
   });
   for (const item of parsed) {
     const delegation = delegationItem(item);
+    if (delegation?.workflow) {
+      rows.push(workflowRow(delegation, delegation.workflow, runLive));
+      current = null;
+      continue;
+    }
     if (delegation) {
       const subagents = subagentsFromDelegation(delegation, running);
       if (delegation.activityId && subagents[0])

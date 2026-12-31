@@ -43,7 +43,7 @@ export function RoutinesDirectoryWorkspace({
 
   const templatesWithInstallState = useMemo(
     () =>
-      ROUTINE_TEMPLATES.map((template) => {
+      ROUTINE_TEMPLATES.filter((template) => template.featured).map((template) => {
         const copies = routines.filter((r) => r.templateKey === template.key);
         return {
           ...template,
@@ -101,24 +101,14 @@ export function RoutinesDirectoryWorkspace({
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <RoutinesViewSwitch
-          activeView={view}
-          onSelectView={setView}
-        />
-
-        {view === "mine" ? (
-          <div className="flex items-center gap-2">
-            <Button type="button" size="sm">
-              <Plus className="size-3.5" aria-hidden="true" />
-              New routine
-            </Button>
-          </div>
-        ) : null}
-      </div>
-
       {view === "directory" ? (
         <RoutineTemplateDirectory
+          scope={
+            <RoutinesViewSwitch
+              activeView={view}
+              onSelectView={setView}
+            />
+          }
           templates={templatesWithInstallState}
           agents={TEMPLATE_AGENTS}
           projects={TEMPLATE_PROJECTS}
@@ -129,76 +119,94 @@ export function RoutinesDirectoryWorkspace({
           onOpenRoutine={handleOpenRoutine}
           onConnectService={() => {}}
         />
-      ) : routines.length === 0 ? (
-        <RoutineTemplateStarterShelf
-          templates={templatesWithInstallState}
-          agents={TEMPLATE_AGENTS}
-          projects={TEMPLATE_PROJECTS}
-          onBrowseDirectory={() => setView("directory")}
-          onInstall={handleInstall}
-          onOpenRoutine={handleOpenRoutine}
-          onConnectService={() => {}}
-        />
       ) : (
-        <div className="overflow-hidden rounded-lg border border-border">
-          <div className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-4 border-b border-border bg-muted/30 px-4 py-2.5 text-xs font-medium text-muted-foreground">
-            <span>Routine</span>
-            <span className="hidden sm:inline">Agent</span>
-            <span className="hidden md:inline">Schedule</span>
-            <span>Status</span>
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <RoutinesViewSwitch
+              activeView={view}
+              onSelectView={setView}
+            />
+
+            <div className="flex items-center gap-2">
+              <Button type="button" size="sm">
+                <Plus className="size-3.5" aria-hidden="true" />
+                New routine
+              </Button>
+            </div>
           </div>
-          <ul className="divide-y divide-border/70">
-            {routines.map((routine) => {
-              const agent = getAgentById(routine.agentId);
-              const isHighlighted = routine.id === highlightedId;
-              return (
-                <li
-                  key={routine.id}
-                  className={cn(
-                    "grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-4 px-4 py-3 text-sm transition-colors hover:bg-muted/30",
-                    isHighlighted && "bg-selected/70",
-                  )}
-                >
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <Repeat className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                      <span className="truncate font-medium text-foreground">{routine.title}</span>
-                      {routine.templateKey ? (
-                        <span className="hidden shrink-0 rounded border border-border px-1.5 py-0.5 text-xs text-muted-foreground lg:inline">
-                          Started from template
-                        </span>
-                      ) : null}
-                    </div>
-                    <p className="truncate text-xs text-muted-foreground">
-                      {[routine.projectName, routine.lastRunLabel].filter(Boolean).join(" · ")}
-                    </p>
-                  </div>
 
-                  <div className="hidden items-center gap-1.5 text-xs text-foreground sm:flex">
-                    <AgentAvatar name={agent.name} size={20} />
-                    <span>{agent.name}</span>
-                  </div>
+          {routines.length === 0 ? (
+            <RoutineTemplateStarterShelf
+              templates={templatesWithInstallState}
+              agents={TEMPLATE_AGENTS}
+              projects={TEMPLATE_PROJECTS}
+              onBrowseDirectory={() => setView("directory")}
+              onInstall={handleInstall}
+              onOpenRoutine={handleOpenRoutine}
+              onConnectService={() => {}}
+            />
+          ) : (
+            <div className="overflow-hidden rounded-lg border border-border">
+              <div className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-4 border-b border-border bg-muted/30 px-4 py-2.5 text-xs font-medium text-muted-foreground">
+                <span>Routine</span>
+                <span className="hidden sm:inline">Agent</span>
+                <span className="hidden md:inline">Schedule</span>
+                <span>Status</span>
+              </div>
+              <ul className="divide-y divide-border/70">
+                {routines.map((routine) => {
+                  const agent = getAgentById(routine.agentId);
+                  const isHighlighted = routine.id === highlightedId;
+                  return (
+                    <li
+                      key={routine.id}
+                      className={cn(
+                        "grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-4 px-4 py-3 text-sm transition-colors hover:bg-muted/30",
+                        isHighlighted && "bg-selected/70",
+                      )}
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Repeat className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                          <span className="truncate font-medium text-foreground">{routine.title}</span>
+                          {routine.templateKey ? (
+                            <span className="hidden shrink-0 rounded border border-border px-1.5 py-0.5 text-xs text-muted-foreground lg:inline">
+                              Started from template
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className="truncate text-xs text-muted-foreground">
+                          {[routine.projectName, routine.lastRunLabel].filter(Boolean).join(" · ")}
+                        </p>
+                      </div>
 
-                  <span className="hidden text-xs text-muted-foreground md:inline">
-                    {routine.cadenceLabel}
-                  </span>
+                      <div className="hidden items-center gap-1.5 text-xs text-foreground sm:flex">
+                        <AgentAvatar name={agent.name} size={20} />
+                        <span>{agent.name}</span>
+                      </div>
 
-                  <Badge
-                    variant="outline"
-                    className={cn(
-                      "text-xs capitalize",
-                      routine.status === "active"
-                        ? "border-success/30 bg-success-surface text-success"
-                        : "border-warning/30 bg-warning-surface text-warning",
-                    )}
-                  >
-                    {routine.status}
-                  </Badge>
-                </li>
-              );
-            })}
-          </ul>
-        </div>
+                      <span className="hidden text-xs text-muted-foreground md:inline">
+                        {routine.cadenceLabel}
+                      </span>
+
+                      <Badge
+                        variant="outline"
+                        className={cn(
+                          "text-xs capitalize",
+                          routine.status === "active"
+                            ? "border-success/30 bg-success-surface text-success"
+                            : "border-warning/30 bg-warning-surface text-warning",
+                        )}
+                      >
+                        {routine.status}
+                      </Badge>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+        </>
       )}
     </div>
   );

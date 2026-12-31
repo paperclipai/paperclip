@@ -18,6 +18,14 @@ export function awaitsProviderTurn(event: PrpEvent): boolean {
   return event.eventType === "turn.completed" && event.payload.awaitingProviderTurn === true;
 }
 
+/**
+ * Progress of a background workflow. Unlike a shell, a workflow reports what it
+ * is doing, so the wait limit counts from its latest report.
+ */
+function reportsWorkflowProgress(event: PrpEvent): boolean {
+  return event.eventType.startsWith("delegation.") && event.payload.workflow !== undefined;
+}
+
 export function providerTurnWaitDeadline(input: {
   startedAtMs: number;
   capMs: number;
@@ -71,6 +79,12 @@ export function createProviderTurnWait(input: {
       });
   };
 
+  const scheduleCap = (fromMs: number) => schedule(providerTurnWaitDeadline({
+    startedAtMs: fromMs,
+    capMs: input.options?.capMs ?? PROVIDER_TURN_WAIT_CAP_MS,
+    overallDeadlineMs: input.overallDeadlineMs,
+  }));
+
   const schedule = (deadlineMs: number) => {
     const remaining = deadlineMs - now();
     if (remaining <= 0) {
@@ -100,11 +114,7 @@ export function createProviderTurnWait(input: {
         const restoredStart = initialStartedAtMs;
         initialStartedAtMs = null;
         startedAtMs = Math.min(now(), restoredStart ?? Number.POSITIVE_INFINITY);
-        schedule(providerTurnWaitDeadline({
-          startedAtMs,
-          capMs: input.options?.capMs ?? PROVIDER_TURN_WAIT_CAP_MS,
-          overallDeadlineMs: input.overallDeadlineMs,
-        }));
+        scheduleCap(startedAtMs);
         const onWait = input.options?.onWait;
         if (ending === null && !onWaitStarted && onWait) {
           onWaitStarted = true;
@@ -122,6 +132,10 @@ export function createProviderTurnWait(input: {
         timer = undefined;
         startedAtMs = null;
         initialStartedAtMs = null;
+      } else if (idle && ending === null && startedAtMs !== null && reportsWorkflowProgress(event)) {
+        clearTimeout(timer);
+        startedAtMs = now();
+        scheduleCap(startedAtMs);
       }
     },
     endedBy(event: PrpEvent): boolean {

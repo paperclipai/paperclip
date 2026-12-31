@@ -26,6 +26,7 @@ import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { formatTaskChatTimestamp, replyCopyText } from "./task-chat-adapter";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
+import { TaskChatWorkflowCard } from "./TaskChatWorkflowCard";
 import { TaskChatRunHealthBanner, partitionRunHealthItems } from "./TaskChatRunHealthBanner";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { TaskChatMarker } from "./TaskChatMarker";
@@ -241,7 +242,8 @@ export function TaskChatRunnerHeader({
   const museConnectionWait = props.status === "queued"
     && (props.execution?.cause === "muse_receiver_wait" || props.execution?.cause === "muse_stop_wait");
   const delayedWait = providerDelayed || (waitingToStart && waitingLabel === WAITING_TO_START_LABEL);
-  const showWaitAction = !agentQueue && (museOfferHeld || museConnectionWait || (!statusContent && delayedWait));
+  const museDetectorLate = waitingForProvider && props.execution?.cause === "muse_receiver_wait";
+  const showWaitAction = !agentQueue && (museOfferHeld || museConnectionWait || museDetectorLate || (!statusContent && delayedWait));
   const waitingAction = showWaitAction ? waitAction : null;
   const replySlot = props.agentName ? (
     <AgentReplyReference
@@ -429,6 +431,7 @@ export function TaskChatRunnerTurn({
   const timelineRows = buildTurnTimelineRows(
     terminal && !final ? unclassifiedTextAsProgress(remainingItems) : remainingItems,
     !terminal && !final,
+    !terminal,
   );
 
   const appendToFastReply = Boolean(fastReplyText && final);
@@ -449,6 +452,8 @@ export function TaskChatRunnerTurn({
       <TaskChatMarker item={row} />
     ) : row.kind === "subagent_group" ? (
       <TaskChatSubagentTree subagents={row.subagents} />
+    ) : row.kind === "workflow" ? (
+      <TaskChatWorkflowCard workflow={row} />
     ) : row.kind === "protocol" ? (
       <Suspense fallback={null}>
         <LazyTaskChatProtocolCard

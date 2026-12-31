@@ -608,8 +608,10 @@ function normalizePortableProjectEnv(value: unknown): AgentEnvConfig | null {
   return parsed.success ? parsed.data : null;
 }
 
+const PROJECT_ICON_NAME_SET = new Set<string>(PROJECT_ICON_NAMES);
+
 function normalizeProjectIconName(value: string | null | undefined): string | null {
-  return value && PROJECT_ICON_NAMES.includes(value as typeof PROJECT_ICON_NAMES[number]) ? value : null;
+  return value && PROJECT_ICON_NAME_SET.has(value) ? value : null;
 }
 
 function omittedSecretWarning(warningPrefix: string, key: string) {

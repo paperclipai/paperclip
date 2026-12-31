@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -9,6 +9,7 @@ type NativeRunScope = { companyId: string; runId: string; issueId: string; agent
 
 export async function nativeProviderTurnWaitStartedAt(db: Pick<Db, "select">, scope: Pick<NativeRunScope, "companyId" | "runId">) {
   const [latest] = await db.select({
+    seq: heartbeatRunEvents.seq,
     eventType: heartbeatRunEvents.eventType,
     awaitingProviderTurn: sql<string | null>`${heartbeatRunEvents.payload} -> 'prpEvent' -> 'payload' ->> 'awaitingProviderTurn'`,
     createdAt: heartbeatRunEvents.createdAt,
@@ -18,7 +19,16 @@ export async function nativeProviderTurnWaitStartedAt(db: Pick<Db, "select">, sc
     sql`${heartbeatRunEvents.payload} -> 'prpEvent' is not null`,
   )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
   if (latest?.eventType !== "turn.completed" || latest.awaitingProviderTurn !== "true") return null;
-  return latest.createdAt instanceof Date ? latest.createdAt.getTime() : null;
+  // A workflow that is still reporting keeps extending the wait, so a server
+  // restart must count from its latest report, not from the end of the turn.
+  const [progress] = await db.select({ createdAt: heartbeatRunEvents.createdAt }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, scope.companyId), eq(heartbeatRunEvents.runId, scope.runId),
+    gt(heartbeatRunEvents.seq, latest.seq),
+    inArray(heartbeatRunEvents.eventType, ["delegation.started", "delegation.updated", "delegation.completed"]),
+    sql`${heartbeatRunEvents.payload} -> 'prpEvent' -> 'payload' -> 'workflow' is not null`,
+  )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  const createdAt = progress?.createdAt ?? latest.createdAt;
+  return createdAt instanceof Date ? createdAt.getTime() : null;
 }
 
 export async function personCommentedDuringNativeRun(db: Db, scope: NativeRunScope) {

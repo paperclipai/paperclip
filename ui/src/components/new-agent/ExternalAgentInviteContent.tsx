@@ -161,7 +161,7 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
     <div role="status" aria-live="polite" className="space-y-2 text-sm leading-relaxed">
       {state.receiverContactStale && <p className="text-warning">
         Muse’s background detector hasn’t checked in recently.
-        {!reviewRequired && " In Muse, check that the Paperclip detector is enabled and review its last run for errors. Queued requests stay in Paperclip until checks resume."}
+        {!reviewRequired && " In Muse, check that the Paperclip detector is enabled and review its last run for errors. Queued requests stay in Paperclip while automatic pickup is paused."}
       </p>}
       {message && <p className="text-muted-foreground">{message}</p>}
     </div>
