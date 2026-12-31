@@ -705,6 +705,8 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
             if (delivery === "offer_too_large") return oversizedMuseOffer;
             if (delivery === "held") return { ...heldMuseOffer, assignmentId: current.a.id, revision: current.a.revision };
             if (delivery !== "presented") return repeatedMuseRead(current.a);
+          } else if (!current.a.claimedAt && !current.a.nativeAcceptedAt && !(current.a.acceptBy.getTime() > Date.now())) {
+            throw conflict("Muse offer expired.");
           }
           recordMuseHandoff("read", current.a.runId, current.a.offeredAt);
         }
