@@ -195,6 +195,25 @@ describe("shipped routines catalog", () => {
     }
   });
 
+  it("keeps the morning-open-loops briefing invariants and clean sample output", () => {
+    const template = findBundledRoutineTemplate("morning-open-loops")!;
+    const content = readBundledRoutineTemplateContent(template.key)!;
+    expect(template.setupFields).toEqual([]);
+    expect(content.instructions).toContain("Available connections (with memory overrides)");
+    expect(content.instructions).toContain("user preferences and exclusions saved in memory");
+    expect(content.instructions).toContain("Let old open loops fall off unless important");
+    expect(content.instructions).toContain("Group related loops clearly");
+    expect(content.instructions).toContain("Never show raw UUIDs in user-facing text");
+    expect(content.instructions).toContain("Mirror the exact briefing in both Chat and this routine task");
+
+    const sample = content.sampleOutput!;
+    expect(sample).toContain("Morning open loops");
+    expect(sample).toContain("**Billing reliability rollout**");
+    expect(sample).toContain("**Operations & access**");
+    expect(sample).toContain("**Recommendations**");
+    expect(sample).not.toMatch(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i);
+  });
+
   it("keeps the scoped PR workflow invariants in hourly-pr-followup without template variables", () => {
     const template = findBundledRoutineTemplate("hourly-pr-followup")!;
     const content = readBundledRoutineTemplateContent(template.key)!;
