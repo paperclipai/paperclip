@@ -6,6 +6,7 @@ import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext } from "../li
 import { attentionNeutralWakeupUpdate } from "./attention-live-invalidation.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { isConversationReset } from "./agent-conversations.js";
+import { currentChatMessageCondition } from "./current-chat-message.js";
 import { directHumanCommentCondition } from "./issue-participation.js";
 
 // Keep the persisted Grok key for queued wakes created before Dot shared this path.
@@ -106,8 +107,7 @@ export function directChatCommentCondition(binding: Pick<ExternalChatBinding, "c
   return and(eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, issueId),
     eq(issueComments.authorUserId, binding.operatorId), eq(issueComments.origin, "comment"),
     isNull(issueComments.deletedAt), isNull(issueComments.derivedCreatedByRunId), isNull(issueComments.onBehalfOfUserId),
-    generation === 0 ? or(eq(issueComments.conversationSessionGeneration, 0), isNull(issueComments.conversationSessionGeneration))
-      : eq(issueComments.conversationSessionGeneration, generation),
+    currentChatMessageCondition(generation),
     directHumanCommentCondition({ scopedIssueIds: [issueId] }),
     sql`not exists (select 1 from ${issueAttachments} where ${issueAttachments.companyId} = ${binding.companyId}
       and ${issueAttachments.issueId} = ${issueId} and ${issueAttachments.issueCommentId} = ${issueComments.id})`);

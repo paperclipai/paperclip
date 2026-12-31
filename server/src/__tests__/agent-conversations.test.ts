@@ -38,6 +38,9 @@ import {
   startRecoveryPostgres,
 } from "./helpers/recovery-postgres.js";
 import { issueService } from "../services/issues.js";
+import { isDirectOperatorChatMessage, readDirectOperatorChatMessage } from "../modules/external-agents/direct-chat.js";
+import { currentChatMessageCondition } from "../services/current-chat-message.js";
+import { unqueuedExternalChatFeedbackIds } from "../services/dot-assignment-follow-up.js";
 import { withReplyContext } from "../services/comment-replies.js";
 import { activityService } from "../services/activity.js";
 import { taskSessionContainsUndoneTurn } from "../services/message-undo.js";
@@ -403,6 +406,60 @@ import {
           { clientRequestId },
         ),
       ).rejects.toThrow(/different content/);
+    });
+    it("recognizes the pairing operator's first ordinary chat message after /new", async () => {
+      const operatorId = randomUUID();
+      const chat = await create(operatorId);
+      const binding = { companyId, agentId, operatorId, id: randomUUID(), generation: 1 };
+      const send = (body: string) => issueService(db).addComment(
+        chat.id, body, { userId: operatorId }, { clientRequestId: randomUUID() },
+      );
+      const old = await send("First session");
+      const reset = await send("/new");
+      expect((await prepareConversationTurn(db, await runFor(chat.id, reset.id))).reset).toBe(true);
+      const fresh = await send("Read the current report");
+      const { context } = await prepareConversationTurn(db, await runFor(chat.id, fresh.id));
+      const [current] = await db.select().from(issues).where(eq(issues.id, chat.id));
+      const run = { invocationSource: "on_demand" as const, contextSnapshot: context };
+      expect(current).toMatchObject({ conversationSessionGeneration: 1, conversationBoundaryCommentId: reset.id });
+      expect(fresh.conversationSessionGeneration).toBeNull();
+      await expect(isDirectOperatorChatMessage(db, binding, current, run)).resolves.toBe(true);
+      await expect(readDirectOperatorChatMessage(db, binding, current, run)).resolves.toEqual({ id: fresh.id, plainText: true });
+      await expect(unqueuedExternalChatFeedbackIds(db, binding, current!, old.createdAt)).resolves.toEqual([fresh.id]);
+      for (const id of [old.id, reset.id]) {
+        const previous = { ...run, contextSnapshot: { ...context, wakeCommentId: id, commentId: id } };
+        await expect(isDirectOperatorChatMessage(db, binding, current, previous)).resolves.toBe(false);
+      }
+    });
+    it("checks the exact reset boundary before inferring the session of unstamped messages", async () => {
+      const user = randomUUID();
+      const chat = await create(user);
+      const other = await create();
+      const comment = { companyId, issueId: chat.id, authorUserId: user, body: "Question", createdAt: new Date() };
+      const [before, reset, after, explicit] = Array.from({ length: 4 }, () => randomUUID()).sort();
+      const boundary = { ...comment, body: "\u00a0/new\n", conversationSessionGeneration: 1 };
+      const foreign = randomUUID();
+      await db.insert(issueComments).values([
+        { ...comment, id: before }, { ...boundary, id: reset }, { ...comment, id: after },
+        { ...comment, id: explicit, conversationSessionGeneration: 1 },
+        { ...comment, conversationSessionGeneration: 0 },
+        { ...comment, body: "\t/new ", createdAt: new Date(comment.createdAt.getTime() + 1) },
+        { ...boundary, id: foreign, issueId: other.id },
+      ]);
+      const messages = async (boundaryId: string | null) => {
+        await db.update(issues).set({ conversationSessionGeneration: 1, conversationBoundaryCommentId: boundaryId })
+          .where(eq(issues.id, chat.id));
+        const rows = await db.select({ id: issueComments.id }).from(issueComments)
+          .innerJoin(issues, eq(issues.id, issueComments.issueId))
+          .where(and(eq(issues.id, chat.id), currentChatMessageCondition(issues.conversationSessionGeneration)))
+          .orderBy(issueComments.id);
+        return rows.map(row => row.id);
+      };
+      expect(await messages(reset)).toEqual([after, explicit]);
+      expect(await messages(null)).toEqual([explicit]);
+      expect(await messages(foreign)).toEqual([]);
+      await db.update(issueComments).set({ authorUserId: randomUUID() }).where(eq(issueComments.id, reset!));
+      expect(await messages(reset!)).toEqual([]);
     });
     it("resets only this task, keeps history, and fences stale replies and retries", async () => {
       const issue = await create();

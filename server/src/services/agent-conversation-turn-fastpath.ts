@@ -12,10 +12,8 @@ import {
 } from "@paperclipai/db/work-signals";
 import { isUuidLike } from "@paperclipai/shared";
 import { isContextCompactionRun } from "./context-compaction.js";
+import { JS_TRIM_WHITESPACE_CHARS } from "./current-chat-message.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
-
-const JS_TRIM_WHITESPACE_CHARS =
-  " \t\n\r\f\v\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF";
 
 export type FastConversationTurnPrepareResult = {
   context: Record<string, unknown>;
