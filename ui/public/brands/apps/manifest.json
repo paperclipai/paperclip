@@ -1012,6 +1012,12 @@
       ]
     },
     {
+      "slug": "fsome",
+      "provider": "FSOME",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/fsome.svg"
+    },
+    {
       "slug": "hunter",
       "provider": "Hunter",
       "catalogVisible": true,

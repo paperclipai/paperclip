@@ -68,6 +68,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "brevo",
   "copper",
   "hunter",
+  "fsome",
   "pandadoc",
   "twenty",
   "instantly",

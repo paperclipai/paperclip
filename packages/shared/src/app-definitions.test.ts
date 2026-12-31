@@ -1035,7 +1035,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(335);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(336);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -2337,6 +2337,18 @@ it("exposes Copper in the app store with Allowed read/write defaults and reviewe
     unlisted: "write",
   });
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes FSOME in the app store with hosted MCP OAuth DCR + API key and reviewed tools", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "fsome");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/fsome.svg");
+  expect(app!.methods.map((method) => method.key)).toEqual(["mcp-oauth", "mcp-api-key"]);
+  expect(app!.methods[0]?.oauthClientRegistration).toBe("dcr");
+  expect(app!.methods[1]?.keyPlacement).toEqual({ location: "header", name: "Authorization", prefix: "Bearer " });
+  expect(app!.reviewedTools).toMatchObject({ quarantineNewEntries: true, unlisted: "write", destructive: [] });
+  expect(app!.reviewedTools?.read).toHaveLength(4);
+  expect(app!.reviewedTools?.write).toHaveLength(14);
 });
 
 it("exposes Hunter in the app store with hosted MCP API key + OAuth DCR, reviewed tools, and Allowed defaults", () => {
