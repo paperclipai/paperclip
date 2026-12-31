@@ -1802,6 +1802,12 @@ function createBroker(db: Db) {
         await tx.update(bindings).set({ status: "revoked", generation: b.generation + 1, revokedAt: new Date(), pairingCodeHash: null, challengeHash: null, updatedAt: new Date() }).where(eq(bindings.id, b.id));
         if (b.grantId) await tx.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(and(eq(mcpOauthGrants.id, b.grantId),
           eq(mcpOauthGrants.companyId, b.companyId), eq(mcpOauthGrants.agentId, b.agentId), eq(mcpOauthGrants.userId, b.operatorId), isNull(mcpOauthGrants.revokedAt)));
+        if (b.providerKind === "openai_dot" && b.grantId) {
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `binding:${b.id}`);
+          await tx.delete(mcpEventSubscriptions).where(and(eq(mcpEventSubscriptions.companyId, b.companyId),
+            eq(mcpEventSubscriptions.grantId, b.grantId), eq(mcpEventSubscriptions.bindingId, b.id),
+            eq(mcpEventSubscriptions.name, "paperclip.dot.mailbox_updated")));
+        }
         const [agent] = await tx.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).for("update");
         const bindingKey = b.providerKind === "openai_dot" ? "dotBindingId" : "externalBindingId";
         if (agent?.adapterConfig[bindingKey] === b.id) {
