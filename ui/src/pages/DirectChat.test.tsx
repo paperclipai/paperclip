@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DirectChatMessage, DirectChatThread } from "@paperclipai/shared";
+import { composerSubmitKeyLabel } from "@/lib/composer-submit";
 import * as inboxLib from "@/lib/inbox";
 import { DirectChat } from "./DirectChat";
 
@@ -406,14 +407,14 @@ describe("DirectChat", () => {
     it("sends when the person sends with Enter", async () => {
       await typeAndPress({});
       expect(api.send).toHaveBeenCalledTimes(1);
-      expect(container.querySelector('button[type="submit"]')?.getAttribute("title")).toBe("Send (Enter)");
+      expect(container.querySelector('button[type="submit"]')?.getAttribute("title")).toBe(`Send (${composerSubmitKeyLabel("enter")})`);
     });
 
     it("adds a line and does not send when the person sends with Cmd/Ctrl+Enter", async () => {
       api.preference.mockResolvedValue({ userId: "user-1", submitWithModEnter: true });
       await typeAndPress({});
       expect(api.send).not.toHaveBeenCalled();
-      expect(container.querySelector('button[type="submit"]')?.getAttribute("title")).toBe("Send (⌘/Ctrl+Enter)");
+      expect(container.querySelector('button[type="submit"]')?.getAttribute("title")).toBe(`Send (${composerSubmitKeyLabel("mod-enter")})`);
     });
 
     it("sends on Cmd/Ctrl+Enter when that is the person's shortcut", async () => {
