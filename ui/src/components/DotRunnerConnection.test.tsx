@@ -270,11 +270,12 @@ describe("DotRunnerConnection", () => {
     const prompt = buildDotSetupPrompt({
       companyId: "11111111-1111-4111-8111-111111111111",
       agentId: "22222222-2222-4222-8222-222222222222",
-      resourceUrl: "https://paperclip.example/mcp/runner",
-      pairingCode: "test-pairing-code",
+      resourceUrl: "https://paperclip.sandbox-qualification.paperclip.example/mcp/runner",
+      pairingCode: "s".repeat(32),
       expiresAt: "2099-01-01T00:00:00.000Z",
     });
-    expect(prompt.length).toBeLessThan(2_000);
+    expect(new TextEncoder().encode(prompt).length).toBeLessThan(2_000);
+    expect(prompt).toContain("Check the company, agent, and permissions");
     expect(prompt.split("\n\n")[0]).toMatch(/I authorize you to .*copy your current Dot profile picture to this agent during setup/);
     expect(prompt).toContain("refreshBefore");
     expect(prompt).toContain("Subscribe again with the same arguments before then");

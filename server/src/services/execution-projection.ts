@@ -1001,7 +1001,7 @@ export function projectExecution(
       if (waitingForProvider.provider === "muse" && !projection.cause
         && museDetectorCheckOverdue(waitingForProvider.receiverContactAt, now.getTime())) {
         projection.cause = "muse_receiver_wait";
-        projection.nextAction = "Muse has not accepted this assignment. Check the detector in Runtime settings.";
+        projection.nextAction = "Muse has not accepted this assignment. Check the connection in Runtime and the detector in Muse.";
         return set("waiting_for_provider", museSilentLabel);
       }
       return set("waiting_for_provider", `Waiting for ${externalProviderLabels[waitingForProvider.provider]}`);
@@ -1063,12 +1063,6 @@ export function projectExecution(
     projection.nextAction = `This routine runs one task at a time and ${routineHolder === ANOTHER_ROUTINE_TASK ? "another of its tasks" : routineHolder} is still open with its run. This task starts automatically when that one finishes.`;
     return set("queued", `Waiting for ${routineHolder} to finish`);
   }
-  if (run.status === "queued" && !run.startedAt && agentQueue) {
-    projection.cause = "agent_at_capacity";
-    projection.agentQueue = agentQueue;
-    projection.nextAction = `${agentQueue.agentName} is running ${agentQueue.runningCount} of ${agentQueue.maxConcurrentRuns} tasks at once. This task is ${agentQueue.position} of ${agentQueue.queuedCount} in line and starts automatically when a slot frees.`;
-    return set("queued", `Waiting for ${agentQueue.agentName}`);
-  }
   if (run.status === "queued" && !run.startedAt && !projection.cause && museWait) {
     if (museWait === "worker" || museWait === "effects") {
       projection.cause = "muse_stop_wait";
@@ -1078,8 +1072,16 @@ export function projectExecution(
       return set("queued", museWait === "effects" ? "Review unresolved Muse effects" : "Confirm earlier Muse worker stopped");
     }
     projection.cause = "muse_receiver_wait";
-    projection.nextAction = "Check the Muse connection on the agent's Runtime page. Paperclip keeps this run queued.";
+    projection.nextAction = museWait === "silent"
+      ? "Paperclip hasn’t offered this request to Muse. Check the background detector’s last run and errors in Muse."
+      : "Check the Muse connection on the agent's Runtime page. Paperclip keeps this run queued.";
     return set("queued", museWait === "silent" ? museSilentLabel : "Waiting for Muse connection");
+  }
+  if (run.status === "queued" && !run.startedAt && agentQueue) {
+    projection.cause = "agent_at_capacity";
+    projection.agentQueue = agentQueue;
+    projection.nextAction = `${agentQueue.agentName} is running ${agentQueue.runningCount} of ${agentQueue.maxConcurrentRuns} tasks at once. This task is ${agentQueue.position} of ${agentQueue.queuedCount} in line and starts automatically when a slot frees.`;
+    return set("queued", `Waiting for ${agentQueue.agentName}`);
   }
   return projection;
 }

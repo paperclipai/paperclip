@@ -964,6 +964,8 @@ export type IssueSummary = Pick<
 };
 
 export interface Issue {
+  /** Number of posted, non-deleted comments when includeCommentCount=true is requested. */
+  commentCount?: number;
   /** Read-only status for task presentation; never use it for execution admission. */
   displayStatus?: IssueDisplayStatus;
   /** Collection projections omit task bodies and cannot seed the detail cache. */
