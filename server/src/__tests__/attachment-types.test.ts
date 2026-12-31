@@ -96,12 +96,15 @@ describe("matchesContentType", () => {
     expect(matchesContentType("application/zip", patterns)).toBe(false);
   });
 
-  it("handles plain * as allow-all wildcard", () => {
+  it("handles plain * as allow-all wildcard for valid MIME types", () => {
     const patterns = ["*"];
     expect(matchesContentType("image/png", patterns)).toBe(true);
     expect(matchesContentType("application/pdf", patterns)).toBe(true);
     expect(matchesContentType("text/plain", patterns)).toBe(true);
     expect(matchesContentType("application/zip", patterns)).toBe(true);
+    expect(matchesContentType("", patterns)).toBe(false);
+    expect(matchesContentType("not-a-valid-mime", patterns)).toBe(false);
+    expect(matchesContentType("text/plain; charset=utf-8", patterns)).toBe(false);
   });
 
   it("allows arbitrary file types including text/vtt and octet-stream by default", () => {

@@ -68,6 +68,8 @@ export function parseAllowedTypes(raw: string | undefined): string[] {
   return parsed.length > 0 ? parsed : [...DEFAULT_ALLOWED_TYPES];
 }
 
+const VALID_MIME_TYPE_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/;
+
 /**
  * Check whether `contentType` matches any entry in `allowedPatterns`.
  *
@@ -77,7 +79,7 @@ export function parseAllowedTypes(raw: string | undefined): string[] {
 export function matchesContentType(contentType: string, allowedPatterns: string[]): boolean {
   const ct = contentType.toLowerCase();
   return allowedPatterns.some((pattern) => {
-    if (pattern === "*") return true;
+    if (pattern === "*") return VALID_MIME_TYPE_RE.test(ct);
     if (pattern.endsWith("/*") || pattern.endsWith(".*")) {
       return ct.startsWith(pattern.slice(0, -1));
     }
@@ -177,13 +179,18 @@ export function isInlineAttachmentContentType(contentType: string): boolean {
 
 // ---------- Module-level singletons read once at startup ----------
 
-const allowedPatterns: string[] = parseAllowedTypes(
-  process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES,
-);
+let cachedAllowedTypesRaw: string | undefined =
+  process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES;
+let cachedAllowedPatterns: string[] = parseAllowedTypes(cachedAllowedTypesRaw);
 
 /** Convenience wrapper using the process-level allowed list. */
 export function isAllowedContentType(contentType: string): boolean {
-  return matchesContentType(contentType, allowedPatterns);
+  const raw = process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES;
+  if (raw !== cachedAllowedTypesRaw) {
+    cachedAllowedTypesRaw = raw;
+    cachedAllowedPatterns = parseAllowedTypes(raw);
+  }
+  return matchesContentType(contentType, cachedAllowedPatterns);
 }
 
 export function isVideoAttachmentContentType(contentType: string): boolean {

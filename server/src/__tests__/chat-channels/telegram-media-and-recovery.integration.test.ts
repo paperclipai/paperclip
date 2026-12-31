@@ -1775,6 +1775,12 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
             }
             return new Response(file === "rich-photo" ? photo : bytes);
           });
+        const previousAllowedTypes =
+          process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES;
+        if (mode === "unknown_document") {
+          process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES =
+            "text/plain,image/jpeg";
+        }
         try {
           Object.assign(runtime.endpoints.get(endpoint.id)!, {
             attachmentRecoveryDescriptor:
@@ -1942,6 +1948,14 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
                 try {
                   await service.shutdown();
                 } finally {
+                  if (mode === "unknown_document") {
+                    if (previousAllowedTypes === undefined) {
+                      delete process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES;
+                    } else {
+                      process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES =
+                        previousAllowedTypes;
+                    }
+                  }
                   fetchSpy.mockRestore();
                 }
               }
