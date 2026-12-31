@@ -637,6 +637,16 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         onBehalfOfMemberships,
         source: "agent_jwt",
       };
+      // Refresh after resolveRequestRunIdentity so the log line carries the
+      // final responsible user, not the pre-resolution claim.
+      recordVerifiedHttpCaller(req, {
+        actorType: "agent",
+        source: "agent_jwt",
+        agentId: claims.sub,
+        companyId: claims.company_id,
+        runId: claims.run_id,
+        userId: onBehalfOfUserId ?? undefined,
+      });
       if (
         typeof agentRecord.id === "string"
         && typeof agentRecord.role === "string"
@@ -718,7 +728,14 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       }),
       runId: runIdHeader || undefined,
       source: "agent_key",
-    };
+      };
+      recordVerifiedHttpCaller(req, {
+        actorType: "agent",
+        source: "agent_key",
+        agentId: key.agentId,
+        companyId: key.companyId,
+        userId: responsibleUserId,
+      });
     if (isCloudManagedInstance() && req.actor.onBehalfOfMemberships?.length) {
       _res.once("finish", () => { if (_res.statusCode >= 200 && _res.statusCode < 400) idleApiActivity.record(); });
     }
