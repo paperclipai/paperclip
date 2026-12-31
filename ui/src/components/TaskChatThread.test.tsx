@@ -2492,6 +2492,30 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(link()).toBeNull();
   });
 
+  it.each([false, true])("removes pickup and keeps Stop when a Duet offer expires (personal chat=%s)", conversationMode => {
+    const run = nativeRunningRun();
+    const agent = { ...grokRunnerAgent(run.agentId), name: "Leo", urlKey: "leo", adapterConfig: { provider: "claude_duet" } };
+    const props = { comments: [], onAdd: async () => {}, onCancelRun: async () => {}, issueStatus: "in_progress",
+      conversationMode, agentMap: new Map([[agent.id, agent]]) };
+    const execution: ExecutionProjection = {
+      phase: "waiting_for_provider", label: "Waiting for Claude Duet", cause: null, manualPickup: "claude_duet",
+      canStop: true, lastConfirmedActivityAt: run.startedAt, retryAt: null, attempt: 1, maxAttempts: 3,
+      recoveryOwner: null, nextAction: null, permittedActions: ["inspect_run"], predecessorRunId: null, successorRunId: null,
+    };
+    const copy = () => container.querySelector('button[aria-label="Copy pickup prompt"]');
+    renderThread({ ...props, activeRun: { ...run, execution } });
+    expect(copy()).not.toBeNull();
+    const expired = { ...execution, manualPickup: undefined, cause: "duet_offer_expired", label: "Claude Duet offer expired",
+      nextAction: "The pickup window closed. Wait for this run to end or use Stop." };
+    renderThread({ ...props, activeRun: { ...run, execution: expired } });
+    expect(container.textContent).toContain(expired.label);
+    expect(container.textContent).toContain(expired.nextAction);
+    expect(container.textContent).not.toMatch(/Working|Thinking|reconnect|task access/i);
+    expect(copy()).toBeNull();
+    expect(container.querySelector('a[href="https://claude.ai/duet"], a[href="/agents/leo/runtime"]')).toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')?.disabled).toBe(false);
+  });
+
   it.each(["task", "chat", "classic"] as const)("restores the two exact queued Duet pickups behind active work on %s reload", async surface => {
     const clipboard = await import("@/lib/clipboard");
     const write = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(undefined);

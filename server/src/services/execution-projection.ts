@@ -110,7 +110,8 @@ const externalProviderLabels = {
 } as const;
 const museSilentLabel = "No recent Muse detector check";
 type ExternalProviderWait =
-  | { provider: keyof typeof externalProviderLabels; offeredAt?: Date; reconnecting?: false; held?: boolean; pickupClosed?: boolean; receiverContactAt?: Date | null }
+  | { provider: Exclude<keyof typeof externalProviderLabels, "claude_duet">; offeredAt?: Date; reconnecting?: false; held?: boolean; pickupClosed?: boolean; receiverContactAt?: Date | null }
+  | { provider: "claude_duet"; offeredAt: Date; reconnecting?: false; pickupDeadline: Date }
   | { provider: "grok_bot"; reconnecting: true };
 type Recovery = Pick<
   typeof issueRecoveryActions.$inferSelect,
@@ -327,6 +328,7 @@ export async function executionProjectionsForRuns(
           provider: dotAgentBindings.providerKind,
           offeredAt: dotRunnerAssignments.createdAt,
           offered: sql<boolean>`(${dotAssignmentOffered})`,
+          pickupDeadline: sql`least(${dotRunnerAssignments.acceptBy}, ${dotRunnerAssignments.expiresAt})`.mapWith(dotRunnerAssignments.acceptBy),
           assignmentControllerGeneration: dotRunnerAssignments.controllerGeneration,
           controllerGeneration: nativeRunFinalizations.controllerGeneration,
           recoveryState: nativeRunFinalizations.recoveryState,
@@ -505,8 +507,12 @@ export async function executionProjectionsForRuns(
     const { runId, provider, offeredAt, offered, matchingGrokSession, controllerGeneration, phase } = assignment;
     if (dotJournalProviderByRun.get(runId) !== provider) continue;
     if (offered) {
-      waitingByRun.set(runId, { provider, offeredAt });
-      if (provider === "claude_duet") duetOffers.set(runId, assignment.bindingId);
+      if (provider === "claude_duet") {
+        waitingByRun.set(runId, { provider, offeredAt, pickupDeadline: assignment.pickupDeadline });
+        if (assignment.pickupDeadline > now) duetOffers.set(runId, assignment.bindingId);
+      } else {
+        waitingByRun.set(runId, { provider, offeredAt });
+      }
     }
     const coordinator = coordinatorByRun.get(runId);
     if (provider === "grok_bot" && matchingGrokSession && controllerGeneration !== null && phase && coordinator &&
@@ -929,9 +935,15 @@ export function projectExecution(
         : "The assignment is offered. Waiting for the external agent to accept it.";
       if (waitingForProvider.offeredAt) projection.lastConfirmedActivityAt = waitingForProvider.offeredAt.toISOString();
       if (waitingForProvider.provider === "claude_duet") {
+        if (waitingForProvider.pickupDeadline <= now) {
+          projection.cause = "duet_offer_expired";
+          projection.nextAction = "The pickup window closed. Wait for this run to end or use Stop.";
+          return set("waiting_for_provider", "Claude Duet offer expired");
+        }
         if (duetState === "unavailable") return duetUnavailable();
         if (duetState === "access") return duetAccess();
         projection.manualPickup = "claude_duet";
+        projection.manualPickupExpiresAt = waitingForProvider.pickupDeadline.toISOString();
         projection.nextAction = "Ask Claude Duet to read and accept the current Paperclip assignment.";
       }
       if (waitingForProvider.provider === "muse" && waitingForProvider.held) {

@@ -78,6 +78,45 @@ const now = new Date("2026-10-13T18:36:00Z");
     return { ...offer, userId, permission };
   }
 
+  it.each(["acceptBy", "expiresAt"] as const)("closes Duet pickup at %s despite a live controller lease", async deadline => {
+    await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true });
+    const { companyId, runId, assignmentId, permission } = await readyDuet();
+    const cutoff = now.getTime() + 10_000;
+    await db.update(dotRunnerAssignments).set({ [deadline]: new Date(cutoff) }).where(eq(dotRunnerAssignments.id, assignmentId));
+    const projectAt = async (offset: number) =>
+      (await executionProjectionsForRuns(db, companyId, [runId], new Date(cutoff + offset))).get(runId);
+    expect(await projectAt(-1)).toMatchObject({
+      phase: "waiting_for_provider", label: "Waiting for Claude Duet", manualPickup: "claude_duet", canStop: true,
+      manualPickupExpiresAt: new Date(cutoff).toISOString(),
+    });
+    const expectExpired = async (offset: number) => {
+      const projection = await projectAt(offset);
+      expect.soft(projection).toMatchObject({
+        phase: "waiting_for_provider", label: "Claude Duet offer expired", cause: "duet_offer_expired",
+        canStop: true, recoveryOwner: null, nextAction: expect.stringContaining("Stop"),
+      });
+      expect.soft(projection?.manualPickup).toBeUndefined();
+      expect.soft(projection?.manualPickupExpiresAt).toBeUndefined();
+    };
+    await expectExpired(0);
+    await expectExpired(1);
+    await permission(false);
+    await expectExpired(1);
+    await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(cutoff) }).where(eq(nativeRunFinalizations.runId, runId));
+    expect(await projectAt(1)).toMatchObject({ phase: "reconnecting", label: "Confirming execution" });
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(cutoff + 2) }).where(eq(heartbeatRuns.id, runId));
+    expect(await projectAt(2)).toMatchObject({ phase: "failed", label: "Cancelled", canStop: false });
+  });
+
+  it("keeps accepted Duet work running after its acceptance deadline", async () => {
+    const { companyId, assignmentId, runId } = await readyDuet();
+    await db.update(dotRunnerAssignments).set({ status: "accepted", acceptedAt: now, acceptBy: new Date(now.getTime() + 1_000) })
+      .where(eq(dotRunnerAssignments.id, assignmentId));
+    const projection = (await executionProjectionsForRuns(db, companyId, [runId], new Date(now.getTime() + 1_001))).get(runId);
+    expect(projection).toMatchObject({ phase: "working", label: "Working", canStop: true });
+    expect(projection?.manualPickup).toBeUndefined();
+  });
+
   it("distinguishes a Duet offer and two uncollected runs after reload, including the busy agent's queue", async () => {
     const { agentId, companyId, bindingId, runId, issueId: offeredIssue, permission } = await readyDuet();
     const queue = [randomUUID(), randomUUID()];
@@ -177,6 +216,14 @@ const now = new Date("2026-10-13T18:36:00Z");
       expect(restricted.get(a.runId)?.cause).toBe("duet_task_access");
       expect(restricted.get(a.runId)?.manualPickup).toBeUndefined();
       expect(restricted.get(b.runId)?.manualPickup).toBe("claude_duet");
+      await db.update(dotRunnerAssignments).set({ acceptBy: now }).where(eq(dotRunnerAssignments.id, a.assignmentId));
+      const beforeMixed = meter.read().statements;
+      const mixed = await executionProjectionsForRuns(reader, companyId, both, now);
+      expect(mixed.get(a.runId)?.cause).toBe("duet_offer_expired");
+      expect(mixed.get(a.runId)?.manualPickup).toBeUndefined();
+      expect(mixed.get(b.runId)?.manualPickup).toBe("claude_duet");
+      expect(mixed.get(queued[0]!)?.manualPickup).toBe("claude_duet");
+      expect(meter.read().statements - beforeMixed).toBeLessThanOrEqual(single);
       await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.runId, b.runId));
       const cancelled = await executionProjectionsForRuns(reader, companyId, both, now);
       expect(cancelled.get(b.runId)?.cause).toBe("duet_task_access");
