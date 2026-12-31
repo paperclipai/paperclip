@@ -20,6 +20,7 @@ fn redaction_keeps_everyday_labels_readable() {
         "The ticket \"Fix login page\" and the ticket \"Fix logout page\" are done.",
         "The ticket \"fix login page\" is done.",
         "The ticket 'fix login' isn't done, and the ticket 'fix logout' is.",
+        "The tickets \"fix login\", \"fix logout\" (and \"fix signup\") aren't done.",
         "A ticket round-trip costs more.",
         "E-ticket: 25 euros",
         "Cookie: chocolate chip",
@@ -186,6 +187,26 @@ fn redaction_still_hides_credentials_behind_everyday_labels() {
         (
             "ticket 'fix login' abc'def456' failed",
             "ticket '[REDACTED]' failed",
+        ),
+        (
+            "ticket \"fix login\" abc\"def\"456 failed",
+            "ticket \"[REDACTED]",
+        ),
+        (
+            "ticket 'fix login' abc'def456 failed",
+            "ticket '[REDACTED]",
+        ),
+        (
+            "ticket 'fix login' abc123'def failed",
+            "ticket '[REDACTED]",
+        ),
+        (
+            "ticket 'fix login' abc123def's failed",
+            "ticket '[REDACTED]",
+        ),
+        (
+            "ticket 'fix login' abc't456 failed",
+            "ticket '[REDACTED]",
         ),
         (
             "Ticket:\n- \"Fix login\"abc123def456\" failed",

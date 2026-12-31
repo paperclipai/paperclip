@@ -235,21 +235,57 @@ fn is_ordinary_quoted_title(key: &str, text: &str, quote: char) -> bool {
 
 fn split_closed_quote(text: &str, quote: char) -> Option<(&str, &str)> {
     let (quoted, rest) = inspected_prefix(text).split_once(quote)?;
-    let quote_closes = rest.chars().next().is_none_or(|next| {
-        next.is_whitespace() || matches!(next, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}')
-    });
-    let later_quotes = rest
-        .match_indices(quote)
-        .filter(|(index, _)| quote != '\'' || !is_apostrophe(rest, *index))
-        .count();
-    let later_quotes_are_paired = later_quotes % 2 == 0;
-    (quote_closes && later_quotes_are_paired && !quoted.contains(['\n', '\r']))
+    (closes_quote(rest) && later_quotes_are_paired(rest, quote) && !quoted.contains(['\n', '\r']))
         .then_some((quoted, rest))
 }
 
-fn is_apostrophe(text: &str, index: usize) -> bool {
-    text[..index].ends_with(char::is_alphabetic)
-        && text[index + 1..].starts_with(char::is_alphabetic)
+fn closes_quote(after: &str) -> bool {
+    after.chars().next().is_none_or(|next| {
+        next.is_whitespace() || matches!(next, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}')
+    })
+}
+
+fn opens_quote(before: &str) -> bool {
+    before
+        .chars()
+        .next_back()
+        .is_some_and(|last| last.is_whitespace() || matches!(last, '(' | '[' | '{' | ','))
+}
+
+fn later_quotes_are_paired(rest: &str, quote: char) -> bool {
+    let mut is_open = false;
+    for (index, _) in rest.match_indices(quote) {
+        if quote == '\'' && is_contraction_apostrophe(rest, index) {
+            continue;
+        }
+        let is_delimiter = if is_open {
+            closes_quote(&rest[index + 1..])
+        } else {
+            opens_quote(&rest[..index])
+        };
+        if !is_delimiter {
+            return false;
+        }
+        is_open = !is_open;
+    }
+    !is_open
+}
+
+fn is_contraction_apostrophe(text: &str, index: usize) -> bool {
+    let before = text[..index]
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or_default();
+    let after = text[index + 1..]
+        .split(char::is_whitespace)
+        .next()
+        .unwrap_or_default();
+    let is_word = !before.is_empty() && before.chars().all(char::is_alphabetic);
+    is_word
+        && matches!(
+            after.trim_end_matches(['.', ',', ';', ':', '!', '?']),
+            "d" | "ll" | "m" | "re" | "s" | "t" | "ve"
+        )
 }
 
 fn closing_emphasis_length(text: &str) -> usize {
