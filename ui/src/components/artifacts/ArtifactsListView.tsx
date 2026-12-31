@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { CompanyArtifact, CompanyArtifactGroup } from "@paperclipai/shared";
 import { artifactsApi, type ArtifactKindFilter } from "@/api/artifacts";
@@ -12,6 +12,17 @@ const GROUP_ARTIFACT_LIMIT = 100;
 
 const keyOf = (artifact: CompanyArtifact) => `${artifact.source}:${artifact.id}`;
 
+function mergeUniqueArtifacts(base: CompanyArtifact[], extras?: CompanyArtifact[]): CompanyArtifact[] {
+  if (!extras || extras.length === 0) return base;
+  const seen = new Set(base.map(keyOf));
+  const additions = extras.filter((item) => !seen.has(keyOf(item)));
+  if (additions.length === 0) return base;
+  return [...additions, ...base]
+    .map((item) => ({ item, ts: Date.parse(item.updatedAt) }))
+    .sort((a, b) => b.ts - a.ts)
+    .map((entry) => entry.item);
+}
+
 function TaskGroup({
   companyId,
   group,
@@ -21,6 +32,7 @@ function TaskGroup({
   agentId,
   openTarget,
   preloadedArtifacts,
+  extraArtifacts,
 }: {
   companyId: string;
   group: CompanyArtifactGroup;
@@ -30,6 +42,7 @@ function TaskGroup({
   agentId?: string;
   openTarget: OpenTarget;
   preloadedArtifacts?: CompanyArtifact[];
+  extraArtifacts?: CompanyArtifact[];
 }) {
   const [expanded, setExpanded] = useState(false);
   const shouldFetch = expanded && preloadedArtifacts === undefined;
@@ -52,7 +65,11 @@ function TaskGroup({
     enabled: shouldFetch,
   });
   const view = useQueryView(children);
-  const artifacts = preloadedArtifacts ?? children.data?.artifacts ?? group.previewArtifacts;
+  const baseArtifacts = preloadedArtifacts ?? children.data?.artifacts ?? group.previewArtifacts;
+  const artifacts = useMemo(
+    () => (preloadedArtifacts ? preloadedArtifacts : mergeUniqueArtifacts(baseArtifacts, extraArtifacts)),
+    [baseArtifacts, extraArtifacts, preloadedArtifacts],
+  );
   return (
     <ArtifactTaskListRow
       identifier={group.issue.identifier}
@@ -86,6 +103,7 @@ export function ArtifactsListView({
   agentId,
   openTarget,
   artifactsByGroupIssueId,
+  extraArtifactsByGroupIssueId,
 }: {
   companyId: string;
   groups: CompanyArtifactGroup[] | null;
@@ -96,6 +114,7 @@ export function ArtifactsListView({
   agentId?: string;
   openTarget: OpenTarget;
   artifactsByGroupIssueId?: ReadonlyMap<string, CompanyArtifact[]>;
+  extraArtifactsByGroupIssueId?: ReadonlyMap<string, CompanyArtifact[]>;
 }) {
   if (groups) {
     const singles = groups.flatMap((group) => (group.count === 1 && group.previewArtifacts[0] ? [group.previewArtifacts[0]] : []));
@@ -115,6 +134,7 @@ export function ArtifactsListView({
               agentId={agentId}
               openTarget={openTarget}
               preloadedArtifacts={artifactsByGroupIssueId?.get(group.issue.id)}
+              extraArtifacts={extraArtifactsByGroupIssueId?.get(group.issue.id)}
             />
           );
         })}

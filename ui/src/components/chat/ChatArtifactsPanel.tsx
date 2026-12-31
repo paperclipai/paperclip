@@ -1,6 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useInfiniteQuery } from "@tanstack/react-query";
-import { ArrowLeft, ArrowUpRight, ChevronRight, Layers, Package, PanelRightOpen } from "lucide-react";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  ArrowLeft,
+  ArrowUpRight,
+  ChevronRight,
+  Layers,
+  Lock,
+  MoreHorizontal,
+  Package,
+  PanelRightOpen,
+  Plus,
+  Trash2,
+  Unlock,
+} from "lucide-react";
 import {
   isArtifactReviewDocumentKey,
   SYSTEM_ISSUE_DOCUMENT_KEYS,
@@ -10,6 +22,9 @@ import {
   type IssueDocument,
 } from "@paperclipai/shared";
 import { artifactsApi, type ArtifactGroupBy, type ArtifactKindFilter } from "@/api/artifacts";
+import { authApi } from "@/api/auth";
+import { describeError } from "@/api/errors";
+import { issuesApi } from "@/api/issues";
 import { ArtifactsListView } from "@/components/artifacts/ArtifactsListView";
 import { ArtifactLayoutToggle, ArtifactsToolbar, type ArtifactsLayout } from "@/components/artifacts/ArtifactsToolbar";
 import { artifactDocumentKey } from "@/components/artifacts/ArtifactPreview";
@@ -31,10 +46,19 @@ import { PageSkeleton } from "@/components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import type { TaskDocumentEditorOptions } from "@/components/issue-properties/IssuePropertiesArtifactsTab";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIssueDocuments } from "@/hooks/useIssueDocuments";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
-import { documentDisplayTitle } from "@/lib/issue-artifacts";
+import { documentDisplayTitle, isGeneralTaskDocumentKey } from "@/lib/issue-artifacts";
 import { createIssueDetailPath } from "@/lib/issueDetailBreadcrumb";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
@@ -45,6 +69,30 @@ const SEARCH_DEBOUNCE_MS = 250;
 const LAYOUT_STORAGE_KEY = DEVICE_STORAGE_KEYS.artifactsLayout;
 const LAYOUTS = new Set<ArtifactsLayout>(["grid", "compact", "list"]);
 const SYSTEM_DOC_KEYS: ReadonlySet<string> = new Set(SYSTEM_ISSUE_DOCUMENT_KEYS);
+const DOCUMENT_KEY_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
+
+function slugifyDocumentKey(title: string): string {
+  return title
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+}
+
+function validateNewDocumentKey(key: string): string | null {
+  const trimmed = key.trim().toLowerCase();
+  if (!trimmed) return "Enter a document key (for example: notes or spec).";
+  if (!DOCUMENT_KEY_PATTERN.test(trimmed)) {
+    return "Key must start with a letter or number and use only lowercase letters, numbers, hyphens, or underscores.";
+  }
+  if (!isGeneralTaskDocumentKey(trimmed)) {
+    if (trimmed === "plan") return "Create and revise Plans in the task conversation.";
+    if (isArtifactReviewDocumentKey(trimmed)) return "Review this document through its work product.";
+    return "This document key is reserved for task state.";
+  }
+  return null;
+}
 
 function readStoredLayout(): ArtifactsLayout {
   try {
@@ -59,6 +107,13 @@ function artifactIdentityKey(artifact: CompanyArtifact): string {
   return `${artifact.source}:${artifact.id}`;
 }
 
+function sortByUpdatedAtDesc<T extends { updatedAt: string }>(items: readonly T[]): T[] {
+  return items
+    .map((item) => ({ item, ts: Date.parse(item.updatedAt) }))
+    .sort((a, b) => b.ts - a.ts)
+    .map((entry) => entry.item);
+}
+
 function toConversationDocumentArtifact(issue: Issue, doc: IssueDocument): CompanyArtifact {
   const issueRef = issue.identifier ?? issue.id;
   const updatedAt =
@@ -66,7 +121,7 @@ function toConversationDocumentArtifact(issue: Issue, doc: IssueDocument): Compa
       ? doc.updatedAt
       : new Date(doc.updatedAt).toISOString();
   return {
-    id: doc.id,
+    id: `document:${doc.id}`,
     source: "document",
     mediaKind: "document",
     title: documentDisplayTitle(doc),
@@ -151,23 +206,22 @@ function buildGroupsFromArtifacts(artifacts: CompanyArtifact[]): CompanyArtifact
     bucket.push(artifact);
     byIssue.set(artifact.issue.id, bucket);
   }
-  return [...byIssue.entries()]
-    .map(([issueId, items]): CompanyArtifactGroup => {
-      const sorted = [...items].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-      const newest = sorted[0]!;
-      return {
-        id: `task:${issueId}`,
-        groupBy: "task",
-        title: newest.issue.title,
-        issue: newest.issue,
-        count: sorted.length,
-        mediaKinds: [...new Set(sorted.map((item) => item.mediaKind))],
-        updatedAt: newest.updatedAt,
-        href: `/issues/${encodeURIComponent(newest.issue.identifier)}`,
-        previewArtifacts: sorted.slice(0, 3),
-      };
-    })
-    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  const groups = [...byIssue.entries()].map(([issueId, items]): CompanyArtifactGroup => {
+    const sorted = sortByUpdatedAtDesc(items);
+    const newest = sorted[0]!;
+    return {
+      id: `task:${issueId}`,
+      groupBy: "task",
+      title: newest.issue.title,
+      issue: newest.issue,
+      count: sorted.length,
+      mediaKinds: [...new Set(sorted.map((item) => item.mediaKind))],
+      updatedAt: newest.updatedAt,
+      href: `/issues/${encodeURIComponent(newest.issue.identifier)}`,
+      previewArtifacts: sorted.slice(0, 3),
+    };
+  });
+  return sortByUpdatedAtDesc(groups);
 }
 
 export function ChatArtifactsPanel({
@@ -179,6 +233,7 @@ export function ChatArtifactsPanel({
   onOpenDocumentInTab,
   fixture,
 }: ChatArtifactsPanelProps) {
+  const queryClient = useQueryClient();
   const [view, setView] = useState<ArtifactsV1View>(fixture?.initialView ?? "tasks");
   const [layout, setLayout] = useState<ArtifactsLayout>(fixture?.initialLayout ?? readStoredLayout);
   const [draftQuery, setDraftQuery] = useState(fixture?.initialQuery ?? "");
@@ -189,6 +244,14 @@ export function ChatArtifactsPanel({
   const [selectedArtifact, setSelectedArtifact] = useState<CompanyArtifact | null>(
     fixture?.initialSelectedArtifact ?? null,
   );
+  const [creatingDoc, setCreatingDoc] = useState(false);
+  const [newDocTitle, setNewDocTitle] = useState("");
+  const [newDocKey, setNewDocKey] = useState("");
+  const [newDocKeyEdited, setNewDocKeyEdited] = useState(false);
+  const [newDocBody, setNewDocBody] = useState("");
+  const [newDocError, setNewDocError] = useState<string | null>(null);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [docActionError, setDocActionError] = useState<string | null>(null);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
 
   const groupBy: ArtifactGroupBy = view === "tasks" ? "task" : "none";
@@ -202,7 +265,15 @@ export function ChatArtifactsPanel({
     if (isFixture) return;
     setSelectedGroup(null);
     setSelectedArtifact(null);
+    setCreatingDoc(false);
+    setConfirmDeleteOpen(false);
+    setDocActionError(null);
   }, [agentId, projectId, conversationIssue?.id, isFixture]);
+
+  useEffect(() => {
+    setConfirmDeleteOpen(false);
+    setDocActionError(null);
+  }, [selectedArtifact]);
 
   useEffect(() => {
     const trimmed = draftQuery.trim();
@@ -225,17 +296,20 @@ export function ChatArtifactsPanel({
     setView(next);
     setSelectedGroup(null);
     setSelectedArtifact(null);
+    setCreatingDoc(false);
   }, []);
 
   const selectGroupBy = useCallback((next: ArtifactGroupBy) => {
     setSelectedGroup(null);
     setSelectedArtifact(null);
+    setCreatingDoc(false);
     setView(next === "none" ? "all" : "tasks");
   }, []);
 
   const selectKind = useCallback((next: ArtifactKindFilter) => {
     setSelectedGroup(null);
     setSelectedArtifact(null);
+    setCreatingDoc(false);
     setView(next);
   }, []);
 
@@ -243,12 +317,13 @@ export function ChatArtifactsPanel({
     () => (projectId ? { projectId } : { agentId }),
     [agentId, projectId],
   );
+  const queryScopeKey = projectId ? `project:${projectId}` : `agent:${agentId}`;
 
   const artifactsQuery = useInfiniteQuery({
     queryKey: [
       ...queryKeys.artifacts.list(companyId, kind, query, groupBy, selectedGroup?.issueId),
       "chat-panel",
-      projectId ? `project:${projectId}` : `agent:${agentId}`,
+      queryScopeKey,
     ],
     queryFn: ({ pageParam, signal }) =>
       artifactsApi.list(
@@ -268,6 +343,18 @@ export function ChatArtifactsPanel({
     enabled: !isFixture && Boolean(companyId) && Boolean(projectId || agentId),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+    placeholderData: (previousData, previousQuery) => {
+      const prevKey = previousQuery?.queryKey;
+      if (
+        Array.isArray(prevKey) &&
+        prevKey[0] === "artifacts" &&
+        prevKey[1] === companyId &&
+        prevKey[prevKey.length - 1] === queryScopeKey
+      ) {
+        return previousData;
+      }
+      return undefined;
+    },
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
@@ -276,14 +363,21 @@ export function ChatArtifactsPanel({
     !isFixture && conversationIssue?.id ? conversationIssue.id : undefined,
   );
 
-  const conversationDocsByKey = useMemo(() => {
+  const sessionQuery = useQuery({
+    queryKey: queryKeys.auth.session,
+    queryFn: () => authApi.getSession(),
+    enabled: !isFixture && Boolean(conversationIssue),
+  });
+  const canManageConversationDocs = !isFixture && Boolean(conversationIssue) && Boolean(sessionQuery.data?.user?.id);
+
+  const docsByIssueAndKey = useMemo(() => {
     const map = new Map<string, IssueDocument>();
     for (const doc of conversationDocsQuery.data ?? []) {
-      map.set(doc.key, doc);
+      map.set(`${doc.issueId}:${doc.key}`, doc);
     }
     if (fixture?.documentsByKey) {
       for (const [key, doc] of Object.entries(fixture.documentsByKey)) {
-        map.set(key, doc);
+        map.set(`${doc.issueId}:${doc.key || key}`, doc);
       }
     }
     return map;
@@ -292,32 +386,34 @@ export function ChatArtifactsPanel({
   const { isFetching, isFetchingNextPage, hasNextPage, fetchNextPage } = artifactsQuery;
   const artifactsView = useQueryView(artifactsQuery);
 
-  useEffect(() => {
-    if (isFixture || selectedArtifact) return;
-    const target = loadMoreRef.current;
-    if (!target || !hasNextPage || isFetching || isFetchingNextPage) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          observer.disconnect();
-          void fetchNextPage();
-        }
-      },
-      { rootMargin: "240px 0px" },
-    );
-    observer.observe(target);
-    return () => observer.disconnect();
-  }, [fetchNextPage, hasNextPage, isFetching, isFetchingNextPage, isFixture, selectedArtifact]);
-
-  // Merge any human-authored general documents on the conversation issue that
-  // the agent-scoped /artifacts query didn't already include.
-  const conversationExtraDocs = useMemo<CompanyArtifact[]>(() => {
-    if (isFixture || !conversationIssue) return [];
-    const docs = (conversationDocsQuery.data ?? []).filter(
+  // General documents on the conversation issue.
+  // The server's `scope: "library"` query only includes agent-authored documents
+  // (`createdByAgentId != null || updatedByAgentId != null`), so human-authored
+  // conversation documents are tracked separately to avoid double-counting
+  // agent-authored documents in task stacks while still surfacing human-authored ones.
+  const { conversationExtraDocs, conversationHumanDocs } = useMemo<{
+    conversationExtraDocs: CompanyArtifact[];
+    conversationHumanDocs: CompanyArtifact[];
+  }>(() => {
+    if (isFixture || !conversationIssue) {
+      return { conversationExtraDocs: [], conversationHumanDocs: [] };
+    }
+    const generalDocs = (conversationDocsQuery.data ?? []).filter(
       (doc) => !isArtifactReviewDocumentKey(doc.key) && !SYSTEM_DOC_KEYS.has(doc.key),
     );
-    if (docs.length === 0) return [];
-    return docs.map((doc) => toConversationDocumentArtifact(conversationIssue, doc));
+    if (generalDocs.length === 0) {
+      return { conversationExtraDocs: [], conversationHumanDocs: [] };
+    }
+    const allArtifacts: CompanyArtifact[] = [];
+    const humanArtifacts: CompanyArtifact[] = [];
+    for (const doc of generalDocs) {
+      const artifact = toConversationDocumentArtifact(conversationIssue, doc);
+      allArtifacts.push(artifact);
+      if (!doc.createdByAgentId && !doc.updatedByAgentId) {
+        humanArtifacts.push(artifact);
+      }
+    }
+    return { conversationExtraDocs: allArtifacts, conversationHumanDocs: humanArtifacts };
   }, [conversationDocsQuery.data, conversationIssue, isFixture]);
 
   const serverArtifacts = useMemo(
@@ -339,7 +435,7 @@ export function ChatArtifactsPanel({
     const seen = new Set(serverArtifacts.map(artifactIdentityKey));
     const missing = eligibleDocs.filter((doc) => !seen.has(artifactIdentityKey(doc)));
     if (missing.length === 0) return serverArtifacts;
-    return [...missing, ...serverArtifacts].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    return sortByUpdatedAtDesc([...missing, ...serverArtifacts]);
   }, [conversationExtraDocs, fixture, kind, query, selectedGroup?.issueId, serverArtifacts]);
 
   const groups = useMemo(() => {
@@ -348,20 +444,18 @@ export function ChatArtifactsPanel({
       if (fixture.groups && !query) return fixture.groups;
       return buildGroupsFromArtifacts(matching);
     }
-    if (conversationExtraDocs.length === 0) return serverGroups;
-    const matchingDocs = filterFixtureArtifacts(conversationExtraDocs, "all", query);
-    if (matchingDocs.length === 0) return serverGroups;
+    if (conversationHumanDocs.length === 0) return serverGroups;
+    const matchingHumanDocs = filterFixtureArtifacts(conversationHumanDocs, "all", query);
+    if (matchingHumanDocs.length === 0) return serverGroups;
     const conversationId = conversationIssue?.id;
     if (!conversationId) return serverGroups;
     const existingIndex = serverGroups.findIndex((g) => g.issue.id === conversationId);
     if (existingIndex >= 0) {
       const existing = serverGroups[existingIndex]!;
       const seen = new Set(existing.previewArtifacts.map(artifactIdentityKey));
-      const additions = matchingDocs.filter((doc) => !seen.has(artifactIdentityKey(doc)));
+      const additions = matchingHumanDocs.filter((doc) => !seen.has(artifactIdentityKey(doc)));
       if (additions.length === 0) return serverGroups;
-      const mergedPreview = [...additions, ...existing.previewArtifacts]
-        .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
-        .slice(0, 3);
+      const mergedPreview = sortByUpdatedAtDesc([...additions, ...existing.previewArtifacts]).slice(0, 3);
       const next = [...serverGroups];
       next[existingIndex] = {
         ...existing,
@@ -371,11 +465,9 @@ export function ChatArtifactsPanel({
       };
       return next;
     }
-    const conversationGroups = buildGroupsFromArtifacts(matchingDocs);
-    return [...conversationGroups, ...serverGroups].sort(
-      (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt),
-    );
-  }, [conversationExtraDocs, conversationIssue?.id, fixture, query, serverGroups]);
+    const conversationGroups = buildGroupsFromArtifacts(matchingHumanDocs);
+    return sortByUpdatedAtDesc([...conversationGroups, ...serverGroups]);
+  }, [conversationHumanDocs, conversationIssue?.id, fixture, query, serverGroups]);
 
   const fixtureArtifactsByGroupIssueId = useMemo(() => {
     if (!fixture) return undefined;
@@ -389,8 +481,75 @@ export function ChatArtifactsPanel({
     return map;
   }, [fixture, kind, query]);
 
+  const extraArtifactsByGroupIssueId = useMemo(() => {
+    if (isFixture || !conversationIssue || conversationExtraDocs.length === 0) return undefined;
+    const filtered = filterFixtureArtifacts(conversationExtraDocs, kind, query, conversationIssue.id);
+    if (filtered.length === 0) return undefined;
+    return new Map<string, CompanyArtifact[]>([[conversationIssue.id, filtered]]);
+  }, [conversationExtraDocs, conversationIssue, isFixture, kind, query]);
+
+  const createDocumentMutation = useMutation({
+    mutationFn: async (input: { issueId: string; key: string; title: string | null; body: string }) =>
+      issuesApi.upsertDocument(input.issueId, input.key, {
+        title: input.title,
+        format: "markdown",
+        body: input.body,
+        baseRevisionId: null,
+      }),
+    onSuccess: async (created) => {
+      if (!conversationIssue) return;
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(conversationIssue.id) }),
+        queryClient.invalidateQueries({ queryKey: ["artifacts", companyId] }),
+      ]);
+      setCreatingDoc(false);
+      setNewDocTitle("");
+      setNewDocKey("");
+      setNewDocKeyEdited(false);
+      setNewDocBody("");
+      setNewDocError(null);
+      setSelectedArtifact(toConversationDocumentArtifact(conversationIssue, created));
+    },
+    onError: (err) => {
+      setNewDocError(describeError(err, { action: "create the document" }).body);
+    },
+  });
+
+  const toggleLockMutation = useMutation({
+    mutationFn: async (input: { issueId: string; key: string; lock: boolean }) =>
+      input.lock
+        ? issuesApi.lockDocument(input.issueId, input.key)
+        : issuesApi.unlockDocument(input.issueId, input.key),
+    onSuccess: async (updated, input) => {
+      setDocActionError(null);
+      queryClient.setQueryData([...queryKeys.issues.documents(input.issueId), input.key], updated);
+      await queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(input.issueId) });
+    },
+    onError: (err) => {
+      setDocActionError(describeError(err, { action: "update the document lock" }).body);
+    },
+  });
+
+  const deleteDocumentMutation = useMutation({
+    mutationFn: async (input: { issueId: string; key: string }) =>
+      issuesApi.deleteDocument(input.issueId, input.key),
+    onSuccess: async (_res, input) => {
+      setDocActionError(null);
+      setConfirmDeleteOpen(false);
+      setSelectedArtifact(null);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(input.issueId) }),
+        queryClient.invalidateQueries({ queryKey: ["artifacts", companyId] }),
+      ]);
+    },
+    onError: (err) => {
+      setDocActionError(describeError(err, { action: "delete the document" }).body);
+    },
+  });
+
   const openGroup = useCallback((group: CompanyArtifactGroup) => {
     setSelectedArtifact(null);
+    setCreatingDoc(false);
     setSelectedGroup({
       issueId: group.issue.id,
       identifier: group.issue.identifier,
@@ -399,6 +558,7 @@ export function ChatArtifactsPanel({
   }, []);
 
   const openArtifactInline = useCallback((artifact: CompanyArtifact) => {
+    setCreatingDoc(false);
     setSelectedArtifact(artifact);
   }, []);
 
@@ -412,18 +572,73 @@ export function ChatArtifactsPanel({
   const goToRoot = useCallback(() => {
     setSelectedArtifact(null);
     setSelectedGroup(null);
+    setCreatingDoc(false);
   }, []);
 
-  const showBreadcrumbs = Boolean(selectedGroup || selectedArtifact);
+  const startNewDocument = useCallback(() => {
+    setSelectedArtifact(null);
+    setNewDocTitle("");
+    setNewDocKey("");
+    setNewDocKeyEdited(false);
+    setNewDocBody("");
+    setNewDocError(null);
+    setCreatingDoc(true);
+  }, []);
+
+  const handleCreateDocumentSubmit = useCallback(
+    (event: React.FormEvent) => {
+      event.preventDefault();
+      if (!conversationIssue) return;
+      const normalizedKey = newDocKey.trim().toLowerCase();
+      const validationError = validateNewDocumentKey(normalizedKey);
+      if (validationError) {
+        setNewDocError(validationError);
+        return;
+      }
+      setNewDocError(null);
+      createDocumentMutation.mutate({
+        issueId: conversationIssue.id,
+        key: normalizedKey,
+        title: newDocTitle.trim() || null,
+        body: newDocBody,
+      });
+    },
+    [conversationIssue, createDocumentMutation, newDocBody, newDocKey, newDocTitle],
+  );
+
+  const showBreadcrumbs = Boolean(selectedGroup || selectedArtifact || creatingDoc);
   const selectedArtifactName = selectedArtifact
     ? displayNameOf(subjectFromCompanyArtifact(selectedArtifact))
     : null;
   const selectedDocKey = selectedArtifact ? artifactDocumentKey(selectedArtifact) : null;
 
   const owner = projectId ? "project" : "agent";
-  const showGroupCards = viewingStackList;
+  const placeholderHasGroupsOnly =
+    artifactsQuery.isPlaceholderData && !viewingStackList && serverArtifacts.length === 0 && serverGroups.length > 0;
+  const placeholderHasArtifactsOnly =
+    artifactsQuery.isPlaceholderData && viewingStackList && serverGroups.length === 0 && serverArtifacts.length > 0;
+  const showGroupCards = placeholderHasGroupsOnly ? true : placeholderHasArtifactsOnly ? false : viewingStackList;
   const items = showGroupCards ? groups : artifacts;
+  const hasItems = items.length > 0;
+  const pageCount = artifactsQuery.data?.pages.length ?? 0;
   const searching = query.length > 0;
+
+  useEffect(() => {
+    if (isFixture || selectedArtifact || creatingDoc || !hasItems) return;
+    const target = loadMoreRef.current;
+    if (!target || !hasNextPage || isFetching || isFetchingNextPage) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          observer.disconnect();
+          void fetchNextPage();
+        }
+      },
+      { rootMargin: "240px 0px" },
+    );
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [creatingDoc, fetchNextPage, hasItems, hasNextPage, isFetching, isFetchingNextPage, isFixture, pageCount, selectedArtifact]);
 
   const emptyMessage = showGroupCards
     ? searching
@@ -441,10 +656,22 @@ export function ChatArtifactsPanel({
             : "This agent hasn't produced any artifacts yet."
           : "Nothing of this type yet.";
 
-  const activeInitialDoc =
-    selectedArtifact && selectedDocKey
-      ? conversationDocsByKey.get(selectedDocKey)
-      : undefined;
+  const activeInitialDoc = useMemo(() => {
+    if (!selectedArtifact || !selectedDocKey) return undefined;
+    const candidate = docsByIssueAndKey.get(`${selectedArtifact.issue.id}:${selectedDocKey}`);
+    if (!candidate || candidate.issueId !== selectedArtifact.issue.id) return undefined;
+    return candidate;
+  }, [docsByIssueAndKey, selectedArtifact, selectedDocKey]);
+
+  const canManageSelectedDoc = Boolean(
+    canManageConversationDocs &&
+      conversationIssue &&
+      selectedArtifact &&
+      selectedDocKey &&
+      selectedArtifact.issue.id === conversationIssue.id &&
+      isGeneralTaskDocumentKey(selectedDocKey),
+  );
+  const selectedDocLocked = Boolean(activeInitialDoc?.lockedAt);
 
   return (
     <div
@@ -475,7 +702,20 @@ export function ChatArtifactsPanel({
               <span>Artifacts</span>
             </Button>
 
-            {selectedGroup ? (
+            {creatingDoc ? (
+              <>
+                <ChevronRight className="size-3 shrink-0 text-muted-foreground/70" aria-hidden />
+                <span
+                  aria-current="page"
+                  data-testid="chat-artifacts-crumb-current"
+                  className="min-w-0 truncate px-1 font-medium text-foreground"
+                >
+                  New document
+                </span>
+              </>
+            ) : null}
+
+            {!creatingDoc && selectedGroup ? (
               <>
                 <ChevronRight className="size-3 shrink-0 text-muted-foreground/70" aria-hidden />
                 {selectedArtifact ? (
@@ -502,7 +742,7 @@ export function ChatArtifactsPanel({
               </>
             ) : null}
 
-            {selectedArtifact && selectedArtifactName ? (
+            {!creatingDoc && selectedArtifact && selectedArtifactName ? (
               <>
                 <ChevronRight className="size-3 shrink-0 text-muted-foreground/70" aria-hidden />
                 <span
@@ -517,7 +757,7 @@ export function ChatArtifactsPanel({
             ) : null}
           </nav>
 
-          {selectedArtifact ? (
+          {!creatingDoc && selectedArtifact ? (
             <div className="flex shrink-0 items-center gap-1">
               {selectedDocKey && onOpenDocumentInTab ? (
                 <Tooltip>
@@ -543,6 +783,57 @@ export function ChatArtifactsPanel({
                     Open in own tab
                   </TooltipContent>
                 </Tooltip>
+              ) : null}
+              {canManageSelectedDoc && conversationIssue && selectedDocKey ? (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      data-testid="chat-artifact-doc-actions"
+                      aria-label="Document actions"
+                      className="size-7 text-muted-foreground hover:text-foreground"
+                    >
+                      <MoreHorizontal className="size-3.5" aria-hidden />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    <DropdownMenuItem
+                      data-testid="chat-artifact-doc-toggle-lock"
+                      disabled={toggleLockMutation.isPending}
+                      onSelect={() =>
+                        toggleLockMutation.mutate({
+                          issueId: conversationIssue.id,
+                          key: selectedDocKey,
+                          lock: !selectedDocLocked,
+                        })
+                      }
+                    >
+                      {selectedDocLocked ? (
+                        <>
+                          <Unlock className="size-3.5" aria-hidden />
+                          Unlock document
+                        </>
+                      ) : (
+                        <>
+                          <Lock className="size-3.5" aria-hidden />
+                          Lock document
+                        </>
+                      )}
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      data-testid="chat-artifact-doc-delete"
+                      variant="destructive"
+                      disabled={deleteDocumentMutation.isPending}
+                      onSelect={() => setConfirmDeleteOpen(true)}
+                    >
+                      <Trash2 className="size-3.5" aria-hidden />
+                      Delete document
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
               ) : null}
               {selectedArtifact.issue.identifier && selectedArtifact.issue.id !== conversationIssue?.id ? (
                 <Tooltip>
@@ -572,16 +863,143 @@ export function ChatArtifactsPanel({
         </header>
       ) : null}
 
-      {selectedArtifact ? (
-        <ChatArtifactDetailView
-          companyId={companyId}
-          artifact={selectedArtifact}
-          conversationIssueId={conversationIssue?.id}
-          agentMap={documentEditor?.agentMap}
-          userProfileMap={documentEditor?.userProfileMap}
-          initialDocument={activeInitialDoc}
-          preloadedText={fixture?.textContentById?.[selectedArtifact.id]}
-        />
+      {creatingDoc && conversationIssue ? (
+        <div
+          data-testid="chat-artifacts-new-doc-form"
+          className="min-h-0 flex-1 overflow-auto scrollbar-while-scrolling px-5 py-4"
+        >
+          <form onSubmit={handleCreateDocumentSubmit} className="mx-auto flex w-full max-w-2xl flex-col gap-4">
+            <div className="space-y-1">
+              <h2 className="text-base font-semibold text-foreground">New document</h2>
+              <p className="text-xs text-muted-foreground">
+                Save a versioned Markdown document directly in this chat&apos;s artifacts.
+              </p>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="space-y-1.5 text-xs font-medium text-foreground">
+                <span>Title</span>
+                <Input
+                  value={newDocTitle}
+                  onChange={(event) => {
+                    const nextTitle = event.target.value;
+                    setNewDocTitle(nextTitle);
+                    if (!newDocKeyEdited) {
+                      setNewDocKey(slugifyDocumentKey(nextTitle));
+                    }
+                  }}
+                  placeholder="Meeting notes"
+                  data-testid="chat-artifacts-new-doc-title"
+                />
+              </label>
+              <label className="space-y-1.5 text-xs font-medium text-foreground">
+                <span>Key</span>
+                <Input
+                  value={newDocKey}
+                  onChange={(event) => {
+                    setNewDocKeyEdited(true);
+                    setNewDocKey(event.target.value);
+                  }}
+                  placeholder="meeting-notes"
+                  className="font-mono"
+                  data-testid="chat-artifacts-new-doc-key"
+                />
+              </label>
+            </div>
+            <label className="space-y-1.5 text-xs font-medium text-foreground">
+              <span>Content (Markdown)</span>
+              <Textarea
+                value={newDocBody}
+                onChange={(event) => setNewDocBody(event.target.value)}
+                placeholder="Write document markdown…"
+                rows={10}
+                data-testid="chat-artifacts-new-doc-body"
+              />
+            </label>
+            {newDocError ? (
+              <p role="alert" className="text-xs text-destructive">
+                {newDocError}
+              </p>
+            ) : null}
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setCreatingDoc(false)}
+                disabled={createDocumentMutation.isPending}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                size="sm"
+                data-testid="chat-artifacts-new-doc-submit"
+                disabled={createDocumentMutation.isPending}
+              >
+                {createDocumentMutation.isPending ? "Creating…" : "Create document"}
+              </Button>
+            </div>
+          </form>
+        </div>
+      ) : selectedArtifact ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {docActionError ? (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-2 border-b border-destructive/30 bg-danger-surface px-4 py-2 text-xs text-destructive"
+            >
+              <span>{docActionError}</span>
+              <Button type="button" variant="ghost" size="xs" onClick={() => setDocActionError(null)}>
+                Dismiss
+              </Button>
+            </div>
+          ) : null}
+          {confirmDeleteOpen && conversationIssue && selectedDocKey ? (
+            <div
+              data-testid="chat-artifact-delete-confirm"
+              className="flex flex-wrap items-center justify-between gap-2 border-b border-destructive/30 bg-danger-surface px-4 py-2.5 text-xs"
+            >
+              <span className="font-medium text-destructive">
+                Delete &ldquo;{selectedArtifactName ?? selectedArtifact.title}&rdquo;? This cannot be undone.
+              </span>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={() => setConfirmDeleteOpen(false)}
+                  disabled={deleteDocumentMutation.isPending}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="xs"
+                  data-testid="chat-artifact-delete-confirm-button"
+                  disabled={deleteDocumentMutation.isPending}
+                  onClick={() =>
+                    deleteDocumentMutation.mutate({
+                      issueId: conversationIssue.id,
+                      key: selectedDocKey,
+                    })
+                  }
+                >
+                  {deleteDocumentMutation.isPending ? "Deleting…" : "Delete"}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+          <ChatArtifactDetailView
+            companyId={companyId}
+            artifact={selectedArtifact}
+            conversationIssueId={conversationIssue?.id}
+            agentMap={documentEditor?.agentMap}
+            userProfileMap={documentEditor?.userProfileMap}
+            initialDocument={activeInitialDoc}
+            preloadedText={fixture?.textContentById?.[selectedArtifact.id]}
+          />
+        </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-auto scrollbar-while-scrolling px-4 py-3">
           <div className="space-y-4">
@@ -606,7 +1024,24 @@ export function ChatArtifactsPanel({
                   />
                 )
               }
-              viewControls={<ArtifactLayoutToggle layout={layout} onLayoutChange={selectLayout} />}
+              viewControls={
+                <div className="flex items-center gap-1.5">
+                  {!isFixture && conversationIssue ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      data-testid="chat-artifacts-new-doc"
+                      onClick={startNewDocument}
+                      className="h-7 gap-1 px-2 text-xs"
+                    >
+                      <Plus className="size-3.5" aria-hidden />
+                      <span>New doc</span>
+                    </Button>
+                  ) : null}
+                  <ArtifactLayoutToggle layout={layout} onLayoutChange={selectLayout} />
+                </div>
+              }
             />
 
             {!isFixture && (artifactsView.kind === "loading" || artifactsView.kind === "reconnecting") ? (
@@ -635,6 +1070,7 @@ export function ChatArtifactsPanel({
                 agentId={projectId ? undefined : agentId}
                 projectId={projectId ?? undefined}
                 artifactsByGroupIssueId={fixtureArtifactsByGroupIssueId}
+                extraArtifactsByGroupIssueId={extraArtifactsByGroupIssueId}
               />
             ) : (
               <ArtifactTileGrid layout={layout} surface="panel">

@@ -596,6 +596,7 @@
   --artifact-frame-h: 254px;
   --artifact-tile-h: 370px;
   --artifact-art-zoom: 1;
+  --artifact-detail-art-zoom: 0.85;
   --artifact-tile-radius: 12px;
   --artifact-tile-hover: var(--accent);
   --artifact-pill: var(--muted);

@@ -9,6 +9,8 @@ import { TextAttachmentPreview } from "@/components/task-side-panel/TaskAttachme
 import type { DocumentRevisionActorMaps } from "@/components/DocumentRevisionControls";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useOptionalCompany } from "@/context/CompanyContext";
+import { applyCompanyPrefix } from "@/lib/company-routes";
 import { createIssueDetailPath } from "@/lib/issueDetailBreadcrumb";
 import { isCsvFile } from "@/lib/csv-preview";
 import { isHtmlPreview } from "@/lib/html-preview";
@@ -43,7 +45,7 @@ function ArtifactMetaFooter({ artifact, name }: { artifact: CompanyArtifact; nam
           <Link
             to={createIssueDetailPath(encodeURIComponent(identifier))}
             disableIssueQuicklook
-            className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 font-mono text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+            className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 font-mono text-xs text-muted-foreground transition-colors hover:text-foreground"
           >
             {sourceLabel(identifier)}
             <ArrowUpRight className="size-3" aria-hidden />
@@ -89,12 +91,22 @@ export function ChatArtifactDetailView({
   preloadedText,
 }: ChatArtifactDetailViewProps) {
   const [lightboxOpen, setLightboxOpen] = useState(false);
+  const companyCtx = useOptionalCompany();
   const subject = subjectFromCompanyArtifact(artifact);
   const name = displayNameOf(subject);
   const documentKey = artifactDocumentKey(artifact);
 
   // 1. Versioned task/conversation documents — inline full-height document viewer
   if (documentKey) {
+    const ownerCompanyPrefix =
+      companyCtx?.companies.find((company) => company.id === companyId)?.issuePrefix ??
+      companyCtx?.selectedCompany?.issuePrefix ??
+      null;
+    const docOwnerRef = artifact.issue.identifier || artifact.issue.id;
+    const annotationLinkPathname = applyCompanyPrefix(
+      createIssueDetailPath(encodeURIComponent(docOwnerRef)),
+      ownerCompanyPrefix,
+    );
     return (
       <div
         data-testid="chat-artifact-inline-document"
@@ -111,6 +123,7 @@ export function ChatArtifactDetailView({
             agentMap={agentMap}
             userProfileMap={userProfileMap}
             isolateUrl
+            annotationLinkPathname={annotationLinkPathname}
           />
         </div>
       </div>
@@ -197,6 +210,7 @@ export function ChatArtifactDetailView({
             src={artifact.contentPath}
             controls
             playsInline
+            preload="none"
             className="max-h-full max-w-full rounded-md border border-border/60 bg-black"
           />
         </div>
@@ -216,7 +230,7 @@ export function ChatArtifactDetailView({
         className="flex min-h-0 flex-1 flex-col overflow-auto scrollbar-while-scrolling p-5"
       >
         <div className="mx-auto flex w-full max-w-lg flex-col items-center gap-5 py-4 text-center">
-          <div className="flex items-end justify-center" style={{ zoom: 0.85 }}>
+          <div className="flex items-end justify-center" style={{ zoom: "var(--artifact-detail-art-zoom)" }}>
             <ArtifactFront subject={subject} />
           </div>
           <div className="space-y-2">
@@ -262,7 +276,7 @@ export function ChatArtifactDetailView({
       className="flex min-h-0 flex-1 flex-col overflow-auto scrollbar-while-scrolling p-5"
     >
       <div className="mx-auto flex w-full max-w-lg flex-col items-center gap-5 py-4 text-center">
-        <div className="flex items-end justify-center" style={{ zoom: 0.85 }}>
+        <div className="flex items-end justify-center" style={{ zoom: "var(--artifact-detail-art-zoom)" }}>
           <ArtifactFront subject={subject} />
         </div>
         <div className="space-y-1.5">
