@@ -62,7 +62,7 @@ import { createRunSecretRedactionRegistry } from "../../services/run-secret-reda
 import { McpOAuthError, type McpPrincipal } from "../../services/public-mcp/oauth.js";
 import { HttpError } from "../../errors.js";
 import type { PublicMcpToolExtension } from "../../services/public-mcp/dot-runner.js";
-import { recordAuthorizedAgentMcpRun, timeGrokPhase, withAgentMcpSpan } from "../../services/public-mcp/agent-mcp-timing.js";
+import { recordAuthorizedAgentMcpRun, recordDotInboxOptIn, timeGrokPhase, withAgentMcpSpan } from "../../services/public-mcp/agent-mcp-timing.js";
 import { boardAuthService } from "../../services/board-auth.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
 import { authorizationService } from "../../services/authorization.js";
@@ -2097,7 +2097,11 @@ export function createDotRunnerMcpTools(
       }
       else if (name === "paperclip_dot_tasks") result = await broker.tasks(principal, input.after ? String(input.after) : null);
       else if (name === "paperclip_dot_pair") result = await broker.pair(principal, String(input.pairingCode));
-      else if (name === "paperclip_dot_inbox") result = await broker.mailbox(principal, Number(input.after), provider === "openai_dot" && input.includeAssignment === true);
+      else if (name === "paperclip_dot_inbox") {
+        const includeAssignment = provider === "openai_dot" && input.includeAssignment === true;
+        result = await broker.mailbox(principal, Number(input.after), includeAssignment);
+        if (provider === "openai_dot") recordDotInboxOptIn(includeAssignment);
+      }
       else if (name === "paperclip_dot_confirm_event") result = await broker.confirmChallenge(principal, String(input.challenge));
       else if (name === "paperclip_dot_control_ack") result = await broker.controlAck(principal, String(input.assignmentId), String(input.requestId));
       else if (name === "paperclip_dot_read_feedback") result = await broker.readDotFeedback(principal, String(input.assignmentId), String(input.commentId), input.cursor as string | undefined);
