@@ -3,6 +3,9 @@ import { resolveExternalTestDatabaseUrl } from "./external-test-database.js";
 import { grokRoutineService } from "../../services/grok-bot/routine.js";
 import { accessService } from "../../services/access.js";
 import { setTimeout as delay } from "node:timers/promises";
+import { issueRoutes } from "../../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
 import { issueService } from "../../services/issues.js";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -221,6 +224,28 @@ export async function fixture(options: { cloudOrigin?: string; provider?: "opena
   const snapshot = await broker.snapshot(company!.id, agent!.id, pairing.bindingId);
   await db.update(agents).set({ adapterConfig: { provider: "openai_dot", dotBindingId: pairing.bindingId, allowUnmeteredProvider: true, lifecycleMode: "per_turn" } }).where(eq(agents.id, agent!.id));
   return { db, company: company!, agent: agent!, userId, broker, principal, oauth, events, subscription, received, snapshot, tokens, client, tickDotEvents, verifications: () => verifications };
+}
+
+export function boardChat(f: Awaited<ReturnType<typeof fixture>>, issueId: string) {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.actor = { type: "board", source: "session", userId: f.userId, companyIds: [f.company.id] };
+    next();
+  });
+  app.use("/api", issueRoutes(f.db, createStorageService(createLocalDiskStorageProvider(root))));
+  app.use(errorHandler);
+  const path = `/api/issues/${issueId}`;
+  return {
+    send: (body: string, clientRequestId = randomUUID(), extra: Record<string, unknown> = {}) =>
+      request(app).post(`${path}/comments`).send({ body, clientRequestId, ...extra }).expect(201),
+    async edit(commentId: string, body: string) {
+      const queue = await request(app).get(`${path}/queued-comments`).expect(200);
+      await request(app).patch(`${path}/queued-comments/${commentId}`).send({
+        body, queueId: queue.body.queueId, revision: queue.body.revision,
+      }).expect(200);
+    },
+  };
 }
 
 export async function offeredWork(f: Awaited<ReturnType<typeof fixture>>, includeMailboxItem = true) {
@@ -489,13 +514,10 @@ export function startExternalChatAssignment(
         conversationUserId: fixtureState.userId, createdByUserId: fixtureState.userId, conversationState: "waiting", status: "in_review",
       });
       if (origin === "after_reset") {
-        const command = await service.addComment(chat.id, "/new", { userId: fixtureState.userId }, { clientRequestId: randomUUID() });
-        await deliverConversationComments(fixtureDb, chat, heartbeat.wakeup);
-        if (provider === "claude_duet") {
-          const inbox = await call("paperclip_duet_inbox", {});
-          expect(inbox.pendingPickup).toMatchObject({ runId: expect.any(String) });
-          await call("paperclip_duet_pick_up", { runId: inbox.pendingPickup.runId });
-        }
+        const command = provider === "claude_duet"
+          ? (await boardChat(fixtureState, chat.id).send("/new")).body
+          : await service.addComment(chat.id, "/new", { userId: fixtureState.userId }, { clientRequestId: randomUUID() });
+        if (provider !== "claude_duet") await deliverConversationComments(fixtureDb, chat, heartbeat.wakeup);
         resetRunId = await vi.waitFor(async () => {
           const [reset] = await fixtureDb.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
             eq(heartbeatRuns.companyId, chat.companyId), eq(heartbeatRuns.agentId, fixtureState.agent.id)));
@@ -519,14 +541,13 @@ export function startExternalChatAssignment(
       expect(inbox.pendingPickup).toMatchObject({ runId: expect.any(String) });
       const runId: string = inbox.pendingPickup.runId;
       expect(await heartbeat.getRun(runId)).toMatchObject({ status: "queued", startedAt: null });
-      expect(inbox.items).toMatchObject(resetRunId ? [{ kind: "pickup", references: { runId: resetRunId } }] : []);
+      expect(inbox.items).toEqual([]);
       const pickup = () => call("paperclip_duet_pick_up", { runId });
       collected = performance.now();
       await Promise.all([pickup(), pickup()]);
       const pickups = await fixtureDb.select({ source: dotMailboxItems.sourceEventId }).from(dotMailboxItems).where(and(
         eq(dotMailboxItems.bindingId, fixtureState.snapshot.bindingId), eq(dotMailboxItems.kind, "pickup")));
-      const expected = resetRunId ? [resetRunId, runId] : [runId];
-      expect(pickups.map(row => row.source).sort()).toEqual(expected.map(id => `duet-pickup:${id}`).sort());
+      expect(pickups.map(row => row.source)).toEqual([`duet-pickup:${runId}`]);
     }
     const assignment = await vi.waitFor(async () => {
       if (shutdown.signal.aborted) return null;

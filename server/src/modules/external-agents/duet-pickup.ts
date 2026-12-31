@@ -1,5 +1,5 @@
 import { agents, agentWakeupRequests, dotAgentBindings as bindings, dotMailboxItems as mailbox, dotRunnerAssignments, heartbeatRuns, issues, mcpOauthGrants, type Db } from "@paperclipai/db";
-import { and, asc, eq, gt, isNull, notExists, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, isNull, not, notExists, or, sql } from "drizzle-orm";
 import { QueryBuilder } from "drizzle-orm/pg-core";
 import { inTextArray, inUuidArray } from "../../database-id-filter.js";
 import { logActivity } from "../../services/activity-log.js";
@@ -9,6 +9,7 @@ import { McpOAuthError, type McpPrincipal } from "../../services/public-mcp/oaut
 import { notifyQueuedRunDispatch } from "../../services/run-dispatch-notifications.js";
 import { withExternalAdmissionGuard, type ExternalAdmissionTransaction } from "./admission.js";
 import { duetDirectReadySql } from "./duet.js";
+import { localDuetResetSql } from "./duet-reset.js";
 import { duetCanReadRun, duetRunFields, duetTaskCondition, firstReadableDuetPickup } from "./duet-authority.js";
 
 type Binding = typeof bindings.$inferSelect;
@@ -47,7 +48,7 @@ export function duetPickupWindow(availableBindingIds: readonly string[], withAge
     .where(and(
       availableBindingIds.length ? inUuidArray(bindings.id, availableBindingIds) : sql`false`,
       withAgentJoin ? sql`${agents.adapterType} = 'paperclip_runner' and ${agents.adapterConfig}->>'provider' = 'claude_duet'` : undefined,
-      eq(heartbeatRuns.status, "queued"), isNull(heartbeatRuns.startedAt),
+      eq(heartbeatRuns.status, "queued"), isNull(heartbeatRuns.startedAt), not(localDuetResetSql()),
       eq(bindings.companyId, heartbeatRuns.companyId), eq(bindings.agentId, heartbeatRuns.agentId),
       isNull(bindings.revokedAt), duetDirectReadySql(bindings.id, bindings.grantId), currentIntake(),
     )).limit(1).as("duet_pickup");
@@ -135,7 +136,7 @@ export async function pendingDuetPickup(db: Db | ExternalAdmissionTransaction, b
     .innerJoin(issues, eq(issues.id, sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId})`))
     .where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
       eq(heartbeatRuns.status, "queued"), isNull(heartbeatRuns.startedAt), currentIntake(binding), notExists(alreadyCollected),
-      taskCondition, after ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${after.cursorAt}::timestamptz, ${after.id}::uuid)` : undefined))
+      not(localDuetResetSql()), taskCondition, after ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${after.cursorAt}::timestamptz, ${after.id}::uuid)` : undefined))
     .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id)).limit(pageSize);
   let page = await readPage();
   while (page.length) {
@@ -153,7 +154,7 @@ export async function pickUpDuetRun(db: Db, principal: McpPrincipal, runId: stri
   return db.transaction(async tx => {
     const [run] = await tx.select({ ...duetRunFields, status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
-        eq(heartbeatRuns.agentId, agentId), currentIntake(binding))).for("update");
+        eq(heartbeatRuns.agentId, agentId), currentIntake(binding), not(localDuetResetSql()))).for("update");
     if (!run) throw unavailable();
     return withExternalAdmissionGuard(tx, companyId, agentId, async () => {
       const [current] = await tx.select({ id: bindings.id }).from(bindings).where(and(

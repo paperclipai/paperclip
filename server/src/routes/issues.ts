@@ -557,6 +557,7 @@ import {
 } from "../services/trust-preset-resolver.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { getExternalChannelBindingSummary } from "../services/chat-channel-binding.js";
+import { duetResetMetadata } from "../modules/external-agents/index.js";
 import { deliverAgentUnblockNotification } from "../services/routable-blocked.js";
 import {
   assertIssueReviewVerdictActorAllowed,
@@ -23095,7 +23096,9 @@ export function issueRoutes(
         }
         const publications: ActivityPublication[] = [];
         const chatCommentMetadata = mergeCommentPageContextMetadata(
-          undefined,
+          isChatReset && !hasChatAttachments && !hasChatReplyTarget && !req.body.metadata && !req.body.nativeCommand &&
+            !req.body.presentation && !req.actor.authorizingUserId && !req.actor.onBehalfOfUserId && !currentPluginInteractionOrigin()?.agentId
+            ? await duetResetMetadata(db, chatWakePrefetch.agent, userId) : undefined,
           req.body.pageContext,
         );
         const pregeneratedChatCommentId = randomUUID();

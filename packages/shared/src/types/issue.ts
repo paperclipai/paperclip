@@ -1384,6 +1384,7 @@ export interface MinichatPageContextPayload {
 
 export interface IssueCommentMetadata {
   version: 1;
+  duetReset?: { bindingId: string; generation: number; operatorId: string };
   onboardingWelcomeAgentId?: string;
   /** Informational UI navigation context attached from Minichat; untrusted, never grants authority. */
   pageContext?: MinichatPageContextPayload;

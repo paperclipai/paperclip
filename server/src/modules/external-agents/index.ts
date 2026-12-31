@@ -20,6 +20,7 @@ export {
 
 export { dotRunnerBroker, createDotRunnerMcpTools, isDotBindingUnavailableReason, type DotBindingUnavailableReason } from "./dot.js";
 export { collectedDuetRuns, duetPickupStatesForRuns, duetPickupWindow, uncollectedDuetRunSql } from "./duet-pickup.js";
+export { canResumeDuetReset, duetResetMetadata, lockDuetReset, queuedDuetResets } from "./duet-reset.js";
 export { assertDuetQuestion, duetDirectReadySql, withDuetQuestionGuidance } from "./duet.js";
 export { dotDirectReadySql } from "./dot-direct-readiness.js";
 export { hasAcknowledgedExternalReplyDecline } from "./grok-chat-decline.js";
