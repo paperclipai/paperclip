@@ -1546,7 +1546,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     refetch: refetchLiveRuns,
   } = useQuery({
     queryKey: queryKeys.issues.liveRuns(issueQueryRef),
-    queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.liveRuns(issueQueryRef), issueQueryRef, (item) => item.liveRuns, () => heartbeatsApi.liveRunsForIssue(issueQueryRef)),
+    queryFn: ({ signal }) =>
+      readFromIssueChatBootstrap(
+        queryClient,
+        queryKeys.issues.liveRuns(issueQueryRef),
+        issueQueryRef,
+        (item) => item.liveRuns,
+        (readOptions) => heartbeatsApi.liveRunsForIssue(issueQueryRef, readOptions),
+        { signal },
+      ),
     enabled: !!issueId,
     staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
     refetchInterval: (query) => liveRunRefetchInterval(hasLiveConnection, query.state, 1000),
@@ -1563,7 +1571,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     refetch: refetchActiveRun,
   } = useQuery({
     queryKey: queryKeys.issues.activeRun(issueQueryRef),
-    queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.activeRun(issueQueryRef), issueQueryRef, (item) => item.activeRun, () => heartbeatsApi.activeRunForIssue(issueQueryRef)),
+    queryFn: ({ signal }) =>
+      readFromIssueChatBootstrap(
+        queryClient,
+        queryKeys.issues.activeRun(issueQueryRef),
+        issueQueryRef,
+        (item) => item.activeRun,
+        (readOptions) => heartbeatsApi.activeRunForIssue(issueQueryRef, readOptions),
+        { signal },
+      ),
     enabled: activeRunQueryEnabled,
     staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
     refetchInterval: (query) => liveRunCount > 0 ? false : liveRunRefetchInterval(hasLiveConnection, query.state, 1000),
@@ -3601,7 +3617,15 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       queryKey: queryKeys.issues.liveRuns(issueId!),
       // Shares the chat's read: whichever observer mounts first must not send
       // its own request while the page's bootstrap is loading.
-      queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.liveRuns(issueId!), issueId!, (item) => item.liveRuns, () => heartbeatsApi.liveRunsForIssue(issueId!)),
+      queryFn: ({ signal }) =>
+        readFromIssueChatBootstrap(
+          queryClient,
+          queryKeys.issues.liveRuns(issueId!),
+          issueId!,
+          (item) => item.liveRuns,
+          (readOptions) => heartbeatsApi.liveRunsForIssue(issueId!, readOptions),
+          { signal },
+        ),
       enabled: !!issueId,
       staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
       refetchInterval: (query) => liveRunRefetchInterval(hasLiveConnection, query.state, 3000),
@@ -3619,13 +3643,14 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     LiveRunSummary
   >({
     queryKey: queryKeys.issues.activeRun(issueId!),
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       readFromIssueChatBootstrap(
         queryClient,
         queryKeys.issues.activeRun(issueId!),
         issueId!,
         (item) => item.activeRun,
-        () => heartbeatsApi.activeRunForIssue(issueId!),
+        (readOptions) => heartbeatsApi.activeRunForIssue(issueId!, readOptions),
+        { signal },
       ),
     enabled:
       !!issueId && (!!issue?.executionRunId || issue?.status === "in_progress"),

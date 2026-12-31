@@ -768,6 +768,34 @@ function runEventMatchesVisibleIssue(context: VisibleIssueRouteContext, payload:
     Boolean(agentId && context.assigneeAgentId && agentId === context.assigneeAgentId);
 }
 
+function clearSettledIssueRunCache(queryClient: QueryClient, issueRef: string, runId: string) {
+  const liveKey = queryKeys.issues.liveRuns(issueRef);
+  const activeKey = queryKeys.issues.activeRun(issueRef);
+  const detailKey = queryKeys.issues.detail(issueRef);
+  const liveRuns = queryClient.getQueryData<LiveRunForIssue[]>(liveKey);
+  const activeRun = queryClient.getQueryData<ActiveRunForIssue | null>(activeKey);
+  const issue = queryClient.getQueryData<Issue>(detailKey);
+  const nextLive = removeLiveRunById(liveRuns, runId);
+  const nextActive = activeRun?.id === runId ? null : activeRun;
+  const nextIssue = clearIssueExecutionRun(issue, runId);
+  if (nextLive === liveRuns && nextActive === activeRun && nextIssue === issue) return;
+
+  const liveFetching = queryClient.getQueryState(liveKey)?.fetchStatus === "fetching";
+  const activeFetching = queryClient.getQueryState(activeKey)?.fetchStatus === "fetching";
+  if (liveFetching) void queryClient.cancelQueries({ queryKey: liveKey, exact: true });
+  if (activeFetching) void queryClient.cancelQueries({ queryKey: activeKey, exact: true });
+  if (nextIssue !== issue && queryClient.getQueryState(detailKey)?.fetchStatus === "fetching") {
+    void queryClient.cancelQueries({ queryKey: detailKey, exact: true });
+  }
+  if (nextLive !== liveRuns || (liveFetching && nextLive === undefined)) {
+    queryClient.setQueryData(liveKey, nextLive ?? []);
+  }
+  if (nextActive !== activeRun || (activeFetching && nextActive === undefined)) {
+    queryClient.setQueryData(activeKey, nextActive ?? null);
+  }
+  if (nextIssue !== issue) queryClient.setQueryData(detailKey, nextIssue);
+}
+
 function invalidateVisibleIssueRunQueries(
   queryClient: QueryClient,
   pathname: string,
@@ -793,20 +821,7 @@ function invalidateVisibleIssueRunQueries(
       queryClient.invalidateQueries({
         queryKey: queryKeys.issues.comments(issueRef),
       });
-      queryClient.setQueryData(
-        queryKeys.issues.liveRuns(issueRef),
-        (current: LiveRunForIssue[] | undefined) =>
-          removeLiveRunById(current, runId),
-      );
-      queryClient.setQueryData(
-        queryKeys.issues.activeRun(issueRef),
-        (current: ActiveRunForIssue | null | undefined) =>
-          current?.id === runId ? null : current,
-      );
-      queryClient.setQueryData(
-        queryKeys.issues.detail(issueRef),
-        (current: Issue | undefined) => clearIssueExecutionRun(current, runId),
-      );
+      clearSettledIssueRunCache(queryClient, issueRef, runId);
     }
   }
 
@@ -842,6 +857,9 @@ function refreshUnfocusedChatOnRunEnd(
   const runId = readString(payload.runId);
   const matches = issueId ? chat.issueRefs.has(issueId) : runId && chat.runIds.has(runId);
   if (!matches) return;
+  if (runId) {
+    for (const issueRef of chat.issueRefs) clearSettledIssueRunCache(queryClient, issueRef, runId);
+  }
   void queryClient.invalidateQueries({ queryKey: recentIssueRunWindowQueryKey(chat.routeIssueRef), exact: true });
   void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(chat.routeIssueRef), exact: true });
 }
