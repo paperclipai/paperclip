@@ -900,6 +900,7 @@ export function CanonicalTasksView({
               <div hidden={collection.layout !== "list"} className="design-task-list-panel">
                 {collection.matchingItems.length ? (
                   <TaskList
+                    liveIssueIds={liveIssueIds}
                     key={isProjectScoped ? `${companyId}:${projectId}` : companyId}
                     items={listItems.map(enrichItem)}
                     allItems={collection.companyItems.map(enrichItem)}
